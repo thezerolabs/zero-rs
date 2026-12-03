@@ -102,12 +102,12 @@ pub struct EngineConfig {
     /// A release before this one cannot read a record of version 2: a
     /// member that runs one and reads such a record, to replay its log or
     /// to keep its copy of the partition, stops there with an error that
-    /// names the version, and cannot open the partition or take it over. So while any member of a group runs
-    /// an earlier release, keep this off on every member that runs this
-    /// one, and turn it on once all of them do. Upgrading the backups
-    /// before the primary is not enough: a backup that is upgraded first
-    /// may become the primary while another still runs the earlier
-    /// release.
+    /// names the version, and cannot open the partition or take it over.
+    /// So while any member of a group runs an earlier release, keep this
+    /// off on every member that runs this one, and turn it on once all of
+    /// them do. Upgrading the backups before the primary is not enough: a
+    /// backup that is upgraded first may become the primary while another
+    /// still runs the earlier release.
     pub idem_scope: bool,
     /// The longest scope a command with an idempotency key may have while
     /// `idem_scope` is on, in bytes: the tenant's length in the form of the
