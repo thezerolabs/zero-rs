@@ -314,9 +314,15 @@ fn group(seed: u64, replicas: u16) -> ClusterConfig {
 ///   logs are released.
 /// - `dir_sync_fail`: a replica whose directory sync failed and whose
 ///   process then starts again with the cache as it was acts on changes to
-///   the directory that the failed sync left in doubt. A later crash of
-///   the machine keeps some of them and not others, and the replica finds
-///   batches that do not follow each other and does not start.
+///   the directory that the failed sync left in doubt, and a later crash
+///   of the machine keeps some of them and not others. With
+///   `ZR_SIM_ONLY=dir_sync_fail,crash_keep_cache`, 13 seeds of 2,000 of
+///   three and 13 of 1,000 of five broke a rule: in all but one a keeper
+///   found a log that starts after the newest snapshot on its disk, most
+///   of them where logs are kept whole, and in one the log of a replica,
+///   where a batch does not follow the one before it, did not heal.
+///   `ZR_SIM_ONLY=dir_sync_fail` broke none in 3,000 seeds of three and
+///   2,000 of five.
 /// - `released`: where logs are released behind snapshots, nothing rots.
 ///   Rot can take a snapshot, and a replica that released its log and
 ///   finds no snapshot whole has nothing to start from and does not ask a
