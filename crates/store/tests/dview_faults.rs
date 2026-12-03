@@ -2,9 +2,14 @@
 //! view store larger than memory on a simulated disk, over a store behind
 //! it that is kept in memory.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
+use std::{panic, thread};
 
 use zero_rs_store::dview::{DiskViewConfig, DiskViewStore, MemBackDisk};
+use zr_base::Rng;
+use zr_base::crc::crc32c_append;
 use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::stores::{IoSteps, StepKind};
@@ -19,6 +24,19 @@ const SEGMENT_2: &str = "00000000000000000002.jseg";
 /// The name of the mark of damage in the view's directory.
 const MARK: &str = "DAMAGE";
 const UNIT: u64 = 4096;
+const SEEDS: u64 = 300;
+const ROUNDS: usize = 3;
+const COMMITS_PER_ROUND: usize = 14;
+/// The runs with the default settings that every run of the tests makes.
+/// They are fewer than the others: with segments of 128 MiB every open
+/// reads as much, and a run opens the store seventeen times. All of
+/// [`SEEDS`] are run with those settings by a test that is run on its own.
+const DEFAULT_SEEDS: u64 = 30;
+/// The parts those runs are split into, which the harness runs side by
+/// side.
+const PARTS: u64 = 3;
+/// The threads the test that is run on its own splits its runs over.
+const THREADS: u64 = 6;
 
 fn open(disk: &SimDisk, back: &MemBackDisk, config: &DiskViewConfig) -> DiskViewStore {
     DiskViewStore::open(disk.dir(DIR), config.clone(), back)
@@ -990,4 +1008,833 @@ fn the_mark_of_a_view_is_read_without_opening_the_view() {
     drop(store);
     disk.crash();
     assert_eq!(at(&disk), Some(text));
+}
+
+/// What a view holds: its entries and its checkpoint.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Model {
+    entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    checkpoint: u64,
+}
+
+impl Model {
+    fn apply(&mut self, batch: &ViewBatch, checkpoint: u64) {
+        for (key, value) in &batch.puts {
+            self.entries.insert(key.clone(), value.clone());
+        }
+        for key in &batch.deletes {
+            self.entries.remove(key);
+        }
+        self.checkpoint = checkpoint;
+    }
+
+    fn describe(&self) -> String {
+        let mut crc = 0;
+        for (key, value) in &self.entries {
+            crc = crc32c_append(crc, key);
+            crc = crc32c_append(crc, value);
+        }
+        format!(
+            "{} entries at checkpoint {} (checksum {crc:08x})",
+            self.entries.len(),
+            self.checkpoint
+        )
+    }
+}
+
+/// Everything a store holds, read through its interface.
+fn read_back(store: &DiskViewStore, what: &str) -> Model {
+    let mut entries = BTreeMap::new();
+    store
+        .scan(b"", &mut |key, value| {
+            entries.insert(key.to_vec(), value.to_vec());
+            true
+        })
+        .unwrap_or_else(|e| panic!("{what}: a scan failed: {e}"));
+    for (key, value) in entries.iter().take(3) {
+        let found = store.get(key);
+        let found = found.unwrap_or_else(|e| panic!("{what}: a lookup failed: {e}"));
+        assert!(
+            found.as_ref() == Some(value),
+            "{what}: a lookup and a scan disagree"
+        );
+    }
+    Model {
+        entries,
+        checkpoint: store.checkpoint().0,
+    }
+}
+
+fn some_key(rng: &mut Rng) -> Vec<u8> {
+    let table = ["user", "order", "item"][rng.below(3) as usize];
+    format!("{table}/{:02}", rng.below(6)).into_bytes()
+}
+
+/// The next batch to commit on top of `model`, with its checkpoint. Values
+/// are often longer than a disk sector, so that a record can be torn. Now
+/// and then the batch is empty or the checkpoint stays where it is.
+fn next_batch(rng: &mut Rng, model: &Model) -> (ViewBatch, u64) {
+    let mut batch = ViewBatch::new();
+    if rng.below(10) > 0 {
+        for _ in 0..rng.range(1, 5) {
+            let len = match rng.below(6) {
+                0 => 0,
+                1 => rng.below(4000) as usize,
+                _ => rng.below(300) as usize,
+            };
+            let mut value = vec![0u8; len];
+            rng.fill(&mut value);
+            batch.put(some_key(rng), value);
+        }
+        for _ in 0..rng.below(3) {
+            batch.delete(some_key(rng));
+        }
+    }
+    (batch, model.checkpoint + rng.below(3))
+}
+
+/// Checks what a store holds against what it may hold: the state after the
+/// last acknowledged batch, or that state with the batch that was cut short
+/// applied whole. Returns the state found, and whether it includes the
+/// batch in doubt.
+fn settle(found: Model, acked: Model, in_doubt: Option<Model>, what: &str) -> (Model, bool) {
+    if in_doubt.as_ref() == Some(&found) {
+        return (found, true);
+    }
+    if found == acked {
+        return (found, false);
+    }
+    panic!(
+        "{what}: the store holds {}; with every acknowledged batch it would hold {}, and with \
+         the batch in doubt as well {}",
+        found.describe(),
+        acked.describe(),
+        in_doubt.map_or("(no batch was in doubt)".to_string(), |m| m.describe())
+    );
+}
+
+/// Opens the store of a run at a moment when nothing may have harmed it.
+fn open_sound(
+    disk: &SimDisk,
+    back: &MemBackDisk,
+    config: &DiskViewConfig,
+    what: &str,
+) -> DiskViewStore {
+    let store = DiskViewStore::open(disk.dir(DIR), config.clone(), back)
+        .unwrap_or_else(|e| panic!("{what}: opening failed: {e}"));
+    if let Some(text) = store.damage() {
+        panic!("{what}: the store opened as damaged: {text}");
+    }
+    store
+}
+
+/// What a run is made of: the settings, how a crash treats what was not
+/// synced, and how many steps the store behind takes over a table.
+struct Setup {
+    config: DiskViewConfig,
+    faults: Faults,
+    back_steps: u32,
+}
+
+/// How a crash of run `pick` treats what was not synced: a mix, keeping
+/// all, losing all, tearing all, and a mix in which the crash is often one
+/// of the process alone or takes names that were not synced.
+fn faults_of(pick: u64) -> Faults {
+    let mix = Faults {
+        crash_tear_block: (1, 2),
+        crash_scramble: (1, 2),
+        ..Faults::default()
+    };
+    match pick {
+        0 => mix,
+        1 => Faults {
+            crash_keep: (1, 1),
+            ..mix
+        },
+        2 => Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..mix
+        },
+        3 => Faults {
+            crash_keep: (0, 1),
+            crash_tear: (1, 1),
+            crash_tear_block: (1, 1),
+            crash_scramble: (1, 1),
+            ..mix
+        },
+        4 => Faults {
+            crash_keep_cache: (1, 2),
+            ..mix
+        },
+        _ => Faults {
+            crash_lose_dir: (1, 2),
+            ..mix
+        },
+    }
+}
+
+/// The small settings: the table is handed on at every commit, a scan
+/// takes many pages, and the journal goes from segment to segment.
+fn small_setup(seed: u64) -> Setup {
+    let mut pick = Rng::new(seed ^ 0x5e77_1465);
+    let config = DiskViewConfig {
+        table_bytes: 1 << 10,
+        scan_page_bytes: 256,
+        max_batch_bytes: 64 << 10,
+        journal_segment_bytes: 19 * UNIT,
+        ..DiskViewConfig::default()
+    };
+    Setup {
+        config,
+        faults: faults_of(pick.below(6)),
+        back_steps: 1 + pick.below(3) as u32,
+    }
+}
+
+/// Settings between the small ones and the defaults: a table takes a few
+/// commits before it is handed on, so that a crash finds several records
+/// to put back and, as often as not, a table the store behind still owes.
+fn middle_setup(seed: u64) -> Setup {
+    let mut pick = Rng::new(seed ^ 0x6d1d_d1e5);
+    let config = DiskViewConfig {
+        table_bytes: [8 << 10, 16 << 10, 24 << 10][pick.below(3) as usize],
+        scan_page_bytes: [256, 0, 4096][pick.below(3) as usize],
+        max_batch_bytes: 64 << 10,
+        journal_segment_bytes: [19, 19, 40][pick.below(3) as usize] * UNIT,
+        ..DiskViewConfig::default()
+    };
+    Setup {
+        config,
+        faults: faults_of(pick.below(6)),
+        back_steps: 1 + pick.below(3) as u32,
+    }
+}
+
+/// The default settings: nothing is handed on, and the journal is one
+/// segment.
+fn default_setup(seed: u64) -> Setup {
+    let mut pick = Rng::new(seed ^ 0x5e77_1465);
+    Setup {
+        config: DiskViewConfig::default(),
+        faults: faults_of(pick.below(6)),
+        back_steps: 1,
+    }
+}
+
+/// The default settings but for the largest batch, 1 MiB, and with it the
+/// segment of the journal, the smallest such a batch allows. The table, the
+/// page of a scan, the limits on keys and values and the share of work of
+/// the store behind are the defaults: nothing is handed on, and every
+/// commit is in the journal alone. What differs is what an open costs: it
+/// reads 1 MiB of journal where the defaults have it read 128.
+fn light_setup(seed: u64) -> Setup {
+    Setup {
+        config: DiskViewConfig {
+            max_batch_bytes: 1 << 20,
+            journal_segment_bytes: 259 * UNIT,
+            ..DiskViewConfig::default()
+        },
+        ..default_setup(seed)
+    }
+}
+
+/// What the crash runs came across, to check that they were not all alike.
+#[derive(Default)]
+struct Tally {
+    crashes: u64,
+    in_doubt_survived: u64,
+    in_doubt_lost: u64,
+    crashed_while_opening: u64,
+    kinds: BTreeSet<String>,
+    /// The tables the stores behind made their own, and the commits that
+    /// waited for one.
+    installs: u64,
+    waits: u64,
+}
+
+impl Tally {
+    fn count(&mut self, store: &DiskViewStore) {
+        let stats = store.stats();
+        self.installs += stats.installs;
+        self.waits += stats.waits;
+    }
+
+    /// Takes in what other runs came across.
+    fn add(&mut self, other: Tally) {
+        self.crashes += other.crashes;
+        self.in_doubt_survived += other.in_doubt_survived;
+        self.in_doubt_lost += other.in_doubt_lost;
+        self.crashed_while_opening += other.crashed_while_opening;
+        self.kinds.extend(other.kinds);
+        self.installs += other.installs;
+        self.waits += other.waits;
+    }
+}
+
+/// Runs the scenario of `seed`: rounds of opening the store and committing
+/// batches. Round `r` crashes at step `crashes[r]` of that round; a round
+/// without an entry runs to its end. The disk then crashes once more and
+/// the store is checked a last time. Returns the steps of the last round.
+fn crash_run(
+    seed: u64,
+    setup: &Setup,
+    crashes: &[u64],
+    rounds: usize,
+    mut tally: Option<&mut Tally>,
+) -> Vec<StepKind> {
+    let config = &setup.config;
+    let disk = SimDisk::new(seed, SimClock::new(0));
+    disk.set_faults(setup.faults.clone());
+    disk.record_rewrites();
+    let back = MemBackDisk::taking(setup.back_steps);
+    let mut acked = Model::default();
+    let mut in_doubt: Option<Model> = None;
+    let mut trace = Vec::new();
+    for round in 0..rounds {
+        let what = format!("seed {seed}, round {round}");
+        let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(round as u64));
+        let steps = match crashes.get(round) {
+            Some(&at) => {
+                let disk = disk.clone();
+                IoSteps::crash_at(at, move || disk.crash())
+            }
+            None => IoSteps::new(),
+        };
+        match DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back) {
+            Err(e) => {
+                assert!(
+                    steps.crashed(),
+                    "{what}: opening failed without a crash: {e}"
+                );
+                if let Some(tally) = tally.as_deref_mut() {
+                    tally.crashed_while_opening += 1;
+                }
+            }
+            Ok(mut store) => {
+                if let Some(text) = store.damage() {
+                    panic!("{what}: the store opened as damaged: {text}");
+                }
+                let had_doubt = in_doubt.is_some();
+                let (found, was_in_doubt) =
+                    settle(read_back(&store, &what), acked, in_doubt.take(), &what);
+                acked = found;
+                if let Some(tally) = tally.as_deref_mut() {
+                    if was_in_doubt {
+                        tally.in_doubt_survived += 1;
+                    } else if had_doubt {
+                        tally.in_doubt_lost += 1;
+                    }
+                }
+                for _ in 0..COMMITS_PER_ROUND {
+                    let (batch, checkpoint) = next_batch(&mut rng, &acked);
+                    match store.commit(&batch, Lsn(checkpoint)) {
+                        Ok(()) => acked.apply(&batch, checkpoint),
+                        Err(e) => {
+                            assert!(
+                                steps.crashed(),
+                                "{what}: a commit failed without a crash: {e}"
+                            );
+                            let mut next = acked.clone();
+                            next.apply(&batch, checkpoint);
+                            in_doubt = Some(next);
+                            break;
+                        }
+                    }
+                }
+                assert!(
+                    read_back(&store, &what) == acked,
+                    "{what}: the store answers with something other than the acknowledged batches"
+                );
+                if let Some(tally) = tally.as_deref_mut() {
+                    tally.count(&store);
+                }
+            }
+        }
+        trace = steps.trace();
+        if let Some(tally) = tally.as_deref_mut()
+            && let Some(&at) = crashes.get(round)
+            && steps.crashed()
+        {
+            tally.crashes += 1;
+            tally.kinds.insert(format!("{:?}", trace[at as usize - 1]));
+        }
+    }
+
+    let what = format!("seed {seed}, at the end");
+    disk.crash();
+    let mut store = open_sound(&disk, &back, config, &what);
+    let (mut model, _) = settle(read_back(&store, &what), acked, in_doubt, &what);
+
+    // The store carries on from there.
+    let mut batch = ViewBatch::new();
+    batch.put("after/recovery", vec![7u8; 900]);
+    batch.delete("user/00");
+    let checkpoint = model.checkpoint + 1;
+    store
+        .commit(&batch, Lsn(checkpoint))
+        .unwrap_or_else(|e| panic!("{what}: a commit after recovery failed: {e}"));
+    model.apply(&batch, checkpoint);
+    if let Some(tally) = tally {
+        tally.count(&store);
+    }
+    drop(store);
+    disk.crash();
+    let store = open_sound(&disk, &back, config, &what);
+    let found = read_back(&store, &what);
+    assert!(
+        found == model,
+        "{what}: after a commit and a crash the store holds {}, not {}",
+        found.describe(),
+        model.describe()
+    );
+    // No unit that held anything was written a second time.
+    assert_eq!(disk.take_rewrites(), [], "{what}");
+    trace
+}
+
+/// Crashes each run of `seeds` at a step picked from each of its rounds.
+fn crash_matrix(seeds: Range<u64>, setup: fn(u64) -> Setup) -> Tally {
+    let mut tally = Tally::default();
+    for seed in seeds {
+        let setup = setup(seed);
+        let mut pick = Rng::new(seed ^ 0x5eed_cafe);
+        let mut crashes = Vec::new();
+        for round in 0..ROUNDS {
+            let trace = crash_run(seed, &setup, &crashes, round + 1, None);
+            assert!(!trace.is_empty(), "seed {seed}: round {round} took no step");
+            crashes.push(1 + pick.below(trace.len() as u64));
+        }
+        crash_run(seed, &setup, &crashes, ROUNDS, Some(&mut tally));
+    }
+    tally
+}
+
+/// Crashes every run at a step of each of its rounds, with settings under
+/// which tables are handed on, and checks that the runs were not all alike.
+fn crashes_with_tables_handed_on(setup: fn(u64) -> Setup) {
+    let tally = crash_matrix(0..SEEDS, setup);
+    assert_eq!(tally.crashes, SEEDS * ROUNDS as u64);
+    assert!(
+        tally.in_doubt_survived > 0 && tally.in_doubt_lost > 0,
+        "batches cut short by a crash should sometimes survive ({}) and sometimes not ({})",
+        tally.in_doubt_survived,
+        tally.in_doubt_lost
+    );
+    assert!(tally.crashed_while_opening > 0);
+    for kind in ["Write", "FileSync", "DirSync", "Remove", "Prepare"] {
+        assert!(
+            tally.kinds.contains(kind),
+            "no crash fell on a step of kind {kind}: {:?}",
+            tally.kinds
+        );
+    }
+    assert!(
+        tally.installs >= SEEDS,
+        "the stores behind took {} tables in all, fewer than one a run",
+        tally.installs
+    );
+    assert!(tally.waits > 0, "no commit waited for the store behind");
+}
+
+#[test]
+fn a_crash_at_any_step_leaves_whole_batches_and_every_acknowledged_one() {
+    crashes_with_tables_handed_on(small_setup);
+}
+
+#[test]
+fn a_crash_at_any_step_loses_nothing_acknowledged_when_a_table_takes_several_commits() {
+    crashes_with_tables_handed_on(middle_setup);
+}
+
+/// Checks what `runs` runs came across under settings with which nothing
+/// is handed on: each crashed in every round, and they were not all alike.
+fn in_the_journal_alone(tally: &Tally, runs: u64) {
+    assert_eq!(tally.crashes, runs * ROUNDS as u64);
+    assert!(
+        tally.in_doubt_survived > 0 && tally.in_doubt_lost > 0,
+        "batches cut short by a crash should sometimes survive ({}) and sometimes not ({})",
+        tally.in_doubt_survived,
+        tally.in_doubt_lost
+    );
+    for kind in ["Write", "FileSync"] {
+        assert!(
+            tally.kinds.contains(kind),
+            "no crash fell on a step of kind {kind}: {:?}",
+            tally.kinds
+        );
+    }
+    assert_eq!(
+        tally.installs, 0,
+        "nothing is handed on with a table of 64 MiB"
+    );
+}
+
+#[test]
+fn a_crash_at_any_step_loses_nothing_acknowledged_with_the_default_table_and_small_segments() {
+    // The segment is the smallest that the largest batch allows.
+    let smaller = DiskViewConfig {
+        journal_segment_bytes: 258 * UNIT,
+        ..light_setup(0).config
+    };
+    let disk = SimDisk::new(0, SimClock::new(0));
+    assert!(
+        matches!(
+            DiskViewStore::open(disk.dir(DIR), smaller, &MemBackDisk::new()),
+            Err(StoreError::Invalid(_))
+        ),
+        "a store opened with segments of 258 units and batches of 1 MiB"
+    );
+    let tally = crash_matrix(0..SEEDS, light_setup);
+    in_the_journal_alone(&tally, SEEDS);
+}
+
+/// One part of the runs with the default settings that every run of the
+/// tests makes.
+fn crashes_with_the_default_settings(part: u64) {
+    let seeds = part * DEFAULT_SEEDS / PARTS..(part + 1) * DEFAULT_SEEDS / PARTS;
+    let runs = seeds.end - seeds.start;
+    let tally = crash_matrix(seeds, default_setup);
+    in_the_journal_alone(&tally, runs);
+}
+
+#[test]
+fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_1_of_3() {
+    crashes_with_the_default_settings(0);
+}
+
+#[test]
+fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_2_of_3() {
+    crashes_with_the_default_settings(1);
+}
+
+#[test]
+fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_3_of_3() {
+    crashes_with_the_default_settings(2);
+}
+
+#[test]
+#[ignore = "300 runs of 3 crashes each with the default settings, under which every open reads \
+            a segment of 128 MiB: about 35 minutes of processor time in a debug build, so it \
+            is run on its own and with --release"]
+fn three_hundred_runs_with_the_default_settings_lose_nothing_acknowledged_to_a_crash() {
+    let mut tally = Tally::default();
+    thread::scope(|scope| {
+        let parts: Vec<_> = (0..THREADS)
+            .map(|part| {
+                let seeds = part * SEEDS / THREADS..(part + 1) * SEEDS / THREADS;
+                scope.spawn(move || crash_matrix(seeds, default_setup))
+            })
+            .collect();
+        for part in parts {
+            match part.join() {
+                Ok(found) => tally.add(found),
+                Err(panicked) => panic::resume_unwind(panicked),
+            }
+        }
+    });
+    in_the_journal_alone(&tally, SEEDS);
+}
+
+/// A fault a test injects at one step.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Fault {
+    /// The disk fails that sync.
+    Sync,
+    /// The disk fails that write part of the way through.
+    Write,
+    /// That operation, whatever it is, returns an error and does nothing.
+    Step,
+}
+
+/// What happens after the fault.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Aftermath {
+    /// The machine crashes.
+    Crash,
+    /// The store is opened again without a crash, more batches are
+    /// committed, and only then does the machine crash.
+    Reopen,
+    /// The store is opened again without a crash, and the machine crashes
+    /// before anything is committed: what the store showed when it was
+    /// opened must still be there.
+    ReopenThenCrash,
+}
+
+fn arm(fault: Fault, step: u64, disk: &SimDisk) -> IoSteps {
+    let disk = disk.clone();
+    match fault {
+        Fault::Sync => IoSteps::call_at(step, move || disk.fail_next_syncs(1)),
+        Fault::Write => IoSteps::call_at(step, move || disk.fail_next_writes(1)),
+        Fault::Step => IoSteps::fail_at(step),
+    }
+}
+
+/// The steps of `trace` after the first `skip` at which `fault` can be
+/// injected.
+fn candidates(fault: Fault, trace: &[StepKind], skip: u64) -> Vec<u64> {
+    let fits = |kind: StepKind| match fault {
+        Fault::Sync => kind == StepKind::FileSync,
+        Fault::Write => kind == StepKind::Write,
+        Fault::Step => true,
+    };
+    let mut steps = Vec::new();
+    for (index, kind) in trace.iter().enumerate() {
+        if index as u64 >= skip && fits(*kind) {
+            steps.push(index as u64 + 1);
+        }
+    }
+    steps
+}
+
+/// What a fault run did.
+struct FaultRun {
+    /// The steps of the instance the fault was injected into.
+    trace: Vec<StepKind>,
+    /// How many of them opening took.
+    open_steps: u64,
+    /// Whether the failing call was a commit: the fault fell before the
+    /// commit was durable.
+    commit_failed: bool,
+    /// Whether the failed batch would have changed what the store holds.
+    doubt_differs: bool,
+    /// Whether the batch in doubt was there when the store was opened again.
+    in_doubt_kept: bool,
+}
+
+/// Checks a store that has stopped: it refuses every change, leaves the
+/// disk alone, and still answers with the acknowledged batches.
+fn stopped_and_answering(
+    store: &mut DiskViewStore,
+    disk: &SimDisk,
+    steps: &IoSteps,
+    acked: &Model,
+    what: &str,
+) {
+    assert!(store.is_failed(), "{what}");
+    assert_eq!(store.damage(), None, "{what}");
+    let before = disk.stats();
+    let count = steps.count();
+    let mut more = ViewBatch::new();
+    more.put("late", "entry");
+    let again = store.commit(&more, Lsn(acked.checkpoint + 1));
+    assert!(matches!(again, Err(StoreError::Io(_))), "{what}");
+    assert_eq!(disk.stats(), before, "{what}");
+    assert_eq!(steps.count(), count, "{what}");
+    assert!(
+        read_back(store, what) == *acked,
+        "{what}: the stopped store answers with something other than the acknowledged batches"
+    );
+}
+
+/// Commits a series of batches with `fault` injected at step `at`, or with
+/// no fault when `at` is `None`.
+fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> FaultRun {
+    let what = format!("seed {seed}, {fault:?} at step {at:?}, then {aftermath:?}");
+    // Half the runs hand the table on at every commit, half every few.
+    let setup = if seed.is_multiple_of(2) {
+        small_setup(seed)
+    } else {
+        middle_setup(seed)
+    };
+    let config = &setup.config;
+    let disk = SimDisk::new(seed, SimClock::new(0));
+    disk.set_faults(setup.faults.clone());
+    disk.record_rewrites();
+    let back = MemBackDisk::taking(setup.back_steps);
+    let mut rng = Rng::new(seed ^ 0xfa17);
+    let mut acked = Model::default();
+    let mut in_doubt: Option<Model> = None;
+
+    // Some history first, from an instance that closes in good order.
+    {
+        let mut store = open_sound(&disk, &back, config, &what);
+        for _ in 0..rng.below(6) {
+            let (batch, checkpoint) = next_batch(&mut rng, &acked);
+            store.commit(&batch, Lsn(checkpoint)).expect("commit");
+            acked.apply(&batch, checkpoint);
+        }
+    }
+
+    let steps = match at {
+        Some(step) => arm(fault, step, &disk),
+        None => IoSteps::new(),
+    };
+    let reached = |steps: &IoSteps| at.is_some_and(|at| steps.count() >= at);
+    let mut failed = false;
+    let mut commit_failed = false;
+    let mut doubt_differs = false;
+    let mut open_steps = 0;
+    match DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back) {
+        Err(e) => {
+            assert!(
+                reached(&steps),
+                "{what}: opening failed before the fault: {e}"
+            );
+            assert!(matches!(e, StoreError::Io(_)), "{what}: {e}");
+            failed = true;
+        }
+        Ok(mut store) => {
+            assert_eq!(store.damage(), None, "{what}");
+            assert!(!store.is_failed(), "{what}");
+            open_steps = steps.count();
+            assert!(
+                read_back(&store, &what) == acked,
+                "{what}: wrong state at open"
+            );
+            // One commit more than a run without a fault takes: the making
+            // of a segment ahead that fails is met by the commit after it.
+            let commits = COMMITS_PER_ROUND + usize::from(at.is_some());
+            for _ in 0..commits {
+                let (batch, checkpoint) = next_batch(&mut rng, &acked);
+                match store.commit(&batch, Lsn(checkpoint)) {
+                    Ok(()) => {
+                        acked.apply(&batch, checkpoint);
+                        if store.is_failed() {
+                            // The fault fell after the commit was durable:
+                            // the commit is acknowledged, and the store has
+                            // stopped.
+                            assert!(reached(&steps), "{what}: stopped before the fault");
+                            failed = true;
+                            stopped_and_answering(&mut store, &disk, &steps, &acked, &what);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        assert!(
+                            reached(&steps),
+                            "{what}: a commit failed before the fault: {e}"
+                        );
+                        assert!(matches!(e, StoreError::Io(_)), "{what}: {e}");
+                        let mut next = acked.clone();
+                        next.apply(&batch, checkpoint);
+                        doubt_differs = next != acked;
+                        in_doubt = Some(next);
+                        failed = true;
+                        commit_failed = true;
+                        stopped_and_answering(&mut store, &disk, &steps, &acked, &what);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut run = FaultRun {
+        trace: steps.trace(),
+        open_steps,
+        commit_failed,
+        doubt_differs,
+        in_doubt_kept: false,
+    };
+    if at.is_none() {
+        return run;
+    }
+    // No failure is passed over: whatever fails stops the store, or the
+    // open.
+    assert!(failed, "{what}: the fault went unnoticed");
+    match fault {
+        Fault::Sync => assert_eq!(disk.stats().failed_syncs, 1, "{what}"),
+        Fault::Write => assert_eq!(disk.stats().failed_writes, 1, "{what}"),
+        Fault::Step => {}
+    }
+
+    if aftermath == Aftermath::Crash {
+        disk.crash();
+    }
+    let mut store = open_sound(&disk, &back, config, &what);
+    let (mut model, kept) = settle(read_back(&store, &what), acked, in_doubt, &what);
+    run.in_doubt_kept = kept;
+    if aftermath != Aftermath::Crash {
+        if aftermath == Aftermath::Reopen {
+            for _ in 0..8 {
+                let (batch, checkpoint) = next_batch(&mut rng, &model);
+                store
+                    .commit(&batch, Lsn(checkpoint))
+                    .unwrap_or_else(|e| panic!("{what}: a commit after reopening failed: {e}"));
+                model.apply(&batch, checkpoint);
+            }
+        }
+        drop(store);
+        disk.crash();
+        let store = open_sound(&disk, &back, config, &what);
+        let found = read_back(&store, &what);
+        assert!(
+            found == model,
+            "{what}: after the crash the store holds {}, not {}",
+            found.describe(),
+            model.describe()
+        );
+    }
+    assert_eq!(disk.take_rewrites(), [], "{what}");
+    run
+}
+
+/// Injects `fault` at steps picked from each seed: once followed by a
+/// crash, once by opening again without one, and once more without one at
+/// a step of a commit.
+fn faults_at_random_steps(fault: Fault) {
+    let mut failed_commits = 0;
+    let mut kept = 0;
+    let mut dropped = 0;
+    for seed in 0..SEEDS {
+        let dry = fault_run(seed, fault, None, Aftermath::Crash);
+        let anywhere = candidates(fault, &dry.trace, 0);
+        let in_commits = candidates(fault, &dry.trace, dry.open_steps);
+        assert!(
+            !in_commits.is_empty(),
+            "seed {seed}: nowhere to inject {fault:?}"
+        );
+        let mut pick = Rng::new(seed ^ 0x0bad_5eed);
+        let mut choose = |steps: &[u64]| steps[pick.below(steps.len() as u64) as usize];
+        fault_run(seed, fault, Some(choose(&anywhere)), Aftermath::Crash);
+        fault_run(seed, fault, Some(choose(&anywhere)), Aftermath::Reopen);
+        let at = choose(&in_commits);
+        let run = fault_run(seed, fault, Some(at), Aftermath::Reopen);
+        let at_once = fault_run(seed, fault, Some(at), Aftermath::ReopenThenCrash);
+        assert_eq!(
+            at_once.in_doubt_kept, run.in_doubt_kept,
+            "seed {seed}: the same fault at step {at} came out differently"
+        );
+        if !run.commit_failed {
+            continue;
+        }
+        failed_commits += 1;
+        if !run.doubt_differs {
+            continue;
+        }
+        if run.in_doubt_kept {
+            kept += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    let seen = format!("{failed_commits} commits failed, {kept} kept, {dropped} dropped");
+    assert!(failed_commits >= SEEDS / 4, "{seen}");
+    match fault {
+        // The record is whole in the cache, so opening again without a
+        // crash takes the batch in, and has to make it durable. The one
+        // sync of a commit that comes before its record is that of the
+        // header of a new segment.
+        Fault::Sync => assert!(kept >= SEEDS / 4 && kept > dropped, "{seen}"),
+        // A record written in part is passed over. A write that fails may
+        // have left all of the record but zeros all the same, and then the
+        // record is read.
+        Fault::Write => assert!(dropped > 0 && kept > 0, "{seen}"),
+        Fault::Step => assert!(kept > 0 && dropped > 0, "{seen}"),
+    }
+}
+
+#[test]
+fn a_failed_sync_stops_the_store_and_loses_nothing_acknowledged() {
+    faults_at_random_steps(Fault::Sync);
+}
+
+#[test]
+fn a_failed_write_stops_the_store_and_loses_nothing_acknowledged() {
+    faults_at_random_steps(Fault::Write);
+}
+
+#[test]
+fn a_failed_operation_of_any_kind_loses_nothing_acknowledged() {
+    faults_at_random_steps(Fault::Step);
 }

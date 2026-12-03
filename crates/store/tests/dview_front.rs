@@ -2,11 +2,13 @@
 //! that is kept in memory: the conformance suite, and the front's own
 //! rules.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use zero_rs_store::dview::{DiskViewConfig, DiskViewStore, MemBackDisk};
+use zr_base::Rng;
 use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
 use zr_io::{SimClock, SimDisk};
 use zr_testkit::stores::check_view_store;
@@ -341,4 +343,218 @@ fn a_scan_whose_visitor_sleeps_does_not_keep_the_table_handed_on_from_being_free
         "the table handed on, of {held} bytes, was not freed while the visitor of a scan slept"
     );
     assert_eq!(seen, committed, "the scan went on to every entry");
+}
+
+type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// A read through a store or through one of its readers.
+enum Through<'a> {
+    Store(&'a DiskViewStore),
+    Reader(&'a dyn ViewReader),
+}
+
+impl Through<'_> {
+    fn checkpoint(&self) -> Lsn {
+        match self {
+            Through::Store(store) => store.checkpoint(),
+            Through::Reader(reader) => reader.checkpoint(),
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        match self {
+            Through::Store(store) => store.get(key),
+            Through::Reader(reader) => reader.get(key),
+        }
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        match self {
+            Through::Store(store) => store.scan(prefix, visit),
+            Through::Reader(reader) => reader.scan(prefix, visit),
+        }
+    }
+}
+
+/// Checks a lookup of `key` against the map.
+fn same_value(view: &Through<'_>, model: &Entries, key: &[u8], what: &str) {
+    let found = view.get(key);
+    let found = found.unwrap_or_else(|e| panic!("{what}: a lookup failed: {e}"));
+    assert!(
+        found.as_ref() == model.get(key),
+        "{what}: the key {} reads as {:?} bytes, and the map holds {:?}",
+        String::from_utf8_lossy(key),
+        found.map(|value| value.len()),
+        model.get(key).map(Vec::len)
+    );
+}
+
+/// Checks a scan of `prefix` that stops after `limit` entries against the
+/// map.
+fn same_entries(view: &Through<'_>, model: &Entries, prefix: &[u8], limit: usize, what: &str) {
+    let mut found: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    view.scan(prefix, &mut |key, value| {
+        found.push((key.to_vec(), value.to_vec()));
+        found.len() < limit
+    })
+    .unwrap_or_else(|e| panic!("{what}: a scan failed: {e}"));
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = model
+        .range(prefix.to_vec()..)
+        .take_while(|(key, _)| key.starts_with(prefix))
+        .take(limit)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    assert!(
+        found == expected,
+        "{what}: a scan of the prefix {:?} that stops after {limit} entries gave {} entries, and \
+         the map gives {}, or the same number and other entries",
+        String::from_utf8_lossy(prefix),
+        found.len(),
+        expected.len()
+    );
+}
+
+#[test]
+fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
+    const SEEDS: u64 = 60;
+    const STEPS: u64 = 120;
+    const PREFIXES: [&[u8]; 7] = [
+        b"",
+        b"user/",
+        b"order/",
+        b"item/0",
+        b"user/01",
+        b"item/059",
+        b"none/",
+    ];
+    // The times a store was opened again: in good order, after a crash of
+    // the machine, after a crash of the process alone.
+    let mut reopenings = [0u64; 3];
+    let mut installs = 0;
+    for seed in 0..SEEDS {
+        let config = match seed % 6 {
+            0 | 1 => small(),
+            2 | 3 => DiskViewConfig {
+                table_bytes: 8 << 10,
+                ..small()
+            },
+            4 => DiskViewConfig {
+                table_bytes: 24 << 10,
+                scan_page_bytes: 4096,
+                ..small()
+            },
+            _ => DiskViewConfig::default(),
+        };
+        let disk = SimDisk::new(1000 + seed, SimClock::new(0));
+        let back = MemBackDisk::taking(1 + (seed % 3) as u32);
+        let mut rng = Rng::new(seed ^ 0x6d6f_6465);
+        let some_key = |rng: &mut Rng| {
+            let table = ["user", "order", "item"][rng.below(3) as usize];
+            format!("{table}/{:03}", rng.below(60)).into_bytes()
+        };
+        let mut model = Entries::new();
+        let mut checkpoint = 0;
+        let mut store = open(&disk, &back, &config);
+        for step in 0..STEPS {
+            let what = format!("seed {seed}, step {step}");
+            match rng.below(20) {
+                0 => {
+                    // The store is let go of, in good order or by a crash,
+                    // and opened again. A reader taken before outlives it,
+                    // and answers as the store did.
+                    let reader: Arc<dyn ViewReader> = store.reader().expect("a reader");
+                    installs += store.stats().installs;
+                    drop(store);
+                    let how = rng.below(3) as usize;
+                    match how {
+                        0 => {}
+                        1 => disk.crash(),
+                        _ => disk.crash_process(),
+                    }
+                    reopenings[how] += 1;
+                    let old = Through::Reader(&*reader);
+                    assert_eq!(old.checkpoint(), Lsn(checkpoint), "{what}");
+                    same_entries(&old, &model, b"", usize::MAX, &what);
+
+                    store = open(&disk, &back, &config);
+                    assert_eq!(store.damage(), None, "{what}");
+                    assert_eq!(store.checkpoint(), Lsn(checkpoint), "{what}");
+                    same_entries(&Through::Store(&store), &model, b"", usize::MAX, &what);
+                }
+                1..=9 => {
+                    let mut batch = ViewBatch::new();
+                    for _ in 0..rng.below(5) {
+                        let len = if rng.chance(1, 8) {
+                            rng.range(1000, 3000)
+                        } else {
+                            rng.below(120)
+                        };
+                        let mut value = vec![0u8; len as usize];
+                        rng.fill(&mut value);
+                        batch.put(some_key(&mut rng), value);
+                    }
+                    for _ in 0..rng.below(3) {
+                        batch.delete(some_key(&mut rng));
+                    }
+                    checkpoint += rng.below(3);
+                    store
+                        .commit(&batch, Lsn(checkpoint))
+                        .unwrap_or_else(|e| panic!("{what}: a commit failed: {e}"));
+                    for (key, value) in &batch.puts {
+                        model.insert(key.clone(), value.clone());
+                    }
+                    for key in &batch.deletes {
+                        model.remove(key);
+                    }
+                    assert_eq!(store.checkpoint(), Lsn(checkpoint), "{what}");
+                }
+                read => {
+                    let reader: Arc<dyn ViewReader> = store.reader().expect("a reader");
+                    let view = if rng.chance(1, 2) {
+                        Through::Store(&store)
+                    } else {
+                        Through::Reader(&*reader)
+                    };
+                    if read < 15 {
+                        same_value(&view, &model, &some_key(&mut rng), &what);
+                    } else {
+                        let prefix = PREFIXES[rng.below(PREFIXES.len() as u64) as usize];
+                        let limit = if rng.chance(1, 3) {
+                            1 + rng.below(7) as usize
+                        } else {
+                            usize::MAX
+                        };
+                        same_entries(&view, &model, prefix, limit, &what);
+                    }
+                }
+            }
+        }
+
+        // At the end the machine crashes, and everything is there.
+        let what = format!("seed {seed}, at the end");
+        installs += store.stats().installs;
+        drop(store);
+        disk.crash();
+        let store = open(&disk, &back, &config);
+        assert_eq!(store.damage(), None, "{what}");
+        assert_eq!(store.checkpoint(), Lsn(checkpoint), "{what}");
+        let view = Through::Store(&store);
+        same_entries(&view, &model, b"", usize::MAX, &what);
+        for key in model.keys().take(20) {
+            same_value(&view, &model, key, &what);
+        }
+    }
+    assert!(
+        reopenings.iter().all(|times| *times > 20),
+        "the stores were opened again {reopenings:?} times: in good order, after a crash of the \
+         machine, after a crash of the process"
+    );
+    assert!(
+        installs > SEEDS,
+        "the stores behind took {installs} tables in all"
+    );
 }
