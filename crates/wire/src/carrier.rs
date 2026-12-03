@@ -49,9 +49,8 @@ const BATCH_ENTRIES: usize = frame::CAP_BATCHES_ENTRIES;
 /// connections hold has no room for what it holds.
 const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
-/// Why a connection is closed when a frame of its client's arrives more
-/// slowly than the minimum rate allows.
-const TOO_SLOW: &[u8] = b"frame is arriving too slowly";
+/// Nanoseconds in a millisecond, for the times a goodbye names.
+const MILLISECOND: Nanos = 1_000_000;
 
 /// The decoder of a connection's frames: one that refuses a request that is
 /// too large alone, up to a point.
@@ -114,7 +113,11 @@ struct Sub {
 /// move buy time only at [`WireConfig::min_rate`]: a client that moves a
 /// byte now and then is closed all the same, and one that keeps to the
 /// rate is given the time a frame or a reply of any size needs (DX11800,
-/// DX11802).
+/// DX11802). A client that is idle for [`WireConfig::idle_timeout`], or
+/// whose frame falls behind the rate, is told so with a `GOAWAY` of the
+/// code `ShuttingDown`, and the connection closes as any closing one does
+/// (DX11901, DX11902). A client that does not take its output is given up
+/// without one, since it would not take that either.
 ///
 /// On a transport with many streams the protocol runs on stream 0, the first
 /// two-way stream the client opens, and every other stream is refused.
@@ -1034,18 +1037,54 @@ impl WireCarrier {
     }
 
     /// Acts on the deadlines that have passed.
-    fn expire(&mut self, conn: &mut dyn Connection, now: Nanos) {
+    ///
+    /// A client that let its own clock run out, idle or sending a frame
+    /// too slowly, is told so with a `GOAWAY` and closed as any closing
+    /// connection is. The others are given up without a word: a peer that
+    /// has not sent the preface has not shown that it reads the protocol,
+    /// and a client that has not taken its output would not take a goodbye
+    /// queued behind it either (DX11901, DX11902, DX11903).
+    fn expire(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
         let due = |at: Option<Nanos>| at.is_some_and(|at| at <= now);
         let why: &[u8] = match self.phase {
             Phase::Done => return,
             _ if self.stall.is_some_and(|pace| pace.expired(now)) => b"client is not reading",
             Phase::Closing if due(self.closing_at) => b"client is not reading",
             Phase::Preface if due(self.preface_at) => b"preface timeout",
-            Phase::Open if self.arriving.is_some_and(|pace| pace.expired(now)) => TOO_SLOW,
-            Phase::Open if due(self.idle_at) => b"idle timeout",
+            Phase::Open if self.arriving.is_some_and(|pace| pace.expired(now)) => {
+                let detail = format!(
+                    "a frame arrived more slowly than the minimum rate of {} bytes a second",
+                    self.config.min_rate
+                );
+                return self.time_up(conn, gateway, &detail, now);
+            }
+            Phase::Open if due(self.idle_at) => {
+                let detail = format!(
+                    "the connection was idle: no frame came from the client for {} ms",
+                    self.config.idle_timeout / MILLISECOND
+                );
+                return self.time_up(conn, gateway, &detail, now);
+            }
             _ => return,
         };
         self.abandon(conn, why);
+    }
+
+    /// Closes the connection of a client that let one of its clocks run
+    /// out: a `GOAWAY` of the code `ShuttingDown` that says which, behind
+    /// what is queued. What arrives from then on is not read, and replies
+    /// are dropped, as for any goodbye.
+    fn time_up(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        detail: &str,
+        now: Nanos,
+    ) {
+        self.begin_closing(RefusalCode::ShuttingDown, detail, now);
+        // Sends the goodbye, and gives back what the frame that was
+        // arriving held.
+        self.pump(conn, gateway, now);
     }
 
     /// A protocol error: tells the client and starts closing.
@@ -1137,7 +1176,7 @@ impl Carrier for WireCarrier {
             }
         }
         self.pump(conn, gateway, now);
-        self.expire(conn, now);
+        self.expire(conn, gateway, now);
     }
 
     fn deliver(
