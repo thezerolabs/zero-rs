@@ -2274,6 +2274,15 @@ mod tests {
     }
 
     #[test]
+    fn the_store_says_it_cannot_repair_a_log_in_the_middle_so_that_no_replica_starts_on_it() {
+        // It cannot take out batches in the middle, write a batch before
+        // others, or tell where no batch starts from where its index holds a
+        // run as one.
+        let (_, found, _) = boot(&formatted(2));
+        assert!(!found.repairs);
+    }
+
+    #[test]
     fn what_a_store_ran_whole_survives_a_crash_and_reads_back() {
         let disk = formatted(1);
         assert!(SegmentStore::formatted(&*disk.dir(META)).unwrap());

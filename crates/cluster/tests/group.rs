@@ -528,3 +528,32 @@ fn a_log_with_a_gap_or_another_clusters_superblock_is_refused() {
     };
     assert!(Replica::new(Config::new(CLUSTER, 0, 1, 3, 1), other, 0, &mut out).is_err());
 }
+
+#[test]
+fn a_replica_does_not_start_on_a_store_that_cannot_repair_a_log_in_the_middle() {
+    // Nothing on this disk needs a repair, but a replica cannot know that
+    // it never will: one that lost its log, or whose log shows a write lost
+    // or put in another place, needs to take out batches in the middle.
+    let boot = Boot {
+        superblock: Some(superblock(0, 0)),
+        batches: Vec::new(),
+        repairs: false,
+    };
+    for config in [
+        Config::new(CLUSTER, 0, 1, 3, 1),
+        Config::new(CLUSTER, 0, 0, 1, 1),
+    ] {
+        let mut out = Vec::new();
+        assert_eq!(
+            Replica::new(config, boot.clone(), 0, &mut out).err(),
+            Some(BootError("the store cannot repair a log in the middle"))
+        );
+        assert!(out.is_empty(), "it gives its store nothing");
+    }
+    // The same disk on a store that can.
+    let can = Boot {
+        repairs: true,
+        ..boot
+    };
+    assert!(Replica::new(Config::new(CLUSTER, 0, 1, 3, 1), can, 0, &mut Vec::new()).is_ok());
+}

@@ -964,6 +964,12 @@ mod tests {
     }
 
     #[test]
+    fn the_store_says_it_can_repair_a_log_in_the_middle() {
+        let (_, found, _) = boot(&formatted(2));
+        assert!(found.repairs);
+    }
+
+    #[test]
     fn what_a_store_ran_whole_survives_a_crash_and_reads_back() {
         let disk = formatted(1);
         assert!(BatchStore::formatted(&*disk.dir(META)).unwrap());
