@@ -106,8 +106,8 @@ pub struct DiskViewStats {
     /// The size of the table that takes commits.
     pub active_bytes: u64,
     /// The size of the table handed to the store behind and not yet freed.
-    /// A reader in the middle of a scan may hold it a little longer than
-    /// the store does.
+    /// A reader that is gathering a page of a scan may hold it a little
+    /// longer than the store does; none holds it while a visitor runs.
     pub frozen_bytes: u64,
     /// The bytes of journal held: every segment up to the end of what it
     /// holds.

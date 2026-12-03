@@ -392,7 +392,10 @@ impl Shared {
     ///
     /// The entries are gathered a page at a time; `visit` is never called
     /// under the store's lock. Each page shows the store as it was when
-    /// the page was gathered.
+    /// the page was gathered. While `visit` runs the scan holds nothing of
+    /// the store's: neither the table handed on nor the store behind as it
+    /// was, so a visitor that takes its time keeps no memory from being
+    /// freed.
     pub(crate) fn scan(
         &self,
         prefix: &[u8],
@@ -427,6 +430,9 @@ impl Shared {
             let stretch = self.stretch(&query, from, &mut copied);
             page.clear();
             let more = stretch.gather(&query, from, &copied, &mut page, &mut next)?;
+            // The page is gathered: what it was gathered from is let go of
+            // before the visitor is called.
+            drop(stretch);
             if !page.visit(visit) || !more {
                 return Ok(());
             }
