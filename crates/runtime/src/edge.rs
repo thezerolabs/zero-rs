@@ -3272,6 +3272,40 @@ mod tests {
     }
 
     #[test]
+    fn with_no_port_the_embedding_programs_calls_leave_its_count_alone() {
+        let gate = Arc::new(Gate::default());
+        let runtime = held(&gate);
+        let handle = runtime.handle();
+        let embedded = &runtime.shared.parts[0].embedded;
+        // The first call holds the partition's thread at the gate, and the
+        // others wait in its queue: with no port, none of them is counted.
+        let mut calls = vec![handle.command("k", WAIT)];
+        wait_for("the partition to take the first call", || {
+            gate.waiting.load(Ordering::SeqCst) == 1
+        });
+        calls.extend((0..4).map(|_| handle.command("k", 1)));
+        assert_eq!(handle.queued(0), 4);
+        assert_eq!(embedded.places(), 0, "a call with no port was counted");
+        // Once a port is made the calls are counted, and those queued before
+        // it stand outside the share until the partition takes them.
+        let port = runtime.edge(|| {}).unwrap();
+        calls.extend((0..2).map(|_| handle.command("k", 1)));
+        assert_eq!(embedded.places(), 2);
+        // The partition gives back the places of those counted, and only
+        // theirs.
+        gate.open();
+        for call in calls {
+            let Ok(outcome) = call.wait_timeout(LONG) else {
+                panic!("a call was never answered");
+            };
+            assert!(matches!(outcome, Outcome::Accepted { .. }));
+        }
+        wait_for("the places to be given back", || embedded.places() == 0);
+        drop(port);
+        runtime.shutdown();
+    }
+
+    #[test]
     fn a_tenants_count_in_the_queue_goes_with_its_marks_and_leaves_no_tenant_behind() {
         let (a, b, none) = (
             SmallBytes::from("a"),

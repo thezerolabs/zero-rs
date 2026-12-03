@@ -195,6 +195,14 @@ pub(crate) struct Embedded<A: App> {
     refused: AtomicU64,
 }
 
+impl<A: App> Embedded<A> {
+    /// The places its requests have taken in the queue.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> usize {
+        self.queued.get()
+    }
+}
+
 impl<A: App> Default for Embedded<A> {
     fn default() -> Embedded<A> {
         Embedded {
