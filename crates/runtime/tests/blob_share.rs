@@ -52,6 +52,16 @@ impl Gate {
     }
 }
 
+/// Opens the gate when it is dropped, so that a test that fails with a
+/// write held at the gate does not leave the worker waiting there.
+struct OpenAtEnd(Arc<Gate>);
+
+impl Drop for OpenAtEnd {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 /// A blob store whose writes wait at a gate.
 struct Gated {
     inner: Box<dyn BlobStore>,
@@ -85,9 +95,25 @@ impl BlobStore for Gated {
     }
 }
 
+/// The refusal of a job past its tenant's part.
+const PART: &str = "the tenant has its whole part of this edge's share of the blob queue in use";
+
+/// The refusal of a job past the port's share.
+const SHARE: &str = "this edge has its whole share of the blob queue in use";
+
 /// Stores blobs for `tenant` through `port` until one is refused, and
 /// returns how many were queued. The refusal must be for the tenant's part.
 fn flood(port: &mut EdgePort<Ledger>, tenant: &'static [u8], next: &mut u64) -> usize {
+    flood_until(port, tenant, next, PART)
+}
+
+/// The same, with the refusal's detail `detail`.
+fn flood_until(
+    port: &mut EdgePort<Ledger>,
+    tenant: &'static [u8],
+    next: &mut u64,
+    detail: &str,
+) -> usize {
     let mut queued = 0;
     loop {
         assert!(queued <= 64, "the tenant was never turned away");
@@ -102,25 +128,32 @@ fn flood(port: &mut EdgePort<Ledger>, tenant: &'static [u8], next: &mut u64) -> 
             Ok(()) => queued += 1,
             Err(refusal) => {
                 assert_eq!(refusal.code, RefusalCode::Overloaded);
-                assert_eq!(
-                    refusal.detail,
-                    "the tenant has its whole part of this edge's share of the blob queue in use"
-                );
+                assert_eq!(refusal.detail, detail);
                 return queued;
             }
         }
     }
 }
 
-/// Holds the one worker at the gate with a job of `port`'s, so that the
-/// jobs that follow stay in the queue.
+/// Holds the one worker at the gate with a job of `port`'s for tenant x,
+/// so that the jobs that follow stay in the queue.
 fn hold_worker(port: &mut EdgePort<Ledger>, gate: &Gate, next: &mut u64) {
+    hold_worker_for(port, gate, next, b"x");
+}
+
+/// The same, with a job of `tenant`'s.
+fn hold_worker_for(
+    port: &mut EdgePort<Ledger>,
+    gate: &Gate,
+    next: &mut u64,
+    tenant: &'static [u8],
+) {
     gate.close();
     *next += 1;
     port.store_blob_for(
         1,
         *next,
-        Bytes::from_static(b"x"),
+        Bytes::from_static(tenant),
         Bytes::from_static(b"held"),
     )
     .unwrap();
@@ -163,6 +196,7 @@ fn one_tenant_that_floods_the_blob_queue_through_two_ports_leaves_another_tenant
     // queue, as of a partition's queue of 64, and a tenant alone half that.
     let mut first = runtime.edge(|| {}).unwrap();
     let mut second = runtime.edge(|| {}).unwrap();
+    let _open = OpenAtEnd(gate.clone());
     let mut next = 0;
     hold_worker(&mut first, &gate, &mut next);
 
@@ -183,5 +217,57 @@ fn one_tenant_that_floods_the_blob_queue_through_two_ports_leaves_another_tenant
     gate.open();
     stored(&mut first, 1 + 9);
     drop((first, second));
+    runtime.shutdown();
+}
+
+#[test]
+fn an_edge_port_is_held_to_its_share_of_the_blob_queue() {
+    let gate = Arc::new(Gate::default());
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(Gated {
+            inner: Box::new(zr_blob::MemBlobStore::new()),
+            gate: gate.clone(),
+        })
+        .configure(|cfg| {
+            cfg.blob_workers = 1;
+            cfg.blob_queue = 16;
+        })
+        .start()
+        .unwrap();
+    // One port has (16 - 16 / 8) / 2 = 7 places of the blob queue. Its jobs
+    // name no tenant, and it has carried none, so the share alone bounds
+    // them.
+    let mut port = runtime.edge(|| {}).unwrap();
+    let handle = runtime.handle();
+    let _open = OpenAtEnd(gate.clone());
+    let mut next = 0;
+    for round in 0..2 {
+        hold_worker_for(&mut port, &gate, &mut next, b"");
+        assert_eq!(
+            flood_until(&mut port, b"", &mut next, SHARE),
+            7,
+            "round {round}"
+        );
+        assert_eq!(
+            (port.share_refused(), port.tenant_refused()),
+            (round + 1, 0),
+            "round {round}"
+        );
+        // The queue has room past the port's share: the embedding program's
+        // blob is taken, and waits with the others.
+        let own = handle.store_blob(Bytes::from_static(b"own"));
+        assert!(
+            !own.is_ready(),
+            "round {round}: the embedding program was refused"
+        );
+        gate.open();
+        stored(&mut port, 1 + 7);
+        let Ok(stored_own) = own.wait_timeout(LONG) else {
+            panic!("round {round}: the embedding program's blob was never stored");
+        };
+        assert!(stored_own.is_ok(), "round {round}: {stored_own:?}");
+    }
+    drop(port);
     runtime.shutdown();
 }
