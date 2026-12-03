@@ -179,3 +179,67 @@ fn a_backup_that_starts_again_without_its_log_no_longer_counts_for_what_it_ackno
         "it is committed while only the primary holds it"
     );
 }
+
+#[test]
+fn an_acknowledgement_sent_before_a_backup_lost_its_log_that_arrives_late_is_not_counted() {
+    let mut g = Group::new(3, 45);
+    assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
+    g.commit_batches(3);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    let away = (p + 2) % 3;
+
+    g.isolate(away, true);
+    g.nodes[p].store.paused = true;
+    g.recording = true;
+    let last = g.submit(p, &[b"held"]).unwrap().0;
+    for _ in 0..4 {
+        g.exchange();
+    }
+    let old = g
+        .sent
+        .iter()
+        .find(|(from, to, m, _)| {
+            *from as usize == b
+                && *to as usize == p
+                && matches!(m.body, Body::PrepareOk { head, .. } if head == last)
+        })
+        .map(|(_, _, m, _)| m.clone())
+        .expect("the backup acknowledged the batch");
+    assert!(
+        g.replica(p).commit().0 < last,
+        "the primary has not written it"
+    );
+
+    // The backup loses its disk and starts again; the primary hears it
+    // recover. Then the acknowledgement it sent before reaches the primary
+    // once more, late, as a network that holds a message back delivers it,
+    // and the primary's own write completes.
+    g.crash(b);
+    g.nodes[b].store = Store::default();
+    g.start(b);
+    assert_eq!(g.replica(b).role(), Role::Recovering);
+    g.exchange();
+    g.call(p, |r, now, out| r.receive(now, old, out));
+    g.nodes[p].store.paused = false;
+    g.exchange();
+
+    assert!(
+        g.replica(p).commit().0 < last,
+        "the primary committed {last}, which only it holds"
+    );
+    g.isolate(away, false);
+    for _ in 0..20_000 {
+        if g.replica(p).commit().0 >= last {
+            break;
+        }
+        g.step();
+    }
+    assert!(g.replica(p).commit().0 >= last, "the batch is committed");
+    let holds = |i: usize| g.nodes[i].store.batches.contains_key(&last);
+    assert!(
+        holds(b) || holds(away),
+        "it is committed while only the primary holds it"
+    );
+}
