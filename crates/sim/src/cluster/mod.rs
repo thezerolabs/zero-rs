@@ -1667,7 +1667,9 @@ impl ClusterWorld {
 
     /// Where the parts of replica `i`'s log of segments lie, as a start
     /// would read the files now: each file's sequence number and its
-    /// parts. Nothing on the batch store.
+    /// parts. Nothing on the batch store. For this crate's tests: hidden,
+    /// and not part of the crate's API, as the parts it returns are not.
+    #[doc(hidden)]
     pub fn segment_parts(&self, i: usize) -> Vec<(u64, Vec<Part>)> {
         match self.cfg.store {
             LogStore::Batches => Vec::new(),
