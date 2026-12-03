@@ -507,8 +507,8 @@ struct Commit<A: App> {
 /// Why the engine refused to write a record. A client sees the refusal
 /// only.
 enum Cause {
-    /// The record can never be written: it is too large, or the application
-    /// encoded a fact of it by taking away bytes the record held before it.
+    /// The record can never be written: it is longer than the log takes in
+    /// one append.
     Record,
     /// There is no room for it: the batch being built is full, and a later
     /// batch may take it, or the log has no position left for any record.
@@ -602,6 +602,9 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     inside: bool,
     facts: Vec<A::Fact>,
     record: Vec<u8>,
+    /// One fact as the application encodes it, into this buffer emptied
+    /// first, before it is appended to `record`.
+    encoded: Vec<u8>,
     reply: Vec<u8>,
     /// The scope of the command being decided, if it has an idempotency key
     /// and the scope is used: to write it into the record, while
@@ -731,6 +734,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             inside: false,
             facts: Vec::new(),
             record: Vec::new(),
+            encoded: Vec::new(),
             reply: Vec::new(),
             scope: Vec::new(),
             body: Vec::new(),
@@ -2111,34 +2115,28 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 &self.reply,
             ),
         };
-        // A fact's encoder is to append. One that took away bytes the record
-        // held before the fact took the four just before it, which are kept
-        // for its length, and left them out or others in their place. The
-        // check is integer compares only, and the record is refused before
-        // anything of it is applied or added to the batch.
-        let mut whole = true;
+        // Each fact is encoded into a buffer of its own, emptied first, and
+        // only then appended to the record. Whatever the encoder does to the
+        // buffer it is handed, it reaches no byte of the record: an encoder
+        // written as if its buffer were empty is right, and none can cut or
+        // overwrite the facts before its own or the record's head.
         for fact in &self.facts {
-            writer.fact(|out| {
-                let at = out.len();
-                let before = out.last_chunk::<4>().copied();
-                self.core.app.encode_fact(fact, out);
-                let after = out.get(..at).and_then(|head| head.last_chunk::<4>());
-                whole &= after.copied() == before;
-            });
+            self.encoded.clear();
+            self.core.app.encode_fact(fact, &mut self.encoded);
+            writer.fact(|out| out.extend_from_slice(&self.encoded));
         }
         writer.finish();
-        if !whole {
-            return Err((
-                Cause::Record,
-                Refusal::new(
-                    RefusalCode::Internal,
-                    "the application encoded a fact by taking away bytes the record held before it",
-                ),
-            ));
-        }
 
         let framed = self.record.len() + 4;
         if framed > self.hard {
+            // Neither buffer keeps the room a record that is never written
+            // took.
+            if self.encoded.capacity() > self.hard {
+                self.encoded = Vec::new();
+            }
+            if self.record.capacity() > self.hard {
+                self.record = Vec::new();
+            }
             return Err((
                 Cause::Record,
                 Refusal::new(
@@ -2425,9 +2423,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 Ok(lsn) => lsn,
                 Err((Cause::Record, _)) => {
                     // What the timer led to can never be written, on this
-                    // tick or a later one: its record is too large, or the
-                    // application encoded a fact of it by taking away bytes
-                    // the record held before it. The timer is recorded as
+                    // tick or a later one: its record is longer than the log
+                    // takes in one append. The timer is recorded as
                     // fired with nothing else, without its key only if that
                     // record can never be written with it, and counted as
                     // dropped once that record is written. If there is no
