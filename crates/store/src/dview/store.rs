@@ -416,7 +416,9 @@ impl DiskViewStore {
     /// Copies what the store behind the table holds durably into `to` and
     /// syncs it. Returns the position the copy stands at: it holds every
     /// change up to that position and none after it. The commits after it
-    /// are in the journal, which is not copied.
+    /// are in the journal, which is not copied. A backup that fails leaves
+    /// the store as it was and nothing in `to` that reads as a backup; a
+    /// later backup into the same `to` replaces what it left.
     pub fn backup(&self, to: &dyn Dir) -> Result<Lsn, StoreError> {
         self.front()?.backup(to)
     }

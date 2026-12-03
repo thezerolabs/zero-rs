@@ -281,7 +281,9 @@ pub(crate) trait Back: Send {
 
     /// Puts a consistent set of what the back holds durably into `to` and
     /// syncs it, and says where the set stands. `anchor` is the log's batch
-    /// at that position, where the caller has it.
+    /// at that position, where the caller has it. A backup that fails
+    /// leaves the back as it was, and leaves nothing in `to` that reads as
+    /// a backup; a later one into the same `to` replaces what it left.
     fn backup(&self, to: &dyn Dir, anchor: Option<LogAnchor>) -> Result<BackupInfo, BackError>;
 
     /// Figures for health and for measurements.

@@ -25,6 +25,8 @@ use crate::util::{le_u32, le_u64, read_full};
 
 /// The name of the one file a backup of a back kept in memory is.
 const BACKUP_NAME: &str = "back";
+/// The name a backup is written under before it is given its own.
+const BACKUP_TMP: &str = "back.tmp";
 const BACKUP_MAGIC: [u8; 4] = *b"ZRVM";
 /// The bytes of a backup before its entries: the magic, the position, the
 /// journal mark, the anchor and the number of entries.
@@ -563,7 +565,13 @@ impl Back for MemBack {
         } else {
             info
         };
-        let mut file = to.create(BACKUP_NAME)?;
+        // A backup is written whole under another name and only then given
+        // its own: what a backup that failed left is never read as one, and
+        // the next backup into the same directory replaces it.
+        if to.exists(BACKUP_TMP)? {
+            to.remove(BACKUP_TMP)?;
+        }
+        let mut file = to.create(BACKUP_TMP)?;
         if let Some(written) = failing {
             file.write_at(0, &bytes[..written.min(bytes.len())])?;
             return Err(StoreError::Io(std::io::Error::other(
@@ -574,6 +582,8 @@ impl Back for MemBack {
         }
         file.write_at(0, &bytes)?;
         file.sync()?;
+        drop(file);
+        to.rename(BACKUP_TMP, BACKUP_NAME)?;
         to.sync()?;
         Ok(info)
     }
