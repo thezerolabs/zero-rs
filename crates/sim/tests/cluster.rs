@@ -1526,6 +1526,55 @@ fn a_cluster_on_the_segment_store_writes_each_batch_as_a_frame_and_moves_on_to_s
     }
 }
 
+#[test]
+fn a_cluster_replica_whose_first_segment_lost_its_header_and_its_first_batch_starts_and_has_that_batch_written_again()
+ {
+    for replicas in [3u16, 5] {
+        let seed = 80 + u64::from(replicas);
+        let mut world = started(calm_on_segments(seed, replicas, 12));
+        let p = world.primary().expect("a settled group has a primary");
+        commit_writes(&mut world, p, 8);
+        let before = settle(&mut world);
+        let i = (p + 1) % replicas as usize;
+        world.crash(i);
+        // Every unit of its first segment before the frame of the second
+        // batch: the segment's header, the marks, the first batch's frame
+        // and the copies of its header. Only the superblock still says
+        // where the log starts.
+        let (seq, parts) = world
+            .segment_parts(i)
+            .into_iter()
+            .next()
+            .expect("the replica holds a segment");
+        let first = before[0].0.0;
+        let second = parts
+            .iter()
+            .find(|part| matches!(part.kind, PartKind::FrameHeader { first: f } if f > first))
+            .expect("the first segment holds a second batch");
+        for unit in 0..second.at / 4096 {
+            let offset = if unit == 0 { 2000 } else { unit * 4096 + 8 };
+            assert!(world.corrupt_segment(i, seq, offset, 0x01));
+        }
+        world.restart(i);
+        assert!(
+            world.replica(i).is_some(),
+            "seed {seed}: replica {i} did not start\n{}",
+            world.tail(20)
+        );
+        assert_eq!(
+            settle(&mut world),
+            before,
+            "seed {seed}: the log after the repair"
+        );
+        assert!(
+            world.counters(i).repaired >= 1,
+            "seed {seed}: {:?}",
+            world.counters(i)
+        );
+        rules_kept(&mut world);
+    }
+}
+
 /// Prints whether a new group keeps its logs in segments, in the
 /// environment the test runs in. The next test runs it in environments of
 /// its own.
