@@ -54,13 +54,15 @@ const ALLOCATIONS: Linear = Linear {
 };
 
 /// The time one exchange may take, in nanoseconds, for each byte of the
-/// request and the answers built from the input and of the response written
-/// from them, beyond the time limit for the input's own length: three bytes
-/// can ask for an answer nested 65,535 deep, which the binding reads and may
-/// write back whole. Ten times the most measured, 71 ns, rounded up.
+/// request and the answers built from the input, beyond the time limit for
+/// the input's own length: three bytes can ask for an answer nested 65,535
+/// deep, which the binding reads and may write back whole. It is allowed for
+/// what the binding was given, not for the response it wrote, whose length
+/// is the binding's to get wrong and which [`run`] holds to what was given.
+/// Ten times the most measured, 170 ns, rounded up.
 const TIME_BUILT: Linear = Linear {
     base: 0,
-    per_unit: 1_000,
+    per_unit: 2_000,
 };
 
 /// The request of the binding's own tests, with a bit of everything:
@@ -276,7 +278,7 @@ pub fn run(data: &[u8]) {
     let sent = request.clone();
     let (outcome, allocations) = counted(|| exchange(&binding, request, &mut input, max_calls));
     let given = sent.body.len() + outcome.replied;
-    work::allow(TIME_BUILT.at((given + outcome.response.body.len()) as u64));
+    work::allow(TIME_BUILT.at(given as u64));
     ALLOCATIONS.check(
         "jmap allocations",
         allocations,
@@ -1520,8 +1522,9 @@ mod tests {
     /// a run of a million found: 383 bytes whose answers came to 3,576,523
     /// bytes, written back escaped into a response of 5,007,997, took 607 ms
     /// on each run against a limit of 590 ms for 383 bytes. The time grows
-    /// with what was built and written back, so the run allows itself time
-    /// for that, at least a nanosecond for each byte.
+    /// with what was built, and with the response written from it, so the
+    /// run allows itself time for what it built, at least a nanosecond for
+    /// each byte.
     #[test]
     fn answers_built_large_from_a_few_bytes_are_allowed_time_for_what_was_built() {
         let depth = 8_192;
