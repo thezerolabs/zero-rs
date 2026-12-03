@@ -319,6 +319,7 @@ fn main() {
         connections::run(&args);
         return;
     }
+    zero_rs_bench::view::run_if_asked(&args);
     let options = Options::from_args(&args);
     if options.what == "cluster" {
         cluster(&args, &options);

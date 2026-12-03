@@ -21,6 +21,8 @@ zr-gateway.workspace = true
 zr-transport.workspace = true
 zr-http.workspace = true
 zr-h3.workspace = true
+zr-engine.workspace = true
+zr-store.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]

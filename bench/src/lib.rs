@@ -56,6 +56,7 @@ pub mod link;
 mod load;
 pub mod node;
 mod options;
+pub mod view;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;

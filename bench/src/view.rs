@@ -1,0 +1,1197 @@
+//! `zr-bench view`: a view fed from the log by the view follower, as an
+//! application's read model is fed, and measured.
+//!
+//! ```text
+//! zr-bench view [--store map|mem] [--order random|ordered]
+//!          [--entries 1000000 | --gib G] [--keys K] [--from P]
+//!          [--log memory|disk] [--dir PATH] [--sync full|os]
+//!          [--direct-io on|off] [--uring on|off]
+//!          [--lookups 100000] [--scan 1000000]
+//! ```
+//!
+//! Each record of the log is 300 bytes as the log frames it: a key of 32
+//! bytes, a reply of 44 bytes that the follower passes over, and one fact of
+//! 200 bytes. The projection puts the fact under the record's key, so an
+//! entry of the view is 240 bytes as the map view counts its entries: the
+//! key, the value and 8.
+//!
+//! - `--store` names the view store: `map`, the view kept in a map in
+//!   memory and in files under `--dir`/view ([`FileViewStore`]), or `mem`,
+//!   the view in memory alone ([`MemViewStore`]). A folder that holds a view
+//!   already is refused, since the view would be taken up where it ended.
+//! - `--order`: keys at random, or in order.
+//! - `--entries`: the records in the log; or `--gib`, as many as that many
+//!   GiB of log holds.
+//! - `--keys`: how many keys the records are spread over; by default each
+//!   record has a key of its own. With fewer keys than records, later
+//!   records put keys again, and the view holds one entry for each key.
+//! - `--from`: the position the view starts at, empty; the records after it
+//!   are fed.
+//! - `--log memory`: each record is made as the follower reads it, so the
+//!   figures are the follower's and the store's alone. `--log disk`: the
+//!   log under `--dir`/log, written in batches of 1,024 records, as many as
+//!   the follower reads at a step; or the one there, if it was written for
+//!   the same keys, extended where it is shorter. Reading it is then part
+//!   of the figures: they are the rate at which a view is fed from a log.
+//! - `--sync`, `--direct-io` and `--uring`: how the files under `--dir` are
+//!   written.
+//!
+//! What it measures, in this order:
+//!
+//! - take-in: records fed a second, from the start to the end and over the
+//!   last tenth; and the time of each step of the follower (a read of up to
+//!   1,024 records, their projection and one commit) and of each commit,
+//!   the time the store holds the follower's thread;
+//! - resident memory an entry, what the process grew by while the view was
+//!   fed, divided by the entries (Linux only);
+//! - lookups of keys the view holds and of keys it lacks, spread among them,
+//!   each timed on its own, so each time includes about one read of the
+//!   clock, which is given;
+//! - a scan of the view from its first key, of `--scan` entries;
+//! - the time to open the view again from its files (the map view only);
+//! - the rate at which the same log gives the same records, parsed, with
+//!   no view: what take-in cannot pass.
+//!
+//! The run ends with one line, `view name=value ...`, for scripts.
+
+use std::fs;
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use zr_base::Histogram;
+use zr_core::record::{RecordView, RecordWriter};
+use zr_core::{
+    App, ApplyCtx, CodecError, DecideCtx, Log, LogError, LogReader, Lsn, PartitionId, Projection,
+    QueryCtx, Records, StoreError, Timestamp, ViewBatch, ViewReader, ViewStore,
+};
+use zr_engine::{Follower, SharedView, ViewFollower, view_get, view_scan};
+use zr_io::{Dir, StdDir, StdOptions, SyncMode};
+use zr_runtime::{DirStorage, Storage};
+use zr_store::{FileViewStore, MemViewStore, ViewConfig};
+
+use crate::Args;
+
+/// The options of the load.
+const KNOWN: &[&str] = &[
+    "store",
+    "order",
+    "entries",
+    "gib",
+    "keys",
+    "from",
+    "log",
+    "dir",
+    "sync",
+    "direct-io",
+    "uring",
+    "lookups",
+    "scan",
+];
+
+/// The bytes of a record's key.
+const KEY: usize = 32;
+/// The bytes of a record's reply.
+const REPLY: usize = 44;
+/// The bytes of a record's fact, the value the view keeps.
+const VALUE: usize = 200;
+/// What the map view counts for an entry: its key, its value and 8.
+const ENTRY: u64 = 8 + KEY as u64 + VALUE as u64;
+/// The records of a batch of the log on disk: as many as the follower reads
+/// at a step, so that each step reads whole batches.
+const LOG_BATCH: u64 = 1024;
+/// Marks a key the view lacks. A key at random takes its first bytes from
+/// its index with this bit set, which no index of a key it holds has.
+const ABSENT: u64 = 1 << 63;
+
+/// Runs the load and ends the process when the first word of `args` is
+/// `view`; otherwise returns at once. The benchmark's `main` names the load
+/// with this one call.
+pub fn run_if_asked(args: &Args) {
+    if args.words.first().is_some_and(|what| what == "view") {
+        run(args);
+        let _ = std::io::stdout().flush();
+        std::process::exit(0);
+    }
+}
+
+/// Runs the load with `args`, which begin with the word `view`.
+pub fn run(args: &Args) {
+    assert!(
+        args.words.len() == 1,
+        "zr-bench view takes no words after it: {:?}",
+        &args.words[1..]
+    );
+    let options = ViewOptions::from_args(args);
+    let figures = measure(&options);
+    print(&options, &figures);
+}
+
+/// Which view store is fed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreKind {
+    /// [`FileViewStore`]: a map in memory, kept in files.
+    Map,
+    /// [`MemViewStore`]: in memory alone.
+    Mem,
+}
+
+impl StoreKind {
+    fn name(self) -> &'static str {
+        match self {
+            StoreKind::Map => "map",
+            StoreKind::Mem => "mem",
+        }
+    }
+
+    /// Whether the store keeps files under `--dir`.
+    fn keeps_files(self) -> bool {
+        match self {
+            StoreKind::Map => true,
+            StoreKind::Mem => false,
+        }
+    }
+}
+
+/// The order of the records' keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Order {
+    Random,
+    Ordered,
+}
+
+impl Order {
+    fn name(self) -> &'static str {
+        match self {
+            Order::Random => "random",
+            Order::Ordered => "ordered",
+        }
+    }
+}
+
+/// What the records of the log hold. Each is made from its position alone,
+/// so a log made as it is read and a log on disk hold the same records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    order: Order,
+    /// The keys the records are spread over; none for a key each.
+    keys: Option<u64>,
+}
+
+impl Shape {
+    /// The index of the key of the record at `lsn`.
+    fn index(self, lsn: u64) -> u64 {
+        let i = lsn - 1;
+        match self.keys {
+            Some(keys) => i % keys,
+            None => i,
+        }
+    }
+
+    /// The key of index `index`, or a key the log never has, placed among
+    /// its keys, when `absent`. A key at random takes each eight bytes from
+    /// a mix of its index, so no two share their first eight; a key in
+    /// order is its index, big-endian, then zeros. The last byte of a key
+    /// the log has is zero and of one it lacks is one.
+    fn key(self, index: u64, absent: bool) -> [u8; KEY] {
+        let mut key = [0; KEY];
+        match self.order {
+            Order::Random => {
+                let mut x = if absent { index | ABSENT } else { index };
+                for bytes in key.as_chunks_mut::<8>().0 {
+                    x = mix(x);
+                    *bytes = x.to_be_bytes();
+                }
+            }
+            Order::Ordered => key[..8].copy_from_slice(&index.to_be_bytes()),
+        }
+        key[KEY - 1] = u8::from(absent);
+        key
+    }
+
+    /// Appends the record at `lsn` to `out`.
+    fn record(self, lsn: u64, out: &mut Vec<u8>) {
+        let key = self.key(self.index(lsn), false);
+        let mut record = RecordWriter::begin(out, Timestamp(lsn), None, None, &key, &[0; REPLY]);
+        record.fact(|out| {
+            out.extend_from_slice(&lsn.to_le_bytes());
+            out.resize(out.len() + VALUE - 8, 0x5a);
+        });
+        record.finish();
+    }
+
+    /// The bytes of a record as the log frames it.
+    fn record_bytes(self) -> u64 {
+        let mut one = Vec::new();
+        self.record(1, &mut one);
+        one.len() as u64 + 4
+    }
+
+    /// The keys of the log's first `records` records.
+    fn distinct(self, records: u64) -> u64 {
+        self.keys.map_or(records, |keys| keys.min(records))
+    }
+
+    /// How a log on disk says what it was written for.
+    fn describe(self) -> String {
+        match self.keys {
+            Some(keys) => format!("keys {}, {keys} of them", self.order.name()),
+            None => format!("keys {}, one for each record", self.order.name()),
+        }
+    }
+}
+
+/// The splitmix64 mix: a one-to-one map of 64 bits that spreads them well.
+fn mix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Numbers that look random, the same at each run.
+struct Draw(u64);
+
+impl Draw {
+    /// A number below `n`, which is above 0.
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_add(1);
+        ((u128::from(mix(self.0)) * u128::from(n)) >> 64) as u64
+    }
+}
+
+/// The options of a run.
+struct ViewOptions {
+    store: StoreKind,
+    shape: Shape,
+    /// The records of the log, the first at position 1.
+    records: u64,
+    /// The position the view starts at.
+    from: u64,
+    disk_log: bool,
+    dir: Option<PathBuf>,
+    io: StdOptions,
+    lookups: u64,
+    scan: u64,
+}
+
+impl ViewOptions {
+    /// Reads the options, refusing any line that would measure something
+    /// other than it seems to ask for.
+    fn from_args(args: &Args) -> ViewOptions {
+        args.only(KNOWN);
+        let store = match args.get("store").unwrap_or("map") {
+            "map" => StoreKind::Map,
+            "mem" => StoreKind::Mem,
+            other => panic!("--store {other}: map or mem"),
+        };
+        let order = match args.get("order").unwrap_or("random") {
+            "random" => Order::Random,
+            "ordered" => Order::Ordered,
+            other => panic!("--order {other}: random or ordered"),
+        };
+        let disk_log = match args.get("log").unwrap_or("memory") {
+            "memory" => false,
+            "disk" => true,
+            other => panic!("--log {other}: memory or disk"),
+        };
+        let keys = args.get("keys").map(|_| args.num("keys", 0u64));
+        assert!(keys != Some(0), "--keys 0: at least 1");
+        let shape = Shape { order, keys };
+        let records = match (args.get("entries"), args.get("gib")) {
+            (Some(_), Some(_)) => {
+                panic!("--entries and --gib: give one, the records or the size of the log")
+            }
+            (None, Some(_)) => {
+                let gib: f64 = args.num("gib", 0.0);
+                assert!(gib > 0.0 && gib.is_finite(), "--gib {gib}: more than 0");
+                (gib * (1u64 << 30) as f64 / shape.record_bytes() as f64) as u64
+            }
+            _ => args.num("entries", 1_000_000u64),
+        };
+        assert!(records > 0, "--entries 0: at least 1");
+        let from = args.num("from", 0u64);
+        assert!(
+            from < records,
+            "--from {from}: from 0 to {}, below the records of the log",
+            records - 1
+        );
+        let dir = args.get("dir").map(PathBuf::from);
+        if dir.is_none() {
+            assert!(
+                !store.keeps_files(),
+                "--store {} needs --dir, where the view keeps its files",
+                store.name()
+            );
+            assert!(!disk_log, "--log disk needs --dir, where the log is kept");
+        }
+        let io = StdOptions {
+            sync: match args.get("sync").unwrap_or("full") {
+                "full" => SyncMode::Full,
+                "os" => SyncMode::Os,
+                other => panic!("--sync {other}: full or os"),
+            },
+            uring: args.switch("uring", true),
+            direct_io: args.switch("direct-io", false),
+            ..StdOptions::default()
+        };
+        ViewOptions {
+            store,
+            shape,
+            records,
+            from,
+            disk_log,
+            dir,
+            io,
+            lookups: args.num("lookups", 100_000u64),
+            scan: args.num("scan", 1_000_000u64),
+        }
+    }
+
+    /// Whether anything of the run is written to disk.
+    fn on_disk(&self) -> bool {
+        self.disk_log || self.store.keeps_files()
+    }
+
+    /// The folder under `--dir` named `name`.
+    fn under(&self, name: &str) -> PathBuf {
+        self.dir.as_ref().expect("--dir was checked for").join(name)
+    }
+}
+
+/// An application whose facts are bytes, for the follower to decode.
+struct Feed;
+
+impl App for Feed {
+    type Command = ();
+    type Query = ();
+    type Fact = Vec<u8>;
+    type Reply = ();
+    type Answer = ();
+    type Rejection = ();
+    type State = ();
+
+    fn init(&self, _partition: PartitionId) {}
+
+    fn decide(
+        &self,
+        _state: &(),
+        _command: &(),
+        _ctx: &DecideCtx<'_>,
+        _facts: &mut Vec<Vec<u8>>,
+    ) -> Result<(), ()> {
+        Ok(())
+    }
+
+    fn apply(&self, _state: &mut (), _fact: &Vec<u8>, _ctx: &mut ApplyCtx<'_>) {}
+
+    fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
+
+    fn encode_fact(&self, fact: &Vec<u8>, out: &mut Vec<u8>) {
+        out.extend_from_slice(fact);
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
+        Ok(bytes.to_vec())
+    }
+
+    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+
+    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
+        Ok(())
+    }
+}
+
+/// Puts each fact under its record's key: the view holds the latest fact
+/// of each key.
+struct Latest;
+
+impl Projection<Feed> for Latest {
+    fn name(&self) -> &str {
+        "latest"
+    }
+
+    fn project(
+        &mut self,
+        _lsn: Lsn,
+        _at: Timestamp,
+        key: &[u8],
+        fact: &Vec<u8>,
+        out: &mut ViewBatch,
+    ) {
+        out.put(key, fact.as_slice());
+    }
+}
+
+/// A log whose records are made as they are read, from their positions.
+struct MadeLog {
+    shape: Shape,
+    last: u64,
+    record: Vec<u8>,
+}
+
+impl LogReader for MadeLog {
+    fn last(&self) -> Lsn {
+        Lsn(self.last)
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        let mut at = Lsn(from.0.max(1));
+        let mut left = max;
+        while left > 0 && at.0 <= self.last {
+            self.record.clear();
+            self.shape.record(at.0, &mut self.record);
+            visit(at, &self.record)?;
+            at = at.next();
+            left -= 1;
+        }
+        Ok(at)
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+}
+
+/// A reader of a log that ends at `last`, however far the log goes on, so
+/// that one log on disk serves runs of any length up to its own.
+struct Upto {
+    inner: Box<dyn LogReader>,
+    last: u64,
+}
+
+impl LogReader for Upto {
+    fn last(&self) -> Lsn {
+        Lsn(self.inner.last().0.min(self.last))
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        if from.0 > self.last {
+            return Ok(from);
+        }
+        let room = usize::try_from(self.last - from.0 + 1).unwrap_or(usize::MAX);
+        self.inner.read(from, max.min(room), visit)
+    }
+
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
+        self.inner.release_before(lsn)
+    }
+}
+
+/// A view store that times its commits, and passes on everything else,
+/// its reader too, so that reads go where they would without it.
+struct Timed {
+    inner: Box<dyn ViewStore>,
+    commits: Arc<Mutex<Histogram>>,
+}
+
+impl ViewStore for Timed {
+    fn checkpoint(&self) -> Lsn {
+        self.inner.checkpoint()
+    }
+
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        let start = Instant::now();
+        let done = self.inner.commit(batch, checkpoint);
+        let took = nanos(start.elapsed());
+        self.commits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(took);
+        done
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        self.inner.scan(prefix, visit)
+    }
+
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        self.inner.reader()
+    }
+}
+
+/// Opens the view store named `kind`, in `dir` where it keeps files.
+fn open_store(kind: StoreKind, dir: Option<&Arc<dyn Dir>>) -> Box<dyn ViewStore> {
+    match kind {
+        StoreKind::Map => {
+            let dir = dir.expect("the map view keeps files").clone();
+            let store = FileViewStore::open(dir, ViewConfig::default())
+                .unwrap_or_else(|e| panic!("the map view did not open: {e}"));
+            Box::new(store)
+        }
+        StoreKind::Mem => Box::new(MemViewStore::new()),
+    }
+}
+
+/// Whether `path` is a folder with anything in it.
+fn holds_anything(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// The bytes of the files under `path`.
+fn bytes_under(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => bytes_under(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// The log on disk, and how it came to hold the records.
+struct DiskLog {
+    log: Box<dyn Log>,
+    /// `written`, `extended` or `found`.
+    made: &'static str,
+    /// The records this run wrote, and the time it took.
+    wrote: u64,
+    write_time: Duration,
+    /// The bytes of the log's files.
+    disk_bytes: u64,
+}
+
+/// Opens the log under `--dir`/log, and writes the records it lacks of the
+/// first `options.records`. A log written for other keys is refused.
+fn disk_log(options: &ViewOptions) -> DiskLog {
+    let shape = options.shape;
+    let asked = shape.describe();
+    let mark = options.under("log-written-for");
+    let path = options.under("log");
+    match fs::read_to_string(&mark) {
+        Ok(found) => assert!(
+            found.trim() == asked,
+            "{}: the log there was written for {}; this run asks for {asked}",
+            path.display(),
+            found.trim()
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            assert!(
+                !holds_anything(&path),
+                "{}: holds a log this load did not write",
+                path.display()
+            );
+            fs::create_dir_all(&path)
+                .and_then(|()| fs::write(&mark, format!("{asked}\n")))
+                .unwrap_or_else(|e| panic!("{}: {e}", mark.display()));
+        }
+        Err(e) => panic!("{}: {e}", mark.display()),
+    }
+    let mut storage = DirStorage::open_with(&path, options.io)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut log = storage
+        .log(0)
+        .unwrap_or_else(|e| panic!("{}: the log did not open: {e}", path.display()));
+    let have = log.last().0;
+    if have > 0 {
+        let mut expected = Vec::new();
+        shape.record(have, &mut expected);
+        let mut same = false;
+        log.reader()
+            .and_then(|mut reader| {
+                reader.read(Lsn(have), 1, &mut |_, payload| {
+                    same = payload == expected.as_slice();
+                    Ok(())
+                })
+            })
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(
+            same,
+            "{}: its last record is not the one this load writes for {asked}",
+            path.display()
+        );
+    }
+    let made = if have == 0 {
+        "written"
+    } else if have < options.records {
+        "extended"
+    } else {
+        "found"
+    };
+    let start = Instant::now();
+    let mut batch = Records::new();
+    let mut at = have + 1;
+    while at <= options.records {
+        // Batches end at whole multiples of 1,024, even after a log that
+        // ended elsewhere.
+        let end = (at.div_ceil(LOG_BATCH) * LOG_BATCH).min(options.records);
+        batch.clear();
+        for lsn in at..=end {
+            batch.push_with(|out| shape.record(lsn, out));
+        }
+        append(log.as_mut(), &batch).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        at = end + 1;
+    }
+    let write_time = start.elapsed();
+    DiskLog {
+        log,
+        made,
+        wrote: options.records.saturating_sub(have),
+        write_time,
+        disk_bytes: bytes_under(&path),
+    }
+}
+
+/// Appends `records` and waits until they are durable.
+fn append(log: &mut dyn Log, records: &Records) -> Result<(), LogError> {
+    log.begin_append(records)?;
+    loop {
+        if let Some(done) = log.poll_append() {
+            return done.map(|_| ());
+        }
+        log.wait_append(Duration::from_millis(10));
+    }
+}
+
+/// The process's resident memory, in bytes, where the system says it.
+fn resident() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let kb = status.lines().find_map(|line| {
+        let rest = line.strip_prefix("VmRSS:")?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })?;
+    Some(kb * 1024)
+}
+
+/// What a read of the clock costs, in nanoseconds.
+fn clock_cost() -> f64 {
+    const READS: u32 = 100_000;
+    let start = Instant::now();
+    let mut last = start;
+    for _ in 0..READS {
+        last = std::hint::black_box(Instant::now());
+    }
+    (last - start).as_nanos() as f64 / f64::from(READS)
+}
+
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Records a second over `time`.
+fn rate(records: u64, time: Duration) -> f64 {
+    records as f64 / time.as_secs_f64().max(1e-9)
+}
+
+/// What a run measured.
+struct Figures {
+    record_bytes: u64,
+    log_made: &'static str,
+    log_disk_bytes: Option<u64>,
+    log_wrote: u64,
+    log_write_time: Duration,
+    take_in: Duration,
+    /// The records of the last tenth, from the start of the step that
+    /// passed nine tenths, and their time.
+    last_tenth: (u64, Duration),
+    steps: Histogram,
+    commits: Histogram,
+    resident: Option<f64>,
+    hits: Histogram,
+    misses: Histogram,
+    clock_ns: f64,
+    scanned: u64,
+    scan_time: Duration,
+    entries: u64,
+    open: Option<Duration>,
+    source: Duration,
+}
+
+/// Feeds the view and measures it.
+fn measure(options: &ViewOptions) -> Figures {
+    let shape = options.shape;
+    let records = options.records;
+    let from = options.from;
+    let fed = records - from;
+
+    // Refuse a view folder that holds a view before anything is written.
+    let view_path = options.store.keeps_files().then(|| options.under("view"));
+    if let Some(path) = &view_path {
+        assert!(
+            !holds_anything(path),
+            "{}: holds a view already; remove it, or name another --dir",
+            path.display()
+        );
+    }
+
+    // The log.
+    let mut disk = options.disk_log.then(|| disk_log(options));
+    let reader = |disk: &Option<DiskLog>| -> Box<dyn LogReader> {
+        match disk {
+            Some(disk) => {
+                let inner = disk
+                    .log
+                    .reader()
+                    .unwrap_or_else(|e| panic!("the log gave no reader: {e}"));
+                Box::new(Upto {
+                    inner,
+                    last: records,
+                })
+            }
+            None => Box::new(MadeLog {
+                shape,
+                last: records,
+                record: Vec::new(),
+            }),
+        }
+    };
+
+    // The view, empty at `from`.
+    let before = resident();
+    let view_dir: Option<Arc<dyn Dir>> = view_path.as_ref().map(|path| {
+        let dir: Arc<dyn Dir> =
+            StdDir::open(path, options.io).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        dir
+    });
+    let mut store = open_store(options.store, view_dir.as_ref());
+    if from > 0 {
+        store
+            .commit(&ViewBatch::new(), Lsn(from))
+            .unwrap_or_else(|e| panic!("the view did not start at {from}: {e}"));
+    }
+    let commits = Arc::new(Mutex::new(Histogram::new()));
+    let view = SharedView::new(Box::new(Timed {
+        inner: store,
+        commits: commits.clone(),
+    }));
+    let mut follower = ViewFollower::new(
+        Arc::new(Feed),
+        Box::new(Latest),
+        view.clone(),
+        reader(&disk),
+    );
+
+    // Take-in.
+    let tenth = from + (fed * 9).div_ceil(10);
+    let mut steps = Histogram::new();
+    let mut last_tenth = None;
+    let start = Instant::now();
+    let mut end = start;
+    loop {
+        let began = Instant::now();
+        let at = follower.settled().0;
+        let more = follower
+            .step()
+            .unwrap_or_else(|e| panic!("the follower failed: {e}"));
+        if !more {
+            break;
+        }
+        end = Instant::now();
+        steps.record(nanos(end - began));
+        if last_tenth.is_none() && follower.settled().0 >= tenth {
+            last_tenth = Some((began, at));
+        }
+    }
+    assert_eq!(
+        follower.settled(),
+        Lsn(records),
+        "the follower stopped short of the end of the log"
+    );
+    let take_in = end - start;
+    let (tenth_start, tenth_at) = last_tenth.unwrap_or((start, from));
+    let last_tenth = (records - tenth_at, end - tenth_start);
+    let after = resident();
+    let commits = std::mem::take(&mut *commits.lock().unwrap_or_else(PoisonError::into_inner));
+
+    // Lookups, of keys the view holds and of keys it lacks, in turn.
+    let clock_ns = clock_cost();
+    let mut draw = Draw(0x5eed);
+    let held: Vec<[u8; KEY]> = (0..options.lookups)
+        .map(|_| shape.key(shape.index(from + 1 + draw.below(fed)), false))
+        .collect();
+    let lacked: Vec<[u8; KEY]> = (0..options.lookups)
+        .map(|_| shape.key(draw.below(shape.distinct(records)), true))
+        .collect();
+    let mut hits = Histogram::new();
+    let mut misses = Histogram::new();
+    for (held, lacked) in held.iter().zip(&lacked) {
+        let start = Instant::now();
+        let found = view_get(&view, held);
+        hits.record(nanos(start.elapsed()));
+        let found = found.unwrap_or_else(|e| panic!("a lookup failed: {e}"));
+        assert!(found.is_some(), "a key the view holds was not found");
+        let start = Instant::now();
+        let found = view_get(&view, lacked);
+        misses.record(nanos(start.elapsed()));
+        let found = found.unwrap_or_else(|e| panic!("a lookup failed: {e}"));
+        assert!(found.is_none(), "a key the view lacks was found");
+    }
+
+    // A scan from the first key.
+    let mut scanned = 0u64;
+    let mut bytes = 0usize;
+    let start = Instant::now();
+    if options.scan > 0 {
+        view_scan(&view, b"", &mut |key, value| {
+            scanned += 1;
+            bytes += key.len() + value.len();
+            scanned < options.scan
+        })
+        .unwrap_or_else(|e| panic!("the scan failed: {e}"));
+    }
+    let scan_time = start.elapsed();
+    std::hint::black_box(bytes);
+
+    // The entries, counted with a scan of them all, untimed.
+    let mut entries = 0u64;
+    view_scan(&view, b"", &mut |_, _| {
+        entries += 1;
+        true
+    })
+    .unwrap_or_else(|e| panic!("the count failed: {e}"));
+    let distinct = match shape.keys {
+        Some(keys) => fed.min(keys),
+        None => fed,
+    };
+    assert_eq!(
+        entries, distinct,
+        "the view holds {entries} entries where {distinct} keys were fed"
+    );
+
+    // The view opened again from its files.
+    drop(follower);
+    drop(view);
+    let open = view_dir.map(|dir| {
+        let start = Instant::now();
+        let store = open_store(options.store, Some(&dir));
+        let took = start.elapsed();
+        assert_eq!(
+            store.checkpoint(),
+            Lsn(records),
+            "the view opened at another position than it was fed to"
+        );
+        took
+    });
+
+    // The log alone.
+    let mut source = reader(&disk);
+    let mut at = Lsn(from + 1);
+    let mut facts = 0usize;
+    let start = Instant::now();
+    loop {
+        let next = source
+            .read(at, LOG_BATCH as usize, &mut |lsn, payload| {
+                let record = RecordView::parse(payload).map_err(|e| LogError::Corrupt {
+                    lsn,
+                    detail: e.to_string(),
+                })?;
+                facts += record.facts().map(<[u8]>::len).sum::<usize>();
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("the log could not be read: {e}"));
+        if next == at {
+            break;
+        }
+        at = next;
+    }
+    let source_time = start.elapsed();
+    assert_eq!(at, Lsn(records + 1), "the log ended short");
+    std::hint::black_box(facts);
+    drop(source);
+
+    let (log_made, log_disk_bytes, log_wrote, log_write_time) = match &mut disk {
+        Some(disk) => {
+            disk.log
+                .close()
+                .unwrap_or_else(|e| panic!("the log did not close: {e}"));
+            (
+                disk.made,
+                Some(disk.disk_bytes),
+                disk.wrote,
+                disk.write_time,
+            )
+        }
+        None => ("made", None, 0, Duration::ZERO),
+    };
+    Figures {
+        record_bytes: shape.record_bytes(),
+        log_made,
+        log_disk_bytes,
+        log_wrote,
+        log_write_time,
+        take_in,
+        last_tenth,
+        steps,
+        commits,
+        resident: before
+            .zip(after)
+            .map(|(before, after)| (after as f64 - before as f64) / entries.max(1) as f64),
+        hits,
+        misses,
+        clock_ns,
+        scanned,
+        scan_time,
+        entries,
+        open,
+        source: source_time,
+    }
+}
+
+fn micros(nanos: u64) -> f64 {
+    nanos as f64 / 1000.0
+}
+
+/// Prints the figures for a reader, then on one line for scripts.
+fn print(options: &ViewOptions, f: &Figures) {
+    let records = options.records;
+    let fed = records - options.from;
+    let shape = options.shape;
+    let sync = if options.on_disk() {
+        match options.io.sync {
+            SyncMode::Full => "full",
+            SyncMode::Os => "os",
+        }
+    } else {
+        "none"
+    };
+    let direct = if options.io.direct_io { "on" } else { "off" };
+    let log = if options.disk_log { "disk" } else { "memory" };
+    println!(
+        "the {} view: {} records of {} B in a log in {log} ({}), {}; fed from {} on; files: {}",
+        options.store.name(),
+        records,
+        f.record_bytes,
+        f.log_made,
+        shape.describe(),
+        options.from,
+        match &options.dir {
+            Some(dir) if options.on_disk() =>
+                format!("{}, sync {sync}, direct I/O {direct}", dir.display()),
+            _ => "none".to_string(),
+        }
+    );
+    if options.disk_log {
+        println!(
+            "log: wrote {} records in {:.2} s; {} B on disk",
+            f.log_wrote,
+            f.log_write_time.as_secs_f64(),
+            f.log_disk_bytes.unwrap_or(0)
+        );
+    }
+    println!(
+        "take-in: {fed} records in {:.3} s, {:.0} a second; the last tenth {:.0} a second",
+        f.take_in.as_secs_f64(),
+        rate(fed, f.take_in),
+        rate(f.last_tenth.0, f.last_tenth.1)
+    );
+    println!(
+        "steps: {}, each up to 1,024 records: p50 {:.1} us, p99 {:.1} us, max {:.1} us",
+        f.steps.count(),
+        micros(f.steps.quantile(0.5)),
+        micros(f.steps.quantile(0.99)),
+        micros(f.steps.max())
+    );
+    println!(
+        "commits: {}: p50 {:.1} us, p99 {:.1} us, max {:.1} us",
+        f.commits.count(),
+        micros(f.commits.quantile(0.5)),
+        micros(f.commits.quantile(0.99)),
+        micros(f.commits.max())
+    );
+    println!(
+        "lookups: {} of keys held, p50 {} ns, p99 {} ns; {} of keys lacked, p50 {} ns, p99 {} ns; a read of the clock {:.0} ns",
+        f.hits.count(),
+        f.hits.quantile(0.5),
+        f.hits.quantile(0.99),
+        f.misses.count(),
+        f.misses.quantile(0.5),
+        f.misses.quantile(0.99),
+        f.clock_ns
+    );
+    println!(
+        "scan: {} entries in {:.3} s, {:.0} a second",
+        f.scanned,
+        f.scan_time.as_secs_f64(),
+        rate(f.scanned, f.scan_time)
+    );
+    println!(
+        "the view holds {} entries of {ENTRY} B; resident memory {} an entry; open {}",
+        f.entries,
+        f.resident
+            .map_or("not known here".to_string(), |b| format!("{b:.0} B")),
+        f.open
+            .map_or("none, kept in memory alone".to_string(), |t| format!(
+                "{:.3} s",
+                t.as_secs_f64()
+            ))
+    );
+    println!(
+        "the log alone: {fed} records in {:.3} s, {:.0} a second",
+        f.source.as_secs_f64(),
+        rate(fed, f.source)
+    );
+    let fields: Vec<(&str, String)> = vec![
+        ("store", options.store.name().to_string()),
+        ("order", shape.order.name().to_string()),
+        ("log", log.to_string()),
+        ("sync", sync.to_string()),
+        ("direct_io", direct.to_string()),
+        ("records", records.to_string()),
+        ("from", options.from.to_string()),
+        ("keys", shape.distinct(records).to_string()),
+        ("view_entries", f.entries.to_string()),
+        ("entry_bytes", ENTRY.to_string()),
+        ("record_bytes", f.record_bytes.to_string()),
+        ("log_bytes", (records * f.record_bytes).to_string()),
+        (
+            "log_disk_bytes",
+            f.log_disk_bytes
+                .map_or("none".to_string(), |b| b.to_string()),
+        ),
+        ("log_made", f.log_made.to_string()),
+        ("take_in_s", format!("{:.6}", f.take_in.as_secs_f64())),
+        ("take_in_per_s", format!("{:.0}", rate(fed, f.take_in))),
+        (
+            "last_tenth_per_s",
+            format!("{:.0}", rate(f.last_tenth.0, f.last_tenth.1)),
+        ),
+        ("steps", f.steps.count().to_string()),
+        (
+            "step_p50_us",
+            format!("{:.1}", micros(f.steps.quantile(0.5))),
+        ),
+        (
+            "step_p99_us",
+            format!("{:.1}", micros(f.steps.quantile(0.99))),
+        ),
+        ("step_max_us", format!("{:.1}", micros(f.steps.max()))),
+        ("commits", f.commits.count().to_string()),
+        (
+            "commit_p50_us",
+            format!("{:.1}", micros(f.commits.quantile(0.5))),
+        ),
+        (
+            "commit_p99_us",
+            format!("{:.1}", micros(f.commits.quantile(0.99))),
+        ),
+        ("commit_max_us", format!("{:.1}", micros(f.commits.max()))),
+        ("lookups", f.hits.count().to_string()),
+        ("get_p50_ns", f.hits.quantile(0.5).to_string()),
+        ("get_p99_ns", f.hits.quantile(0.99).to_string()),
+        ("miss_p50_ns", f.misses.quantile(0.5).to_string()),
+        ("miss_p99_ns", f.misses.quantile(0.99).to_string()),
+        ("clock_ns", format!("{:.0}", f.clock_ns)),
+        ("scanned", f.scanned.to_string()),
+        ("scan_s", format!("{:.6}", f.scan_time.as_secs_f64())),
+        ("scan_per_s", format!("{:.0}", rate(f.scanned, f.scan_time))),
+        (
+            "open_s",
+            f.open
+                .map_or("none".to_string(), |t| format!("{:.6}", t.as_secs_f64())),
+        ),
+        (
+            "rss_bytes_per_entry",
+            f.resident.map_or("none".to_string(), |b| format!("{b:.0}")),
+        ),
+        ("source_per_s", format!("{:.0}", rate(fed, f.source))),
+    ];
+    let line: Vec<String> = fields
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    println!("view {}", line.join(" "));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_is_300_bytes_and_its_entry_240() {
+        for order in [Order::Random, Order::Ordered] {
+            let shape = Shape { order, keys: None };
+            assert_eq!(shape.record_bytes(), 300);
+            let mut record = Vec::new();
+            shape.record(7, &mut record);
+            let view = RecordView::parse(&record).expect("a record");
+            assert_eq!(view.key, shape.key(6, false));
+            let facts: Vec<&[u8]> = view.facts().collect();
+            assert_eq!(facts.len(), 1);
+            assert_eq!(facts[0].len(), VALUE);
+            assert_eq!(ENTRY, 240);
+        }
+    }
+
+    #[test]
+    fn keys_lacked_fall_among_the_keys_held_and_are_never_one_of_them() {
+        for order in [Order::Random, Order::Ordered] {
+            let shape = Shape {
+                order,
+                keys: Some(1000),
+            };
+            let held: std::collections::BTreeSet<[u8; KEY]> =
+                (0..1000).map(|i| shape.key(i, false)).collect();
+            assert_eq!(held.len(), 1000);
+            let mut below_first = 0;
+            let mut past_last = 0;
+            for i in 0..1000 {
+                let lacked = shape.key(i, true);
+                assert!(!held.contains(&lacked));
+                below_first += usize::from(&lacked < held.first().expect("held"));
+                past_last += usize::from(&lacked > held.last().expect("held"));
+            }
+            // Spread among them, not all at one end of the view.
+            assert!(below_first + past_last < 20, "{order:?}");
+            // The record at a position past the keys puts a key again.
+            assert_eq!(shape.index(1001), 0);
+        }
+    }
+
+    #[test]
+    fn a_log_made_as_it_is_read_ends_where_it_was_told_and_reads_from_any_position() {
+        let shape = Shape {
+            order: Order::Random,
+            keys: None,
+        };
+        let mut log = MadeLog {
+            shape,
+            last: 2500,
+            record: Vec::new(),
+        };
+        let mut seen = Vec::new();
+        let next = log
+            .read(Lsn(2000), 1024, &mut |lsn, _| {
+                seen.push(lsn.0);
+                Ok(())
+            })
+            .expect("read");
+        assert_eq!(next, Lsn(2501));
+        assert_eq!(seen.len(), 501);
+        let mut upto = Upto {
+            inner: Box::new(log),
+            last: 2100,
+        };
+        assert_eq!(upto.last(), Lsn(2100));
+        let next = upto
+            .read(Lsn(2050), 1024, &mut |_, _| Ok(()))
+            .expect("read");
+        assert_eq!(next, Lsn(2101));
+        let next = upto
+            .read(Lsn(2101), 1024, &mut |_, _| Ok(()))
+            .expect("read");
+        assert_eq!(next, Lsn(2101));
+    }
+}
