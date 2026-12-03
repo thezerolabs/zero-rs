@@ -411,7 +411,7 @@ fn a_timer_whose_bare_record_meets_a_full_batch_keeps_its_key_and_leads_the_next
     assert_eq!(again.next_timer(), Some(Timestamp(200)));
 }
 
-/// The review's numbers: a log that takes 1,024 bytes at once, two due
+/// A log that takes 1,024 bytes at once, two due
 /// timers whose bare records are 729 bytes, and a command of 433 bytes
 /// offered before every tick, with no append in flight when the timers fall
 /// due. The first timer leads the batch begun after the command's, and the
