@@ -1327,6 +1327,16 @@ fn preferred_leaders_at_4096_partitions_and_64_nodes_stays_within_its_stated_wor
     let skewed_time = started.elapsed();
     let bound = 3 * links + answer.searches() * links;
     assert!(answer.searches() > 0);
+    // Each of at most two runs of passes 1 to 3 searches once for each
+    // partition at most; the floor pass once for each raise, at most P', and
+    // once for each node it leaves short.
+    let live = 4_096;
+    let ceiling = 3 * live + answer.eligible().len() as u64;
+    assert!(
+        answer.searches() <= ceiling,
+        "{} searches, the ceiling {ceiling}",
+        answer.searches()
+    );
     assert!(
         answer.steps() <= bound,
         "{} steps, the bound {bound}",
@@ -1344,7 +1354,7 @@ fn preferred_leaders_at_4096_partitions_and_64_nodes_stays_within_its_stated_wor
 }
 
 #[test]
-fn a_merge_costs_one_compare_and_a_store() {
+fn a_merge_stores_once_for_each_entry_it_adopts() {
     let mut rng = Rng(8);
     let partitions = 4_096u32;
     let pool: Vec<Entry> = (0..20_000)
@@ -1375,6 +1385,9 @@ fn a_merge_costs_one_compare_and_a_store() {
         elapsed / pool.len() as u32
     );
     assert!(adopted >= partitions as usize / 2);
+    // Each entry taken is one store, and raises the version by one; an entry
+    // kept stores nothing.
+    assert_eq!(table.version(), adopted as u64);
 }
 
 // The planner.
@@ -1956,6 +1969,36 @@ fn an_own_answer_replaces_a_relayed_route_once_it_has_failed() {
     routes.failed(1, Some(1));
     routes.learn(&wrong, false);
     assert_eq!(routes.route(1).unwrap().leader(), Some(7));
+}
+
+#[test]
+fn a_wrong_entry_relayed_by_the_node_that_refuses_costs_one_failure() {
+    let mut routes = Routes::new(8, vec![]);
+    let wrong = entry(1, 0, 9, None, Some(7), &[7, 8, 9]);
+    let real = entry(1, 0, 5, Some(3), Some(1), &[1, 2, 3]);
+    routes.learn(&wrong, false);
+    // Node 7 holds no replica, refuses, and relays the same wrong entry from
+    // its own table.
+    assert_eq!(routes.refused(1, 7, Some(&wrong), false), None);
+    assert!(routes.route(1).unwrap().failed());
+    // The first own answer replaces it, though it ranks lower.
+    routes.learn(&real, true);
+    let route = routes.route(1).unwrap();
+    assert_eq!(route.leader(), Some(1));
+    assert!(route.own());
+}
+
+#[test]
+fn a_last_answer_that_fails_is_dropped_and_the_seeds_are_tried() {
+    let seeds = vec![addr(1, 7000), addr(2, 7000)];
+    let mut routes = Routes::new(8, seeds.clone());
+    let nine = addr(9, 7000);
+    routes.answered(3, None, &nine);
+    assert_eq!(routes.target(0), Target::Answered(&nine));
+    routes.failed(0, None);
+    assert_eq!(routes.target(0), Target::Seed(&seeds[0]));
+    routes.failed(0, None);
+    assert_eq!(routes.target(0), Target::Seed(&seeds[1]));
 }
 
 #[test]
