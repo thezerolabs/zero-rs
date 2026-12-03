@@ -968,6 +968,49 @@ fn stopping_tls_links_ends_a_setup_whose_bytes_come_one_at_a_time() {
     assert_eq!(lb.stats().refused, 0, "{:?}", lb.stats());
 }
 
+/// The first bytes of a TLS handshake from replica 0 to replica 1, as
+/// replica 0's links send them.
+fn client_hello(ours: &Authority) -> Vec<u8> {
+    let config = client(ours, Some(ours.issue(&[NAMES[0]])));
+    let name = ServerName::try_from(NAMES[1].to_string()).unwrap();
+    let mut conn = rustls::ClientConnection::new(config, name).unwrap();
+    let mut hello = Vec::new();
+    conn.write_tls(&mut hello).unwrap();
+    hello
+}
+
+#[test]
+fn a_connection_its_peer_gave_up_on_during_its_setup_is_not_counted_as_refused() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    // Replica 0 dials replica 1 before replica 1's links have started, as
+    // in a group whose replicas start one after another: the system takes
+    // the connection into the queue of replica 1's listener, where its
+    // handshake waits, and replica 0 gives up on it and closes it.
+    let mut early = TcpStream::connect(group.peers[1]).unwrap();
+    early.write_all(&client_hello(&ours)).unwrap();
+    drop(early);
+    // Then replica 1 starts, and takes that connection first, and replica
+    // 0 dials it again and is heard.
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    let (la, _ca) = group.node(0, ours.peer(0), LinkConfig::default());
+    until_heard(&la, &cb);
+    // The first connection has ended once replica 0's is the only one.
+    wait_for(|| {
+        let stats = lb.stats();
+        (stats.inbound, stats.inbound_unproven) == (1, 0)
+    });
+    // A connection that says nothing and is closed before its setup ends.
+    let quiet = TcpStream::connect(lb.local_addr()).unwrap();
+    wait_for(|| lb.stats().inbound_unproven == 1);
+    drop(quiet);
+    wait_for(|| lb.stats().inbound_unproven == 0);
+    // Neither was a setup the node refused.
+    let stats = lb.stats();
+    assert_eq!(stats.refused, 0, "{stats:?}");
+    assert_eq!(la.stats().connects, 1, "{:?}", la.stats());
+}
+
 #[test]
 fn a_newer_connection_that_proves_the_same_replica_replaces_the_older() {
     let ours = Authority::new("ours");
