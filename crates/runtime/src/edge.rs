@@ -1906,7 +1906,7 @@ mod tests {
     use zr_io::{Faults, SimClock, SimDisk};
     use zr_testkit::MemLog;
 
-    use super::{EdgeEvent, EdgePort, Origin, Places, default_share};
+    use super::{EdgeEvent, EdgePort, Origin, Places, TenantMark, default_share};
     use crate::{DirStorage, Runtime, RuntimeConfig, RuntimeError, Storage};
 
     /// Far longer than anything here takes when it works.
