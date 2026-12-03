@@ -258,18 +258,22 @@ impl LocalGroup {
         };
         for (me, listener) in listeners.into_iter().enumerate() {
             let me = me as u16;
+            let link_cfg = LinkConfig {
+                cluster_id: CLUSTER_ID,
+                ..LinkConfig::default()
+            };
             let links = match &proofs {
                 None => Kind::Plain(Arc::new(TcpLinks::new(
                     me,
                     listener,
                     peers.clone(),
-                    LinkConfig::default(),
+                    link_cfg,
                 )?)),
                 Some(proofs) => Kind::Tls(Arc::new(TlsLinks::new(
                     listener,
                     peers.clone(),
                     proofs.peer(me)?,
-                    LinkConfig::default(),
+                    link_cfg,
                 )?)),
             };
             let mut cfg = GroupConfig::new(CLUSTER_ID, me, REPLICAS as u16, crate::ROUTING_SEED);

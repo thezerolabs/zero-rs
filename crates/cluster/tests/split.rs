@@ -300,13 +300,7 @@ fn a_primary_takes_no_headers_for_its_run_that_do_not_lead_to_the_chain_hash_it_
             headers,
         };
         g.call(b, |r, now, out| {
-            let message = Message {
-                cluster_id: CLUSTER,
-                partition: 0,
-                from: peer as u16,
-                view,
-                body,
-            };
+            let message = Message::new(CLUSTER, 0, peer as u16, view, body);
             r.receive(now, message, out)
         });
     };

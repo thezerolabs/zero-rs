@@ -33,13 +33,7 @@ fn settled(seed: u64, tune: Tune) -> (Group, usize) {
 
 /// A StartViewChange for `view` from replica `from`.
 fn start_view_change(from: usize, view: u64) -> Message {
-    Message {
-        cluster_id: CLUSTER,
-        partition: 0,
-        from: from as u16,
-        view,
-        body: Body::StartViewChange,
-    }
+    Message::new(CLUSTER, 0, from as u16, view, Body::StartViewChange)
 }
 
 /// Gives replica `to` a StartViewChange for `view` from `from` at every

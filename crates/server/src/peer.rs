@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use bytes::Bytes;
-use zr_runtime::{Inbound, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks};
+use zr_runtime::{
+    Inbound, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLinks, Refusal, TcpLinks,
+};
 use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, ServerName, UnixTime};
 use zr_transport::rustls;
 use zr_transport::rustls::client::WebPkiServerVerifier;
@@ -27,7 +29,9 @@ use crate::error::ServerError;
 
 /// The application protocol both ends of a link agree on in the handshake,
 /// so that neither takes a connection meant for another service that uses
-/// the same certificates.
+/// the same certificates. It names the framing, which does not change: the
+/// version of the peer protocol a link speaks is agreed by the hellos that
+/// follow, as over plain TCP.
 const ALPN: &[u8] = b"zr-peer";
 
 /// How many of the links last closed for a certificate no longer trusted
@@ -616,8 +620,11 @@ impl fmt::Debug for PeerTls {
 /// closed unless that is the replica its certificate names. The dialler
 /// sends nothing until the other end has said so, since in TLS 1.3 a client
 /// finishes its handshake before the server has judged its certificate
-/// (D393). Then each message must name, as its sender, the replica its
-/// connection proved (D394). A message names the replica number of the
+/// (D393). Then the two nodes say their hellos, as over plain TCP, which
+/// agree the version of the peer protocol the link speaks; a hello must
+/// name the replica its certificate names, and the node's cluster. Then
+/// each message must name, as its sender, the replica its connection
+/// proved (D394). A message names the replica number of the
 /// node's `GroupConfig`, so a node's [`PeerTls`] must be given that same
 /// number, as in the example below, or its peers refuse all it sends.
 ///
@@ -663,7 +670,12 @@ impl fmt::Debug for PeerTls {
 /// // The group's authority, and this node's certificate, which names
 /// // "node-0.ledger.internal", and its key.
 /// let tls = PeerTls::from_pem_files(me, &names, "ca.pem", "node.pem", "node-key.pem")?;
-/// let links = TlsLinks::bind(peers, tls, LinkConfig::default())?;
+/// // The links say the group's cluster in their hellos.
+/// let cfg = LinkConfig {
+///     cluster_id: 7,
+///     ..LinkConfig::default()
+/// };
+/// let links = TlsLinks::bind(peers, tls, cfg)?;
 /// // The group's routing seed, kept with every node's configuration.
 /// let seed = seed_from_configuration();
 /// let mut group = GroupConfig::new(7, me, 3, seed);
@@ -724,6 +736,11 @@ impl TlsLinks {
     pub fn stats(&self) -> LinkStats {
         self.links.stats()
     }
+
+    /// The links refused at their hello, as [`TcpLinks::refusals`] says.
+    pub fn refusals(&self) -> Vec<Refusal> {
+        self.links.refusals()
+    }
 }
 
 impl PeerLinks for TlsLinks {
@@ -731,8 +748,12 @@ impl PeerLinks for TlsLinks {
         self.links.start(inbound)
     }
 
-    fn send(&self, to: u16, message: Bytes) -> bool {
-        self.links.send(to, message)
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        self.links.send(to, version, message)
+    }
+
+    fn versions(&self, into: &mut [u16]) {
+        self.links.versions(into);
     }
 
     fn stop(&self) {

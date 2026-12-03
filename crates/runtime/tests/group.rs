@@ -15,7 +15,7 @@ use zero_rs_runtime::{
     PeerLinks, QueryMode, ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, System, SystemEvent,
     SystemFeed, TcpLinks,
 };
-use zr_cluster::{Body, DecodeError, Message};
+use zr_cluster::{Body, DecodeError, Message, Versions};
 use zr_core::{
     App, ApplyCtx, CodecError, Committed, DecideCtx, IdemKey, Lsn, PartitionId, Partitioner,
     QueryCtx, RefusalCode, RoutingSeed, Sink, SinkError, StoreError, Timestamp,
@@ -55,8 +55,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 enum Node {
-    /// Not started yet: what is sent to it waits, up to a point.
-    Waiting(VecDeque<Bytes>),
+    /// Not started yet: what is sent to it waits, up to a point, with the
+    /// version it was encoded at.
+    Waiting(VecDeque<(u16, Bytes)>),
     Running(Arc<dyn Inbound>),
     Stopped,
 }
@@ -128,16 +129,16 @@ impl PeerLinks for NetLinks {
             };
             waiting
         };
-        for message in waiting {
-            inbound.deliver(message);
+        for (version, message) in waiting {
+            inbound.deliver(version, message);
         }
         Ok(())
     }
 
-    fn send(&self, to: u16, message: Bytes) -> bool {
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         // Noted even when the message is lost.
         if self.net.noting.load(Ordering::SeqCst)
-            && let Ok(message) = Message::decode(&message)
+            && let Ok(message) = Message::decode_at(version, &message)
         {
             let mut views = lock(&self.net.views);
             let view = &mut views[usize::from(self.me)];
@@ -154,13 +155,13 @@ impl PeerLinks for NetLinks {
             match nodes.get_mut(usize::from(to)) {
                 Some(Node::Running(inbound)) => inbound.clone(),
                 Some(Node::Waiting(waiting)) if waiting.len() < 4096 => {
-                    waiting.push_back(message);
+                    waiting.push_back((version, message));
                     return true;
                 }
                 _ => return false,
             }
         };
-        inbound.deliver(message);
+        inbound.deliver(version, message);
         true
     }
 
@@ -2254,7 +2255,8 @@ fn wait_for(what: impl Fn() -> bool) {
 
 /// How many messages from peers partition 0 of `node` has taken.
 fn delivered(node: &Runtime<Ledger>) -> u64 {
-    node.stats_snapshot(0)
+    node.handle()
+        .stats_snapshot(0)
         .and_then(|stats| stats.group)
         .map_or(0, |group| group.hand.delivered)
 }
@@ -2269,8 +2271,10 @@ fn a_message_of_a_tag_this_node_does_not_know_is_dropped_counted_and_recorded_an
         .collect();
     let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
     let mut listeners = listeners.into_iter();
+    // The node speaks the first version only, as the peer below does.
     let cfg = LinkConfig {
         cluster_id: 7,
+        versions: Versions::new(1, 1).unwrap(),
         ..LinkConfig::default()
     };
     let tcp = Arc::new(TcpLinks::new(0, listeners.next().unwrap(), peers.clone(), cfg).unwrap());

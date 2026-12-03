@@ -830,7 +830,7 @@ impl PeerLinks for NoPeers {
         Ok(())
     }
 
-    fn send(&self, _to: u16, _message: Bytes) -> bool {
+    fn send(&self, _to: u16, _version: u16, _message: Bytes) -> bool {
         false
     }
 

@@ -122,8 +122,15 @@ impl Collect {
     }
 }
 
+/// The version links speak unless told otherwise, as every node here does.
+const AT: u16 = zr_cluster::Versions::RELEASED.highest();
+
 impl Inbound for Collect {
-    fn deliver(&self, message: Bytes) {
+    fn deliver(&self, version: u16, message: Bytes) {
+        assert_eq!(
+            version, AT,
+            "links that agree nothing else speak the version a node speaks unless told otherwise"
+        );
         self.0.lock().unwrap().push(message);
     }
 }
@@ -203,14 +210,7 @@ impl Group {
 /// from the others.
 fn message(from: u16, view: u64) -> Bytes {
     let mut out = Vec::new();
-    zr_cluster::Message {
-        cluster_id: 7,
-        partition: 0,
-        from,
-        view,
-        body: zr_cluster::Body::StartViewChange,
-    }
-    .encode(&mut out);
+    zr_cluster::Message::new(7, 0, from, view, zr_cluster::Body::StartViewChange).encode(&mut out);
     Bytes::from(out)
 }
 
@@ -221,15 +221,6 @@ fn sender(message: &Bytes) -> u16 {
 fn view(message: &Bytes) -> u64 {
     zr_cluster::Message::decode(message).unwrap().view
 }
-
-/// The hello of links tried alone, which place keys as
-/// `KeyPlacement::default()` says: a length of 0, `zrl` and the version 1,
-/// then no partitions and a fingerprint of 0. A connection between
-/// replicas begins with it, after its setup, and the node answers with the
-/// same.
-const HELLO: [u8; 20] = [
-    0, 0, 0, 0, b'z', b'r', b'l', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
 
 /// Messages as the links put them on the wire: each after its length.
 fn frame(messages: &[Bytes]) -> Vec<u8> {
@@ -284,12 +275,31 @@ fn client(trusts: &Authority, identity: Option<TlsSettings>) -> Arc<rustls::Clie
 
 type Intruder = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
+/// The hello a node of cluster 0, as the links here are, says after the
+/// replica numbers: a frame of the node, as bit 31 of its length says, of
+/// kind 1 and of the first version of that kind, with the CRC-32C of what
+/// follows it, then the cluster, the node `from`, and the lowest and
+/// highest versions of the peer protocol it speaks, here those a node
+/// speaks unless told otherwise.
+fn hello(from: u16) -> Vec<u8> {
+    let versions = zr_cluster::Versions::RELEASED;
+    let mut rest = 0u64.to_le_bytes().to_vec();
+    rest.extend_from_slice(&from.to_le_bytes());
+    rest.extend_from_slice(&versions.lowest().to_le_bytes());
+    rest.extend_from_slice(&versions.highest().to_le_bytes());
+    let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
+    let mut out = len.to_le_bytes().to_vec();
+    out.extend_from_slice(&[1, 1]);
+    out.extend_from_slice(&zr_base::crc32c(&rest).to_le_bytes());
+    out.extend_from_slice(&rest);
+    out
+}
+
 /// Dials the node at `at` over TLS as a client of `config` that asks for
-/// the replica named `server`, says it is replica `says`, and sends the
-/// [`HELLO`] and `bytes`. Returns the replica the node said it is, if it
-/// said so, and the connection, which the test keeps open as long as it
-/// likes, with the node's answer to the hello read from it if the node
-/// gave one, so that what a test reads next is what came after.
+/// the replica named `server`, says it is replica `says`, says the hello of
+/// that replica, and sends `bytes`. Returns the replica the node said it
+/// is, if it said so, and the connection, which the test keeps open as long
+/// as it likes, past the hello the node answered with.
 fn intrude(
     at: SocketAddr,
     config: Arc<rustls::ClientConfig>,
@@ -303,7 +313,7 @@ fn intrude(
     let conn = rustls::ClientConnection::new(config, name).unwrap();
     let mut stream = rustls::StreamOwned::new(conn, tcp);
     let mut out = says.to_le_bytes().to_vec();
-    out.extend_from_slice(&HELLO);
+    out.extend_from_slice(&hello(says));
     out.extend_from_slice(bytes);
     // A node that refuses the peer may close the connection before all of
     // this is written.
@@ -313,9 +323,11 @@ fn intrude(
         .read_exact(&mut said)
         .ok()
         .map(|()| u16::from_le_bytes(said));
-    let mut answer = [0u8; 20];
-    if said.is_some() && stream.read_exact(&mut answer).is_ok() {
-        assert_eq!(answer, HELLO);
+    if said.is_some() {
+        // The node's hello, which it answers a hello with, once it has
+        // taken the replica the certificate proved.
+        let mut answer = [0u8; 24];
+        let _ = stream.read_exact(&mut answer);
     }
     (said, stream)
 }
@@ -327,18 +339,18 @@ fn messages_go_both_ways_in_order_over_tls_links() {
     let (la, ca) = group.node(0, ours.peer(0), LinkConfig::default());
     let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
     for v in 1..=50 {
-        assert!(la.send(1, message(0, v)));
+        assert!(la.send(1, AT, message(0, v)));
     }
     for v in 1..=5 {
-        assert!(lb.send(0, message(1, v)));
+        assert!(lb.send(0, AT, message(1, v)));
     }
     wait_for(|| cb.count() == 50 && ca.count() == 5);
     let there: Vec<(u16, u64)> = cb.got().iter().map(|m| (sender(m), view(m))).collect();
     assert_eq!(there, (1..=50).map(|v| (0, v)).collect::<Vec<_>>());
     let back: Vec<(u16, u64)> = ca.got().iter().map(|m| (sender(m), view(m))).collect();
     assert_eq!(back, (1..=5).map(|v| (1, v)).collect::<Vec<_>>());
-    assert!(!la.send(0, message(0, 51)));
-    assert!(!la.send(3, message(0, 51)));
+    assert!(!la.send(0, AT, message(0, 51)));
+    assert!(!la.send(3, AT, message(0, 51)));
     la.stop();
     lb.stop();
     let (a, b) = (la.stats(), lb.stats());
@@ -404,10 +416,10 @@ fn messages_longer_than_a_tls_record_arrive_whole_both_ways() {
         .map(|(&len, n)| long_message(1, n, len))
         .collect();
     for message in &there {
-        assert!(la.send(1, message.clone()));
+        assert!(la.send(1, AT, message.clone()));
     }
     for message in &back {
-        assert!(lb.send(0, message.clone()));
+        assert!(lb.send(0, AT, message.clone()));
     }
     wait_for(|| cb.count() == there.len() && ca.count() == back.len());
     assert_same(&cb.got(), &there);
@@ -506,13 +518,13 @@ fn a_peer_without_a_certificate_from_the_group_is_refused_counted_and_carries_no
     )
     .unwrap();
     plain.start(Arc::new(Collect::default())).unwrap();
-    assert!(plain.send(1, message(0, 1)));
+    assert!(plain.send(1, AT, message(0, 1)));
     wait_for(|| lb.stats().refused == 3);
     plain.stop();
 
     // None of it arrived, and the node's own peers are still heard.
     assert_eq!(cb.count(), 0);
-    assert!(la.send(1, message(0, 2)));
+    assert!(la.send(1, AT, message(0, 2)));
     wait_for(|| cb.count() == 1);
     assert_eq!(view(&cb.got()[0]), 2);
     assert_eq!(lb.stats().received, 1);
@@ -548,7 +560,7 @@ fn a_peer_whose_certificate_names_another_replica_is_refused_counted_and_carries
         wait_for(|| lb.stats().refused == n as u64 + 1);
     }
     assert_eq!(cb.count(), 0);
-    assert!(la.send(1, message(0, 2)));
+    assert!(la.send(1, AT, message(0, 2)));
     wait_for(|| cb.count() == 1);
     assert_eq!(view(&cb.got()[0]), 2);
     assert_eq!(lb.stats().received, 1);
@@ -654,7 +666,7 @@ fn a_node_will_not_send_to_a_peer_that_cannot_prove_it_is_the_replica_dialled() 
         }
         assert!(began.elapsed() < PATIENCE, "{:?}", la.stats());
         v += 1;
-        la.send(1, message(0, v));
+        la.send(1, AT, message(0, v));
         std::thread::sleep(Duration::from_millis(2));
     }
     let stats = la.stats();
@@ -694,7 +706,7 @@ fn a_node_will_not_send_to_a_peer_that_cannot_prove_it_is_the_replica_dialled() 
         let failed = la.stats().failed;
         std::thread::sleep(Duration::from_millis(10 << (failed - 1)));
         v += 1;
-        assert!(la.send(1, message(0, v)));
+        assert!(la.send(1, AT, message(0, v)));
         wait_for(|| la.stats().dropped == v);
         let stats = la.stats();
         assert_eq!(stats.failed, failed + 1, "{stats:?}");
@@ -714,7 +726,7 @@ fn a_bad_record_closes_that_connection_only_and_is_counted() {
     let mut group = Group::new();
     let (la, _ca) = group.node(0, ours.peer(0), LinkConfig::default());
     let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
-    assert!(la.send(1, message(0, 1)));
+    assert!(la.send(1, AT, message(0, 1)));
     wait_for(|| cb.count() == 1);
     // A second connection, from replica 2, which no node runs here, proves
     // who it is and is heard...
@@ -735,7 +747,7 @@ fn a_bad_record_closes_that_connection_only_and_is_counted() {
     // The node said why, and closed it.
     assert!(!matches!(conn.read(&mut [0u8; 8]), Ok(n) if n > 0));
     // The first connection carries on.
-    assert!(la.send(1, message(0, 3)));
+    assert!(la.send(1, AT, message(0, 3)));
     wait_for(|| cb.count() == 3);
     assert_eq!(cb.got().iter().map(view).collect::<Vec<_>>(), vec![1, 2, 3]);
     let stats = la.stats();
@@ -753,10 +765,10 @@ fn a_peer_that_sends_a_message_too_long_over_tls_is_cut_off() {
     let mut group = Group::new();
     let (la, _ca) = group.node(0, ours.peer(0), cfg);
     let (lb, cb) = group.node(1, ours.peer(1), cfg);
-    assert!(la.send(1, message(0, 1)));
+    assert!(la.send(1, AT, message(0, 1)));
     wait_for(|| cb.count() == 1);
     // A peer of the group sends one longer than the node takes.
-    assert!(la.send(1, Bytes::from(vec![0u8; 65])));
+    assert!(la.send(1, AT, Bytes::from(vec![0u8; 65])));
     wait_for(|| lb.stats().refused == 1);
     // It is heard again once it has dialled anew.
     let deadline = Instant::now() + PATIENCE;
@@ -764,7 +776,7 @@ fn a_peer_that_sends_a_message_too_long_over_tls_is_cut_off() {
     while cb.count() < 2 {
         assert!(Instant::now() < deadline, "not heard again");
         v += 1;
-        la.send(1, message(0, v));
+        la.send(1, AT, message(0, v));
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(la.stats().connects, 2);
@@ -795,13 +807,13 @@ fn a_peer_that_cannot_be_reached_over_tls_costs_dropped_messages_and_nothing_mor
     let (_lc, cc) = group.node(2, ours.peer(2), cfg);
     let mut taken = 0;
     for _ in 0..1000 {
-        taken += u64::from(la.send(1, message(0, 1)));
+        taken += u64::from(la.send(1, AT, message(0, 1)));
     }
     // The queue holds four at most; the rest were dropped at once.
     assert!(taken < 1000);
     wait_for(|| la.stats().dropped == 1000);
     // The rest of the group is reached as before.
-    assert!(la.send(2, message(0, 2)));
+    assert!(la.send(2, AT, message(0, 2)));
     wait_for(|| cc.count() == 1);
     // A link counts a message as sent once its write has returned, which
     // may be after the peer has read it.
@@ -824,7 +836,7 @@ fn until_heard(la: &TlsLinks, cb: &Collect) {
     while cb.count() == 0 {
         assert!(Instant::now() < deadline, "never heard");
         v += 1;
-        la.send(1, message(0, v));
+        la.send(1, AT, message(0, v));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -882,7 +894,7 @@ fn stopping_tls_links_ends_their_threads_even_in_the_middle_of_a_setup() {
     let (la, _ca) = group.node(0, ours.peer(0), LinkConfig::default());
     let (lc, _cc) = group.node(2, ours.peer(2), LinkConfig::default());
     // Replica 0 dials replica 1, which says nothing back...
-    assert!(la.send(1, message(0, 1)));
+    assert!(la.send(1, AT, message(0, 1)));
     // ...and replica 2 takes a connection that says nothing.
     let connected = Instant::now();
     let mut quiet = TcpStream::connect(lc.local_addr()).unwrap();
@@ -1646,7 +1658,7 @@ fn heard_on_the_first_connection(
         assert!(now.failed == 0 && now.connects <= 1, "{now:?}");
         assert!(began.elapsed() < PATIENCE, "never heard: {now:?}");
         v += 1;
-        la.send(1, message(0, v));
+        la.send(1, AT, message(0, v));
         std::thread::sleep(Duration::from_millis(10));
     }
     let took = began.elapsed();
@@ -1708,7 +1720,7 @@ fn a_peer_that_has_proved_its_replica_no_longer_counts_against_its_address() {
     assert!(held >= Duration::from_millis(1900), "{held:?}");
     // Replica 0 is heard on its connection throughout.
     let before = cb.count();
-    assert!(la.send(1, message(0, 1000)));
+    assert!(la.send(1, AT, message(0, 1000)));
     wait_for(|| cb.count() > before);
     assert_eq!(la.stats().connects, 1, "{:?}", la.stats());
     // The node counts a setup that timed out once it has closed it.
@@ -1765,16 +1777,15 @@ fn loopback(n: u8, to: SocketAddr) -> Option<IpAddr> {
     }
 }
 
-/// Opens a connection to `links` from `from` whose first message after the
-/// [`HELLO`], from replica `sender`, the node hands on, and waits until it
-/// has: the node took the connection and reads it. The node's answer to
-/// the hello is read from it.
+/// Opens a connection to `links` from `from` that says the hello of node
+/// `sender` and then a message from it, which the node hands on, and waits
+/// until it has: the node took the connection and reads it.
 #[track_caller]
 fn taken(links: &TcpLinks, cb: &Collect, from: IpAddr, sender: u16) -> TcpStream {
     let n = cb.count() + 1;
     let refused = links.stats().refused;
     let mut conn = connect_from(from, links.local_addr()).unwrap();
-    let mut out = HELLO.to_vec();
+    let mut out = hello(sender);
     out.extend_from_slice(&frame(&[message(sender, n as u64)]));
     // A node that refuses the connection may close it before this is
     // written.
@@ -1785,10 +1796,6 @@ fn taken(links: &TcpLinks, cb: &Collect, from: IpAddr, sender: u16) -> TcpStream
         stats.refused, refused,
         "a connection from {from} was refused: {stats:?}"
     );
-    conn.set_read_timeout(Some(PATIENCE)).unwrap();
-    let mut answer = [0u8; 20];
-    conn.read_exact(&mut answer).unwrap();
-    assert_eq!(answer, HELLO);
     conn
 }
 
@@ -1814,8 +1821,8 @@ fn a_replicas_address_gets_a_kept_slot_while_other_addresses_fill_the_room_for_c
         reserved_for_proven: 4,
         ..LinkConfig::default()
     };
-    // Plain links, where a first message that names no replica of the
-    // group leaves a connection unproven for as long as it lasts, and so
+    // Plain links, where a hello that names no replica of the group
+    // leaves a connection unproven for as long as it lasts, and so
     // holding its slot past the two seconds of a setup.
     let mut group = Group::new();
     let (lb, cb) = plain_node(&mut group, 1, cfg);

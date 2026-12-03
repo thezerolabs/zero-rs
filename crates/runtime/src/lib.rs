@@ -92,7 +92,12 @@
 //!     "10.0.0.3:7071".parse()?,
 //! ];
 //! let me = 0; // 1 and 2 on the other machines.
-//! let links = TcpLinks::bind(me, peers, LinkConfig::default())?;
+//! // The hello each connection opens with says the group's identity.
+//! let cfg = LinkConfig {
+//!     cluster_id: 7,
+//!     ..LinkConfig::default()
+//! };
+//! let links = TcpLinks::bind(me, peers, cfg)?;
 //! // The group's routing seed: drawn once for the group, with
 //! // `draw_routing_seed()`, and kept with every node's configuration.
 //! let seed = seed_from_configuration();
@@ -109,13 +114,13 @@
 //! ```
 //!
 //! Every node must have the same number of partitions, the same group
-//! identity, 7 here, and the same routing seed: a node whose storage keeps
-//! another seed is refused at start. A node restarted later is started the
-//! same way but without `new_group`, and catches up from the others. A node
-//! whose disk was lost is too: it learns the group's state from the
-//! others, and must never start a group afresh (D354). A group of one, for
-//! trying things out, is started with a list of one address and
-//! `GroupConfig::new(7, 0, 1, seed)`.
+//! identity, 7 here, in its links as in its group, and the same routing
+//! seed: a node whose storage keeps another seed is refused at start. A
+//! node restarted later is started the same way but without `new_group`,
+//! and catches up from the others. A node whose disk was lost is too: it
+//! learns the group's state from the others, and must never start a group
+//! afresh (D354). A group of one, for trying things out, is started with a
+//! list of one address and `GroupConfig::new(7, 0, 1, seed)`.
 //!
 //! A group across hosts runs over `zero-rs-server`'s `TlsLinks`: the same
 //! links, each connection over TLS that proves both ends (D392). Every
@@ -128,7 +133,7 @@
 //! ```text
 //! let names = ["node-0.ledger.internal", "node-1.ledger.internal", "node-2.ledger.internal"];
 //! let tls = PeerTls::from_pem_files(me, &names, "ca.pem", "node.pem", "node-key.pem")?;
-//! let links = TlsLinks::bind(peers, tls, LinkConfig::default())?;
+//! let links = TlsLinks::bind(peers, tls, cfg)?;
 //! ```
 //!
 //! [`TcpLinks`] as made in the example are plain TCP, neither encrypted
@@ -175,10 +180,11 @@ pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
 pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
 pub use group::GroupConfig;
 pub use links::{
-    Inbound, KeyPlacement, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks,
+    Inbound, KeyPlacement, LinkConfig, LinkRefusal, LinkSecurity, LinkStats, LinkStream, PeerLinks,
+    Refusal, TcpLinks,
 };
 pub use runtime::{BreachWindow, Builder, Handle, Health, Runtime, View};
-pub use shared::Sleeps;
+pub use shared::{DroppedMessage, Sleeps};
 pub use slot::Call;
 pub use stats::{
     DiskCall, DiskCalls, DiskStats, DiskStep, GroupStats, HandOffs, PartitionStats, Times,

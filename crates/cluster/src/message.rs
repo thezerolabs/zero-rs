@@ -1,5 +1,19 @@
 //! The messages replicas send each other, and their encoding.
 //!
+//! These messages are the peer protocol, which has versions numbered from 1.
+//! A link between two nodes speaks one version, the highest that both
+//! nodes' ranges of [`Versions`] hold, and a message is encoded and read at
+//! the version of the link it goes over. At a given version every message
+//! is frozen, its tag, its bytes, and that nothing comes after them. A
+//! change a node cannot do without comes as a new version; an addition a
+//! node can do without comes as a new tag, which a node that does not know
+//! it drops ([`DecodeError::UnknownTag`]) and counts. Every message of
+//! every version begins with the same 15 bytes, which a node reads without
+//! knowing the version: the tag, the cluster, the partition and the sender.
+//! What follows the sender may differ from one version to the next. A field
+//! added at a version has a meaning stated for its absence at the versions
+//! before it, and a value a version cannot say is not sent at it.
+//!
 //! Every message carries the cluster, the partition, the sender and the
 //! sender's view. A position is the position of a record; a batch is named
 //! by its first position and its chain hash. Batches travel as the bytes the
@@ -15,7 +29,11 @@ use zr_core::Lsn;
 use zr_wal::batch::BatchHeader;
 
 /// One message between two replicas of a group.
+///
+/// A later version of the peer protocol may add to it, so it is built
+/// outside this crate with [`Message::new`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Message {
     /// The cluster of the sender.
     pub cluster_id: u64,
@@ -29,8 +47,10 @@ pub struct Message {
     pub body: Body,
 }
 
-/// What a message says.
+/// What a message says. A later version of the peer protocol may add to
+/// it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Body {
     /// From the primary: a batch to append after the one before it, and the
     /// commit point.
@@ -206,15 +226,176 @@ pub enum Body {
 
 /// Why bytes are not a message.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct DecodeError(pub &'static str);
+#[non_exhaustive]
+pub enum DecodeError {
+    /// A tag that no message of the version has: a message added in a
+    /// later version, which a node that does not know it drops. Its header,
+    /// which every message begins with, was whole.
+    UnknownTag(u8),
+    /// A version of the peer protocol this build does not know.
+    UnknownVersion(u16),
+    /// Bytes that are not a message of the version, and what is wrong.
+    Malformed(&'static str),
+}
 
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        match self {
+            DecodeError::UnknownTag(tag) => {
+                write!(f, "a message of tag {tag}, which the version does not have")
+            }
+            DecodeError::UnknownVersion(version) => write!(
+                f,
+                "version {version} of the peer protocol, which this build does not know"
+            ),
+            DecodeError::Malformed(what) => f.write_str(what),
+        }
     }
 }
 
 impl std::error::Error for DecodeError {}
+
+/// A version of the peer protocol this build does not know, asked of
+/// [`Message::encode_at`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UnknownVersion(pub u16);
+
+impl fmt::Display for UnknownVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "version {} of the peer protocol, which this build does not know",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnknownVersion {}
+
+/// The first version of the peer protocol: the messages as they were before
+/// the protocol had versions.
+const FIRST: u16 = 1;
+
+/// The newest version of the peer protocol, the one a release built from
+/// this source speaks.
+const NEWEST: u16 = 1;
+
+/// A version made up for the tests of groups whose nodes speak different
+/// versions, one past the newest, so that it is never a version a release
+/// speaks. Only a build with the `upgrade-rehearsal` feature knows it.
+const REHEARSED: u16 = NEWEST + 1;
+
+/// The newest version this build can encode and read.
+const HIGHEST_KNOWN: u16 = if cfg!(feature = "upgrade-rehearsal") {
+    REHEARSED
+} else {
+    NEWEST
+};
+
+/// Whether a message of `version` is of the version made up for the tests
+/// of upgrades, in which a [`Body::PrepareOk`] ends with the head
+/// inverted: a pair of nodes that agreed on the wrong version could not
+/// read each other's acknowledgements.
+fn rehearsed(version: u16) -> bool {
+    cfg!(feature = "upgrade-rehearsal") && version == REHEARSED
+}
+
+/// A range of versions of the peer protocol: those a node speaks, from the
+/// lowest to the highest. A link between two nodes speaks the highest
+/// version that both their ranges hold ([`Versions::shared`]), and is
+/// refused if they hold none.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Versions {
+    lowest: u16,
+    highest: u16,
+}
+
+impl Versions {
+    /// The versions this build can encode and read.
+    pub const KNOWN: Versions = Versions {
+        lowest: FIRST,
+        highest: HIGHEST_KNOWN,
+    };
+
+    /// The versions a node speaks unless told otherwise: the newest alone,
+    /// since no earlier release says its versions in a hello, so none
+    /// meets a node of this one in a group. A later release that raises the
+    /// newest keeps the one before it here too, so that a group is upgraded
+    /// one node at a time. A build that knows a version made up for tests
+    /// speaks it only when told to.
+    pub const RELEASED: Versions = Versions {
+        lowest: NEWEST,
+        highest: NEWEST,
+    };
+
+    /// The versions from `lowest` to `highest`. `None` if `lowest` is 0,
+    /// which is no version, or above `highest`.
+    pub const fn new(lowest: u16, highest: u16) -> Option<Versions> {
+        if lowest == 0 || lowest > highest {
+            None
+        } else {
+            Some(Versions { lowest, highest })
+        }
+    }
+
+    /// The lowest version of the range.
+    pub const fn lowest(self) -> u16 {
+        self.lowest
+    }
+
+    /// The highest version of the range.
+    pub const fn highest(self) -> u16 {
+        self.highest
+    }
+
+    /// Whether the range holds `version`.
+    pub const fn contains(self, version: u16) -> bool {
+        self.lowest <= version && version <= self.highest
+    }
+
+    /// Whether every version of this range is in `other`.
+    pub const fn within(self, other: Versions) -> bool {
+        other.lowest <= self.lowest && self.highest <= other.highest
+    }
+
+    /// The highest version both ranges hold, if they hold one: the version
+    /// of a link between two nodes that speak them. It is the same whichever
+    /// end asks.
+    pub const fn shared(self, other: Versions) -> Option<u16> {
+        let lowest = if self.lowest > other.lowest {
+            self.lowest
+        } else {
+            other.lowest
+        };
+        let highest = if self.highest < other.highest {
+            self.highest
+        } else {
+            other.highest
+        };
+        if lowest <= highest {
+            Some(highest)
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for Versions {
+    /// [`Versions::RELEASED`].
+    fn default() -> Versions {
+        Versions::RELEASED
+    }
+}
+
+impl fmt::Display for Versions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.lowest == self.highest {
+            write!(f, "version {}", self.lowest)
+        } else {
+            write!(f, "versions {} to {}", self.lowest, self.highest)
+        }
+    }
+}
 
 const PREPARE: u8 = 1;
 const PREPARE_OK: u8 = 2;
@@ -250,8 +431,36 @@ fn put_frame(out: &mut Vec<u8>, frame: &Bytes) {
 }
 
 impl Message {
-    /// Appends the encoding of the message to `out`.
+    /// A message of the cluster `cluster_id`, for `partition`'s group, from
+    /// replica `from` in its view `view`.
+    pub fn new(cluster_id: u64, partition: u32, from: u16, view: u64, body: Body) -> Message {
+        Message {
+            cluster_id,
+            partition,
+            from,
+            view,
+            body,
+        }
+    }
+
+    /// Appends the encoding of the message at the first version of the
+    /// peer protocol to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
+        self.write(FIRST, out);
+    }
+
+    /// Appends the encoding of the message at `version` of the peer
+    /// protocol to `out`: the version of the link it goes over. A version
+    /// this build does not know is refused, and nothing is appended.
+    pub fn encode_at(&self, version: u16, out: &mut Vec<u8>) -> Result<(), UnknownVersion> {
+        if !Versions::KNOWN.contains(version) {
+            return Err(UnknownVersion(version));
+        }
+        self.write(version, out);
+        Ok(())
+    }
+
+    fn write(&self, version: u16, out: &mut Vec<u8>) {
         let tag = match &self.body {
             Body::Prepare { .. } => PREPARE,
             Body::PrepareOk { .. } => PREPARE_OK,
@@ -290,6 +499,9 @@ impl Message {
                 put_u64(out, *hash);
                 put_u64(out, *round);
                 put_u64(out, *lease);
+                if rehearsed(version) {
+                    put_u64(out, !*head);
+                }
             }
             Body::Commit {
                 commit,
@@ -409,10 +621,28 @@ impl Message {
         }
     }
 
-    /// Reads one message that fills `bytes` exactly. Batches in it are
-    /// slices of `bytes`, not copies. Nothing is allocated before the
-    /// lengths it depends on are checked against what is there.
+    /// Reads one message of the first version of the peer protocol that
+    /// fills `bytes` exactly. Batches in it are slices of `bytes`, not
+    /// copies. Nothing is allocated before the lengths it depends on are
+    /// checked against what is there.
     pub fn decode(bytes: &Bytes) -> Result<Message, DecodeError> {
+        Message::read(FIRST, bytes)
+    }
+
+    /// Reads one message of `version` of the peer protocol, the version of
+    /// the link it came over, that fills `bytes` exactly, as
+    /// [`Message::decode`] does. A tag the version does not have is
+    /// [`DecodeError::UnknownTag`], once the header every message begins
+    /// with is whole: a message added in a later version, which the caller
+    /// drops and counts.
+    pub fn decode_at(version: u16, bytes: &Bytes) -> Result<Message, DecodeError> {
+        if !Versions::KNOWN.contains(version) {
+            return Err(DecodeError::UnknownVersion(version));
+        }
+        Message::read(version, bytes)
+    }
+
+    fn read(version: u16, bytes: &Bytes) -> Result<Message, DecodeError> {
         let mut r = Reader { bytes, at: 0 };
         let tag = r.u8()?;
         let cluster_id = r.u64()?;
@@ -424,12 +654,23 @@ impl Message {
                 commit: r.u64()?,
                 frame: r.frame()?,
             },
-            PREPARE_OK => Body::PrepareOk {
-                head: r.u64()?,
-                hash: r.u64()?,
-                round: r.u64()?,
-                lease: r.u64()?,
-            },
+            PREPARE_OK => {
+                let head = r.u64()?;
+                let hash = r.u64()?;
+                let round = r.u64()?;
+                let lease = r.u64()?;
+                if rehearsed(version) && r.u64()? != !head {
+                    return Err(DecodeError::Malformed(
+                        "an acknowledgement whose mark does not match its head",
+                    ));
+                }
+                Body::PrepareOk {
+                    head,
+                    hash,
+                    round,
+                    lease,
+                }
+            }
             COMMIT => Body::Commit {
                 commit: r.u64()?,
                 head: r.u64()?,
@@ -456,7 +697,7 @@ impl Message {
                 let normal = match r.u8()? {
                     0 => false,
                     1 => true,
-                    _ => return Err(DecodeError("a flag is neither 0 nor 1")),
+                    _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
                 };
                 let log_view = r.u64()?;
                 let head = r.u64()?;
@@ -467,7 +708,7 @@ impl Message {
                 let base_hash = r.u64()?;
                 let n = r.u16()? as usize;
                 if n * HEADER_BYTES > r.left() {
-                    return Err(DecodeError("more headers than bytes"));
+                    return Err(DecodeError::Malformed("more headers than bytes"));
                 }
                 let mut headers = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -483,7 +724,7 @@ impl Message {
                         || h.count == 0
                         || h.first.0.checked_add(u64::from(h.count)).is_none()
                     {
-                        return Err(DecodeError("a header names no positions"));
+                        return Err(DecodeError::Malformed("a header names no positions"));
                     }
                     headers.push(h);
                 }
@@ -510,7 +751,7 @@ impl Message {
                 let frame = match r.u8()? {
                     0 => None,
                     1 => Some(r.frame()?),
-                    _ => return Err(DecodeError("a flag is neither 0 nor 1")),
+                    _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
                 };
                 Body::Repair {
                     first,
@@ -537,10 +778,12 @@ impl Message {
                     .checked_add(chunk.len() as u64)
                     .is_none_or(|end| end > total_len)
                 {
-                    return Err(DecodeError("a chunk past the end of its snapshot"));
+                    return Err(DecodeError::Malformed(
+                        "a chunk past the end of its snapshot",
+                    ));
                 }
                 if base > snap_lsn {
-                    return Err(DecodeError("a snapshot whose base is after it"));
+                    return Err(DecodeError::Malformed("a snapshot whose base is after it"));
                 }
                 Body::InstallSnap {
                     snap_lsn,
@@ -562,14 +805,14 @@ impl Message {
                 let yes = match r.u8()? {
                     0 => false,
                     1 => true,
-                    _ => return Err(DecodeError("a flag is neither 0 nor 1")),
+                    _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
                 };
                 Body::PreVoteAnswer { nonce, yes }
             }
-            _ => return Err(DecodeError("unknown message")),
+            _ => return Err(DecodeError::UnknownTag(tag)),
         };
         if r.left() != 0 {
-            return Err(DecodeError("bytes after the message"));
+            return Err(DecodeError::Malformed("bytes after the message"));
         }
         Ok(Message {
             cluster_id,
@@ -593,7 +836,7 @@ impl Reader<'_> {
 
     fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
         if self.left() < n {
-            return Err(DecodeError("message cut short"));
+            return Err(DecodeError::Malformed("message cut short"));
         }
         let s = &self.bytes[self.at..self.at + n];
         self.at += n;
@@ -624,7 +867,7 @@ impl Reader<'_> {
     fn frame(&mut self) -> Result<Bytes, DecodeError> {
         let n = self.u32()? as usize;
         if self.left() < n {
-            return Err(DecodeError("batch longer than the message"));
+            return Err(DecodeError::Malformed("batch longer than the message"));
         }
         let frame = self.bytes.slice(self.at..self.at + n);
         self.at += n;
@@ -887,7 +1130,7 @@ mod tests {
         out[n - 2..].copy_from_slice(&u16::MAX.to_le_bytes());
         assert_eq!(
             Message::decode(&Bytes::from(out)),
-            Err(DecodeError("more headers than bytes"))
+            Err(DecodeError::Malformed("more headers than bytes"))
         );
     }
 
@@ -916,15 +1159,271 @@ mod tests {
         assert!(decode(chunk(10, 20, 10)).is_ok());
         assert_eq!(
             decode(chunk(11, 20, 10)),
-            Err(DecodeError("a chunk past the end of its snapshot"))
+            Err(DecodeError::Malformed(
+                "a chunk past the end of its snapshot"
+            ))
         );
         assert_eq!(
             decode(chunk(u64::MAX - 3, u64::MAX, 10)),
-            Err(DecodeError("a chunk past the end of its snapshot"))
+            Err(DecodeError::Malformed(
+                "a chunk past the end of its snapshot"
+            ))
         );
         assert_eq!(
             decode(chunk(0, 20, 11)),
-            Err(DecodeError("a snapshot whose base is after it"))
+            Err(DecodeError::Malformed("a snapshot whose base is after it"))
         );
+    }
+
+    /// One message of each tag, with the bytes the first version of the
+    /// peer protocol froze it as: its header, then its body, in hex.
+    fn frozen() -> Vec<(Body, &'static str)> {
+        let frame = Bytes::from_static(b"frame");
+        vec![
+            (
+                Body::Prepare {
+                    commit: 3,
+                    frame: frame.clone(),
+                },
+                "0300000000000000050000006672616d65",
+            ),
+            (
+                Body::PrepareOk {
+                    head: 6,
+                    hash: 99,
+                    round: 4,
+                    lease: 100_000_000,
+                },
+                "06000000000000006300000000000000040000000000000000e1f50500000000",
+            ),
+            (
+                Body::Commit {
+                    commit: 4,
+                    head: 6,
+                    round: 2,
+                },
+                "040000000000000006000000000000000200000000000000",
+            ),
+            (Body::StartViewChange, ""),
+            (
+                Body::DoViewChange {
+                    log_view: 1,
+                    commit: 2,
+                    head: 6,
+                    head_hash: 5,
+                },
+                "0100000000000000020000000000000006000000000000000500000000000000",
+            ),
+            (
+                Body::StartView { commit: 2, head: 6 },
+                "02000000000000000600000000000000",
+            ),
+            (Body::HeadersRequest { after: 4 }, "0400000000000000"),
+            (
+                Body::Headers {
+                    normal: true,
+                    log_view: 2,
+                    head: 6,
+                    head_hash: 8,
+                    after: 4,
+                    after_hash: 77,
+                    base: 3,
+                    base_hash: 41,
+                    headers: vec![BatchHeader {
+                        first: Lsn(5),
+                        count: 2,
+                        view: 1,
+                        parent: 77,
+                        body_len: 10,
+                        body_crc: 0xdead,
+                    }],
+                },
+                "01020000000000000006000000000000000800000000000000040000000000\
+                 00004d0000000000000003000000000000002900000000000000010005000000\
+                 000000000200000001000000000000004d000000000000000a000000adde0000",
+            ),
+            (
+                Body::RepairRequest { first: 5, hash: 9 },
+                "05000000000000000900000000000000",
+            ),
+            (
+                Body::Repair {
+                    first: 5,
+                    hash: 9,
+                    base: 11,
+                    frame: Some(frame),
+                },
+                "050000000000000009000000000000000b0000000000000001050000006672616d65",
+            ),
+            (Body::Recovery { nonce: 12 }, "0c00000000000000"),
+            (
+                Body::RecoveryResponse {
+                    nonce: 12,
+                    commit: 3,
+                    head: 6,
+                },
+                "0c0000000000000003000000000000000600000000000000",
+            ),
+            (
+                Body::InstallSnap {
+                    snap_lsn: 40,
+                    total_len: 100,
+                    base: 38,
+                    base_hash: 0xabc,
+                    offset: 64,
+                    crc: 0x1234_5678,
+                    chunk: Bytes::from_static(b"chunk"),
+                },
+                "280000000000000064000000000000002600000000000000bc0a0000000000\
+                 00400000000000000078563412050000006368756e6b",
+            ),
+            (
+                Body::SnapRequest {
+                    snap_lsn: 40,
+                    offset: 64,
+                },
+                "28000000000000004000000000000000",
+            ),
+            (Body::PreVote { nonce: 13 }, "0d00000000000000"),
+            (
+                Body::PreVoteAnswer {
+                    nonce: 13,
+                    yes: true,
+                },
+                "0d0000000000000001",
+            ),
+        ]
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn the_first_version_of_every_message_is_the_bytes_it_was_frozen_as() {
+        let frozen = frozen();
+        assert_eq!(
+            frozen.len(),
+            usize::from(PRE_VOTE_ANSWER),
+            "one of each tag"
+        );
+        for (tag, (body, after)) in (PREPARE..=PRE_VOTE_ANSWER).zip(frozen) {
+            let m = Message::new(7, 3, 2, 9, body);
+            // The header every message begins with: the tag, the cluster,
+            // the partition, the sender and the view.
+            let header = format!("{tag:02x}07000000000000000300000002000900000000000000");
+            for version in [None, Some(FIRST)] {
+                let mut out = Vec::new();
+                match version {
+                    None => m.encode(&mut out),
+                    Some(version) => m.encode_at(version, &mut out).unwrap(),
+                }
+                assert_eq!(hex(&out), format!("{header}{after}"), "{m:?}");
+                let bytes = Bytes::from(out);
+                assert_eq!(Message::decode(&bytes).as_ref(), Ok(&m));
+                assert_eq!(Message::decode_at(FIRST, &bytes).as_ref(), Ok(&m));
+            }
+        }
+    }
+
+    #[test]
+    fn a_tag_the_version_does_not_have_is_told_apart_from_bytes_that_are_wrong() {
+        let mut out = Vec::new();
+        Message::new(7, 3, 2, 9, Body::StartViewChange).encode(&mut out);
+        out[0] = 0xee;
+        out.extend_from_slice(b"a body the version does not know");
+        let bytes = Bytes::from(out);
+        assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownTag(0xee)));
+        assert_eq!(
+            Message::decode_at(FIRST, &bytes),
+            Err(DecodeError::UnknownTag(0xee))
+        );
+        // A header cut short is wrong bytes, whatever its tag.
+        assert_eq!(
+            Message::decode(&bytes.slice(..22)),
+            Err(DecodeError::Malformed("message cut short"))
+        );
+        let text = DecodeError::UnknownTag(0xee).to_string();
+        assert!(text.contains("238"), "{text}");
+    }
+
+    #[test]
+    fn a_version_this_build_does_not_know_is_refused_both_ways() {
+        let m = Message::new(7, 3, 2, 9, Body::StartViewChange);
+        for version in [0, Versions::KNOWN.highest() + 1, u16::MAX] {
+            let mut out = Vec::new();
+            assert_eq!(m.encode_at(version, &mut out), Err(UnknownVersion(version)));
+            assert!(out.is_empty());
+            let mut good = Vec::new();
+            m.encode(&mut good);
+            assert_eq!(
+                Message::decode_at(version, &Bytes::from(good)),
+                Err(DecodeError::UnknownVersion(version))
+            );
+        }
+    }
+
+    #[test]
+    fn two_ranges_share_the_highest_version_both_hold_whichever_asks() {
+        let v = |lowest, highest| Versions::new(lowest, highest).unwrap();
+        assert_eq!(Versions::new(0, 1), None);
+        assert_eq!(Versions::new(2, 1), None);
+        assert_eq!(Versions::default(), Versions::RELEASED);
+        assert_eq!(
+            (Versions::RELEASED.lowest(), Versions::RELEASED.highest()),
+            (NEWEST, NEWEST)
+        );
+        assert!(Versions::RELEASED.within(Versions::KNOWN));
+        assert!(!Versions::RELEASED.contains(REHEARSED));
+        assert_eq!(Versions::KNOWN.contains(REHEARSED), rehearsed(REHEARSED));
+        let cases = [
+            (v(1, 1), v(1, 1), Some(1)),
+            (v(1, 1), v(1, 2), Some(1)),
+            (v(1, 2), v(1, 2), Some(2)),
+            (v(1, 3), v(2, 5), Some(3)),
+            (v(2, 2), v(1, 3), Some(2)),
+            (v(1, 1), v(2, 2), None),
+            (v(1, 2), v(3, 4), None),
+        ];
+        for (a, b, shared) in cases {
+            assert_eq!(a.shared(b), shared, "{a} and {b}");
+            assert_eq!(b.shared(a), shared, "{b} and {a}");
+        }
+        assert!(v(1, 3).contains(2) && !v(1, 3).contains(4) && !v(2, 3).contains(1));
+        assert!(v(2, 3).within(v(1, 3)) && !v(1, 3).within(v(2, 3)));
+        assert_eq!(v(1, 1).to_string(), "version 1");
+        assert_eq!(v(1, 2).to_string(), "versions 1 to 2");
+    }
+
+    #[cfg(feature = "upgrade-rehearsal")]
+    #[test]
+    fn at_the_rehearsed_version_an_acknowledgement_is_longer_and_neither_version_reads_the_other() {
+        assert_eq!(Versions::KNOWN.highest(), REHEARSED);
+        for (body, _) in frozen() {
+            let m = Message::new(7, 3, 2, 9, body);
+            let (mut newest, mut rehearsed) = (Vec::new(), Vec::new());
+            m.encode_at(NEWEST, &mut newest).unwrap();
+            m.encode_at(REHEARSED, &mut rehearsed).unwrap();
+            let (newest, rehearsed) = (Bytes::from(newest), Bytes::from(rehearsed));
+            assert_eq!(Message::decode_at(REHEARSED, &rehearsed).as_ref(), Ok(&m));
+            if !matches!(m.body, Body::PrepareOk { .. }) {
+                // Every other message is the same at both versions.
+                assert_eq!(newest, rehearsed, "{m:?}");
+                continue;
+            }
+            assert_eq!(rehearsed.len(), newest.len() + 8);
+            assert_eq!(
+                Message::decode_at(NEWEST, &rehearsed),
+                Err(DecodeError::Malformed("bytes after the message"))
+            );
+            assert_eq!(
+                Message::decode_at(REHEARSED, &newest),
+                Err(DecodeError::Malformed("message cut short"))
+            );
+            let mut wrong = rehearsed.to_vec();
+            let n = wrong.len();
+            wrong[n - 1] ^= 1;
+            assert!(Message::decode_at(REHEARSED, &Bytes::from(wrong)).is_err());
+        }
     }
 }

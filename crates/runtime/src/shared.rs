@@ -8,6 +8,7 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use zr_base::{CachePadded, mpsc};
+use zr_cluster::DecodeError;
 use zr_core::{App, IdemDeriver, LogHalt, PartitionId, Partitioner, Refusal, RefusalCode};
 use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
@@ -581,6 +582,8 @@ pub(crate) struct Shared<A: App> {
     pub(crate) peers_refused: Mutex<Vec<String>>,
     /// The system records of partition 0 ([`crate::system`]).
     pub(crate) system: Arc<SystemShared>,
+    /// The messages from peers dropped because they could not be read.
+    pub(crate) peer_drops: PeerDrops,
 }
 
 /// The time `by` after `at`, or the latest that can be told before it: a
@@ -592,6 +595,69 @@ pub(crate) fn later(at: Instant, by: Duration) -> Instant {
             return then;
         }
         by /= 2;
+    }
+}
+
+/// A message from a peer that this node dropped because it could not read
+/// it, as [`Health::last_dropped`](crate::Health::last_dropped) lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DroppedMessage {
+    /// The replica the message said it is from, if it was long enough to
+    /// say.
+    pub from: Option<u16>,
+    /// The version of the peer protocol of the link it came over, which it
+    /// was read at.
+    pub version: u16,
+    /// Why it could not be read: [`DecodeError::UnknownTag`] for a message
+    /// of a tag this node does not know.
+    pub error: DecodeError,
+}
+
+/// How many dropped messages [`PeerDrops`] keeps.
+const LAST_DROPPED: usize = 16;
+
+/// Where the bytes of a message say its sender, after a tag of one byte,
+/// the cluster of eight and the partition of four.
+const SENDER_AT: usize = 13;
+
+/// The messages from peers dropped because they could not be read: counted,
+/// and the newest kept, for [`Health`](crate::Health).
+#[derive(Debug, Default)]
+pub(crate) struct PeerDrops {
+    /// Those of a tag this node does not know.
+    pub(crate) unknown: AtomicU64,
+    /// The others.
+    pub(crate) unreadable: AtomicU64,
+    /// The newest of both, oldest first, at most [`LAST_DROPPED`].
+    pub(crate) last: Mutex<VecDeque<DroppedMessage>>,
+}
+
+impl PeerDrops {
+    /// Counts and keeps `message`, which came over a link that speaks
+    /// `version` and could not be read for `error`.
+    pub(crate) fn dropped(&self, version: u16, message: &[u8], error: DecodeError) {
+        let from = message
+            .get(SENDER_AT..SENDER_AT + 2)
+            .map(|at| u16::from_le_bytes([at[0], at[1]]));
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Counted under the lock, so that a count that has been read has
+        // its message kept by the time the list is read.
+        let counter = match error {
+            DecodeError::UnknownTag(_) => &self.unknown,
+            _ => &self.unreadable,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        if last.len() >= LAST_DROPPED {
+            last.pop_front();
+        }
+        last.push_back(DroppedMessage {
+            from,
+            version,
+            error,
+        });
     }
 }
 

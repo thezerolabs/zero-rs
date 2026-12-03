@@ -905,13 +905,7 @@ fn a_position_a_peer_names_inside_a_run_without_headers_is_taken_only_once_its_h
             headers,
         };
         g.call(b, |r, now, out| {
-            let message = Message {
-                cluster_id: CLUSTER,
-                partition: 0,
-                from: q as u16,
-                view,
-                body,
-            };
+            let message = Message::new(CLUSTER, 0, q as u16, view, body);
             r.receive(now, message, out)
         });
     };

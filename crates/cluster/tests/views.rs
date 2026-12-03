@@ -30,13 +30,7 @@ fn hand(g: &mut Group, to: usize, from: u16, view: u64, body: Body) -> usize {
     g.sent.clear();
     g.recording = true;
     g.call(to, |r, now, out| {
-        let message = Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from,
-            view,
-            body,
-        };
+        let message = Message::new(CLUSTER, 0, from, view, body);
         r.receive(now, message, out)
     });
     g.recording = false;

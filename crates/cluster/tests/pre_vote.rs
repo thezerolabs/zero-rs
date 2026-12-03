@@ -150,13 +150,7 @@ fn backups_that_lost_their_primary_choose_a_new_one_once_they_can_ask_each_other
 /// Hands replica `to` a message of `view` as if `from` had sent it.
 fn hand(g: &mut Group, to: usize, from: usize, view: u64, body: Body) {
     g.call(to, |r, now, out| {
-        let message = Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: from as u16,
-            view,
-            body,
-        };
+        let message = Message::new(CLUSTER, 0, from as u16, view, body);
         r.receive(now, message, out)
     });
 }

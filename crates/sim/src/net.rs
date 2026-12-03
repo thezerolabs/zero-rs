@@ -81,6 +81,9 @@ struct InFlight {
     seq: u64,
     from: u16,
     to: u16,
+    /// The version of the peer protocol the bytes were written at, which a
+    /// link carries beside them.
+    version: u16,
     bytes: Bytes,
 }
 
@@ -162,8 +165,9 @@ impl SimNet {
         self.cut.contains(&true)
     }
 
-    /// Sends `bytes` from `from` to `to` at time `now`.
-    pub fn send(&mut self, now: Nanos, from: u16, to: u16, bytes: Bytes) {
+    /// Sends `bytes`, written at `version` of the peer protocol, from `from`
+    /// to `to` at time `now`.
+    pub fn send(&mut self, now: Nanos, from: u16, to: u16, version: u16, bytes: Bytes) {
         self.stats.sent += 1;
         if self.is_cut(from, to) {
             self.stats.cut += 1;
@@ -200,6 +204,7 @@ impl SimNet {
                 seq: self.seq,
                 from,
                 to,
+                version,
                 bytes: bytes.clone(),
             });
         }
@@ -210,9 +215,10 @@ impl SimNet {
         self.queue.peek().map(|m| m.due)
     }
 
-    /// The next message due at or before `now`: from, to and the bytes. A
-    /// message whose link was cut while it was on the way is lost.
-    pub fn take_due(&mut self, now: Nanos) -> Option<(u16, u16, Bytes)> {
+    /// The next message due at or before `now`: from, to, the version it was
+    /// written at and the bytes. A message whose link was cut while it was
+    /// on the way is lost.
+    pub fn take_due(&mut self, now: Nanos) -> Option<(u16, u16, u16, Bytes)> {
         loop {
             if self.queue.peek()?.due > now {
                 return None;
@@ -223,7 +229,7 @@ impl SimNet {
                 continue;
             }
             self.stats.delivered += 1;
-            return Some((m.from, m.to, m.bytes));
+            return Some((m.from, m.to, m.version, m.bytes));
         }
     }
 
@@ -242,36 +248,52 @@ impl SimNet {
 mod tests {
     use super::*;
 
-    fn drain(net: &mut SimNet, now: Nanos) -> Vec<(u16, u16, Bytes)> {
+    fn drain(net: &mut SimNet, now: Nanos) -> Vec<(u16, u16, u16, Bytes)> {
         std::iter::from_fn(|| net.take_due(now)).collect()
     }
 
     #[test]
     fn a_message_arrives_after_its_latency_and_never_at_once() {
         let mut net = SimNet::new(1, 2, NetFaults::none());
-        net.send(100, 0, 1, Bytes::from_static(b"hello"));
+        net.send(100, 0, 1, 1, Bytes::from_static(b"hello"));
         assert!(net.take_due(100).is_none());
         let due = net.next_due().unwrap();
         assert!((100 + 50_000..=100 + 500_000).contains(&due));
         assert_eq!(
             drain(&mut net, due),
-            vec![(0, 1, Bytes::from_static(b"hello"))]
+            vec![(0, 1, 1, Bytes::from_static(b"hello"))]
         );
     }
 
     #[test]
     fn a_cut_holds_one_way_only_and_drops_what_is_on_the_way() {
         let mut net = SimNet::new(2, 2, NetFaults::none());
-        net.send(0, 0, 1, Bytes::from_static(b"before"));
+        net.send(0, 0, 1, 1, Bytes::from_static(b"before"));
         net.set_cut(0, 1, true);
-        net.send(0, 0, 1, Bytes::from_static(b"during"));
-        net.send(0, 1, 0, Bytes::from_static(b"back"));
+        net.send(0, 0, 1, 1, Bytes::from_static(b"during"));
+        net.send(0, 1, 0, 1, Bytes::from_static(b"back"));
         let got = drain(&mut net, Nanos::MAX);
-        assert_eq!(got, vec![(1, 0, Bytes::from_static(b"back"))]);
+        assert_eq!(got, vec![(1, 0, 1, Bytes::from_static(b"back"))]);
         assert_eq!(net.stats().cut, 2);
         net.heal();
-        net.send(0, 0, 1, Bytes::from_static(b"after"));
+        net.send(0, 0, 1, 1, Bytes::from_static(b"after"));
         assert_eq!(drain(&mut net, Nanos::MAX).len(), 1);
+    }
+
+    #[test]
+    fn the_version_a_message_was_written_at_arrives_with_it() {
+        let mut net = SimNet::new(3, 2, NetFaults::none());
+        net.send(0, 0, 1, 1, Bytes::from_static(b"old"));
+        net.send(0, 1, 0, 7, Bytes::from_static(b"new"));
+        let mut got = drain(&mut net, Nanos::MAX);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (0, 1, 1, Bytes::from_static(b"old")),
+                (1, 0, 7, Bytes::from_static(b"new")),
+            ]
+        );
     }
 
     #[test]
@@ -280,7 +302,7 @@ mod tests {
             let mut net = SimNet::new(seed, 3, NetFaults::default());
             for k in 0..500u64 {
                 let b = Bytes::from(k.to_le_bytes().to_vec());
-                net.send(k * 1000, (k % 3) as u16, ((k + 1) % 3) as u16, b);
+                net.send(k * 1000, (k % 3) as u16, ((k + 1) % 3) as u16, 1, b);
             }
             (drain(&mut net, Nanos::MAX), net.stats().clone())
         };
@@ -289,7 +311,7 @@ mod tests {
         assert!(sa.dropped > 0 && sa.duplicated > 0 && sa.held > 0);
         let order: Vec<u64> = a
             .iter()
-            .map(|(_, _, b)| u64::from_le_bytes(b[..8].try_into().unwrap()))
+            .map(|(_, _, _, b)| u64::from_le_bytes(b[..8].try_into().unwrap()))
             .collect();
         assert!(
             order.windows(2).any(|w| w[0] > w[1]),

@@ -95,11 +95,13 @@ struct Echo {
 }
 
 impl Inbound for Echo {
-    fn deliver(&self, message: Bytes) {
+    fn deliver(&self, version: u16, message: Bytes) {
         match read(&message) {
             Some((ASK, number, from)) => {
                 if let Some(links) = self.links.get() {
-                    links.send(from, self::message(ECHO, number, self.me));
+                    // The link back speaks the version the message came
+                    // at: both ends agree it from the same two hellos.
+                    links.send(from, version, self::message(ECHO, number, self.me));
                 }
             }
             Some((ECHO, number, _)) => {
@@ -168,7 +170,10 @@ impl LinkEnd {
         let give_up = Instant::now() + patience;
         loop {
             number += 1;
-            if self.round_trip(to, number, FIRST_WAIT).is_some() {
+            if self
+                .round_trip(to, self.version(to), number, FIRST_WAIT)
+                .is_some()
+            {
                 break;
             }
             if Instant::now() >= give_up {
@@ -181,10 +186,12 @@ impl LinkEnd {
                 ));
             }
         }
+        // The link is made now, and speaks the version its hellos agreed.
+        let version = self.version(to);
         let warm = Instant::now() + WARM_UP;
         while Instant::now() < warm {
             number += 1;
-            let _ = self.round_trip(to, number, LOST_AFTER);
+            let _ = self.round_trip(to, version, number, LOST_AFTER);
         }
         let mut trips = RoundTrips {
             from: self.me,
@@ -198,7 +205,7 @@ impl LinkEnd {
         let deadline = started + duration;
         while Instant::now() < deadline {
             number += 1;
-            match self.round_trip(to, number, LOST_AFTER) {
+            match self.round_trip(to, version, number, LOST_AFTER) {
                 Some(took) => {
                     trips.latency.record(took.as_nanos() as u64);
                     trips.done += 1;
@@ -210,13 +217,22 @@ impl LinkEnd {
         Ok(trips)
     }
 
-    /// Sends message `number` to node `to` and waits for it to come back,
-    /// for at most `wait`. Returns how long it took, or `None` if it was
-    /// dropped or did not come back in time.
-    fn round_trip(&self, to: u16, number: u64, wait: Duration) -> Option<Duration> {
+    /// The version of the peer protocol the link to node `to` speaks, which
+    /// a message to it is sent at.
+    fn version(&self, to: u16) -> u16 {
+        let mut versions = vec![0; usize::from(to) + 1];
+        self.shared.versions(&mut versions);
+        versions[usize::from(to)]
+    }
+
+    /// Sends message `number` to node `to`, over a link that speaks
+    /// `version`, and waits for it to come back, for at most `wait`.
+    /// Returns how long it took, or `None` if it was dropped or did not
+    /// come back in time.
+    fn round_trip(&self, to: u16, version: u16, number: u64, wait: Duration) -> Option<Duration> {
         // The clock starts before the message is handed to the link.
         let sent = Instant::now();
-        if !self.shared.send(to, message(ASK, number, self.me)) {
+        if !self.shared.send(to, version, message(ASK, number, self.me)) {
             // The link is full or there is no such node: not at once again.
             std::thread::sleep(Duration::from_millis(1));
             return None;

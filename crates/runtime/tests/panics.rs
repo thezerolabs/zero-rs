@@ -277,7 +277,7 @@ impl PeerLinks for NoPeers {
         Ok(())
     }
 
-    fn send(&self, _to: u16, _message: Bytes) -> bool {
+    fn send(&self, _to: u16, _version: u16, _message: Bytes) -> bool {
         false
     }
 
@@ -363,7 +363,7 @@ impl PeerLinks for NetLinks {
         Ok(())
     }
 
-    fn send(&self, to: u16, message: Bytes) -> bool {
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         let inbound = self
             .net
             .nodes
@@ -374,7 +374,7 @@ impl PeerLinks for NetLinks {
             .flatten();
         match inbound {
             Some(inbound) => {
-                inbound.deliver(message);
+                inbound.deliver(version, message);
                 true
             }
             None => false,

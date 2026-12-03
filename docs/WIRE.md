@@ -10,6 +10,10 @@ the disagreement is a bug in one of them.
 The Rust crates `zero-rs-wire` (the protocol with no I/O) and
 `zero-rs-client` (a blocking client) implement it.
 
+Section 11 states the protocol the nodes of a group speak to each other,
+which no client speaks, and the rule that lets a group be upgraded one node
+at a time.
+
 ## 1. Conventions
 
 * All integers of fixed size are unsigned and little-endian: `u8`, `u16`,
@@ -665,3 +669,134 @@ A short list for a client written from this document:
    What is sent again on a new connection may keep its request ids if it
    goes in the order of its ids and before anything new, which then has
    higher ids: a subscribe sent again keeps the rule of section 7.1.
+
+## 11. Between nodes
+
+The nodes of a group speak the peer protocol to each other, over plain TCP
+or over TLS under the protocol identifier `zr-peer`. Its messages are those
+of `crates/cluster/src/message.rs`, and the connections that carry them are
+those of `crates/runtime/src/links.rs`. Where this section and that code
+disagree, the code is what runs.
+
+### 11.1 Frames
+
+A connection between two nodes carries frames, each a `u32` length and then
+that many bytes. Bit 31 of the length says whose frame it is:
+
+* Bit 31 clear: a message of a partition's group, of the length given. A
+  frame of length 0 holds nothing and is skipped.
+* Bit 31 set: a frame of the node, of the length in the other 31 bits. It
+  begins with a `u8` kind, a `u8` version of the kind and the `u32`
+  CRC-32C (Castagnoli) of the rest of the frame.
+
+A reader takes no frame, of either class, longer than the largest message
+it takes, and closes the connection on one.
+
+The kinds of frames of the node:
+
+| Kind | What it carries |
+|------|-----------------|
+| 1 | The hello (section 11.2). |
+| 2 | Entries of the table of partitions: changes pushed, or the answer to a digest. |
+| 3 | A digest of the table of partitions. |
+| 4 | A node's entry: the node's own marks. |
+| 5 | A control frame of the RDMA transport. The first byte of what follows the CRC names it: 1 `Offer`, 2 `Accept`, 3 `No`, 4 `Switch`, 5 `Down`, 6 `Ping`, 7 `Pong`. |
+
+Kinds 2 to 5 are set aside: no node of this release sends them yet, and a
+node skips them as any kind it does not know (step 5 of section 11.2). A new
+kind, or a new first byte of kind 5, is added to this table in the same
+commit that first sends it, and the commit that first sends a kind set aside
+here takes it off that list. A number once in the table is never given
+another meaning.
+
+### 11.2 The hello
+
+Every connection between nodes opens with a hello: a frame of the node of
+kind 1, which each end sends once.
+
+```
+u32  length, with bit 31 set: 20 with no field
+u8   kind = 1
+u8   version of the kind = 1
+u32  CRC-32C of everything after it
+u64  cluster id
+u16  node number
+u16  lowest version of the peer protocol the node speaks
+u16  highest version of the peer protocol the node speaks
+...  fields to the end of the frame: u8 id, u8 length, that many bytes
+```
+
+The bytes from the cluster id to the highest version are the fixed part,
+which no later version of the kind changes: a later version only adds
+fields, and a reader reads the fixed part whatever the version of the kind.
+A reader skips a field whose id it does not know. No field is defined yet;
+id 1 is kept for the address a node says it listens at.
+
+1. The node that dials makes the connection. Over TLS, the handshake and the
+   proof of each end's replica number come first. It sends its hello, and
+   then nothing until it has read the answer.
+2. Until a hello has been read, a frame that is not a frame of the node of
+   at most 64 bytes closes the connection. So do a hello of another kind,
+   one of version 0 of the kind, one whose CRC does not match, one whose
+   fields do not fill it, one whose range holds no version (a lowest of 0,
+   or a lowest above the highest), and a hello that has not come whole
+   within the setup time, 2 seconds.
+3. The node that accepts checks the cluster and the node. Over TLS the node
+   must be the replica its certificate proved. Over plain TCP a node number
+   that is a replica of the group is the sender each message on the
+   connection must then name (rule 2 of section 11.4). It answers with its
+   own hello, whether it takes the connection or not, so that the other end
+   can tell why, and closes the connection if it does not take it.
+4. The node that dialled checks the answer: the cluster, that the node is
+   the one it dialled, and the version (section 11.3).
+5. From then on, frames go one way, from the node that dialled. A frame of
+   the node of a kind the reader does not know, a second hello among them,
+   is skipped by its length and counted.
+
+### 11.3 The version of a link
+
+Versions of the peer protocol are numbered from 1. Each node speaks a range
+of them, from its lowest to its highest. Each end of a connection works out
+the version of the link alone, from the two ranges: the lower of the two
+highest, if it is not below the higher of the two lowest. Both ends get the
+same answer, so no byte says it.
+
+If the ranges share no version, both ends refuse the link, name why (no
+shared version, with both ranges) and count it. The node that dialled tries
+again later, since the other may be upgraded in the meantime. A hello of
+another cluster, or from a node other than the one dialled, is refused the
+same way, with a reason of its own.
+
+Every message on a link is written and read at the link's version.
+
+### 11.4 The rule
+
+1. At a given version every message is frozen: its tag, its bytes, and that
+   nothing follows them. A reader refuses bytes after a message.
+2. Every message of every version begins with the same 15 bytes: a `u8`
+   tag, the `u64` cluster id, the `u32` partition and the `u16` sender at
+   bytes 13 and 14. A node reads them without knowing the version: the
+   sender is checked against the node the connection proved. What follows
+   the sender may differ from one version to the next.
+3. A change a node cannot do without, such as a field added to a message or
+   a meaning changed, comes as a new version. A release that raises its
+   newest version keeps the one before it in the range it speaks unless
+   told otherwise, so that a node of the release before links with it and
+   a group is upgraded one node at a time; a later release may drop it.
+4. A field added at a version has a meaning stated for its absence, which
+   holds at every version before it, since a node reads its peers at every
+   version of its range. A value that a version cannot say is not sent at
+   that version.
+5. An addition a node can do without comes as a new tag, which a node that
+   does not know it drops and counts while the link stays up; or, if it is
+   not a partition's, as a new kind of frame of the node, which a node that
+   does not know it skips and counts.
+6. The protocol identifier `zr-peer` names the framing below the hello. It
+   does not change with the version.
+7. Version 1 is the messages as release 0.2 sends them, with no hello, so a
+   group of 0.2 is upgraded to 0.3 all at once. Version 2 gathers every
+   field 0.3 adds to a message, and is frozen when 0.3 is released. Unless
+   told otherwise, a node of 0.3 speaks version 2 alone, since no node
+   before it says a hello; a release after it that adds a version speaks
+   that version and the one before it (rule 3), so from 0.3 on a group is
+   upgraded one node at a time.

@@ -308,6 +308,9 @@ mod tests {
             windows: Vec::new(),
             stuck_timers: Vec::new(),
             peers_refused: Vec::new(),
+            unknown_messages: 0,
+            unreadable_messages: 0,
+            last_dropped: Vec::new(),
         }
     }
 

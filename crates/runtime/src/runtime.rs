@@ -30,7 +30,9 @@ use crate::links::{KeyPlacement, PeerLinks};
 use crate::load::{self, TablesConfig};
 use crate::partition::Partition;
 use crate::request::{Request, Token};
-use crate::shared::{EmbeddedShare, PartShared, Shared, Sleeps, later, shutting_down};
+use crate::shared::{
+    DroppedMessage, EmbeddedShare, PartShared, PeerDrops, Shared, Sleeps, later, shutting_down,
+};
 use crate::slot::{self, Call};
 use crate::stats::PartitionStats;
 use crate::storage::{DirStorage, Storage};
@@ -654,6 +656,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             followers_by: OnceLock::new(),
             left_running: lease.left(),
             peers_refused: Mutex::new(Vec::new()),
+            peer_drops: PeerDrops::default(),
             cfg,
             system: Arc::new(SystemShared::new(0)),
         });
@@ -1403,6 +1406,18 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         }
         stuck_timers.extend(health.stuck.iter().map(|id| (partition, *id)));
     }
+    // The counts first: a message they count is in the list by the time
+    // the list is read.
+    let drops = &shared.peer_drops;
+    let unknown_messages = drops.unknown.load(Ordering::Relaxed);
+    let unreadable_messages = drops.unreadable.load(Ordering::Relaxed);
+    let last_dropped = drops
+        .last
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .copied()
+        .collect();
     Health {
         partitions: shared.parts.len() as u32,
         stopped,
@@ -1426,6 +1441,9 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone(),
+        unknown_messages,
+        unreadable_messages,
+        last_dropped,
     }
 }
 
@@ -1570,6 +1588,24 @@ pub struct Health {
     ///
     /// [`Inbound::peer_refused`]: crate::Inbound::peer_refused
     pub peers_refused: Vec<String>,
+    /// How many messages from peers since the start were of a tag this
+    /// node does not know, and were dropped: messages a newer node added,
+    /// which an older one does without, as while a group is upgraded one
+    /// node at a time. The links they came over stay up.
+    ///
+    /// It does not make the runtime unhealthy.
+    pub unknown_messages: u64,
+    /// How many messages from peers since the start could not be read at
+    /// the version of the peer protocol of the link they came over, and
+    /// were dropped. A node of this software sends none: one that does is
+    /// faulty, or is something else.
+    ///
+    /// It does not make the runtime unhealthy: the protocol sends again
+    /// what matters, and a node cannot stop its peers from sending.
+    pub unreadable_messages: u64,
+    /// The newest of both, oldest first, up to 16: from whom, at which
+    /// version, and why.
+    pub last_dropped: Vec<DroppedMessage>,
 }
 
 impl Health {

@@ -35,21 +35,41 @@
 //! cannot be reached is tried again after a pause that doubles, up to
 //! [`LinkConfig::max_backoff`], and what is sent to it meanwhile is dropped.
 //!
+//! Every connection between two nodes opens with a hello, each way: the
+//! node that dials sends its own, and the node that takes the connection
+//! answers with its own once it has read it. A hello says the cluster, the
+//! node, and the lowest and highest versions of the peer protocol, the
+//! messages replicas send each other, that the node speaks
+//! ([`LinkConfig::versions`]). A link speaks the highest version both its
+//! nodes speak, which each end works out alone from the two hellos, and its
+//! messages are encoded at that version ([`PeerLinks::versions`]). A link
+//! whose nodes speak no version in common, are of other clusters, or whose
+//! answer comes from another node than the one dialled, is refused at both
+//! ends, counted, and recorded with why ([`TcpLinks::refusals`]). On the
+//! wire a hello is a frame of the node, not a message of a partition, as
+//! bit 31 of its length says: the length, then its kind (1, a hello) and
+//! the version of the kind (1), the CRC-32C of what follows, the cluster
+//! (eight bytes), the node (two), and the lowest and highest versions (two
+//! each), every number little-endian, then fields of an identifier, a
+//! length and a value, which a node that does not know them skips; 24
+//! bytes with no field. Before its hello, a connection that sends anything
+//! but a frame of the node of at most 64 bytes is refused. A frame of
+//! length 0 and a frame of the node of a kind this node does not know are
+//! skipped after it: a newer node may send either, and an older one does
+//! without them.
+//!
 //! The connections a node takes from its peers are bounded too, and a
 //! connection that has not yet proved which replica it is holds less than
 //! one that has. Over a [`LinkSecurity`] a connection proves it by its
-//! setup; over plain TCP, where nothing is proved, by a first whole message
-//! that names a replica of the group, other than this node, as its sender.
-//! A connection has two seconds to bring its whole setup and its hello,
-//! however it spaces its bytes, and over plain TCP its first whole message
-//! too, which may be as long as [`LinkConfig::max_message`] (4 MiB by
-//! default, some 17 Mbit/s for two seconds); otherwise it is closed and
-//! counted as refused.
-//! A connection whose peer closes it, or gives up on it, before then is
-//! counted as abandoned instead: a slow start or load shows there, an
-//! impostor does not. Over plain TCP a connection whose first message
-//! names no replica of the group is then read on, unproven, for as long as
-//! it lasts. One address holds at most
+//! setup, and a hello that names the replica it proved; over plain TCP,
+//! where nothing is proved, by a hello that names a replica of the group,
+//! other than this node. A connection has two seconds to bring its whole
+//! setup and its hello, however it spaces its bytes; otherwise it is closed
+//! and counted as refused. A connection whose peer closes it, or gives up
+//! on it, before then is counted as abandoned instead: a slow start or
+//! load shows there, an impostor does not. Over plain TCP a connection
+//! whose hello names no replica of the group is then read on, unproven,
+//! for as long as it lasts. One address holds at most
 //! [`LinkConfig::max_unproven_per_address`] unproven connections in the
 //! room there is for them, so connections that say nothing, from one
 //! address, cannot keep out the replicas at other addresses. That room is
@@ -67,9 +87,8 @@
 //! from a replica's address shares its kept slots, and a replica that dials
 //! from another address than the one it listens at, as from a host with
 //! several addresses, through address translation, or from a temporary
-//! IPv6 address, finds none. Over plain TCP a first message that names a
-//! replica is believed (D351), so it is no guard against a sender that
-//! names one.
+//! IPv6 address, finds none. Over plain TCP a hello that names a replica is
+//! believed (D351), so it is no guard against a sender that names one.
 //!
 //! A connection that proves a replica takes the place of that replica's
 //! older connection, if one is still read, and closes it: each peer sends
@@ -78,29 +97,32 @@
 //! dead one holding a slot. A replica that vanishes and never dials again
 //! leaves its last connection holding one slot, and nothing bounds for how
 //! long: a node writes nothing on the connections it takes but its answer
-//! to their hello, and they have no keep-alive. Over plain TCP a sender whose first message names a
-//! replica takes that replica's place too, and so can cut it off, as it can
-//! already speak as it (D351).
+//! to their hello, and they have no keep-alive. Over plain TCP a sender
+//! whose hello names a replica takes that replica's place too, and so can
+//! cut it off, as it can already speak as it (D351).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use zr_cluster::Versions;
 use zr_core::RoutingSeed;
 
 /// Where a node's links hand the messages that arrive, and what they ask of
 /// the node: how it places keys, and whom to name when a peer places them
 /// otherwise.
 pub trait Inbound: Send + Sync + 'static {
-    /// Takes one message as it arrived. It must not block: a message that
-    /// finds no room is dropped.
-    fn deliver(&self, message: Bytes);
+    /// Takes one message as it arrived, over a link that speaks `version`
+    /// of the peer protocol: the version it was encoded at, and is to be
+    /// read at. It must not block: a message that finds no room is dropped.
+    fn deliver(&self, version: u16, message: Bytes);
 
     /// How this node places keys, which its links tell each peer as they
     /// connect to it, and hold each peer that connects to them to. A
@@ -150,15 +172,29 @@ pub trait PeerLinks: Send + Sync + 'static {
     /// Starts carrying messages, and hands what arrives to `inbound`.
     fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()>;
 
-    /// Queues one message for replica `to`. It never blocks. Returns false
-    /// if the message was dropped: the link is full or down, or there is no
-    /// such peer.
+    /// Queues one message for replica `to`, encoded at `version` of the
+    /// peer protocol, the version [`versions`](Self::versions) gave for
+    /// that replica. It never blocks. Returns false if the message was
+    /// dropped: the link is full or down, or there is no such peer. A
+    /// message whose link speaks another version when it is to be written,
+    /// having been set up again meanwhile with a peer that now speaks other
+    /// versions, is dropped then.
     ///
     /// It must be harmless after [`stop`](Self::stop): the message is
     /// dropped, and the call neither blocks nor panics. A
     /// partition's thread that a shutdown left running may still send as it
     /// ends, after the runtime has stopped the links.
-    fn send(&self, to: u16, message: Bytes) -> bool;
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool;
+
+    /// Writes into `into[i]`, for each replica `i` it has room for, the
+    /// version of the peer protocol the link to that replica speaks: the
+    /// version its last connection agreed, or the lowest this node speaks
+    /// before any. What it writes for this node says nothing. Links that do
+    /// not agree a version, as in tests, speak the first, as this default
+    /// says.
+    fn versions(&self, into: &mut [u16]) {
+        into.fill(Versions::RELEASED.lowest());
+    }
 
     /// Stops carrying messages. The link threads end soon after.
     fn stop(&self);
@@ -227,14 +263,14 @@ pub struct LinkConfig {
     /// How many messages wait for one peer before more are dropped.
     pub queue: usize,
     /// The longest message taken from a peer. A peer that sends a longer
-    /// one has its connection closed.
+    /// one has its connection closed. It must be less than 2^31, since a
+    /// length with bit 31 set is that of a frame of the node:
+    /// [`TcpLinks::new`] refuses links whose setting is not.
     pub max_message: usize,
     /// How many connections from peers are read at once. More are closed
-    /// as they come. A connection that is not set up within two seconds is
-    /// closed and gives its slot back: over plain TCP, where there is no
-    /// setup, one that has not brought its first whole message by then,
-    /// which may be as long as [`max_message`](Self::max_message). It must
-    /// be more than
+    /// as they come. A connection that is not set up within two seconds,
+    /// its hello read, is closed and gives its slot back. It must be more
+    /// than
     /// [`max_unproven_per_address`](Self::max_unproven_per_address), so that
     /// one address cannot hold every slot: [`TcpLinks::new`] refuses links
     /// whose settings let it, with an error that names both.
@@ -248,10 +284,10 @@ pub struct LinkConfig {
     /// and counted in [`LinkStats::refused_per_address`], unless replicas of
     /// the group listen at that address and it has a kept slot left (see
     /// [`reserved_for_proven`](Self::reserved_for_proven)). A connection
-    /// proves it over a [`LinkSecurity`] by its setup, and over plain TCP by
-    /// a first whole message that names a replica of the group, other than
-    /// this node, as its sender; it then no longer counts here. 0 is taken
-    /// as 1.
+    /// proves it over a [`LinkSecurity`] by its setup and a hello that names
+    /// the replica it proved, and over plain TCP by a hello that names a
+    /// replica of the group, other than this node; it then no longer counts
+    /// here. 0 is taken as 1.
     pub max_unproven_per_address: usize,
     /// How many of the [`max_inbound`](Self::max_inbound) slots are kept
     /// for the addresses the group's replicas listen at, as the list of
@@ -283,6 +319,19 @@ pub struct LinkConfig {
     /// that, so that one address never holds all the room there is for
     /// unproven connections.
     pub reserved_for_proven: usize,
+    /// The versions of the peer protocol this node speaks, which its hello
+    /// says. A link speaks the highest version both its nodes speak, and is
+    /// refused at both ends if they speak none in common. By default the
+    /// versions the newest release speaks, [`Versions::RELEASED`]: a group
+    /// is upgraded one node at a time by releases that each speak the
+    /// version before theirs too. Versions this build cannot encode are
+    /// refused by [`TcpLinks::new`], with an error that names both.
+    pub versions: Versions,
+    /// The cluster this node is of, as its group's
+    /// [`GroupConfig::cluster_id`](crate::GroupConfig::cluster_id) says,
+    /// which its hello says: a link to a node of another cluster is refused
+    /// at both ends. 0 by default.
+    pub cluster_id: u64,
 }
 
 impl Default for LinkConfig {
@@ -294,6 +343,8 @@ impl Default for LinkConfig {
             max_backoff: Duration::from_secs(1),
             max_unproven_per_address: 8,
             reserved_for_proven: 16,
+            versions: Versions::RELEASED,
+            cluster_id: 0,
         }
     }
 }
@@ -324,8 +375,30 @@ impl LinkConfig {
 
     /// Refuses settings under which one address could hold all the room
     /// there is for connections not yet proven: `max_inbound` no more than
-    /// `max_unproven_per_address`. The error names both.
+    /// `max_unproven_per_address`. The error names both. Refuses too a
+    /// `max_message` that a length with bit 31 set could reach, and
+    /// versions this build cannot encode.
     fn check(&self) -> io::Result<()> {
+        if self.max_message >= NODE_FRAME as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "max_message ({}) must be less than 2^31: a length with bit 31 set is that \
+                     of a frame of the node",
+                    self.max_message
+                ),
+            ));
+        }
+        if !self.versions.within(Versions::KNOWN) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "versions ({}) must be among those of the peer protocol this build knows ({})",
+                    self.versions,
+                    Versions::KNOWN
+                ),
+            ));
+        }
         if self.max_inbound <= self.per_address() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -349,27 +422,30 @@ pub struct LinkStats {
     /// Messages read from peers.
     pub received: u64,
     /// Messages dropped: their peer's queue was full, or the peer could
-    /// not be reached.
+    /// not be reached, or their link no longer spoke the version they were
+    /// encoded at.
     pub dropped: u64,
+    /// Of [`dropped`](Self::dropped), the messages whose link no longer
+    /// spoke the version they were encoded at when they were to be written:
+    /// it was set up again after they were queued, with a peer that now
+    /// speaks other versions.
+    pub stale: u64,
     /// Connections made to peers, set up, and whose hello the peer
     /// answered.
     pub connects: u64,
     /// Connections to peers that could not be made or set up: the peer was
-    /// down, could not prove it is the replica dialled, or did not answer
-    /// the hello with its own in the time a setup may take, as a peer that
-    /// places keys otherwise does not. Each is tried again after a pause
-    /// that doubles.
+    /// down, could not prove it is the replica dialled, or answered with a
+    /// hello this node would not take, or with none. Each is tried again
+    /// after a pause that doubles.
     pub failed: u64,
     /// Connections from peers this node closed: too many at once, or too
     /// many from one address before they proved which replica they are, a
     /// setup it would not take (a certificate, a record or a name) or that
-    /// took too long, a hello that did not come in that time, that is not
-    /// this version's or that places keys otherwise
-    /// ([`misplaced`](Self::misplaced)), over plain TCP a first whole
-    /// message that did not come in the time a setup may take, bytes the
-    /// stream could not take,
-    /// a message too long, or a message that names another sender than the
-    /// replica the peer proved it is. A connection its peer closed, or gave
+    /// took too long, a hello it would not take (including one that places
+    /// keys otherwise, [`misplaced`](Self::misplaced)), or none, in the
+    /// time a setup may take, bytes the stream could not take, a message
+    /// too long, or a message that names another sender than the replica
+    /// the peer proved it is. A connection its peer closed, or gave
     /// up on, during its setup is not refused but
     /// [`abandoned`](Self::abandoned).
     pub refused: u64,
@@ -383,8 +459,7 @@ pub struct LinkStats {
     /// Connections from peers that the peer closed, or gave up on, during
     /// their setup, before this node had taken or refused them: over a
     /// [`LinkSecurity`], a setup the peer ended by closing or resetting the
-    /// connection, or by turning this node down; over plain TCP, a
-    /// connection closed before its first whole message; over either, one
+    /// connection, or by turning this node down; over either, a connection
     /// closed before its whole hello. A slow start or
     /// load shows here, an impostor does not: a connection that brings a
     /// certificate, a record or a name this node would not take is
@@ -411,6 +486,171 @@ pub struct LinkStats {
     /// Of [`inbound`](Self::inbound), those that have not yet proved which
     /// replica they are.
     pub inbound_unproven: u64,
+    /// Links refused because their two nodes speak no version of the peer
+    /// protocol in common, at either end: each is counted in
+    /// [`failed`](Self::failed) too at the end that dialled, or in
+    /// [`refused`](Self::refused) at the end that took the connection, and
+    /// recorded in [`TcpLinks::refusals`].
+    pub versions_refused: u64,
+    /// Frames of the node, not messages of a partition, of a kind this node
+    /// does not know, skipped on connections already set up: additions of a
+    /// newer node that this one does without.
+    pub skipped: u64,
+}
+
+/// Why a link was refused at its hello: a [`Refusal`] says it, with which
+/// peer and at which end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LinkRefusal {
+    /// The two nodes speak no version of the peer protocol in common:
+    /// `ours` are this node's, `theirs` the peer's. One of them is to be
+    /// upgraded, or a release was skipped.
+    NoSharedVersion {
+        /// The versions this node speaks.
+        ours: Versions,
+        /// The versions the peer speaks.
+        theirs: Versions,
+    },
+    /// The peer is of another cluster.
+    OtherCluster {
+        /// This node's cluster.
+        ours: u64,
+        /// The peer's.
+        theirs: u64,
+    },
+    /// The peer said it is another replica than the one dialled, or, over a
+    /// [`LinkSecurity`], than the one it proved: the list of peers is
+    /// wrong, or a node runs with the wrong number.
+    OtherNode {
+        /// The replica dialled, or proved.
+        expected: u16,
+        /// The replica its hello said.
+        said: u16,
+    },
+    /// The peer did not open with a hello, or sent one that is not whole
+    /// and sound: a node of a release before hellos, or no node at all.
+    NoHello,
+}
+
+impl fmt::Display for LinkRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LinkRefusal::NoSharedVersion { ours, theirs } => write!(
+                f,
+                "no version of the peer protocol in common: this node speaks {ours}, the peer \
+                 {theirs}"
+            ),
+            LinkRefusal::OtherCluster { ours, theirs } => write!(
+                f,
+                "a node of cluster {theirs}, not of this node's cluster {ours}"
+            ),
+            LinkRefusal::OtherNode { expected, said } => {
+                write!(
+                    f,
+                    "the peer said it is replica {said}, not replica {expected}"
+                )
+            }
+            LinkRefusal::NoHello => f.write_str("the peer did not open with a hello"),
+        }
+    }
+}
+
+/// A link refused at its hello, as [`TcpLinks::refusals`] records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Refusal {
+    /// The replica the peer is: the one dialled, the one it proved, or the
+    /// one its hello said. None for a connection taken over plain TCP that
+    /// brought no hello.
+    pub peer: Option<u16>,
+    /// The address of the peer, without its port.
+    pub address: IpAddr,
+    /// Whether this node dialled the connection, or took it.
+    pub dialled: bool,
+    /// Why it was refused.
+    pub why: LinkRefusal,
+    /// How many times it was refused for that reason, at that end, since
+    /// the entry was made.
+    pub times: u64,
+}
+
+/// How many refusals [`TcpLinks::refusals`] keeps.
+const REFUSALS_KEPT: usize = 16;
+
+/// A message queued for a peer: the version of the peer protocol it was
+/// encoded at, and its bytes.
+type Queued = (u16, Bytes);
+
+/// Bit 31 of a frame's length: the frame is the node's, not a message of a
+/// partition.
+const NODE_FRAME: u32 = 1 << 31;
+/// The longest frame taken before a connection's hello has been read.
+const MAX_OPENING: usize = 64;
+/// The kind of frame of the node that a hello is.
+const HELLO: u8 = 1;
+/// The version of the hello's kind this build writes. A later version of
+/// the kind adds fields, and never changes the fixed part.
+const HELLO_VERSION: u8 = 1;
+/// The bytes of a frame of the node before what its CRC covers: its kind,
+/// the version of the kind and the CRC.
+const NODE_HEAD: usize = 6;
+/// The bytes of a hello's fixed part: the cluster, the node, and the lowest
+/// and highest versions.
+const HELLO_FIXED: usize = 14;
+/// A hello with no field, its length included.
+const HELLO_BYTES: usize = 4 + NODE_HEAD + HELLO_FIXED;
+
+/// What a node says first on each connection to another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hello {
+    cluster_id: u64,
+    node: u16,
+    versions: Versions,
+}
+
+impl Hello {
+    /// The hello on the wire, with no field.
+    fn bytes(&self) -> [u8; HELLO_BYTES] {
+        let mut out = [0u8; HELLO_BYTES];
+        let len = (NODE_HEAD + HELLO_FIXED) as u32 | NODE_FRAME;
+        out[..4].copy_from_slice(&len.to_le_bytes());
+        out[4] = HELLO;
+        out[5] = HELLO_VERSION;
+        out[10..18].copy_from_slice(&self.cluster_id.to_le_bytes());
+        out[18..20].copy_from_slice(&self.node.to_le_bytes());
+        out[20..22].copy_from_slice(&self.versions.lowest().to_le_bytes());
+        out[22..24].copy_from_slice(&self.versions.highest().to_le_bytes());
+        let crc = zr_base::crc32c(&out[4 + NODE_HEAD..]);
+        out[6..10].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Reads a hello from what follows the length of a frame of the node.
+    /// None if it is not one: another kind, a CRC that does not match, a
+    /// fixed part cut short, a range of no versions, or fields that do not
+    /// fill the frame. Fields are skipped, since none is known yet.
+    fn read(frame: &[u8]) -> Option<Hello> {
+        let (head, rest) = frame.split_at_checked(NODE_HEAD)?;
+        if head[0] != HELLO || head[1] == 0 || zr_base::crc32c(rest).to_le_bytes() != head[2..] {
+            return None;
+        }
+        let (fixed, mut fields) = rest.split_at_checked(HELLO_FIXED)?;
+        while let [_, len, more @ ..] = fields {
+            fields = more.get(usize::from(*len)..)?;
+        }
+        if !fields.is_empty() {
+            return None;
+        }
+        let u16_at = |at: usize| u16::from_le_bytes([fixed[at], fixed[at + 1]]);
+        let mut cluster = [0u8; 8];
+        cluster.copy_from_slice(&fixed[..8]);
+        Some(Hello {
+            cluster_id: u64::from_le_bytes(cluster),
+            node: u16_at(8),
+            versions: Versions::new(u16_at(10), u16_at(12))?,
+        })
+    }
 }
 
 /// How long a link thread waits before it looks whether it is to stop.
@@ -427,37 +667,6 @@ const GATHER: usize = 256 * 1024;
 /// hello to be exchanged after it, and a connection over plain TCP to bring
 /// its hello and its first whole message.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// How each connection between replicas begins: a length of 0, which no
-/// reader of messages takes, so that a node of a version without the hello
-/// refuses it, then `zrl` and the version of the hello.
-const HELLO_HEAD: [u8; 8] = [0, 0, 0, 0, b'z', b'r', b'l', 1];
-
-/// The length of a hello: its head, then the number of partitions, four
-/// bytes little-endian, and the routing seed's fingerprint, eight bytes
-/// little-endian.
-const HELLO_LEN: usize = 20;
-
-/// The hello of a node that places keys as `placement` says.
-fn hello(placement: KeyPlacement) -> [u8; HELLO_LEN] {
-    let mut out = [0u8; HELLO_LEN];
-    out[..8].copy_from_slice(&HELLO_HEAD);
-    out[8..12].copy_from_slice(&placement.partitions.to_le_bytes());
-    out[12..].copy_from_slice(&placement.fingerprint.to_le_bytes());
-    out
-}
-
-/// How a hello of this version says its node places keys.
-fn placement_of(hello: &[u8; HELLO_LEN]) -> KeyPlacement {
-    let mut partitions = [0u8; 4];
-    partitions.copy_from_slice(&hello[8..12]);
-    let mut fingerprint = [0u8; 8];
-    fingerprint.copy_from_slice(&hello[12..]);
-    KeyPlacement {
-        partitions: u32::from_le_bytes(partitions),
-        fingerprint: u64::from_le_bytes(fingerprint),
-    }
-}
 
 /// What a node is told of a peer refused for placing keys otherwise: where
 /// it connected from, the replica it proved it is if it did, and how each
@@ -497,6 +706,7 @@ struct State {
     sent: AtomicU64,
     received: AtomicU64,
     dropped: AtomicU64,
+    stale: AtomicU64,
     connects: AtomicU64,
     failed: AtomicU64,
     refused: AtomicU64,
@@ -504,8 +714,48 @@ struct State {
     abandoned: AtomicU64,
     misplaced: AtomicU64,
     taken_into_reserve: AtomicU64,
+    versions_refused: AtomicU64,
+    skipped: AtomicU64,
     /// The connections from peers being read.
     held: Mutex<Held>,
+    /// The version the link to each replica speaks, by its number.
+    versions: Box<[AtomicU16]>,
+    /// The newest refusals, oldest first, at most [`REFUSALS_KEPT`].
+    refusals: Mutex<VecDeque<Refusal>>,
+}
+
+impl State {
+    /// Counts and records a link refused at its hello. A refusal equal to
+    /// one recorded, of the same peer at the same end for the same reason,
+    /// raises that one's count and becomes the newest, so that a peer tried
+    /// again every second does not push out every other reason.
+    fn refuse(&self, peer: Option<u16>, address: IpAddr, dialled: bool, why: LinkRefusal) {
+        let mut kept = lock(&self.refusals);
+        // Counted under the lock, so that the count and the record agree
+        // whenever both are read.
+        if matches!(why, LinkRefusal::NoSharedVersion { .. }) {
+            self.versions_refused.fetch_add(1, Ordering::Relaxed);
+        }
+        let same =
+            |r: &Refusal| (r.peer, r.address, r.dialled, r.why) == (peer, address, dialled, why);
+        let refusal = match kept.iter().position(same).and_then(|at| kept.remove(at)) {
+            Some(again) => Refusal {
+                times: again.times + 1,
+                ..again
+            },
+            None => Refusal {
+                peer,
+                address,
+                dialled,
+                why,
+                times: 1,
+            },
+        };
+        if kept.len() >= REFUSALS_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(refusal);
+    }
 }
 
 /// What decides which connections from peers a node takes, as its settings
@@ -796,6 +1046,41 @@ impl Node {
     fn is_peer(&self, replica: u16) -> bool {
         replica != self.me && usize::from(replica) < self.replicas
     }
+
+    /// The hello this node says.
+    fn hello(&self) -> Hello {
+        Hello {
+            cluster_id: self.cfg.cluster_id,
+            node: self.me,
+            versions: self.cfg.versions,
+        }
+    }
+
+    /// The version a link whose other end said `theirs` speaks, or why it
+    /// is refused; with `expected`, the replica the other end must be.
+    fn judge(&self, theirs: &Hello, expected: Option<u16>) -> Result<u16, LinkRefusal> {
+        if theirs.cluster_id != self.cfg.cluster_id {
+            return Err(LinkRefusal::OtherCluster {
+                ours: self.cfg.cluster_id,
+                theirs: theirs.cluster_id,
+            });
+        }
+        if let Some(expected) = expected
+            && theirs.node != expected
+        {
+            return Err(LinkRefusal::OtherNode {
+                expected,
+                said: theirs.node,
+            });
+        }
+        self.cfg
+            .versions
+            .shared(theirs.versions)
+            .ok_or(LinkRefusal::NoSharedVersion {
+                ours: self.cfg.versions,
+                theirs: theirs.versions,
+            })
+    }
 }
 
 /// Links over TCP: a listener for the peers, and a connection to each of
@@ -809,13 +1094,10 @@ impl Node {
 /// replica, so plain links are the choice for a network the group trusts
 /// (D351).
 ///
-/// Each connection begins, after its setup, with the hello of the node that
-/// dialled: a length of 0, `zrl` and the version 1, then the number of
-/// partitions, four bytes little-endian, and the routing seed's
-/// fingerprint, eight bytes little-endian, 20 bytes in all. The node
-/// dialled answers with its own if the two agree, and closes the connection
-/// otherwise. Then each message goes on the wire as its length, four bytes
-/// little-endian, then the message.
+/// Each connection opens with a hello each way, which says the cluster, the
+/// node, the versions of the peer protocol it speaks, and how it places
+/// keys; the link speaks the highest version both hold. A message then goes
+/// on the wire as its length, four bytes little-endian, then the message.
 pub struct TcpLinks {
     me: u16,
     peers: Vec<SocketAddr>,
@@ -823,8 +1105,8 @@ pub struct TcpLinks {
     admission: Arc<Admission>,
     local: SocketAddr,
     listener: Mutex<Option<TcpListener>>,
-    queues: Vec<Option<SyncSender<Bytes>>>,
-    receivers: Mutex<Vec<Option<Receiver<Bytes>>>>,
+    queues: Vec<Option<SyncSender<Queued>>>,
+    receivers: Mutex<Vec<Option<Receiver<Queued>>>>,
     security: Option<Arc<dyn LinkSecurity>>,
     state: Arc<State>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -848,7 +1130,9 @@ impl TcpLinks {
     /// before their addresses are known, as on port 0. They are plain, as
     /// [`TcpLinks::bind`] makes them. Settings under which one address could
     /// hold every slot are refused with an error of kind
-    /// [`io::ErrorKind::InvalidInput`] (see [`LinkConfig::max_inbound`]).
+    /// [`io::ErrorKind::InvalidInput`] (see [`LinkConfig::max_inbound`]), as
+    /// are a [`LinkConfig::max_message`] of 2^31 or more and
+    /// [`LinkConfig::versions`] this build cannot encode.
     pub fn new(
         me: u16,
         listener: TcpListener,
@@ -869,6 +1153,7 @@ impl TcpLinks {
         }
         let admission = Arc::new(Admission::new(me, &peers, &cfg)?);
         let local = listener.local_addr()?;
+        let peers_len = peers.len();
         let mut queues = Vec::with_capacity(peers.len());
         let mut receivers = Vec::with_capacity(peers.len());
         for at in 0..peers.len() {
@@ -891,7 +1176,12 @@ impl TcpLinks {
             queues,
             receivers: Mutex::new(receivers),
             security: None,
-            state: Arc::new(State::default()),
+            state: Arc::new(State {
+                versions: (0..peers_len)
+                    .map(|_| AtomicU16::new(cfg.versions.lowest()))
+                    .collect(),
+                ..State::default()
+            }),
             threads: Mutex::new(Vec::new()),
         })
     }
@@ -911,6 +1201,14 @@ impl TcpLinks {
         self.local
     }
 
+    /// The links refused at their hello, the newest last: up to 16, each
+    /// with how many times it was refused for the same reason, at the same
+    /// end. A link refused is counted in [`LinkStats`] too; this says why.
+    /// Nothing is logged here: an embedding program logs from it.
+    pub fn refusals(&self) -> Vec<Refusal> {
+        lock(&self.state.refusals).iter().copied().collect()
+    }
+
     /// What the links have done.
     pub fn stats(&self) -> LinkStats {
         let s = &self.state;
@@ -922,6 +1220,7 @@ impl TcpLinks {
             sent: s.sent.load(Ordering::Relaxed),
             received: s.received.load(Ordering::Relaxed),
             dropped: s.dropped.load(Ordering::Relaxed),
+            stale: s.stale.load(Ordering::Relaxed),
             connects: s.connects.load(Ordering::Relaxed),
             failed: s.failed.load(Ordering::Relaxed),
             refused: s.refused.load(Ordering::Relaxed),
@@ -931,6 +1230,8 @@ impl TcpLinks {
             taken_into_reserve: s.taken_into_reserve.load(Ordering::Relaxed),
             inbound,
             inbound_unproven,
+            versions_refused: s.versions_refused.load(Ordering::Relaxed),
+            skipped: s.skipped.load(Ordering::Relaxed),
         }
     }
 }
@@ -973,16 +1274,25 @@ impl PeerLinks for TcpLinks {
         Ok(())
     }
 
-    fn send(&self, to: u16, message: Bytes) -> bool {
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         let Some(Some(tx)) = self.queues.get(usize::from(to)) else {
             return false;
         };
-        match tx.try_send(message) {
+        match tx.try_send((version, message)) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.state.dropped.fetch_add(1, Ordering::Relaxed);
                 false
             }
+        }
+    }
+
+    fn versions(&self, into: &mut [u16]) {
+        let versions = &self.state.versions;
+        for (at, version) in into.iter_mut().enumerate() {
+            *version = versions
+                .get(at)
+                .map_or(self.cfg.versions.lowest(), |v| v.load(Ordering::Relaxed));
         }
     }
 
@@ -1058,19 +1368,22 @@ fn prepare(stream: &TcpStream) -> io::Result<()> {
 }
 
 /// The body of a thread that takes one connection from a peer: it sets the
-/// connection up as the node's security says, then reads its messages.
+/// connection up as the node's security says, reads the peer's hello and
+/// answers it, then reads its messages.
 ///
-/// The setup must end within [`SETUP_TIMEOUT`]. Over plain TCP there is no
-/// setup, and the connection must bring its first whole message as soon,
-/// so that a connection that says nothing gives its slot back as it does
-/// over a security (D397). The hello must come in the same time, after the
-/// setup, and place keys as this node does (see [`greet`]). A setup that
-/// proves a replica of the group, or over plain TCP a first message that
-/// names one, proves the connection once the hello agrees, which then takes
-/// the place of any older connection of that replica. A setup the peer
-/// ended, by closing the connection or giving up on it, is counted as
-/// abandoned; one this node would not take, as refused.
-fn take(state: &State, mut tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut slot: Slot) {
+/// The setup and the hello must end within [`SETUP_TIMEOUT`], so that a
+/// connection that says nothing gives its slot back, over plain TCP as
+/// over a security (D397). The answer goes whether the link is taken or
+/// not, once a whole hello is read, so that the dialler can name why it
+/// was refused. Over a security, the hello must name the replica the setup
+/// proved, which the connection then proves; over plain TCP, a hello that
+/// names a replica of the group other than this node proves the
+/// connection, which then takes the place of any older connection of that
+/// replica, and one that names no such replica leaves it unproven, to be
+/// read as any other. A setup the peer ended, by closing the connection or
+/// giving up on it, is counted as abandoned; one this node would not take,
+/// as refused.
+fn take(state: &State, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut slot: Slot) {
     match tcp.try_clone() {
         Ok(socket) => slot.socket = Some(socket),
         Err(_) => {
@@ -1079,95 +1392,118 @@ fn take(state: &State, mut tcp: TcpStream, inbound: &dyn Inbound, node: &Node, m
         }
     }
     let deadline = Instant::now() + SETUP_TIMEOUT;
-    let Some(security) = &node.security else {
-        if !greet(state, &mut tcp, None, slot.from, inbound, node, deadline) {
+    let (mut stream, proved): (Box<dyn LinkStream>, Option<u16>) = match &node.security {
+        None => (Box::new(tcp), None),
+        Some(security) => {
+            let give_up = || state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
+            match security.accept(tcp, &give_up) {
+                // A peer that proves to be this node, or no replica of the
+                // group, is not one of its peers.
+                Ok((stream, peer)) if node.is_peer(peer) => (stream, Some(peer)),
+                _ if state.stop.load(Ordering::Relaxed) => return,
+                Err(e) if peer_left(&e) => {
+                    state.abandoned.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                _ => {
+                    state.refused.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    };
+    let hello = match read_hello(state, &mut *stream, deadline) {
+        Ok(hello) => hello,
+        Err(Opening::Short(short)) => {
+            match short {
+                Short::Late | Short::Bad => {
+                    state.refused.fetch_add(1, Ordering::Relaxed);
+                }
+                Short::Left if !state.stop.load(Ordering::Relaxed) => {
+                    state.abandoned.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
             return;
         }
-        let first_by = Some(deadline);
-        return read(state, &mut tcp, None, first_by, inbound, node, &mut slot);
-    };
-    let give_up = || state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
-    match security.accept(tcp, &give_up) {
-        // A peer that proves to be this node, or no replica of the group,
-        // is not one of its peers.
-        Ok((mut stream, peer)) if node.is_peer(peer) => {
-            if !greet(
-                state,
-                &mut *stream,
-                Some(peer),
-                slot.from,
-                inbound,
-                node,
-                deadline,
-            ) {
-                return;
-            }
-            slot.prove(peer);
-            read(
-                state,
-                &mut *stream,
-                Some(peer),
-                None,
-                inbound,
-                node,
-                &mut slot,
-            );
-        }
-        _ if state.stop.load(Ordering::Relaxed) => {}
-        Err(e) if peer_left(&e) => {
-            state.abandoned.fetch_add(1, Ordering::Relaxed);
-        }
-        _ => {
+        Err(Opening::NotHello) => {
             state.refused.fetch_add(1, Ordering::Relaxed);
+            state.refuse(proved, slot.from, false, LinkRefusal::NoHello);
+            return;
         }
-    }
-}
-
-/// Reads the hello a connection from `from` begins with, by `by`, and
-/// answers it with this node's own if the peer places keys as this node
-/// does. Returns whether it did. A hello that does not come whole by then
-/// is counted as [`fill`] counts it; one that is not this version's is
-/// refused; one that places keys otherwise is refused, counted as
-/// misplaced, and named to the node with `peer`, the replica the setup
-/// proved, if it did. An answer the peer does not take counts the
-/// connection as abandoned if the peer left, and as refused otherwise.
-fn greet<S: Read + Write + ?Sized>(
-    state: &State,
-    stream: &mut S,
-    peer: Option<u16>,
-    from: IpAddr,
-    inbound: &dyn Inbound,
-    node: &Node,
-    by: Instant,
-) -> bool {
-    let mut theirs = [0u8; HELLO_LEN];
-    if !fill(state, stream, &mut theirs, Some(by)) {
-        return false;
-    }
-    let ours = hello(node.placement);
-    if theirs[..HELLO_HEAD.len()] != HELLO_HEAD {
-        state.refused.fetch_add(1, Ordering::Relaxed);
-        return false;
-    }
-    if theirs != ours {
-        state.refused.fetch_add(1, Ordering::Relaxed);
-        state.misplaced.fetch_add(1, Ordering::Relaxed);
-        inbound.peer_refused(refusal(peer, from, placement_of(&theirs), node.placement));
-        return false;
-    }
-    match stream.write_all(&ours).and_then(|()| stream.flush()) {
-        Ok(()) => true,
-        Err(_) if state.stop.load(Ordering::Relaxed) => false,
-        Err(e) => {
-            let counted = if peer_left(&e) {
+    };
+    let verdict = node.judge(&hello, proved);
+    let answer = node.hello().bytes();
+    let answered = stream.write_all(&answer).and_then(|()| stream.flush());
+    let version = match (verdict, answered) {
+        (Err(why), _) => {
+            state.refused.fetch_add(1, Ordering::Relaxed);
+            state.refuse(Some(proved.unwrap_or(hello.node)), slot.from, false, why);
+            return;
+        }
+        (Ok(_), Err(_)) if state.stop.load(Ordering::Relaxed) => return,
+        (Ok(_), Err(e)) => {
+            let counter = if peer_left(&e) {
                 &state.abandoned
             } else {
                 &state.refused
             };
-            counted.fetch_add(1, Ordering::Relaxed);
-            false
+            counter.fetch_add(1, Ordering::Relaxed);
+            return;
         }
+        (Ok(version), Ok(())) => version,
+    };
+    match proved {
+        Some(peer) => slot.prove(peer),
+        None if node.is_peer(hello.node) => slot.prove(hello.node),
+        None => {}
     }
+    read(state, &mut *stream, proved, version, inbound, node);
+}
+
+/// Why a read fell short of filling its buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Short {
+    /// The links are stopping.
+    Stop,
+    /// The time it was given ran out.
+    Late,
+    /// The stream could not take the bytes, as a TLS record that does not
+    /// decrypt.
+    Bad,
+    /// The peer closed the connection, or gave up on it.
+    Left,
+    /// Another error.
+    Broken,
+}
+
+/// Why a connection did not open with a hello.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opening {
+    /// Its reads fell short.
+    Short(Short),
+    /// It sent bytes that are not a hello.
+    NotHello,
+}
+
+/// Reads the hello a connection opens with, which must have come whole by
+/// `by`: a frame of the node of at most [`MAX_OPENING`] bytes, checked at
+/// its length before a byte of it is read.
+fn read_hello<S: Read + ?Sized>(
+    state: &State,
+    stream: &mut S,
+    by: Instant,
+) -> Result<Hello, Opening> {
+    let mut head = [0u8; 4];
+    fill_up(state, stream, &mut head, Some(by)).map_err(Opening::Short)?;
+    let word = u32::from_le_bytes(head);
+    let len = (word & !NODE_FRAME) as usize;
+    if word & NODE_FRAME == 0 || len > MAX_OPENING {
+        return Err(Opening::NotHello);
+    }
+    let mut frame = [0u8; MAX_OPENING];
+    fill_up(state, stream, &mut frame[..len], Some(by)).map_err(Opening::Short)?;
+    Hello::read(&frame[..len]).ok_or(Opening::NotHello)
 }
 
 /// Whether an error says that the peer closed the connection, or gave up
@@ -1192,43 +1528,60 @@ fn waits(e: &io::Error) -> bool {
 }
 
 /// Fills `buf` from `stream`, waiting out read timeouts until the links
-/// stop, or until `by` if it is given. Returns false at the end of the
-/// stream, on an error, at a stop or at `by`. Bytes the stream could not
-/// take, and bytes that have not all come by `by`, count the connection as
-/// refused; with `by`, the peer closing the connection or giving up on it
-/// first counts it as abandoned; a stop counts nothing.
-fn fill<S: Read + ?Sized>(
+/// stop, or until `by` if it is given, and says why if it could not.
+fn fill_up<S: Read + ?Sized>(
     state: &State,
     stream: &mut S,
     buf: &mut [u8],
     by: Option<Instant>,
-) -> bool {
+) -> Result<(), Short> {
     let mut got = 0;
     while got < buf.len() {
         if state.stop.load(Ordering::Relaxed) {
-            return false;
+            return Err(Short::Stop);
         }
         if by.is_some_and(|by| Instant::now() >= by) {
-            state.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(Short::Late);
+        }
+        match stream.read(&mut buf[got..]) {
+            Ok(0) => return Err(Short::Left),
+            Ok(n) => got += n,
+            Err(e) if waits(&e) => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(Short::Bad),
+            Err(e) if peer_left(&e) => return Err(Short::Left),
+            Err(_) => return Err(Short::Broken),
+        }
+    }
+    Ok(())
+}
+
+/// Fills `buf` from a connection already set up, waiting out read timeouts
+/// until the links stop. Returns false at the end of the stream, on an
+/// error or at a stop. Bytes the stream could not take count the
+/// connection as refused.
+fn fill<S: Read + ?Sized>(state: &State, stream: &mut S, buf: &mut [u8]) -> bool {
+    match fill_up(state, stream, buf, None) {
+        Ok(()) => true,
+        Err(short) => {
+            if short == Short::Bad {
+                state.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        }
+    }
+}
+
+/// Reads and drops `len` bytes of a frame that is skipped, a piece at a
+/// time, so that its length allocates nothing. Returns false as
+/// [`fill`] does.
+fn skip<S: Read + ?Sized>(state: &State, stream: &mut S, mut len: usize) -> bool {
+    let mut piece = [0u8; 1024];
+    while len > 0 {
+        let n = len.min(piece.len());
+        if !fill(state, stream, &mut piece[..n]) {
             return false;
         }
-        let left = match stream.read(&mut buf[got..]) {
-            Ok(0) => true,
-            Ok(n) => {
-                got += n;
-                continue;
-            }
-            Err(e) if waits(&e) => continue,
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                state.refused.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-            Err(e) => peer_left(&e),
-        };
-        if left && by.is_some() && !state.stop.load(Ordering::Relaxed) {
-            state.abandoned.fetch_add(1, Ordering::Relaxed);
-        }
-        return false;
+        len -= n;
     }
     true
 }
@@ -1239,55 +1592,58 @@ fn sender(message: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([at[0], at[1]]))
 }
 
-/// Reads the messages of one connection. With `peer`, the replica the
-/// connection proved it is, each message must name it as its sender: the
-/// connection is proven, but the runtime believes the sender a message
-/// names (D394). With `first_by`, over plain TCP, the first message must
-/// have come whole by then, or the connection is closed and counted as
-/// refused, or as abandoned if its peer closed it first, as a setup is
-/// over a security; if it names a replica of the group other than this
-/// node as its sender, it proves the connection's `slot`. A first message
-/// that names no such replica is taken as any other, since plain links
-/// check nothing, and leaves the connection unproven for as long as it
-/// lasts.
+/// Reads the frames of one connection once its hello has been read, over a
+/// link that speaks `version`. With `peer`, the replica the connection
+/// proved it is, each message must name it as its sender: the connection is
+/// proven, but the runtime believes the sender a message names (D394). A
+/// frame of length 0 is skipped, as is a frame of the node, by its length,
+/// and counted: this node knows no kind of them once a connection is set
+/// up, and both are what a newer node may add.
 fn read<S: Read + ?Sized>(
     state: &State,
     stream: &mut S,
     peer: Option<u16>,
-    first_by: Option<Instant>,
+    version: u16,
     inbound: &dyn Inbound,
     node: &Node,
-    slot: &mut Slot,
 ) {
-    let mut by = first_by;
     let mut head = [0u8; 4];
-    while fill(state, stream, &mut head, by) {
-        let len = u32::from_le_bytes(head) as usize;
-        if len == 0 || len > node.cfg.max_message {
+    while fill(state, stream, &mut head) {
+        let word = u32::from_le_bytes(head);
+        let len = (word & !NODE_FRAME) as usize;
+        if len > node.cfg.max_message {
             state.refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let mut body = vec![0u8; len];
-        if !fill(state, stream, &mut body, by) {
-            return;
+        if word & NODE_FRAME != 0 {
+            if !skip(state, stream, len) {
+                return;
+            }
+            state.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
         }
-        if by.take().is_some()
-            && let Some(from) = sender(&body).filter(|&from| node.is_peer(from))
-        {
-            slot.prove(from);
+        if len == 0 {
+            continue;
+        }
+        let mut body = vec![0u8; len];
+        if !fill(state, stream, &mut body) {
+            return;
         }
         if peer.is_some_and(|peer| sender(&body) != Some(peer)) {
             state.refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
         state.received.fetch_add(1, Ordering::Relaxed);
-        inbound.deliver(Bytes::from(body));
+        inbound.deliver(version, Bytes::from(body));
     }
 }
 
-/// The body of the thread that sends to replica `to`, at `addr`.
-fn send(state: &State, to: u16, addr: SocketAddr, rx: &Receiver<Bytes>, node: &Node) {
-    let mut conn: Option<Box<dyn LinkStream>> = None;
+/// The body of the thread that sends to replica `to`, at `addr`. It opens a
+/// connection when it has something to send and none, and writes each
+/// message encoded at the version its connection speaks; one encoded at
+/// another is dropped as stale.
+fn send(state: &State, to: u16, addr: SocketAddr, rx: &Receiver<Queued>, node: &Node) {
+    let mut conn: Option<(Box<dyn LinkStream>, u16)> = None;
     let mut backoff = FIRST_BACKOFF;
     let mut retry_at = Instant::now();
     let mut buf = Vec::new();
@@ -1297,41 +1653,57 @@ fn send(state: &State, to: u16, addr: SocketAddr, rx: &Receiver<Bytes>, node: &N
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        buf.clear();
-        let mut count = 1u64;
-        put(&mut buf, &first);
-        while buf.len() < GATHER {
-            let Ok(message) = rx.try_recv() else { break };
-            put(&mut buf, &message);
-            count += 1;
-        }
         if conn.is_none() {
-            if Instant::now() < retry_at {
+            let opened = if Instant::now() < retry_at {
+                None
+            } else {
+                match open(state, to, addr, node) {
+                    Ok(opened) => Some(opened),
+                    Err(_) => {
+                        if !state.stop.load(Ordering::Relaxed) {
+                            state.failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // The pause counts from the failure, which a setup
+                        // can be slow to reach.
+                        retry_at = Instant::now() + backoff;
+                        backoff = (backoff * 2).min(node.cfg.max_backoff.max(FIRST_BACKOFF));
+                        None
+                    }
+                }
+            };
+            let Some((stream, version)) = opened else {
+                let count = gather(rx, first, |_, _| {});
                 state.dropped.fetch_add(count, Ordering::Relaxed);
                 continue;
+            };
+            state.connects.fetch_add(1, Ordering::Relaxed);
+            backoff = FIRST_BACKOFF;
+            if let Some(spoken) = state.versions.get(usize::from(to)) {
+                spoken.store(version, Ordering::Relaxed);
             }
-            match open(state, to, addr, node) {
-                Ok(stream) => {
-                    state.connects.fetch_add(1, Ordering::Relaxed);
-                    backoff = FIRST_BACKOFF;
-                    conn = Some(stream);
-                }
-                Err(_) => {
-                    if !state.stop.load(Ordering::Relaxed) {
-                        state.failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                    // The pause counts from the failure, which a setup can
-                    // be slow to reach.
-                    retry_at = Instant::now() + backoff;
-                    backoff = (backoff * 2).min(node.cfg.max_backoff.max(FIRST_BACKOFF));
-                    state.dropped.fetch_add(count, Ordering::Relaxed);
-                    continue;
-                }
-            }
+            conn = Some((stream, version));
         }
-        let Some(stream) = conn.as_mut() else {
+        let Some((stream, version)) = conn.as_mut() else {
             continue;
         };
+        let version = *version;
+        buf.clear();
+        let mut stale = 0u64;
+        let handed = gather(rx, first, |at, message| {
+            if at == version {
+                put(&mut buf, message);
+            } else {
+                stale += 1;
+            }
+        });
+        let count = handed - stale;
+        if stale > 0 {
+            state.stale.fetch_add(stale, Ordering::Relaxed);
+            state.dropped.fetch_add(stale, Ordering::Relaxed);
+        }
+        if count == 0 {
+            continue;
+        }
         if stream.write_all(&buf).and_then(|()| stream.flush()).is_ok() {
             state.sent.fetch_add(count, Ordering::Relaxed);
         } else {
@@ -1342,49 +1714,65 @@ fn send(state: &State, to: u16, addr: SocketAddr, rx: &Receiver<Bytes>, node: &N
     }
 }
 
+/// Hands `first`, and what follows it in `rx` up to what one write
+/// gathers, to `each` with the version it was encoded at. Returns how many
+/// messages it handed.
+fn gather(rx: &Receiver<Queued>, first: Queued, mut each: impl FnMut(u16, &Bytes)) -> u64 {
+    let (mut bytes, mut count) = (0, 0);
+    let mut next = Some(first);
+    while let Some((version, message)) = next {
+        bytes += 4 + message.len();
+        each(version, &message);
+        count += 1;
+        next = if bytes < GATHER {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+    }
+    count
+}
+
 /// Makes a connection to replica `to`, at `addr`, sets it up as the node's
-/// security says, and sends the node's hello. The connection is made only
-/// once the peer has answered with the same hello, its own, which a peer
-/// that places keys otherwise never sends: it closes the connection. The
-/// setup and the answer must come within [`SETUP_TIMEOUT`], and a stop of
-/// the links ends the wait for them within a [`POLL`].
-fn open(state: &State, to: u16, addr: SocketAddr, node: &Node) -> io::Result<Box<dyn LinkStream>> {
-    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    stream.set_nodelay(true)?;
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    stream.set_read_timeout(Some(POLL))?;
+/// security says, and opens it with this node's hello. Returns it with the
+/// version of the peer protocol it speaks, once the answer has come and
+/// names the replica dialled, of this node's cluster, speaking a version in
+/// common with this node. An answer this node would not take is recorded
+/// with why.
+fn open(
+    state: &State,
+    to: u16,
+    addr: SocketAddr,
+    node: &Node,
+) -> io::Result<(Box<dyn LinkStream>, u16)> {
+    let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    tcp.set_nodelay(true)?;
+    tcp.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    tcp.set_read_timeout(Some(POLL))?;
     let deadline = Instant::now() + SETUP_TIMEOUT;
-    let give_up = || state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
-    let mut stream: Box<dyn LinkStream> = match &node.security {
-        Some(security) => security.dial(to, stream, &give_up)?,
-        None => Box::new(stream),
+    let mut stream: Box<dyn LinkStream> = match node.security.as_deref() {
+        None => Box::new(tcp),
+        Some(security) => security.dial(to, tcp, &|| {
+            state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline
+        })?,
     };
-    let ours = hello(node.placement);
-    stream.write_all(&ours)?;
+    stream.write_all(&node.hello().bytes())?;
     stream.flush()?;
-    let mut answer = [0u8; HELLO_LEN];
-    let mut got = 0;
-    while got < answer.len() {
-        if give_up() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the peer did not answer the hello",
-            ));
+    let refused = |why: LinkRefusal| {
+        state.refuse(Some(to), address(addr), true, why);
+        io::Error::new(io::ErrorKind::ConnectionRefused, why.to_string())
+    };
+    let theirs = match read_hello(state, &mut *stream, deadline) {
+        Ok(hello) => hello,
+        Err(Opening::NotHello) => return Err(refused(LinkRefusal::NoHello)),
+        Err(Opening::Short(short)) => {
+            return Err(io::Error::other(format!(
+                "no answer to the hello: {short:?}"
+            )));
         }
-        match stream.read(&mut answer[got..]) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => got += n,
-            Err(e) if waits(&e) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    if answer != ours {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the peer answered the hello with another",
-        ));
-    }
-    Ok(stream)
+    };
+    let version = node.judge(&theirs, Some(to)).map_err(refused)?;
+    Ok((stream, version))
 }
 
 fn put(buf: &mut Vec<u8>, message: &[u8]) {
@@ -1396,10 +1784,18 @@ fn put(buf: &mut Vec<u8>, message: &[u8]) {
 mod tests {
     use super::*;
 
+    /// The version links speak unless told otherwise, as every pair here
+    /// does.
+    const AT: u16 = Versions::RELEASED.highest();
+
     struct Collect(Mutex<Vec<Bytes>>);
 
     impl Inbound for Collect {
-        fn deliver(&self, message: Bytes) {
+        fn deliver(&self, version: u16, message: Bytes) {
+            assert_eq!(
+                version, AT,
+                "links that agree nothing else speak the version a node speaks unless told otherwise"
+            );
             lock(&self.0).push(message);
         }
     }
@@ -1433,11 +1829,11 @@ mod tests {
     fn messages_go_both_ways_in_the_order_they_were_sent() {
         let (la, lb, ca, cb) = pair();
         for i in 0..5u8 {
-            while !la.send(1, Bytes::from(vec![i; 3])) {
+            while !la.send(1, AT, Bytes::from(vec![i; 3])) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        assert!(lb.send(0, Bytes::from_static(b"back")));
+        assert!(lb.send(0, AT, Bytes::from_static(b"back")));
         wait_for(|| lock(&cb.0).len() == 5 && lock(&ca.0).len() == 1);
         let got: Vec<Bytes> = lock(&cb.0).clone();
         assert_eq!(
@@ -1447,8 +1843,8 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(lock(&ca.0)[0], Bytes::from_static(b"back"));
-        assert!(!la.send(0, Bytes::from_static(b"to myself")));
-        assert!(!la.send(7, Bytes::from_static(b"to nobody")));
+        assert!(!la.send(0, AT, Bytes::from_static(b"to myself")));
+        assert!(!la.send(7, AT, Bytes::from_static(b"to nobody")));
         la.stop();
         lb.stop();
         assert_eq!(la.stats().sent, 5);
@@ -1474,7 +1870,7 @@ mod tests {
             .unwrap();
         let mut taken = 0;
         for _ in 0..1000 {
-            taken += u64::from(links.send(1, Bytes::from_static(b"hello")));
+            taken += u64::from(links.send(1, AT, Bytes::from_static(b"hello")));
         }
         // The queue holds four at most; the rest were dropped at once.
         assert!(taken < 1000);
@@ -1487,11 +1883,10 @@ mod tests {
     fn a_peer_that_sends_a_message_too_long_is_cut_off() {
         let (la, lb, _ca, cb) = pair();
         let mut raw = TcpStream::connect(lb.local_addr()).unwrap();
-        raw.write_all(&hello(KeyPlacement::default())).unwrap();
         raw.write_all(&(u32::MAX).to_le_bytes()).unwrap();
         wait_for(|| lb.stats().refused == 1);
         // Its own peers are still heard.
-        assert!(la.send(1, Bytes::from_static(b"still here")));
+        assert!(la.send(1, AT, Bytes::from_static(b"still here")));
         wait_for(|| lock(&cb.0).len() == 1);
         la.stop();
         lb.stop();
@@ -1500,14 +1895,7 @@ mod tests {
     /// A message of the cluster from replica `from`.
     fn message_from(from: u16) -> Bytes {
         let mut out = Vec::new();
-        zr_cluster::Message {
-            cluster_id: 7,
-            partition: 3,
-            from,
-            view: 1,
-            body: zr_cluster::Body::StartViewChange,
-        }
-        .encode(&mut out);
+        zr_cluster::Message::new(7, 3, from, 1, zr_cluster::Body::StartViewChange).encode(&mut out);
         Bytes::from(out)
     }
 
@@ -1827,15 +2215,15 @@ mod tests {
         let cb = Arc::new(Collect(Mutex::new(Vec::new())));
         la.start(ca).unwrap();
         lb.start(cb.clone()).unwrap();
-        assert!(la.send(1, message_from(0)));
+        assert!(la.send(1, AT, message_from(0)));
         wait_for(|| lock(&cb.0).len() == 1);
         assert_eq!(la.stats().connects, 1);
 
-        // A peer that proved it is replica 2, which no node runs here, and
-        // sends a message from replica 0 is cut off.
+        // A peer that proved it is replica 2, which no node runs here, says
+        // so in its hello, and sends a message from replica 0, is cut off.
         let mut raw = TcpStream::connect(lb.local_addr()).unwrap();
         let mut bytes = 2u16.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&hello(KeyPlacement::default()));
+        bytes.extend_from_slice(&hello(0, 2).bytes());
         put(&mut bytes, &message_from(0));
         raw.write_all(&bytes).unwrap();
         wait_for(|| lb.stats().refused == 1);
@@ -1844,18 +2232,341 @@ mod tests {
         for (n, name) in [1u16, 3].into_iter().enumerate() {
             let mut raw = TcpStream::connect(lb.local_addr()).unwrap();
             let mut bytes = name.to_le_bytes().to_vec();
-            bytes.extend_from_slice(&hello(KeyPlacement::default()));
             put(&mut bytes, &message_from(name));
             raw.write_all(&bytes).unwrap();
             wait_for(|| lb.stats().refused == 2 + n as u64);
         }
         // What they sent was not taken; the peer is still heard.
-        assert!(la.send(1, message_from(0)));
+        assert!(la.send(1, AT, message_from(0)));
         wait_for(|| lock(&cb.0).len() == 2);
         assert!(lock(&cb.0).iter().all(|m| sender(m) == Some(0)));
         la.stop();
         lb.stop();
         assert_eq!(lb.stats().received, 2);
         assert_eq!(lb.stats().refused, 3);
+    }
+
+    /// The hello of replica `node` of cluster `cluster_id` that speaks the
+    /// first version.
+    fn hello(cluster_id: u64, node: u16) -> Hello {
+        Hello {
+            cluster_id,
+            node,
+            versions: Versions::RELEASED,
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn a_hello_is_a_frame_of_the_node_of_kind_one_and_reads_back_whatever_fields_follow() {
+        let said = Hello {
+            cluster_id: 0x0102_0304_0506_0708,
+            node: 3,
+            versions: Versions::new(1, 2).unwrap(),
+        };
+        let bytes = said.bytes();
+        // Its length, 20, with bit 31 set; kind 1, version 1 of the kind;
+        // the CRC-32C of the rest; the cluster, the node, the lowest and the
+        // highest version.
+        let crc = zr_base::crc32c(&bytes[10..]).to_le_bytes();
+        assert_eq!(
+            hex(&bytes),
+            format!(
+                "14000080 0101 {} 0807060504030201 0300 0100 0200",
+                hex(&crc)
+            )
+            .replace(' ', "")
+        );
+        assert_eq!(Hello::read(&bytes[4..]), Some(said));
+
+        // Fields it does not know are skipped, if they fill the frame; the
+        // CRC covers them.
+        let with = |fields: &[u8]| {
+            let mut frame = bytes[4..].to_vec();
+            frame.extend_from_slice(fields);
+            let crc = zr_base::crc32c(&frame[NODE_HEAD..]).to_le_bytes();
+            frame[2..6].copy_from_slice(&crc);
+            frame
+        };
+        assert_eq!(Hello::read(&with(&[1, 2, 0xaa, 0xbb, 9, 0])), Some(said));
+        assert_eq!(Hello::read(&with(&[1, 3, 0xaa, 0xbb])), None);
+        assert_eq!(Hello::read(&with(&[1])), None);
+        // A later version of the kind is read by its fixed part.
+        let mut later = with(&[]);
+        later[1] = 2;
+        assert_eq!(Hello::read(&later), Some(said));
+
+        // Another kind, a CRC that does not match, a fixed part cut short,
+        // or a range of no versions is no hello.
+        let mut other = bytes[4..].to_vec();
+        other[0] = 2;
+        assert_eq!(Hello::read(&other), None);
+        let mut broken = bytes[4..].to_vec();
+        broken[12] ^= 1;
+        assert_eq!(Hello::read(&broken), None);
+        for cut in 0..bytes.len() - 4 {
+            assert_eq!(Hello::read(&bytes[4..4 + cut]), None, "cut at {cut}");
+        }
+        let mut none = bytes[4..].to_vec();
+        none[16..18].copy_from_slice(&3u16.to_le_bytes());
+        let crc = zr_base::crc32c(&none[NODE_HEAD..]).to_le_bytes();
+        none[2..6].copy_from_slice(&crc);
+        assert_eq!(Hello::read(&none), None, "versions 3 to 2");
+    }
+
+    #[test]
+    fn links_whose_messages_could_set_bit_31_or_whose_versions_this_build_cannot_encode_are_not_made()
+     {
+        let made = |cfg: LinkConfig| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = listener.local_addr().unwrap();
+            TcpLinks::new(0, listener, vec![at, at], cfg)
+        };
+        let past = Versions::new(1, Versions::KNOWN.highest() + 1).unwrap();
+        for (cfg, named) in [
+            (
+                LinkConfig {
+                    max_message: 1 << 31,
+                    ..LinkConfig::default()
+                },
+                "max_message",
+            ),
+            (
+                LinkConfig {
+                    versions: past,
+                    ..LinkConfig::default()
+                },
+                "versions",
+            ),
+        ] {
+            let Err(e) = made(cfg) else {
+                panic!("{cfg:?} was taken");
+            };
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+            assert!(e.to_string().contains(named), "{e}");
+        }
+        assert!(
+            made(LinkConfig {
+                max_message: (1 << 31) - 1,
+                versions: Versions::KNOWN,
+                ..LinkConfig::default()
+            })
+            .is_ok()
+        );
+    }
+
+    /// Plain links for node 0 of a group of `replicas` on the loopback
+    /// interface, of cluster 7, started, and what they hand on; the other
+    /// addresses are bound, and returned, so that nothing else takes them.
+    fn alone(replicas: usize) -> (TcpLinks, Arc<Collect>, Vec<TcpListener>) {
+        let listeners: Vec<TcpListener> = (0..replicas)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let mut listeners = listeners.into_iter();
+        let cfg = LinkConfig {
+            cluster_id: 7,
+            ..LinkConfig::default()
+        };
+        let links = TcpLinks::new(0, listeners.next().unwrap(), peers, cfg).unwrap();
+        let got = Arc::new(Collect(Mutex::new(Vec::new())));
+        links.start(got.clone()).unwrap();
+        (links, got, listeners.collect())
+    }
+
+    /// Opens a connection to `links` with `opening`, and reads the hello it
+    /// answers with, if it answers.
+    fn opened(links: &TcpLinks, opening: &[u8]) -> (TcpStream, Option<Hello>) {
+        let mut raw = TcpStream::connect(links.local_addr()).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        raw.write_all(opening).unwrap();
+        let mut answer = [0u8; HELLO_BYTES];
+        let answer = raw
+            .read_exact(&mut answer)
+            .ok()
+            .and_then(|()| Hello::read(&answer[4..]));
+        (raw, answer)
+    }
+
+    #[test]
+    fn a_node_that_takes_a_connection_answers_any_whole_hello_and_refuses_the_ones_it_would_not_take()
+     {
+        let (links, got, _held) = alone(3);
+        let at = IpAddr::from([127, 0, 0, 1]);
+        // Another cluster: answered, so that the dialler can name it, then
+        // refused.
+        let (_, answer) = opened(&links, &hello(8, 1).bytes());
+        assert_eq!(answer, Some(hello(7, 0)));
+        // It is recorded once the answer has gone.
+        wait_for(|| links.refusals().len() == 1);
+        // No hello: a message first, as a node of a release before hellos
+        // sends; a frame of the node too long to be one; a hello whose CRC
+        // does not match. None is answered.
+        let mut first = Vec::new();
+        put(&mut first, &message_from(1));
+        let mut long = ((MAX_OPENING + 1) as u32 | NODE_FRAME)
+            .to_le_bytes()
+            .to_vec();
+        long.extend_from_slice(&[0; MAX_OPENING + 1]);
+        let mut broken = hello(7, 1).bytes();
+        broken[20] ^= 1;
+        for opening in [&first[..], &long[..], &broken[..]] {
+            let (_, answer) = opened(&links, opening);
+            assert_eq!(answer, None);
+        }
+        wait_for(|| links.stats().refused == 4);
+        assert_eq!(
+            links.refusals(),
+            [
+                Refusal {
+                    peer: Some(1),
+                    address: at,
+                    dialled: false,
+                    why: LinkRefusal::OtherCluster { ours: 7, theirs: 8 },
+                    times: 1,
+                },
+                Refusal {
+                    peer: None,
+                    address: at,
+                    dialled: false,
+                    why: LinkRefusal::NoHello,
+                    times: 3,
+                },
+            ]
+        );
+        // A hello of this node's own cluster from a replica is answered and
+        // taken, and its messages are read.
+        let (mut raw, answer) = opened(&links, &hello(7, 2).bytes());
+        assert_eq!(answer, Some(hello(7, 0)));
+        let mut bytes = Vec::new();
+        put(&mut bytes, &message_from(2));
+        raw.write_all(&bytes).unwrap();
+        wait_for(|| lock(&got.0).len() == 1);
+        // The hello proved the connection; those refused have given their
+        // slots back.
+        wait_for(|| {
+            let stats = links.stats();
+            (stats.inbound, stats.inbound_unproven) == (1, 0)
+        });
+        let stats = links.stats();
+        assert_eq!((stats.refused, stats.versions_refused), (4, 0), "{stats:?}");
+        links.stop();
+    }
+
+    #[test]
+    fn after_its_hello_a_connection_skips_empty_frames_and_frames_of_the_node_it_does_not_know() {
+        let (links, got, _held) = alone(2);
+        let (mut raw, answer) = opened(&links, &hello(7, 1).bytes());
+        assert!(answer.is_some());
+        let mut bytes = Vec::new();
+        // A frame of length 0, as a keep-alive.
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        // A frame of the node of a kind this node does not know, longer
+        // than the piece it is skipped in.
+        bytes.extend_from_slice(&(3000u32 | NODE_FRAME).to_le_bytes());
+        bytes.extend_from_slice(&[9; 3000]);
+        // A second hello.
+        bytes.extend_from_slice(&hello(7, 1).bytes());
+        put(&mut bytes, &message_from(1));
+        raw.write_all(&bytes).unwrap();
+        wait_for(|| lock(&got.0).len() == 1);
+        assert_eq!(lock(&got.0)[0], message_from(1));
+        let stats = links.stats();
+        assert_eq!(
+            (stats.skipped, stats.refused, stats.received),
+            (2, 0, 1),
+            "{stats:?}"
+        );
+        // A frame of the node longer than a message may be cuts it off.
+        raw.write_all(&(((4u32 << 20) + 1) | NODE_FRAME).to_le_bytes())
+            .unwrap();
+        wait_for(|| links.stats().refused == 1);
+        links.stop();
+    }
+
+    #[test]
+    fn a_dialler_answered_by_another_node_or_cluster_refuses_the_link_and_says_why() {
+        // Node 0 of a group of two dials replica 1's address, where a
+        // listener answers each connection with a hello of its own choosing.
+        let fake = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mine = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peers = vec![mine.local_addr().unwrap(), fake.local_addr().unwrap()];
+        let cfg = LinkConfig {
+            cluster_id: 7,
+            max_backoff: Duration::from_millis(20),
+            ..LinkConfig::default()
+        };
+        let links = TcpLinks::new(0, mine, peers, cfg).unwrap();
+        links
+            .start(Arc::new(Collect(Mutex::new(Vec::new()))))
+            .unwrap();
+        let answers = [hello(7, 2), hello(9, 1)];
+        let answering = std::thread::spawn(move || {
+            for answer in answers {
+                let (mut conn, _) = fake.accept().unwrap();
+                let mut theirs = [0u8; HELLO_BYTES];
+                conn.read_exact(&mut theirs).unwrap();
+                assert_eq!(Hello::read(&theirs[4..]), Some(hello(7, 0)));
+                conn.write_all(&answer.bytes()).unwrap();
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while links.refusals().len() < 2 {
+            assert!(Instant::now() < deadline, "{:?}", links.refusals());
+            links.send(1, AT, message_from(0));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        answering.join().unwrap();
+        let why: Vec<LinkRefusal> = links.refusals().iter().map(|r| r.why).collect();
+        assert_eq!(
+            why,
+            [
+                LinkRefusal::OtherNode {
+                    expected: 1,
+                    said: 2
+                },
+                LinkRefusal::OtherCluster { ours: 7, theirs: 9 },
+            ]
+        );
+        assert!(
+            links
+                .refusals()
+                .iter()
+                .all(|r| r.dialled && r.peer == Some(1))
+        );
+        let stats = links.stats();
+        assert_eq!((stats.connects, stats.sent), (0, 0), "{stats:?}");
+        assert!(stats.failed >= 2, "{stats:?}");
+        links.stop();
+    }
+
+    #[test]
+    fn a_refusal_that_comes_again_is_counted_on_its_entry_and_the_record_keeps_the_newest_sixteen()
+    {
+        let state = State::default();
+        let at = IpAddr::from([10, 0, 0, 1]);
+        let none = LinkRefusal::NoSharedVersion {
+            ours: Versions::RELEASED,
+            theirs: Versions::RELEASED,
+        };
+        state.refuse(Some(1), at, true, none);
+        state.refuse(Some(2), at, true, LinkRefusal::NoHello);
+        state.refuse(Some(1), at, true, none);
+        let kept = lock(&state.refusals).clone();
+        assert_eq!(
+            kept.iter().map(|r| (r.peer, r.times)).collect::<Vec<_>>(),
+            [(Some(2), 1), (Some(1), 2)]
+        );
+        assert_eq!(state.versions_refused.load(Ordering::Relaxed), 2);
+        for n in 0..20u16 {
+            state.refuse(Some(n), at, false, LinkRefusal::NoHello);
+        }
+        let kept = lock(&state.refusals).clone();
+        assert_eq!(kept.len(), 16);
+        assert_eq!(kept.front().map(|r| r.peer), Some(Some(4)));
+        assert_eq!(kept.back().map(|r| r.peer), Some(Some(19)));
     }
 }

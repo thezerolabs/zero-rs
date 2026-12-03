@@ -62,8 +62,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use zr_base::mpsc;
 use zr_cluster::{
-    Bounded, Config as ReplicaConfig, DiskDone, DiskOp, Message, OpenReader, Output, ReadPoint,
-    Replica, Role,
+    Bounded, Config as ReplicaConfig, DiskDone, DiskOp, MAX_REPLICAS, Message, OpenReader, Output,
+    ReadPoint, Replica, Role, Versions,
 };
 use zr_core::{
     App, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner, Refusal,
@@ -88,7 +88,8 @@ use crate::partition::guarded;
 use crate::request::{Request, Token};
 use crate::runtime::{MakeSink, MakeView, Runtime, reaches};
 use crate::shared::{
-    AWAKE, EmbeddedShare, PARKED, PartShared, Shared, from_embedding, later, shutting_down,
+    AWAKE, EmbeddedShare, PARKED, PartShared, PeerDrops, Shared, from_embedding, later,
+    shutting_down,
 };
 use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, GroupStats, bump};
 use crate::storage::Storage;
@@ -979,11 +980,18 @@ impl<A: App> Inbound for GroupInbound<A> {
         listed.push(why);
     }
 
-    fn deliver(&self, bytes: Bytes) {
-        // A message that cannot be read, or that is for another group or
-        // a partition this node does not have, is dropped as noise.
-        let Ok(message) = Message::decode(&bytes) else {
-            return;
+    fn deliver(&self, version: u16, bytes: Bytes) {
+        // A message that cannot be read at the version of its link is
+        // dropped, counted and kept for the health: one of a tag this node
+        // does not know is what a newer node added, which this one does
+        // without. One for another group or a partition this node does not
+        // have is dropped as noise.
+        let message = match Message::decode_at(version, &bytes) {
+            Ok(message) => message,
+            Err(error) => {
+                self.shared.peer_drops.dropped(version, &bytes, error);
+                return;
+            }
         };
         if message.cluster_id != self.cluster_id {
             return;
@@ -1414,14 +1422,29 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.member
             .after(&mut self.replica, &mut self.out, &mut |_, _| {});
         let counts = &self.inbox.counts.part;
+        // The version each peer's link speaks, read once a round, at its
+        // first message: each message is encoded at its link's version.
+        let mut versions = [0u16; MAX_REPLICAS as usize];
+        let mut read = false;
         for output in self.out.drain(..) {
             match output {
                 Output::Send { to, message } => {
+                    if !read {
+                        self.links.versions(&mut versions);
+                        read = true;
+                    }
+                    let version = versions
+                        .get(usize::from(to))
+                        .copied()
+                        .unwrap_or(Versions::RELEASED.lowest());
                     let mut bytes = Vec::new();
-                    message.encode(&mut bytes);
                     // A message the links drop is lost as on a network: the
-                    // protocol sends again what matters.
-                    if self.links.send(to, Bytes::from(bytes)) {
+                    // protocol sends again what matters. So is one for a
+                    // version this build cannot encode, which links that
+                    // agree versions never give.
+                    if message.encode_at(version, &mut bytes).is_ok()
+                        && self.links.send(to, version, Bytes::from(bytes))
+                    {
                         bump(&counts.sent, 1);
                     } else {
                         bump(&counts.unsent, 1);
@@ -2227,6 +2250,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         followers_by: OnceLock::new(),
         left_running: lease.left(),
         peers_refused: Mutex::new(Vec::new()),
+        peer_drops: PeerDrops::default(),
         cfg,
         system: Arc::new(SystemShared::new(group.fresh_within())),
     });
