@@ -835,7 +835,12 @@ impl Replica {
                     Err(_) => None,
                 }
             }
-            _ => None,
+            // A group of one has no peer to recover from beside a
+            // superblock marked as recovering either.
+            _ => match broken {
+                Some(damage) if r.cfg.replicas == 1 => return Err(BootError(damage)),
+                _ => None,
+            },
         };
         match trusted {
             Some(sb) => {
