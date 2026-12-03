@@ -86,7 +86,9 @@ to the server and another to the client.
 | 6 | `MESSAGE_BATCH` | `u16` count of messages, `u16` length of the shared credential, the shared credential, then for each message an entry: `var` length and the message (section 5). Nothing follows the last entry | the server's `max_batch_frame` |
 
 Type 5 and type 7 are not used in this direction, and a server ends the
-connection on them.
+connection on them. Type 9 is reserved for the partition-affine connections
+(section 4.3): a server of this version ends the connection on it, as on any
+type it does not know.
 
 ### 3.3 Frames a server sends
 
@@ -97,6 +99,7 @@ connection on them.
 | 5 | `GOAWAY` | `u8` refusal code (section 6.2), then 0 to 1024 bytes of UTF-8 text for a person | 1026 |
 | 7 | `OUTBOUND_BATCH` | `u16` count, then for each reply or push an entry: `var` length and the reply or push as `OUTBOUND` carries it. Nothing follows the last entry | 65,536 (section 8.2) |
 | 8 | `HELLO` | the server's hello (section 4.2) | 1025 |
+| 9 | | reserved for the partition-affine connections; not sent | |
 
 A batch frame of either direction carries 1 to `max_batch` entries, and each
 entry is 1 byte or longer and no longer than the body of the frame its
@@ -180,6 +183,7 @@ field whose value is not one `var`, is a protocol error.
 | 5 | `max_in_flight` | the most requests the server works on at once for the connection (section 8.3) |
 | 6 | `max_subscriptions` | the most subscriptions the connection may have |
 | 7 | | kept for the largest payload of a message; not sent yet |
+| 8 | | reserved for the partition-affine connections; not sent |
 
 A server of this version sends fields 1 to 6.
 
@@ -196,6 +200,15 @@ name it. Bits a side does not know are ignored.
 |---|---|---|
 | 0 (value 1) | `CAP_BATCHES` | The server takes `MESSAGE_BATCH` frames, and gathers what it sends into `OUTBOUND_BATCH` frames of at most 65,536 bytes and 4096 entries. A client names it only if it takes frames that large. |
 | 1 (value 2) | `CAP_NOT_LEADER` | The client reads the refusal code 13, `NotLeader`, and its hint (section 6.2). |
+| 2 (value 4) | | Reserved for the partition-affine connections. |
+| 3 (value 8) | `CAP_PROMISE` | The client reads which promise an answer reached: it may send message flag bits 4 and 5 and the kinds 6 and 7 (section 5), and it is sent reply tags 14 to 16 (section 6) and refusal codes 14 and 15 (section 6.2). Reserved: no server of this version names it. |
+| 4 (value 16) | | Reserved for the numbered pushes. |
+
+A reserved number is held for an addition to this version that is not in
+use yet. No server of this version names a reserved bit, so nothing it
+brings is sent or taken on any connection. The forms that `CAP_PROMISE`
+brings are fixed, and given in the sections named above; those of the other
+reserved numbers are given here when their additions are in use.
 
 ### 4.4 A client and a server of different versions
 
@@ -232,7 +245,8 @@ The body of a `MESSAGE`, and each entry of a `MESSAGE_BATCH`:
   bytes     key
   bytes     credential
   bytes     payload
-  ...       what flag bits 4 to 7 bring, to the end of the body
+  var       incarnation of "after"   if flag bit 5, where CAP_PROMISE is in use
+  ...       what other flag bits of 4 to 7 bring, to the end of the body
 ```
 
 | Kind | Name | What it asks | Its answer (section 6) |
@@ -242,6 +256,8 @@ The body of a `MESSAGE`, and each entry of a `MESSAGE_BATCH`:
 | 3 | signal | to pass something to the subscribers of the key, in order with the key's commands; never written | `Signalled` or `Refused` |
 | 4 | subscribe | to receive what is published for the key (section 7.3) | `Subscribed`, then pushes; or `Refused` |
 | 5 | unsubscribe | to end the subscription whose request id it carries; its key is the subscription's | `Unsubscribed` or `Refused` |
+| 6 | wait durable | to be answered once a position is durable: the "after" position and its incarnation (flag bits 1 and 5) name it. Reserved, with `CAP_PROMISE` | `Durable` or `Refused` |
+| 7 | boundaries | the boundary of each incarnation of a partition after a given one: the "after" position names the partition, with 0 for its sequence number, and its incarnation (flag bit 5), if given, the incarnation after which they are listed, 0 if not. Reserved, with `CAP_PROMISE` | `Boundaries` or `Refused` |
 
 The name says which handler of the application the message is for, and the
 key which entity, which decides the partition it goes to. The credential is
@@ -255,10 +271,24 @@ The flags:
 |---|---|
 | 0 | An idempotency key follows (section 7.4). |
 | 1 | An "after" position follows: a subscribe receives what was published for its key after that position (section 7.3). |
-| 2, 3 | Not defined. They must be understood. |
-| 4 to 7 | Not defined. They may be skipped, with what they bring after the payload. |
+| 2 | Reserved for the numbered pushes. It must be understood. |
+| 3 | Not defined. It must be understood. |
+| 4 | The memory point, where `CAP_PROMISE` is in use. On a command: an answer once the command is held in the memory of the partition's replicas is enough (section 6, tag 14). On a query or a subscribe: read at the memory point. It brings no bytes. |
+| 5 | The incarnation of "after", where `CAP_PROMISE` is in use: a `var` of at most 32 bits follows the payload. Set only with bit 1. |
+| 6, 7 | Not defined. They may be skipped, with what they bring after the payload. |
 
 Bytes after the payload are allowed only when one of bits 4 to 7 is set.
+What those bits bring follows the payload in the order of the bits, so a
+receiver reads the fields of the bits it knows and skips the rest.
+
+Bits 4 and 5, and the kinds 6 and 7, are sent only where `CAP_PROMISE` is in
+use. Where it is not, a server reads neither bit, as a server that does not
+know them, and refuses either kind as a kind it does not know. A server
+that does not read bit 4 answers at the durable point, which is the
+stronger promise. Where it is in use, a message with bit 5 and not bit 1, a
+wait durable without both, and a boundaries without bit 1 or with a
+sequence number other than 0 are refused alone with `BadMessage`; an
+incarnation over 32 bits is a message that cannot be read.
 
 A message of a kind, or with a flag bit 2 or 3, that the server does not
 know is refused alone with `BadMessage`, in a `MESSAGE` or in a batch, as
@@ -291,6 +321,11 @@ The body of an `OUTBOUND`, and each entry of an `OUTBOUND_BATCH`:
 | 9 | `Refused` | `u8` code, `u32` milliseconds to wait before trying again (0 for no hint), `bytes` detail (UTF-8 text for a person), then fields of the code | any request |
 | 10 | `BlobStored` | 32 bytes hash, `u64` length | a blob to store |
 | 11 | `Blob` | 32 bytes hash, `u64` length, `bytes` content | a blob to load |
+| 12 | | reserved for the numbered pushes | |
+| 13 | | reserved for the numbered pushes | |
+| 14 | `Promised` | `var` incarnation, `var` durable_through, `u8` inner tag, then the inner tag's fields after its request id | what the inner tag answers, with the server's incarnation and its durable point when it was sent. Reserved, with `CAP_PROMISE` |
+| 15 | `Durable` | `var` incarnation, `position` | a wait durable: the position is durable in that incarnation. Reserved, with `CAP_PROMISE` |
+| 16 | `Boundaries` | `var` count, then for each: `var` incarnation, `u64` boundary | a boundaries request: each incarnation after the one asked for, with the last sequence number it kept. Reserved, with `CAP_PROMISE` |
 
 Nothing follows the fields of a tag, except after a refusal code the reader
 does not know (section 6.2).
@@ -298,8 +333,19 @@ does not know (section 6.2).
 A reply of a tag the client does not know, whose request id can be read, is
 taken as a refusal with the code `Unknown` for that request: the server did
 something with the request, and the client cannot tell what. A server sends
-a tag above 11 only to a client that has said it reads it; this version
-defines no such tag.
+a tag above 11 only to a client that has said it reads it: tags 14 to 16
+only where `CAP_PROMISE` is in use.
+
+Where `CAP_PROMISE` is in use, every reply that names a position (tags 1,
+3, 5, 7 and 8, and the tags the numbered pushes add) comes as `Promised`,
+and in no other form. The request id is the wrapper's, and the inner reply
+carries none of its own. The answer reached the stronger promise, durable,
+if its position's sequence number is at or below durable_through, and the
+weaker one, held in the replicas' memory, if it is above it. An incarnation
+is a `var` of at most 32 bits. An inner tag the client does not know makes
+the whole reply one of a tag it does not know; an inner tag that names no
+position, or one of 14 to 16, is a body that cannot be read. `Durable` and
+`Boundaries` are never wrapped.
 
 ### 6.1 Blob names
 
@@ -325,13 +371,16 @@ server gave it.
 | 11 | `ShuttingDown` | the server is shutting down, or is closing a connection that was idle for its idle timeout or on which a frame arrived below its minimum rate (section 8.3) | yes, for a command that was already on its way to the log |
 | 12 | `Internal` | a fault inside the server, such as a handler that panicked; also, in place of the reply to a command that was carried out, when that reply is longer than the client takes (section 8.2) | yes: the outcome is not known |
 | 13 | `NotLeader` | the replica is not the primary of its partition's group; one more field follows the detail: a `var` hint, 0 for none, n + 1 for replica n | yes: the outcome is not known |
+| 14 | `PositionLost` | a position of an earlier incarnation, above that incarnation's boundary, names no record any more; two more fields follow the detail: `var` the position's incarnation, `u64` that incarnation's boundary. Never in answer to a command. Reserved, with `CAP_PROMISE` | no |
+| 15 | `NotCaughtUp` | a position of an incarnation the server has not reached; try again after the hint; one more field follows the detail: `var` the server's incarnation. Reserved, with `CAP_PROMISE` | no |
 
 A client takes a code it does not know as `Unknown` and skips the rest of
 the reply, so that a later code may carry fields of its own. Code 0 is
 never a code. A server sends code 13 only to a client that named
 `CAP_NOT_LEADER` or sent the ping of section 4.4, and code 2 to any other,
-since a client of zero-rs 0.2 fails on a code it does not know. A code
-above 13 will likewise go only to a client that has said it reads it.
+since a client of zero-rs 0.2 fails on a code it does not know. Codes 14
+and 15 go only where `CAP_PROMISE` is in use, and a later code likewise
+only to a client that has said it reads it.
 
 Where the outcome is not known, a command with an idempotency key can be
 sent again, to the primary where one is named, to learn it (section 7.4).
@@ -489,6 +538,12 @@ was carried out, whose outcome the client then takes as not known, and
 `TooLarge` in place of any other. A push that would be longer
 ends the connection with a `GOAWAY` of the code `TooLarge`, since dropping
 it would leave a gap the client could not see.
+
+Where `CAP_PROMISE` is in use, a reply that names a position comes wrapped
+(section 6), which adds at most 16 bytes to it: the tag, an incarnation of
+at most 5 bytes and a durable_through of at most 10. There the server's
+own bound above is 16 bytes higher, and a client that names `CAP_PROMISE`
+takes frames 16 bytes longer than it would without it.
 
 An `OUTBOUND_BATCH` is at most 65,536 bytes and 4096 entries, and no more
 than the server's own `max_batch_frame` and `max_batch`, whichever client
