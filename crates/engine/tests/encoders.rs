@@ -422,10 +422,17 @@ fn snapshot_is_whole(snap: Snap) {
         2,
         &Caller::key(b"a"),
         None,
-        vec![Fact::Wide(2), Fact::Patched(3)],
+        vec![Fact::Wide(2), Fact::Plain(3)],
     );
-    e.command(3, &Caller::key(b"b"), None, vec![Fact::Headed(4)]);
-    assert_eq!(settle(&mut e).len(), 3);
+    e.command(3, &Caller::key(b"b"), None, vec![Fact::Plain(4)]);
+    assert_eq!(
+        settle(&mut e),
+        vec![
+            (1, accepted(1, 1)),
+            (2, accepted(2, 2)),
+            (3, accepted(3, 1))
+        ]
+    );
 
     let mut bytes = vec![0xEE; 10];
     assert!(e.core().snapshot(&mut bytes), "{snap:?}");
@@ -452,10 +459,23 @@ fn snapshot_is_whole(snap: Snap) {
 }
 
 #[test]
-fn a_snapshot_is_whole_whatever_the_application_does_to_the_buffer_it_is_handed() {
-    for snap in [Snap::Appends, Snap::Clears, Snap::Cuts, Snap::Patches] {
-        snapshot_is_whole(snap);
-    }
+fn a_snapshot_that_appends_is_whole() {
+    snapshot_is_whole(Snap::Appends);
+}
+
+#[test]
+fn a_snapshot_that_clears_the_buffer_it_is_handed_is_whole() {
+    snapshot_is_whole(Snap::Clears);
+}
+
+#[test]
+fn a_snapshot_that_cuts_the_buffer_it_is_handed_is_whole() {
+    snapshot_is_whole(Snap::Cuts);
+}
+
+#[test]
+fn a_snapshot_written_for_an_empty_buffer_that_patches_its_length_at_index_0_is_whole() {
+    snapshot_is_whole(Snap::Patches);
 }
 
 /// A snapshot of an empty partition at position 0 whose count of commands
