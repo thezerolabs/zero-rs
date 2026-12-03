@@ -1333,6 +1333,131 @@ fn the_cap_rises_to_the_least_feasible_when_lists_are_uneven() {
     assert_eq!(drained.eligible(), &[2]);
 }
 
+/// Whether each of `cands`' partitions can have a leader among its
+/// candidates with none leading more than `cap`: augmenting paths, depth
+/// first, kept apart from the code under test.
+fn feasible(cands: &[Vec<usize>], k: usize, cap: usize) -> bool {
+    fn place(
+        p: usize,
+        cands: &[Vec<usize>],
+        cap: usize,
+        load: &mut [Vec<usize>],
+        seen: &mut [bool],
+    ) -> bool {
+        for &n in &cands[p] {
+            if seen[n] {
+                continue;
+            }
+            seen[n] = true;
+            if load[n].len() < cap {
+                load[n].push(p);
+                return true;
+            }
+            let mut at = 0;
+            while at < load[n].len() {
+                let q = load[n][at];
+                if place(q, cands, cap, load, seen) {
+                    load[n][at] = p;
+                    return true;
+                }
+                at += 1;
+            }
+        }
+        false
+    }
+    let mut load = vec![Vec::new(); k];
+    (0..cands.len()).all(|p| place(p, cands, cap, &mut load, &mut vec![false; k]))
+}
+
+#[test]
+fn preferred_leaders_fed_back_once_come_back_the_same_on_random_uneven_lists() {
+    let mut rng = Rng(0x7a27_0007);
+    let (mut raised, mut short, mut fingerprint) = (0, 0, Vec::new());
+    for case in 0..300 {
+        let n = 4 + rng.below(9) as NodeId;
+        let partitions = 6 + rng.below(43) as u32;
+        // Lists of one to four nodes, drawn towards the low nodes.
+        let mut lists = Vec::new();
+        for _ in 0..partitions {
+            let len = (1 + rng.below(4) as usize).min(n as usize);
+            let mut list: Vec<NodeId> = Vec::new();
+            while list.len() < len {
+                let u = rng.below(1_000) as f64 / 1_000.0;
+                let node = 1 + (f64::from(n) * u * u) as NodeId;
+                if !list.contains(&node) {
+                    list.push(node);
+                }
+            }
+            lists.push(list);
+        }
+        let mut lists = Lists::new(lists).unwrap();
+        for p in 0..partitions {
+            if rng.below(2) == 0 {
+                let leader = rng.pick(lists.members(p));
+                lists.set_leader(p, Some(leader)).unwrap();
+            }
+        }
+        // Some nodes draining, some behind.
+        let mut marks = Marks::new();
+        for node in 1..=n {
+            let draining = rng.below(8) == 0;
+            let behind = rng.below(10) == 0;
+            if draining || behind {
+                marks.insert(NodeEntry::new(node, 1, 0, draining, !behind, vec![]).unwrap());
+            }
+        }
+        let first = preferred_leaders(CLUSTER, &lists, &marks);
+        let mut fed = lists.clone();
+        fed.set_leaders(first.leaders()).unwrap();
+        let again = preferred_leaders(CLUSTER, &fed, &marks);
+        assert_eq!(again.leaders(), first.leaders(), "case {case}");
+        assert_eq!(again.cap(), first.cap(), "case {case}");
+        assert_eq!(again.short(), first.short(), "case {case}");
+
+        // The cap is the least the lists allow.
+        let eligible = first.eligible();
+        let cands: Vec<Vec<usize>> = (0..partitions)
+            .map(|p| {
+                lists
+                    .members(p)
+                    .iter()
+                    .filter_map(|m| eligible.binary_search(m).ok())
+                    .collect::<Vec<usize>>()
+            })
+            .filter(|c| !c.is_empty())
+            .collect();
+        let k = eligible.len();
+        if k > 0 && !cands.is_empty() {
+            let base = cands.len().div_ceil(k);
+            let least = (base..=cands.len())
+                .find(|&cap| feasible(&cands, k, cap))
+                .unwrap();
+            assert_eq!(first.cap() as usize, least, "case {case}");
+            if least > base {
+                raised += 1;
+            }
+        }
+        if !first.short().is_empty() {
+            short += 1;
+        }
+        for p in 0..partitions {
+            let leader = first.get(p);
+            fingerprint.extend_from_slice(&leader.unwrap_or(u16::MAX).to_le_bytes());
+            if let Some(l) = leader {
+                assert!(eligible.contains(&l) && lists.members(p).contains(&l));
+            }
+        }
+        fingerprint.extend_from_slice(&first.cap().to_le_bytes());
+    }
+    println!(
+        "300 cases: the cap raised in {raised}, nodes left short in {short}; \
+         the answers' fingerprint {:016x}",
+        fnv1a64(&fingerprint)
+    );
+    assert!(raised >= 10, "{raised} cases raised the cap");
+    assert!(short >= 10, "{short} cases left nodes short");
+}
+
 #[test]
 fn preferred_leaders_at_4096_partitions_and_64_nodes_stays_within_its_stated_work() {
     let nodes: Vec<NodeId> = (1..=64).collect();
