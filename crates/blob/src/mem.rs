@@ -197,11 +197,11 @@ impl MemBlobStore {
             return TenantUse::default();
         };
         let (staged, staged_bytes) = state.tenants.get(&key).copied().unwrap_or_default();
-        TenantUse {
-            staged,
-            staged_bytes,
-            added_bytes: state.added.get(&key).copied().unwrap_or(0),
-        }
+        let mut used = TenantUse::default();
+        used.staged = staged;
+        used.staged_bytes = staged_bytes;
+        used.added_bytes = state.added.get(&key).copied().unwrap_or(0);
+        used
     }
 
     /// The number of writes begun and neither finished nor aborted.

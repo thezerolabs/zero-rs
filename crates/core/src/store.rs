@@ -240,8 +240,11 @@ pub enum BlobPin {
 }
 
 /// What a blob store counts for one tenant, when it keeps blobs apart by
-/// tenant. See [`BlobStore::tenant_use`].
+/// tenant. See [`BlobStore::tenant_use`]. More may be counted later, so a
+/// store outside this crate makes one from [`TenantUse::default`] and sets
+/// its fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TenantUse {
     /// The tenant's blobs staged now, not counting those found staged when
     /// the store was opened.
