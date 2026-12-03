@@ -8,7 +8,8 @@
 //! message that goes round between two such processes with no runtime
 //! behind their links.
 
-use std::io::{BufRead, BufReader, Read};
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -42,14 +43,22 @@ fn strings(words: &[&str]) -> Vec<String> {
 /// One `zr-bench node` process. It is killed when this is dropped.
 struct NodeProcess {
     child: Child,
-    lines: Receiver<String>,
-    /// The lines it has printed that were waited through.
+    began: Instant,
+    /// Each line it prints, with when it came from its start.
+    lines: Receiver<(Duration, String)>,
+    /// The lines it has printed that were waited through, and once it has
+    /// been ended, all it printed.
     said: Vec<String>,
-    errors: Option<JoinHandle<String>>,
+    /// When each line of `said` came, from its start.
+    when: Vec<Duration>,
+    errors: Option<JoinHandle<Vec<(Duration, String)>>>,
+    /// What [`NodeProcess::end`] found, once it has run.
+    story: Option<String>,
 }
 
 impl NodeProcess {
     fn start(args: &[String]) -> NodeProcess {
+        let began = Instant::now();
         let mut child = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
             .args(args)
             .stdin(Stdio::null())
@@ -58,44 +67,52 @@ impl NodeProcess {
             .spawn()
             .expect("the node started");
         let stdout = child.stdout.take().expect("a pipe");
-        let mut stderr = child.stderr.take().expect("a pipe");
+        let stderr = child.stderr.take().expect("a pipe");
         let (tx, lines) = channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
+                if tx.send((began.elapsed(), line)).is_err() {
                     break;
                 }
             }
         });
         let errors = std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
+            BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+                .map(|line| (began.elapsed(), line))
+                .collect()
         });
         NodeProcess {
             child,
+            began,
             lines,
             said: Vec::new(),
+            when: Vec::new(),
             errors: Some(errors),
+            story: None,
         }
     }
 
     /// Waits for the node to print a line that holds `what`, and returns
     /// the line. If the node ends first, or prints no such line in time,
-    /// the error is what it wrote of the reason.
+    /// the node is ended and the error says what it printed and what it
+    /// wrote to its standard error, which holds the reason.
     fn line_with(&mut self, what: &str) -> Result<String, String> {
         let deadline = Instant::now() + PATIENCE;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.lines.recv_timeout(left) {
-                Ok(line) => {
+                Ok((at, line)) => {
                     self.said.push(line.clone());
+                    self.when.push(at);
                     if line.contains(what) {
                         return Ok(line);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    return Err(format!("no line with {what:?} in {PATIENCE:?}"));
+                    let story = self.end();
+                    return Err(format!("no line with {what:?} in {PATIENCE:?}; {story}"));
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err(self.end()),
             }
@@ -117,15 +134,60 @@ impl NodeProcess {
         }
     }
 
-    /// Ends the node, and returns what it wrote to its standard error.
+    /// Ends the node if it has not ended, and says how it ended, what it
+    /// printed and what it wrote to its standard error, each line with when
+    /// it came from the node's start.
     fn end(&mut self) -> String {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.errors
+        if let Some(story) = &self.story {
+            return story.clone();
+        }
+        let looked = self.began.elapsed();
+        let by = match self.child.try_wait() {
+            Ok(Some(_)) => "had ended by itself",
+            _ => {
+                let _ = self.child.kill();
+                "was ended by the test"
+            }
+        };
+        let status = match self.child.wait() {
+            Ok(status) => status.to_string(),
+            Err(e) => e.to_string(),
+        };
+        let mut story = format!("{by} at {looked:.3?} ({status})");
+        // What it printed and was not yet waited through.
+        while let Ok((at, line)) = self.lines.recv_timeout(Duration::from_secs(1)) {
+            self.said.push(line);
+            self.when.push(at);
+        }
+        for (at, line) in self.when.iter().zip(&self.said) {
+            let _ = write!(story, "\n  printed at {at:.3?}: {line}");
+        }
+        let errors = self
+            .errors
             .take()
             .and_then(|errors| errors.join().ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if errors.is_empty() {
+            story.push_str("\n  wrote nothing to its standard error");
+        }
+        for (at, line) in errors {
+            let _ = write!(story, "\n  wrote at {at:.3?}: {line}");
+        }
+        self.story = Some(story.clone());
+        story
     }
+}
+
+/// Ends every node of `nodes` but the one numbered `but`, and says what
+/// each printed and wrote to its standard error, by number.
+fn the_others(nodes: &mut [NodeProcess], but: usize) -> String {
+    let mut stories = String::new();
+    for (number, node) in nodes.iter_mut().enumerate() {
+        if number != but {
+            let _ = write!(stories, "\nnode {number} {}", node.end());
+        }
+    }
+    stories
 }
 
 impl Drop for NodeProcess {
@@ -184,19 +246,22 @@ impl Group {
                 .collect();
             let mut clients = Vec::new();
             let mut failed = None;
-            for node in &mut nodes {
+            for (number, node) in nodes.iter_mut().enumerate() {
                 match node.line_with("takes the native protocol at ") {
                     Ok(line) => clients.push(last_word(&line).parse().expect("an address")),
                     Err(why) => {
-                        failed = Some(why);
+                        failed = Some((number, why));
                         break;
                     }
                 }
             }
             match failed {
                 None => return Group { nodes, clients },
-                Some(why) if lost_its_port(&why) => clash = why,
-                Some(why) => panic!("a node did not start: {why}"),
+                Some((_, why)) if lost_its_port(&why) => clash = why,
+                Some((number, why)) => {
+                    let others = the_others(&mut nodes, number);
+                    panic!("a node did not start: node {number}: {why}{others}")
+                }
             }
         }
         panic!("no group could be started in five tries: {clash}");
@@ -507,7 +572,11 @@ fn the_node_that_is_the_primary_runs_the_cases_with_callers_of_its_own_and_stops
     let lines: Vec<String> = group
         .nodes
         .iter_mut()
-        .map(|node| node.line_with(decided).expect("the node decided"))
+        .enumerate()
+        .map(|(number, node)| {
+            node.line_with(decided)
+                .unwrap_or_else(|why| panic!("node {number} did not decide: {why}"))
+        })
         .collect();
     let runs: Vec<usize> = (0..3)
         .filter(|&node| lines[node].starts_with(decided))
@@ -525,10 +594,12 @@ fn the_node_that_is_the_primary_runs_the_cases_with_callers_of_its_own_and_stops
 
     // The node that ran the cases says what its links did, and stops.
     let runner = &mut group.nodes[primary];
-    runner
-        .line_with(&format!("links of node {primary}: "))
-        .expect("the line of its links");
-    assert!(runner.ended_well(), "{:?}", runner.said);
+    if let Err(why) = runner.line_with(&format!("links of node {primary}: ")) {
+        panic!("node {primary} did not say what its links did: {why}");
+    }
+    if !runner.ended_well() {
+        panic!("node {primary} did not end well: {}", runner.end());
+    }
     let said = runner.said.join("\n");
     let cases = "cluster: a group of 3 in separate processes, callers in the primary's process";
     let mut accepted = 0;

@@ -4,10 +4,12 @@
 //! tests start the `zr-ledger` program on loopback ports the system picks
 //! and talk to it with clients written here over plain sockets.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use zr_transport::pki_types::ServerName;
@@ -29,50 +31,90 @@ const AUTH_OTHER: &str = "AUTH PLAIN AHNtaXRoQGNsaWVudC50ZXN0AHdyb25n\r\n";
 /// One `zr-ledger` process. It is killed when this is dropped.
 struct Ledger {
     child: Child,
-    lines: Receiver<String>,
+    /// Each line it prints, with when it came from its start.
+    lines: Receiver<(Duration, String)>,
     said: Vec<String>,
+    /// What it writes to its standard error, each line with when it came.
+    errors: Option<JoinHandle<Vec<(Duration, String)>>>,
 }
 
 impl Ledger {
     /// Starts the program with `args` and waits until it has printed
     /// `listeners` lines that say where it listens.
     fn start(args: &[&str], listeners: usize) -> Ledger {
+        let began = Instant::now();
         let mut child = Command::new(env!("CARGO_BIN_EXE_zr-ledger"))
             .args(args)
             .args(["--seconds", "120"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("the program started");
         let stdout = child.stdout.take().expect("a pipe");
+        let stderr = child.stderr.take().expect("a pipe");
         let (send, lines) = channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if send.send(line).is_err() {
+                if send.send((began.elapsed(), line)).is_err() {
                     return;
                 }
             }
+        });
+        let errors = std::thread::spawn(move || {
+            BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+                .map(|line| (began.elapsed(), line))
+                .collect()
         });
         let mut ledger = Ledger {
             child,
             lines,
             said: Vec::new(),
+            errors: Some(errors),
         };
+        let mut when = Vec::new();
         let until = Instant::now() + PATIENCE;
         while ledger.said.len() < listeners {
             let left = until.saturating_duration_since(Instant::now());
             match ledger.lines.recv_timeout(left) {
-                Ok(line) => ledger.said.push(line),
+                Ok((at, line)) => {
+                    ledger.said.push(line);
+                    when.push(at);
+                }
                 Err(RecvTimeoutError::Timeout) => {
-                    panic!("only {:?} was printed", ledger.said)
+                    panic!("no {listeners} lines in {PATIENCE:?}; {}", ledger.end(when))
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    panic!("the program ended; it printed {:?}", ledger.said)
+                    panic!("the program ended; {}", ledger.end(when))
                 }
             }
         }
         ledger
+    }
+
+    /// Ends the program, and says how it ended, what it printed (of which
+    /// `when` gives when each line of `said` came) and what it wrote to its
+    /// standard error, each line with when it came from its start.
+    fn end(&mut self, mut when: Vec<Duration>) -> String {
+        let _ = self.child.kill();
+        let mut story = match self.child.wait() {
+            Ok(status) => status.to_string(),
+            Err(e) => e.to_string(),
+        };
+        while let Ok((at, line)) = self.lines.recv_timeout(Duration::from_secs(1)) {
+            self.said.push(line);
+            when.push(at);
+        }
+        for (at, line) in when.iter().zip(&self.said) {
+            let _ = write!(story, "\n  printed at {at:.3?}: {line}");
+        }
+        let errors = self.errors.take().and_then(|errors| errors.join().ok());
+        for (at, line) in errors.unwrap_or_default() {
+            let _ = write!(story, "\n  wrote at {at:.3?}: {line}");
+        }
+        story
     }
 
     /// The address on the line that holds `text`.
