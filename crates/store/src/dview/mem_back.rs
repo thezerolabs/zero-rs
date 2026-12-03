@@ -512,10 +512,11 @@ impl Back for MemBack {
         Arc::clone(&self.version) as Arc<dyn BackVersion>
     }
 
-    /// One file, `back`: the magic `ZRVM`, the position, the journal mark
-    /// in its 16 bytes (the epoch and the number of the record), the anchor
-    /// (its three fields, zeros where there is none), the
-    /// number of entries, each entry as the lengths of its key and value
+    /// One file, `back`, written whole as `back.tmp`, synced and renamed:
+    /// the magic `ZRVM`, the position, the journal mark in its 16 bytes
+    /// (the epoch and the number of the record), the anchor in 20 bytes
+    /// (its three fields, zeros where there is none), the number of
+    /// entries, each entry as the lengths of its key and value
     /// and then both, and the CRC-32C of all of it.
     fn backup(&self, to: &dyn Dir, anchor: Option<LogAnchor>) -> Result<BackupInfo, BackError> {
         let (bytes, info) = {

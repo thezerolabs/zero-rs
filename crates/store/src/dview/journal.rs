@@ -819,7 +819,9 @@ impl Journal {
                     making.wait(PREPARE_WAIT);
                     self.ahead = Ahead::Making(making);
                 }
-                Ahead::None | Ahead::Made => {}
+                // Not met after an advance that begins and finishes; kept
+                // as it is all the same.
+                state @ (Ahead::None | Ahead::Made) => self.ahead = state,
             }
         };
         self.behind.push_back(self.current);

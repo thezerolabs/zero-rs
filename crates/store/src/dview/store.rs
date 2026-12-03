@@ -218,6 +218,12 @@ impl DiskViewStore {
     /// other than the view's, and a journal written with another size of
     /// segment are [`StoreError::Invalid`].
     ///
+    /// One store at a time may have a view open, and the caller sees to
+    /// it: nothing yet refuses a second open of the same directory, in
+    /// this process or another, and two stores over one journal would
+    /// each write it. A reader of a store that was dropped counts as that
+    /// store while it lives: it may record damage it finds.
+    ///
     /// A view that is marked as damaged is opened all the same: the store
     /// that is returned refuses every call by the damage's name, and
     /// nothing of the view but the mark was read. Damage that opening
@@ -417,8 +423,9 @@ impl DiskViewStore {
     /// syncs it. Returns the position the copy stands at: it holds every
     /// change up to that position and none after it. The commits after it
     /// are in the journal, which is not copied. A backup that fails leaves
-    /// the store as it was and nothing in `to` that reads as a backup; a
-    /// later backup into the same `to` replaces what it left.
+    /// the store as it was, and nothing of what it wrote in `to` reads as
+    /// a backup: what `to` held before is as it was. A backup into a `to`
+    /// that holds one replaces it once it is whole.
     pub fn backup(&self, to: &dyn Dir) -> Result<Lsn, StoreError> {
         self.front()?.backup(to)
     }
@@ -437,10 +444,12 @@ impl DiskViewStore {
     ///
     /// A step also writes and syncs the header of the journal's next
     /// segment, made ahead once the current one is half full, which a
-    /// commit never does while a step comes first. An owner that steps at
-    /// least once while each segment fills its second half keeps every
-    /// commit to one write and one sync; without a step, the commit that
-    /// goes on to a new segment writes and syncs its header first.
+    /// commit never does while a step comes first. The owner is to step
+    /// at least once while each segment fills its second half, under load
+    /// as well as when no commit comes: that keeps every commit to one
+    /// write and one sync. Where no step came, the commit that goes on to
+    /// a new segment writes and syncs its header first, and, if the
+    /// segment's file is not made yet, waits for it.
     ///
     /// A failed write or sync is returned and stops the store, as it does
     /// after a commit. Damage the store behind finds is recorded before
