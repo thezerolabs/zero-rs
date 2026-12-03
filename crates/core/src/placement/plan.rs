@@ -89,7 +89,7 @@ impl Plan {
 ///
 /// 1. Each replica on a node in `without`, by partition, goes to the least
 ///    loaded node that may take one and lacks the partition, the lower node
-///    on a tie, or the next least loaded where that one would cut the graph.
+///    on a tie, or the next least loaded where that one would add a part.
 /// 2. Then, while the most loaded node holds two or more above the least,
 ///    one replica moves from the first to the second: of a partition the
 ///    first does not lead if it can, then the lowest. If none can move, the

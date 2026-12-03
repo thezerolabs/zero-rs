@@ -303,7 +303,8 @@ impl Leaders {
     }
 
     /// The partition-member links examined: at most `3 L + searches L` for
-    /// `L` links in all.
+    /// `L` links in all. A diagnostic, for measuring the cost: its value is
+    /// no promise and may change with the method.
     pub fn steps(&self) -> u64 {
         self.steps
     }
@@ -313,7 +314,7 @@ impl Leaders {
     /// most once for each partition each time, and the floor pass searches
     /// once for each raise, at most `P'` in all, and once for each node it
     /// leaves short. With the steps' bound, the worst case is
-    /// `(3 P' + k + 3) L` links.
+    /// `(3 P' + k + 3) L` links. A diagnostic, as [`Leaders::steps`] is.
     pub fn searches(&self) -> u64 {
         self.searches
     }

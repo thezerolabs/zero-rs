@@ -291,6 +291,14 @@ impl Entry {
 
     /// The same entry with another count: the rest of its bytes, fields of
     /// later versions included, are kept as they are.
+    ///
+    /// A table takes a count only through [`Table::write_own`] and
+    /// [`Table::correct`]; this is the step they use, public for tests and
+    /// tools that build entries. An entry given a count by any other path
+    /// outranks what it should not, and nothing in the merge can tell.
+    ///
+    /// [`Table::write_own`]: super::Table::write_own
+    /// [`Table::correct`]: super::Table::correct
     pub fn with_count(&self, count: u64) -> Entry {
         let old = &self.0;
         let mut bytes = Vec::with_capacity(old.bytes.len() + 9);
