@@ -56,7 +56,8 @@ fn restart_two(g: &mut Group, damaged: usize, whole: usize, first: u64) {
 
 /// The two members up start a view and settle on a log that holds the
 /// batch, and the replica that could not read it holds the very bytes its
-/// peer holds.
+/// peer holds. It cut nothing from its log: the batch it could not read was
+/// written over where it lay.
 fn settles_with_the_batch(
     g: &mut Group,
     damaged: usize,
@@ -81,6 +82,11 @@ fn settles_with_the_batch(
     assert_eq!(
         g.nodes[damaged].store.batches[&first],
         g.nodes[whole].store.batches[&first]
+    );
+    assert!(
+        g.nodes[damaged].store.truncated.is_empty(),
+        "the replica cut its log: {:?}",
+        g.nodes[damaged].store.truncated
     );
 }
 
