@@ -96,6 +96,17 @@
 //! names is found in its partition by comparing it with the one found last,
 //! and only when they differ by a hash. Nothing is kept by request for it.
 //!
+//! The port's blob jobs are held the same way in the runtime's blob queue
+//! ([`RuntimeConfig::blob_queue`]): the port has a share of it worked out as
+//! its share of a partition's queue is by default, for the ports made so
+//! far, and a tenant a part of that share by the same rule, so that neither
+//! one port nor one tenant, through one port or more, can fill it for every
+//! other. Past either the job is refused as overloaded, with the retry
+//! hint. The marks and the slots are the same, the blob queue counted as
+//! one more partition is. The embedding program's blob jobs are held to no
+//! share, and the bytes of the blobs that wait are bounded for the whole
+//! queue only.
+//!
 //! With [`RuntimeConfig::tenant_in_flight`] the port also counts the
 //! requests of each tenant that wait for their answers, blob jobs included,
 //! so that one tenant cannot hold the port's whole bound on those
@@ -420,7 +431,8 @@ impl<A: App> EdgePort<A> {
             shared.cfg.edge_share.map(NonZeroUsize::get),
             shared.cfg.tenant_in_flight.map(NonZeroUsize::get),
         )
-        .with_tenant_share(shared.cfg.tenant_share.map(NonZeroUsize::get));
+        .with_tenant_share(shared.cfg.tenant_share.map(NonZeroUsize::get))
+        .with_blob_queue(shared.blobs.is_some().then_some(shared.cfg.blob_queue));
         (
             EdgePort {
                 id,
@@ -491,7 +503,8 @@ impl<A: App> EdgePort<A> {
     }
 
     /// How many requests this port has refused because they would have
-    /// taken it past its share of a partition's queue.
+    /// taken it past its share of a partition's queue, or of the blob
+    /// queue.
     pub fn share_refused(&self) -> u64 {
         self.places.share_refused
     }
@@ -511,7 +524,8 @@ impl<A: App> EdgePort<A> {
     /// requests that name none counted as one: because the tenant had its
     /// whole part of the port's share of a partition's queue in use
     /// ([`RuntimeConfig::tenant_share`](crate::RuntimeConfig::tenant_share)),
-    /// or had as many requests waiting as
+    /// or of its share of the blob queue, or had as many requests waiting
+    /// as
     /// [`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight)
     /// lets one port hold for one tenant.
     pub fn tenant_refused(&self) -> u64 {
@@ -1064,14 +1078,15 @@ impl<A: App> EdgePort<A> {
     ) -> Result<(), Refusal> {
         self.room()?;
         let counted = self.admit_blob(&tenant)?;
+        let place = self.blob_place(&tenant)?;
         let to = StoreTo::Edge {
             edge: self.id,
             conn,
             request,
         };
-        self.shared
-            .blob(BlobJob::Store { to, tenant, data })
-            .map_err(|(_, refusal)| refusal)?;
+        let queued = self.shared.blob(BlobJob::Store { to, tenant, data });
+        self.blob_queued(place, queued.is_ok());
+        queued.map_err(|(_, refusal)| refusal)?;
         self.blob_sent((conn, request), counted);
         Ok(())
     }
@@ -1094,14 +1109,15 @@ impl<A: App> EdgePort<A> {
     ) -> Result<(), Refusal> {
         self.room()?;
         let counted = self.admit_blob(&tenant)?;
+        let place = self.blob_place(&tenant)?;
         let to = LoadTo::Edge {
             edge: self.id,
             conn,
             request,
         };
-        self.shared
-            .blob(BlobJob::Load { to, tenant, blob })
-            .map_err(|(_, refusal)| refusal)?;
+        let queued = self.shared.blob(BlobJob::Load { to, tenant, blob });
+        self.blob_queued(place, queued.is_ok());
+        queued.map_err(|(_, refusal)| refusal)?;
         self.blob_sent((conn, request), counted);
         Ok(())
     }
@@ -1116,6 +1132,34 @@ impl<A: App> EdgePort<A> {
         let retry = self.shared.cfg.engine.retry_after_ms;
         self.places.admit_tenant(&counted, retry)?;
         Ok(counted)
+    }
+
+    /// Refuses a blob job of `tenant` past the port's share of the blob
+    /// queue or the tenant's part of it ([`Places::admit_blob`]), and
+    /// otherwise gives where the queue is counted and the slot to count the
+    /// job under.
+    fn blob_place(&mut self, tenant: &Bytes) -> Result<Option<(PartitionId, u32)>, Refusal> {
+        let Some(blobs) = self.shared.blobs.as_ref() else {
+            return Ok(None);
+        };
+        let tenant = SmallBytes::from(tenant.clone());
+        let retry = self.shared.cfg.engine.retry_after_ms;
+        let ports = self.ports();
+        self.places
+            .admit_blob(&tenant, ports, retry, || blobs.tx.taken())
+    }
+
+    /// Counts a blob job in the blob queue under the slot `place` gave it,
+    /// if it was `queued`, and otherwise gives up a slot taken for it.
+    fn blob_queued(&mut self, place: Option<(PartitionId, u32)>, queued: bool) {
+        let (Some((at, slot)), Some(blobs)) = (place, self.shared.blobs.as_ref()) else {
+            return;
+        };
+        if queued {
+            self.places.queued_in(at, blobs.tx.pushed(), slot);
+        } else {
+            self.places.unused(at, slot);
+        }
     }
 
     /// Counts a blob job that was queued under `id`.
@@ -1369,6 +1413,9 @@ struct Places {
     /// tenant is taken off when it has no mark left there, so there are
     /// never more tenants than marks.
     in_queue_by_tenant: Box<[HashMap<SmallBytes, u32>]>,
+    /// Where the blob queue is counted, after the partitions, and its size,
+    /// when the runtime has one.
+    blob_queue: Option<(PartitionId, usize)>,
     /// The most requests of one tenant that may wait for their answers, if
     /// tenants are counted.
     tenant_limit: Option<usize>,
@@ -1407,6 +1454,7 @@ impl Places {
             carries_tenants: false,
             slots: (0..partitions).map(|_| Slots::new()).collect(),
             in_queue_by_tenant: (0..partitions).map(|_| HashMap::new()).collect(),
+            blob_queue: None,
             tenant_limit,
             tenants: HashMap::new(),
             waiting: HashMap::new(),
@@ -1420,6 +1468,26 @@ impl Places {
     /// requests in a partition's queue, if one is (see [`Places::part`]).
     fn with_tenant_share(mut self, tenant_share: Option<usize>) -> Places {
         self.tenant_share = tenant_share;
+        self
+    }
+
+    /// The same, with a blob queue of `size` jobs counted after the
+    /// partitions, if the runtime has one.
+    fn with_blob_queue(mut self, size: Option<usize>) -> Places {
+        let Some(size) = size else {
+            return self;
+        };
+        let at = self.in_queue.len();
+        fn grown<T>(queues: Box<[T]>, more: T) -> Box<[T]> {
+            let mut queues = queues.into_vec();
+            queues.push(more);
+            queues.into_boxed_slice()
+        }
+        self.in_queue = grown(std::mem::take(&mut self.in_queue), VecDeque::new());
+        self.slots = grown(std::mem::take(&mut self.slots), Slots::new());
+        self.in_queue_by_tenant =
+            grown(std::mem::take(&mut self.in_queue_by_tenant), HashMap::new());
+        self.blob_queue = Some((at as PartitionId, size));
         self
     }
 
@@ -1615,13 +1683,11 @@ impl Places {
     }
 
     /// Whether a request for `partition` counted under `tenant` may be
-    /// sent: refused as overloaded if the tenant has its most waiting, if
-    /// the port has the whole share in use, or if
-    /// the tenant's requests in the queue and two more would not fit in the
-    /// places the port has free there, or would take it past the part set
-    /// ([`Places::part`]). If it may, gives the slot to count it under once
-    /// it is queued, taken for the tenant if it had none: see
-    /// [`Places::unused`] for one that is not queued after all.
+    /// sent: refused as overloaded if the tenant has its most waiting, or
+    /// at the port's share or the tenant's part of it ([`Places::place`]).
+    /// If it may, gives the slot to count it under once it is queued, taken
+    /// for the tenant if it had none: see [`Places::unused`] for one that is
+    /// not queued after all.
     fn admit(
         &mut self,
         partition: PartitionId,
@@ -1632,14 +1698,35 @@ impl Places {
     ) -> Result<u32, Refusal> {
         self.admit_tenant(tenant, retry_after_ms)?;
         let share = self.share(ports);
+        let part = self.part(share);
+        self.place(partition, tenant, share, part, taken)
+            .map_err(|bound| match bound {
+                Bound::Share => self.refuse_share(retry_after_ms),
+                Bound::Tenant => self.refuse_part(!tenant.is_empty(), retry_after_ms),
+            })
+    }
+
+    /// Whether a request or a blob job counted under `tenant` may enter the
+    /// queue counted at `partition`, a partition's or the blob queue counted
+    /// after them, of which the port has `share`: refused at the share, or
+    /// if the tenant's places there and two more would not fit in the
+    /// places the port has free, or would take it past `part`, the most a
+    /// tenant may hold (`None` if the share alone bounds it). If it may,
+    /// gives the slot to count it under once it is queued, taken for the
+    /// tenant if it had none. `taken` reads how many the queue's receiver
+    /// has taken.
+    fn place(
+        &mut self,
+        partition: PartitionId,
+        tenant: &SmallBytes,
+        share: usize,
+        part: Option<usize>,
+        taken: impl FnOnce() -> usize,
+    ) -> Result<u32, Bound> {
         // Requests that name no tenant are held as a tenant is, under a slot
         // of their own, once the port has carried a tenant's request.
         let named = !tenant.is_empty();
-        let part = if named || self.carries_tenants {
-            self.part(share)
-        } else {
-            None
-        };
+        let part = part.filter(|_| named || self.carries_tenants);
         let mut slot = match part {
             Some(_) if named => self.slot_of(partition, tenant),
             _ => Some(NO_TENANT),
@@ -1655,10 +1742,8 @@ impl Places {
             // again.
             self.let_go(partition, taken());
             slot = slot.filter(|&slot| self.holds(partition, slot));
-            match self.bound(partition, share, part, slot) {
-                Some(Bound::Share) => return Err(self.refuse_share(retry_after_ms)),
-                Some(Bound::Tenant) => return Err(self.refuse_part(named, retry_after_ms)),
-                None => {}
+            if let Some(bound) = self.bound(partition, share, part, slot) {
+                return Err(bound);
             }
         }
         if named && part.is_some() {
@@ -1770,6 +1855,52 @@ impl Places {
         }
         .into();
         refusal
+    }
+
+    /// Whether a blob job of `tenant` may be queued: by the rule and the
+    /// arithmetic of a partition's queue ([`Places::place`]), with the
+    /// port's share of the blob queue worked out as its share of a
+    /// partition's queue is by default, for the number of ports made so
+    /// far, and a tenant's part half that share. `taken` reads how many
+    /// jobs the workers have taken. If it may, gives where the queue is
+    /// counted and the slot to count the job under once it is queued, if
+    /// the runtime has a blob queue: see [`Places::unused`] for one that is
+    /// not queued after all.
+    fn admit_blob(
+        &mut self,
+        tenant: &SmallBytes,
+        ports: u32,
+        retry_after_ms: u32,
+        taken: impl FnOnce() -> usize,
+    ) -> Result<Option<(PartitionId, u32)>, Refusal> {
+        let Some((at, queue)) = self.blob_queue else {
+            return Ok(None);
+        };
+        // The share set for a partition's queue, and the part set for a
+        // tenant there, are counts of requests: the blob queue takes the
+        // default of each.
+        let share = share_for(queue, self.max_ports, None, ports);
+        let part = (share >= 2).then_some(share / 2);
+        let slot = self.place(at, tenant, share, part, taken).map_err(|bound| {
+            let mut refusal = Refusal::overloaded(retry_after_ms);
+            refusal.detail = match bound {
+                Bound::Share => {
+                    self.share_refused += 1;
+                    "this edge has its whole share of the blob queue in use"
+                }
+                Bound::Tenant if tenant.is_empty() => {
+                    self.tenant_refused += 1;
+                    "the requests that name no tenant have their whole part of this edge's share of the blob queue in use"
+                }
+                Bound::Tenant => {
+                    self.tenant_refused += 1;
+                    "the tenant has its whole part of this edge's share of the blob queue in use"
+                }
+            }
+            .into();
+            refusal
+        })?;
+        Ok(Some((at, slot)))
     }
 
     /// Notes a request that names no tenant just put in `partition`'s queue,
