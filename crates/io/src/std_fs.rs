@@ -312,60 +312,138 @@ struct PrepareJob {
     done: mpsc::Sender<io::Result<()>>,
 }
 
-/// The directories to sync once `path` has been made with every directory
-/// above it that is missing: for each directory that is not there, the one
-/// it is made in, from `path`'s upwards. It ends at the first directory that
-/// is there. A relative path that is missing from its first name on ends at
-/// the current directory.
-fn parents_of_missing(path: &Path) -> Vec<PathBuf> {
-    let mut parents = Vec::new();
-    let mut at = path;
-    while !at.as_os_str().is_empty()
-        && matches!(fs::metadata(at), Err(e) if e.kind() == io::ErrorKind::NotFound)
-    {
-        let Some(parent) = at.parent() else {
-            break;
+/// Syncs, from `path` upwards, the directory each level of it is a name in,
+/// while the level holds nothing but directories; see [`StdDir::open`].
+fn sync_levels_without_a_file(
+    path: &Path,
+    mut sync: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut level = path;
+    let mut looked_at = None;
+    while let Some(above) = directory_above(level) {
+        let holds = match holds_more_than_directories(level, looked_at) {
+            Ok(holds) => holds,
+            // Only the path's own listing failing fails the opening; a level
+            // above it that cannot be read counts as holding something.
+            Err(e) if level == path => return Err(e),
+            Err(_) => true,
         };
-        parents.push(if parent.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            parent.to_path_buf()
-        });
-        at = parent;
+        if holds {
+            break;
+        }
+        sync(above)?;
+        looked_at = level.file_name();
+        level = above;
     }
-    parents
+    Ok(())
+}
+
+/// The directory that `level` is a name in, as far as the path says: its
+/// parent, or "." for a relative path of one name. None for the root, for
+/// the current directory, and for a path that ends in "..".
+fn directory_above(level: &Path) -> Option<&Path> {
+    level.file_name()?;
+    match level.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Some(Path::new(".")),
+        parent => parent,
+    }
+}
+
+/// Whether `dir`, or a directory below it however deep, holds anything but
+/// directories (a file, a link, anything else). The directory named `skip`
+/// in `dir` is the level the walk comes from, whose subtree was looked at
+/// already: its kind is looked at, its subtree not read again. The names
+/// of a directory are all looked at before any directory
+/// below it is read, so one that holds a file costs one read, ended at that
+/// file. A directory below `dir` that cannot be read counts as holding
+/// something; an error reading `dir` itself is returned.
+fn holds_more_than_directories(dir: &Path, skip: Option<&std::ffi::OsStr>) -> io::Result<bool> {
+    let mut below = Vec::new();
+    if lists_more_than_directories(dir, skip, &mut below)? {
+        return Ok(true);
+    }
+    while let Some(next) = below.pop() {
+        if lists_more_than_directories(&next, None, &mut below).unwrap_or(true) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the names in `dir` include anything but a directory, links not
+/// followed; the directories among them go on `below`, but for `skip`. A
+/// name whose kind cannot be told counts as something else.
+fn lists_more_than_directories(
+    dir: &Path,
+    skip: Option<&std::ffi::OsStr>,
+    below: &mut Vec<PathBuf>,
+) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                if skip != Some(entry.file_name().as_os_str()) {
+                    below.push(entry.path());
+                }
+            }
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
 }
 
 impl StdDir {
     /// Opens `path` as a directory, creating it and its parents if needed.
     ///
-    /// Each directory it makes is on the disk before this returns: the
-    /// directory it was made in is synced, up to the first directory of the
-    /// path that was there. A new directory is a name in the one it was
-    /// made in, so until that one is synced a crash of the machine can take
-    /// it, and every file in it with it, however well those were synced.
-    /// If a sync fails, so does the opening.
+    /// A directory is on the disk only once the directory it is a name in
+    /// has been synced: until then a crash of the machine can take it, and
+    /// every file in it with it, however well those were synced. So once
+    /// the path is there, this goes up from it level by level: while a
+    /// level holds nothing but directories, however deep (it is empty, or
+    /// the directories in it hold no file), it syncs the directory the
+    /// level is in and goes on to that one. It stops at the first level
+    /// that holds anything else (a file, a link), at the root, and at the
+    /// current directory of a relative path. A directory below a level that
+    /// cannot be read counts as holding something. If the path itself
+    /// cannot be read, or a sync fails, so does the opening; the
+    /// directories made are left, and the next opening, finding them
+    /// without a file, syncs them again.
     ///
-    /// A path that is there costs no sync, and gets none: one made by an
-    /// opening whose process died before those syncs, or whose sync
-    /// failed, is not synced by the next.
+    /// Why that is enough: a file comes into the directories of a path only
+    /// after an opening of one of them has returned (into a directory made
+    /// with [`Dir::subdir`], after the caller has synced the directory it
+    /// was made in). When the first file below a level came, every level
+    /// from that opening's path up to that one held no file, so the opening
+    /// synced each of them in the directory it is in and went on above. A
+    /// level that holds a file is therefore on the disk in the directory it
+    /// is in, and so is every level above it, which holds the same file. A
+    /// directory made by an opening whose process died before its syncs
+    /// holds no file yet, so the next opening syncs it. Not covered: a file
+    /// put in the directories by other means, which stops the walk at a
+    /// level nothing may have synced; and a directory whose sync failed,
+    /// since a later sync that succeeds says nothing of the change a failed
+    /// one covered.
+    ///
+    /// What it costs, at an opening only: for a path that holds a file, the
+    /// reads of its directories it takes to find one (one read, ended at
+    /// the file, when the path holds one itself) and no sync; for a path
+    /// that holds none (an opening before the first file, or after all were
+    /// removed), a read of every directory below it and a sync for each
+    /// level up to the first that holds a file, at every such opening.
     pub fn open(path: impl AsRef<Path>, opts: StdOptions) -> io::Result<Arc<StdDir>> {
         StdDir::open_syncing(path.as_ref(), opts, |dir| sync_dir(dir, opts.sync))
     }
 
-    /// [`StdDir::open`], with `sync` for the syncs of the directories that
-    /// new ones are made in.
+    /// [`StdDir::open`], with `sync` for the syncs of the directories the
+    /// levels of the path are in.
     fn open_syncing(
         path: &Path,
         opts: StdOptions,
-        mut sync: impl FnMut(&Path) -> io::Result<()>,
+        sync: impl FnMut(&Path) -> io::Result<()>,
     ) -> io::Result<Arc<StdDir>> {
         let path = path.to_path_buf();
-        let above = parents_of_missing(&path);
         fs::create_dir_all(&path)?;
-        for parent in &above {
-            sync(parent)?;
-        }
+        sync_levels_without_a_file(&path, sync)?;
         let uring = opts.uring && uring_available();
         let flush = match shares_full_flushes(&opts) {
             true => Some(DeviceFlush::of(&path)?),
@@ -1678,22 +1756,19 @@ mod tests {
     }
 
     #[test]
-    fn the_directories_to_sync_end_at_the_first_one_that_is_there() {
-        let root = temp_dir("parents");
-        fs::create_dir_all(&root).unwrap();
-        assert_eq!(parents_of_missing(&root), Vec::<PathBuf>::new());
-        assert_eq!(
-            parents_of_missing(&root.join("a").join("b")),
-            vec![root.join("a"), root.clone()]
-        );
-        // A relative path missing from its first name on ends at the
-        // directory the process is in.
-        let first = PathBuf::from(temp_dir("relative").file_name().unwrap());
-        assert_eq!(
-            parents_of_missing(&first.join("b")),
-            vec![first.clone(), PathBuf::from(".")]
-        );
-        fs::remove_dir_all(&root).unwrap();
+    fn the_walk_up_goes_to_the_directory_a_level_is_in_and_ends_at_the_root_and_the_current_one() {
+        let root = temp_dir("above");
+        assert_eq!(directory_above(&root.join("a")), Some(root.as_path()));
+        assert_eq!(directory_above(Path::new("/x")), Some(Path::new("/")));
+        assert_eq!(directory_above(Path::new("/")), None);
+        // A relative path of one name is a name in the directory the
+        // process is in, where the walk ends.
+        assert_eq!(directory_above(Path::new("a/b")), Some(Path::new("a")));
+        assert_eq!(directory_above(Path::new("a")), Some(Path::new(".")));
+        assert_eq!(directory_above(Path::new("./a")), Some(Path::new(".")));
+        assert_eq!(directory_above(Path::new(".")), None);
+        // A path that ends in ".." does not say which directory it is in.
+        assert_eq!(directory_above(Path::new("a/..")), None);
     }
 
     #[test]
@@ -1827,6 +1902,59 @@ mod tests {
         // One three levels below the path itself costs no sync at all.
         drop(fs::File::create(below_b.join("f")).unwrap());
         assert_eq!(syncs_of_opening(&b), Vec::<PathBuf>::new());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_link_or_a_directory_that_cannot_be_read_ends_the_walk_and_a_path_that_cannot_fails() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |dir: &Path, bits: u32| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(bits)).unwrap();
+        };
+        let root = root_with_a_file("unread");
+        let (a, b) = (root.join("a"), root.join("a").join("b"));
+        fs::create_dir_all(&b).unwrap();
+        // A link is not a directory, even one to an empty directory.
+        fs::create_dir(root.join("empty")).unwrap();
+        symlink(root.join("empty"), b.join("link")).unwrap();
+        assert_eq!(syncs_of_opening(&b), Vec::<PathBuf>::new());
+        fs::remove_file(b.join("link")).unwrap();
+
+        // A user that reads a directory whatever its mode shows nothing of
+        // what follows.
+        let locked = b.join("locked");
+        fs::create_dir(&locked).unwrap();
+        mode(&locked, 0o000);
+        let refused = fs::read_dir(&locked).is_err();
+        // A directory below the path that cannot be read counts as holding
+        // something.
+        if refused {
+            assert_eq!(syncs_of_opening(&b), Vec::<PathBuf>::new());
+        }
+        mode(&locked, 0o755);
+        fs::remove_dir(&locked).unwrap();
+        // The path itself that cannot be read fails the opening.
+        mode(&b, 0o300);
+        let opened = StdDir::open_syncing(&b, opts(), |_| Ok(()));
+        mode(&b, 0o755);
+        if refused {
+            assert_eq!(
+                opened.err().map(|e| e.kind()),
+                Some(io::ErrorKind::PermissionDenied)
+            );
+        }
+        // With nothing in its way, the walk goes on to the file.
+        assert_eq!(syncs_of_opening(&b), vec![a.clone(), root.clone()]);
+
+        // A path reached through a link: the level the walk comes up from is
+        // a link in the directory above it, which so holds something.
+        let inner = root.join("w");
+        fs::create_dir_all(inner.join("real").join("c")).unwrap();
+        symlink(inner.join("real"), inner.join("via")).unwrap();
+        assert_eq!(
+            syncs_of_opening(&inner.join("via").join("c")),
+            vec![inner.join("via"), inner.clone()]
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 }
