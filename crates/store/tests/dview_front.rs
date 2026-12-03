@@ -2,11 +2,12 @@
 //! that is kept in memory: the conformance suite, and the front's own
 //! rules.
 
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use zero_rs_store::dview::{DiskViewConfig, DiskViewStore, MemBackDisk};
-use zr_core::{Lsn, StoreError, ViewBatch, ViewStore};
+use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
 use zr_io::{SimClock, SimDisk};
 use zr_testkit::stores::check_view_store;
 
@@ -270,4 +271,74 @@ fn a_view_whose_every_commit_the_store_behind_holds_hands_nothing_on_when_it_is_
          waited for it: {stats:?}"
     );
     assert_eq!(back.position(), Lsn(2));
+}
+
+#[test]
+fn a_scan_whose_visitor_sleeps_does_not_keep_the_table_handed_on_from_being_freed() {
+    const VALUE: usize = 3000;
+    let disk = SimDisk::new(49, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let config = DiskViewConfig {
+        table_bytes: 16 << 10,
+        scan_page_bytes: 256,
+        max_batch_bytes: 64 << 10,
+        journal_segment_bytes: 19 * UNIT,
+        ..DiskViewConfig::default()
+    };
+    let mut store = open(&disk, &back, &config);
+
+    // The store behind takes a table and does not finish with it.
+    back.hold();
+    let mut committed = 0;
+    while store.stats().frozen_bytes == 0 {
+        assert!(committed < 20, "no table was handed on");
+        let mut batch = ViewBatch::new();
+        batch.put(format!("key/{committed:04}"), vec![committed as u8; VALUE]);
+        committed += 1;
+        store.commit(&batch, Lsn(committed)).expect("commit");
+    }
+    let held = store.stats().frozen_bytes;
+
+    // A scan on another thread, whose visitor stops at its first entry
+    // until it is told to go on. The page it was given was gathered from
+    // the table handed on.
+    let reader: Arc<dyn ViewReader> = store.reader().expect("a reader");
+    let (at_first, reached) = mpsc::channel();
+    let (go_on, told) = mpsc::channel::<()>();
+    let scanner = thread::spawn(move || {
+        let mut seen = 0u64;
+        reader
+            .scan(b"key/", &mut |_, value| {
+                if seen == 0 {
+                    at_first.send(()).expect("the test waits for this");
+                    // Returns once the test lets go of its end.
+                    let _ = told.recv();
+                }
+                seen += 1;
+                value.len() == VALUE
+            })
+            .expect("scan");
+        seen
+    });
+    reached
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the scan reached its first entry");
+
+    // While the visitor sleeps the store behind finishes, and the next
+    // commit lets go of the table.
+    back.release();
+    let mut other = ViewBatch::new();
+    other.put("other", "entry");
+    store.commit(&other, Lsn(committed + 1)).expect("commit");
+    let position = back.position();
+    let still_held = store.stats().frozen_bytes;
+    drop(go_on);
+    let seen = scanner.join().expect("the scanning thread");
+
+    assert_eq!(position, Lsn(committed), "the store behind took the table");
+    assert_eq!(
+        still_held, 0,
+        "the table handed on, of {held} bytes, was not freed while the visitor of a scan slept"
+    );
+    assert_eq!(seen, committed, "the scan went on to every entry");
 }
