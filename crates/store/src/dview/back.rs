@@ -57,11 +57,19 @@ pub(crate) struct Owed {
 }
 
 /// Figures of a back, for health and for measurements.
+///
+/// The count of entries and their size are estimates. A back that keeps
+/// what it holds in several sorted files counts a key once for each file
+/// that has an entry for it, a delete mark included, until a merge brings
+/// them together; to count exactly it would have to read everything.
+/// Nothing is to be decided by them but how full a store is. A position is
+/// not a figure: [`Back::position`] is exact.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BackStats {
-    /// The entries it holds durably.
+    /// The entries it holds durably; an estimate.
     pub entries: u64,
-    /// Their size, an entry counting as 8 bytes, its key and its value.
+    /// Their size, an entry counting as 8 bytes, its key and its value; an
+    /// estimate.
     pub bytes: u64,
     /// The sets of changes it has made durable since it was opened.
     pub installs: u64,
@@ -131,6 +139,10 @@ pub(crate) struct Damage {
     /// The unit of the file where it was found.
     pub unit: u64,
     /// The first position of the changes the file holds, where it is known.
+    /// A file may hold changes from a wide span of positions: one that
+    /// many sets were merged into holds all of theirs. The two positions
+    /// say which changes are in doubt, not where in the file the damage
+    /// lies; the unit says that.
     pub first: Lsn,
     /// The last position of the changes the file holds; 0 where the two
     /// are not known.

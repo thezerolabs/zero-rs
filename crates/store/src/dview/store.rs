@@ -121,9 +121,10 @@ pub struct DiskViewStats {
     pub peak_table_bytes: u64,
     /// The most the journal held since the store was opened.
     pub peak_journal_bytes: u64,
-    /// The entries the store behind the table holds durably.
+    /// The entries the store behind the table holds durably. An estimate:
+    /// that store may count a key more than once.
     pub back_entries: u64,
-    /// Their size.
+    /// Their size; an estimate, as their count is.
     pub back_bytes: u64,
     /// The tables the store behind has made its own since the store was
     /// opened.
