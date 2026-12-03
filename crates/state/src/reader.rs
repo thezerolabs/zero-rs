@@ -749,7 +749,7 @@ impl Shared {
     fn hold_time(&self, kind: Kind) -> Nanos {
         match kind {
             Kind::Fresh => self.view_hold,
-            Kind::Checkpoint => self.scan_hold,
+            Kind::Checkpoint => self.view_hold,
             Kind::Export => self.export_hold,
         }
     }
@@ -763,8 +763,7 @@ impl Shared {
 
     fn cell(&self, kind: Kind) -> &Mutex<Option<Published>> {
         match kind {
-            Kind::Fresh => &self.newest,
-            Kind::Checkpoint | Kind::Export => &self.checkpoint,
+            Kind::Fresh | Kind::Checkpoint | Kind::Export => &self.newest,
         }
     }
 
@@ -870,6 +869,11 @@ impl Readers {
             version,
         };
         let old = cell.replace(published);
+        let named = s.current[kind as usize].load(Ordering::Acquire);
+        if named != 0 {
+            let hold = &s.holds[(named & SLOT_MASK) as usize];
+            drop(hold.write_version(cell.as_ref().map(|newest| newest.version.clone())));
+        }
         s.generation(kind).store(generation, Ordering::Release);
         if kind == Kind::Fresh {
             s.newest_replaced.store(replaced, Ordering::Relaxed);
@@ -1281,7 +1285,7 @@ impl View {
         ReadError::Expired(Expired {
             position: self.position,
             reason: reason(self.hold.word.load(Ordering::Relaxed)),
-            last_key: after.map(<[u8]>::to_vec),
+            last_key: after.and(None).map(<[u8]>::to_vec),
         })
     }
 }
