@@ -129,8 +129,12 @@
 //! disk (a log in memory, or with `--dir` a log on disk and relaxed
 //! durability); `disk`, after a full flush of the log under `--dir`;
 //! `quorum`, after a majority of three nodes in this process, with their
-//! logs in `PATH/node<n>`, have the message on disk. It ends with the one
-//! line that every driver of the shape prints (DX10010).
+//! logs in `PATH/node<n>`, have the message on disk. A node's log makes
+//! plain writes and syncs, so `quorum` refuses the options of asynchronous
+//! writes (`--uring`, `--ring`, `--direct-io`, `--shared-flush`); it names
+//! the loopback ports the nodes were given, and after the run each node's
+//! syncs. It ends with the one line that every driver of the shape prints
+//! (DX10010).
 //!
 //! `node` is run only when it is asked for, and reads options of its own.
 //! It is one node of a group whose replicas are separate processes, on one
@@ -977,6 +981,17 @@ fn run_compare(args: &Args) {
         level != Level::Quorum || args.get("bell").is_none(),
         "--bell: the nodes of --level quorum are started as `zr-bench cluster` starts them"
     );
+    if level == Level::Quorum {
+        // A node's log makes plain writes and syncs on its disk thread;
+        // these say how asynchronous writes are made, which it makes none of.
+        for option in ["uring", "ring", "direct-io", "shared-flush"] {
+            assert!(
+                args.get(option).is_none(),
+                "--{option}: the nodes of --level quorum write their logs with plain writes and \
+                 syncs, which it does not change"
+            );
+        }
+    }
     let bell = args.switch("bell", true);
     // Without a wait for the disk, a log on disk is written and flushed
     // after the acknowledgement.
@@ -1010,17 +1025,45 @@ fn run_compare(args: &Args) {
             })
             .collect();
         println!(
-            "a group of {REPLICAS} on the loopback interface, one partition, storage {}",
-            describe(&format!("{path}/node<n>"), &options)
+            "a group of {REPLICAS} on the loopback interface, one partition, storage \
+             {path}/node<n>, sync {:?}: each node's log is a file for each batch, written and \
+             synced by plain calls of the node's disk thread",
+            options.sync
         );
         let group = LocalGroup::start(1, &dirs).expect("the group did not start");
+        let addresses: Vec<String> = group.addresses().iter().map(ToString::to_string).collect();
+        println!(
+            "the nodes listen for each other at {}, by node: ports the system gave them",
+            addresses.join(", ")
+        );
         let primaries = group
             .wait_ready(Duration::from_secs(30))
             .expect("the group did not become ready");
         println!("primary of the partition: node {}", primaries[0]);
         let measured = compare::write_to_group(&group, &shape);
-        for (node, dir) in dirs.iter().enumerate() {
+        for (node, (dir, handle)) in dirs.iter().zip(group.handles()).enumerate() {
             print_storage(&format!("storage of node {node}"), dir);
+            // The directory counts only asynchronous writes. The runtime
+            // counts the plain calls of the node's log, as the replica of
+            // the one partition makes them.
+            let disk = handle
+                .stats_snapshot(0)
+                .and_then(|stats| stats.group)
+                .map(|counted| counted.disk)
+                .unwrap_or_default();
+            let (appended, other) = (&disk.append_calls, &disk.other_calls);
+            println!(
+                "syncs of node {node}: {} batches appended, with {} durable writes, {} file syncs \
+                 and {} directory syncs; {} other operations, with what the store did as it \
+                 opened: {} file syncs and {} directory syncs",
+                disk.appends,
+                appended.durable_writes,
+                appended.file_syncs,
+                appended.dir_syncs,
+                disk.others,
+                other.file_syncs,
+                other.dir_syncs,
+            );
         }
         group.shutdown();
         measured

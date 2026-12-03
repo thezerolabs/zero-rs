@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -158,6 +158,13 @@ impl LocalGroup {
     /// The handle of each node, by its number in the group.
     pub fn handles(&self) -> &[Handle<Ledger>] {
         &self.handles
+    }
+
+    /// Where each node listens for the links of the others, by its number
+    /// in the group: an address of the loopback interface whose port the
+    /// system gave it as the group started.
+    pub fn addresses(&self) -> Vec<SocketAddr> {
+        self.links.iter().map(|links| links.local_addr()).collect()
     }
 
     /// Waits until the primary of every partition answers, for at most
