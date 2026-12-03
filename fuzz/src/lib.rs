@@ -111,12 +111,15 @@ pub const WS: Target = Target {
     time: millis(100, 60),
 };
 
-/// HTTP/2 connections.
+/// HTTP/2 connections. A run also allows itself time for each drive of the
+/// carrier, since through a window of one byte every byte read or written
+/// takes one; the limit for the length is set from the time left once the
+/// drives are counted at what they were measured to take.
 pub const H2: Target = Target {
     name: "fuzz_h2",
     run: targets::h2::run,
     seeds: targets::h2::seeds,
-    time: millis(400, 390),
+    time: millis(700, 1_600),
 };
 
 /// HTTP/3 connections.

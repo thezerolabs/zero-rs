@@ -54,6 +54,7 @@ limits() {
     fuzz_record_wal | fuzz_snapshot_blob) echo 8192 60 2048 512 ;;
     fuzz_wire_frame | fuzz_ws | fuzz_jmap) echo 16384 60 2048 512 ;;
     fuzz_replica_segment) echo 32768 60 2048 512 ;;
+    fuzz_h2) echo 32768 300 2048 512 ;;
     fuzz_h1_diff) echo 16384 60 2048 512 ;;
     fuzz_hcodec_diff) echo 4096 30 2048 256 ;;
     fuzz_cluster_message | fuzz_seal_envelope) echo 65536 30 2048 256 ;;
