@@ -52,6 +52,9 @@ pub enum ClusterRule {
     /// finds a batch the cut removed, until a write of a batch there has
     /// begun again: after every crash, and under every fault but those
     /// that make a disk lie (a write lost or misdirected after its sync).
+    /// On the store of a file for each batch, a cut that failed binds too
+    /// from the next start that succeeds: a batch the cut was to remove
+    /// that the start does not find, no later start finds either.
     Cut,
     /// A rule of the engine, held across failovers in a group that serves
     /// an application: each means for the group what it means for one

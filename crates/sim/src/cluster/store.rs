@@ -153,6 +153,14 @@ pub(crate) enum Step {
         /// The last position kept.
         after: u64,
     },
+    /// The removal of every batch after `after` failed, on the store of
+    /// a file for each batch: it removed some of them, or all, and which of
+    /// the removals a crash keeps is in doubt until the next start settles
+    /// them.
+    CutFailed {
+        /// The last position it was to keep.
+        after: u64,
+    },
 }
 
 impl ReplicaStore {
@@ -325,10 +333,16 @@ impl ReplicaStore {
             Inner::Segments { pending, .. } => *pending = None,
         }
         self.due = None;
-        if let Some(after) = self.cutting.take()
-            && done == DiskDone::Done
-        {
-            self.steps.push(Step::Cut { after });
+        if let Some(after) = self.cutting.take() {
+            match (&done, &self.inner) {
+                (DiskDone::Done, _) => self.steps.push(Step::Cut { after }),
+                // A cut on segments that fails is left to that store's own
+                // checks.
+                (DiskDone::Failed, Inner::Batches { .. }) => {
+                    self.steps.push(Step::CutFailed { after });
+                }
+                _ => {}
+            }
         }
         if done == DiskDone::Failed {
             self.queue.clear();

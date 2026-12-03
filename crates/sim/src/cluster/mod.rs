@@ -519,6 +519,10 @@ struct Node {
     /// removed, and that no write has put back since: no start may find
     /// one ([`ClusterRule::Cut`]).
     cut_off: BTreeSet<u64>,
+    /// The first positions of the batches on its disk that a cut which
+    /// failed was to remove, and that no write has put back since: those
+    /// the next start does not find join `cut_off` there.
+    in_doubt: BTreeSet<u64>,
     starts: u64,
     /// The snapshots on its disk.
     files: SnapshotFiles,
@@ -528,8 +532,8 @@ struct Node {
 
 impl Node {
     /// Follows the batches its store began to write and the cuts it
-    /// answered since they were last followed, into `on_disk` and
-    /// `cut_off`.
+    /// answered since they were last followed, into `on_disk`, `cut_off`
+    /// and `in_doubt`.
     fn follow_steps(&mut self) {
         let Some(store) = self.store.as_mut() else {
             return;
@@ -539,10 +543,15 @@ impl Node {
                 Step::Writes { first, last } => {
                     self.on_disk.insert(first);
                     self.cut_off.retain(|&at| at < first || at > last);
+                    self.in_doubt.retain(|&at| at < first || at > last);
                 }
                 Step::Cut { after } => {
                     let gone = self.on_disk.split_off(&after.saturating_add(1));
                     self.cut_off.extend(gone);
+                }
+                Step::CutFailed { after } => {
+                    let doubt = self.on_disk.range(after.saturating_add(1)..);
+                    self.in_doubt.extend(doubt);
                 }
             }
         }
@@ -648,6 +657,7 @@ impl ClusterWorld {
                     boot_broke: false,
                     on_disk: BTreeSet::new(),
                     cut_off: BTreeSet::new(),
+                    in_doubt: BTreeSet::new(),
                     starts: 0,
                     files: SnapshotFiles::new(disk.clone(), CLUSTER_SNAP_DIR.to_string()),
                     keeper: None,
@@ -1331,11 +1341,14 @@ impl ClusterWorld {
     /// Checks what replica `i`'s store found at a start against the cuts
     /// it answered ([`ClusterRule::Cut`]), unless its disk has lied: a
     /// write lost or misdirected after its sync can bring back what a cut
-    /// removed, and is out of what the rule asks of a store.
+    /// removed, and is out of what the rule asks of a store. The batches
+    /// a cut that failed was to remove that this start does not find are
+    /// held to the rule from here on, as if a cut had removed them.
     fn check_cut(&mut self, i: usize, boot: &Boot) {
         let node = &mut self.nodes[i];
         let stats = node.disk.stats();
-        if !node.cut_off.is_empty() && stats.lost_writes + stats.misdirected_writes == 0 {
+        let lied = stats.lost_writes + stats.misdirected_writes > 0;
+        if !node.cut_off.is_empty() && !lied {
             self.report.starts_after_cut += 1;
             let back = boot
                 .batches
@@ -1350,6 +1363,11 @@ impl ClusterWorld {
             }
         }
         node.on_disk = boot.batches.iter().map(|b| b.first).collect();
+        let doubt = std::mem::take(&mut node.in_doubt);
+        if !lied {
+            let gone = doubt.into_iter().filter(|at| !node.on_disk.contains(at));
+            node.cut_off.extend(gone);
+        }
     }
 
     /// Takes replica `i` down: what it held in memory is gone, and what
@@ -1410,6 +1428,7 @@ impl ClusterWorld {
         });
         self.nodes[i].on_disk.clear();
         self.nodes[i].cut_off.clear();
+        self.nodes[i].in_doubt.clear();
         if let Some(s) = self.served.as_mut() {
             s.lost_disk(i);
         }
