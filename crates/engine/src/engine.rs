@@ -99,10 +99,10 @@ pub struct EngineConfig {
     /// repeat is answered only by what its own scope sent, or by a command
     /// remembered from a record without a scope.
     ///
-    /// Releases before version 2 cannot read it: such a member that reads
-    /// the record, to replay its log or to keep its copy of the partition,
-    /// stops there with an error that names the version, and cannot open
-    /// the partition or take it over. So while any member of a group runs
+    /// A release before this one cannot read a record of version 2: a
+    /// member that runs one and reads such a record, to replay its log or
+    /// to keep its copy of the partition, stops there with an error that
+    /// names the version, and cannot open the partition or take it over. So while any member of a group runs
     /// an earlier release, keep this off on every member that runs this
     /// one, and turn it on once all of them do. Upgrading the backups
     /// before the primary is not enough: a backup that is upgraded first

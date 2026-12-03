@@ -19,9 +19,11 @@ const EVERY_CALLER: u64 = 0;
 
 /// Where the table files one command: its idempotency key and the hashes of
 /// its routing key and of its caller's scope, or [`EVERY_CALLER`] for a
-/// caller whose scope was not taken. [`IdemTable::place`] hashes them once
+/// caller whose scope was not taken. [`IdemTable::place`] computes them once
 /// for a command, and the lookup and the insert of that command are both
-/// given them, so neither is hashed twice.
+/// given them, so its routing key and scope are hashed once to file it. An
+/// entry that waits behind another at its place is found by another hash of
+/// the same bytes, taken only while entries wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Place {
     key: IdemKey,
@@ -269,8 +271,9 @@ impl IdemTable {
 
     /// Where the command sent with idempotency key `key` and routing key
     /// `routing` by callers of `scope` is filed, or with `None` where it is
-    /// filed for any caller. This is the one place the table hashes a
-    /// routing key or a scope.
+    /// filed for any caller. Only here are a routing key and a scope hashed
+    /// to file a command; `name` hashes them again only to find an entry
+    /// that waits behind another at its place.
     pub(crate) fn place(&self, key: IdemKey, routing: &[u8], scope: Option<&[u8]>) -> Place {
         #[cfg(not(test))]
         let hash = hash64;
