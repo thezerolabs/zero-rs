@@ -236,8 +236,9 @@ fn the_engine_reports_the_settled_and_durable_points_apart() {
     assert!(e.tick(), "the durable point moving is progress");
     assert_eq!((e.settled(), e.durable()), (Lsn(1), Lsn(1)));
     assert_eq!(e.stats().durable, Lsn(1));
-    assert!(e.is_idle());
+    assert!(!e.is_idle(), "the answer is ready and not yet taken");
     assert_eq!(released(&mut e), vec![(1, accepted(1, 5), durable(1))]);
+    assert!(e.is_idle());
 
     // On a log of one point the two are the same number.
     let mem = MemLog::new();
