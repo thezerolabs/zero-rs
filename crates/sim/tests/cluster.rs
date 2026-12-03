@@ -1940,6 +1940,31 @@ fn the_cluster_check_catches_a_batch_found_again_after_a_cut_that_failed_and_a_s
     assert!(failure.breaks(ClusterRule::Cut), "{failure}");
 }
 
+#[test]
+fn a_replica_that_starts_on_a_full_disk_says_it_left_its_last_batch_uncopied() {
+    let mut cfg = calm_config(87, 3);
+    cfg.store = LogStore::Batches;
+    let mut world = started(cfg);
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 3);
+    settle(&mut world);
+    // A backup's first start found no batch, so it made no spare file to
+    // copy its last batch into; it starts again with no room on its disk.
+    let b = (p + 1) % 3;
+    world.crash(b);
+    let disk = world.disk(b).clone();
+    disk.set_room(Some(0));
+    world.restart(b);
+    disk.set_room(None);
+    let start = format!("replica {b}: started with");
+    let tail = world.tail(40);
+    let line = tail
+        .lines()
+        .rfind(|line| line.contains(&start))
+        .unwrap_or_else(|| panic!("replica {b} did not start:\n{tail}"));
+    assert!(line.contains(", 1 uncopied,"), "{line}");
+}
+
 /// A group of three on segments, on disks that tear every write a crash
 /// cuts short (in blocks of 4 KiB with `blocks`, in sectors without) and
 /// take long over each step of a write. Its primary takes a write that
