@@ -1248,10 +1248,17 @@ fn a_cluster_takes_no_frame_that_changes_the_view_from_outside_its_members() {
 ///
 /// The store of batches is made to report the run as one. On segments
 /// every part that tells the header of a batch of the run is damaged, the
-/// frame's own header and each copy a mark holds, and the store reports
-/// what its own rule finds: every batch it reports joined to the one before
-/// it is split off once. Returns how many batches the stores reported
-/// joined.
+/// frame's own header and each copy a mark holds, and so is every mark
+/// between two batches of the run in one segment, which would tell where
+/// the later one starts; the store reports what its own rule finds: every
+/// batch it reports joined to the one before it is split off once. The
+/// marks before the log's last batch are left whole: with them lost too,
+/// a start keeps the run's first batch as the log's open end and nothing
+/// after it (nothing is kept after a batch whose end is not known), while
+/// the replica takes that batch to reach the commit point its superblock
+/// names; it then asks its store to write again batches the store no
+/// longer holds, and stops at every start. Returns how many batches the
+/// stores reported joined.
 fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) -> u64 {
     let mut cfg = calm_config(seed, replicas);
     cfg.store = store;
@@ -1277,17 +1284,28 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) -> u64 {
     };
     world.crash(i);
     let run = &files[at..at + len];
-    match store {
+    let pairs = match store {
         LogStore::Batches => {
             for &first in run {
                 assert!(world.corrupt_batch(i, first, 10, 0x01));
                 assert!(world.corrupt_batch(i, first, BATCH_AT + 10, 0x01));
             }
+            0
         }
-        LogStore::Segments(_) => {
+        LogStore::Segments(shape) => {
+            let joined = if at + len == files.len() {
+                &run[..len - 1]
+            } else {
+                run
+            };
+            let (marks, pairs) = marks_between(&world, i, joined, shape.unit() as u64);
             lose_headers(&mut world, i, run, 0x01, seed);
+            for (seq, offset) in marks {
+                assert!(world.corrupt_segment(i, seq, offset, 0x01));
+            }
+            pairs
         }
-    }
+    };
     world.restart(i);
     let end = before[at + len - 1].0;
     assert!(
@@ -1316,6 +1334,11 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) -> u64 {
     let joined = world.report().runs_joined;
     let splits = match store {
         LogStore::Batches => reported as u64 - 1,
+        // A run with the log's last batch lies after the last batch
+        // reported with a header, where the count of runs joined does not
+        // look: each batch of the run before the last that follows another
+        // of the run in one segment is reported joined to it, and split.
+        LogStore::Segments(_) if at + len == files.len() => joined + pairs,
         LogStore::Segments(_) => joined,
     };
     assert_eq!(
@@ -1335,6 +1358,53 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) -> u64 {
 /// own, or a mark's copy of it.
 fn tells_header_of(kind: PartKind, first: u64) -> bool {
     matches!(kind, PartKind::FrameHeader { first: f } | PartKind::HeaderCopy { first: f } if f == first)
+}
+
+/// Where to damage the marks of replica `i`'s log of segments, of units
+/// of `unit` bytes, that lie between the frames of two batches of `run`
+/// that follow each other in one segment: a byte in each unit of such a
+/// mark, with the sequence number of its segment. One part of marks may
+/// run over several units (what follows one mark's copies of headers, and
+/// the whole of the mark after it). A mark there says how far the log
+/// reached before the later frame, so where that frame starts; with these
+/// marks and the headers lost, nothing does, and the store reports the two
+/// batches as one (as the store's own test of a run of lost headers has
+/// it). Also returns how many batches of `run` follow another of it in
+/// one segment with no other frame between.
+fn marks_between(world: &ClusterWorld, i: usize, run: &[u64], unit: u64) -> (Vec<(u64, u64)>, u64) {
+    let mut marks = Vec::new();
+    let mut pairs = 0;
+    for (seq, parts) in world.segment_parts(i) {
+        // The marks since the last frame of the run, while no other frame
+        // came between.
+        let mut since: Option<Vec<(u64, Part)>> = None;
+        for part in parts {
+            match part.kind {
+                PartKind::FrameHeader { first } if run.contains(&first) => {
+                    if since.is_some() {
+                        pairs += 1;
+                    }
+                    for (seq, part) in since.take().unwrap_or_default() {
+                        let end = part.at + part.len;
+                        let mut at = part.at;
+                        while at < end {
+                            marks.push((seq, (at + 8).min(end - 1)));
+                            at = (at / unit + 1) * unit;
+                        }
+                    }
+                    since = Some(Vec::new());
+                }
+                PartKind::FrameHeader { .. } => since = None,
+                PartKind::Mark => {
+                    if let Some(between) = since.as_mut() {
+                        between.push((seq, part));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (marks, pairs)
 }
 
 /// Damages, with the bits of `mask`, every part of replica `i`'s log of
