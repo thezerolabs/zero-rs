@@ -664,8 +664,10 @@ three machines on the network the replicas are to use, `7100` for the port
 of their links and `7200` for the port of the native protocol. `DIR` is a
 new, empty directory on the disk being measured, on each machine; leave
 out `--dir DIR --sync full` for logs in memory. The options of a node can
-also be put in a file, one to a line, and given with `--config FILE`. For
-links over TLS, give each node `--tls-names NAME,NAME,NAME --tls-ca FILE
+also be put in a file, one to a line, and given with `--config FILE`.
+Where two groups run at once and could reach each other's ports, give
+each its own `--cluster-id N`, the same on every node of a group: a node
+drops the messages of another group. For links over TLS, give each node `--tls-names NAME,NAME,NAME --tls-ca FILE
 --tls-cert FILE --tls-key FILE`: the name of every replica, the group's
 certificate authority, and the node's own certificate and key.
 

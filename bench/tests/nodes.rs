@@ -13,6 +13,7 @@ use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -254,6 +255,17 @@ const NOWHERE: [&str; 2] = ["127.0.0.1:1", "127.0.0.1:2"];
 /// nothing listening.
 const NOT_MINE: &str = "127.0.0.1:3";
 
+/// An identity for a new group that no other group of this run has: this
+/// process's number and a count. A node that reaches the port of another
+/// group's node, as one may when a port found free is taken by another
+/// test's node, is then not taken for one of that group: its messages are
+/// dropped as another group's.
+fn new_cluster_id() -> String {
+    static GROUPS: AtomicU32 = AtomicU32::new(0);
+    let group = GROUPS.fetch_add(1, Ordering::Relaxed) + 1;
+    ((u64::from(std::process::id()) << 32) | u64::from(group)).to_string()
+}
+
 /// Whether a node ended because the port it was to listen at for its peers
 /// had been taken since it was found free.
 fn lost_its_port(why: &str) -> bool {
@@ -285,6 +297,10 @@ impl Group {
         more: impl Fn(usize) -> Vec<String>,
     ) -> Group {
         let mut clash = String::new();
+        // One identity for every start of this group: a start that is tried
+        // again is the same group, whose nodes may have storage that a node
+        // of the try before left.
+        let cluster = new_cluster_id();
         // Another process may take a port between the moment it is found
         // free and the moment a node listens at it: then the whole group is
         // started again, at other ports. The node that lost its port ends,
@@ -295,6 +311,7 @@ impl Group {
                 .map(|node| {
                     let mut args = strings(&["node", "--id", &node.to_string()]);
                     args.extend(strings(&["--peers", &peers.join(",")]));
+                    args.extend(strings(&["--cluster-id", &cluster]));
                     args.extend(strings(&["--listen", "127.0.0.1:0"]));
                     args.extend(strings(&["--stop-after", BACKSTOP]));
                     args.extend(more(node));
@@ -464,37 +481,42 @@ fn text(path: &Path) -> &str {
     path.to_str().expect("a path in UTF-8")
 }
 
+/// Runs the node of a group of one for a third of a second, with its
+/// storage under `dir` and `cluster` for the identity of its group, as a
+/// config file at `config` gives them. Gives whether it ended well, what it
+/// printed, and what it wrote to its standard error.
+fn alone_over(config: &Path, dir: &Path, cluster: &str) -> (bool, String, String) {
+    for _ in 0..5 {
+        // What every node of the group is given comes from the file, and
+        // the command line says which node this is.
+        let file = format!(
+            "# A group of one.\npeers {}\npartitions 1\ncluster-id {cluster}\n\ndir {}\n--sync os\nid 7\n",
+            free_addresses(1)[0],
+            text(dir)
+        );
+        std::fs::write(config, file).expect("the config file");
+        let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
+            .args(["node", "--config", text(config), "--id", "0"])
+            .args(["--listen", "127.0.0.1:0", "--stop-after", "0.3"])
+            .output()
+            .expect("the node ran");
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        if lost_its_port(&errors) {
+            continue;
+        }
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        return (output.status.success(), said, errors);
+    }
+    panic!("no free port in five tries");
+}
+
 #[test]
 fn a_node_stops_after_its_set_time_and_says_what_its_storage_and_its_links_did() {
     let root = scratch("node");
-    let config = root.join("node.conf");
-    let run = |round: &str| {
-        for _ in 0..5 {
-            // What every node of the group is given comes from the file,
-            // and the command line says which node this is.
-            let file = format!(
-                "# A group of one.\npeers {}\npartitions 1\n\ndir {}\n--sync os\nid 7\n",
-                free_addresses(1)[0],
-                text(&root.join("log"))
-            );
-            std::fs::write(&config, file).expect("the config file");
-            let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
-                .args(["node", "--config", text(&config), "--id", "0"])
-                .args(["--listen", "127.0.0.1:0", "--stop-after", "0.3"])
-                .output()
-                .expect("the node ran");
-            let errors = String::from_utf8_lossy(&output.stderr).into_owned();
-            if lost_its_port(&errors) {
-                continue;
-            }
-            let said = String::from_utf8_lossy(&output.stdout).into_owned();
-            assert!(output.status.success(), "{round}: {said}{errors}");
-            return said;
-        }
-        panic!("{round}: no free port in five tries");
-    };
+    let cluster = new_cluster_id();
     for round in ["a new group", "the same group again"] {
-        let said = run(round);
+        let (well, said, errors) = alone_over(&root.join("node.conf"), &root.join("log"), &cluster);
+        assert!(well, "{round}: {said}{errors}");
         for what in [
             "node 0 of a group of 1 in separate processes, 1 partitions, storage ",
             "sync Os",
@@ -506,6 +528,23 @@ fn a_node_stops_after_its_set_time_and_says_what_its_storage_and_its_links_did()
             assert!(said.contains(what), "{round}: no {what:?} in {said}");
         }
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_node_is_refused_the_storage_that_a_node_of_another_group_left() {
+    let root = scratch("other-group");
+    let (config, dir) = (root.join("node.conf"), root.join("log"));
+    let (well, said, errors) = alone_over(&config, &dir, &new_cluster_id());
+    assert!(well, "{said}{errors}");
+    // The same storage, given to a node of another group.
+    let (well, said, errors) = alone_over(&config, &dir, &new_cluster_id());
+    assert!(!well, "{said}{errors}");
+    assert!(
+        errors.contains("the superblock is for another cluster"),
+        "{errors}"
+    );
+    assert!(!said.contains("takes the native protocol"), "{said}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -525,6 +564,7 @@ fn an_option_that_a_node_has_none_of_is_refused() {
 /// for a third of a second, with `more` on its line. Gives whether it ended
 /// well, what it printed, and what it wrote to its standard error.
 fn a_node_alone(more: &[&str]) -> (bool, String, String) {
+    let cluster = new_cluster_id();
     for _ in 0..5 {
         // The two nodes that never start are where nothing listens, which a
         // port found free for them would not be sure to stay.
@@ -532,6 +572,7 @@ fn a_node_alone(more: &[&str]) -> (bool, String, String) {
         peers.extend(NOWHERE.map(str::to_string));
         let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
             .args(["node", "--id", "0", "--peers", &peers.join(",")])
+            .args(["--cluster-id", &cluster])
             .args(["--listen", "127.0.0.1:0", "--stop-after", "0.3"])
             .args(more)
             .output()

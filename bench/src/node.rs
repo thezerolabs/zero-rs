@@ -37,8 +37,8 @@ use zr_testkit::ledger::Query;
 
 use crate::{Args, Counted};
 
-/// The identity of the group, which is the one `zr-bench cluster` gives
-/// its group: every node of a group must be given the same.
+/// The identity of the group when `--cluster-id` does not give one, which
+/// is the one `zr-bench cluster` gives its group.
 const CLUSTER_ID: u64 = 0x7a72_6265_6e63_6801;
 
 /// How long a node waits before it looks again whether the other nodes
@@ -54,6 +54,7 @@ pub const NODE_OPTIONS: &[&str] = &[
     "config",
     "id",
     "peers",
+    "cluster-id",
     "listen",
     "partitions",
     "edges",
@@ -92,6 +93,12 @@ pub struct NodeOptions {
     /// in the order of their numbers. This node listens at its own. Their
     /// count is the size of the group.
     pub peers: Vec<SocketAddr>,
+    /// `--cluster-id`: the identity of the group, which every node of the
+    /// group is given and every message between them carries. A node drops
+    /// the messages of another group, and refuses storage that a node of
+    /// another group left. Not 0. Without it, the identity of the group of
+    /// `zr-bench cluster`.
+    pub cluster_id: u64,
     /// `--listen`: where the node takes the native protocol, if it does.
     pub listen: Option<SocketAddr>,
     /// `--partitions`: how many partitions the node has, which every node
@@ -158,6 +165,11 @@ impl NodeOptions {
             "--id {id}: --peers lists {} nodes, numbered from 0",
             peers.len()
         );
+        let cluster_id: u64 = args.num("cluster-id", CLUSTER_ID);
+        assert!(
+            cluster_id != 0,
+            "--cluster-id 0: a group's identity is not 0"
+        );
         let tls_options = ["tls-names", "tls-ca", "tls-cert", "tls-key"];
         let given = tls_options
             .iter()
@@ -195,6 +207,7 @@ impl NodeOptions {
         NodeOptions {
             id,
             peers,
+            cluster_id,
             listen: args.get("listen").map(|text| address("listen", text)),
             partitions: args.num("partitions", 4),
             edges: args.num("edges", 1),
@@ -341,7 +354,7 @@ impl Node {
         let me = options.id;
         let replicas = u16::try_from(options.peers.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many peers"))?;
-        let mut cfg = GroupConfig::new(CLUSTER_ID, me, replicas);
+        let mut cfg = GroupConfig::new(options.cluster_id, me, replicas);
         cfg.new_group = options.new_group;
         let builder = Runtime::builder(Ledger).partitions(options.partitions);
         let builder = match dir {
@@ -487,6 +500,7 @@ mod tests {
                     "127.0.0.1:7072".parse().unwrap(),
                     "127.0.0.1:7073".parse().unwrap(),
                 ],
+                cluster_id: CLUSTER_ID,
                 listen: None,
                 partitions: 4,
                 edges: 1,
@@ -504,6 +518,8 @@ mod tests {
             "2",
             "--peers",
             PEERS,
+            "--cluster-id",
+            "12345",
             "--listen",
             "127.0.0.1:7070",
             "--partitions",
@@ -528,6 +544,7 @@ mod tests {
             "node-key.pem",
         ]);
         assert_eq!(node.id, 2);
+        assert_eq!(node.cluster_id, 12345);
         assert_eq!(node.listen, Some("127.0.0.1:7070".parse().unwrap()));
         assert_eq!((node.partitions, node.edges), (1, 2));
         assert!(!node.new_group && !node.wait_for_peers && node.callers);
@@ -546,6 +563,12 @@ mod tests {
                 key: PathBuf::from("node-key.pem"),
             })
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "--cluster-id 0: a group's identity is not 0")]
+    fn a_group_without_an_identity_is_refused() {
+        options(&["node", "--id", "0", "--peers", PEERS, "--cluster-id", "0"]);
     }
 
     #[test]

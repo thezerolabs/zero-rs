@@ -15,7 +15,7 @@
 //!          [the options after --dir above] [--bell on|off]
 //! zr-bench node --id N --peers ADDR,ADDR,ADDR [--listen ADDR] [--partitions 4]
 //!          [--edges 1] [--new-group on|off] [--wait-for-peers on|off]
-//!          [--stop-after SECONDS]
+//!          [--stop-after SECONDS] [--cluster-id N]
 //!          [--tls-names NAME,NAME,NAME --tls-ca FILE --tls-cert FILE --tls-key FILE]
 //!          [--dir PATH] [the options after --dir above] [--config FILE]
 //!          [--callers on [--threads 4] [--depth 64] [--seconds 5]
@@ -154,7 +154,10 @@
 //! empty directory beside others that hold a group, which must learn the
 //! group's state from them (DX24004). `--config` names a file that gives
 //! the options the command line leaves out, one to a line, its name and
-//! then its value.
+//! then its value. `--cluster-id` gives the group an identity of its own,
+//! the same on each of its nodes, for groups that can reach each other's
+//! ports: a node drops the messages of another group. Without it, a group
+//! has the identity of the group of `cluster`.
 //!
 //! A node listens for its peers at once, and starts its replicas only when
 //! every other node listens too, so that the group forms as the group of
