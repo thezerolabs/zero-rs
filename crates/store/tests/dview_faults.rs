@@ -831,6 +831,45 @@ fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_dura
 }
 
 #[test]
+fn with_a_step_now_and_then_no_commit_writes_or_syncs_more_than_its_own_record() {
+    // Nothing is handed to the store behind: every commit is one write of
+    // a mark and its record, and one sync, nine to a segment. The owner
+    // steps after every third commit, and so at least once while each
+    // segment fills its second half.
+    let disk = SimDisk::new(75, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let steps = IoSteps::new();
+    let mut store = DiskViewStore::open(steps.wrap(disk.dir(DIR)), journal_only(), &back)
+        .unwrap_or_else(|e| panic!("opening failed: {e}"));
+    for n in 1..=40 {
+        let before = steps.count() as usize;
+        store.commit(&entry(n), Lsn(n)).expect("commit");
+        let trace = steps.trace();
+        let made = &trace[before..];
+        let count = |kind: StepKind| made.iter().filter(|step| **step == kind).count();
+        assert_eq!(
+            (count(StepKind::Write), count(StepKind::FileSync)),
+            (1, 1),
+            "commit {n} wrote or synced more than its own record: {made:?}"
+        );
+        if n % 3 == 0 {
+            store.step().expect("step");
+        }
+    }
+    let files = disk.dir(JOURNAL).list().expect("list");
+    assert!(
+        files
+            .iter()
+            .any(|file| file.as_str() == "00000000000000000005.jseg"),
+        "the journal did not go on to its fifth segment: {files:?}"
+    );
+    drop(store);
+    disk.crash();
+    let store = open(&disk, &back, &journal_only());
+    holds_through(&store, 40, "after a crash");
+}
+
+#[test]
 fn an_open_counts_only_the_journal_it_keeps_and_hands_no_small_table_on() {
     // Each commit takes two units of the journal, nine to a segment. The
     // journal behind the table reaches its bound, 42 units, at the
