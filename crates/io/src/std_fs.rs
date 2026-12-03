@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crate::direct_read::DirectReader;
 use crate::flush::FlushCoordinator;
-use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
+use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name, read_whole};
 use crate::thread::CoreSet;
 
 /// How hard a sync pushes data towards the medium.
@@ -1614,16 +1614,7 @@ impl File for StdFile {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let mut done = 0;
-        while done < buf.len() {
-            match self.file.read_at(&mut buf[done..], offset + done as u64) {
-                Ok(0) => break,
-                Ok(n) => done += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(done)
+        read_whole(offset, buf, |at, part| self.file.read_at(part, at))
     }
 
     fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
