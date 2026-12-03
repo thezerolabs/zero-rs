@@ -201,6 +201,7 @@ impl Routes {
         &mut self,
         p: u32,
         from: NodeId,
+        _addr: &str,
         entry: Option<&Entry>,
         own: bool,
     ) -> Option<NodeId> {
@@ -237,7 +238,7 @@ impl Routes {
     /// answered or to a seed. With none, the last answered address is
     /// forgotten if there is one, as [`Routes::target`] tries it before the
     /// seeds; else the next seed is taken.
-    pub fn failed(&mut self, p: u32, node: Option<NodeId>) {
+    pub fn failed(&mut self, p: u32, node: Option<NodeId>, _addr: &str) {
         let Some(node) = node else {
             if self.answered.take().is_none() && !self.seeds.is_empty() {
                 self.seed = (self.seed + 1) % self.seeds.len();

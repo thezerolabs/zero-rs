@@ -1525,6 +1525,32 @@ fn the_planner_empties_a_node_given_without() {
     ));
 }
 
+#[test]
+fn a_plan_with_no_node_left_to_place_on_stops_and_does_not_panic() {
+    let empty = Lists::new(vec![vec![], vec![]]).unwrap();
+    let none = Lists::new(vec![]).unwrap();
+    let cases: [(&Lists, &[NodeId], &[NodeId]); 4] = [
+        (&empty, &[], &[]),
+        (&empty, &[1], &[1]),
+        (&empty, &[1, 2], &[2, 1]),
+        (&none, &[], &[]),
+    ];
+    for (lists, fleet, without) in cases {
+        let stopped = plan(CLUSTER, lists, fleet, without, &Marks::new()).unwrap();
+        assert!(stopped.moves().is_empty(), "{fleet:?} without {without:?}");
+        assert_eq!(
+            stopped.stop(),
+            Some(&PlanStop::NoNodes),
+            "{fleet:?} without {without:?}"
+        );
+        assert_eq!(stopped.lists().partitions(), lists.partitions());
+    }
+    // One node left: empty lists need nothing.
+    let fine = plan(CLUSTER, &empty, &[1, 2], &[2], &Marks::new()).unwrap();
+    assert!(fine.moves().is_empty());
+    assert_eq!(fine.stop(), None);
+}
+
 // A move's steps.
 
 const FROM: NodeId = 1;
@@ -1652,7 +1678,7 @@ fn a_move_steps_through_every_state_of_members() {
                 let mut s = MemberState::default();
                 s.members = vec![(4, 40), (2, 20), (3, 30)];
                 s.leader = Some(2);
-                s.durable = 1;
+                s.durable = vec![2];
                 s
             },
             Step::Commit,
@@ -1663,7 +1689,7 @@ fn a_move_steps_through_every_state_of_members() {
                 let mut s = MemberState::default();
                 s.members = vec![(4, 40), (2, 20), (3, 30)];
                 s.leader = Some(2);
-                s.durable = 2;
+                s.durable = vec![4, 2];
                 s
             },
             Step::Forget,
@@ -1673,7 +1699,7 @@ fn a_move_steps_through_every_state_of_members() {
             {
                 let mut s = MemberState::default();
                 s.members = vec![(4, 40), (2, 20), (3, 30)];
-                s.durable = 3;
+                s.durable = vec![4, 2, 3];
                 s.forgotten = true;
                 s
             },
@@ -1798,7 +1824,7 @@ fn a_move_steps_through_every_state_of_members() {
     );
     let mut committed = MemberState::default();
     committed.members = vec![(4, 40), (2, 20), (3, 30)];
-    committed.durable = 2;
+    committed.durable = vec![4, 2];
     assert_eq!(m.clone().with_keep(true).next(&committed), Step::Done);
     // Committed to another stint of the target: not this move.
     let other = the_move().with_to_stint(41);
@@ -1863,9 +1889,9 @@ fn a_lost_registration_is_made_again_through_the_transfer_when_from_leads() {
     assert!(matches!(m.next(&s), Step::Wait(Wait::OtherChange(_))));
     // After waiting past --timeout, the move drops its own learner unless
     // told to keep it.
-    assert_eq!(m.give_up(), Step::DropLearner);
+    assert_eq!(m.give_up(&s), Step::DropLearner);
     assert_eq!(
-        m.clone().with_keep_learner(true).give_up(),
+        m.clone().with_keep_learner(true).give_up(&s),
         Step::Stop(Stop::TimedOut)
     );
 }
@@ -1917,6 +1943,165 @@ fn a_join_is_refused_while_a_learner_of_another_move_is_present() {
     assert_eq!(join(Some(&added), None, 1, 2), JoinAnswer::Has(40));
 }
 
+#[test]
+fn a_move_past_its_time_limit_drops_its_learner_only_while_it_waits_for_another_change() {
+    let m = the_move();
+    let other = Change::Replace {
+        from: (3, 30),
+        to: (5, 50),
+    };
+    let behind = {
+        let mut s = before();
+        s.learner = Some(ours());
+        s
+    };
+    let building = {
+        let mut s = behind.clone();
+        s.caught_up = true;
+        s
+    };
+    let registered = {
+        let mut s = ready();
+        s.change = Some(own_change());
+        s
+    };
+    let handed_out = {
+        let mut s = registered.clone();
+        s.handed_out = true;
+        s
+    };
+    let committed = {
+        let mut s = MemberState::default();
+        s.members = vec![(4, 40), (2, 20), (3, 30)];
+        s.leader = Some(2);
+        s
+    };
+    let no_leader = {
+        let mut s = ready();
+        s.leader = None;
+        s
+    };
+    let waiting = {
+        let mut s = ready();
+        s.change = Some(other);
+        s
+    };
+    let waiting_to_transfer = {
+        let mut s = waiting.clone();
+        s.leader = Some(FROM);
+        s
+    };
+    let timed_out = Step::Stop(Stop::TimedOut);
+    let rows: Vec<(&str, MemberState, Step, Step)> = vec![
+        ("no learner yet", before(), Step::Join, timed_out.clone()),
+        (
+            "catching up: the learner goes on following",
+            behind,
+            Step::CatchUp,
+            timed_out.clone(),
+        ),
+        (
+            "building views and sinks",
+            building,
+            Step::ViewsAndSinks,
+            timed_out.clone(),
+        ),
+        (
+            "no leader known",
+            no_leader,
+            Step::Wait(Wait::Leader),
+            timed_out.clone(),
+        ),
+        (
+            "its change registered: the primary would refuse the drop",
+            registered,
+            Step::Commit,
+            timed_out.clone(),
+        ),
+        (
+            "its change handed out",
+            handed_out,
+            Step::Commit,
+            timed_out.clone(),
+        ),
+        (
+            "committed, not yet durable",
+            committed,
+            Step::Commit,
+            timed_out.clone(),
+        ),
+        (
+            "waiting for another change",
+            waiting,
+            Step::Wait(Wait::OtherChange(other)),
+            Step::DropLearner,
+        ),
+        (
+            "waiting for another change before the transfer",
+            waiting_to_transfer,
+            Step::Wait(Wait::OtherChange(other)),
+            Step::DropLearner,
+        ),
+    ];
+    for (what, s, next, give_up) in rows {
+        assert_eq!(m.next(&s), next, "{what}");
+        assert_eq!(m.give_up(&s), give_up, "{what}");
+        assert_eq!(
+            m.clone().with_keep_learner(true).give_up(&s),
+            timed_out,
+            "{what}, told to keep its learner"
+        );
+    }
+}
+
+#[test]
+fn only_members_of_the_new_list_count_toward_the_forget() {
+    let m = the_move();
+    let committed = |durable: Vec<NodeId>| {
+        let mut s = MemberState::default();
+        s.members = vec![(4, 40), (2, 20), (3, 30)];
+        s.leader = Some(2);
+        s.durable = durable;
+        s
+    };
+    // `from` adopted the entry that removed it, and reports it durable: it
+    // is no member and does not count.
+    assert_eq!(m.next(&committed(vec![FROM, 4])), Step::Commit);
+    // Nor does a node reported twice, nor one that is no member.
+    assert_eq!(m.next(&committed(vec![4, 4])), Step::Commit);
+    assert_eq!(m.next(&committed(vec![4, 9])), Step::Commit);
+    assert_eq!(m.next(&committed(vec![])), Step::Commit);
+    // Two of the three new members make a majority.
+    assert_eq!(m.next(&committed(vec![FROM, 4, 2])), Step::Forget);
+    assert_eq!(m.next(&committed(vec![3, 2])), Step::Forget);
+}
+
+#[test]
+fn a_move_whose_from_was_added_back_under_another_stint_by_another_tool_forgets_nothing() {
+    // This move committed; meanwhile another tool added `from` back to the
+    // partition, which gave its replica stint 11.
+    let m = the_move();
+    let mut s = MemberState::default();
+    s.members = vec![(FROM, 11), (TO, 40), (3, 30)];
+    s.leader = Some(3);
+    s.durable = vec![TO, 3];
+    assert_eq!(m.next(&s), Step::Stop(Stop::FromNotMember));
+    assert_eq!(
+        m.clone().with_to_stint(40).next(&s),
+        Step::Stop(Stop::FromNotMember)
+    );
+    s.durable = vec![FROM, TO, 3];
+    assert_eq!(m.next(&s), Step::Stop(Stop::FromNotMember));
+    s.durable = vec![];
+    assert_eq!(m.next(&s), Step::Stop(Stop::FromNotMember));
+    // A cancel still says the move is committed.
+    assert_eq!(m.cancel(&s, false), Step::Stop(Stop::Committed));
+    // The move, committed, with `from` gone: the forget as before.
+    s.members = vec![(TO, 40), (3, 30), (5, 50)];
+    s.durable = vec![TO, 3];
+    assert_eq!(m.next(&s), Step::Forget);
+}
+
 // A client's routes.
 
 #[test]
@@ -1957,7 +2142,7 @@ fn an_own_answer_replaces_a_relayed_route_once_it_has_failed() {
     routes.learn(&real, true);
     assert_eq!(routes.route(1).unwrap().leader(), Some(7), "not failed yet");
     // Node 7, named by the relayed route, does not hold the partition.
-    routes.refused(1, 7, None, false);
+    routes.refused(1, 7, &addr(7, 7000), None, false);
     assert!(routes.route(1).unwrap().failed());
     routes.learn(&real, true);
     let route = routes.route(1).unwrap();
@@ -1966,7 +2151,7 @@ fn an_own_answer_replaces_a_relayed_route_once_it_has_failed() {
     // A relayed entry never replaces the own route until a node of it fails.
     routes.learn(&wrong, false);
     assert_eq!(routes.route(1).unwrap().leader(), Some(1));
-    routes.failed(1, Some(1));
+    routes.failed(1, Some(1), &addr(1, 7000));
     routes.learn(&wrong, false);
     assert_eq!(routes.route(1).unwrap().leader(), Some(7));
 }
@@ -1979,7 +2164,10 @@ fn a_wrong_entry_relayed_by_the_node_that_refuses_costs_one_failure() {
     routes.learn(&wrong, false);
     // Node 7 holds no replica, refuses, and relays the same wrong entry from
     // its own table.
-    assert_eq!(routes.refused(1, 7, Some(&wrong), false), None);
+    assert_eq!(
+        routes.refused(1, 7, &addr(7, 7000), Some(&wrong), false),
+        None
+    );
     assert!(routes.route(1).unwrap().failed());
     // The first own answer replaces it, though it ranks lower.
     routes.learn(&real, true);
@@ -1995,9 +2183,9 @@ fn a_last_answer_that_fails_is_dropped_and_the_seeds_are_tried() {
     let nine = addr(9, 7000);
     routes.answered(3, None, &nine);
     assert_eq!(routes.target(0), Target::Answered(&nine));
-    routes.failed(0, None);
+    routes.failed(0, None, &nine);
     assert_eq!(routes.target(0), Target::Seed(&seeds[0]));
-    routes.failed(0, None);
+    routes.failed(0, None, &seeds[0]);
     assert_eq!(routes.target(0), Target::Seed(&seeds[1]));
 }
 
@@ -2008,13 +2196,16 @@ fn a_refusal_from_the_routes_own_leader_marks_the_leader_unknown() {
     routes.learn(&e, true);
     assert!(matches!(routes.target(4), Target::Leader(1, _)));
     // The leader refuses at the same count, epoch and view: a view change.
-    let hop = routes.refused(4, 1, Some(&e), true);
+    let hop = routes.refused(4, 1, &addr(1, 7000), Some(&e), true);
     assert_eq!(hop, None);
     assert_eq!(routes.route(4).unwrap().leader(), None);
     assert!(matches!(routes.target(4), Target::Member(_, _)));
     // A refusal that names a newer leader: the hop goes there.
     let newer = entry(4, 0, 5, Some(4), Some(2), &[1, 2, 3]);
-    assert_eq!(routes.refused(4, 3, Some(&newer), true), Some(2));
+    assert_eq!(
+        routes.refused(4, 3, &addr(3, 7000), Some(&newer), true),
+        Some(2)
+    );
     assert!(matches!(routes.target(4), Target::Leader(2, _)));
 }
 
@@ -2023,16 +2214,16 @@ fn a_request_goes_to_the_leader_then_a_member_then_the_last_answer_then_the_seed
     let seeds = vec![addr(1, 7000), addr(2, 7000)];
     let mut routes = Routes::new(8, seeds.clone());
     assert_eq!(routes.target(0), Target::Seed(&seeds[0]));
-    routes.failed(0, None);
+    routes.failed(0, None, &seeds[0]);
     assert_eq!(routes.target(0), Target::Seed(&seeds[1]));
     routes.answered(0, None, &addr(9, 7000));
     let nine = addr(9, 7000);
     assert_eq!(routes.target(0), Target::Answered(&nine));
     routes.learn(&entry(0, 0, 1, Some(1), Some(3), &[3, 4, 5]), true);
     assert!(matches!(routes.target(0), Target::Leader(3, _)));
-    routes.failed(0, Some(3));
+    routes.failed(0, Some(3), &addr(3, 7000));
     assert!(matches!(routes.target(0), Target::Member(4, _)));
-    routes.failed(0, Some(4));
+    routes.failed(0, Some(4), &addr(4, 7000));
     assert!(matches!(routes.target(0), Target::Member(5, _)));
     // A reply that carries a position names the node that led.
     routes.answered(0, Some(5), &addr(5, 7000));
@@ -2122,23 +2313,23 @@ fn call(fleet: &Fleet, routes: &mut Routes, p: u32, node_of: &BTreeMap<String, N
     let mut hops = 0;
     let mut next = None;
     loop {
-        let node = match next.take() {
-            Some(n) => n,
+        let (node, at) = match next.take() {
+            Some(n) => (n, addr(n, 7000)),
             None => match routes.target(p) {
-                Target::Leader(n, _) | Target::Member(n, _) => n,
-                Target::Answered(a) | Target::Seed(a) => node_of[a],
+                Target::Leader(n, a) | Target::Member(n, a) => (n, a.to_owned()),
+                Target::Answered(a) | Target::Seed(a) => (node_of[a], a.to_owned()),
                 other => panic!("nowhere to send: {other:?}"),
             },
         };
         match fleet.ask(node, p) {
             Reply::Answered => {
-                routes.answered(p, Some(node), &addr(node, 7000));
+                routes.answered(p, Some(node), &at);
                 return hops;
             }
             Reply::Refused(e, own) => {
                 hops += 1;
                 assert!(hops <= routes.max_hops(), "partition {p}: past max_hops");
-                next = routes.refused(p, node, Some(&e), own);
+                next = routes.refused(p, node, &at, Some(&e), own);
             }
         }
     }
@@ -2187,4 +2378,150 @@ fn a_client_given_one_node_of_seven_takes_one_hop_and_two_after_a_move() {
         }
     }
     println!("at most {most} hops after a move");
+}
+
+#[test]
+fn a_client_whose_route_names_only_members_that_cannot_be_reached_tries_each_once_then_a_seed() {
+    let seeds = vec![addr(1, 7000), addr(2, 7000)];
+    for own in [false, true] {
+        let mut routes = Routes::new(8, seeds.clone());
+        routes.learn(&entry(0, 0, 1, Some(1), Some(3), &[3, 4, 5]), own);
+        // No node of the route answers: each is tried once, then a seed.
+        let mut tried = Vec::new();
+        loop {
+            match routes.target(0) {
+                Target::Leader(n, a) | Target::Member(n, a) => {
+                    let a = a.to_owned();
+                    tried.push(n);
+                    assert!(tried.len() <= 3, "own {own}: tried {tried:?}");
+                    routes.failed(0, Some(n), &a);
+                }
+                Target::Seed(a) => {
+                    assert_eq!(a, seeds[0]);
+                    break;
+                }
+                other => panic!("own {own}: {other:?}"),
+            }
+        }
+        assert_eq!(tried, [3, 4, 5], "own {own}");
+    }
+}
+
+#[test]
+fn a_seed_that_relays_the_same_entry_sends_the_client_back_to_its_members_only_after_a_lap_of_the_seeds()
+ {
+    let seeds = vec![addr(1, 7000), addr(2, 7000)];
+    let mut routes = Routes::new(8, seeds.clone());
+    let stale = entry(0, 0, 1, Some(1), Some(3), &[3, 4, 5]);
+    routes.learn(&stale, false);
+    for lap in 0..3 {
+        // Every member is tried once, the leader first.
+        for n in [3, 4, 5] {
+            let at = match routes.target(0) {
+                Target::Leader(m, a) | Target::Member(m, a) => {
+                    assert_eq!(m, n, "lap {lap}");
+                    a.to_owned()
+                }
+                other => panic!("lap {lap}: {other:?}"),
+            };
+            routes.failed(0, Some(n), &at);
+        }
+        // Each seed, which holds no replica, refuses and relays the same
+        // entry, which names a leader already tried: no hop, and the next
+        // seed rather than the dead members again.
+        for (i, s) in [1, 2].into_iter().enumerate() {
+            assert_eq!(routes.target(0), Target::Seed(&seeds[i]), "lap {lap}");
+            assert_eq!(
+                routes.refused(0, s, &seeds[i], Some(&stale), false),
+                None,
+                "lap {lap}"
+            );
+        }
+    }
+    // After a lap of the seeds the members are tried again; one that has
+    // come back answers.
+    assert!(matches!(routes.target(0), Target::Leader(3, _)));
+    routes.failed(0, Some(3), &addr(3, 7000));
+    assert!(matches!(routes.target(0), Target::Member(4, _)));
+    routes.answered(0, Some(4), &addr(4, 7000));
+    assert!(matches!(routes.target(0), Target::Leader(4, _)));
+    // The answer cleared what was tried: if 4 fails, 3 is tried again.
+    routes.failed(0, Some(4), &addr(4, 7000));
+    assert!(matches!(routes.target(0), Target::Member(3, _)));
+}
+
+/// Sends one request for `p` to a fleet where the nodes in `dead` cannot be
+/// reached, as a client does; returns the failures and the refusals it met.
+fn reach(
+    fleet: &Fleet,
+    routes: &mut Routes,
+    p: u32,
+    node_of: &BTreeMap<String, NodeId>,
+    dead: &BTreeSet<NodeId>,
+) -> (u32, u32) {
+    let (mut failures, mut refusals) = (0, 0);
+    let mut next = None;
+    loop {
+        assert!(
+            failures + refusals <= 16,
+            "partition {p}: no answer after {failures} failures and {refusals} refusals"
+        );
+        let (node, at, named) = match next.take() {
+            Some(n) => (n, addr(n, 7000), true),
+            None => match routes.target(p) {
+                Target::Leader(n, a) | Target::Member(n, a) => (n, a.to_owned(), true),
+                Target::Answered(a) | Target::Seed(a) => (node_of[a], a.to_owned(), false),
+                other => panic!("nowhere to send: {other:?}"),
+            },
+        };
+        if dead.contains(&node) {
+            failures += 1;
+            routes.failed(p, named.then_some(node), &at);
+            continue;
+        }
+        match fleet.ask(node, p) {
+            Reply::Answered => {
+                routes.answered(p, Some(node), &at);
+                return (failures, refusals);
+            }
+            Reply::Refused(e, own) => {
+                refusals += 1;
+                next = routes.refused(p, node, &at, Some(&e), own);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_client_finds_a_partition_through_a_seed_once_every_node_of_its_route_is_gone() {
+    let nodes: Vec<NodeId> = (1..=9).collect();
+    let partitions = 9;
+    let node_of: BTreeMap<String, NodeId> = nodes.iter().map(|&n| (addr(n, 7000), n)).collect();
+    let fleet = Fleet::new(&nodes, partitions);
+    for p in 0..partitions {
+        let old: Vec<NodeId> = fleet.truth[p as usize]
+            .members()
+            .iter()
+            .map(|m| m.node())
+            .collect();
+        let fresh: Vec<NodeId> = nodes.iter().copied().filter(|n| !old.contains(n)).collect();
+        let seed = fresh[3];
+        // The client learned every route, from a seed that then goes on.
+        let mut routes = Routes::new(partitions, vec![addr(seed, 7000)]);
+        for q in 0..partitions {
+            call(&fleet, &mut routes, q, &node_of);
+        }
+        // Every replica of `p` moves to a node outside its list, and the
+        // three nodes it left cannot be reached.
+        let mut moved = Fleet::new(&nodes, partitions);
+        for (&from, &to) in old.iter().zip(&fresh) {
+            moved.moves(p, from, to);
+        }
+        let dead: BTreeSet<NodeId> = old.iter().copied().collect();
+        let (failures, refusals) = reach(&moved, &mut routes, p, &node_of, &dead);
+        // Each dead member once, the last answered address if it was one of
+        // them, then the seed and the leader it names.
+        assert!(failures <= 4, "partition {p}: {failures} failures");
+        assert!(refusals <= 1, "partition {p}: {refusals} refusals");
+    }
 }

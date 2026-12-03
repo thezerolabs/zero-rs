@@ -37,6 +37,9 @@ pub enum PlanStop {
         /// What it holds.
         held: u32,
     },
+    /// No node is left to place replicas on: none is named, or every node
+    /// named is to be emptied.
+    NoNodes,
 }
 
 /// A plan: the moves in order, the lists after them, and the preferred

@@ -75,8 +75,9 @@ pub struct MemberState {
     pub caught_up: bool,
     /// Whether that learner's views and sinks are live.
     pub views_live: bool,
-    /// How many members have the committed change durable.
-    pub durable: usize,
+    /// The nodes that report the committed change's epoch adopted and
+    /// durable.
+    pub durable: Vec<NodeId>,
     /// Whether the member that left has forgotten the partition.
     pub forgotten: bool,
     /// Whether the move would cut the sharing graph.
@@ -250,7 +251,7 @@ impl MoveStep {
     pub fn next(&self, s: &MemberState) -> Step {
         match self.ends(s) {
             Ends::Committed => {
-                return if s.durable < s.members.len() / 2 + 1 {
+                return if s.durable.len() < s.members.len() / 2 + 1 {
                     Step::Commit
                 } else if self.keep || s.forgotten {
                     Step::Done
@@ -304,7 +305,7 @@ impl MoveStep {
 
     /// The step once the move has waited past its time limit: drop its
     /// learner, unless told to keep it.
-    pub fn give_up(&self) -> Step {
+    pub fn give_up(&self, _s: &MemberState) -> Step {
         if self.keep_learner {
             Step::Stop(Stop::TimedOut)
         } else {
