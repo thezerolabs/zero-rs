@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use zero_rs_runtime::{EdgeEvent, EdgePort, Origin, Outcome, Runtime, RuntimeError, Storage};
-use zr_core::{Log, PartitionId, RefusalCode, SnapshotStore, StoreError};
+use zr_core::{Log, PartitionId, Refusal, RefusalCode, SnapshotStore, StoreError};
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Command, Ledger};
 
@@ -174,6 +174,102 @@ fn one_tenant_on_an_edge_leaves_another_tenant_its_part_of_the_edges_share() {
         .unwrap();
     }
     accepted_at(&mut port, part);
+    drop(port);
+    runtime.shutdown();
+}
+
+/// Sends commands of `tenant` for the key `alice` on connection `conn`
+/// through `port` until one is refused, and returns how many were taken and
+/// the refusal.
+fn flood(port: &mut EdgePort<Ledger>, conn: u64, tenant: &str) -> (usize, Refusal) {
+    let mut sent = 0;
+    loop {
+        assert!(sent <= 64, "tenant {tenant} was never turned away");
+        match port.command(
+            conn,
+            sent as u64 + 1,
+            of(tenant, "alice"),
+            None,
+            Command::Deposit(1),
+        ) {
+            Ok(()) => sent += 1,
+            Err(refusal) => return (sent, refusal),
+        }
+    }
+}
+
+#[test]
+fn two_tenants_that_flood_a_partition_leave_a_third_tenant_room() {
+    let log = MemLog::new();
+    let runtime = start(&log);
+    let mut port = runtime.edge(|| {}).unwrap();
+    assert_eq!(port.share(), 28);
+
+    log.hold(true);
+    fill_the_engine(&runtime, &mut port);
+    let (a, _) = flood(&mut port, 1, "a");
+    let (b, _) = flood(&mut port, 2, "b");
+    let third = port.command(3, 1, of("c", "alice"), None, Command::Deposit(1));
+    port.flush();
+    log.hold(false);
+
+    assert!(
+        third.is_ok(),
+        "two tenants kept a third out (they sent {a} and {b} of the edge's 28): {:?}",
+        third.err()
+    );
+    accepted_at(&mut port, 4 + a + b + 1);
+    drop(port);
+    runtime.shutdown();
+}
+
+#[test]
+fn while_a_partition_takes_nothing_each_tenant_that_comes_finds_half_of_what_is_left() {
+    let log = MemLog::new();
+    let runtime = Runtime::builder(Ledger)
+        .storage(HeldLog(log.clone()))
+        .configure(|cfg| {
+            cfg.request_queue = 64;
+            cfg.engine.max_waiting = 4;
+            cfg.edge_share = NonZeroUsize::new(16);
+        })
+        .start()
+        .unwrap();
+    let mut port = runtime.edge(|| {}).unwrap();
+    assert_eq!(port.share(), 16);
+
+    log.hold(true);
+    fill_the_engine(&runtime, &mut port);
+    // Each tenant that comes while the partition takes nothing may hold
+    // half of what the others leave, less one: 8 of 16, 4 of the 8 left, 2
+    // of 4, 1 of 2, and with 1 place left none.
+    let mut sent = Vec::new();
+    for (conn, tenant) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        sent.push(flood(&mut port, conn as u64 + 1, tenant).0);
+    }
+    let (none, refusal) = flood(&mut port, 5, "e");
+    port.flush();
+    let counted = (port.tenant_refused(), port.share_refused());
+    log.hold(false);
+
+    assert_eq!(sent, [8, 4, 2, 1], "what each tenant could send");
+    assert_eq!(none, 0, "a fifth tenant with one place left");
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert_eq!(
+        refusal.retry_after_ms,
+        runtime.config().engine.retry_after_ms
+    );
+    assert_eq!(
+        refusal.detail,
+        "the tenant has its whole part of this edge's share of the partition's queue in use"
+    );
+    assert_eq!(counted, (5, 0), "each refused for its tenant");
+
+    // Once the partition has taken them, the fifth tenant is let in.
+    accepted_at(&mut port, 4 + 15);
+    port.command(5, 100, of("e", "alice"), None, Command::Deposit(1))
+        .unwrap();
+    accepted_at(&mut port, 1);
     drop(port);
     runtime.shutdown();
 }
