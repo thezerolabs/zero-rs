@@ -261,6 +261,18 @@ impl Standby {
         self.table(table).insert(key.to_vec(), value.to_vec());
     }
 
+    /// Applies one record that adds `lanes` to the counter under `key`.
+    pub fn add(&mut self, key: &[u8], lanes: &[i128]) {
+        self.position += 1;
+        let counter = self.table(COUNTERS).entry(key.to_vec()).or_default();
+        counter.resize(lanes.len() * 16, 0);
+        for (bytes, lane) in counter.as_chunks_mut::<16>().0.iter_mut().zip(lanes) {
+            *bytes = i128::from_le_bytes(*bytes)
+                .wrapping_add(*lane)
+                .to_le_bytes();
+        }
+    }
+
     /// Puts records `range` with values at the position each is written,
     /// then the position under [`AT`].
     pub fn fill(&mut self, range: std::ops::Range<u64>) {
