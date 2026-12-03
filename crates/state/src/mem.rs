@@ -413,7 +413,7 @@ mod tests {
     fn log_room_in_memory_is_checked_with_factor_two() {
         // The ledger of the design: a checkpoint every million records.
         let refused = check_log_room(1 << 20, 1_000_000).unwrap_err();
-        assert!(refused.contains("max_batches (1048576)"), "{refused}");
+        assert!(refused.contains("max_batches is 1048576"), "{refused}");
         assert!(refused.contains("snapshot_every (1000000)"), "{refused}");
         assert!(refused.contains("2000000 or more"), "{refused}");
         assert_eq!(check_log_room(1 << 21, 1_000_000), Ok(()));
