@@ -486,15 +486,13 @@ impl Feed {
             Some(now) if now == hash => {
                 self.durable.fetch_max(to.0, Ordering::Release);
             }
-            Some(_) => {
-                if cell.end.is_none() {
-                    cell.end = Some(End::SteppedDown {
-                        view: replica.view(),
-                        leader: replica.leader(),
-                    });
-                }
+            Some(_) if cell.end.is_none() => {
+                cell.end = Some(End::SteppedDown {
+                    view: replica.view(),
+                    leader: replica.leader(),
+                });
             }
-            None => {}
+            Some(_) | None => {}
         }
     }
 
