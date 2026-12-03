@@ -398,15 +398,23 @@ impl Feed {
 
     /// Completes the append in flight once the replica has committed it with
     /// its own chain hash still in place. Returns whether it did, and the
-    /// engine has a completion to collect.
+    /// engine has a completion to collect. The same as
+    /// [`Feed::settle_at`] at the replica's commit point.
     pub fn settle(&self, replica: &Replica) -> bool {
+        self.settle_at(replica, replica.commit())
+    }
+
+    /// Completes the append in flight once `point` covers it with the
+    /// replica's own chain hash still in place. Returns whether it did, and
+    /// the engine has a completion to collect.
+    pub fn settle_at(&self, replica: &Replica, point: Lsn) -> bool {
         let mut cell = lock(&self.cell);
         let Some((last, hash)) = cell.flying else {
             return false;
         };
         // A batch committed after the replica left the view, by the next
         // primary, is committed all the same.
-        if replica.commit() < last {
+        if point < last {
             return false;
         }
         cell.flying = None;
