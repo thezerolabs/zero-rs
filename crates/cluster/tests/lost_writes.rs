@@ -358,3 +358,22 @@ fn a_replica_alone_whose_disk_lost_or_misplaced_a_write_does_not_start_and_names
         assert_eq!(g.try_start(0).err(), Some(BootError(named)));
     }
 }
+
+#[test]
+fn a_replica_alone_beside_a_superblock_marked_as_recovering_does_not_start_from_a_log_its_disk_damaged()
+ {
+    let mut g = Group::tuned(1, 190, every_commit);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    g.commit_batches(10);
+    g.run(20);
+    g.crash(0);
+    // A replica alone writes no superblock marked as recovering today. One
+    // that finds such a superblock beside a log whose batches do not
+    // follow each other has no peer to recover from either.
+    g.nodes[0].store.superblock.as_mut().unwrap().recovering = true;
+    g.nodes[0].store.batches.remove(&5);
+    assert_eq!(
+        g.try_start(0).err(),
+        Some(BootError("the log's batches do not follow each other"))
+    );
+}
