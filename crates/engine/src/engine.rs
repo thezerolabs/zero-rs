@@ -488,9 +488,11 @@ impl Point {
 }
 
 struct Held<A: App, T> {
-    /// Released once this position has reached the point `at` names.
+    /// Released once this position has reached the point its queue waits
+    /// for.
     gate: Lsn,
-    at: Point,
+    /// The order it was produced in, across the two queues that wait.
+    seq: u64,
     class: Class,
     token: T,
     outcome: Outcome<A>,
@@ -560,11 +562,18 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     change: Option<Change>,
     /// When the next append begins, if the log asks for a wait (D419).
     gather: Gather,
-    /// Outcomes that reveal nothing that is not durable: refusals that say
-    /// nothing about the state, and the replies to repeats of durable
-    /// commands. They come out ahead of `held`.
+    /// Outcomes that reveal nothing past the point they wait for: refusals
+    /// that say nothing about the state, and the replies to repeats of
+    /// commands whose records have reached that point. They come out ahead
+    /// of the two queues below.
     ready: VecDeque<Held<A, T>>,
-    held: VecDeque<Held<A, T>>,
+    /// Outcomes that wait for the settled point, or the durable point once
+    /// it is past that (`Point::Settled`).
+    at_settled: VecDeque<Held<A, T>>,
+    /// Outcomes that wait for the durable point (`Point::Durable`).
+    at_durable: VecDeque<Held<A, T>>,
+    /// The `seq` of the next outcome queued in either.
+    seq: u64,
     waiting: usize,
     /// How many requests the engine has taken ([`Engine::taken`]).
     taken: u64,
@@ -705,7 +714,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             change: None,
             gather,
             ready: VecDeque::new(),
-            held: VecDeque::new(),
+            at_settled: VecDeque::new(),
+            at_durable: VecDeque::new(),
+            seq: 0,
             waiting: 0,
             taken: 0,
             pushes: 0,
@@ -935,7 +946,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             && self.change.is_none()
             && self.building.is_empty()
             && self.ready.is_empty()
-            && self.held.is_empty()
+            && self.at_settled.is_empty()
+            && self.at_durable.is_empty()
             && self.durable >= self.settled
     }
 
@@ -1545,13 +1557,16 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.check();
         let found = self.subs.remove(key, token) || self.mem_subs.remove(key, token);
         if self.pushes > 0 {
-            let before = self.held.len();
-            self.held.retain(|h| {
-                !(matches!(h.class, Class::Push)
+            let theirs = |h: &Held<A, T>| {
+                matches!(h.class, Class::Push)
                     && h.token == *token
-                    && matches!(&h.outcome, Outcome::Push { key: k, .. } if k.as_ref() == key))
-            });
-            self.pushes -= before - self.held.len();
+                    && matches!(&h.outcome, Outcome::Push { key: k, .. } if k.as_ref() == key)
+            };
+            for queue in [&mut self.at_settled, &mut self.at_durable] {
+                let before = queue.len();
+                queue.retain(|h| !theirs(h));
+                self.pushes -= before - queue.len();
+            }
         }
         found
     }
@@ -1747,7 +1762,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// How many outcomes the engine holds, waiting or ready to come out:
     /// answers, items for subscribers and notices.
     pub fn held(&self) -> usize {
-        self.ready.len() + self.held.len()
+        self.ready.len() + self.at_settled.len() + self.at_durable.len()
     }
 
     /// Ends every subscription, telling each subscriber once with
@@ -1842,11 +1857,26 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let held = match self.ready.pop_front() {
             Some(ready) => ready,
             None => {
-                let front = self.held.front()?;
-                if self.stopped.is_none() && front.gate > self.point(front.at) {
-                    return None;
+                // The front of each queue that may go, the one produced
+                // first if both may. Once stopped, everything may.
+                let stopped = self.stopped.is_some();
+                let (settled, durable) = (self.point(Point::Settled), self.durable);
+                let settled = self
+                    .at_settled
+                    .front()
+                    .filter(|h| stopped || h.gate <= settled)
+                    .map(|h| h.seq);
+                let durable = self
+                    .at_durable
+                    .front()
+                    .filter(|h| stopped || h.gate <= durable)
+                    .map(|h| h.seq);
+                match (settled, durable) {
+                    (Some(s), Some(d)) if s < d => self.at_settled.pop_front()?,
+                    (_, Some(_)) => self.at_durable.pop_front()?,
+                    (Some(_), None) => self.at_settled.pop_front()?,
+                    (None, None) => return None,
                 }
-                self.held.pop_front()?
             }
         };
         match held.class {
@@ -1987,9 +2017,15 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     }
 
     fn push_held(&mut self, at: Point, gate: Lsn, class: Class, token: T, outcome: Outcome<A>) {
-        self.held.push_back(Held {
+        let seq = self.seq;
+        self.seq += 1;
+        let queue = match at {
+            Point::Settled => &mut self.at_settled,
+            Point::Durable => &mut self.at_durable,
+        };
+        queue.push_back(Held {
             gate,
-            at,
+            seq,
             class,
             token,
             outcome,
@@ -2024,7 +2060,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.taken += 1;
         self.ready.push_back(Held {
             gate,
-            at: Point::Durable,
+            seq: 0,
             class: Class::Request,
             token,
             outcome,
@@ -2192,9 +2228,15 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 }
                 self.pushes += 1;
                 self.stats.pushes += 1;
-                self.held.push_back(Held {
+                let seq = self.seq;
+                self.seq += 1;
+                let queue = match at {
+                    Point::Settled => &mut self.at_settled,
+                    Point::Durable => &mut self.at_durable,
+                };
+                queue.push_back(Held {
                     gate,
-                    at,
+                    seq,
                     class: Class::Push,
                     token: token.clone(),
                     outcome: Outcome::Push {
@@ -2442,59 +2484,70 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return;
         }
         let stopped = || refusal.clone();
-        let held = std::mem::take(&mut self.held);
-        // What is ready reveals nothing that is not durable, and comes out
-        // as it is.
+        // What is ready reveals nothing past the point it waits for, and
+        // comes out as it is.
         self.waiting = self.ready.len();
         self.pushes = 0;
-        // The token and gate of a `Subscribed` just turned into a refusal.
-        let mut unplaced: Option<(T, Lsn)> = None;
-        for mut h in held {
-            let before = unplaced.take();
-            // What waits at the settled point and has reached it is
-            // released as it is: the records it rests on are in memory,
-            // and its release says so.
-            if h.gate > self.point(h.at) {
-                let gate = h.gate;
-                // A refusal promises nothing about records.
-                h.gate = Lsn::ZERO;
-                h.outcome = match h.outcome {
-                    // An item that rests on facts that may be lost is not
-                    // sent. Its subscriber is told below that it is over.
-                    Outcome::Push { .. } => continue,
-                    // A resume from a position the log no longer holds is
-                    // held as its `Subscribed` and, right after it, its
-                    // `Lagged` (D48). Refused, it was never in place, and
-                    // its subscriber is told nothing more.
-                    Outcome::Lagged { .. }
-                        if before
-                            .as_ref()
-                            .is_some_and(|(token, g)| *token == h.token && *g == gate) =>
-                    {
-                        continue;
-                    }
-                    // A notice stays a notice: its subscriber has no request
-                    // waiting, and must not be sent an answer.
-                    Outcome::Lagged { key, .. } | Outcome::Ended { key, .. } => Outcome::Ended {
-                        key,
-                        refusal: stopped(),
-                    },
-                    Outcome::Subscribed { .. } => {
-                        unplaced = Some((h.token.clone(), gate));
-                        Outcome::Refused(stopped())
-                    }
-                    // Every request still gets its one answer. A refusal
-                    // held for the records it rests on says what they came
-                    // to, and they may be lost: it is told only the stop.
-                    _ => Outcome::Refused(stopped()),
-                };
+        // Each queue against its own point. What waits at the settled point
+        // and has reached it is released as it is: the records it rests on
+        // are in memory, and its release says so.
+        for at in [Point::Settled, Point::Durable] {
+            let point = self.point(at);
+            let held = match at {
+                Point::Settled => std::mem::take(&mut self.at_settled),
+                Point::Durable => std::mem::take(&mut self.at_durable),
+            };
+            // The token and gate of a `Subscribed` just turned into a refusal.
+            let mut unplaced: Option<(T, Lsn)> = None;
+            for mut h in held {
+                let before = unplaced.take();
+                if h.gate > point {
+                    let gate = h.gate;
+                    // A refusal promises nothing about records.
+                    h.gate = Lsn::ZERO;
+                    h.outcome = match h.outcome {
+                        // An item that rests on facts that may be lost is not
+                        // sent. Its subscriber is told below that it is over.
+                        Outcome::Push { .. } => continue,
+                        // A resume from a position the log no longer holds is
+                        // held as its `Subscribed` and, right after it, its
+                        // `Lagged` (D48). Refused, it was never in place, and
+                        // its subscriber is told nothing more.
+                        Outcome::Lagged { .. }
+                            if before
+                                .as_ref()
+                                .is_some_and(|(token, g)| *token == h.token && *g == gate) =>
+                        {
+                            continue;
+                        }
+                        // A notice stays a notice: its subscriber has no request
+                        // waiting, and must not be sent an answer.
+                        Outcome::Lagged { key, .. } | Outcome::Ended { key, .. } => {
+                            Outcome::Ended {
+                                key,
+                                refusal: stopped(),
+                            }
+                        }
+                        Outcome::Subscribed { .. } => {
+                            unplaced = Some((h.token.clone(), gate));
+                            Outcome::Refused(stopped())
+                        }
+                        // Every request still gets its one answer. A refusal
+                        // held for the records it rests on says what they came
+                        // to, and they may be lost: it is told only the stop.
+                        _ => Outcome::Refused(stopped()),
+                    };
+                }
+                match h.class {
+                    Class::Request | Class::CatchUp(_) => self.waiting += 1,
+                    Class::Push => self.pushes += 1,
+                    Class::Notice => {}
+                }
+                match at {
+                    Point::Settled => self.at_settled.push_back(h),
+                    Point::Durable => self.at_durable.push_back(h),
+                }
             }
-            match h.class {
-                Class::Request | Class::CatchUp(_) => self.waiting += 1,
-                Class::Push => self.pushes += 1,
-                Class::Notice => {}
-            }
-            self.held.push_back(h);
         }
         // A subscription whose `Subscribed` was just turned into a refusal
         // was never in place as far as its subscriber knows, so it gets no
