@@ -135,3 +135,24 @@ fn servers_started_one_after_another_on_a_runtime_take_its_ports_for_good() {
     drop(port);
     runtime.shutdown();
 }
+
+#[test]
+fn the_embedding_program_is_held_to_a_share_only_while_a_port_is_alive() {
+    let runtime = Runtime::builder(Ledger).memory().start().unwrap();
+    let handle = runtime.handle();
+    assert_eq!(handle.share(), None, "no port made yet");
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, local())
+        .start()
+        .unwrap();
+    assert!(handle.share().is_some(), "the server's port is alive");
+    // Once the server has stopped, its port is gone, and nothing is left
+    // to make room for.
+    server.shutdown();
+    assert_eq!(handle.share(), None, "the server's port is gone");
+    let port = runtime.edge(|| {}).unwrap();
+    assert!(handle.share().is_some(), "a port made by hand is alive");
+    drop(port);
+    assert_eq!(handle.share(), None, "every port is gone");
+    runtime.shutdown();
+}
