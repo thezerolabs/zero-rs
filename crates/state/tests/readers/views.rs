@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use zero_rs_state::{ExpiredReason, KeyRange, Page, ReadError, View};
@@ -270,10 +270,13 @@ fn positions_never_go_back() {
     world.publish();
     world.publish_checkpoint();
     let stop = Arc::new(AtomicBool::new(false));
+    // The store publishes only once every reader has taken a view, so that
+    // each reads while it publishes however the threads are run.
+    let started = Arc::new(AtomicUsize::new(0));
     let threads: Vec<_> = (0..4)
         .map(|_| {
             let reader = world.reader.clone();
-            let stop = Arc::clone(&stop);
+            let (stop, started) = (Arc::clone(&stop), Arc::clone(&started));
             thread::spawn(move || {
                 let (mut fresh, mut checkpoint) = (Lsn::ZERO, Lsn::ZERO);
                 let mut taken = 0u64;
@@ -281,6 +284,9 @@ fn positions_never_go_back() {
                     if let Ok(view) = reader.view() {
                         assert!(view.position() >= fresh, "a view of the newest went back");
                         fresh = view.position();
+                        if taken == 0 {
+                            started.fetch_add(1, Ordering::Relaxed);
+                        }
                         taken += 1;
                     }
                     if let Ok(view) = reader.checkpoint_view(false) {
@@ -292,6 +298,9 @@ fn positions_never_go_back() {
             })
         })
         .collect();
+    while started.load(Ordering::Relaxed) < 4 {
+        thread::yield_now();
+    }
     for step in 0..3_000u64 {
         world.standby.fill(step % 8..step % 8 + 1);
         world.publish();
