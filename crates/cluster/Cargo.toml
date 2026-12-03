@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Makes the build know a second version of the peer protocol, made up for
+# the tests of a group whose nodes speak different versions. No release
+# speaks it, and a build that runs a group must not turn it on.
+upgrade-rehearsal = []
+
 [dependencies]
 zr-core.workspace = true
 zr-base.workspace = true
