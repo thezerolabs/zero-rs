@@ -1989,7 +1989,9 @@ impl Places {
     /// if the tenant's places there and two more would not fit in the
     /// places the port has free, or would take it past `part`, the most a
     /// tenant may hold (`None` if the share alone bounds it); and a blob
-    /// job that counts as `weight` by the same rule in bytes. If it may,
+    /// job that counts as `weight` by the same rule in bytes, where its
+    /// tenant is held by a part (not on a port that has carried no tenant,
+    /// for a job that names none). If it may,
     /// gives the slot to count it under once it is queued, taken for the
     /// tenant if it had none; if not, the bound and what it counts.
     /// `taken` reads how many the queue's receiver has taken.
@@ -2006,12 +2008,11 @@ impl Places {
         // of their own, once the port has carried a tenant's request.
         let named = !tenant.is_empty();
         let part = part.filter(|_| named || self.carries_tenants);
-        // The bytes are counted by the places' slots: a tenant is held in
-        // bytes while it is held in places.
-        let weight = weight.map(|weight| Weight {
-            part: weight.part.filter(|_| part.is_some()),
-            ..weight
-        });
+        // The bytes are counted by the places' slots: a blob job is held in
+        // bytes while its tenant is held in places. Until then, on a port
+        // that has carried no tenant, the port's blobs are held by the
+        // bytes that may wait alone, as the embedding program's are.
+        let weight = weight.filter(|_| part.is_some());
         let mut slot = match part {
             Some(_) if named => self.slot_of(partition, tenant),
             _ => Some(NO_TENANT),
@@ -2019,7 +2020,7 @@ impl Places {
         // A tenant's places are some of the port's, and its bound is at most
         // half the share, so while the port holds fewer places than the
         // bound no request can be refused in places, and none is looked at.
-        // A blob job's bytes are always looked at.
+        // A blob job's bytes, where they are held, are always looked at.
         if (weight.is_some() || self.in_queue[partition as usize].len() >= part.unwrap_or(share))
             && self.past(partition, share, part, weight, slot).is_some()
         {
@@ -2209,7 +2210,9 @@ impl Places {
     /// the number of ports made so far, and a tenant's part half that
     /// share; and by the same rule in bytes, with the port's share of the
     /// bytes worked out alike ([`BlobBytes::weigh`]). A job with no bytes,
-    /// a load, is held in places only. `taken` reads how many jobs the
+    /// a load, is held in places only, and so is one that names no tenant
+    /// on a port that has carried none, whose bytes are still counted, so
+    /// that they weigh once the port carries tenants. `taken` reads how many jobs the
     /// workers have taken. If it may, gives where and how to count the job
     /// once it is queued, if the runtime has a blob queue: see
     /// [`Places::unused`] for one that is not queued after all.
