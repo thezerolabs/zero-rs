@@ -3655,6 +3655,54 @@ mod tests {
         assert!(found.batches.iter().all(|b| b.intact));
     }
 
+    #[test]
+    fn a_whole_frame_at_a_trusted_commit_point_after_an_open_end_closes_that_end_and_is_kept() {
+        let disk = formatted(37);
+        let (mut store, _, _) = boot_n(&disk, 16);
+        let frames = append(&mut store, 4, b"closing");
+        let last = check_batch(&frames[3]).unwrap();
+        let state = SuperblockState {
+            cluster_id: 9,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: last.last(),
+            commit_chain_hash: last.hash(),
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        assert_eq!(place(&store, 4), (1, 11, 1));
+        drop(store);
+        // The frame of 3, the mark that covers it, the mark at the head of
+        // the write of 4 and the mark that covers 4: the frame of 4 is the
+        // one whole item after the last whole mark, and its last position
+        // and chain hash are the commit point's.
+        for unit in [8, 9, 10, 12] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, _) = boot_n(&disk, 16);
+        assert_eq!(
+            found_as(&found),
+            vec![
+                (1, true, true),
+                (2, true, true),
+                (3, false, false),
+                (4, true, true)
+            ],
+            "the start cleared a whole frame its superblock's commit point covers"
+        );
+        let op = DiskOp::Replace {
+            first: 3,
+            frame: frames[2].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 16);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
     }
 
     #[test]
