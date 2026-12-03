@@ -35,6 +35,8 @@
 //!          [--stop-after 600]
 //! zr-bench connections --to ADDR,ADDR --cert FILE --handshakes N
 //!          [--resume 1] [--threads 4] [--server-pid PID] [--stop-after 600]
+//! zr-bench tenant [--partitions 4] [--seconds 5] [--clients 16] [--edges 1]
+//!          [--depth 1] [--batch N] [--keys 10000]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -237,6 +239,12 @@
 //! connection at once and makes as many again, for the time until all are
 //! back (DX14011, DX14012).
 //!
+//! `tenant` is run only when it is asked for: the rows of `network`, from
+//! a runtime in memory, with a server whose checks give every request the
+//! same tenant, 36 bytes long as a UUID's text is, and longer than a tenant
+//! kept inline. The check makes the tenant anew for each message, from its
+//! bytes, as the tenant check of `zr-tenancy` does.
+//!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. It counts once the
 //! runtime is warm for that load, on the same thread and at the same depth:
@@ -262,6 +270,7 @@ use zero_rs_bench::{
     group_loop, h3, network, open_loop,
 };
 use zr_base::alloc::Counting;
+use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
 use zr_io::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};
 use zr_runtime::{DirStorage, Durability, Handle, Profile, Runtime, Sleeps};
 use zr_server::{Protocol, Server, TlsSettings};
@@ -320,6 +329,10 @@ fn main() {
         return;
     }
     zero_rs_bench::view::run_if_asked(&args);
+    if args.words.first().is_some_and(|what| what == "tenant") {
+        run_tenant(&args);
+        return;
+    }
     let options = Options::from_args(&args);
     if options.what == "cluster" {
         cluster(&args, &options);
@@ -867,6 +880,91 @@ fn run_drive(args: &Args) {
         drive_loop(&group, cases.threads, cases.depth, &load, cases.duration)
     );
     println!("{}", drive_loop(&group, 1, 1, &load, cases.duration));
+}
+
+/// The options of `zr-bench tenant`.
+const TENANT_OPTIONS: &[&str] = &[
+    "partitions",
+    "seconds",
+    "clients",
+    "edges",
+    "depth",
+    "batch",
+    "keys",
+];
+
+/// The tenant of every request of `zr-bench tenant`: a UUID's text.
+const TENANT: &str = "6f1c2a9e-3b7d-4e25-9a41-c8d0f2b5e317";
+
+/// A check that gives every message the tenant [`TENANT`], made anew from
+/// its bytes for each message, as the tenant check of `zr-tenancy` makes
+/// the tenant it maps a principal to.
+struct OneTenant;
+
+impl Check for OneTenant {
+    fn name(&self) -> &'static str {
+        "one-tenant"
+    }
+
+    fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+        message.tenant = TENANT.as_bytes().to_vec().into();
+        Verdict::Pass
+    }
+}
+
+/// Runs the rows of `network` from a runtime in memory, with a server
+/// whose checks give every request the tenant [`TENANT`].
+fn run_tenant(args: &Args) {
+    args.only(TENANT_OPTIONS);
+    assert!(
+        args.words.len() == 1,
+        "{}: tenant takes options only",
+        args.words.join(" ")
+    );
+    let partitions: u32 = args.num("partitions", 4);
+    let duration = Duration::from_secs_f64(args.num("seconds", 5.0));
+    let clients: usize = args.num("clients", 16);
+    let edges: usize = args.num("edges", 1);
+    let depth: usize = args.num("depth", 1).max(1);
+    let batch: usize = args.num("batch", 0);
+    let load = Load {
+        keys: args.num("keys", 10_000),
+        payload: 0,
+        idem: false,
+    };
+    let runtime = Runtime::builder(Ledger)
+        .partitions(partitions)
+        .memory()
+        .start()
+        .expect("the runtime did not start");
+    println!(
+        "zero-rs {}: {partitions} partitions, storage memory, every request under a tenant of {} bytes",
+        env!("CARGO_PKG_VERSION"),
+        TENANT.len()
+    );
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, "127.0.0.1:0".parse().expect("address"))
+        .configure(|c| c.edges = edges)
+        .checks(|_| {
+            let mut checks = Checks::new();
+            checks.add(Slot::Tenant, Box::new(OneTenant));
+            checks
+        })
+        .start()
+        .expect("the server did not start");
+    let addr = server.addr(Protocol::Native).expect("a native listener");
+    let _ = network(addr, 1, &load, Duration::from_millis(300), depth, batch);
+    for clients in [1, clients] {
+        let mut report = network(addr, clients, &load, duration, depth, batch);
+        report.name = format!(
+            "{}, every request under a tenant of {} bytes",
+            report.name,
+            TENANT.len()
+        );
+        println!("{report}");
+    }
+    server.shutdown();
+    runtime.shutdown();
 }
 
 /// Runs one end of the links of a group with no runtime behind them: it
