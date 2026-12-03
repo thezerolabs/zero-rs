@@ -24,6 +24,10 @@
 //! - the drives it took and the bytes it sent must be within bounds that
 //!   grow with the input.
 //!
+//! The client's own work grows with the input too: what it has yet to send
+//! is moved at most once more after it is queued, however few bytes a
+//! write takes at a time ([`Unsent`]), and each write checks that.
+//!
 //! A target whose carrier keeps a count of its subscriptions can have the
 //! counts held to each other as well ([`Edge::watch_subscriptions`]): the
 //! carrier's against the gateway's, and the gateway's against what the
@@ -588,11 +592,51 @@ impl Connection for Watch<'_> {
     }
 }
 
+/// The bytes the client has yet to send on a stream: queued at the back,
+/// written from the front, as much at a time as the stream takes.
+#[derive(Debug, Default)]
+struct Unsent {
+    bytes: Vec<u8>,
+    /// The bytes queued so far.
+    queued: u64,
+    /// The bytes moved within `bytes` to make room or to drop what was
+    /// written, which must stay within what was queued.
+    moved: u64,
+}
+
+impl Unsent {
+    /// Queues `data` after what is there.
+    fn push(&mut self, data: &[u8]) {
+        self.bytes.extend_from_slice(data);
+        self.queued += data.len() as u64;
+    }
+
+    /// What is still to be written, in order.
+    fn front(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Drops the first `n` bytes of [`Unsent::front`], which were written.
+    fn take(&mut self, n: usize) {
+        self.moved += (self.bytes.len() - n) as u64;
+        self.bytes.drain(..n);
+    }
+
+    /// Drops everything still to be written.
+    fn clear(&mut self) {
+        self.bytes.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
 /// What the client has for one stream: what it still has to send, and what
 /// it was sent.
 #[derive(Debug, Default)]
 struct ClientStream {
-    unsent: Vec<u8>,
+    unsent: Unsent,
     /// The client is to end the stream once `unsent` has gone.
     fin: bool,
     /// The stream can take no more from the client.
@@ -805,7 +849,7 @@ impl Edge {
             && !s.fin
             && !s.done
         {
-            s.unsent.extend_from_slice(data);
+            s.unsent.push(data);
         }
         self.settle();
     }
@@ -1021,10 +1065,18 @@ impl Edge {
         for (&id, s) in &mut self.streams {
             let stream = StreamId(id);
             if !s.unsent.is_empty() && !s.done {
-                match self.client.write(stream, &s.unsent) {
+                match self.client.write(stream, s.unsent.front()) {
                     Ok(n) => {
                         moved |= n > 0;
-                        s.unsent.drain(..n);
+                        s.unsent.take(n);
+                        assert!(
+                            s.unsent.moved <= s.unsent.queued,
+                            "{}: the client moved {} bytes to send {}: its own work must grow \
+                             with the input",
+                            self.name,
+                            s.unsent.moved,
+                            s.unsent.queued
+                        );
                     }
                     Err(_) => {
                         s.unsent.clear();
@@ -1199,4 +1251,51 @@ pub fn write_push(script: &mut Script, body: &[u8]) {
 /// on by `seconds`, up to 63.
 pub fn write_advance(script: &mut Script, seconds: u8) {
     script.byte(4).byte(0x80 | (seconds & 63));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unsent;
+
+    /// Bytes written a few at a time, as a window of one byte or a slow
+    /// reader takes them, while more are queued: each comes out once and in
+    /// order, and making room moves no more bytes than were queued. Writing
+    /// one byte at a time used to move all the rest each time, which made a
+    /// block of 481,082 bytes through a window of one byte move 115.6 GB.
+    #[test]
+    fn the_client_moves_each_unsent_byte_at_most_once_more() {
+        let mut unsent = Unsent::default();
+        let mut next = 0u32;
+        let mut expect = 0u32;
+        for round in 0..64u32 {
+            let chunk: Vec<u8> = (0..1024).map(|i| (next + i) as u8).collect();
+            next += 1024;
+            unsent.push(&chunk);
+            let writes = if round % 2 == 0 { 600 } else { 1500 };
+            for i in 0..writes {
+                if unsent.is_empty() {
+                    break;
+                }
+                let n = (1 + i % 3).min(unsent.front().len());
+                for &b in &unsent.front()[..n] {
+                    assert_eq!(b, expect as u8, "a byte out of order");
+                    expect += 1;
+                }
+                unsent.take(n);
+                assert!(
+                    unsent.moved <= unsent.queued,
+                    "{} bytes moved for {} queued",
+                    unsent.moved,
+                    unsent.queued
+                );
+            }
+        }
+        while !unsent.is_empty() {
+            let n = unsent.front().len().min(7);
+            expect += n as u32;
+            unsent.take(n);
+        }
+        assert_eq!(expect, next, "every byte queued is written");
+        assert!(unsent.moved <= unsent.queued);
+    }
 }
