@@ -44,13 +44,23 @@ use zr_jmap::{
 use crate::input::{Input, Script};
 use crate::values;
 use crate::web;
-use crate::work::{Linear, counted};
+use crate::work::{self, Linear, counted};
 
 /// The allocations one exchange may make, for each byte the binding was
 /// given or may copy.
 const ALLOCATIONS: Linear = Linear {
     base: 20_000,
     per_unit: 4,
+};
+
+/// The time one exchange may take, in nanoseconds, for each byte of the
+/// request and the answers built from the input and of the response written
+/// from them, beyond the time limit for the input's own length: three bytes
+/// can ask for an answer nested 65,535 deep, which the binding reads and may
+/// write back whole. Ten times the most measured, 71 ns, rounded up.
+const TIME_BUILT: Linear = Linear {
+    base: 0,
+    per_unit: 1_000,
 };
 
 /// The request of the binding's own tests, with a bit of everything:
@@ -266,6 +276,7 @@ pub fn run(data: &[u8]) {
     let sent = request.clone();
     let (outcome, allocations) = counted(|| exchange(&binding, request, &mut input, max_calls));
     let given = sent.body.len() + outcome.replied;
+    work::allow(TIME_BUILT.at((given + outcome.response.body.len()) as u64));
     ALLOCATIONS.check(
         "jmap allocations",
         allocations,
