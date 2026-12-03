@@ -119,6 +119,11 @@ impl BlobShared {
         }
     }
 
+    /// The most bytes of blobs that may wait in the queue.
+    pub(crate) fn may_wait(&self) -> u64 {
+        self.may_wait
+    }
+
     /// Counts `bytes` as waiting in the queue, for a blob about to be
     /// queued. Returns `false`, and counts nothing, if more bytes would
     /// wait than may.

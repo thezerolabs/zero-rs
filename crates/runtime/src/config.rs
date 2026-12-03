@@ -199,8 +199,14 @@ pub struct RuntimeConfig {
     /// this number as a port's share of a partition's queue is by default
     /// (see [`RuntimeConfig::edge_share`], which is not applied here), and
     /// one tenant's jobs on a port at most half of what the port's other
-    /// jobs leave; a job past either is refused as overloaded. The
-    /// embedding program's own blob jobs are bounded by this number alone.
+    /// jobs leave. The bytes of the blobs that wait are held alike: at most
+    /// [`RuntimeConfig::max_blob`] for each blob worker may wait, one port's
+    /// blobs at most its share of that, worked out the same way, and one
+    /// tenant's on a port at most half of what the port's other jobs leave
+    /// of it, a blob larger than half the port's share counting as half. A
+    /// job past any of these is refused as overloaded. The embedding
+    /// program's own blob jobs are bounded by this number and by the bytes
+    /// alone.
     pub blob_queue: usize,
     /// How many threads do blob work. Each takes the next job when it is
     /// free, so a large blob being stored holds up only the thread storing
@@ -210,6 +216,8 @@ pub struct RuntimeConfig {
     /// At least one.
     pub blob_workers: usize,
     /// The largest blob that may be stored or loaded through the runtime.
+    /// The blobs that wait for the blob workers may hold this many bytes
+    /// for each worker (see [`RuntimeConfig::blob_queue`]).
     pub max_blob: u64,
     /// How long a staged upload is kept unless a committed fact names it.
     ///

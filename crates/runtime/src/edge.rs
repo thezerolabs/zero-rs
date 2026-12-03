@@ -101,11 +101,20 @@
 //! its share of a partition's queue is by default, for the ports made so
 //! far, and a tenant a part of that share by the same rule, so that neither
 //! one port nor one tenant, through one port or more, can fill it for every
-//! other. Past either the job is refused as overloaded, with the retry
-//! hint. The marks and the slots are the same, the blob queue counted as
-//! one more partition is. The embedding program's blob jobs are held to no
-//! share, and the bytes of the blobs that wait are bounded for the whole
-//! queue only.
+//! other. The bytes of the blobs that wait are held by the same rule: the
+//! port has a share of the bytes that may wait in the queue (a blob of
+//! [`RuntimeConfig::max_blob`] bytes for each blob worker), worked out as
+//! its share of the places is, and a tenant at most half of what the port's
+//! other jobs leave of it, the requests that name no tenant counted as one
+//! more tenant once the port carries tenants. A blob larger than half the
+//! port's share of the bytes counts as half, so that a blob of any size up
+//! to the largest is still taken while nothing else of the port's waits in
+//! the queue and the queue has room for it. A load brings no bytes and is
+//! held in places only. Past any of these bounds the job is refused as
+//! overloaded, with the retry hint. The marks and the slots are the same,
+//! the blob queue counted as one more partition is, and each mark's bytes
+//! are counted beside it, by slot, and let go with it. The embedding
+//! program's blob jobs are held to no share, only to the queue's bounds.
 //!
 //! With [`RuntimeConfig::tenant_in_flight`] the port also counts the
 //! requests of each tenant that wait for their answers, blob jobs included,
@@ -432,7 +441,12 @@ impl<A: App> EdgePort<A> {
             shared.cfg.tenant_in_flight.map(NonZeroUsize::get),
         )
         .with_tenant_share(shared.cfg.tenant_share.map(NonZeroUsize::get))
-        .with_blob_queue(shared.blobs.is_some().then_some(shared.cfg.blob_queue));
+        .with_blob_queue(
+            shared
+                .blobs
+                .as_ref()
+                .map(|blobs| (shared.cfg.blob_queue, blobs.may_wait())),
+        );
         (
             EdgePort {
                 id,
@@ -1078,7 +1092,7 @@ impl<A: App> EdgePort<A> {
     ) -> Result<(), Refusal> {
         self.room()?;
         let counted = self.admit_blob(&tenant)?;
-        let place = self.blob_place(&tenant)?;
+        let place = self.blob_place(&tenant, data.len())?;
         let to = StoreTo::Edge {
             edge: self.id,
             conn,
@@ -1109,7 +1123,7 @@ impl<A: App> EdgePort<A> {
     ) -> Result<(), Refusal> {
         self.room()?;
         let counted = self.admit_blob(&tenant)?;
-        let place = self.blob_place(&tenant)?;
+        let place = self.blob_place(&tenant, 0)?;
         let to = LoadTo::Edge {
             edge: self.id,
             conn,
@@ -1134,31 +1148,38 @@ impl<A: App> EdgePort<A> {
         Ok(counted)
     }
 
-    /// Refuses a blob job of `tenant` past the port's share of the blob
-    /// queue or the tenant's part of it ([`Places::admit_blob`]), and
-    /// otherwise gives where the queue is counted and the slot to count the
-    /// job under.
-    fn blob_place(&mut self, tenant: &Bytes) -> Result<Option<(PartitionId, u32)>, Refusal> {
+    /// Refuses a blob job of `tenant` that keeps `bytes` in memory while it
+    /// waits past the port's share of the blob queue or the tenant's part
+    /// of it, in places or in bytes ([`Places::admit_blob`]), and otherwise
+    /// gives where and how to count it once it is queued.
+    fn blob_place(&mut self, tenant: &Bytes, bytes: usize) -> Result<Option<BlobPlace>, Refusal> {
         let Some(blobs) = self.shared.blobs.as_ref() else {
             return Ok(None);
         };
         let tenant = SmallBytes::from(tenant.clone());
         let retry = self.shared.cfg.engine.retry_after_ms;
         let ports = self.ports();
+        // A blob over the limit is weighed as nothing here, so that it is
+        // refused as too large ([`Shared::blob`]) and not as overloaded.
+        let bytes = if bytes as u64 > blobs.max_blob {
+            0
+        } else {
+            bytes
+        };
         self.places
-            .admit_blob(&tenant, ports, retry, || blobs.tx.taken())
+            .admit_blob(&tenant, bytes, ports, retry, || blobs.tx.taken())
     }
 
-    /// Counts a blob job in the blob queue under the slot `place` gave it,
-    /// if it was `queued`, and otherwise gives up a slot taken for it.
-    fn blob_queued(&mut self, place: Option<(PartitionId, u32)>, queued: bool) {
-        let (Some((at, slot)), Some(blobs)) = (place, self.shared.blobs.as_ref()) else {
+    /// Counts a blob job in the blob queue as `place` says, if it was
+    /// `queued`, and otherwise gives up a slot taken for it.
+    fn blob_queued(&mut self, place: Option<BlobPlace>, queued: bool) {
+        let (Some(place), Some(blobs)) = (place, self.shared.blobs.as_ref()) else {
             return;
         };
         if queued {
-            self.places.queued_in(at, blobs.tx.pushed(), slot);
+            self.places.blob_queued(place, blobs.tx.pushed());
         } else {
-            self.places.unused(at, slot);
+            self.places.unused(place.at, place.slot);
         }
     }
 
@@ -1343,6 +1364,142 @@ enum Bound {
     Tenant,
 }
 
+/// What a bound in a queue counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Measure {
+    /// Places: one for each request or blob job.
+    Places,
+    /// The bytes of the blobs that wait in the blob queue.
+    Bytes,
+}
+
+/// The rule that holds a port's jobs in a queue, in places and in the bytes
+/// of the blobs that wait alike. A job that counts for `weight` (one place,
+/// or its bytes) passes the port's share if the port's `total` and it would
+/// be more than `share`. With `part` the most one tenant may hold (`None` if
+/// the share alone bounds a tenant), it passes what its tenant may hold if
+/// the tenant's `mine` and it would be more than the part, or if the tenant
+/// would then hold more than half of what the port's other jobs leave of
+/// the share: 2 (mine + weight) > share - (total - mine), that is
+/// mine + total + 2 weight > share. The callers keep the sums within a
+/// `usize`.
+fn over(
+    total: usize,
+    mine: usize,
+    weight: usize,
+    share: usize,
+    part: Option<usize>,
+) -> Option<Bound> {
+    if total + weight > share {
+        return Some(Bound::Share);
+    }
+    let part = part?;
+    (mine + weight > part || mine + total + 2 * weight > share).then_some(Bound::Tenant)
+}
+
+/// A blob job as the bytes of the blob queue count it ([`BlobBytes`]).
+#[derive(Debug, Clone, Copy)]
+struct Weight {
+    /// The bytes it counts for: its own, or the most one tenant may hold if
+    /// it has more, so that a blob of any size up to the largest can be
+    /// taken while nothing else of the port's waits.
+    bytes: usize,
+    /// The port's share of the bytes that may wait in the blob queue.
+    share: usize,
+    /// The most of them one tenant may hold: half the share, which one
+    /// tenant alone may hold under the rule ([`over`]), or `None` with a
+    /// share below two bytes.
+    part: Option<usize>,
+}
+
+/// Where and how a blob job that [`Places::admit_blob`] lets in is counted
+/// once it is queued.
+#[derive(Debug, Clone, Copy)]
+struct BlobPlace {
+    /// Where the blob queue is counted, after the partitions.
+    at: PartitionId,
+    /// The slot it is counted under.
+    slot: u32,
+    /// The bytes it counts for ([`Weight::bytes`]): none for a load.
+    bytes: usize,
+}
+
+/// The bytes of a port's blob jobs that may still wait in the blob queue,
+/// counted beside the port's marks there, by mark and by slot, so that
+/// they are held by the rule that holds the places ([`over`]).
+struct BlobBytes {
+    /// The most bytes that may wait in the blob queue, from every port: a
+    /// blob of the largest size for each worker.
+    bound: usize,
+    /// For each of the port's marks in the blob queue, oldest first, the
+    /// slot it is counted under and the bytes it counts for.
+    marks: VecDeque<(u32, usize)>,
+    /// The bytes all of them count for.
+    total: usize,
+    /// The bytes counted under each slot of the blob queue.
+    by_slot: Vec<usize>,
+}
+
+impl BlobBytes {
+    /// With `bound` the most bytes that may wait. A bound past a quarter of
+    /// what a `usize` holds counts as that quarter, so that the rule's sums
+    /// cannot overflow: a share is at most the bound, a port's count at
+    /// most a share it had, and a weight at most half a share.
+    fn new(bound: u64) -> BlobBytes {
+        BlobBytes {
+            bound: usize::try_from(bound)
+                .unwrap_or(usize::MAX)
+                .min(usize::MAX / 4),
+            marks: VecDeque::new(),
+            total: 0,
+            by_slot: Vec::new(),
+        }
+    }
+
+    /// How a blob job that keeps `bytes` in memory while it waits counts
+    /// when the runtime has made `ports` ports, at most `max_ports`: the
+    /// port's share is worked out from the bound as its share of a
+    /// partition's queue is by default.
+    fn weigh(&self, bytes: usize, ports: u32, max_ports: usize) -> Weight {
+        let share = share_for(self.bound, max_ports, None, ports);
+        let part = (share >= 2).then_some(share / 2);
+        Weight {
+            bytes: bytes.min(part.unwrap_or(share)),
+            share,
+            part,
+        }
+    }
+
+    /// The bytes counted under `slot`: none for no slot.
+    fn of(&self, slot: Option<u32>) -> usize {
+        slot.and_then(|slot| self.by_slot.get(slot as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Counts `bytes` under `slot` for a mark just put in the queue.
+    fn queued(&mut self, slot: u32, bytes: usize) {
+        self.marks.push_back((slot, bytes));
+        self.total += bytes;
+        let at = slot as usize;
+        if self.by_slot.len() <= at {
+            self.by_slot.resize(at + 1, 0);
+        }
+        self.by_slot[at] += bytes;
+    }
+
+    /// Lets go of the bytes of the oldest `marks` marks, which the port has
+    /// just let go.
+    fn let_go(&mut self, marks: usize) {
+        debug_assert!(marks <= self.marks.len());
+        let marks = marks.min(self.marks.len());
+        for (slot, bytes) in self.marks.drain(..marks) {
+            self.total -= bytes;
+            self.by_slot[slot as usize] -= bytes;
+        }
+    }
+}
+
 /// One tenant as a port counts its requests in one partition's queue.
 struct Counted {
     /// The tenant, kept from when it took the slot until it gives it up.
@@ -1416,6 +1573,9 @@ struct Places {
     /// Where the blob queue is counted, after the partitions, and its size,
     /// when the runtime has one.
     blob_queue: Option<(PartitionId, usize)>,
+    /// The bytes of the port's blob jobs that may still wait in the blob
+    /// queue.
+    blob_bytes: BlobBytes,
     /// The most requests of one tenant that may wait for their answers, if
     /// tenants are counted.
     tenant_limit: Option<usize>,
@@ -1455,6 +1615,7 @@ impl Places {
             slots: (0..partitions).map(|_| Slots::new()).collect(),
             in_queue_by_tenant: (0..partitions).map(|_| HashMap::new()).collect(),
             blob_queue: None,
+            blob_bytes: BlobBytes::new(0),
             tenant_limit,
             tenants: HashMap::new(),
             waiting: HashMap::new(),
@@ -1471,10 +1632,10 @@ impl Places {
         self
     }
 
-    /// The same, with a blob queue of `size` jobs counted after the
-    /// partitions, if the runtime has one.
-    fn with_blob_queue(mut self, size: Option<usize>) -> Places {
-        let Some(size) = size else {
+    /// The same, with a blob queue of `size` jobs and `bytes` bytes counted
+    /// after the partitions, if the runtime has one.
+    fn with_blob_queue(mut self, queue: Option<(usize, u64)>) -> Places {
+        let Some((size, bytes)) = queue else {
             return self;
         };
         let at = self.in_queue.len();
@@ -1488,6 +1649,7 @@ impl Places {
         self.in_queue_by_tenant =
             grown(std::mem::take(&mut self.in_queue_by_tenant), HashMap::new());
         self.blob_queue = Some((at as PartitionId, size));
+        self.blob_bytes = BlobBytes::new(bytes);
         self
     }
 
@@ -1699,8 +1861,8 @@ impl Places {
         self.admit_tenant(tenant, retry_after_ms)?;
         let share = self.share(ports);
         let part = self.part(share);
-        self.place(partition, tenant, share, part, taken)
-            .map_err(|bound| match bound {
+        self.place(partition, tenant, share, part, None, taken)
+            .map_err(|(bound, _)| match bound {
                 Bound::Share => self.refuse_share(retry_after_ms),
                 Bound::Tenant => self.refuse_part(!tenant.is_empty(), retry_after_ms),
             })
@@ -1711,39 +1873,48 @@ impl Places {
     /// after them, of which the port has `share`: refused at the share, or
     /// if the tenant's places there and two more would not fit in the
     /// places the port has free, or would take it past `part`, the most a
-    /// tenant may hold (`None` if the share alone bounds it). If it may,
+    /// tenant may hold (`None` if the share alone bounds it); and a blob
+    /// job that counts as `weight` by the same rule in bytes. If it may,
     /// gives the slot to count it under once it is queued, taken for the
-    /// tenant if it had none. `taken` reads how many the queue's receiver
-    /// has taken.
+    /// tenant if it had none; if not, the bound and what it counts.
+    /// `taken` reads how many the queue's receiver has taken.
     fn place(
         &mut self,
         partition: PartitionId,
         tenant: &SmallBytes,
         share: usize,
         part: Option<usize>,
+        weight: Option<Weight>,
         taken: impl FnOnce() -> usize,
-    ) -> Result<u32, Bound> {
+    ) -> Result<u32, (Bound, Measure)> {
         // Requests that name no tenant are held as a tenant is, under a slot
         // of their own, once the port has carried a tenant's request.
         let named = !tenant.is_empty();
         let part = part.filter(|_| named || self.carries_tenants);
+        // The bytes are counted by the places' slots: a tenant is held in
+        // bytes while it is held in places.
+        let weight = weight.map(|weight| Weight {
+            part: weight.part.filter(|_| part.is_some()),
+            ..weight
+        });
         let mut slot = match part {
             Some(_) if named => self.slot_of(partition, tenant),
             _ => Some(NO_TENANT),
         };
         // A tenant's places are some of the port's, and its bound is at most
         // half the share, so while the port holds fewer places than the
-        // bound no request can be refused, and none is looked at.
-        if self.in_queue[partition as usize].len() >= part.unwrap_or(share)
-            && self.bound(partition, share, part, slot).is_some()
+        // bound no request can be refused in places, and none is looked at.
+        // A blob job's bytes are always looked at.
+        if (weight.is_some() || self.in_queue[partition as usize].len() >= part.unwrap_or(share))
+            && self.past(partition, share, part, weight, slot).is_some()
         {
             // The counts may be too high: let go of the marks the partition
             // has passed, which may give up the tenant's slot, and look
             // again.
             self.let_go(partition, taken());
             slot = slot.filter(|&slot| self.holds(partition, slot));
-            if let Some(bound) = self.bound(partition, share, part, slot) {
-                return Err(bound);
+            if let Some(past) = self.past(partition, share, part, weight, slot) {
+                return Err(past);
             }
         }
         if named && part.is_some() {
@@ -1755,10 +1926,28 @@ impl Places {
         })
     }
 
+    /// The bound a job counted under `slot` would pass in `partition`, if
+    /// any, and what it counts: in places ([`Places::bound`]), or, for a
+    /// blob job that counts as `weight`, in bytes ([`Places::weighs`]).
+    fn past(
+        &self,
+        partition: PartitionId,
+        share: usize,
+        part: Option<usize>,
+        weight: Option<Weight>,
+        slot: Option<u32>,
+    ) -> Option<(Bound, Measure)> {
+        if let Some(bound) = self.bound(partition, share, part, slot) {
+            return Some((bound, Measure::Places));
+        }
+        Some((self.weighs(weight?, slot)?, Measure::Bytes))
+    }
+
     /// The bound a request counted under `slot` (`None` for a tenant with
     /// no slot, so with nothing in the queue) would pass in `partition`, if
     /// any, with `share` the port's share and `part` the tenant's bound
-    /// ([`Places::part`], `None` if the share alone bounds it).
+    /// ([`Places::part`], `None` if the share alone bounds it): the rule
+    /// ([`over`]) with each request one place.
     fn bound(
         &self,
         partition: PartitionId,
@@ -1767,14 +1956,24 @@ impl Places {
         slot: Option<u32>,
     ) -> Option<Bound> {
         let total = self.in_queue[partition as usize].len();
-        if total >= share {
-            return Some(Bound::Share);
-        }
-        let part = part?;
         let mine = slot.map_or(0, |slot| {
             self.slots[partition as usize].counted[slot as usize].in_queue
         });
-        (mine >= part || mine + total + 2 > share).then_some(Bound::Tenant)
+        over(total, mine, 1, share, part)
+    }
+
+    /// The bound a blob job that counts as `weight`, counted under `slot` as
+    /// for [`Places::bound`], would pass in the bytes of the blob queue, if
+    /// any: the same rule ([`over`]) in bytes.
+    fn weighs(&self, weight: Weight, slot: Option<u32>) -> Option<Bound> {
+        let bytes = &self.blob_bytes;
+        over(
+            bytes.total,
+            bytes.of(slot),
+            weight.bytes,
+            weight.share,
+            weight.part,
+        )
     }
 
     /// Whether `slot` of `partition` still holds its tenant: [`NO_TENANT`]'s
@@ -1818,19 +2017,24 @@ impl Places {
     /// Lets go of the marks of requests that are out of `partition`'s queue
     /// once the partition has taken `taken` requests from it, and takes
     /// them off their tenants' counts by slot; a tenant left with none gives
-    /// its slot up.
+    /// its slot up. In the blob queue the bytes of the marks go with them.
     fn let_go(&mut self, partition: PartitionId, taken: usize) {
         let at = partition as usize;
+        let mut gone = 0;
         while let Some(&TenantMark { at: mark, slot }) = self.in_queue[at].front() {
             if !out_of_queue(mark, taken) {
                 break;
             }
             self.in_queue[at].pop_front();
+            gone += 1;
             let counted = &mut self.slots[at].counted[slot as usize];
             counted.in_queue -= 1;
             if counted.in_queue == 0 {
                 self.unused(partition, slot);
             }
+        }
+        if gone > 0 && self.blob_queue.is_some_and(|(blobs, _)| blobs == partition) {
+            self.blob_bytes.let_go(gone);
         }
     }
 
@@ -1857,22 +2061,25 @@ impl Places {
         refusal
     }
 
-    /// Whether a blob job of `tenant` may be queued: by the rule and the
-    /// arithmetic of a partition's queue ([`Places::place`]), with the
-    /// port's share of the blob queue worked out as its share of a
-    /// partition's queue is by default, for the number of ports made so
-    /// far, and a tenant's part half that share. `taken` reads how many
-    /// jobs the workers have taken. If it may, gives where the queue is
-    /// counted and the slot to count the job under once it is queued, if
-    /// the runtime has a blob queue: see [`Places::unused`] for one that is
-    /// not queued after all.
+    /// Whether a blob job of `tenant` that keeps `bytes` in memory while it
+    /// waits may be queued: by the rule and the arithmetic of a partition's
+    /// queue ([`Places::place`]), with the port's share of the blob queue
+    /// worked out as its share of a partition's queue is by default, for
+    /// the number of ports made so far, and a tenant's part half that
+    /// share; and by the same rule in bytes, with the port's share of the
+    /// bytes worked out alike ([`BlobBytes::weigh`]). A job with no bytes,
+    /// a load, is held in places only. `taken` reads how many jobs the
+    /// workers have taken. If it may, gives where and how to count the job
+    /// once it is queued, if the runtime has a blob queue: see
+    /// [`Places::unused`] for one that is not queued after all.
     fn admit_blob(
         &mut self,
         tenant: &SmallBytes,
+        bytes: usize,
         ports: u32,
         retry_after_ms: u32,
         taken: impl FnOnce() -> usize,
-    ) -> Result<Option<(PartitionId, u32)>, Refusal> {
+    ) -> Result<Option<BlobPlace>, Refusal> {
         let Some((at, queue)) = self.blob_queue else {
             return Ok(None);
         };
@@ -1881,26 +2088,38 @@ impl Places {
         // default of each.
         let share = share_for(queue, self.max_ports, None, ports);
         let part = (share >= 2).then_some(share / 2);
-        let slot = self.place(at, tenant, share, part, taken).map_err(|bound| {
-            let mut refusal = Refusal::overloaded(retry_after_ms);
-            refusal.detail = match bound {
-                Bound::Share => {
-                    self.share_refused += 1;
-                    "this edge has its whole share of the blob queue in use"
-                }
-                Bound::Tenant if tenant.is_empty() => {
-                    self.tenant_refused += 1;
-                    "the requests that name no tenant have their whole part of this edge's share of the blob queue in use"
-                }
-                Bound::Tenant => {
-                    self.tenant_refused += 1;
-                    "the tenant has its whole part of this edge's share of the blob queue in use"
-                }
-            }
-            .into();
-            refusal
-        })?;
-        Ok(Some((at, slot)))
+        let weight = (bytes > 0).then(|| self.blob_bytes.weigh(bytes, ports, self.max_ports));
+        let slot = self
+            .place(at, tenant, share, part, weight, taken)
+            .map_err(|(bound, measure)| {
+                let of = match measure {
+                    Measure::Places => "the blob queue",
+                    Measure::Bytes => "the blob queue's bytes",
+                };
+                let mut refusal = Refusal::overloaded(retry_after_ms);
+                refusal.detail = match bound {
+                    Bound::Share => {
+                        self.share_refused += 1;
+                        format!("this edge has its whole share of {of} in use")
+                    }
+                    Bound::Tenant if tenant.is_empty() => {
+                        self.tenant_refused += 1;
+                        format!(
+                            "the requests that name no tenant have their whole part of this edge's share of {of} in use"
+                        )
+                    }
+                    Bound::Tenant => {
+                        self.tenant_refused += 1;
+                        format!("the tenant has its whole part of this edge's share of {of} in use")
+                    }
+                };
+                refusal
+            })?;
+        Ok(Some(BlobPlace {
+            at,
+            slot,
+            bytes: weight.map_or(0, |weight| weight.bytes),
+        }))
     }
 
     /// Notes a request that names no tenant just put in `partition`'s queue,
@@ -1926,6 +2145,14 @@ impl Places {
     fn queued_in(&mut self, partition: PartitionId, mark: usize, slot: u32) {
         self.in_queue[partition as usize].push_back(TenantMark { at: mark, slot });
         self.slots[partition as usize].counted[slot as usize].in_queue += 1;
+    }
+
+    /// Notes a blob job just put in the blob queue, which had then been
+    /// given `mark` jobs, counted as `place` says, as
+    /// [`Places::admit_blob`] gave it: every mark there has its bytes.
+    fn blob_queued(&mut self, place: BlobPlace, mark: usize) {
+        self.queued_in(place.at, mark, place.slot);
+        self.blob_bytes.queued(place.slot, place.bytes);
     }
 
     /// How many of the port's requests may still be in `partition`'s queue
@@ -2911,6 +3138,72 @@ mod tests {
             (default.part(28), default.part(3), default.part(1)),
             (Some(14), Some(1), None)
         );
+    }
+
+    #[test]
+    fn the_bytes_of_blob_jobs_go_with_their_marks_and_a_slot_given_again_starts_with_none() {
+        let (a, b) = (SmallBytes::from("a"), SmallBytes::from("b"));
+        // One partition, then a blob queue of 64 jobs and 4,096 bytes: one
+        // port has (4,096 - 512) / 2 = 1,792 of the bytes, and a tenant
+        // alone 896.
+        let mut places = Places::new(1, 16, 1, None, None).with_blob_queue(Some((64, 4_096)));
+        let blob = places.admit_blob(&a, 1_024, 1, 1, || 0).unwrap().unwrap();
+        // A blob larger than a tenant's part counts as the part.
+        assert_eq!((blob.at, blob.bytes), (1, 896));
+        places.blob_queued(blob, 1);
+        // A load counts no bytes, and a job let in but not queued counts
+        // nothing.
+        let load = places.admit_blob(&b, 0, 1, 1, || 0).unwrap().unwrap();
+        places.blob_queued(load, 2);
+        let unqueued = places.admit_blob(&b, 100, 1, 1, || 0).unwrap().unwrap();
+        places.unused(unqueued.at, unqueued.slot);
+        let bytes = &places.blob_bytes;
+        assert_eq!(bytes.marks.len(), places.in_queue[1].len());
+        assert_eq!(
+            (
+                bytes.total,
+                bytes.of(Some(blob.slot)),
+                bytes.of(Some(load.slot))
+            ),
+            (896, 896, 0)
+        );
+        let refusal = places.admit_blob(&a, 1, 1, 1, || 0).unwrap_err();
+        assert_eq!(
+            refusal.detail,
+            "the tenant has its whole part of this edge's share of the blob queue's bytes in use"
+        );
+
+        // Once the workers have taken both, their bytes go with their
+        // marks, and the tenants' slots are given up; a's, given again to
+        // another tenant, starts with no bytes.
+        places.let_go(1, 2);
+        let bytes = &places.blob_bytes;
+        assert_eq!((bytes.total, bytes.marks.len()), (0, 0));
+        assert!(places.in_queue_by_tenant[1].is_empty());
+        let again = places.admit_blob(&b, 10, 1, 1, || 2).unwrap().unwrap();
+        assert_eq!(again.slot, load.slot);
+        let c = SmallBytes::from("c");
+        let other = places.admit_blob(&c, 10, 1, 1, || 2).unwrap().unwrap();
+        assert_eq!(other.slot, blob.slot);
+        assert_eq!(places.blob_bytes.of(Some(other.slot)), 0);
+
+        // With too few places to count tenants by, the bytes are not
+        // counted by tenant either: a queue of 2 jobs leaves one port 1.
+        let mut few = Places::new(1, 16, 1, None, None).with_blob_queue(Some((2, 4_096)));
+        let blob = few.admit_blob(&a, 1_024, 1, 1, || 0).unwrap().unwrap();
+        assert_eq!((blob.slot, blob.bytes), (NO_TENANT, 896));
+
+        // A bound past what the sums may hold counts as a quarter of a
+        // usize, and the rule's sums stay within one.
+        let mut huge = Places::new(1, 16, 1, None, None).with_blob_queue(Some((64, u64::MAX)));
+        let blob = huge
+            .admit_blob(&a, usize::MAX, 1, 1, || 0)
+            .unwrap()
+            .unwrap();
+        huge.blob_queued(blob, 1);
+        assert!(huge.admit_blob(&a, usize::MAX, 1, 1, || 0).is_err());
+        assert!(huge.admit_blob(&b, usize::MAX, 1, 1, || 0).is_err());
+        assert!(huge.admit_blob(&b, 1, 1, 1, || 0).is_ok());
     }
 
     #[test]
