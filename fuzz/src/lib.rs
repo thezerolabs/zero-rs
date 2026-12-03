@@ -192,6 +192,38 @@ pub const HCODEC_DIFF: Target = Target {
     time: millis(100, 30),
 };
 
+/// The messages replicas send each other.
+pub const CLUSTER_MESSAGE: Target = Target {
+    name: "fuzz_cluster_message",
+    run: targets::cluster_message::run,
+    seeds: targets::cluster_message::seeds,
+    time: millis(100, 10),
+};
+
+/// Which endpoint of a group sharing a UDP port a QUIC datagram is for.
+pub const QUIC_GROUP: Target = Target {
+    name: "fuzz_quic_group",
+    run: targets::quic_group::run,
+    seeds: targets::quic_group::seeds,
+    time: millis(100, 10),
+};
+
+/// Signed bearer tokens.
+pub const AUTH_TOKEN: Target = Target {
+    name: "fuzz_auth_token",
+    run: targets::auth_token::run,
+    seeds: targets::auth_token::seeds,
+    time: millis(100, 10),
+};
+
+/// Sealed items, encrypted at rest.
+pub const SEAL_ENVELOPE: Target = Target {
+    name: "fuzz_seal_envelope",
+    run: targets::seal_envelope::run,
+    seeds: targets::seal_envelope::seeds,
+    time: millis(100, 10),
+};
+
 /// Every target.
 pub const TARGETS: &[Target] = &[
     GATEWAY_CODEC,
@@ -209,4 +241,8 @@ pub const TARGETS: &[Target] = &[
     REPLICA_SEGMENT,
     H1_DIFF,
     HCODEC_DIFF,
+    CLUSTER_MESSAGE,
+    QUIC_GROUP,
+    AUTH_TOKEN,
+    SEAL_ENVELOPE,
 ];
