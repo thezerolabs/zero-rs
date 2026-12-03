@@ -125,6 +125,9 @@ const NO_TENANT_BYTES: &str = "the requests that name no tenant have their whole
 const TENANT_BYTES_EVERYWHERE: &str =
     "the tenant has its whole part of the blob queue's bytes in use, over every edge";
 
+/// The same for the blobs that name no tenant.
+const NO_TENANT_BYTES_EVERYWHERE: &str = "the requests that name no tenant have their whole part of the blob queue's bytes in use, over every edge";
+
 /// Stores blobs for `tenant` through `port` until one is refused, and
 /// returns how many were queued. The refusal must be for the tenant's part.
 fn flood(port: &mut EdgePort<Ledger>, tenant: &'static [u8], next: &mut u64) -> usize {
@@ -592,5 +595,106 @@ fn with_one_worker_a_tenants_blob_of_the_largest_size_leaves_another_tenant_room
         assert!(matches!(own.wait_timeout(LONG), Ok(Ok(_))));
     }
     drop(ports);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_server_that_carries_no_tenants_lets_one_blob_of_the_largest_size_wait_for_each_worker() {
+    const LARGEST: usize = 1024;
+    for workers in [1, 4] {
+        let gate = Arc::new(Gate::default());
+        let runtime = gated(&gate, workers, LARGEST);
+        let mut port = runtime.edge(|| {}).unwrap();
+        let _open = OpenAtEnd(gate.clone());
+        let own = hold_workers(&runtime, &gate, workers);
+        let mut next = 0;
+        // Blobs that name no tenant, through a port that has carried none,
+        // are held by the bytes that may wait alone: one blob of the
+        // largest size for each worker. One byte more is refused as
+        // overloaded, with no part of anything named.
+        for sent in 0..workers {
+            let queued = send(&mut port, &mut next, b"", LARGEST);
+            assert!(queued.is_ok(), "{workers} workers, blob {sent}: {queued:?}");
+        }
+        let refusal = send(&mut port, &mut next, b"", 1).unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.detail.as_str()),
+            (RefusalCode::Overloaded, ""),
+            "{workers} workers"
+        );
+        assert_eq!(
+            (port.share_refused(), port.tenant_refused()),
+            (0, 0),
+            "{workers} workers"
+        );
+        gate.open();
+        stored(&mut port, workers);
+        for own in own {
+            assert!(matches!(own.wait_timeout(LONG), Ok(Ok(_))));
+        }
+        drop(port);
+        runtime.shutdown();
+    }
+}
+
+#[test]
+fn once_a_tenant_is_seen_the_blobs_that_name_no_tenant_are_held_as_one_tenant_over_every_port() {
+    const LARGEST: usize = 1024;
+    let gate = Arc::new(Gate::default());
+    let runtime = gated(&gate, 4, LARGEST);
+    let mut plain = runtime.edge(|| {}).unwrap();
+    let mut tenants = runtime.edge(|| {}).unwrap();
+    let _open = OpenAtEnd(gate.clone());
+    let own = hold_workers(&runtime, &gate, 4);
+    let mut next = 0;
+
+    // With no tenant seen yet, the blobs that name none take all the bytes
+    // that may wait: 4 x 1,024.
+    for sent in 0..4 {
+        let queued = send(&mut plain, &mut next, b"", LARGEST);
+        assert!(queued.is_ok(), "blob {sent}: {queued:?}");
+    }
+    // A tenant that comes now finds no byte left, and is refused as
+    // overloaded until the workers take those blobs, which were let in
+    // before any tenant was seen.
+    let refusal = send(&mut tenants, &mut next, b"a", 1).unwrap_err();
+    assert_eq!(
+        (refusal.code, refusal.detail.as_str()),
+        (RefusalCode::Overloaded, "")
+    );
+    gate.open();
+    stored(&mut plain, 4);
+    for own in own {
+        assert!(matches!(own.wait_timeout(LONG), Ok(Ok(_))));
+    }
+
+    // From then on the blobs that name no tenant are one tenant, over every
+    // port, even one that has carried no tenant: they hold at most half of
+    // what the others leave, two blobs of the largest size of the four.
+    let own = hold_workers(&runtime, &gate, 4);
+    for sent in 0..2 {
+        let queued = send(&mut plain, &mut next, b"", LARGEST);
+        assert!(
+            queued.is_ok(),
+            "blob {sent} once a tenant was seen: {queued:?}"
+        );
+    }
+    let refusal = send(&mut plain, &mut next, b"", LARGEST).unwrap_err();
+    assert_eq!(
+        (refusal.code, refusal.detail.as_str()),
+        (RefusalCode::Overloaded, NO_TENANT_BYTES_EVERYWHERE)
+    );
+    assert_eq!((plain.share_refused(), plain.tenant_refused()), (0, 1));
+    // Tenant a finds half of what they leave: (4,096 - 2,048) / 2 bytes, a
+    // blob of the largest size.
+    let a = send(&mut tenants, &mut next, b"a", LARGEST);
+    assert!(a.is_ok(), "tenant a was refused: {a:?}");
+    gate.open();
+    stored(&mut plain, 2);
+    stored(&mut tenants, 1);
+    for own in own {
+        assert!(matches!(own.wait_timeout(LONG), Ok(Ok(_))));
+    }
+    drop((plain, tenants));
     runtime.shutdown();
 }
