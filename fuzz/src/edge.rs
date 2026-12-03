@@ -593,10 +593,15 @@ impl Connection for Watch<'_> {
 }
 
 /// The bytes the client has yet to send on a stream: queued at the back,
-/// written from the front, as much at a time as the stream takes.
+/// written from the front, as much at a time as the stream takes. What was
+/// written is dropped from the front only once it is at least as long as
+/// what is left, so that each byte is moved once at most after it is
+/// queued, however few bytes each write takes.
 #[derive(Debug, Default)]
 struct Unsent {
     bytes: Vec<u8>,
+    /// Where the bytes not yet written start in `bytes`.
+    from: usize,
     /// The bytes queued so far.
     queued: u64,
     /// The bytes moved within `bytes` to make room or to drop what was
@@ -613,22 +618,33 @@ impl Unsent {
 
     /// What is still to be written, in order.
     fn front(&self) -> &[u8] {
-        &self.bytes
+        &self.bytes[self.from..]
     }
 
     /// Drops the first `n` bytes of [`Unsent::front`], which were written.
+    /// The bytes left are moved to the front only when fewer of them are
+    /// left than were written since they were last moved, so that each
+    /// written byte pays for one moved byte at most.
     fn take(&mut self, n: usize) {
-        self.moved += (self.bytes.len() - n) as u64;
-        self.bytes.drain(..n);
+        self.from += n;
+        let left = self.bytes.len() - self.from;
+        if left == 0 {
+            self.clear();
+        } else if self.from >= left {
+            self.moved += left as u64;
+            self.bytes.drain(..self.from);
+            self.from = 0;
+        }
     }
 
     /// Drops everything still to be written.
     fn clear(&mut self) {
         self.bytes.clear();
+        self.from = 0;
     }
 
     fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.from == self.bytes.len()
     }
 }
 
