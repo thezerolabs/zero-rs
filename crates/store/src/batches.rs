@@ -1522,6 +1522,72 @@ mod tests {
     }
 
     #[test]
+    fn a_start_loses_no_damaged_last_batch_to_one_write_of_its_own_that_the_disk_lies_about() {
+        let lies = [
+            ("lost", ((1, 1), (0, 1))),
+            ("misdirected", ((0, 1), (1, 1))),
+        ];
+        // How often a lie left the last batch's file with the mark the copy
+        // writes first in place of its persist record.
+        let mut marked = [0u32; 2];
+        for (l, (how, lie)) in lies.into_iter().enumerate() {
+            // A first start of the log, and a start after another; with a
+            // first batch as long as the last, or longer.
+            for again in [false, true] {
+                for longer in [false, true] {
+                    for seed in 0..8 {
+                        let fresh = || {
+                            let disk = formatted(1360 + seed);
+                            let (mut store, _, _) = boot(&disk);
+                            let first: &[u8] = if longer { &[7u8; 3000] } else { &[7u8; 900] };
+                            let mut frames = append(&mut store, 1, first);
+                            for at in 2..=3 {
+                                let parent = check_batch(&frames[frames.len() - 1]).unwrap().hash();
+                                let (f, _) = frame(at, parent, &[7u8; 900]);
+                                let op = DiskOp::Append {
+                                    first: at,
+                                    frame: f.clone(),
+                                };
+                                assert_eq!(store.run(op), DiskDone::Done);
+                                frames.push(f);
+                            }
+                            drop(store);
+                            // The last batch's record is whole, and its
+                            // frame damaged past its header.
+                            let at = BATCH_AT + BATCH_HEADER as u64 + 100;
+                            assert!(disk.corrupt(LOG, &batch_file(3), at, 0x10));
+                            if again {
+                                drop(boot(&disk));
+                            }
+                            disk
+                        };
+                        let (syncs, ..) = lied_to(&fresh(), 3, lie, u64::MAX);
+                        assert!(syncs > 0);
+                        for k in 0..syncs {
+                            let told = format!(
+                                "{how}, again {again}, longer {longer}, seed {seed}, sync {k}"
+                            );
+                            let disk = fresh();
+                            let (_, found, stats, _) = lied_to(&disk, 3, lie, k);
+                            assert_eq!(firsts(&found), [1, 2, 3], "{told}");
+                            assert!(found.batches[..2].iter().all(|b| b.intact), "{told}");
+                            assert!(!found.batches[2].intact, "{told}");
+                            assert_eq!(stats.dropped, 0, "{told}");
+                            let bytes = disk.read_file(LOG, &batch_file(3)).unwrap_or_default();
+                            let head = bytes.get(..SECTOR);
+                            marked[l] += u32::from(head == Some(&SPARE_MARK[..]));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            marked[0] > 0,
+            "no lost write left the mark in the last batch's file: {marked:?}"
+        );
+    }
+
+    #[test]
     fn a_cut_left_in_doubt_is_settled_by_the_next_start_even_when_the_last_batch_kept_lost_its_header()
      {
         let mut doubted = 0;
