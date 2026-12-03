@@ -101,20 +101,39 @@ fn asks_for(g: &mut Group, i: usize, first: u64) -> bool {
     false
 }
 
-/// The head of every log replica `i` offered as whole in a view change, of
-/// the messages kept. A log offered as not whole is never chosen, and its
-/// head is only where it ends at least.
-fn offered(g: &Group, i: usize) -> Vec<u64> {
+/// Every log replica `i` offered in a view change, of the messages kept:
+/// its head, and whether it said the log is whole.
+fn offers(g: &Group, i: usize) -> Vec<(u64, bool)> {
     g.sent
         .iter()
         .filter(|(from, ..)| *from as usize == i)
         .filter_map(|(_, _, m, _)| match m.body {
-            Body::DoViewChange {
-                head, whole: true, ..
-            } => Some(head),
+            Body::DoViewChange { head, whole, .. } => Some((head, whole)),
             _ => None,
         })
         .collect()
+}
+
+/// The head of every log replica `i` offered as whole in a view change, of
+/// the messages kept. A log offered as not whole is never chosen, and its
+/// head is only where it ends at least.
+fn offered(g: &Group, i: usize) -> Vec<u64> {
+    offers(g, i)
+        .into_iter()
+        .filter_map(|(head, whole)| whole.then_some(head))
+        .collect()
+}
+
+/// No log replica `i` offered, of the messages kept, ends before the batch
+/// from `first` to `last` that it acknowledged: one offered as whole
+/// reaches `last`, and one offered as not whole reaches `first` at least.
+fn no_offer_ends_before(g: &Group, i: usize, first: u64, last: Lsn) {
+    for (head, whole) in offers(g, i) {
+        assert!(
+            head >= first && (!whole || head >= last.0),
+            "replica {i} offered a log that ends before the batch: {head}, whole {whole}"
+        );
+    }
 }
 
 /// Whether every primary there is holds the batch that ends at `last` with
@@ -264,6 +283,7 @@ fn no_view_starts_from_a_log_that_ends_before_a_committed_batch_a_backup_cannot_
         heads.iter().all(|&head| head >= last.0),
         "the backup offered a log that ends before the batch: {heads:?}"
     );
+    no_offer_ends_before(&g, y, first, last);
     g.recording = false;
     // The only whole copy of the batch comes back.
     g.start(p);
@@ -284,6 +304,7 @@ fn no_view_starts_from_a_log_that_ends_before_a_committed_batch_a_backup_cannot_
         heads.iter().all(|&head| head >= last.0),
         "the backup offered a log that ends before the batch: {heads:?}"
     );
+    no_offer_ends_before(&g, y, first, last);
 }
 
 #[test]
@@ -336,6 +357,7 @@ fn a_new_primary_that_cannot_read_a_batch_of_the_log_it_chose_offers_no_log_that
         heads.iter().all(|&head| head >= last.0),
         "it offered a log that ends before the batch: {heads:?}"
     );
+    no_offer_ends_before(&g, y, first, last);
     g.recording = false;
     g.start(p);
     settles_with_the_batch(&mut g, last, hash);
@@ -350,6 +372,7 @@ fn a_new_primary_that_cannot_read_a_batch_of_the_log_it_chose_offers_no_log_that
         heads.iter().all(|&head| head >= last.0),
         "it offered a log that ends before the batch: {heads:?}"
     );
+    no_offer_ends_before(&g, y, first, last);
 }
 
 #[test]
