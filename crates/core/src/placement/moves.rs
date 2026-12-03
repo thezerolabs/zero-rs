@@ -119,8 +119,9 @@ pub enum Step {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Stop {
-    /// `from`, of the move's stint, is not a member, and the move did not
-    /// commit.
+    /// `from`, of the move's stint, is not a member: the move did not commit,
+    /// or it did and `from` has been added back since under another stint,
+    /// so that nothing is to be forgotten.
     FromNotMember,
     /// The target is already a member.
     ToMember,
@@ -238,7 +239,9 @@ impl MoveStep {
 
     /// Where `from` stands: still a member of its stint, or gone with the
     /// move committed (the target a member of the move's stint, or of one
-    /// not yet known), or gone some other way.
+    /// not yet known), or gone some other way. Committed holds though `from`
+    /// is a member again under another stint; [`MoveStep::next`] stops
+    /// there and [`MoveStep::cancel`] says the move is committed.
     fn ends(&self, s: &MemberState) -> Ends {
         if s.members.contains(&(self.from, self.from_stint)) {
             return Ends::Open;
@@ -252,6 +255,11 @@ impl MoveStep {
     /// The next step, from what the members show now.
     pub fn next(&self, s: &MemberState) -> Step {
         match self.ends(s) {
+            // Committed, and `from` added back since under another stint, as
+            // two tools at once can do: nothing of its is to be forgotten.
+            Ends::Committed if s.members.iter().any(|m| m.0 == self.from) => {
+                return Step::Stop(Stop::FromNotMember);
+            }
             Ends::Committed => {
                 let durable = s
                     .members
