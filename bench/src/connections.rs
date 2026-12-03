@@ -1389,17 +1389,22 @@ fn ping_rounds(
     (took, failed, first)
 }
 
-/// Sends small requests on `client` one at a time until `until`, and
-/// returns how long each answer took in nanoseconds, and what ended them
-/// early if anything did.
-fn busy_one(client: &mut Client, until: Instant, watch: &Watch) -> (Vec<u64>, Option<String>) {
+/// Sends small requests on `client` one at a time for `time` from when its
+/// thread first runs, and returns how long each answer took in
+/// nanoseconds, and what ended them early if anything did.
+fn busy_one(client: &mut Client, time: Duration, watch: &Watch) -> (Vec<u64>, Option<String>) {
     let mut took = Vec::new();
-    while Instant::now() < until && !watch.stopped() {
+    // The connection's clock starts when its thread first runs, and its
+    // first request goes out at that instant.
+    let mut now = Instant::now();
+    let until = now + time;
+    while now < until && !watch.stopped() {
         let sent = Instant::now();
         if let Err(e) = echo(client, Bytes::from_static(SMALL)) {
             return (took, Some(e.to_string()));
         }
         took.push(u64::try_from(sent.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        now = Instant::now();
     }
     (took, None)
 }
@@ -1408,18 +1413,21 @@ fn busy_one(client: &mut Client, until: Instant, watch: &Watch) -> (Vec<u64>, Op
 /// `time`, each from a thread of its own, and prints how long the answers
 /// took and the server's processor time for a request. `what` says what the
 /// server holds beside them. Returns how many of them failed.
+///
+/// Each thread's clock starts when the thread first runs, and its first
+/// request goes out at that instant: a thread that a busy machine runs late
+/// still sends for `time`.
 fn busy(what: &str, busy: &mut [Held], time: Duration, pid: Option<u32>, watch: &Watch) -> usize {
     if busy.is_empty() {
         return 0;
     }
     let before = sample(&format!("before the busy ones, {what}"), pid);
-    let until = Instant::now() + time;
     let sent: Vec<(Vec<u64>, Option<String>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = busy
             .iter_mut()
             .map(|one| {
                 scope.spawn(move || match one.client.as_mut() {
-                    Some(client) => busy_one(client, until, watch),
+                    Some(client) => busy_one(client, time, watch),
                     None => (Vec::new(), Some(String::from("its client is gone"))),
                 })
             })

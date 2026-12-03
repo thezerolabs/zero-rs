@@ -296,8 +296,9 @@ impl Lines {
 }
 
 /// One caller of [`drive_loop`]: keeps `depth` commands on their way, and
-/// never less than one, until `deadline`, and then waits for the last of
-/// them, as a caller of `cluster` does.
+/// never less than one, for `duration` from when its thread first runs,
+/// and then waits for the last of them, as a caller of `cluster` does. Its
+/// first commands go out at that instant.
 ///
 /// A command is timed from just before it is made and queued to just after
 /// the caller takes its reply, and the replies are taken in the order in
@@ -311,8 +312,11 @@ fn caller(
     thread: usize,
     depth: usize,
     load: Load,
-    deadline: Instant,
+    duration: Duration,
 ) -> ClientShare {
+    let began = Instant::now();
+    let deadline = began + duration;
+    let mut first = Some(began);
     let mut latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
     let mut refused = BTreeMap::new();
@@ -322,7 +326,7 @@ fn caller(
     // Commands that were given up without an answer.
     let mut unanswered = 0u64;
     'run: loop {
-        if Instant::now() < deadline {
+        if first.take().unwrap_or_else(Instant::now) < deadline {
             while waiting.len() < depth.max(1) {
                 // The clock starts before the command is handed over, as
                 // it does for a caller in the primary's process.
@@ -387,6 +391,13 @@ fn caller(
 /// partition's next commands to the node the refusal names, or to the next
 /// node when it names none. Such a command, and one that was not answered,
 /// may have been carried out all the same.
+///
+/// As in a group loop, each caller's clock starts when its thread first
+/// runs, before it connects, and its first commands go out at that instant:
+/// a caller that a busy machine runs late still sends for `duration`, and a
+/// loop of any duration above zero sends at least `depth` commands from
+/// each caller, or ends it at a connection that cannot be made. The
+/// report's time runs from the call to the last answer.
 pub fn drive_loop(
     group: &RemoteGroup,
     threads: usize,
@@ -396,13 +407,12 @@ pub fn drive_loop(
 ) -> Report {
     let load = *load;
     let started = Instant::now();
-    let deadline = started + duration;
     let workers: Vec<_> = (0..threads.max(1))
         .map(|t| {
             let lines = Lines::new(group.nodes.clone(), depth);
             let routes = group.routes.clone();
             let partitions = group.partitions;
-            std::thread::spawn(move || caller(lines, &routes, partitions, t, depth, load, deadline))
+            std::thread::spawn(move || caller(lines, &routes, partitions, t, depth, load, duration))
         })
         .collect();
     let mut report = Report {
