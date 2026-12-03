@@ -797,14 +797,15 @@ mod tests {
         let rounds: u64 = 200_000;
         let none = Bytes::new();
         let job = store(b"", 1_000);
-        let rows: [(&str, bool, Step); 3] = [
+        let before: Step = |blobs, _, job| {
+            assert!(blobs.admit_within(1_000, blobs.may_wait));
+            blobs.release(job.waits());
+        };
+        let rows: [(&str, bool, Step); 4] = [
             (
                 "the steps every blob took before tenants were counted",
                 false,
-                |blobs, _, job| {
-                    assert!(blobs.admit_within(1_000, blobs.may_wait));
-                    blobs.release(job.waits());
-                },
+                before,
             ),
             (
                 "a port's blob on a server that carries no tenant, with no lock",
@@ -821,6 +822,13 @@ mod tests {
                     assert!(blobs.admit_from_port(none, 1_000, true).is_ok());
                     blobs.taken(job);
                 },
+            ),
+            // The first row again, last, to show how far two runs of the
+            // same steps differ.
+            (
+                "the steps every blob took before tenants were counted, again",
+                false,
+                before,
             ),
         ];
         for threads in [1, 8] {
