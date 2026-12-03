@@ -223,6 +223,10 @@ fn a_replica_whose_disk_put_a_batch_in_the_place_of_another_recovers_from_its_pe
         let (mut g, b, committed) = stopped_backup(n, 130 + u64::from(n), every_commit);
         // The batch at 6 was written to the place of the one at 5: the
         // store finds there a batch whose header says it starts at 6.
+        // Today's `BatchStore` reports such a header as lost, so with it
+        // this is a faulty batch without a header, repaired in place while
+        // the replica trusts its log; the store here reports the header,
+        // as another store may.
         let six = g.nodes[b].store.batches[&6].clone();
         g.nodes[b].store.batches.insert(5, six);
         g.try_start(b).expect("it starts");
@@ -255,6 +259,10 @@ fn a_replica_whose_log_holds_a_batch_that_does_not_chain_onto_the_one_before_rec
 fn a_replica_whose_batch_without_a_header_lies_just_before_a_misplaced_batch_cuts_its_log_before_both()
  {
     let (mut g, b, committed) = stopped_backup(3, 150, every_commit);
+    // The batch at 5 holds a header that names 6. Today's `BatchStore`
+    // reports such a header as lost, and the log is then whole, with two
+    // faulty batches repaired in place; the store here reports it, as
+    // another store may.
     g.nodes[b].store.damage_header(4);
     let six = g.nodes[b].store.batches[&6].clone();
     g.nodes[b].store.batches.insert(5, six);
@@ -326,6 +334,9 @@ fn a_replica_alone_whose_disk_lost_or_misplaced_a_write_does_not_start_and_names
                 batches.remove(&5);
             }
             1 => {
+                // Today's `BatchStore` reports a header that names another
+                // position as lost; the store here reports it, as another
+                // store may.
                 let six = batches[&6].clone();
                 batches.insert(5, six);
             }
