@@ -71,7 +71,7 @@ impl<A: App> Backend for EdgeBackend<A> {
                 let after = after.map(|at| at.lsn);
                 self.port.subscribe_for(conn, request, tenant, key, after)
             }
-            Kind::Unsubscribe => self.port.unsubscribe(conn, request, key),
+            Kind::Unsubscribe => self.port.unsubscribe_for(conn, request, tenant, key),
             Kind::WaitDurable | Kind::Boundaries => Err(codec_refusal(CodecError::unsupported())),
         }
     }
