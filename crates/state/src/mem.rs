@@ -21,7 +21,7 @@ const MAGIC: &[u8; 8] = b"ZRMEMST1";
 /// The log's room the store in memory needs: `max_batches` at least this
 /// many times `snapshot_every`, since the log is kept back to the checkpoint
 /// before the newest and the store has no merges.
-pub const LOG_ROOM_FACTOR: u64 = 1;
+pub const LOG_ROOM_FACTOR: u64 = 2;
 
 /// The device's write rate taken when none is stated, in bytes a second.
 pub const DEVICE_RATE_ASSUMED: u64 = 1_000_000_000;
