@@ -719,7 +719,7 @@ impl WireCarrier {
                 data,
             } => {
                 self.sent(request);
-                if self.refuse_id_in_use(request) {
+                if self.refuse_id_in_use(request, gateway) {
                     return;
                 }
                 let mut ask = Message::store_blob(request).with_credential(credential);
@@ -735,7 +735,7 @@ impl WireCarrier {
                 blob,
             } => {
                 self.sent(request);
-                if self.refuse_id_in_use(request) {
+                if self.refuse_id_in_use(request, gateway) {
                     return;
                 }
                 let mut ask = Message::load_blob(request).with_credential(credential);
@@ -813,8 +813,8 @@ impl WireCarrier {
     /// Refuses a `MESSAGE` or a `STORE_BLOB` of `len` bytes, over its limit
     /// of `max`, that was discarded as it arrived. `head` is the start of
     /// its body. If its request id cannot be read from that, the connection
-    /// ends as it did before such frames were refused alone. An unsubscribe
-    /// refused so ends its subscription.
+    /// ends as it did before such frames were refused alone. A refusal under
+    /// the id of a subscription ends it.
     fn on_oversize(
         &mut self,
         kind: u8,
@@ -845,7 +845,7 @@ impl WireCarrier {
         let refusal = Refusal::new(RefusalCode::TooLarge, detail);
         if unsubscribe {
             self.refuse_ending(request, refusal, gateway);
-        } else if !self.refuse_id_in_use(request) {
+        } else if !self.refuse_id_in_use(request, gateway) {
             self.refuse(request, refusal);
         }
     }
@@ -865,7 +865,7 @@ impl WireCarrier {
         let request = message.request;
         let kind = message.kind;
         let new_id = self.sent(request);
-        if kind != Kind::Unsubscribe && self.refuse_id_in_use(request) {
+        if kind != Kind::Unsubscribe && self.refuse_id_in_use(request, gateway) {
             return;
         }
         if kind == Kind::Subscribe && !new_id {
@@ -916,11 +916,13 @@ impl WireCarrier {
 
     /// Refuses a request, and ends the subscription under its id if the
     /// carrier counts one. A client takes any refusal under the id of a
-    /// subscription to end it (WIRE.md section 7.3), and the carrier refuses
-    /// so here only what may be its unsubscribe: one the gateway refused at
-    /// once, one too large to take, and a message it cannot read. The
-    /// subscription ends here and in the gateway, which tells the backend,
-    /// so that the client and the server agree that it has ended (DX11906).
+    /// subscription to end it (WIRE.md section 7.3), as the gateway does
+    /// with those it passes on (DX11004). The carrier makes them here: for
+    /// an unsubscribe the gateway refused at once or that is too large to
+    /// take, a message it cannot read, which may be the unsubscribe, and
+    /// any other request sent under the id. The subscription ends here and
+    /// in the gateway, which tells the backend, so that the client and the
+    /// server agree that it has ended (DX11906).
     fn refuse_ending(&mut self, request: RequestId, refusal: Refusal, gateway: &mut dyn Dispatch) {
         if self.subs.remove(&request).is_some() {
             gateway.drop_subscription(request);
@@ -932,8 +934,9 @@ impl WireCarrier {
     /// counts, and says whether it did. Until a subscription has ended its
     /// id names it: what the gateway delivers under that id is taken to be
     /// about the subscription. Only its unsubscribe may be sent under it
-    /// (DX11001).
-    fn refuse_id_in_use(&mut self, request: RequestId) -> bool {
+    /// (DX11001). The refusal goes under that id, so it ends the
+    /// subscription (DX11906).
+    fn refuse_id_in_use(&mut self, request: RequestId, gateway: &mut dyn Dispatch) -> bool {
         if !self.subs.contains_key(&request) {
             return false;
         }
@@ -941,7 +944,7 @@ impl WireCarrier {
             RefusalCode::BadMessage,
             "this request id is already in use for a subscription",
         );
-        self.refuse(request, refusal);
+        self.refuse_ending(request, refusal, gateway);
         true
     }
 
