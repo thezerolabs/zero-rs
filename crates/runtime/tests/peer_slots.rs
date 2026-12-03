@@ -1,5 +1,5 @@
 //! The connections a node's plain links take from peers: how long one that
-//! has not yet said anything may hold a slot, and how long one that has.
+//! has not yet said its hello may hold a slot, and how long one that has.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -26,8 +26,15 @@ impl Collect {
     }
 }
 
+/// The version links speak unless told otherwise, as every node here does.
+const AT: u16 = zr_cluster::Versions::RELEASED.highest();
+
 impl Inbound for Collect {
-    fn deliver(&self, message: Bytes) {
+    fn deliver(&self, version: u16, message: Bytes) {
+        assert_eq!(
+            version, AT,
+            "links that agree nothing else speak the version a node speaks unless told otherwise"
+        );
         self.0.lock().unwrap().push(message);
     }
 }
@@ -36,15 +43,41 @@ impl Inbound for Collect {
 /// from the others.
 fn message(from: u16, view: u64) -> Bytes {
     let mut out = Vec::new();
-    zr_cluster::Message {
-        cluster_id: 7,
-        partition: 0,
-        from,
-        view,
-        body: zr_cluster::Body::StartViewChange,
-    }
-    .encode(&mut out);
+    zr_cluster::Message::new(7, 0, from, view, zr_cluster::Body::StartViewChange).encode(&mut out);
     Bytes::from(out)
+}
+
+/// The hello a node of cluster 0, as the links here are, sends first on
+/// each connection: a frame of the node, as bit 31 of its length says, of
+/// kind 1 and of the first version of that kind, with the CRC-32C of what
+/// follows it, then the cluster, the node `from`, and the lowest and
+/// highest versions of the peer protocol it speaks, here those a node
+/// speaks unless told otherwise.
+fn hello(from: u16) -> Vec<u8> {
+    let versions = zr_cluster::Versions::RELEASED;
+    let mut rest = 0u64.to_le_bytes().to_vec();
+    rest.extend_from_slice(&from.to_le_bytes());
+    rest.extend_from_slice(&versions.lowest().to_le_bytes());
+    rest.extend_from_slice(&versions.highest().to_le_bytes());
+    let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
+    let mut out = len.to_le_bytes().to_vec();
+    out.extend_from_slice(&[1, 1]);
+    out.extend_from_slice(&zr_base::crc32c(&rest).to_le_bytes());
+    out.extend_from_slice(&rest);
+    out
+}
+
+/// A connection to `links` that has said the hello of node `from`, and read
+/// the hello the node answers with: replica 1's, of the same cluster.
+#[track_caller]
+fn said_hello(links: &TcpLinks, from: u16) -> TcpStream {
+    let mut conn = TcpStream::connect(links.local_addr()).unwrap();
+    conn.write_all(&hello(from)).unwrap();
+    conn.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut answer = [0u8; 24];
+    conn.read_exact(&mut answer).unwrap();
+    assert_eq!(answer[..], hello(1)[..]);
+    conn
 }
 
 /// Messages as the links put them on the wire: each after its length.
@@ -111,7 +144,7 @@ fn until_heard(la: &TcpLinks, cb: &Collect) {
     while cb.count() == 0 {
         assert!(Instant::now() < deadline, "never heard");
         v += 1;
-        la.send(1, message(0, v));
+        la.send(1, AT, message(0, v));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -140,8 +173,8 @@ fn plain_connections_that_say_nothing_hold_the_inbound_slots_only_until_their_se
     let mut third = TcpStream::connect(lb.local_addr()).unwrap();
     wait_for(|| lb.stats().refused == 1);
     closed(&mut third);
-    // The node closes them when they have brought no whole message in two
-    // seconds, as it closes a TLS connection whose setup takes as long.
+    // The node closes them when they have brought no hello in two seconds,
+    // as it closes a TLS connection whose setup takes as long.
     for conn in &mut silent {
         closed(conn);
     }
@@ -161,12 +194,12 @@ fn plain_connections_that_say_nothing_hold_the_inbound_slots_only_until_their_se
 }
 
 #[test]
-fn a_plain_connection_that_stops_inside_its_first_message_is_closed_when_its_setup_times_out() {
+fn a_plain_connection_that_stops_inside_its_hello_is_closed_when_its_setup_times_out() {
     let (_la, _ca, lb, cb) = pair(LinkConfig::default());
     let began = Instant::now();
     let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
-    // The length of a message and the first half of it, then nothing.
-    let bytes = frame(&[message(0, 1)]);
+    // The length of a hello and the first half of it, then nothing.
+    let bytes = hello(0);
     conn.write_all(&bytes[..bytes.len() / 2]).unwrap();
     closed(&mut conn);
     let held = began.elapsed();
@@ -179,11 +212,11 @@ fn a_plain_connection_that_stops_inside_its_first_message_is_closed_when_its_set
 }
 
 #[test]
-fn a_plain_connection_closed_before_its_first_whole_message_is_counted_as_abandoned() {
+fn a_plain_connection_closed_before_its_whole_hello_is_counted_as_abandoned() {
     let (la, _ca, lb, cb) = pair(LinkConfig::default());
-    // The length of a message and the first half of it, then the peer
-    // closes the connection; and a connection closed before a byte.
-    let bytes = frame(&[message(0, 1)]);
+    // The length of a hello and the first half of it, then the peer closes
+    // the connection; and a connection closed before a byte.
+    let bytes = hello(0);
     for sent in [bytes.len() / 2, 0] {
         let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
         conn.write_all(&bytes[..sent]).unwrap();
@@ -195,7 +228,7 @@ fn a_plain_connection_closed_before_its_first_whole_message_is_counted_as_abando
     let stats = lb.stats();
     assert_eq!((stats.refused, stats.abandoned), (0, 2), "{stats:?}");
     assert_eq!(cb.count(), 0);
-    // A connection closed after its first whole message is not counted.
+    // A connection closed after its hello is not counted.
     until_heard(&la, &cb);
     la.stop();
     wait_for(|| lb.stats().inbound == 0);
@@ -204,9 +237,9 @@ fn a_plain_connection_closed_before_its_first_whole_message_is_counted_as_abando
 }
 
 #[test]
-fn a_plain_connection_that_has_brought_a_whole_message_may_then_be_quiet() {
+fn a_plain_connection_that_has_said_its_hello_may_then_be_quiet() {
     let (_la, _ca, lb, cb) = pair(LinkConfig::default());
-    let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
+    let mut conn = said_hello(&lb, 0);
     conn.write_all(&frame(&[message(0, 1)])).unwrap();
     wait_for(|| cb.count() == 1);
     // Longer than a setup may take: a link with nothing to send sends
@@ -218,7 +251,7 @@ fn a_plain_connection_that_has_brought_a_whole_message_may_then_be_quiet() {
 }
 
 #[test]
-fn a_plain_connection_proves_itself_by_a_first_message_that_names_a_replica_of_the_group() {
+fn a_plain_connection_proves_itself_by_a_hello_that_names_a_replica_of_the_group() {
     // The connections here come from the replicas' own address, so no slot
     // is kept for them: what is tested is the limit of their address alone.
     let cfg = LinkConfig {
@@ -227,15 +260,15 @@ fn a_plain_connection_proves_itself_by_a_first_message_that_names_a_replica_of_t
         ..LinkConfig::default()
     };
     let (_la, _ca, lb, cb) = pair(cfg);
-    // A connection whose first message names replica 0 has proved what it
-    // can over plain TCP, and no longer counts against its address...
-    let mut proven = TcpStream::connect(lb.local_addr()).unwrap();
+    // A connection whose hello names replica 0 has proved what it can over
+    // plain TCP, and no longer counts against its address...
+    let mut proven = said_hello(&lb, 0);
     proven.write_all(&frame(&[message(0, 1)])).unwrap();
     wait_for(|| cb.count() == 1);
-    // ...so another from there is taken. Its first message names no
-    // replica of the group of three: it is taken as any message is over
-    // plain links, but the connection stays unproven...
-    let mut unproven = TcpStream::connect(lb.local_addr()).unwrap();
+    // ...so another from there is taken. Its hello names no replica of the
+    // group of three: its messages are taken as any message is over plain
+    // links, but the connection stays unproven...
+    let mut unproven = said_hello(&lb, 5);
     unproven.write_all(&frame(&[message(5, 2)])).unwrap();
     wait_for(|| cb.count() == 2);
     // ...so one more from there is closed as it comes, and counted.
@@ -257,13 +290,14 @@ fn a_plain_connection_proves_itself_by_a_first_message_that_names_a_replica_of_t
 #[test]
 fn a_newer_plain_connection_from_a_replica_replaces_the_older() {
     let (_la, _ca, lb, cb) = pair(LinkConfig::default());
-    // A connection whose first message names replica 0, then nothing more,
-    // as a connection whose replica went away without a word would...
-    let mut older = TcpStream::connect(lb.local_addr()).unwrap();
+    // A connection whose hello names replica 0, and a message, then
+    // nothing more, as a connection whose replica went away without a word
+    // would...
+    let mut older = said_hello(&lb, 0);
     older.write_all(&frame(&[message(0, 1)])).unwrap();
     wait_for(|| cb.count() == 1);
     // ...and replica 0 dials anew while it is still open.
-    let mut newer = TcpStream::connect(lb.local_addr()).unwrap();
+    let mut newer = said_hello(&lb, 0);
     newer.write_all(&frame(&[message(0, 2)])).unwrap();
     wait_for(|| cb.count() == 2);
     // The older is closed and gives its slot back, and is not counted as

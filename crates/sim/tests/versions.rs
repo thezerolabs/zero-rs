@@ -27,6 +27,7 @@ fn started(seed: u64, replicas: u16) -> ClusterWorld {
     let mut cfg = ClusterConfig::new(seed, replicas);
     cfg.net = NetFaults::none();
     cfg.snapshot_every = u64::MAX;
+    cfg.versions = |_| versions(1, 1);
     let mut world = ClusterWorld::new(cfg);
     if let Err(v) = world.settle(SETTLE) {
         panic!(

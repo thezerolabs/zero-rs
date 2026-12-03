@@ -59,6 +59,6 @@ mod replicated;
 
 pub use config::{Config, MAX_REPLICAS, QueryMode};
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found};
-pub use message::{Body, DecodeError, Message};
+pub use message::{Body, DecodeError, Message, UnknownVersion, Versions};
 pub use replica::{BatchState, Counters, Output, Replica, Role};
 pub use replicated::{Bounded, Feed, OpenReader, ReadPoint, ReplicatedLog, replicated};

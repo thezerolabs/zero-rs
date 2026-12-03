@@ -1039,13 +1039,13 @@ fn frames_of_the_view_that_cannot_be_raised(seed: u64, replicas: u16) {
         for (to, &view) in views.iter().enumerate() {
             for from in (0..n).filter(|&from| from != to) {
                 for body in frames_about_views(round) {
-                    let message = Message {
-                        cluster_id: about.cluster_id,
-                        partition: about.partition,
-                        from: from as u16,
-                        view: u64::MAX,
+                    let message = Message::new(
+                        about.cluster_id,
+                        about.partition,
+                        from as u16,
+                        u64::MAX,
                         body,
-                    };
+                    );
                     world.hand(to, &message);
                     assert_eq!(
                         world.replica(to).map(|r| r.view()),
@@ -1113,13 +1113,7 @@ fn frames_from_outside_the_group(seed: u64, replicas: u16) {
         ] {
             let later = view.unwrap_or(0) + 1 + seed % 3;
             for body in frames_about_views(later) {
-                let message = Message {
-                    cluster_id: about.cluster_id,
-                    partition: about.partition,
-                    from,
-                    view: later,
-                    body,
-                };
+                let message = Message::new(about.cluster_id, about.partition, from, later, body);
                 world.hand(to, &message);
                 assert_eq!(
                     world.replica(to).map(|r| r.view()),

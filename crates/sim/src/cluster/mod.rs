@@ -38,7 +38,9 @@ use std::fmt;
 use bytes::Bytes;
 use zr_base::Rng;
 use zr_base::crc::{crc32c, crc32c_append};
-use zr_cluster::{Body, Config, Counters, DiskDone, DiskOp, Message, Output, Replica, Role};
+use zr_cluster::{
+    Body, Config, Counters, DiskDone, DiskOp, Message, Output, Replica, Role, Versions,
+};
 use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_store::batches::BatchReader;
@@ -104,9 +106,21 @@ pub struct ClusterConfig {
     /// batch's header in a run with faults takes both copies of the header,
     /// and often those of the batches after it too.
     pub runs_as_one: bool,
+    /// The versions of the peer protocol each replica speaks when the group
+    /// is made, by replica number; each must be within
+    /// [`Versions::KNOWN`]. Two replicas speak the highest version both
+    /// hold, and send each other nothing if they hold none, as a link whose
+    /// hello was refused. [`ClusterWorld::set_versions`] changes a
+    /// replica's at its next start.
+    pub versions: fn(u16) -> Versions,
 }
 
 fn as_is(_: &mut Config) {}
+
+/// What a node speaks unless told otherwise.
+fn released(_: u16) -> Versions {
+    Versions::RELEASED
+}
 
 /// Why a group that serves an application takes no raw write or read.
 fn not_raw() -> Refusal {
@@ -119,7 +133,9 @@ fn not_raw() -> Refusal {
 impl ClusterConfig {
     /// A group of `replicas` on the default network, disk and clocks, that
     /// saves snapshots every 16 to 100 records, as the seed draws, and
-    /// releases its logs behind them.
+    /// releases its logs behind them. Every replica speaks the versions of
+    /// the peer protocol a node speaks unless told otherwise
+    /// ([`Versions::RELEASED`]).
     pub fn new(seed: u64, replicas: u16) -> ClusterConfig {
         let mut rng = Rng::new(seed ^ 0x5a17_c0de_0f5e_ed00);
         ClusterConfig {
@@ -134,6 +150,7 @@ impl ClusterConfig {
             snapshot_pad: rng.below(1500) as usize,
             tune: as_is,
             runs_as_one: false,
+            versions: released,
         }
     }
 
@@ -422,6 +439,17 @@ pub struct ClusterReport {
     /// checked against what its sender's store had answered
     /// ([`ClusterRule::OwnWrite`]).
     pub acks: u64,
+    /// Messages not sent because their sender and their receiver spoke no
+    /// version of the peer protocol in common: a link between them would
+    /// have been refused at its hello.
+    pub versions_refused: u64,
+    /// Messages that arrived at a replica that no longer spoke the version
+    /// they were written at, since it had started again with other
+    /// versions, and were dropped: the link they came over was gone.
+    pub stale_versions: u64,
+    /// Messages sent, by the version of the peer protocol they were written
+    /// at.
+    pub sent_at: BTreeMap<u16, u64>,
     /// What the network did.
     pub net: NetStats,
     /// What the engines of a group that serves an application did, and
@@ -480,7 +508,13 @@ struct Node {
     /// The machine restarts, losing its cache, before the replica starts.
     crash_first: bool,
     stalled_until: Option<Nanos>,
-    inbox: VecDeque<(u16, Bytes)>,
+    /// The messages that wait for it while it is stalled: the sender, the
+    /// version they were written at and the bytes.
+    inbox: VecDeque<(u16, u16, Bytes)>,
+    /// The versions of the peer protocol it speaks.
+    versions: Versions,
+    /// The versions it speaks from its next start on, if they change then.
+    next_versions: Option<Versions>,
     /// The replica's clock read `.1` at time `.0`, and runs fast or slow
     /// from there by `drift_ppm` millionths.
     clock_base: (Nanos, i128),
@@ -565,7 +599,12 @@ impl ClusterWorld {
         let n = cfg.replicas as usize;
         let mut rng = Rng::new(cfg.seed);
         let nodes: Vec<Node> = (0..n)
-            .map(|_| {
+            .map(|i| {
+                let versions = (cfg.versions)(i as u16);
+                assert!(
+                    versions.within(Versions::KNOWN),
+                    "replica {i}: {versions} of the peer protocol, which this build does not all know"
+                );
                 let disk = SimDisk::new(rng.next_u64(), SimClock::new(0));
                 disk.set_faults(cfg.disk.clone());
                 ReplicaStore::format(&disk, SIM_CLUSTER, PARTITION)
@@ -578,6 +617,8 @@ impl ClusterWorld {
                     crash_first: false,
                     stalled_until: None,
                     inbox: VecDeque::new(),
+                    versions,
+                    next_versions: None,
                     clock_base: (0, i128::from(rng.below(cfg.max_offset + 1))),
                     drift_ppm: rng.range(0, 2 * drift as u64) as i64 - drift,
                     damaged: false,
@@ -850,8 +891,8 @@ impl ClusterWorld {
             match (net, disk) {
                 (Some(t), d) if d.is_none_or(|(dt, _)| t <= dt) => {
                     self.now = self.now.max(t);
-                    if let Some((from, to, bytes)) = self.net.take_due(t) {
-                        self.deliver(self.now, from, to, bytes);
+                    if let Some((from, to, version, bytes)) = self.net.take_due(t) {
+                        self.deliver(self.now, from, to, version, bytes);
                     }
                 }
                 (_, Some((t, i))) => {
@@ -863,24 +904,32 @@ impl ClusterWorld {
         }
     }
 
-    fn deliver(&mut self, t: Nanos, from: u16, to: u16, bytes: Bytes) {
+    fn deliver(&mut self, t: Nanos, from: u16, to: u16, version: u16, bytes: Bytes) {
         let i = to as usize;
         if self.nodes[i].replica.is_none() {
             return;
         }
         if self.nodes[i].stalled_until.is_some() {
             if self.nodes[i].inbox.len() < INBOX {
-                self.nodes[i].inbox.push_back((from, bytes));
+                self.nodes[i].inbox.push_back((from, version, bytes));
             }
             return;
         }
-        self.receive(i, t, from, &bytes);
+        self.receive(i, t, from, version, &bytes);
     }
 
-    fn receive(&mut self, i: usize, t: Nanos, from: u16, bytes: &Bytes) {
+    /// Replica `i` reads a message from `from`, written at `version` of the
+    /// peer protocol, at time `t`.
+    fn receive(&mut self, i: usize, t: Nanos, from: u16, version: u16, bytes: &Bytes) {
         self.mix((u64::from(from) << 32) | i as u64);
         self.mix(u64::from(crc32c(bytes)));
-        let message = match Message::decode(bytes) {
+        if !self.nodes[i].versions.contains(version) {
+            // It started again with other versions since the message was
+            // sent: the link the message came over closed with the process.
+            self.report.stale_versions += 1;
+            return;
+        }
+        let message = match Message::decode_at(version, bytes) {
             Ok(m) => m,
             Err(e) => {
                 self.history.broke(
@@ -1006,10 +1055,24 @@ impl ClusterWorld {
                             .and_then(|r| r.first_faulty());
                         self.history.held_to(i, *head, faulty.map(|l| l.0), false);
                     }
+                    // The two speak the highest version both hold, as the
+                    // hellos of a link between them settle it.
+                    let theirs = self.nodes[usize::from(to)].versions;
+                    let Some(version) = self.nodes[i].versions.shared(theirs) else {
+                        self.report.versions_refused += 1;
+                        continue;
+                    };
                     self.encoded.clear();
-                    message.encode(&mut self.encoded);
+                    if let Err(e) = message.encode_at(version, &mut self.encoded) {
+                        self.history.broke(
+                            ClusterRule::Anomaly,
+                            format!("replica {i} could not write a message to {to}: {e}"),
+                        );
+                        continue;
+                    }
+                    *self.report.sent_at.entry(version).or_default() += 1;
                     let bytes = Bytes::copy_from_slice(&self.encoded);
-                    self.net.send(t, i as u16, to, bytes);
+                    self.net.send(t, i as u16, to, version, bytes);
                 }
                 Output::Disk(op) => {
                     self.mix(0xd0 ^ ((i as u64) << 8));
@@ -1158,6 +1221,11 @@ impl ClusterWorld {
         self.take_down(i);
         let node = &mut self.nodes[i];
         node.restart_at = None;
+        // Every start passes here, those after a fault included: a process
+        // started again is the build it was upgraded to.
+        if let Some(versions) = node.next_versions.take() {
+            node.versions = versions;
+        }
         if node.crash_first {
             node.crash_first = false;
             node.disk.crash();
@@ -1324,19 +1392,51 @@ impl ClusterWorld {
         self.nodes[i].restart_at = Some(self.now + after);
     }
 
+    /// Has replica `i` speak `versions` of the peer protocol from its next
+    /// start on, however it comes about: as a node is upgraded, or taken
+    /// back, while it is down. A message on its way to it at a version it
+    /// no longer speaks is dropped when it arrives
+    /// ([`ClusterReport::stale_versions`]).
+    ///
+    /// # Panics
+    ///
+    /// If `versions` is not within [`Versions::KNOWN`].
+    pub fn set_versions(&mut self, i: usize, versions: Versions) {
+        assert!(
+            versions.within(Versions::KNOWN),
+            "replica {i}: {versions} of the peer protocol, which this build does not all know"
+        );
+        self.nodes[i].next_versions = Some(versions);
+        self.note(|| format!("replica {i}: speaks {versions} from its next start"));
+    }
+
+    /// The versions of the peer protocol replica `i` speaks.
+    pub fn versions(&self, i: usize) -> Versions {
+        self.nodes[i].versions
+    }
+
     /// Hands replica `to` a message now, as if the sender it names had
     /// sent it, whatever the links are: for frames that no replica of the
-    /// group would send.
+    /// group would send. It is written at the highest version `to` speaks.
     pub fn hand(&mut self, to: usize, message: &Message) {
+        let version = self.nodes[to].versions.highest();
         let mut bytes = Vec::new();
-        message.encode(&mut bytes);
+        message
+            .encode_at(version, &mut bytes)
+            .expect("a replica speaks only versions this build knows");
         self.note(|| {
             format!(
                 "replica {to}: handed {:?} of view {} as from {}",
                 message.body, message.view, message.from
             )
         });
-        self.deliver(self.now, message.from, to as u16, Bytes::from(bytes));
+        self.deliver(
+            self.now,
+            message.from,
+            to as u16,
+            version,
+            Bytes::from(bytes),
+        );
     }
 
     /// Damages chunks of snapshots on their way to a peer with chance
@@ -1369,11 +1469,11 @@ impl ClusterWorld {
         let inbox = std::mem::take(&mut self.nodes[i].inbox);
         self.note(|| format!("replica {i}: woke up with {} messages waiting", inbox.len()));
         let t = self.now;
-        for (from, bytes) in inbox {
+        for (from, version, bytes) in inbox {
             if self.nodes[i].replica.is_none() || self.nodes[i].stalled_until.is_some() {
                 break;
             }
-            self.receive(i, t, from, &bytes);
+            self.receive(i, t, from, version, &bytes);
         }
     }
 

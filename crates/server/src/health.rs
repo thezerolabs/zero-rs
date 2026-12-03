@@ -239,6 +239,9 @@ mod tests {
             sweep_error: None,
             blob_workers: Vec::new(),
             refused: Vec::new(),
+            unknown_messages: 0,
+            unreadable_messages: 0,
+            last_dropped: Vec::new(),
         }
     }
 

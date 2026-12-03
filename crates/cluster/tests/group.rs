@@ -216,13 +216,7 @@ fn a_primary_alone_with_a_damaged_batch_steps_down_so_that_the_group_goes_on() {
     assert_eq!(g.replica(p).view(), view + 1, "it raised its view alone");
     let peer = ((p + 1) % 3) as u16;
     g.call(p, |r, now, out| {
-        let asks = Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: peer,
-            view: again,
-            body: Body::StartViewChange,
-        };
+        let asks = Message::new(CLUSTER, 0, peer, again, Body::StartViewChange);
         r.receive(now, asks, out)
     });
     assert!(g.run_until(20_000, |g| g.replica(p).view() == again));

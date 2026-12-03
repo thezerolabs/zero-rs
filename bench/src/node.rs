@@ -253,18 +253,21 @@ impl NodeLinks {
                 format!("node {me}: could not listen for its peers at {at}: {e}"),
             )
         };
+        // The hello each connection opens with says the group's cluster.
+        let cfg = LinkConfig {
+            cluster_id: options.cluster_id,
+            ..LinkConfig::default()
+        };
         let kind = match &options.tls {
             None => Kind::Plain(Arc::new(
-                TcpLinks::bind(me, options.peers.clone(), LinkConfig::default())
-                    .map_err(no_port)?,
+                TcpLinks::bind(me, options.peers.clone(), cfg).map_err(no_port)?,
             )),
             Some(tls) => {
                 let names: Vec<&str> = tls.names.iter().map(String::as_str).collect();
                 let proof = PeerTls::from_pem_files(me, &names, &tls.ca, &tls.cert, &tls.key)
                     .map_err(|e| io::Error::other(format!("node {me}: {e}")))?;
                 Kind::Tls(Arc::new(
-                    TlsLinks::bind(options.peers.clone(), proof, LinkConfig::default())
-                        .map_err(no_port)?,
+                    TlsLinks::bind(options.peers.clone(), proof, cfg).map_err(no_port)?,
                 ))
             }
         };

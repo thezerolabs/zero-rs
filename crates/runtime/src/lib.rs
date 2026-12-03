@@ -91,7 +91,12 @@
 //!     "10.0.0.3:7071".parse()?,
 //! ];
 //! let me = 0; // 1 and 2 on the other machines.
-//! let links = TcpLinks::bind(me, peers, LinkConfig::default())?;
+//! // The hello each connection opens with says the group's identity.
+//! let cfg = LinkConfig {
+//!     cluster_id: 7,
+//!     ..LinkConfig::default()
+//! };
+//! let links = TcpLinks::bind(me, peers, cfg)?;
 //! let mut group = GroupConfig::new(7, me, 3);
 //! // On the first start of a new group only, and then on every node.
 //! group.new_group = true;
@@ -105,7 +110,7 @@
 //! ```
 //!
 //! Every node must have the same number of partitions and the same group
-//! identity, 7 here. A node restarted later is started the same way but
+//! identity, 7 here, in its links as in its group. A node restarted later is started the same way but
 //! without `new_group`, and catches up from the others. A node whose disk
 //! was lost is too: it learns the group's state from the others, and must
 //! never start a group afresh (D354). A group of one, for trying things
@@ -123,7 +128,7 @@
 //! ```text
 //! let names = ["node-0.ledger.internal", "node-1.ledger.internal", "node-2.ledger.internal"];
 //! let tls = PeerTls::from_pem_files(me, &names, "ca.pem", "node.pem", "node-key.pem")?;
-//! let links = TlsLinks::bind(peers, tls, LinkConfig::default())?;
+//! let links = TlsLinks::bind(peers, tls, cfg)?;
 //! ```
 //!
 //! [`TcpLinks`] as made in the example are plain TCP, neither encrypted
@@ -164,9 +169,12 @@ pub use config::{LATENCY_CALL_SPIN, Profile, RuntimeConfig};
 pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
 pub use error::RuntimeError;
 pub use group::GroupConfig;
-pub use links::{Inbound, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks};
+pub use links::{
+    Inbound, LinkConfig, LinkRefusal, LinkSecurity, LinkStats, LinkStream, PeerLinks, Refusal,
+    TcpLinks,
+};
 pub use runtime::{Builder, Handle, Health, Runtime, View};
-pub use shared::Sleeps;
+pub use shared::{DroppedMessage, Sleeps};
 pub use slot::Call;
 pub use stats::{
     DiskCall, DiskCalls, DiskStats, DiskStep, GroupStats, HandOffs, PartitionStats, Times,

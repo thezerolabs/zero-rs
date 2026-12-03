@@ -127,7 +127,10 @@ impl LocalGroup {
                 me,
                 listener,
                 peers.clone(),
-                LinkConfig::default(),
+                LinkConfig {
+                    cluster_id: CLUSTER_ID,
+                    ..LinkConfig::default()
+                },
             )?);
             let mut cfg = GroupConfig::new(CLUSTER_ID, me, REPLICAS as u16);
             cfg.new_group = true;
