@@ -103,7 +103,40 @@ pub enum Target<'a> {
 #[derive(Clone, Debug, Default)]
 struct Known {
     route: Option<Route>,
-    last_failed: Option<NodeId>,
+    /// The members of the route tried since the set last cleared, by place
+    /// in its list: each failed, or refused and does not lead.
+    tried: u16,
+    /// The lap of the seeds the set was made in; a set of an older lap is
+    /// empty.
+    lap: u64,
+}
+
+impl Known {
+    /// The tried set, as of lap `lap`.
+    fn tried(&self, lap: u64) -> u16 {
+        if self.lap == lap { self.tried } else { 0 }
+    }
+
+    /// Whether `node`, a member of the route, has been tried.
+    fn is_tried(&self, lap: u64, node: NodeId) -> bool {
+        self.place(node)
+            .is_some_and(|i| self.tried(lap) & (1 << i) != 0)
+    }
+
+    /// Marks `node` tried, if it is a member of the route.
+    fn mark(&mut self, lap: u64, node: NodeId) {
+        if self.lap != lap {
+            self.tried = 0;
+            self.lap = lap;
+        }
+        if let Some(i) = self.place(node) {
+            self.tried |= 1 << i;
+        }
+    }
+
+    fn place(&self, node: NodeId) -> Option<usize> {
+        self.route.as_ref()?.members.iter().position(|&m| m == node)
+    }
 }
 
 /// A client's routes to a fleet's partitions.
@@ -115,11 +148,21 @@ struct Known {
 /// has not failed, and an own entry replaces a failed relayed route
 /// whatever its rank, so a wrong table entry, however high, costs a client
 /// one failure and no more.
+///
+/// Each route keeps the members tried since an answer: those that failed,
+/// and those that refused and do not lead. A request goes to each member at
+/// most once before it goes to the address that last answered and then to
+/// the seeds, in turn. The set clears on an answer, on an entry that ranks
+/// higher or names other members, and after each full round of the seeds,
+/// so that members that have come back are tried again; a client with no
+/// seeds and no answered address starts again once every member is tried.
 #[derive(Clone, Debug)]
 pub struct Routes {
     partitions: u32,
     seeds: Vec<String>,
     seed: usize,
+    /// Full rounds of the seeds so far.
+    lap: u64,
     known: BTreeMap<u32, Known>,
     book: BTreeMap<NodeId, String>,
     answered: Option<String>,
@@ -133,6 +176,7 @@ impl Routes {
             partitions,
             seeds,
             seed: 0,
+            lap: 0,
             known: BTreeMap::new(),
             book: BTreeMap::new(),
             answered: None,
@@ -168,13 +212,25 @@ impl Routes {
             return;
         }
         let known = self.known.entry(p).or_default();
+        let rank = (entry.count(), entry.epoch(), entry.view());
         let replace = match &known.route {
             None => true,
             Some(r) if own && !r.own && r.failed => true,
             Some(r) if !own && r.own && !r.failed => false,
-            Some(r) => (entry.count(), entry.epoch(), entry.view()) >= r.rank(),
+            Some(r) => rank >= r.rank(),
         };
         if replace {
+            let newer = known.route.as_ref().is_none_or(|r| {
+                rank > r.rank()
+                    || !r
+                        .members
+                        .iter()
+                        .copied()
+                        .eq(entry.members().iter().map(|m| m.node()))
+            });
+            if newer {
+                known.tried = 0;
+            }
             known.route = Some(Route::from_entry(entry, own));
         }
         for m in entry.members() {
@@ -188,42 +244,57 @@ impl Routes {
         }
     }
 
-    /// Takes a refusal of a request for `p` by `from`, with the entry it
-    /// named (`own` if `from` is a member and named its own). Returns the
-    /// node to try next, if the entry names a leader other than `from`.
+    /// Takes a refusal of a request for `p` sent to `from` at `addr`, with
+    /// the entry it named (`own` if `from` is a member and named its own).
+    /// Returns the node to try next: the entry's leader, if it is not `from`
+    /// and has not been tried.
     ///
-    /// A route that names `from`, refused by it as no member, has failed:
-    /// before the entry is learned, and after, if the entry is the same
-    /// wrong one, so that the next own answer replaces it. A route whose
-    /// leader refused is left with no leader: `from` does not lead at that
-    /// rank.
+    /// `from`, if the route names it as a member, is tried. A route that
+    /// names `from`, refused by it as no member, has failed: before the
+    /// entry is learned, and after, if the entry is the same wrong one, so
+    /// that the next own answer replaces it. A route whose leader refused is
+    /// left with no leader: `from` does not lead at that rank. A refusal
+    /// that gives no node to try, at the address that last answered or at
+    /// the seed that [`Routes::target`] would choose again, moves past it as
+    /// a failure there does.
     pub fn refused(
         &mut self,
         p: u32,
         from: NodeId,
-        _addr: &str,
+        addr: &str,
         entry: Option<&Entry>,
         own: bool,
     ) -> Option<NodeId> {
         if p >= self.partitions {
             return None;
         }
-        let known = self.known.entry(p).or_default();
-        known.last_failed = Some(from);
-        Self::refused_by(&mut known.route, from, own);
+        let lap = self.lap;
+        Self::refused_by(self.known.entry(p).or_default(), lap, from, own);
         if let Some(e) = entry {
             self.learn(e, own);
-            let known = self.known.entry(p).or_default();
-            Self::refused_by(&mut known.route, from, own);
+            Self::refused_by(self.known.entry(p).or_default(), lap, from, own);
         }
-        entry.and_then(Entry::leader).filter(|&l| l != from)
+        let known = &self.known[&p];
+        let hop = entry
+            .and_then(Entry::leader)
+            .filter(|&l| l != from && !known.is_tried(lap, l));
+        if hop.is_none() {
+            let again =
+                matches!(self.target(p), Target::Answered(a) | Target::Seed(a) if a == addr);
+            if again {
+                self.move_past(addr);
+            }
+            self.restart_if_alone(p);
+        }
+        hop
     }
 
-    /// Marks what a refusal by `from` shows of `route`: failed if `from`
-    /// refused as no member and the route names it; no leader if it named
-    /// `from` as leader.
-    fn refused_by(route: &mut Option<Route>, from: NodeId, own: bool) {
-        if let Some(r) = route {
+    /// Marks what a refusal by `from` shows: `from` tried if the route names
+    /// it as a member; the route failed if `from` refused as no member and
+    /// the route names it; no leader if it named `from` as leader.
+    fn refused_by(known: &mut Known, lap: u64, from: NodeId, own: bool) {
+        known.mark(lap, from);
+        if let Some(r) = &mut known.route {
             if !own && r.names(from) {
                 r.failed = true;
             }
@@ -233,20 +304,26 @@ impl Routes {
         }
     }
 
-    /// Takes a failure to reach a node for `p`: `node` if the request went to
-    /// one the route names, none if it went to the address that last
-    /// answered or to a seed. With none, the last answered address is
-    /// forgotten if there is one, as [`Routes::target`] tries it before the
-    /// seeds; else the next seed is taken.
-    pub fn failed(&mut self, p: u32, node: Option<NodeId>, _addr: &str) {
+    /// Takes a failure to reach `addr` for `p`: `node` if the request went
+    /// to one the route names, none if it went to the address that last
+    /// answered or to a seed.
+    ///
+    /// With a node, it is tried, and the route's leader stale if it is that
+    /// node. With none, the address is moved past: the last answered address
+    /// is forgotten if it is `addr`, else the next seed is taken if `addr` is
+    /// the seed in turn. A failure at an address that is neither, or that is
+    /// no longer `node`'s, is old and changes nothing.
+    pub fn failed(&mut self, p: u32, node: Option<NodeId>, addr: &str) {
         let Some(node) = node else {
-            if self.answered.take().is_none() && !self.seeds.is_empty() {
-                self.seed = (self.seed + 1) % self.seeds.len();
-            }
+            self.move_past(addr);
             return;
         };
+        if self.address(node).is_some_and(|a| a != addr) {
+            return;
+        }
+        let lap = self.lap;
         if let Some(known) = self.known.get_mut(&p) {
-            known.last_failed = Some(node);
+            known.mark(lap, node);
             if let Some(r) = &mut known.route {
                 if r.leader == Some(node) {
                     r.stale = true;
@@ -256,52 +333,48 @@ impl Routes {
                 }
             }
         }
+        self.restart_if_alone(p);
     }
 
     /// Takes an answer for `p` from the address `addr`: from `node`, the
-    /// leader, if the reply carried a position.
+    /// leader, if the reply carried a position. The route's tried set
+    /// clears.
     pub fn answered(&mut self, p: u32, node: Option<NodeId>, addr: &str) {
         self.answered = Some(addr.to_owned());
+        if let Some(known) = self.known.get_mut(&p) {
+            known.tried = 0;
+        }
         let Some(node) = node else {
             return;
         };
         self.book.insert(node, addr.to_owned());
-        if let Some(known) = self.known.get_mut(&p) {
-            if known.last_failed == Some(node) {
-                known.last_failed = None;
-            }
-            if let Some(r) = &mut known.route {
-                r.leader = Some(node);
-                r.stale = false;
-            }
+        if let Some(r) = self.known.get_mut(&p).and_then(|k| k.route.as_mut()) {
+            r.leader = Some(node);
+            r.stale = false;
         }
     }
 
     /// Where the next request for `p` goes: the route's leader if it has an
-    /// address and is not stale; else a member of the route with an address,
-    /// starting after the last that failed; else the address that last
-    /// answered anything; else the seeds in turn.
+    /// address, is not stale and has not been tried; else the first member
+    /// of the route, in its order, with an address and not tried; else the
+    /// address that last answered anything; else the seed in turn.
     pub fn target(&self, p: u32) -> Target<'_> {
         if let Some(known) = self.known.get(&p)
             && let Some(r) = &known.route
         {
+            let tried = known.tried(self.lap);
+            let fresh = |i: usize| tried & (1 << i) == 0;
             if let Some(l) = r.leader
                 && !r.stale
+                && known.place(l).is_none_or(fresh)
                 && let Some(a) = self.address(l)
             {
                 return Target::Leader(l, a);
             }
-            let n = r.members.len();
-            let after = known
-                .last_failed
-                .and_then(|f| r.members.iter().position(|&m| m == f))
-                .map_or(0, |i| i + 1);
-            for j in 0..n {
-                let m = r.members[(after + j) % n];
-                if Some(m) == known.last_failed {
-                    continue;
-                }
-                if let Some(a) = self.address(m) {
+            for (i, &m) in r.members.iter().enumerate() {
+                if fresh(i)
+                    && let Some(a) = self.address(m)
+                {
                     return Target::Member(m, a);
                 }
             }
@@ -312,6 +385,36 @@ impl Routes {
         match self.seeds.get(self.seed) {
             Some(a) => Target::Seed(a),
             None => Target::Nowhere,
+        }
+    }
+
+    /// Moves past `addr` as a fallback: forgets it if it last answered, else
+    /// takes the next seed if it is the seed in turn. A full round of the
+    /// seeds, or forgetting the answered address when there are no seeds,
+    /// ends a lap.
+    fn move_past(&mut self, addr: &str) {
+        if self.answered.as_deref() == Some(addr) {
+            self.answered = None;
+            if self.seeds.is_empty() {
+                self.lap += 1;
+            }
+        } else if self.seeds.get(self.seed).is_some_and(|s| s == addr) {
+            self.seed = (self.seed + 1) % self.seeds.len();
+            if self.seed == 0 {
+                self.lap += 1;
+            }
+        }
+    }
+
+    /// With no answered address and no seeds to fall back on, a route whose
+    /// every member has been tried starts again.
+    fn restart_if_alone(&mut self, p: u32) {
+        if self.answered.is_none()
+            && self.seeds.is_empty()
+            && matches!(self.target(p), Target::Nowhere)
+            && let Some(known) = self.known.get_mut(&p)
+        {
+            known.tried = 0;
         }
     }
 }
