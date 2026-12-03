@@ -435,6 +435,13 @@ impl DiskViewStore {
     /// of its own that no commit brings. Nothing that can be read changes,
     /// and no record is written to the journal.
     ///
+    /// A step also writes and syncs the header of the journal's next
+    /// segment, made ahead once the current one is half full, which a
+    /// commit never does while a step comes first. An owner that steps at
+    /// least once while each segment fills its second half keeps every
+    /// commit to one write and one sync; without a step, the commit that
+    /// goes on to a new segment writes and syncs its header first.
+    ///
     /// A failed write or sync is returned and stops the store, as it does
     /// after a commit. Damage the store behind finds is recorded before
     /// the error is returned.
@@ -616,15 +623,17 @@ impl Front {
         self.journal.release(mark.seq)
     }
 
-    /// What a commit does once it is durable and applied: hands the table
-    /// on if it is full, has the store behind do its share of work, and
-    /// looks after the journal.
+    /// What a commit does once it is durable and applied, and what a step
+    /// does: hands the table on if it is full, has the store behind do its
+    /// share of work, and looks after the journal. A step (`stepping`)
+    /// also writes and syncs the header of the segment made ahead, which a
+    /// commit leaves to it.
     ///
     /// The store behind may have made the table it owes durable since the
     /// last look, in a wait or by work of its own between two calls: that
     /// table is let go of first. A table is never handed on while the one
     /// before it is owed, whatever the store behind says of itself.
-    fn maintain(&mut self) -> Result<(), BackError> {
+    fn maintain(&mut self, stepping: bool) -> Result<(), BackError> {
         self.settle()?;
         if self.may_hand_on() {
             self.hand_on()?;
@@ -632,7 +641,7 @@ impl Front {
         let owed = self.back.step(self.config.step_cap_bytes)?;
         self.owed_bytes = owed.bytes;
         self.settle()?;
-        self.journal.tend()?;
+        self.journal.tend(stepping)?;
         Ok(())
     }
 
@@ -642,7 +651,7 @@ impl Front {
         if self.failed {
             return Err(stopped("view"));
         }
-        let done = self.maintain();
+        let done = self.maintain(true);
         self.note_peaks();
         match done {
             Ok(()) => Ok(self.owed_bytes),
@@ -750,7 +759,7 @@ impl Front {
         // returns an error has changed nothing. Damage the store behind
         // finds at its work is recorded before this returns, and every
         // call after this one is refused by its name.
-        match self.maintain() {
+        match self.maintain(false) {
             Ok(()) => {}
             Err(BackError::Store(_)) => self.failed = true,
             Err(BackError::Damage(damage)) => {

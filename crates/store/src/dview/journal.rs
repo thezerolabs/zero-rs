@@ -157,6 +157,10 @@ enum Ahead {
     None,
     /// Its file is being made.
     Making(Box<dyn Pending>),
+    /// Its file is made and durable, and holds nothing yet: its header is
+    /// written by a step or an open, or by the commit that needs the
+    /// segment where none came first.
+    Made,
     /// Its file is made and its header is durable.
     Ready(Box<dyn File>),
 }
@@ -584,7 +588,7 @@ impl Journal {
         if pos > after && !walk.vouched {
             journal.restate(&reading.last)?;
         }
-        journal.tend()?;
+        journal.tend(true)?;
         Ok(journal)
     }
 
@@ -805,7 +809,7 @@ impl Journal {
             ))));
         }
         let file = loop {
-            if let Err(full) = self.advance(true).map_err(AppendError::Failed)? {
+            if let Err(full) = self.advance(true, true).map_err(AppendError::Failed)? {
                 // No room on the disk for the segment: nothing was written.
                 return Err(AppendError::Refused(StoreError::Io(full)));
             }
@@ -815,7 +819,7 @@ impl Journal {
                     making.wait(PREPARE_WAIT);
                     self.ahead = Ahead::Making(making);
                 }
-                Ahead::None => {}
+                Ahead::None | Ahead::Made => {}
             }
         };
         self.behind.push_back(self.current);
@@ -831,11 +835,12 @@ impl Journal {
     }
 
     /// Takes the making of the next segment one step on without waiting:
-    /// begins it if `begin` says so, and writes the segment's header once
-    /// its file is there. The inner error is a disk with no room for the
-    /// segment, after which nothing of it is left and it may be begun
-    /// again; any other failure is the outer one.
-    fn advance(&mut self, begin: bool) -> Result<io::Result<()>, StoreError> {
+    /// begins it if `begin` says so, and, if `finish` does, writes the
+    /// segment's header and syncs it once its file is there. The inner
+    /// error is a disk with no room for the segment, after which nothing
+    /// of it is left and it may be begun again; any other failure is the
+    /// outer one.
+    fn advance(&mut self, begin: bool, finish: bool) -> Result<io::Result<()>, StoreError> {
         let seq = self.current.seq + 1;
         match mem::replace(&mut self.ahead, Ahead::None) {
             Ahead::Ready(file) => self.ahead = Ahead::Ready(file),
@@ -851,29 +856,43 @@ impl Journal {
                 Some(Err(e)) if e.kind() == io::ErrorKind::StorageFull => return Ok(Err(e)),
                 Some(Err(e)) => return Err(e.into()),
                 Some(Ok(())) => {
-                    let mut file = self.dir.open(&segment_name(seq))?;
-                    write_header(
-                        &mut *file,
-                        self.layout,
-                        seq,
-                        (self.segment_bytes, self.epoch),
-                        &mut self.out,
-                    )?;
-                    self.ahead = Ahead::Ready(file);
+                    self.ahead = Ahead::Made;
+                    return self.advance(begin, finish);
                 }
             },
+            Ahead::Made => {
+                if !finish {
+                    self.ahead = Ahead::Made;
+                    return Ok(Ok(()));
+                }
+                let mut file = self.dir.open(&segment_name(seq))?;
+                write_header(
+                    &mut *file,
+                    self.layout,
+                    seq,
+                    (self.segment_bytes, self.epoch),
+                    &mut self.out,
+                )?;
+                self.ahead = Ahead::Ready(file);
+            }
         }
         Ok(Ok(()))
     }
 
     /// Looks after the segment made ahead: begins it once the current one
-    /// is half full, and finishes it when its file is there. Called after
-    /// a commit, it never waits.
-    pub(crate) fn tend(&mut self) -> Result<(), StoreError> {
+    /// is half full, and sees when its file is there. It never waits.
+    ///
+    /// With `finish` it also writes the header of a segment whose file is
+    /// there, and syncs it: a step or an open passes it, so that the commit
+    /// that goes on to the segment writes and syncs its own record alone.
+    /// After a commit it is not passed, and the commit writes nothing more
+    /// than its record. Only where no step came between the making of the
+    /// file and the commit that needs it does that commit write the header.
+    pub(crate) fn tend(&mut self, finish: bool) -> Result<(), StoreError> {
         let due = u64::from(self.current.tail) * 2 >= u64::from(self.segment_units);
         // A disk with no room is met again by the commit that needs the
         // segment, which is refused.
-        let _no_room = self.advance(due)?;
+        let _no_room = self.advance(due, finish)?;
         Ok(())
     }
 
@@ -1185,7 +1204,7 @@ mod tests {
                     return ran;
                 }
             }
-            if journal.tend().is_err() {
+            if journal.tend(true).is_err() {
                 return ran;
             }
         }
@@ -1256,7 +1275,7 @@ mod tests {
             let before = journal.written_bytes();
             assert_eq!(append(&mut journal, &bytes).expect("append"), seq);
             assert!(journal.written_bytes() - before >= write_units(bytes.len()) * UNIT);
-            journal.tend().expect("tend");
+            journal.tend(true).expect("tend");
         }
         let held = journal.bytes();
         assert!(
@@ -1320,7 +1339,7 @@ mod tests {
         // segment 2, and records 6 to 9 12 units of segment 3.
         for seq in 1..=9 {
             assert_eq!(append(&mut journal, &payload(seq)).expect("append"), seq);
-            journal.tend().expect("tend");
+            journal.tend(true).expect("tend");
         }
         assert_eq!(journal.bytes(), (12 + 19 + 12) * UNIT);
         drop(journal);
@@ -1376,10 +1395,10 @@ mod tests {
             let (mut journal, _) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
             for seq in 1..=4 {
                 assert_eq!(append(&mut journal, &payload(seq)).expect("append"), seq);
-                journal.tend().expect("tend");
+                journal.tend(true).expect("tend");
             }
             // Segment 2 is there, with its header, before the fault.
-            journal.tend().expect("tend");
+            journal.tend(true).expect("tend");
             let second = disk.read_file(FILES, &segment_name(2)).expect("segment 2");
             assert!(second[..UNIT as usize].iter().any(|byte| *byte != 0));
             // Record 5 goes to segment 2, and its write fails part of the
