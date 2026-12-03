@@ -693,12 +693,14 @@ mod tests {
 
     /// Through a window of one byte each byte the server reads takes a
     /// drive, so that the time of such a run follows its drives, not the
-    /// length of its input: the run allows itself time for each drive, and
-    /// a block of about 10,000 bytes read a byte at a time takes at least
-    /// as many.
+    /// length of its input: the run allows itself time for each drive, so
+    /// for one at least for each byte of the frames it sends, which are all
+    /// of the input but the eight bytes that set up the connection and hold
+    /// the frames as one piece.
     #[test]
     fn a_block_sent_through_a_window_of_one_byte_is_allowed_time_for_each_drive() {
         let data = long_send();
+        let frames = data.len() as u64 - 8;
         let allowed = work::allowed(&data, run);
         assert_eq!(
             allowed % TIME_PER_DRIVE,
@@ -707,10 +709,9 @@ mod tests {
         );
         let drives = allowed / TIME_PER_DRIVE;
         assert!(
-            drives >= 10_000,
-            "{} bytes of input sent a block of about 10,000 bytes through a window of one byte, \
-             and the run allowed itself time for {drives} drives",
-            data.len()
+            drives >= frames,
+            "{frames} bytes of frames sent through a window of one byte, and the run allowed \
+             itself time for {drives} drives"
         );
     }
 
