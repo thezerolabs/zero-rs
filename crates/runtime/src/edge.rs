@@ -207,7 +207,7 @@ use zr_base::{SmallBytes, mpsc};
 use zr_core::{App, BlobRef, IdemKey, Lsn, PartitionId, Refusal, RefusalCode};
 use zr_engine::Outcome;
 
-use crate::blob::{BlobJob, LoadTo, StoreTo};
+use crate::blob::{BlobJob, LoadTo, StoreTo, too_large};
 use crate::request::{Request, Token};
 use crate::shared::Shared;
 
@@ -1095,7 +1095,9 @@ impl<A: App> EdgePort<A> {
     /// Stores `data` as a blob for `tenant`, the tenant the gateway's
     /// checks gave the request. A store that keeps blobs apart by tenant
     /// names it in the tenant's space. Answered with
-    /// [`EdgeEvent::BlobStored`].
+    /// [`EdgeEvent::BlobStored`]. A blob larger than
+    /// [`RuntimeConfig::max_blob`](crate::RuntimeConfig::max_blob) is
+    /// refused as too large before any bound is looked at.
     pub fn store_blob_for(
         &mut self,
         conn: u64,
@@ -1103,6 +1105,7 @@ impl<A: App> EdgePort<A> {
         tenant: Bytes,
         data: Bytes,
     ) -> Result<(), Refusal> {
+        self.refuse_too_large(data.len() as u64)?;
         self.room()?;
         let counted = self.admit_blob(&tenant)?;
         let place = self.blob_place(&tenant, data.len())?;
@@ -1126,7 +1129,9 @@ impl<A: App> EdgePort<A> {
 
     /// Loads a blob for `tenant`. A store that keeps blobs apart by tenant
     /// answers another tenant's blob as it answers one that does not
-    /// exist. Answered with [`EdgeEvent::Blob`].
+    /// exist. Answered with [`EdgeEvent::Blob`]. A blob larger than
+    /// [`RuntimeConfig::max_blob`](crate::RuntimeConfig::max_blob) is
+    /// refused as too large before any bound is looked at.
     pub fn load_blob_for(
         &mut self,
         conn: u64,
@@ -1134,6 +1139,7 @@ impl<A: App> EdgePort<A> {
         tenant: Bytes,
         blob: BlobRef,
     ) -> Result<(), Refusal> {
+        self.refuse_too_large(blob.len)?;
         self.room()?;
         let counted = self.admit_blob(&tenant)?;
         let place = self.blob_place(&tenant, 0)?;
@@ -1147,6 +1153,17 @@ impl<A: App> EdgePort<A> {
         queued.map_err(|(_, refusal)| refusal)?;
         self.blob_sent((conn, request), counted);
         Ok(())
+    }
+
+    /// Refuses a blob of `len` bytes, to store or to load, that is larger
+    /// than [`RuntimeConfig::max_blob`](crate::RuntimeConfig::max_blob), as
+    /// too large: before any bound is looked at, since it can never be
+    /// taken and must not be told to try again.
+    fn refuse_too_large(&self, len: u64) -> Result<(), Refusal> {
+        match &self.shared.blobs {
+            Some(blobs) if len > blobs.max_blob => Err(too_large()),
+            _ => Ok(()),
+        }
     }
 
     /// Refuses a blob job for `tenant` if the tenant has its most waiting,
@@ -1172,13 +1189,6 @@ impl<A: App> EdgePort<A> {
         let tenant = SmallBytes::from(tenant.clone());
         let retry = self.shared.cfg.engine.retry_after_ms;
         let ports = self.ports();
-        // A blob over the limit is weighed as nothing here, so that it is
-        // refused as too large ([`Shared::blob`]) and not as overloaded.
-        let bytes = if bytes as u64 > blobs.max_blob {
-            0
-        } else {
-            bytes
-        };
         self.places
             .admit_blob(&tenant, bytes, ports, retry, || blobs.tx.taken())
     }
