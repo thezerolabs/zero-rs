@@ -2723,8 +2723,9 @@ impl Replica {
     /// and this is never at or below the base (DX15130).
     fn floor_above(&self, base: u64) -> (u64, u64) {
         let from = self.log.index_after(base);
-        self.log.entries()[from..]
-            .iter()
+        self.log
+            .entries()
+            .range(from..)
             .take_while(|e| e.last <= self.commit)
             .find_map(|e| e.hash.map(|h| (e.last, h)))
             .unwrap_or((self.commit, self.log.hash_at(self.commit).unwrap_or(0)))
@@ -3358,8 +3359,10 @@ impl Replica {
         let from = first - 1;
         let from_hash = self.log.hash_at(from)?;
         let i = self.log.index_starting(first)?;
-        let (to, to_hash) = self.log.entries()[i..]
-            .iter()
+        let (to, to_hash) = self
+            .log
+            .entries()
+            .range(i..)
             .take_while(|e| e.header.is_none() && !e.intact && e.last <= self.commit)
             .find_map(|e| e.hash.map(|h| (e.last, h)))?;
         Some((from, from_hash, to, to_hash))
@@ -3475,8 +3478,9 @@ impl Replica {
         if e.header.is_some() || e.intact || (e.last == at && e.hash.is_some()) {
             return None;
         }
-        self.log.entries()[i..]
-            .iter()
+        self.log
+            .entries()
+            .range(i..)
             .take_while(|e| e.header.is_none() && !e.intact && e.last <= self.commit)
             .find_map(|e| e.hash.map(|h| (e.last, h)))
     }

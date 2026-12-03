@@ -1,6 +1,6 @@
 //! What a replica knows of its own log: one entry per batch.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use zr_wal::batch::BatchHeader;
 
@@ -35,11 +35,18 @@ pub(crate) struct Entry {
 /// has base 0, whose chain hash is 0. The chain hash at the base is not
 /// known only in a log found beside no superblock the replica trusts, whose
 /// first batch lost its header.
+///
+/// The batches are a ring, so that a release, which takes them from the
+/// front while the replica's thread waits, moves none of those that stay:
+/// it costs what goes, never what stays. The ring keeps its room once it
+/// has grown, as a release or a rebase leaves it; it grows only when the
+/// log is longer than it has ever been, so its room is what the log's
+/// longest held, as with a plain vector.
 #[derive(Clone, Debug)]
 pub(crate) struct Log {
     base: u64,
     base_hash: Option<u64>,
-    entries: Vec<Entry>,
+    entries: VecDeque<Entry>,
     faulty: BTreeSet<u64>,
     unknown: BTreeSet<u64>,
 }
@@ -64,7 +71,7 @@ impl Log {
         Log {
             base,
             base_hash: None,
-            entries: Vec::new(),
+            entries: VecDeque::new(),
             faulty: BTreeSet::new(),
             unknown: BTreeSet::new(),
         }
@@ -89,7 +96,9 @@ impl Log {
         self.entries.len()
     }
 
-    pub fn entries(&self) -> &[Entry] {
+    /// The batches, in order. A run of them from index `i` is
+    /// `entries().range(i..)`.
+    pub fn entries(&self) -> &VecDeque<Entry> {
         &self.entries
     }
 
@@ -105,7 +114,7 @@ impl Log {
 
     /// The last position: the base for an empty log.
     pub fn head(&self) -> u64 {
-        self.entries.last().map_or(self.base, |e| e.last)
+        self.entries.back().map_or(self.base, |e| e.last)
     }
 
     /// The index of the batch that holds position `pos`.
@@ -166,7 +175,7 @@ impl Log {
         if e.hash.is_none() {
             self.unknown.insert(e.first);
         }
-        self.entries.push(e);
+        self.entries.push_back(e);
     }
 
     /// Records the chain hash of batch `i`, and its header when given.
@@ -266,7 +275,7 @@ impl Log {
 
     /// Sets the last position of the last batch, whose end was unknown.
     pub fn set_last_end(&mut self, last: u64) {
-        if let Some(e) = self.entries.last_mut() {
+        if let Some(e) = self.entries.back_mut() {
             e.last = last;
         }
     }
@@ -281,9 +290,10 @@ impl Log {
         }
         let hash = self.hash_at(upto)?;
         let gone = self.index_after(upto);
+        // From the front of the ring: none of the batches that stay moves.
         self.entries.drain(..gone);
-        self.faulty = self.faulty.split_off(&(upto + 1));
-        self.unknown = self.unknown.split_off(&(upto + 1));
+        forget_to(&mut self.faulty, upto);
+        forget_to(&mut self.unknown, upto);
         self.base = upto;
         self.base_hash = Some(hash);
         Some(gone)
@@ -299,7 +309,13 @@ impl Log {
             return self.release_to(base).unwrap_or(0);
         }
         let gone = self.entries.len();
-        *self = Log::after(base, hash);
+        // Emptied in place, keeping the ring's room, so that the log that
+        // follows does not grow it again from nothing, copying as it grows.
+        self.entries.clear();
+        self.faulty.clear();
+        self.unknown.clear();
+        self.base = base;
+        self.base_hash = Some(hash);
         gone
     }
 
@@ -308,8 +324,8 @@ impl Log {
         let keep = self.index_after(after);
         let removed = self.entries.len() - keep;
         self.entries.truncate(keep);
-        let _ = self.faulty.split_off(&(after + 1));
-        let _ = self.unknown.split_off(&(after + 1));
+        forget_after(&mut self.faulty, after);
+        forget_after(&mut self.unknown, after);
         removed
     }
 
@@ -326,8 +342,28 @@ impl Log {
     }
 }
 
+/// Takes from `set` its members up to `upto`, from the front, one at a
+/// time: the cost is in the members that go, never in those that stay.
+/// (`split_off` would count the members of one of its two halves, and that
+/// half can be the one that stays.)
+fn forget_to(set: &mut BTreeSet<u64>, upto: u64) {
+    while set.first().is_some_and(|&first| first <= upto) {
+        set.pop_first();
+    }
+}
+
+/// Takes from `set` its members after `after`, from the back, one at a
+/// time, as [`forget_to`] does from the front.
+fn forget_after(set: &mut BTreeSet<u64>, after: u64) {
+    while set.last().is_some_and(|&last| last > after) {
+        set.pop_last();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use zr_base::Rng;
+
     use super::*;
 
     fn entry(first: u64, last: u64, hash: Option<u64>, intact: bool) -> Entry {
@@ -554,5 +590,495 @@ mod tests {
             size_of::<Entry>(),
             log.entries.capacity(),
         );
+    }
+
+    /// The log as it was kept before its batches became a ring: a plain
+    /// vector, drained from the front at a release. Its methods are the
+    /// ones the log had, unchanged, so that the ring can be checked
+    /// against them.
+    struct VecLog {
+        base: u64,
+        base_hash: Option<u64>,
+        entries: Vec<Entry>,
+        faulty: BTreeSet<u64>,
+        unknown: BTreeSet<u64>,
+    }
+
+    impl VecLog {
+        fn after(base: u64, hash: u64) -> VecLog {
+            VecLog {
+                base_hash: Some(hash),
+                ..VecLog::after_unknown(base)
+            }
+        }
+
+        fn after_unknown(base: u64) -> VecLog {
+            VecLog {
+                base,
+                base_hash: None,
+                entries: Vec::new(),
+                faulty: BTreeSet::new(),
+                unknown: BTreeSet::new(),
+            }
+        }
+
+        fn learn_base(&mut self, hash: u64) {
+            self.base_hash.get_or_insert(hash);
+        }
+
+        fn head(&self) -> u64 {
+            self.entries.last().map_or(self.base, |e| e.last)
+        }
+
+        fn index_holding(&self, pos: u64) -> Option<usize> {
+            if pos <= self.base || pos > self.head() {
+                return None;
+            }
+            let i = self.entries.partition_point(|e| e.first <= pos);
+            Some(i - 1)
+        }
+
+        fn index_after(&self, pos: u64) -> usize {
+            self.entries.partition_point(|e| e.last <= pos)
+        }
+
+        fn index_starting(&self, first: u64) -> Option<usize> {
+            let i = self.index_holding(first)?;
+            (self.entries[i].first == first).then_some(i)
+        }
+
+        fn starting(&self, first: u64) -> Option<&Entry> {
+            self.index_starting(first).map(|i| &self.entries[i])
+        }
+
+        fn hash_at(&self, pos: u64) -> Option<u64> {
+            if pos == self.base {
+                return self.base_hash;
+            }
+            let e = &self.entries[self.index_holding(pos)?];
+            if e.last == pos { e.hash } else { None }
+        }
+
+        fn ends_at(&self, pos: u64) -> bool {
+            pos == self.base
+                || self
+                    .index_holding(pos)
+                    .is_some_and(|i| self.entries[i].last == pos)
+        }
+
+        fn push(&mut self, e: Entry) {
+            debug_assert_eq!(e.first, self.head() + 1);
+            if !e.intact {
+                self.faulty.insert(e.first);
+            }
+            if e.hash.is_none() {
+                self.unknown.insert(e.first);
+            }
+            self.entries.push(e);
+        }
+
+        fn learn(&mut self, i: usize, hash: u64, header: Option<BatchHeader>) {
+            let e = &mut self.entries[i];
+            e.hash = Some(hash);
+            if header.is_some() {
+                e.header = header;
+            }
+            self.unknown.remove(&e.first);
+        }
+
+        fn mark_faulty(&mut self, i: usize) -> bool {
+            let e = &mut self.entries[i];
+            let was = e.intact;
+            e.intact = false;
+            self.faulty.insert(e.first);
+            was
+        }
+
+        fn first_without_header(&self) -> Option<u64> {
+            self.faulty
+                .iter()
+                .copied()
+                .find(|&first| self.starting(first).is_some_and(|e| e.header.is_none()))
+        }
+
+        fn split(&mut self, i: usize, header: BatchHeader) {
+            let e = &mut self.entries[i];
+            let at = header.last().0;
+            debug_assert!(e.header.is_none() && !e.intact);
+            debug_assert!(header.first.0 == e.first && at < e.last);
+            let rest = Entry {
+                first: at + 1,
+                last: e.last,
+                hash: e.hash,
+                header: None,
+                intact: false,
+                written: e.written,
+            };
+            e.last = at;
+            e.hash = Some(header.hash());
+            e.header = Some(header);
+            self.unknown.remove(&e.first);
+            self.faulty.insert(rest.first);
+            if rest.hash.is_none() {
+                self.unknown.insert(rest.first);
+            }
+            self.entries.insert(i + 1, rest);
+        }
+
+        fn cut(&mut self, i: usize, at: u64) {
+            let e = &mut self.entries[i];
+            debug_assert!(e.header.is_none() && !e.intact);
+            debug_assert!(e.first <= at && at < e.last);
+            let rest = Entry {
+                first: at + 1,
+                last: e.last,
+                hash: e.hash,
+                header: None,
+                intact: false,
+                written: e.written,
+            };
+            e.last = at;
+            e.hash = None;
+            self.unknown.insert(e.first);
+            self.faulty.insert(rest.first);
+            if rest.hash.is_none() {
+                self.unknown.insert(rest.first);
+            }
+            self.entries.insert(i + 1, rest);
+        }
+
+        fn rewritten(&mut self, i: usize, header: BatchHeader, seq: u64) {
+            let e = &mut self.entries[i];
+            e.intact = true;
+            e.header = Some(header);
+            e.written = seq;
+            self.faulty.remove(&e.first);
+        }
+
+        fn set_last_end(&mut self, last: u64) {
+            if let Some(e) = self.entries.last_mut() {
+                e.last = last;
+            }
+        }
+
+        fn release_to(&mut self, upto: u64) -> Option<usize> {
+            if upto < self.base || upto > self.head() || !self.ends_at(upto) {
+                return None;
+            }
+            let hash = self.hash_at(upto)?;
+            let gone = self.index_after(upto);
+            self.entries.drain(..gone);
+            self.faulty = self.faulty.split_off(&(upto + 1));
+            self.unknown = self.unknown.split_off(&(upto + 1));
+            self.base = upto;
+            self.base_hash = Some(hash);
+            Some(gone)
+        }
+
+        fn rebase(&mut self, base: u64, hash: u64) -> usize {
+            if base >= self.base && base <= self.head() && self.hash_at(base) == Some(hash) {
+                return self.release_to(base).unwrap_or(0);
+            }
+            let gone = self.entries.len();
+            *self = VecLog::after(base, hash);
+            gone
+        }
+
+        fn truncate_after(&mut self, after: u64) -> usize {
+            let keep = self.index_after(after);
+            let removed = self.entries.len() - keep;
+            self.entries.truncate(keep);
+            let _ = self.faulty.split_off(&(after + 1));
+            let _ = self.unknown.split_off(&(after + 1));
+            removed
+        }
+
+        fn derive_hashes(&mut self) {
+            for i in (1..self.entries.len()).rev() {
+                if self.entries[i - 1].hash.is_none()
+                    && let Some(h) = self.entries[i].header
+                {
+                    self.learn(i - 1, h.parent, None);
+                }
+            }
+        }
+    }
+
+    /// Everything an entry holds, to compare.
+    type Seen = (u64, u64, Option<u64>, Option<BatchHeader>, bool, u64);
+
+    fn seen(e: &Entry) -> Seen {
+        (e.first, e.last, e.hash, e.header, e.intact, e.written)
+    }
+
+    /// Checks that the log and the model answer alike about position `pos`.
+    fn same_at(log: &Log, model: &VecLog, pos: u64, at: (u64, u64)) {
+        assert_eq!(log.hash_at(pos), model.hash_at(pos), "{at:?} {pos}");
+        assert_eq!(log.ends_at(pos), model.ends_at(pos), "{at:?} {pos}");
+        assert_eq!(log.index_after(pos), model.index_after(pos), "{at:?} {pos}");
+        assert_eq!(
+            log.index_holding(pos),
+            model.index_holding(pos),
+            "{at:?} {pos}"
+        );
+        assert_eq!(
+            log.starting(pos).map(seen),
+            model.starting(pos).map(seen),
+            "{at:?} {pos}"
+        );
+    }
+
+    /// Checks that the log and the model hold the same: their bounds,
+    /// every entry by iteration, by index and as a run from `from`, and
+    /// their two sets.
+    fn same_whole(log: &Log, model: &VecLog, from: usize, at: (u64, u64)) {
+        assert_eq!(
+            (log.base(), log.base_hash(), log.head(), log.len()),
+            (
+                model.base,
+                model.base_hash,
+                model.head(),
+                model.entries.len()
+            ),
+            "{at:?}"
+        );
+        assert!(
+            log.entries()
+                .iter()
+                .map(seen)
+                .eq(model.entries.iter().map(seen)),
+            "{at:?}"
+        );
+        for (i, e) in model.entries.iter().enumerate() {
+            assert_eq!(seen(log.get(i)), seen(e), "{at:?} {i}");
+        }
+        let from = from.min(log.len());
+        assert!(
+            log.entries()
+                .range(from..)
+                .map(seen)
+                .eq(model.entries[from..].iter().map(seen)),
+            "{at:?} {from}"
+        );
+        assert_eq!(log.faulty(), &model.faulty, "{at:?}");
+        assert_eq!(log.unknown(), &model.unknown, "{at:?}");
+        assert_eq!(
+            log.first_without_header(),
+            model.first_without_header(),
+            "{at:?}"
+        );
+    }
+
+    /// A position from a little below the model's base to a little past
+    /// its head.
+    fn near(rng: &mut Rng, model: &VecLog) -> u64 {
+        rng.range(model.base.saturating_sub(2), model.head() + 2)
+    }
+
+    /// The end of a batch of the model whose chain hash is known, or its
+    /// base: where a release can be made. Within the first two batches,
+    /// unless `far`.
+    fn release_point(rng: &mut Rng, model: &VecLog, far: bool) -> u64 {
+        let n = model.entries.len() as u64;
+        if n == 0 {
+            return model.base;
+        }
+        let i = rng.below(if far { n } else { n.min(2) }) as usize;
+        model.entries[..=i]
+            .iter()
+            .rev()
+            .find(|e| e.hash.is_some())
+            .map_or(model.base, |e| e.last)
+    }
+
+    /// The index of a batch of the model that a split or a cut can be made
+    /// in: faulty, without a header, and longer than one position.
+    fn divisible(rng: &mut Rng, model: &VecLog) -> Option<usize> {
+        let n = model.entries.len();
+        let start = rng.below(n as u64) as usize;
+        (0..n).map(|k| (start + k) % n).find(|&i| {
+            let e = &model.entries[i];
+            e.header.is_none() && !e.intact && e.first < e.last
+        })
+    }
+
+    /// Runs `steps` random operations on a log and on the model, from the
+    /// same start, checking every answer and, every so often, all that
+    /// they hold. The log's length hovers round a target the seed picks,
+    /// from 2 to 512 batches, as appends and small releases follow each
+    /// other, with now and then a far release, a far truncation or a
+    /// rebase that empties it. Returns after how many steps the ring was
+    /// found wrapped round its end, and how many times it grew while
+    /// wrapped.
+    fn run_against_the_model(seed: u64, steps: u64) -> (u64, u64) {
+        let mut rng = Rng::new(seed);
+        let target = 1 << rng.range(1, 9);
+        let base = rng.below(1000);
+        let (mut log, mut model) = if rng.below(2) == 0 {
+            let hash = rng.next_u64();
+            (Log::after(base, hash), VecLog::after(base, hash))
+        } else {
+            (Log::after_unknown(base), VecLog::after_unknown(base))
+        };
+        let (mut wrapped, mut grew_wrapped) = (0, 0);
+        for step in 0..steps {
+            let at = (seed, step);
+            let n = model.entries.len();
+            let room = log.entries.capacity();
+            let was_wrapped = !log.entries.as_slices().1.is_empty();
+            let mut kind = rng.below(100);
+            // Over the target an append becomes a release, a rebase or a
+            // truncation; under it, half of those become appends.
+            if kind < 40 && n > target {
+                kind = 40 + kind % 20;
+            } else if (40..60).contains(&kind) && n < target && rng.below(2) == 0 {
+                kind = 0;
+            }
+            if n == 0 && (60..96).contains(&kind) {
+                kind = 0;
+            }
+            match kind {
+                0..40 => {
+                    let first = model.head() + 1;
+                    let count = 1 + rng.below(4);
+                    let intact = rng.below(100) < 88;
+                    let parent = model.hash_at(first - 1).unwrap_or(0);
+                    let h =
+                        (intact || rng.below(2) == 0).then(|| header(first, count as u32, parent));
+                    let hash = h.map(|h| h.hash()).filter(|_| rng.below(100) < 85);
+                    let e = Entry {
+                        first,
+                        last: first + count - 1,
+                        hash,
+                        header: h,
+                        intact,
+                        written: step,
+                    };
+                    log.push(e.clone());
+                    model.push(e);
+                }
+                40..55 => {
+                    let upto = match rng.below(100) {
+                        0..10 => near(&mut rng, &model),
+                        10..12 => release_point(&mut rng, &model, true),
+                        _ => release_point(&mut rng, &model, false),
+                    };
+                    assert_eq!(log.release_to(upto), model.release_to(upto), "{at:?}");
+                }
+                55..58 => {
+                    let (base, hash) = if rng.below(20) == 0 {
+                        (near(&mut rng, &model) + rng.below(8), rng.next_u64())
+                    } else {
+                        let far = rng.below(20) == 0;
+                        let base = release_point(&mut rng, &model, far);
+                        (base, model.hash_at(base).unwrap_or_else(|| rng.next_u64()))
+                    };
+                    assert_eq!(log.rebase(base, hash), model.rebase(base, hash), "{at:?}");
+                }
+                58..60 => {
+                    let after = if rng.below(10) == 0 {
+                        near(&mut rng, &model)
+                    } else {
+                        model.head().saturating_sub(rng.below(6))
+                    };
+                    assert_eq!(
+                        log.truncate_after(after),
+                        model.truncate_after(after),
+                        "{at:?}"
+                    );
+                }
+                60..68 => {
+                    let i = rng.below(n as u64) as usize;
+                    let e = &model.entries[i];
+                    let h = (rng.below(2) == 0)
+                        .then(|| header(e.first, (e.last - e.first + 1) as u32, rng.next_u64()));
+                    let hash = rng.next_u64();
+                    log.learn(i, hash, h);
+                    model.learn(i, hash, h);
+                }
+                68..73 => {
+                    let i = rng.below(n as u64) as usize;
+                    assert_eq!(log.mark_faulty(i), model.mark_faulty(i), "{at:?}");
+                }
+                73..78 => {
+                    let i = rng.below(n as u64) as usize;
+                    let e = &model.entries[i];
+                    let h = header(e.first, (e.last - e.first + 1) as u32, rng.next_u64());
+                    log.rewritten(i, h, step);
+                    model.rewritten(i, h, step);
+                }
+                78..85 => {
+                    if let Some(i) = divisible(&mut rng, &model) {
+                        let e = &model.entries[i];
+                        let count = rng.range(1, e.last - e.first);
+                        let h = header(e.first, count as u32, rng.next_u64());
+                        log.split(i, h);
+                        model.split(i, h);
+                    }
+                }
+                85..92 => {
+                    if let Some(i) = divisible(&mut rng, &model) {
+                        let e = &model.entries[i];
+                        let cut_at = rng.range(e.first, e.last - 1);
+                        log.cut(i, cut_at);
+                        model.cut(i, cut_at);
+                    }
+                }
+                92..94 => {
+                    let e = &model.entries[n - 1];
+                    if e.header.is_none() && !e.intact {
+                        let last = e.first + rng.below(4);
+                        log.set_last_end(last);
+                        model.set_last_end(last);
+                    }
+                }
+                94..96 => {
+                    log.derive_hashes();
+                    model.derive_hashes();
+                }
+                _ => {
+                    let hash = rng.next_u64();
+                    log.learn_base(hash);
+                    model.learn_base(hash);
+                }
+            }
+            for _ in 0..3 {
+                let pos = near(&mut rng, &model);
+                same_at(&log, &model, pos, at);
+            }
+            if step % 16 == 15 || step + 1 == steps {
+                let from = rng.below(model.entries.len() as u64 + 1) as usize;
+                same_whole(&log, &model, from, at);
+            }
+            if !log.entries.as_slices().1.is_empty() {
+                wrapped += 1;
+            }
+            if was_wrapped && log.entries.capacity() > room {
+                grew_wrapped += 1;
+            }
+        }
+        (wrapped, grew_wrapped)
+    }
+
+    #[test]
+    fn the_ring_answers_every_question_as_the_plain_vector_did_over_random_operations() {
+        let (seeds, steps) = (100, 10_000);
+        let (mut wrapped, mut grew_wrapped) = (0, 0);
+        for seed in 0..seeds {
+            let (w, g) = run_against_the_model(seed, steps);
+            wrapped += w;
+            grew_wrapped += g;
+        }
+        println!(
+            "{} steps; the ring was wrapped after {wrapped} of them and grew while wrapped {grew_wrapped} times",
+            seeds * steps
+        );
+        // The ring was checked where it differs from a vector: wrapped round
+        // its end, and growing from there.
+        assert!(
+            wrapped * 100 >= seeds * steps,
+            "wrapped after {wrapped} steps"
+        );
+        assert!(grew_wrapped > 0);
     }
 }
