@@ -830,6 +830,62 @@ fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_dura
     );
 }
 
+#[test]
+fn an_open_counts_only_the_journal_it_keeps_and_hands_no_small_table_on() {
+    // Each commit takes two units of the journal, nine to a segment. The
+    // journal behind the table reaches its bound, 42 units, at the
+    // twentieth commit, in the third segment.
+    let config = DiskViewConfig {
+        table_bytes: 112 << 10,
+        ..journal_only()
+    };
+    let disk = SimDisk::new(74, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let mut store = open(&disk, &back, &config);
+    back.hold();
+    let mut last = 0;
+    while store.stats().frozen_bytes == 0 {
+        assert!(last < 40, "no table was handed on");
+        last += 1;
+        store.commit(&entry(last), Lsn(last)).expect("commit");
+    }
+    let held = last;
+    for _ in 0..3 {
+        last += 1;
+        store.commit(&entry(last), Lsn(last)).expect("commit");
+    }
+    // The store behind makes the table durable, and the store stops before
+    // it lets go of any of the journal.
+    back.fail_next_step(true);
+    back.release();
+    assert!(store.step().is_err(), "a step whose sync failed");
+    assert_eq!(back.position(), Lsn(held));
+    drop(store);
+    let before = disk.dir(JOURNAL).list().expect("list").len();
+
+    // The open puts the last three commits back into the table and lets go
+    // of the segments the store behind holds. What it keeps is far below
+    // the bound: the table of three commits is not handed on.
+    let mut store = open(&disk, &back, &config);
+    let after = disk.dir(JOURNAL).list().expect("list").len();
+    assert!(
+        after < before,
+        "the open let go of no segment: {before}, {after}"
+    );
+    assert_eq!(store.checkpoint(), Lsn(last));
+    holds_through(&store, last, "after the open");
+    let stats = store.stats();
+    assert!(
+        stats.frozen_bytes == 0 && stats.journal_bytes < config.table_bytes,
+        "the open counted the segments it let go of, and handed on a table of three commits: \
+         {stats:?}"
+    );
+    last += 1;
+    store.commit(&entry(last), Lsn(last)).expect("commit");
+    let stats = store.stats();
+    assert_eq!((stats.frozen_bytes, stats.waits), (0, 0), "{stats:?}");
+}
+
 /// Settings of a view an error can call by its names, under which the
 /// table is handed to the store behind at every commit.
 fn orders() -> DiskViewConfig {
