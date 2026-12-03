@@ -877,7 +877,17 @@ impl SegmentStore {
             .collect();
         let mut gone = vec![false; scans.len()];
         let mut heads: BTreeMap<usize, u64> = BTreeMap::new();
-        for step in &classed.steps {
+        let mut marks_at = |seq: u64, at: u32, marks: &[Mark], stats: &mut BootStats| {
+            let mut bytes = Vec::with_capacity(marks.len() * unit);
+            for mark in marks {
+                mark.encode(layout, &mut bytes);
+            }
+            stats.recorded += marks.len() as u64;
+            disk.counters.marks_alone += marks.len() as u64;
+            Io::Write { seq, at, bytes }
+        };
+        let mut steps = classed.steps.iter().peekable();
+        while let Some(step) = steps.next() {
             match step {
                 Step::Remove { seg } => {
                     let seq = scans[*seg].seq;
@@ -891,23 +901,35 @@ impl SegmentStore {
                     ios.push(Io::Unlink { seq, spare: false });
                     gone[*seg] = true;
                 }
-                Step::Shorten { seg, units } => ios.push(Io::SetLen {
-                    seq: scans[*seg].seq,
-                    units: *units,
-                    spare: false,
-                }),
-                Step::Marks { seg, at, marks } => {
-                    let mut bytes = Vec::with_capacity(marks.len() * unit);
-                    for mark in marks {
-                        mark.encode(layout, &mut bytes);
+                Step::Shorten { seg, units } => {
+                    let seq = scans[*seg].seq;
+                    // The marks that end what is kept are written before
+                    // the file is shortened under them. Shortened first, a
+                    // file that a crash left without them would end in the
+                    // last batch kept, and a start takes what does not seal
+                    // at the end of a file found short for the mark that
+                    // was being written: a batch kept faulty there, such as
+                    // an open end, would be dropped. Written first, they
+                    // stand over what the clearing removes, and a crash
+                    // before the file is shortened leaves a log that
+                    // starts the same.
+                    let mut units = *units;
+                    if let Some(Step::Marks { seg: s, at, marks }) = steps.peek()
+                        && s == seg
+                        && *at == units
+                    {
+                        ios.push(marks_at(seq, *at, marks, &mut stats));
+                        units += marks.len() as u32;
+                        steps.next();
                     }
-                    stats.recorded += marks.len() as u64;
-                    disk.counters.marks_alone += marks.len() as u64;
-                    ios.push(Io::Write {
-                        seq: scans[*seg].seq,
-                        at: *at,
-                        bytes,
+                    ios.push(Io::SetLen {
+                        seq,
+                        units,
+                        spare: false,
                     });
+                }
+                Step::Marks { seg, at, marks } => {
+                    ios.push(marks_at(scans[*seg].seq, *at, marks, &mut stats));
                 }
                 Step::Fill { seg, from } => ios.push(Io::Fill {
                     seq: scans[*seg].seq,
