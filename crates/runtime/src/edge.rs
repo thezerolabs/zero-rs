@@ -2668,6 +2668,11 @@ mod tests {
         wait_for("the engine to take the first command", || {
             handle.stats_snapshot(0).unwrap().engine.waiting == 1
         });
+        // The engine's count alone does not show that the partition has
+        // taken this command from the queue: its place coming back does.
+        wait_for("the first command's place to come back", || {
+            embedded.counts() == (0, 0)
+        });
         // Before any port is made the queue alone bounds the embedding
         // program, and its requests are counted all the same.
         calls.extend((0..2).map(|_| handle.command("k", 1)));
