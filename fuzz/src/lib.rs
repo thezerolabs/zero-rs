@@ -12,14 +12,17 @@
 //! that what is decoded encodes back to the same thing, that bytes a
 //! connection holds for its client go back to the server's budget once the
 //! connection is closed, that the subscriptions the native carrier, the
-//! gateway and the backend count for a connection agree, and that the work
-//! an input causes, and the time it takes, stay within bounds that grow
-//! with the input ([`work`]).
+//! gateway and the backend count for a connection agree, that the server
+//! reads HTTP/1.1 requests and HPACK and QPACK field sections as second
+//! readers written from the RFCs read them ([`reference`]), and that the
+//! work an input causes, and the time it takes, stay within bounds that
+//! grow with the input ([`work`]).
 
 #![forbid(unsafe_code)]
 
 pub mod edge;
 pub mod input;
+pub mod reference;
 pub mod targets;
 pub mod values;
 pub mod web;
@@ -52,13 +55,15 @@ impl Target {
 /// KiB of input.
 ///
 /// Each target's limit comes from what `scripts/fuzz.sh stats` measured over
-/// its corpus, with a margin of ten times on each part: the base is ten
-/// times the most an input of up to 1 KiB took, and at least 100 ms; the
-/// part for each KiB is ten times the most time for each byte that a longer
-/// input took, and at least 10 ms. The work an input causes does not follow
-/// its length closely, since a few bytes can ask for a flood of requests or
-/// a long filler line, so the base is large enough for the shortest inputs
-/// that do the most.
+/// its corpus, grown with `-len_control=0` so that it holds long inputs, and,
+/// for a target whose corpus holds none because length adds no coverage,
+/// over its largest inputs repeated to its longest length. The margin is
+/// ten times on each part: the base is ten times the most an input of up to
+/// 1 KiB took, and at least 100 ms; the part for each KiB is ten times the
+/// most time for each byte that a longer input took, and at least 10 ms.
+/// The work an input causes does not follow its length closely, since a
+/// few bytes can ask for a flood of requests or a long filler line, so the
+/// base is large enough for the shortest inputs that do the most.
 const fn millis(base: u64, per_kib: u64) -> Linear {
     Linear {
         base: base * 1_000_000,
@@ -170,6 +175,23 @@ pub const REPLICA_SEGMENT: Target = Target {
     time: millis(100, 60),
 };
 
+/// HTTP/1.1 requests, read by the server and by a second reader.
+pub const H1_DIFF: Target = Target {
+    name: "fuzz_h1_diff",
+    run: targets::h1_diff::run,
+    seeds: targets::h1_diff::seeds,
+    time: millis(150, 150),
+};
+
+/// HPACK and QPACK field sections, read by the server and by a second
+/// reader.
+pub const HCODEC_DIFF: Target = Target {
+    name: "fuzz_hcodec_diff",
+    run: targets::hcodec_diff::run,
+    seeds: targets::hcodec_diff::seeds,
+    time: millis(100, 30),
+};
+
 /// Every target.
 pub const TARGETS: &[Target] = &[
     GATEWAY_CODEC,
@@ -185,4 +207,6 @@ pub const TARGETS: &[Target] = &[
     RECORD_WAL,
     SNAPSHOT_BLOB,
     REPLICA_SEGMENT,
+    H1_DIFF,
+    HCODEC_DIFF,
 ];

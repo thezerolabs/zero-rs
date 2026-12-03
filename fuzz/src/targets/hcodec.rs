@@ -253,7 +253,7 @@ fn qpack_streams(input: &mut Input<'_>) {
 
 /// The blocks of the examples of RFC 7541, appendix C, which the HPACK tests
 /// decode: each list is one connection, with its dynamic table size.
-const HPACK_EXAMPLES: &[(u16, &[&str])] = &[
+pub(crate) const HPACK_EXAMPLES: &[(u16, &[&str])] = &[
     (
         4096,
         &[
@@ -306,7 +306,7 @@ const HPACK_EXAMPLES: &[(u16, &[&str])] = &[
 ];
 
 /// A request's fields, as the HTTP/2 and HTTP/3 tests send them.
-const REQUEST: &[(&[u8], &[u8])] = &[
+pub(crate) const REQUEST: &[(&[u8], &[u8])] = &[
     (b":method", b"POST"),
     (b":scheme", b"https"),
     (b":path", b"/v1/orders?limit=10"),

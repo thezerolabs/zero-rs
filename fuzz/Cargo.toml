@@ -217,3 +217,17 @@ path = "fuzz_targets/fuzz_state_trailer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_h1_diff"
+path = "fuzz_targets/fuzz_h1_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hcodec_diff"
+path = "fuzz_targets/fuzz_hcodec_diff.rs"
+test = false
+doc = false
+bench = false
