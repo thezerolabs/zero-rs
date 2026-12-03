@@ -13,8 +13,10 @@
 #   scripts/fuzz.sh seeds [<dir>]
 #       Writes every target's seed corpus into <dir> (default fuzz/corpus).
 #   scripts/fuzz.sh check
-#       Lints the fuzz workspace, runs its tests, and runs every seed once with debug assertions.
-#       These, and the seeds, need only the stable toolchain; the fuzzing itself needs nightly.
+#       Lints the fuzz workspace, runs its tests, and runs every seed once with debug assertions,
+#       and fails unless the binaries in fuzz/fuzz_targets, the targets "run all" runs and the
+#       targets that have seeds are the same. These, and the seeds, need only the stable
+#       toolchain; the fuzzing itself needs nightly.
 #
 # The corpus a run grows, what it finds and its logs go to target/fuzz/ (FUZZ_WORK), which the
 # build server keeps between jobs. The seeds in fuzz/corpus/<target> are read and never written.
@@ -37,7 +39,7 @@ fi
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="${FUZZ_WORK:-$root/target/fuzz}"
 all="fuzz_wire_frame fuzz_gateway_codec fuzz_record_wal fuzz_h1 fuzz_h2 fuzz_hcodec fuzz_h3
-  fuzz_ws fuzz_mqtt fuzz_smtp fuzz_jmap fuzz_snapshot_blob"
+  fuzz_ws fuzz_mqtt fuzz_smtp fuzz_jmap fuzz_snapshot_blob fuzz_replica_segment"
 
 # limits <target>: the longest input in bytes, the seconds one input may take, the memory in MiB
 # the process may hold, and the largest allocation in MiB that one input may ask for.
@@ -46,6 +48,7 @@ limits() {
     fuzz_gateway_codec | fuzz_hcodec) echo 4096 30 2048 256 ;;
     fuzz_record_wal | fuzz_snapshot_blob) echo 8192 60 2048 512 ;;
     fuzz_wire_frame | fuzz_ws | fuzz_jmap) echo 16384 60 2048 512 ;;
+    fuzz_replica_segment) echo 32768 60 2048 512 ;;
     *) echo 32768 60 2048 512 ;;
   esac
 }
@@ -178,7 +181,17 @@ case "$what" in
       --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings)
     (cd "$root" && cargo test --target-dir "$work/seeds" \
       --manifest-path fuzz/Cargo.toml --lib)
+    rm -rf "$work/seeds-check"
     "$0" seeds "$work/seeds-check"
+    # Every binary is run by "run all" and has seeds, and nothing else is.
+    binaries="$(ls "$root/fuzz/fuzz_targets" | sed -n 's/\.rs$//p' | sort)"
+    listed="$(printf '%s\n' $all | sort)"
+    seeded="$(ls "$work/seeds-check" | sort)"
+    if [ "$binaries" != "$listed" ] || [ "$binaries" != "$seeded" ]; then
+      echo "fuzz: the targets differ: binaries:" $binaries "; run all:" $listed \
+        "; with seeds:" $seeded >&2
+      exit 1
+    fi
     ;;
   *)
     echo "usage: scripts/fuzz.sh run [<target>[,<target>...]|all] [<seconds>] [<inputs>]" >&2
