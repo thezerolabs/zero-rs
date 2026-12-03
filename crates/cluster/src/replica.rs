@@ -15,8 +15,8 @@
 //! * View change (D313, D314, D315). A backup that hears nothing from
 //!   its primary starts a view change. Each replica writes the view to its
 //!   superblock before it says anything in it (D309); the new primary
-//!   chooses a log from f + 1 DoViewChange messages, fetches it, and starts
-//!   the view.
+//!   chooses a log from f + 1 DoViewChange messages, never one its sender
+//!   says is not whole, fetches it, and starts the view.
 //! * Following a log (D316). A backup brings its log into line with the
 //!   primary's by its headers, keeping what matches, truncating only at a
 //!   batch shown to differ, never at or below its commit point, and
@@ -1827,9 +1827,9 @@ impl Replica {
         }
     }
 
-    /// Whether the log may be offered in a view change (D315): no write
-    /// outstanding, every chain hash known, and nothing faulty above the
-    /// commit point.
+    /// Whether the log is whole, so that a view may start from it (D315):
+    /// no write outstanding, every chain hash known, and nothing faulty
+    /// above the commit point.
     fn clean(&self) -> bool {
         self.writes == 0
             && self.log.unknown().is_empty()
@@ -2568,8 +2568,14 @@ impl Replica {
             self.send_all(Body::StartViewChange, out);
             self.svc_sent = Some(now);
         }
+        // A replica offers its log once no write of its is outstanding,
+        // whole or not, and says which (D315). One that cannot stand behind
+        // its log still counts towards the f + 1 the new primary needs: a
+        // last batch whose header is gone has no chain hash to ask for it by
+        // until a view has started, and without its word the view could
+        // not start where the one peer up holds that batch whole.
         let first =
-            self.dvc_sent.is_none() && self.svc.count_ones() as usize >= self.f && self.clean();
+            self.dvc_sent.is_none() && self.svc.count_ones() as usize >= self.f && self.writes == 0;
         // A log offered as not whole is offered again once it is whole: the
         // new primary may be waiting for it.
         let again = self.dvc_sent.is_some_and(|(_, d)| !d.whole) && self.clean();
