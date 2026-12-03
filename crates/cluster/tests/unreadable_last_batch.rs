@@ -18,18 +18,24 @@ use zr_core::Lsn;
 /// replica holds and the group committed. Returns the group, its primary,
 /// and the batch's first position, last position and chain hash.
 fn three_records_committed_last(seed: u64) -> (Group, usize, u64, Lsn, u64) {
+    committed_last(seed, &[b"one", b"two", b"three"])
+}
+
+/// The same, with a last batch of `records`.
+fn committed_last(seed: u64, records: &[&[u8]]) -> (Group, usize, u64, Lsn, u64) {
     let mut g = Group::new(3, seed);
     assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
     g.commit_batches(2);
     assert!(g.run_until(2_000, |g| g.settled()));
     let p = g.primary().unwrap();
-    let last = g.submit(p, &[b"one", b"two", b"three"]).unwrap();
+    let last = g.submit(p, records).unwrap();
     let hash = g.replica(p).hash_at(last).unwrap();
     assert!(
         g.run_until(2_000, |g| g.settled()),
         "every replica holds the batch and the group committed it"
     );
-    (g, p, last.0 - 2, last, hash)
+    let first = last.0 + 1 - records.len() as u64;
+    (g, p, first, last, hash)
 }
 
 /// Stops every replica, destroys the header of replica `damaged`'s copy of
@@ -145,4 +151,25 @@ fn a_replica_that_cannot_read_its_last_batch_starts_a_view_with_the_one_peer_up_
     for &(lsn, h) in &next {
         assert_eq!(g.replica(damaged).hash_at(lsn), Some(h));
     }
+}
+
+#[test]
+fn a_new_primary_that_cannot_read_its_last_batch_of_one_record_starts_its_view_from_the_peer_whose_log_ends_where_its_own_does()
+ {
+    // A batch of one record ends where it starts, so the log of the
+    // replica that cannot read it ends where its peer's does, in the same
+    // log view. It leads the next view, and of two logs that end at the
+    // same place it takes the one it can stand behind, its peer's.
+    let (mut g, p, first, last, hash) = committed_last(66, &[b"one"]);
+    assert_eq!(first, last.0);
+    let (damaged, whole) = ((p + 1) % 3, (p + 2) % 3);
+    restart_two(&mut g, damaged, whole, first);
+    assert_eq!(g.replica(damaged).head(), g.replica(whole).head());
+    assert_eq!(g.replica(damaged).log_view(), g.replica(whole).log_view());
+    settles_with_the_batch(&mut g, damaged, whole, first, last, hash);
+    assert_eq!(
+        g.replica(damaged).role(),
+        Role::Primary,
+        "the replica that could not read the batch leads"
+    );
 }
