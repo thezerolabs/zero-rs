@@ -241,10 +241,12 @@ fn free_addresses(count: usize) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// An address on the loopback interface at which nothing listens: a port
+/// Addresses on the loopback interface at which nothing listens: ports
 /// below 1024, which a user other than the system's own may not listen at
-/// where the system keeps those ports for itself.
-const NOWHERE: &str = "127.0.0.1:1";
+/// where the system keeps those ports for itself. A port that was free a
+/// moment ago may since have been taken by another process that listens,
+/// and a node counts whatever listens at a peer's address as that peer.
+const NOWHERE: [&str; 2] = ["127.0.0.1:1", "127.0.0.1:2"];
 
 /// Whether a node ended because the port it was to listen at for its peers
 /// had been taken since it was found free.
@@ -423,12 +425,12 @@ fn a_group_is_started_again_when_a_node_after_the_first_cannot_listen_for_its_pe
     // On the first try node 1 is to listen where it may not, as when
     // another process took its port: it ends at once, while the other two
     // wait for it to listen and print nothing more.
-    let refused = TcpListener::bind(NOWHERE).is_err();
+    let refused = TcpListener::bind(NOWHERE[0]).is_err();
     let group = Group::start_at(
         |tried| {
             let mut peers = free_addresses(3);
             if tried == 0 {
-                peers[1] = NOWHERE.parse().expect("an address");
+                peers[1] = NOWHERE[0].parse().expect("an address");
             }
             peers
         },
@@ -518,10 +520,10 @@ fn an_option_that_a_node_has_none_of_is_refused() {
 /// well, what it printed, and what it wrote to its standard error.
 fn a_node_alone(more: &[&str]) -> (bool, String, String) {
     for _ in 0..5 {
-        let peers: Vec<String> = free_addresses(3)
-            .iter()
-            .map(SocketAddr::to_string)
-            .collect();
+        // The two nodes that never start are where nothing listens, which a
+        // port found free for them would not be sure to stay.
+        let mut peers = vec![free_addresses(1)[0].to_string()];
+        peers.extend(NOWHERE.map(str::to_string));
         let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
             .args(["node", "--id", "0", "--peers", &peers.join(",")])
             .args(["--listen", "127.0.0.1:0", "--stop-after", "0.3"])
