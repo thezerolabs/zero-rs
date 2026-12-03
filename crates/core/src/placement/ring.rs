@@ -30,5 +30,42 @@ pub fn ring(
     partitions: u32,
     replicas: usize,
 ) -> Result<Vec<Vec<NodeId>>, PlacementError> {
-    todo!()
+    if nodes.is_empty() {
+        return Err(PlacementError::Invalid("a ring of no nodes"));
+    }
+    if partitions == 0 || partitions > MAX_PARTITIONS {
+        return Err(PlacementError::Invalid(
+            "a count of partitions not 1 to 2^31",
+        ));
+    }
+    if replicas == 0 || replicas > MAX_MEMBERS || replicas > nodes.len() {
+        return Err(PlacementError::Invalid(
+            "replicas not 1 to 15 and to the count of nodes",
+        ));
+    }
+    let mut v = nodes.to_vec();
+    v.sort_unstable();
+    if v.windows(2).any(|w| w[0] == w[1]) || v.iter().any(|&n| !is_node(n)) {
+        return Err(PlacementError::Invalid("a node twice, or node 65,535"));
+    }
+    let n = v.len() as u64;
+    let big_p = u64::from(partitions);
+    let r = replicas as u64;
+    let full = big_p / n * n;
+    let rest = big_p % n;
+    // When fewer partitions than nodes, the spread must leave gaps shorter
+    // than a list, or the lists would not overlap.
+    let chained = big_p < n && r >= 2 && n.div_ceil(big_p) > r - 1;
+    let mut out = Vec::with_capacity(partitions as usize);
+    for p in 0..big_p {
+        let start = if chained {
+            p * (r - 1)
+        } else if p < full {
+            p % n
+        } else {
+            (p - full) * n / rest
+        };
+        out.push((0..r).map(|j| v[((start + j) % n) as usize]).collect());
+    }
+    Ok(out)
 }

@@ -22,13 +22,13 @@ pub const ANSWER_FACTOR: usize = 16;
 /// resume point, 8 for each range of [`RANGE`] partitions and for each of
 /// [`BUCKETS`] buckets, and zeros up to at least [`MIN_DIGEST`].
 pub fn digest_len(partitions: u32) -> usize {
-    todo!()
+    (4 + 8 * (ranges(partitions) + BUCKETS)).max(MIN_DIGEST)
 }
 
 /// The longest answer to a digest for `partitions` partitions:
 /// [`ANSWER_FACTOR`] times [`digest_len`].
 pub fn answer_limit(partitions: u32) -> usize {
-    todo!()
+    ANSWER_FACTOR * digest_len(partitions)
 }
 
 /// The count of ranges.
@@ -73,22 +73,56 @@ impl Digest {
     /// any length but [`digest_len`]`(partitions)`, or a resume point that
     /// names no partition or node. The padding is not read.
     pub fn decode(bytes: &[u8], partitions: u32) -> Result<Digest, PlacementError> {
-        todo!()
+        if partitions == 0 || partitions > MAX_PARTITIONS {
+            return Err(PlacementError::Invalid(
+                "a count of partitions not 1 to 2^31",
+            ));
+        }
+        if bytes.len() != digest_len(partitions) {
+            return Err(PlacementError::Malformed("a digest of another length"));
+        }
+        let mut r = Reader::new(bytes);
+        let resume = r.u32()?;
+        if !valid_point(resume, partitions) {
+            return Err(PlacementError::Malformed(
+                "a resume point outside the table",
+            ));
+        }
+        let mut ranges_ = Vec::with_capacity(ranges(partitions));
+        for _ in 0..ranges(partitions) {
+            ranges_.push(r.u64()?);
+        }
+        let mut buckets = [0; BUCKETS];
+        for b in &mut buckets {
+            *b = r.u64()?;
+        }
+        Ok(Digest {
+            partitions,
+            resume,
+            ranges: ranges_,
+            buckets,
+        })
     }
 
     /// The digest's bytes.
     pub fn encode(&self) -> Vec<u8> {
-        todo!()
+        let mut out = Vec::with_capacity(digest_len(self.partitions));
+        out.extend_from_slice(&self.resume.to_le_bytes());
+        for h in self.ranges.iter().chain(&self.buckets) {
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+        out.resize(digest_len(self.partitions), 0);
+        out
     }
 
     /// Where the answer starts.
     pub fn resume(&self) -> u32 {
-        todo!()
+        self.resume
     }
 
     /// The count of partitions the digest was made for.
     pub fn partitions(&self) -> u32 {
-        todo!()
+        self.partitions
     }
 }
 
@@ -117,38 +151,91 @@ pub struct Entries {
 impl Entries {
     /// The answer these bytes encode.
     pub fn decode(bytes: &[u8]) -> Result<Entries, PlacementError> {
-        todo!()
+        let mut r = Reader::new(bytes);
+        let start = r.u32()?;
+        let cut = match r.u32()? {
+            u32::MAX => None,
+            c => Some(c),
+        };
+        let n = r.count(1)?;
+        let mut spans = Vec::with_capacity(n);
+        for _ in 0..n {
+            let u = r.var()?;
+            spans
+                .push(u32::try_from(u).map_err(|_| PlacementError::Malformed("a unit past 2^32"))?);
+        }
+        let n = r.count(2)?;
+        let mut entries = Vec::with_capacity(n);
+        for _ in 0..n {
+            let len = r.var()?;
+            let len = usize::try_from(len).map_err(|_| PlacementError::Malformed("ends early"))?;
+            entries.push(Entry::decode(r.take(len)?)?);
+        }
+        let n = r.count(2)?;
+        let mut nodes = Vec::with_capacity(n);
+        for _ in 0..n {
+            let len = r.var()?;
+            let len = usize::try_from(len).map_err(|_| PlacementError::Malformed("ends early"))?;
+            nodes.push(NodeEntry::decode(r.take(len)?)?);
+        }
+        if r.left() > 0 {
+            return Err(PlacementError::Malformed("bytes past the answer"));
+        }
+        Ok(Entries {
+            start,
+            cut,
+            spans,
+            entries,
+            nodes,
+        })
     }
 
     /// The answer's bytes.
     pub fn encode(&self) -> Vec<u8> {
-        todo!()
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.start.to_le_bytes());
+        out.extend_from_slice(&self.cut.unwrap_or(u32::MAX).to_le_bytes());
+        put_var(&mut out, self.spans.len() as u64);
+        for &u in &self.spans {
+            put_var(&mut out, u64::from(u));
+        }
+        put_var(&mut out, self.entries.len() as u64);
+        for e in &self.entries {
+            put_var(&mut out, e.bytes().len() as u64);
+            out.extend_from_slice(e.bytes());
+        }
+        put_var(&mut out, self.nodes.len() as u64);
+        for e in &self.nodes {
+            put_var(&mut out, e.bytes().len() as u64);
+            out.extend_from_slice(e.bytes());
+        }
+        out
     }
 
     /// The point the answer started at: the digest's resume point.
     pub fn start(&self) -> u32 {
-        todo!()
+        self.start
     }
 
     /// The point of the first entry not sent, if the answer was cut. The
     /// asker's next digest resumes there.
     pub fn cut(&self) -> Option<u32> {
-        todo!()
+        self.cut
     }
 
     /// The units whose hashes differed, that the answer covers.
     pub fn spans(&self) -> &[u32] {
-        todo!()
+        &self.spans
     }
 
     /// The entries.
     pub fn entries(&self) -> &[Entry] {
-        todo!()
+        &self.entries
     }
 
     /// The node entries.
     pub fn nodes(&self) -> &[NodeEntry] {
-        todo!()
+        &self.nodes
     }
 }
 
@@ -183,7 +270,18 @@ impl Table {
     /// The table's digest, resuming at `resume`. A point that names nothing
     /// in this table resumes at 0.
     pub fn digest(&self, resume: u32) -> Digest {
-        todo!()
+        let resume = if valid_point(resume, self.partitions) {
+            resume
+        } else {
+            0
+        };
+        let (ranges, buckets) = self.hashes();
+        Digest {
+            partitions: self.partitions,
+            resume,
+            ranges,
+            buckets,
+        }
     }
 
     /// The answer to a peer's digest: what this table holds in each unit
@@ -192,14 +290,73 @@ impl Table {
     /// take the answer past [`answer_limit`]. A digest for another count of
     /// partitions is answered with nothing.
     pub fn answer(&self, digest: &Digest) -> Entries {
-        todo!()
+        let start = digest.resume;
+        let mut out = Entries {
+            start,
+            cut: None,
+            spans: Vec::new(),
+            entries: Vec::new(),
+            nodes: Vec::new(),
+        };
+        if digest.partitions != self.partitions {
+            return out;
+        }
+        let limit = answer_limit(self.partitions);
+        let (ranges, buckets) = self.hashes();
+        let r = ranges.len();
+        let mut size = HEADER;
+        for seg in self.walk(start) {
+            let (mine, theirs) = if seg.unit < r {
+                (ranges[seg.unit], digest.ranges[seg.unit])
+            } else {
+                (buckets[seg.unit - r], digest.buckets[seg.unit - r])
+            };
+            if mine == theirs {
+                continue;
+            }
+            let unit = seg.unit as u32;
+            // The walk's last segment is its first unit again.
+            if out.spans.first() != Some(&unit) {
+                let cost = var_len(u64::from(unit));
+                if size + cost > limit {
+                    out.cut = Some(seg.lo as u32);
+                    return out;
+                }
+                size += cost;
+                out.spans.push(unit);
+            }
+            for (point, item) in self.items(&seg) {
+                let cost = item.len();
+                if size + cost > limit {
+                    out.cut = Some(point);
+                    return out;
+                }
+                size += cost;
+                match item {
+                    Item::Entry(e) => out.entries.push(e.clone()),
+                    Item::Node(e) => out.nodes.push(e.clone()),
+                }
+            }
+        }
+        out
     }
 
     /// Takes every entry and node entry of an answer, from `source`, and
     /// returns how many it adopted. Entries for partitions outside the table
     /// are passed over.
     pub fn take(&mut self, entries: &Entries, source: Source) -> usize {
-        todo!()
+        let mut adopted = 0;
+        for e in &entries.entries {
+            if matches!(self.merge(e.clone(), source), Ok(Merged::Adopted)) {
+                adopted += 1;
+            }
+        }
+        for e in &entries.nodes {
+            if self.merge_node(e.clone(), source) == Merged::Adopted {
+                adopted += 1;
+            }
+        }
+        adopted
     }
 
     /// What the asker sends back after an answer: its own entries, in the
@@ -207,7 +364,83 @@ impl Table {
     /// lacks or holds lower. It is cut at [`answer_limit`] as an answer is,
     /// and names no units.
     pub fn back(&self, answer: &Entries) -> Entries {
-        todo!()
+        let mut out = Entries {
+            start: answer.start,
+            cut: answer.cut,
+            spans: Vec::new(),
+            entries: Vec::new(),
+            nodes: Vec::new(),
+        };
+        if !valid_point(answer.start, self.partitions)
+            || answer.cut.is_some_and(|c| !valid_point(c, self.partitions))
+        {
+            return out;
+        }
+        let mut theirs: BTreeMap<u32, &Entry> = BTreeMap::new();
+        for e in &answer.entries {
+            let held = theirs.entry(e.partition()).or_insert(e);
+            if e > *held {
+                *held = e;
+            }
+        }
+        let mut their_nodes: BTreeMap<NodeId, &NodeEntry> = BTreeMap::new();
+        for e in &answer.nodes {
+            let held = their_nodes.entry(e.node()).or_insert(e);
+            if e > *held {
+                *held = e;
+            }
+        }
+        let limit = answer_limit(self.partitions);
+        let mut size = HEADER;
+        let mut listed = vec![false; ranges(self.partitions) + BUCKETS];
+        for &u in &answer.spans {
+            if let Some(l) = listed.get_mut(u as usize) {
+                *l = true;
+            }
+        }
+        for seg in self.walk(answer.start) {
+            // The cut lies in one segment; nothing at or past it is covered.
+            let hi = match answer.cut.map(u64::from) {
+                Some(c)
+                    if unit_of(c as u32, self.partitions) == Some(seg.unit)
+                        && seg.lo <= c
+                        && c < seg.hi =>
+                {
+                    c
+                }
+                _ => seg.hi,
+            };
+            if listed[seg.unit] {
+                let part = Segment {
+                    unit: seg.unit,
+                    lo: seg.lo,
+                    hi,
+                };
+                for (point, item) in self.items(&part) {
+                    let lower = match item {
+                        Item::Entry(e) => theirs.get(&e.partition()).is_none_or(|t| *t < e),
+                        Item::Node(e) => their_nodes.get(&e.node()).is_none_or(|t| *t < e),
+                    };
+                    if !lower {
+                        continue;
+                    }
+                    let cost = item.len();
+                    if size + cost > limit {
+                        out.cut = Some(point);
+                        return out;
+                    }
+                    size += cost;
+                    match item {
+                        Item::Entry(e) => out.entries.push(e.clone()),
+                        Item::Node(e) => out.nodes.push(e.clone()),
+                    }
+                }
+            }
+            if hi < seg.hi {
+                break;
+            }
+        }
+        out
     }
 
     /// The hash of each range and each bucket.

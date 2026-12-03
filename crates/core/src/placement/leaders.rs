@@ -23,51 +23,106 @@ impl Lists {
     /// [`MAX_PARTITIONS`] lists, or a list of more than [`MAX_MEMBERS`], with
     /// a node twice, or naming node 65,535.
     pub fn new(lists: Vec<Vec<NodeId>>) -> Result<Lists, PlacementError> {
-        todo!()
+        if lists.len() as u64 > u64::from(MAX_PARTITIONS) {
+            return Err(PlacementError::Invalid("more than 2^31 lists"));
+        }
+        for list in &lists {
+            check_list(list)?;
+        }
+        Ok(Lists {
+            leaders: vec![None; lists.len()],
+            lists,
+            version: 0,
+        })
     }
 
     /// The lists a table holds: each slot's members and leader, and the
     /// table's version.
     pub fn from_table(table: &Table) -> Lists {
-        todo!()
+        let mut lists = Vec::with_capacity(table.partitions() as usize);
+        let mut leaders = Vec::with_capacity(table.partitions() as usize);
+        for p in 0..table.partitions() {
+            match table.get(p) {
+                Some(slot) => {
+                    let e = slot.entry();
+                    lists.push(e.members().iter().map(|m| m.node()).collect());
+                    leaders.push(e.leader());
+                }
+                None => {
+                    lists.push(Vec::new());
+                    leaders.push(None);
+                }
+            }
+        }
+        Lists {
+            lists,
+            leaders,
+            version: table.version(),
+        }
     }
 
     /// The count of partitions.
     pub fn partitions(&self) -> u32 {
-        todo!()
+        self.lists.len() as u32
     }
 
     /// The table version the lists were read at; 0 if they were not.
     pub fn version(&self) -> u64 {
-        todo!()
+        self.version
     }
 
     /// Partition `p`'s members; none if `p` is outside.
     pub fn members(&self, p: u32) -> &[NodeId] {
-        todo!()
+        self.lists.get(p as usize).map_or(&[], Vec::as_slice)
     }
 
     /// Partition `p`'s present leader.
     pub fn leader(&self, p: u32) -> Option<NodeId> {
-        todo!()
+        self.leaders.get(p as usize).copied().flatten()
     }
 
     /// Sets partition `p`'s present leader. Refused if `p` is outside or the
     /// leader is not a member.
     pub fn set_leader(&mut self, p: u32, leader: Option<NodeId>) -> Result<(), PlacementError> {
-        todo!()
+        let list = self
+            .lists
+            .get(p as usize)
+            .ok_or(PlacementError::Invalid("a partition outside the lists"))?;
+        if leader.is_some_and(|l| !list.contains(&l)) {
+            return Err(PlacementError::Invalid("a leader that is not a member"));
+        }
+        self.leaders[p as usize] = leader;
+        Ok(())
     }
 
     /// Sets every present leader, as [`Lists::set_leader`] does each, or none
     /// if any is refused or the count is not the count of partitions.
     pub fn set_leaders(&mut self, leaders: &[Option<NodeId>]) -> Result<(), PlacementError> {
-        todo!()
+        if leaders.len() != self.lists.len() {
+            return Err(PlacementError::Invalid("not one leader for each partition"));
+        }
+        for (list, leader) in self.lists.iter().zip(leaders) {
+            if leader.is_some_and(|l| !list.contains(&l)) {
+                return Err(PlacementError::Invalid("a leader that is not a member"));
+            }
+        }
+        self.leaders.copy_from_slice(leaders);
+        Ok(())
     }
 
     /// Sets partition `p`'s members. A present leader no longer a member is
     /// forgotten.
     pub fn set(&mut self, p: u32, list: Vec<NodeId>) -> Result<(), PlacementError> {
-        todo!()
+        check_list(&list)?;
+        let at = p as usize;
+        if at >= self.lists.len() {
+            return Err(PlacementError::Invalid("a partition outside the lists"));
+        }
+        if self.leaders[at].is_some_and(|l| !list.contains(&l)) {
+            self.leaders[at] = None;
+        }
+        self.lists[at] = list;
+        Ok(())
     }
 }
 
@@ -95,32 +150,45 @@ pub struct Marks {
 impl Marks {
     /// No marks: every node caught up, none draining, none unheard.
     pub fn new() -> Marks {
-        todo!()
+        Marks::default()
     }
 
     /// The node entries a table holds, with `stale` marked stale.
     pub fn from_table(table: &Table, stale: &[NodeId]) -> Marks {
-        todo!()
+        let mut marks = Marks::new();
+        for slot in table.nodes() {
+            marks.insert(slot.entry().clone());
+        }
+        for &n in stale {
+            marks.set_stale(n);
+        }
+        marks
     }
 
     /// Takes a node entry, keeping the higher of two for one node.
     pub fn insert(&mut self, entry: NodeEntry) {
-        todo!()
+        match self.entries.get_mut(&entry.node()) {
+            Some(held) if *held >= entry => {}
+            Some(held) => *held = entry,
+            None => {
+                self.entries.insert(entry.node(), entry);
+            }
+        }
     }
 
     /// Marks `node` stale.
     pub fn set_stale(&mut self, node: NodeId) {
-        todo!()
+        self.stale.insert(node);
     }
 
     /// The entry for `node`, if any.
     pub fn get(&self, node: NodeId) -> Option<&NodeEntry> {
-        todo!()
+        self.entries.get(&node)
     }
 
     /// Whether `node` is stale.
     pub fn is_stale(&self, node: NodeId) -> bool {
-        todo!()
+        self.stale.contains(&node)
     }
 
     /// The nodes that are down, rising.
@@ -130,7 +198,42 @@ impl Marks {
     /// that it hears the node. A node is down when more than half its voters
     /// list it unheard.
     pub fn down(&self, lists: &Lists) -> Vec<NodeId> {
-        todo!()
+        let accused: BTreeSet<NodeId> = self
+            .entries
+            .values()
+            .filter(|e| !self.is_stale(e.node()))
+            .flat_map(|e| e.unheard().iter().copied())
+            .collect();
+        if accused.is_empty() {
+            return Vec::new();
+        }
+        let mut peers: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+        for list in &lists.lists {
+            for &x in list {
+                if accused.contains(&x) {
+                    let set = peers.entry(x).or_default();
+                    set.extend(list.iter().copied().filter(|&y| y != x));
+                }
+            }
+        }
+        let mut down = Vec::new();
+        for (&x, set) in &peers {
+            let voters = set.iter().filter(|&&v| !self.is_stale(v));
+            let (mut count, mut votes) = (0usize, 0usize);
+            for &v in voters {
+                count += 1;
+                if self
+                    .get(v)
+                    .is_some_and(|e| e.unheard().binary_search(&x).is_ok())
+                {
+                    votes += 1;
+                }
+            }
+            if 2 * votes > count {
+                down.push(x);
+            }
+        }
+        down
     }
 
     /// Whether `node` may lead: not draining, caught up, and not down.
@@ -160,64 +263,66 @@ impl Leaders {
     /// Each partition's preferred leader; none for a partition with no
     /// eligible member.
     pub fn leaders(&self) -> &[Option<NodeId>] {
-        todo!()
+        &self.leaders
     }
 
     /// Partition `p`'s preferred leader.
     pub fn get(&self, p: u32) -> Option<NodeId> {
-        todo!()
+        self.leaders.get(p as usize).copied().flatten()
     }
 
     /// How many partitions `node` is the preferred leader of.
     pub fn count(&self, node: NodeId) -> u32 {
-        todo!()
+        self.eligible
+            .binary_search(&node)
+            .map_or(0, |i| self.counts[i])
     }
 
     /// The most partitions any node leads: `ceil(P' / k)` for `P'`
     /// partitions with an eligible member and `k` eligible nodes, or the
     /// least that the lists allow if that is more.
     pub fn cap(&self) -> u32 {
-        todo!()
+        self.cap
     }
 
     /// `floor(P' / k)`: what the floor pass raises each node to where it can.
     pub fn floor(&self) -> u32 {
-        todo!()
+        self.floor
     }
 
     /// The eligible nodes the floor pass could not raise to the floor,
     /// rising.
     pub fn short(&self) -> &[NodeId] {
-        todo!()
+        &self.short
     }
 
     /// The nodes that may lead, rising: each holds a replica, is not
     /// draining, is caught up and is not down.
     pub fn eligible(&self) -> &[NodeId] {
-        todo!()
+        &self.eligible
     }
 
     /// The partition-member links examined: at most `3 L + searches L` for
     /// `L` links in all.
     pub fn steps(&self) -> u64 {
-        todo!()
+        self.steps
     }
 
     /// The searches for an augmenting path or a node above the floor.
     pub fn searches(&self) -> u64 {
-        todo!()
+        self.searches
     }
 
     /// The version of the lists the answer was computed from.
     pub fn version(&self) -> u64 {
-        todo!()
+        self.version
     }
 
     /// Whether a primary whose own entry is `own` may act on this answer for
     /// its partition: its slot holds no other contents than `own`, and the
     /// answer is no older than the slot.
     pub fn may_act(&self, slot: &Slot, own: &Entry) -> bool {
-        todo!()
+        !slot.entry().other_contents(own) && self.version >= slot.version()
     }
 }
 
@@ -264,7 +369,94 @@ fn rendezvous(cluster: u64, p: u32, node: NodeId) -> u64 {
 ///
 /// The same lists and marks give the same answer on every node.
 pub fn preferred_leaders(cluster: u64, lists: &Lists, marks: &Marks) -> Leaders {
-    todo!()
+    let down: BTreeSet<NodeId> = marks.down(lists).into_iter().collect();
+    let holders: BTreeSet<NodeId> = lists.lists.iter().flatten().copied().collect();
+    let eligible: Vec<NodeId> = holders
+        .into_iter()
+        .filter(|&n| marks.may_lead(n, &down))
+        .collect();
+    let k = eligible.len();
+    let partitions = lists.lists.len();
+    let mut steps = 0u64;
+
+    // Each partition's eligible members, by their place in `eligible`, rising,
+    // and its present leader's place, if it is one of them.
+    let mut cands: Vec<Vec<u32>> = Vec::with_capacity(partitions);
+    let mut present: Vec<Option<u32>> = Vec::with_capacity(partitions);
+    let mut member_of: Vec<Vec<u32>> = vec![Vec::new(); k];
+    for (p, list) in lists.lists.iter().enumerate() {
+        steps += list.len() as u64;
+        let mut c: Vec<u32> = list
+            .iter()
+            .filter_map(|n| eligible.binary_search(n).ok().map(|i| i as u32))
+            .collect();
+        c.sort_unstable();
+        for &i in &c {
+            member_of[i as usize].push(p as u32);
+        }
+        present
+            .push(lists.leaders[p].and_then(|l| eligible.binary_search(&l).ok().map(|i| i as u32)));
+        cands.push(c);
+    }
+    let live: Vec<u32> = (0..partitions as u32)
+        .filter(|&p| !cands[p as usize].is_empty())
+        .collect();
+    if k == 0 || live.is_empty() {
+        return Leaders {
+            leaders: vec![None; partitions],
+            counts: vec![0; k],
+            eligible,
+            cap: 0,
+            floor: 0,
+            short: Vec::new(),
+            steps,
+            searches: 0,
+            version: lists.version,
+        };
+    }
+    let mut order = live;
+    order.sort_by_key(|&p| (order_key(cluster, p), p));
+    let base = (order.len() as u64).div_ceil(k as u64) as u32;
+    let floor = (order.len() / k) as u32;
+
+    let mut run = Run {
+        cluster,
+        eligible: &eligible,
+        cands: &cands,
+        member_of: &member_of,
+        leader: Vec::new(),
+        count: Vec::new(),
+        led: Vec::new(),
+        steps: 0,
+        searches: 0,
+    };
+    let cap = run.assign(&order, &present, base);
+    if cap > base {
+        let again = run.assign(&order, &present, cap);
+        debug_assert_eq!(again, cap);
+    }
+    let short = run.floor(floor);
+    let Run {
+        leader,
+        count,
+        steps: run_steps,
+        searches,
+        ..
+    } = run;
+    Leaders {
+        leaders: leader
+            .iter()
+            .map(|l| l.map(|i| eligible[i as usize]))
+            .collect(),
+        short: short.into_iter().map(|i| eligible[i as usize]).collect(),
+        counts: count,
+        cap,
+        floor,
+        steps: steps + run_steps,
+        searches,
+        version: lists.version,
+        eligible,
+    }
 }
 
 /// One computation's state: each partition's leader and each eligible node's

@@ -45,42 +45,42 @@ impl Route {
 
     /// The count of the entry it was learned from.
     pub fn count(&self) -> u64 {
-        todo!()
+        self.count
     }
 
     /// The epoch of the entry it was learned from.
     pub fn epoch(&self) -> u64 {
-        todo!()
+        self.epoch
     }
 
     /// The view of the entry it was learned from.
     pub fn view(&self) -> Option<u64> {
-        todo!()
+        self.view
     }
 
     /// The leader, if one is known.
     pub fn leader(&self) -> Option<NodeId> {
-        todo!()
+        self.leader
     }
 
     /// The members.
     pub fn members(&self) -> &[NodeId] {
-        todo!()
+        &self.members
     }
 
     /// Whether it was learned from a member's own answer, not a table's.
     pub fn own(&self) -> bool {
-        todo!()
+        self.own
     }
 
     /// Whether a node it names has failed or refused as no member.
     pub fn failed(&self) -> bool {
-        todo!()
+        self.failed
     }
 
     /// Whether its leader has failed since it was learned or last answered.
     pub fn stale(&self) -> bool {
-        todo!()
+        self.stale
     }
 }
 
@@ -129,32 +129,63 @@ pub struct Routes {
 impl Routes {
     /// No routes, for a fleet of `partitions`, with `seeds` to start from.
     pub fn new(partitions: u32, seeds: Vec<String>) -> Routes {
-        todo!()
+        Routes {
+            partitions,
+            seeds,
+            seed: 0,
+            known: BTreeMap::new(),
+            book: BTreeMap::new(),
+            answered: None,
+            max_hops: MAX_HOPS,
+        }
     }
 
     /// The routes with another hop bound.
     pub fn with_max_hops(mut self, max_hops: u32) -> Routes {
-        todo!()
+        self.max_hops = max_hops;
+        self
     }
 
     /// The most refusals a request follows: [`MAX_HOPS`] unless set.
     pub fn max_hops(&self) -> u32 {
-        todo!()
+        self.max_hops
     }
 
     /// Partition `p`'s route, if one is known.
     pub fn route(&self, p: u32) -> Option<&Route> {
-        todo!()
+        self.known.get(&p)?.route.as_ref()
     }
 
     /// The client address of `node`, if one is known.
     pub fn address(&self, node: NodeId) -> Option<&str> {
-        todo!()
+        self.book.get(&node).map(String::as_str)
     }
 
     /// Learns from an entry, `own` if a member gave it of its own replica.
     pub fn learn(&mut self, entry: &Entry, own: bool) {
-        todo!()
+        let p = entry.partition();
+        if p >= self.partitions {
+            return;
+        }
+        let known = self.known.entry(p).or_default();
+        let replace = match &known.route {
+            None => true,
+            Some(r) if own && !r.own && r.failed => true,
+            Some(r) if !own && r.own && !r.failed => false,
+            Some(r) => (entry.count(), entry.epoch(), entry.view()) >= r.rank(),
+        };
+        if replace {
+            known.route = Some(Route::from_entry(entry, own));
+        }
+        for m in entry.members() {
+            if let Some(a) = m.address(USE_CLIENT) {
+                if replace {
+                    self.book.insert(m.node(), a.to_owned());
+                } else {
+                    self.book.entry(m.node()).or_insert_with(|| a.to_owned());
+                }
+            }
+        }
     }
 
     /// Takes a refusal of a request for `p` by `from`, with the entry it
@@ -171,19 +202,67 @@ impl Routes {
         entry: Option<&Entry>,
         own: bool,
     ) -> Option<NodeId> {
-        todo!()
+        if p >= self.partitions {
+            return None;
+        }
+        let known = self.known.entry(p).or_default();
+        if let Some(r) = &mut known.route
+            && !own
+            && r.names(from)
+        {
+            r.failed = true;
+        }
+        known.last_failed = Some(from);
+        if let Some(e) = entry {
+            self.learn(e, own);
+        }
+        if let Some(r) = self.known.get_mut(&p).and_then(|k| k.route.as_mut())
+            && r.leader == Some(from)
+        {
+            r.leader = None;
+        }
+        entry.and_then(Entry::leader).filter(|&l| l != from)
     }
 
     /// Takes a failure to reach a node for `p`: `node` if the request went to
     /// one the route names, none if it went to a seed or an answered address.
     pub fn failed(&mut self, p: u32, node: Option<NodeId>) {
-        todo!()
+        let Some(node) = node else {
+            if !self.seeds.is_empty() {
+                self.seed = (self.seed + 1) % self.seeds.len();
+            }
+            return;
+        };
+        if let Some(known) = self.known.get_mut(&p) {
+            known.last_failed = Some(node);
+            if let Some(r) = &mut known.route {
+                if r.leader == Some(node) {
+                    r.stale = true;
+                }
+                if r.names(node) {
+                    r.failed = true;
+                }
+            }
+        }
     }
 
     /// Takes an answer for `p` from the address `addr`: from `node`, the
     /// leader, if the reply carried a position.
     pub fn answered(&mut self, p: u32, node: Option<NodeId>, addr: &str) {
-        todo!()
+        self.answered = Some(addr.to_owned());
+        let Some(node) = node else {
+            return;
+        };
+        self.book.insert(node, addr.to_owned());
+        if let Some(known) = self.known.get_mut(&p) {
+            if known.last_failed == Some(node) {
+                known.last_failed = None;
+            }
+            if let Some(r) = &mut known.route {
+                r.leader = Some(node);
+                r.stale = false;
+            }
+        }
     }
 
     /// Where the next request for `p` goes: the route's leader if it has an
@@ -191,6 +270,36 @@ impl Routes {
     /// starting after the last that failed; else the address that last
     /// answered anything; else the seeds in turn.
     pub fn target(&self, p: u32) -> Target<'_> {
-        todo!()
+        if let Some(known) = self.known.get(&p)
+            && let Some(r) = &known.route
+        {
+            if let Some(l) = r.leader
+                && !r.stale
+                && let Some(a) = self.address(l)
+            {
+                return Target::Leader(l, a);
+            }
+            let n = r.members.len();
+            let after = known
+                .last_failed
+                .and_then(|f| r.members.iter().position(|&m| m == f))
+                .map_or(0, |i| i + 1);
+            for j in 0..n {
+                let m = r.members[(after + j) % n];
+                if Some(m) == known.last_failed {
+                    continue;
+                }
+                if let Some(a) = self.address(m) {
+                    return Target::Member(m, a);
+                }
+            }
+        }
+        if let Some(a) = &self.answered {
+            return Target::Answered(a);
+        }
+        match self.seeds.get(self.seed) {
+            Some(a) => Target::Seed(a),
+            None => Target::Nowhere,
+        }
     }
 }

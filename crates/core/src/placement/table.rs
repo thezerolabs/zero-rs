@@ -45,17 +45,17 @@ pub struct Slot {
 impl Slot {
     /// The best entry the table has seen for the partition.
     pub fn entry(&self) -> &Entry {
-        todo!()
+        &self.entry
     }
 
     /// Where it came from.
     pub fn source(&self) -> Source {
-        todo!()
+        self.source
     }
 
     /// The table's version when this slot last changed.
     pub fn version(&self) -> u64 {
-        todo!()
+        self.version
     }
 }
 
@@ -70,17 +70,17 @@ pub struct NodeSlot {
 impl NodeSlot {
     /// The best entry the table has seen for the node.
     pub fn entry(&self) -> &NodeEntry {
-        todo!()
+        &self.entry
     }
 
     /// Where it came from.
     pub fn source(&self) -> Source {
-        todo!()
+        self.source
     }
 
     /// The table's version when this slot last changed.
     pub fn version(&self) -> u64 {
-        todo!()
+        self.version
     }
 }
 
@@ -102,27 +102,39 @@ impl Table {
     /// An empty table for `partitions` partitions, 1 to [`MAX_PARTITIONS`].
     /// It takes one slot's room for each.
     pub fn new(partitions: u32) -> Result<Table, PlacementError> {
-        todo!()
+        if partitions == 0 || partitions > MAX_PARTITIONS {
+            return Err(PlacementError::Invalid(
+                "a count of partitions not 1 to 2^31",
+            ));
+        }
+        let mut slots = Vec::new();
+        slots.resize_with(partitions as usize, || None);
+        Ok(Table {
+            partitions,
+            slots,
+            nodes: BTreeMap::new(),
+            version: 0,
+        })
     }
 
     /// The count of partitions.
     pub fn partitions(&self) -> u32 {
-        todo!()
+        self.partitions
     }
 
     /// The table's version: how many entries it has taken.
     pub fn version(&self) -> u64 {
-        todo!()
+        self.version
     }
 
     /// Partition `p`'s slot, if anything has been taken for it.
     pub fn get(&self, p: u32) -> Option<&Slot> {
-        todo!()
+        self.slots.get(p as usize)?.as_ref()
     }
 
     /// Node `node`'s slot, if anything has been taken for it.
     pub fn node(&self, node: NodeId) -> Option<&NodeSlot> {
-        todo!()
+        self.nodes.get(&node)
     }
 
     /// The nodes' slots, by node number.
@@ -134,12 +146,40 @@ impl Table {
     /// the higher of the two sources. Refused if the partition is outside the
     /// table.
     pub fn merge(&mut self, entry: Entry, source: Source) -> Result<Merged, PlacementError> {
-        todo!()
+        let p = self.index(&entry)?;
+        Ok(self.put(p, entry, source))
     }
 
     /// Takes `entry` if it outranks the node's slot, as [`Table::merge`].
     pub fn merge_node(&mut self, entry: NodeEntry, source: Source) -> Merged {
-        todo!()
+        match self.nodes.get_mut(&entry.node()) {
+            Some(slot) => match entry.cmp(&slot.entry) {
+                Ordering::Greater => {
+                    self.version += 1;
+                    *slot = NodeSlot {
+                        entry,
+                        source,
+                        version: self.version,
+                    };
+                    Merged::Adopted
+                }
+                Ordering::Equal => {
+                    slot.source = slot.source.max(source);
+                    Merged::Kept
+                }
+                Ordering::Less => Merged::Kept,
+            },
+            None => {
+                self.version += 1;
+                let slot = NodeSlot {
+                    entry: entry.clone(),
+                    source,
+                    version: self.version,
+                };
+                self.nodes.insert(entry.node(), slot);
+                Merged::Adopted
+            }
+        }
     }
 
     /// A holder writes its own entry for a partition it holds.
@@ -149,7 +189,19 @@ impl Table {
     /// carries on into the holder's newer ones. It writes only if the result
     /// outranks the slot. Refused if the partition is outside the table.
     pub fn write_own(&mut self, own: Entry) -> Result<Merged, PlacementError> {
-        todo!()
+        let p = self.index(&own)?;
+        let candidate = match &self.slots[p] {
+            Some(slot) => {
+                let s = &slot.entry;
+                if (own.epoch(), own.view()) >= (s.epoch(), s.view()) && s.count() > own.count() {
+                    own.with_count(s.count())
+                } else {
+                    own
+                }
+            }
+            None => own,
+        };
+        Ok(self.put(p, candidate, Source::Own))
     }
 
     /// A primary corrects a slot that [disagrees](Entry::disagrees) with its
@@ -160,13 +212,21 @@ impl Table {
     /// count nothing can pass the slot, and nothing changes. A slot that does
     /// not disagree takes the ordinary [`Table::write_own`].
     pub fn correct(&mut self, own: Entry) -> Result<Merged, PlacementError> {
-        todo!()
+        let p = self.index(&own)?;
+        match &self.slots[p] {
+            Some(slot) if slot.entry.disagrees(&own) => match slot.entry.count().checked_add(1) {
+                Some(count) => Ok(self.put(p, own.with_count(count), Source::Own)),
+                None => Ok(Merged::AtLimit),
+            },
+            _ => self.write_own(own),
+        }
     }
 
     /// Whether the slot of `own`'s partition [disagrees](Entry::disagrees)
     /// with it: what arms a primary's check. An empty slot does not.
     pub fn disagrees(&self, own: &Entry) -> bool {
-        todo!()
+        self.get(own.partition())
+            .is_some_and(|slot| slot.entry.disagrees(own))
     }
 
     fn index(&self, entry: &Entry) -> Result<usize, PlacementError> {

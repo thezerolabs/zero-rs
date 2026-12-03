@@ -42,18 +42,18 @@ pub struct Learner {
 impl Learner {
     /// A learner of stint `stint` that joined for `record`.
     pub fn new(stint: u64, record: Option<(NodeId, u64)>) -> Learner {
-        todo!()
+        Learner { stint, record }
     }
 
     /// The learner's stint.
     pub fn stint(&self) -> u64 {
-        todo!()
+        self.stint
     }
 
     /// The member it is to replace, with that member's stint; none for an
     /// add.
     pub fn record(&self) -> Option<(NodeId, u64)> {
-        todo!()
+        self.record
     }
 }
 
@@ -171,33 +171,46 @@ pub struct MoveStep {
 impl MoveStep {
     /// A move of `partition` from `from` of stint `from_stint` to `to`.
     pub fn new(partition: u32, from: NodeId, from_stint: u64, to: NodeId) -> MoveStep {
-        todo!()
+        MoveStep {
+            partition,
+            from,
+            from_stint,
+            to,
+            to_stint: None,
+            keep: false,
+            keep_learner: false,
+            yes: false,
+        }
     }
 
     /// The move with the target's stint, as its join answered it.
     pub fn with_to_stint(mut self, stint: u64) -> MoveStep {
-        todo!()
+        self.to_stint = Some(stint);
+        self
     }
 
     /// The move told to keep `from`'s copy (`--keep`): nothing is forgotten.
     pub fn with_keep(mut self, keep: bool) -> MoveStep {
-        todo!()
+        self.keep = keep;
+        self
     }
 
     /// The move told to keep its learner when it gives up
     /// (`--keep-learner`).
     pub fn with_keep_learner(mut self, keep: bool) -> MoveStep {
-        todo!()
+        self.keep_learner = keep;
+        self
     }
 
     /// The move told to go on though it cuts the sharing graph (`--yes`).
     pub fn with_yes(mut self, yes: bool) -> MoveStep {
-        todo!()
+        self.yes = yes;
+        self
     }
 
     /// The partition.
     pub fn partition(&self) -> u32 {
-        todo!()
+        self.partition
     }
 
     /// The target's stint: the one the join answered, or else that of the
@@ -212,7 +225,12 @@ impl MoveStep {
 
     /// Whether `change` is this move's.
     pub fn owns(&self, change: &Change, s: &MemberState) -> bool {
-        todo!()
+        match (change, self.to_stint(s)) {
+            (Change::Replace { from, to }, Some(ts)) => {
+                *from == (self.from, self.from_stint) && *to == (self.to, ts)
+            }
+            _ => false,
+        }
     }
 
     /// Where `from` stands: still a member of its stint, or gone with the
@@ -230,20 +248,95 @@ impl MoveStep {
 
     /// The next step, from what the members show now.
     pub fn next(&self, s: &MemberState) -> Step {
-        todo!()
+        match self.ends(s) {
+            Ends::Committed => {
+                return if s.durable < s.members.len() / 2 + 1 {
+                    Step::Commit
+                } else if self.keep || s.forgotten {
+                    Step::Done
+                } else {
+                    Step::Forget
+                };
+            }
+            Ends::FromGone => return Step::Stop(Stop::FromNotMember),
+            Ends::Open => {}
+        }
+        if s.members.iter().any(|m| m.0 == self.to) {
+            return Step::Stop(Stop::ToMember);
+        }
+        if let Some(c) = &s.change
+            && self.owns(c, s)
+        {
+            return Step::Commit;
+        }
+        if s.members.len() == 1 {
+            return Step::Stop(Stop::SingleMember);
+        }
+        if s.cuts_graph && !self.yes {
+            return Step::Stop(Stop::Cut);
+        }
+        let Some(learner) = s.learner else {
+            return match s.change {
+                Some(c) => Step::Stop(Stop::OtherChange(c)),
+                None => Step::Join,
+            };
+        };
+        if learner.record != Some((self.from, self.from_stint)) {
+            return Step::Stop(Stop::OtherLearner(learner));
+        }
+        if self.to_stint.is_some_and(|ts| ts != learner.stint) {
+            return Step::Join;
+        }
+        if !s.caught_up {
+            Step::CatchUp
+        } else if !s.views_live {
+            Step::ViewsAndSinks
+        } else if let Some(c) = s.change {
+            Step::Wait(Wait::OtherChange(c))
+        } else {
+            match s.leader {
+                None => Step::Wait(Wait::Leader),
+                Some(l) if l == self.from => Step::Transfer,
+                Some(_) => Step::Register,
+            }
+        }
     }
 
     /// The step once the move has waited past its time limit: drop its
     /// learner, unless told to keep it.
     pub fn give_up(&self) -> Step {
-        todo!()
+        if self.keep_learner {
+            Step::Stop(Stop::TimedOut)
+        } else {
+            Step::DropLearner
+        }
     }
 
     /// The step of a cancel. `refused` is whether the primary refused to
     /// drop this move's change. Only this move's change and learner are
     /// dropped; a change handed out or committed is past cancelling.
     pub fn cancel(&self, s: &MemberState, refused: bool) -> Step {
-        todo!()
+        if refused {
+            return Step::Stop(Stop::ChangeDropRefused);
+        }
+        if matches!(self.ends(s), Ends::Committed) {
+            return Step::Stop(Stop::Committed);
+        }
+        if let Some(c) = &s.change
+            && self.owns(c, s)
+        {
+            return if s.handed_out {
+                Step::Stop(Stop::Committed)
+            } else {
+                Step::DropChange
+            };
+        }
+        if s.learner
+            .is_some_and(|l| l.record == Some((self.from, self.from_stint)))
+        {
+            return Step::DropLearner;
+        }
+        Step::Done
     }
 }
 
@@ -277,5 +370,10 @@ pub fn join(
     learners: usize,
     max_moves: usize,
 ) -> JoinAnswer {
-    todo!()
+    match held {
+        Some(l) if l.record == record => JoinAnswer::Has(l.stint),
+        Some(l) => JoinAnswer::Refused(*l),
+        None if learners >= max_moves => JoinAnswer::Overloaded,
+        None => JoinAnswer::Join,
+    }
 }

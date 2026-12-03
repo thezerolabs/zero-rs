@@ -45,17 +45,26 @@ impl Address {
     /// [`USE_ADMIN`] are the uses this version knows), of 1 to
     /// [`MAX_ADDRESS`] bytes.
     pub fn new(usage: u8, text: &str) -> Result<Address, PlacementError> {
-        todo!()
+        if usage == 0 {
+            return Err(PlacementError::Invalid("an address of use 0"));
+        }
+        if text.is_empty() || text.len() > MAX_ADDRESS {
+            return Err(PlacementError::Invalid("an address not of 1 to 128 bytes"));
+        }
+        Ok(Address {
+            usage,
+            text: text.to_owned(),
+        })
     }
 
     /// What the address is for.
     pub fn usage(&self) -> u8 {
-        todo!()
+        self.usage
     }
 
     /// The address.
     pub fn text(&self) -> &str {
-        todo!()
+        &self.text
     }
 }
 
@@ -75,28 +84,46 @@ impl Member {
         stint: u64,
         addresses: Vec<Address>,
     ) -> Result<Member, PlacementError> {
-        todo!()
+        if !is_node(node) {
+            return Err(PlacementError::Invalid("node 65,535"));
+        }
+        if addresses.is_empty() || addresses.len() > MAX_ADDRESSES {
+            return Err(PlacementError::Invalid("a member without 1 to 3 addresses"));
+        }
+        for (i, a) in addresses.iter().enumerate() {
+            if addresses[..i].iter().any(|b| b.usage == a.usage) {
+                return Err(PlacementError::Invalid("two addresses of one use"));
+            }
+        }
+        Ok(Member {
+            node,
+            stint,
+            addresses,
+        })
     }
 
     /// The node.
     pub fn node(&self) -> NodeId {
-        todo!()
+        self.node
     }
 
     /// The stint of the node's replica: it changes each time the node joins
     /// the partition again.
     pub fn stint(&self) -> u64 {
-        todo!()
+        self.stint
     }
 
     /// The member's addresses.
     pub fn addresses(&self) -> &[Address] {
-        todo!()
+        &self.addresses
     }
 
     /// The member's address for `usage`, if it has one.
     pub fn address(&self, usage: u8) -> Option<&str> {
-        todo!()
+        self.addresses
+            .iter()
+            .find(|a| a.usage == usage)
+            .map(Address::text)
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
@@ -182,12 +209,80 @@ impl Entry {
         leader: Option<NodeId>,
         members: Vec<Member>,
     ) -> Result<Entry, PlacementError> {
-        todo!()
+        check(partition, view, leader, &members)?;
+        let mut bytes = Vec::with_capacity(64);
+        bytes.push(FORMAT);
+        bytes.extend_from_slice(&partition.to_le_bytes());
+        put_var(&mut bytes, count);
+        let after_count = bytes.len();
+        put_var(&mut bytes, epoch);
+        put_var(&mut bytes, view.map_or(0, |v| v + 1));
+        put_var(&mut bytes, leader.map_or(0, |n| u64::from(n) + 1));
+        bytes.push(members.len() as u8);
+        for m in &members {
+            m.encode(&mut bytes);
+        }
+        if longest(bytes.len(), count) > MAX_ENTRY {
+            return Err(PlacementError::Invalid("an entry longer than MAX_ENTRY"));
+        }
+        Ok(Entry::from_inner(Inner {
+            hash: fnv1a64(&bytes),
+            bytes,
+            partition,
+            count,
+            epoch,
+            view,
+            leader,
+            members,
+            after_count,
+        }))
     }
 
     /// The entry these bytes encode, with any fields of later versions.
     pub fn decode(bytes: &[u8]) -> Result<Entry, PlacementError> {
-        todo!()
+        if bytes.len() > MAX_ENTRY {
+            return Err(PlacementError::Malformed("an entry longer than MAX_ENTRY"));
+        }
+        let mut r = Reader::new(bytes);
+        if r.u8()? != FORMAT {
+            return Err(PlacementError::Malformed("an entry not of format 1"));
+        }
+        let partition = r.u32()?;
+        let count = r.var()?;
+        let after_count = r.at;
+        let epoch = r.var()?;
+        let view = r.var()?.checked_sub(1);
+        let leader = match r.var()? {
+            0 => None,
+            n if n <= u64::from(u16::MAX) => Some((n - 1) as NodeId),
+            _ => return Err(PlacementError::Malformed("a leader past 65,534")),
+        };
+        let n = usize::from(r.u8()?);
+        if n == 0 || n > MAX_MEMBERS {
+            return Err(PlacementError::Malformed(
+                "an entry without 1 to 15 members",
+            ));
+        }
+        let mut members = Vec::with_capacity(n);
+        for _ in 0..n {
+            members.push(Member::decode(&mut r)?);
+        }
+        skip_extensions(&mut r)?;
+        check(partition, view, leader, &members)?;
+        if longest(bytes.len(), count) > MAX_ENTRY {
+            return Err(PlacementError::Malformed("an entry longer than MAX_ENTRY"));
+        }
+        Ok(Entry::from_inner(Inner {
+            bytes: bytes.to_vec(),
+            hash: fnv1a64(bytes),
+            partition,
+            count,
+            epoch,
+            view,
+            leader,
+            members,
+            after_count,
+        }))
     }
 
     fn from_inner(inner: Inner) -> Entry {
@@ -197,54 +292,70 @@ impl Entry {
     /// The same entry with another count: the rest of its bytes, fields of
     /// later versions included, are kept as they are.
     pub fn with_count(&self, count: u64) -> Entry {
-        todo!()
+        let old = &self.0;
+        let mut bytes = Vec::with_capacity(old.bytes.len() + 9);
+        bytes.extend_from_slice(&old.bytes[..COUNT_AT]);
+        put_var(&mut bytes, count);
+        let after_count = bytes.len();
+        bytes.extend_from_slice(&old.bytes[old.after_count..]);
+        Entry::from_inner(Inner {
+            hash: fnv1a64(&bytes),
+            bytes,
+            partition: old.partition,
+            count,
+            epoch: old.epoch,
+            view: old.view,
+            leader: old.leader,
+            members: old.members.clone(),
+            after_count,
+        })
     }
 
     /// The entry's bytes.
     pub fn bytes(&self) -> &[u8] {
-        todo!()
+        &self.0.bytes
     }
 
     /// [`fnv1a64`] of the entry's bytes.
     pub fn hash(&self) -> u64 {
-        todo!()
+        self.0.hash
     }
 
     /// The partition.
     pub fn partition(&self) -> u32 {
-        todo!()
+        self.0.partition
     }
 
     /// The count: raised only to pass a wrong entry, never by a change of
     /// members or leader.
     pub fn count(&self) -> u64 {
-        todo!()
+        self.0.count
     }
 
     /// The epoch of the partition's record: it rises with each change of
     /// members.
     pub fn epoch(&self) -> u64 {
-        todo!()
+        self.0.epoch
     }
 
     /// The view the leader was heard in, if one was.
     pub fn view(&self) -> Option<u64> {
-        todo!()
+        self.0.view
     }
 
     /// The leader as last heard of.
     pub fn leader(&self) -> Option<NodeId> {
-        todo!()
+        self.0.leader
     }
 
     /// The members, in the record's order.
     pub fn members(&self) -> &[Member] {
-        todo!()
+        &self.0.members
     }
 
     /// Whether `node` is a member.
     pub fn is_member(&self, node: NodeId) -> bool {
-        todo!()
+        self.0.members.iter().any(|m| m.node == node)
     }
 
     /// Whether the two entries differ in what the first version reads of
@@ -252,7 +363,8 @@ impl Entry {
     /// in order), the view or the leader. The count and fields of later
     /// versions are not contents.
     pub fn other_contents(&self, other: &Entry) -> bool {
-        todo!()
+        let (a, b) = (&self.0, &other.0);
+        a.epoch != b.epoch || a.view != b.view || a.leader != b.leader || a.members != b.members
     }
 
     /// Whether this entry, held in a table's slot, disagrees with `own`, the
@@ -262,7 +374,10 @@ impl Entry {
     /// This is what arms the primary's check; a slot that `own` outranks is
     /// passed by the ordinary write.
     pub fn disagrees(&self, own: &Entry) -> bool {
-        todo!()
+        self.other_contents(own)
+            && (self > own
+                || (self.count(), self.epoch(), self.view())
+                    == (own.count(), own.epoch(), own.view()))
     }
 
     fn key(&self) -> (u64, u64, Option<u64>, u64, &[u8]) {
@@ -407,52 +522,105 @@ impl NodeEntry {
         caught_up: bool,
         unheard: Vec<NodeId>,
     ) -> Result<NodeEntry, PlacementError> {
-        todo!()
+        check_node(node, &unheard)?;
+        let mut bytes = Vec::with_capacity(16 + 2 * unheard.len());
+        bytes.push(FORMAT);
+        bytes.extend_from_slice(&node.to_le_bytes());
+        put_var(&mut bytes, version);
+        put_var(&mut bytes, counter);
+        let flags = u8::from(draining) | (u8::from(caught_up) << 1);
+        bytes.push(flags);
+        put_var(&mut bytes, unheard.len() as u64);
+        for n in &unheard {
+            bytes.extend_from_slice(&n.to_le_bytes());
+        }
+        if bytes.len() > MAX_ENTRY {
+            return Err(PlacementError::Invalid(
+                "a node entry longer than MAX_ENTRY",
+            ));
+        }
+        Ok(NodeEntry(Arc::new(NodeInner {
+            hash: fnv1a64(&bytes),
+            bytes,
+            node,
+            version,
+            counter,
+            flags,
+            unheard,
+        })))
     }
 
     /// The node entry these bytes encode, with any fields of later versions.
     pub fn decode(bytes: &[u8]) -> Result<NodeEntry, PlacementError> {
-        todo!()
+        if bytes.len() > MAX_ENTRY {
+            return Err(PlacementError::Malformed(
+                "a node entry longer than MAX_ENTRY",
+            ));
+        }
+        let mut r = Reader::new(bytes);
+        if r.u8()? != FORMAT {
+            return Err(PlacementError::Malformed("a node entry not of format 1"));
+        }
+        let node = r.u16()?;
+        let version = r.var()?;
+        let counter = r.var()?;
+        let flags = r.u8()?;
+        let n = r.count(2)?;
+        let mut unheard = Vec::with_capacity(n);
+        for _ in 0..n {
+            unheard.push(r.u16()?);
+        }
+        skip_extensions(&mut r)?;
+        check_node(node, &unheard)?;
+        Ok(NodeEntry(Arc::new(NodeInner {
+            bytes: bytes.to_vec(),
+            hash: fnv1a64(bytes),
+            node,
+            version,
+            counter,
+            flags,
+            unheard,
+        })))
     }
 
     /// The entry's bytes.
     pub fn bytes(&self) -> &[u8] {
-        todo!()
+        &self.0.bytes
     }
 
     /// [`fnv1a64`] of the entry's bytes.
     pub fn hash(&self) -> u64 {
-        todo!()
+        self.0.hash
     }
 
     /// The node.
     pub fn node(&self) -> NodeId {
-        todo!()
+        self.0.node
     }
 
     /// The version: raised when what the node says changes.
     pub fn version(&self) -> u64 {
-        todo!()
+        self.0.version
     }
 
     /// The counter: raised at each heartbeat.
     pub fn counter(&self) -> u64 {
-        todo!()
+        self.0.counter
     }
 
     /// Whether the node is shedding the partitions it leads.
     pub fn draining(&self) -> bool {
-        todo!()
+        self.0.flags & 1 != 0
     }
 
     /// Whether the node's replicas are caught up.
     pub fn caught_up(&self) -> bool {
-        todo!()
+        self.0.flags & 2 != 0
     }
 
     /// The nodes this node cannot hear, rising.
     pub fn unheard(&self) -> &[NodeId] {
-        todo!()
+        &self.0.unheard
     }
 
     fn key(&self) -> (u64, u64, u64, &[u8]) {

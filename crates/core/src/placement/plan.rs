@@ -52,22 +52,22 @@ pub struct Plan {
 impl Plan {
     /// The moves, in the order they are to be made.
     pub fn moves(&self) -> &[Move] {
-        todo!()
+        &self.moves
     }
 
     /// The lists once every move is made.
     pub fn lists(&self) -> &Lists {
-        todo!()
+        &self.lists
     }
 
     /// The preferred leaders of those lists.
     pub fn leaders(&self) -> &Leaders {
-        todo!()
+        &self.leaders
     }
 
     /// Why the plan stopped short, if it did.
     pub fn stop(&self) -> Option<&PlanStop> {
-        todo!()
+        self.stop.as_ref()
     }
 }
 
@@ -99,7 +99,72 @@ pub fn plan(
     without: &[NodeId],
     marks: &Marks,
 ) -> Result<Plan, PlacementError> {
-    todo!()
+    if fleet.iter().chain(without).any(|&n| !is_node(n)) {
+        return Err(PlacementError::Invalid("node 65,535"));
+    }
+    let without: BTreeSet<NodeId> = without.iter().copied().collect();
+    let mut all: BTreeSet<NodeId> = fleet.iter().copied().collect();
+    all.extend(lists.lists.iter().flatten().copied());
+    let targets: Vec<NodeId> = all
+        .iter()
+        .copied()
+        .filter(|n| !without.contains(n))
+        .collect();
+    let longest = lists.lists.iter().map(Vec::len).max().unwrap_or(0);
+    if targets.len() < longest {
+        return Err(PlacementError::Invalid(
+            "fewer nodes to hold replicas than the longest list",
+        ));
+    }
+    let mut state = State::new(lists.clone(), &all);
+    let mut moves = Vec::new();
+    let mut stop = None;
+
+    // Phase 1: empty the nodes in `without`.
+    'empty: for p in 0..lists.partitions() {
+        let on: Vec<NodeId> = state
+            .lists
+            .members(p)
+            .iter()
+            .copied()
+            .filter(|n| without.contains(n))
+            .collect();
+        for from in on {
+            let mut choices: Vec<NodeId> = targets
+                .iter()
+                .copied()
+                .filter(|n| !state.lists.members(p).contains(n))
+                .collect();
+            choices.sort_by_key(|&n| (state.held(n), n));
+            let now = state.parts(None);
+            match choices
+                .into_iter()
+                .find(|&to| state.parts(Some((p, from, to))) <= now)
+            {
+                Some(to) => moves.push(state.apply(p, from, to)),
+                None => {
+                    stop = Some(PlanStop::Without {
+                        partition: p,
+                        node: from,
+                    });
+                    break 'empty;
+                }
+            }
+        }
+    }
+
+    // Phase 2: even the replicas.
+    if stop.is_none() {
+        stop = even(&mut state, &targets, &mut moves);
+    }
+
+    let leaders = preferred_leaders(cluster, &state.lists, marks);
+    Ok(Plan {
+        moves,
+        lists: state.lists,
+        leaders,
+        stop,
+    })
 }
 
 /// Moves one replica at a time from the most loaded node to the least until

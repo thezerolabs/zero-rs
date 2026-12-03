@@ -89,7 +89,9 @@ impl std::error::Error for PlacementError {}
 /// compute the same value from the same bytes: it is fixed for good, and a
 /// test pins its output.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    todo!()
+    let mut h = Fnv::new();
+    h.write(bytes);
+    h.finish()
 }
 
 /// FNV-1a over bytes given in pieces.
