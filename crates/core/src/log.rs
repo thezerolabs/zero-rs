@@ -82,6 +82,39 @@ impl Records {
     }
 }
 
+/// What an answer promises about the record it names.
+///
+/// A log with one point makes every record durable before its append
+/// completes, so everything it answers is `Durable`. The log of a replication
+/// group whose appends complete once enough replicas hold a batch in memory
+/// has two points: [`Log::last`], where its appends complete, and
+/// [`Log::durable`], below which every record is on the disks of enough
+/// replicas.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Promise {
+    /// The record is durable: it survives a crash of every replica.
+    #[default]
+    Durable,
+    /// The record is held in memory by enough replicas, and may not yet be
+    /// on their disks. On a read, the answer may reflect such records.
+    Replicated,
+}
+
+/// What an answer promised when it was released: the promise it reached, and
+/// the durable point at that moment.
+///
+/// An answer that asked for [`Promise::Replicated`] is released at the
+/// earlier of the two points that cover it, and reaches `Durable` when the
+/// durable point came first.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Release {
+    /// The stronger promise reached at release.
+    pub promise: Promise,
+    /// The log's durable point at release: every record at or below it is
+    /// durable.
+    pub durable_through: Lsn,
+}
+
 /// An append-only log for one partition.
 ///
 /// The contract every backend keeps:
@@ -96,7 +129,19 @@ impl Records {
 ///   fails its checksum. Damage anywhere else is an error.
 pub trait Log: Send + 'static {
     /// The position of the last durable record, or zero for an empty log.
+    ///
+    /// A log with two points ([`Log::durable`]) gives here the position its
+    /// last append completed at, which may be above the durable point.
     fn last(&self) -> Lsn;
+
+    /// The position of the last record known durable, at or below
+    /// [`Log::last`]. The default is `last()`, for a log with one point. A
+    /// log whose appends complete before their records are durable, as a
+    /// replicated one may, gives here how far they are, and never moves it
+    /// back.
+    fn durable(&self) -> Lsn {
+        self.last()
+    }
 
     /// The position of the first record still held, or `last() + 1` if none.
     fn first(&self) -> Lsn;

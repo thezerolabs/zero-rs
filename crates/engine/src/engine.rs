@@ -9,8 +9,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zr_core::record::{RecordWriter, put_group_record, put_var};
 use zr_core::{
-    App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, QueryCtx,
-    Records, Refusal, RefusalCode, Timestamp,
+    App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, Promise,
+    QueryCtx, Records, Refusal, RefusalCode, Release, Timestamp,
 };
 
 use crate::catchup::{CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
@@ -724,6 +724,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.durable
     }
 
+    /// The last position whose append the log has completed.
+    pub fn settled(&self) -> Lsn {
+        self.durable
+    }
+
     /// The time the engine was last given.
     pub fn now(&self) -> Timestamp {
         self.now
@@ -941,6 +946,18 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
     }
 
+    /// Decides a command, as [`Engine::command`] does, under `promise`.
+    pub fn command_with(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        command: A::Command,
+        _promise: Promise,
+    ) {
+        self.command(token, caller, idem, command);
+    }
+
     /// Decides a command.
     ///
     /// The outcome is `Accepted`, `Rejected` or `Refused`, and comes out of
@@ -1117,6 +1134,19 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// said, and the engine goes on. A query has the state to read only, so
     /// nothing was left half done (DX11231).
     pub fn query(&mut self, token: T, caller: &Caller<'_>, after: Option<Lsn>, query: &A::Query) {
+        self.query_with(token, caller, after, query, Promise::Durable);
+    }
+
+    /// Answers a query, as [`Engine::query`] does, read at the point
+    /// `promise` names.
+    pub fn query_with(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        after: Option<Lsn>,
+        query: &A::Query,
+        _promise: Promise,
+    ) {
         self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
@@ -1170,6 +1200,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Subscribes `token` to what is published for `key`. Items follow as
     /// `Push` outcomes for the same token.
     pub fn subscribe(&mut self, token: T, key: &[u8]) {
+        self.subscribe_with(token, key, Promise::Durable);
+    }
+
+    /// Subscribes, as [`Engine::subscribe`] does, read at the point
+    /// `promise` names.
+    pub fn subscribe_with(&mut self, token: T, key: &[u8], _promise: Promise) {
         self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
@@ -1207,6 +1243,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// subscriber that resumes after a position gets none of that record's
     /// items again. Signals are not in the log and are not caught up on.
     pub fn subscribe_after(&mut self, token: T, key: &[u8], after: Lsn) {
+        self.subscribe_after_with(token, key, after, Promise::Durable);
+    }
+
+    /// Subscribes after a position, as [`Engine::subscribe_after`] does,
+    /// read at the point `promise` names.
+    pub fn subscribe_after_with(&mut self, token: T, key: &[u8], after: Lsn, _promise: Promise) {
         self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
@@ -1217,7 +1259,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return self.refuse_held(token, Refusal::no_such_position());
         }
         if after == self.assigned {
-            return self.subscribe(token, key);
+            return self.subscribe_with(token, key, Promise::Durable);
         }
         if self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some() {
             return self.refuse(
@@ -1679,6 +1721,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// has not reached, and of a query the application panicked while
     /// answering.
     pub fn next_outcome(&mut self) -> Option<(T, Outcome<A>)> {
+        self.next_released()
+            .map(|(token, outcome, _)| (token, outcome))
+    }
+
+    /// The next outcome that may be released, as [`Engine::next_outcome`]
+    /// gives it, with what its release promised.
+    pub fn next_released(&mut self) -> Option<(T, Outcome<A>, Release)> {
         self.check();
         let held = match self.ready.pop_front() {
             Some(ready) => ready,
@@ -1702,7 +1751,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 }
             }
         }
-        Some((held.token, held.outcome))
+        let release = Release {
+            promise: Promise::Durable,
+            durable_through: self.durable,
+        };
+        Some((held.token, held.outcome, release))
     }
 
     // ---- inside
