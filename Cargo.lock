@@ -1127,6 +1127,7 @@ dependencies = [
  "zero-rs-cluster",
  "zero-rs-core",
  "zero-rs-io",
+ "zero-rs-state",
  "zero-rs-testkit",
  "zero-rs-wal",
 ]
@@ -1319,6 +1320,14 @@ dependencies = [
  "serde_json",
  "zero-rs-core",
  "zero-rs-gateway",
+]
+
+[[package]]
+name = "zero-rs-state"
+version = "0.2.0"
+dependencies = [
+ "zero-rs-base",
+ "zero-rs-core",
 ]
 
 [[package]]
