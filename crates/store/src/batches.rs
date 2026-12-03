@@ -1396,6 +1396,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_left_in_doubt_is_settled_by_the_next_start_even_when_the_last_batch_kept_lost_its_header()
+     {
+        let mut doubted = 0;
+        for seed in 0..32 {
+            let disk = formatted(1000 + seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 5, b"cut");
+            // The batch the cut keeps last has lost its record and its
+            // header: a start cannot tell where it ends.
+            assert!(disk.corrupt(LOG, &batch_file(4), 8, 0x10));
+            assert!(disk.corrupt(LOG, &batch_file(4), BATCH_AT + 8, 0x10));
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            assert_eq!(store.run(DiskOp::Truncate { after: 4 }), DiskDone::Failed);
+            drop(store);
+            // The process starts again on the machine's cache, which shows
+            // the batch after the cut removed.
+            disk.crash_process();
+            let (store, first, _) = boot(&disk);
+            let last = first.batches.last();
+            assert!(
+                last.is_some_and(|b| b.first == 4 && b.header.is_none()),
+                "seed {seed}: {:?}",
+                firsts(&first)
+            );
+            doubted += u32::from(disk.durable_names(LOG).contains(&batch_file(5)));
+            drop(store);
+            // What the start reported is what every later start reports.
+            disk.crash();
+            let (_, second, _) = boot(&disk);
+            assert_eq!(firsts(&second), firsts(&first), "seed {seed}");
+        }
+        assert!(doubted > 0, "no failed sync left the cut in doubt");
+    }
+
+    #[test]
     fn a_failed_write_stops_the_store_and_what_follows_fails() {
         let disk = formatted(4);
         let (mut store, _, _) = boot(&disk);
