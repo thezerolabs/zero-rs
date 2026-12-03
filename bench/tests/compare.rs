@@ -146,6 +146,46 @@ fn check(fields: &[(String, String)], level: &str, nodes: u64) {
     }
 }
 
+/// The whole number written just before `words` in `text`, at their first
+/// place.
+fn number_before(text: &str, words: &str) -> u64 {
+    let (head, _) = text
+        .split_once(words)
+        .unwrap_or_else(|| panic!("no {words:?} in {text:?}"));
+    head.rsplit(' ')
+        .next()
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("no number before {words:?} in {text:?}"))
+}
+
+/// What the log of node `node` did for the batches it appended, as the
+/// node's line of syncs says: the batches, their durable writes, their file
+/// syncs and their directory syncs, apart from what the store did as it
+/// opened and for its other operations.
+fn appended_by(text: &str, node: usize) -> [u64; 4] {
+    let head = format!("syncs of node {node}: ");
+    let line = text
+        .lines()
+        .find_map(|line| line.strip_prefix(head.as_str()))
+        .unwrap_or_else(|| panic!("no line that starts {head:?} in {text}"));
+    // The appends come before the first `;`, the other operations after.
+    let appends = line.split(';').next().unwrap_or_default();
+    [
+        " batches appended",
+        " durable writes",
+        " file syncs",
+        " directory syncs",
+    ]
+    .map(|words| number_before(appends, words))
+}
+
+/// The line of a run that starts with `head`.
+fn line_starting<'a>(text: &'a str, head: &str) -> &'a str {
+    text.lines()
+        .find(|line| line.starts_with(head))
+        .unwrap_or_else(|| panic!("no line that starts {head:?} in {text}"))
+}
+
 /// A directory of this test's own, which is not there yet.
 fn fresh_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("zr-bench-compare-{name}-{}", std::process::id()));
@@ -231,7 +271,90 @@ fn a_run_that_waits_for_a_majority_of_three_nodes_accounts_for_every_message() {
             "{text}"
         );
     }
+    // A majority of the nodes, at least, made the batches it was sent
+    // durable: written, then synced, file and directory. What a store did as
+    // it opened is not counted here.
+    let synced = (0..3)
+        .filter(|&node| appended_by(&text, node).iter().all(|&n| n > 0))
+        .count();
+    assert!(synced >= 2, "{synced} nodes synced the batches: {text}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_head_of_a_group_run_names_only_the_storage_its_nodes_honour() {
+    let dir = fresh_dir("quorum-head");
+    let path = dir.to_str().expect("a path in UTF-8");
+    let (text, ok, errors) = run(&[&["--level", "quorum", "--dir", path][..], &TINY[..]].concat());
+    assert!(ok, "{text}\n{errors}");
+    let head = line_starting(&text, "a group of 3 on the loopback interface");
+    assert!(head.contains("sync Full"), "{head}");
+    // The nodes' logs make plain writes and syncs only, which none of
+    // these change.
+    for unused in ["io_uring", " ring ", "direct I/O", "shared full flushes"] {
+        assert!(!head.contains(unused), "{unused:?} in {head}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_group_run_names_the_ports_its_nodes_bound() {
+    let dir = fresh_dir("quorum-ports");
+    let path = dir.to_str().expect("a path in UTF-8");
+    let (text, ok, errors) = run(&[&["--level", "quorum", "--dir", path][..], &TINY[..]].concat());
+    assert!(ok, "{text}\n{errors}");
+    let head = "the nodes listen for each other at ";
+    let line = line_starting(&text, head);
+    let listed = line[head.len()..]
+        .split_once(", by node")
+        .unwrap_or_else(|| panic!("{line}"))
+        .0;
+    let addresses: Vec<std::net::SocketAddr> = listed
+        .split(", ")
+        .map(|address| address.parse().unwrap_or_else(|_| panic!("{line}")))
+        .collect();
+    assert_eq!(addresses.len(), 3, "{line}");
+    for address in &addresses {
+        assert!(address.ip().is_loopback(), "{line}");
+        assert_ne!(address.port(), 0, "{line}");
+    }
+    let mut ports: Vec<u16> = addresses.iter().map(std::net::SocketAddr::port).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    assert_eq!(ports.len(), 3, "{line}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_group_is_refused_the_options_of_writes_its_nodes_do_not_make() {
+    let dir = fresh_dir("quorum-refused");
+    let path = dir.to_str().expect("a path in UTF-8");
+    let options = [
+        ["--uring", "off"],
+        ["--ring", "plain"],
+        ["--direct-io", "on"],
+        ["--shared-flush", "on"],
+    ];
+    // Every option is tried, and those taken are named together.
+    let taken: Vec<String> = options
+        .iter()
+        .filter_map(|option| {
+            let args = [
+                &["--level", "quorum", "--dir", path][..],
+                &option[..],
+                &TINY[..],
+            ]
+            .concat();
+            let (text, ok, errors) = run(&args);
+            let refused = !ok
+                && errors.contains(&format!("{}: ", option[0]))
+                && errors.contains("--level quorum");
+            (!refused).then(|| format!("{option:?}: {errors}{text}"))
+        })
+        .collect();
+    assert!(taken.is_empty(), "{taken:#?}");
+    // Nothing was started, so nothing was written.
+    assert!(!dir.exists());
 }
 
 #[test]
