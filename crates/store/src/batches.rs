@@ -333,7 +333,9 @@ impl BatchStore {
     /// another name and the copy renamed over it, and a file is made under
     /// the name after it and removed. The names a release removed are not
     /// made again: a start removes any that comes back, below the base its
-    /// superblock names.
+    /// superblock names, or, where no copy of the superblock can be
+    /// trusted, below the last place where a batch does not follow the one
+    /// before it.
     pub fn boot(
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
@@ -425,6 +427,29 @@ impl BatchStore {
             }
             file.sync()?;
             last_name = Some(name);
+        }
+        if !trusted {
+            // Removals of a release whose sync of the directory failed are
+            // each in doubt, and a crash of the machine keeps some and not
+            // others. A superblock that names no base cannot say which
+            // files are such leftovers, but the batches below the last
+            // place where one does not follow the one before it are: they
+            // go, and the log is what follows.
+            let gap = (1..batches.len()).rev().find(|&k| {
+                batches[k - 1]
+                    .header
+                    .as_ref()
+                    .is_some_and(|h| h.last().0.saturating_add(1) != batches[k].first)
+            });
+            if let Some(k) = gap {
+                let from = batches[k].first;
+                for (_, name) in names.iter().take_while(|(first, _)| *first < from) {
+                    log.remove(name)?;
+                    stats.leftovers += 1;
+                }
+                batches.drain(..k);
+                held.retain(|h| !matches!(h, Held::Durable { first, .. } if *first < from));
+            }
         }
         if log.exists(REMADE)? {
             log.remove(REMADE)?;
