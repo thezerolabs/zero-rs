@@ -56,9 +56,21 @@ pub const RECEIVED_SNAPSHOT: &str = "received.part";
 
 const SECTOR: usize = 512;
 
-/// The name a start copies the file of the log's last batch to before it
-/// renames the copy over that file. No batch's file has it.
-const REMADE: &str = "remade.part";
+/// The file a start copies the file of the log's last batch into before it
+/// renames the copy over that file. The start then makes it again, of
+/// zeros, as long as the largest file of a batch any start has found, so
+/// that the next start's copy takes no more room on the disk than the file
+/// it replaces. No batch's file has its name.
+const SPARE: &str = "spare.part";
+
+/// What a start writes over the first sector of the spare before it copies
+/// a batch into it: no persist record of any batch. If the write of the
+/// record that follows is lost, the copy's record reads as damaged, which
+/// a start never drops, rather than as never written.
+const SPARE_MARK: [u8; SECTOR] = [0xff; SECTOR];
+
+/// The bytes of zeros the spare is made with at each write.
+const SPARE_CHUNK: usize = 64 * 1024;
 
 /// The name of the file of the batch that starts at `first`.
 pub fn batch_file(first: u64) -> String {
@@ -168,6 +180,51 @@ fn read_all(file: &dyn File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Writes `bytes`, all of the file of a batch, into the spare as an append
+/// writes a batch, each step synced: the length, with a first sector that
+/// is no persist record; then the record; then the batch. Returns the
+/// length the spare had, none if there was no spare. Fails with
+/// [`io::ErrorKind::StorageFull`] if the disk has no room for it.
+fn copy_into_spare(log: &dyn Dir, bytes: &[u8]) -> io::Result<u64> {
+    let mut spare = if log.exists(SPARE)? {
+        log.open(SPARE)?
+    } else {
+        log.create(SPARE)?
+    };
+    let had = spare.len()?;
+    let head = bytes.len().min(SECTOR);
+    spare.set_len(bytes.len() as u64)?;
+    spare.write_at(0, &SPARE_MARK[..head])?;
+    spare.sync()?;
+    spare.write_at(0, &bytes[..head])?;
+    spare.sync()?;
+    if bytes.len() > head {
+        spare.write_at(BATCH_AT, &bytes[head..])?;
+        spare.sync()?;
+    }
+    Ok(had)
+}
+
+/// Makes the spare anew: `len` bytes of zeros, synced, or as many of them
+/// as the disk has room for.
+fn make_spare(log: &dyn Dir, len: u64) -> io::Result<()> {
+    let mut spare = log.create(SPARE)?;
+    let zeros = vec![0u8; len.min(SPARE_CHUNK as u64) as usize];
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(zeros.len() as u64);
+        match spare.write_at(at, &zeros[..n as usize]) {
+            Ok(()) => at += n,
+            Err(e) if e.kind() == io::ErrorKind::StorageFull => break,
+            Err(e) => return Err(e),
+        }
+    }
+    match spare.sync() {
+        Err(e) if e.kind() == io::ErrorKind::StorageFull => Ok(()),
+        done => done,
+    }
+}
+
 fn log_io(e: LogError) -> io::Error {
     match e {
         LogError::Io(e) => e,
@@ -190,6 +247,10 @@ pub struct BootStats {
     pub leftovers: u64,
     /// Superblocks that could not be trusted.
     pub untrusted: u64,
+    /// Starts that could not copy the file of the log's last batch for
+    /// want of room on the disk: its name is left as the write that made it
+    /// left it.
+    pub uncopied: u64,
 }
 
 /// What a store did while it ran, for the report of a run.
@@ -334,6 +395,23 @@ impl BatchStore {
     /// the name after it and removed. The names a release removed are not
     /// made again: a start removes any that comes back, below the base its
     /// superblock names.
+    ///
+    /// The copy is written as an append writes a batch, a step at a time,
+    /// each synced, so that no one write the disk loses or misdirects at a
+    /// sync takes the batch away: first the file's length, with a first
+    /// sector that is no persist record; then the record; then the batch.
+    /// A record lost leaves a first sector that reads as damaged, and a
+    /// batch that checks, whose record the next start writes again; a
+    /// batch lost leaves a whole record, and a batch reported faulty.
+    ///
+    /// The copy is made in a spare file that a start leaves as long as the
+    /// largest file of a batch it found, so that it takes no more room on
+    /// the disk than the file it replaces, and a start on a full disk
+    /// makes it. On a file system that writes every change to new blocks
+    /// (copy on write) the copy can still need room. When the disk has no
+    /// room for it, the start leaves the last file as it is, its name as
+    /// the write that made it left it, and counts it
+    /// ([`BootStats::uncopied`]).
     pub fn boot(
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
@@ -377,11 +455,14 @@ impl BatchStore {
         let mut batches = Vec::with_capacity(names.len());
         let mut held = Vec::new();
         let last = names.len().checked_sub(1);
-        // The name of the file of the last batch reported.
+        // The name of the file of the last batch reported, and the length
+        // of the longest file of a batch found.
         let mut last_name = None;
+        let mut longest = 0;
         for (i, (first, name)) in names.iter().enumerate() {
             let mut file = log.open(name)?;
             let bytes = read_all(&*file)?;
+            longest = longest.max(bytes.len() as u64);
             let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
             let record = record_of(&bytes, *first);
             match check_batch(frame) {
@@ -426,16 +507,16 @@ impl BatchStore {
             file.sync()?;
             last_name = Some(name);
         }
-        if log.exists(REMADE)? {
-            log.remove(REMADE)?;
-        }
         if let Some(name) = last_name {
             let bytes = read_all(&*log.open(name)?)?;
-            let mut copy = log.create(REMADE)?;
-            copy.write_at(0, &bytes)?;
-            copy.sync()?;
-            drop(copy);
-            log.rename(REMADE, name)?;
+            match copy_into_spare(&*log, &bytes) {
+                Ok(had) => {
+                    log.rename(SPARE, name)?;
+                    make_spare(&*log, had.max(longest))?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::StorageFull => stats.uncopied += 1,
+                Err(e) => return Err(e),
+            }
         }
         // Where the batch after the last one reported starts, if that is
         // known: after the base, in a log that holds no batch.
@@ -1541,6 +1622,72 @@ mod tests {
         assert_eq!(firsts(&found), [1, 2, 3]);
         assert!(found.batches.iter().all(|b| b.intact));
         assert_eq!(stats.dropped, 0);
+    }
+
+    #[test]
+    fn a_start_after_a_start_copies_the_last_batch_on_a_full_disk_and_a_first_start_skips_it() {
+        let disk = formatted(1310);
+        drop(boot(&disk));
+        // A start of a log that holds no batch leaves its directory empty.
+        assert_eq!(disk.dir(LOG).list().unwrap(), Vec::<String>::new());
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 3, &[3u8; 2000]);
+        drop(store);
+        // The first start of the log with batches in it makes the spare.
+        let (_, _, stats) = boot(&disk);
+        assert_eq!(stats.uncopied, 0);
+        let longest = disk.read_file(LOG, &batch_file(3)).unwrap().len();
+        assert_eq!(disk.read_file(LOG, SPARE).unwrap().len(), longest);
+        disk.set_room(Some(0));
+        for _ in 0..2 {
+            let (_, found, stats) = boot(&disk);
+            assert_eq!(firsts(&found), [1, 2, 3]);
+            assert!(found.batches.iter().all(|b| b.intact));
+            assert_eq!(stats.uncopied, 0);
+            assert_eq!(disk.read_file(LOG, SPARE).unwrap().len(), longest);
+        }
+
+        // A first start on a full disk has no spare to copy into.
+        let disk = formatted(1311);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 3, &[3u8; 2000]);
+        drop(store);
+        disk.set_room(Some(0));
+        let (_, found, stats) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 3]);
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(stats.uncopied, 1);
+        // Nor once room is made again does any batch go.
+        disk.set_room(None);
+        drop(boot(&disk));
+        disk.crash();
+        let (_, found, stats) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 3]);
+        assert_eq!(stats.uncopied, 0);
+    }
+
+    #[test]
+    fn a_start_on_a_full_disk_skips_the_copy_of_a_last_batch_longer_than_its_spare() {
+        let disk = formatted(1320);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 3, &[3u8; 500]);
+        drop(store);
+        // The spare is made as long as the files of these batches.
+        drop(boot(&disk));
+        let (mut store, _, _) = boot(&disk);
+        let parent = check_batch(&frames[2]).unwrap().hash();
+        let (four, _) = frame(4, parent, &[4u8; 5000]);
+        let op = DiskOp::Append {
+            first: 4,
+            frame: four,
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.set_room(Some(0));
+        let (_, found, stats) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 3, 4]);
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(stats.uncopied, 1);
     }
 
     #[test]
