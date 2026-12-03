@@ -206,6 +206,7 @@ impl DiskViewStore {
             secret: config.journal_secret,
             epoch: mark.epoch,
             segment_bytes: config.journal_segment_bytes,
+            max_batch_bytes: config.max_batch_bytes,
         };
         // Every record whose checkpoint is past the position the back stands
         // at goes back into the table.

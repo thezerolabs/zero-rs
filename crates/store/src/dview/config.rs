@@ -32,7 +32,9 @@ pub struct DiskViewConfig {
     pub table_bytes: u64,
     /// The size of a segment of the journal. A whole number of units of
     /// 4096 bytes (of the device's alignment for direct writes, where that
-    /// is larger), at least six. Default 128 MiB.
+    /// is larger), at least six, and large enough for the largest record
+    /// with the segment's header and one mark: a smaller setting is refused
+    /// at open. Default 128 MiB.
     pub journal_segment_bytes: u64,
     /// The most work, in bytes, a commit has the store behind the table do
     /// before it returns. Default 32 MiB.

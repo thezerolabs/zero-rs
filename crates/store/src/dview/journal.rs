@@ -89,6 +89,11 @@ fn parse_segment_name(name: &str) -> Option<u64> {
     parse_number(name.strip_suffix(SEGMENT_SUFFIX)?).filter(|seq| *seq > 0)
 }
 
+/// The bytes of the batch that holds a record of `payload` bytes.
+fn batch_len(payload: usize) -> usize {
+    BATCH_HEADER + 4 + payload
+}
+
 /// What a journal is opened with.
 pub(crate) struct JournalSettings {
     /// The secret its frames and marks are sealed under.
@@ -97,6 +102,8 @@ pub(crate) struct JournalSettings {
     pub epoch: u64,
     /// The size of a segment.
     pub segment_bytes: u64,
+    /// The largest record a commit may write.
+    pub max_batch_bytes: usize,
 }
 
 /// Why a record was not written.
@@ -168,7 +175,11 @@ fn layout_for(align: usize, secret: LogSecret) -> Result<Layout, StoreError> {
 
 /// The units of a segment of `segment_bytes`, or why a journal cannot have
 /// such segments.
-fn segment_units(layout: Layout, segment_bytes: u64) -> Result<u32, StoreError> {
+fn segment_units(
+    layout: Layout,
+    segment_bytes: u64,
+    max_batch_bytes: usize,
+) -> Result<u32, StoreError> {
     let unit = layout.unit() as u64;
     let units = segment_bytes / unit;
     if !segment_bytes.is_multiple_of(unit)
@@ -178,6 +189,15 @@ fn segment_units(layout: Layout, segment_bytes: u64) -> Result<u32, StoreError> 
         return Err(StoreError::Invalid(format!(
             "journal_segment_bytes of {segment_bytes} is not a whole number of units of {unit} \
              bytes, at least {MIN_SEGMENT_UNITS} of them and at most {MAX_SEGMENT_BYTES} bytes"
+        )));
+    }
+    // The largest record takes a write of its own in a segment of its own:
+    // the header, the mark at the head of the write, and the record.
+    let needed = (2 + u64::from(layout.frame_units(batch_len(max_batch_bytes)))) * unit;
+    if segment_bytes < needed {
+        return Err(StoreError::Invalid(format!(
+            "journal_segment_bytes of {segment_bytes} cannot hold a batch of max_batch_bytes \
+             ({max_batch_bytes}): a segment must be of {needed} bytes or more"
         )));
     }
     Ok(units as u32)
@@ -448,7 +468,7 @@ impl Journal {
             return Journal::start(dir, settings, after);
         };
         let layout = layout_for(dir.open(&segment_name(*first))?.direct_align(), secret)?;
-        let units = segment_units(layout, settings.segment_bytes)?;
+        let units = segment_units(layout, settings.segment_bytes, settings.max_batch_bytes)?;
 
         let mut reading = Reading {
             layout,
@@ -542,7 +562,7 @@ impl Journal {
         let secret = LogSecret::new(settings.secret);
         // Settings no device takes are refused before anything is made.
         if let Some(smallest) = Layout::new(MIN_UNIT, secret) {
-            segment_units(smallest, settings.segment_bytes)?;
+            segment_units(smallest, settings.segment_bytes, settings.max_batch_bytes)?;
         }
         let name = segment_name(1);
         remove_if_present(&*dir, &name)?;
@@ -556,7 +576,7 @@ impl Journal {
         made?;
         let mut file = dir.open(&name)?;
         let layout = layout_for(file.direct_align(), secret)?;
-        let units = match segment_units(layout, settings.segment_bytes) {
+        let units = match segment_units(layout, settings.segment_bytes, settings.max_batch_bytes) {
             Ok(units) => units,
             Err(e) => {
                 // The file holds nothing; if it stays, the next open
