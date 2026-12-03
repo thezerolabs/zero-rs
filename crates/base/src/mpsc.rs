@@ -168,19 +168,21 @@ impl<T> Sender<T> {
         self.len() == 0
     }
 
-    /// How many values have been pushed since the queue was made, wrapping
-    /// at the top of a `usize`. Read by a sender just after its own push,
-    /// it is past the position that push wrote: the value is out of the
-    /// queue once [`Sender::taken`] has reached it.
-    pub fn pushed(&self) -> usize {
-        self.queue.tail.load(Ordering::Relaxed) & !CLOSED
+    /// How many values have been pushed since the queue was made, as a
+    /// `u64` whatever the width of a `usize`, so that a caller keeps its
+    /// counts the same on every target. Read by a sender just after its own
+    /// push, it is past the
+    /// position that push wrote: the value is out of the queue once
+    /// [`Sender::taken`] has reached it.
+    pub fn pushed(&self) -> u64 {
+        (self.queue.tail.load(Ordering::Relaxed) & !CLOSED) as u64
     }
 
     /// How many values the receiver has taken since the queue was made,
-    /// wrapping as [`Sender::pushed`] does. It may lag behind the receiver,
+    /// counted as [`Sender::pushed`] is. It may lag behind the receiver,
     /// and never runs ahead of it.
-    pub fn taken(&self) -> usize {
-        self.queue.head.load(Ordering::Relaxed)
+    pub fn taken(&self) -> u64 {
+        self.queue.head.load(Ordering::Relaxed) as u64
     }
 }
 
