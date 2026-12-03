@@ -2568,7 +2568,12 @@ impl Replica {
             self.send_all(Body::StartViewChange, out);
             self.svc_sent = Some(now);
         }
-        if self.dvc_sent.is_none() && self.svc.count_ones() as usize >= self.f && self.clean() {
+        let first =
+            self.dvc_sent.is_none() && self.svc.count_ones() as usize >= self.f && self.clean();
+        // A log offered as not whole is offered again once it is whole: the
+        // new primary may be waiting for it.
+        let again = self.dvc_sent.is_some_and(|(_, d)| !d.whole) && self.clean();
+        if first || again {
             let head = self.log.head();
             let d = Dvc {
                 log_view: self.sb_durable.view,
@@ -2577,10 +2582,10 @@ impl Replica {
                 head_hash: self.log.hash_at(head).unwrap_or(0),
                 whole: self.clean(),
             };
-            if primary == me {
-                self.dvcs[me as usize] = Some(d);
-            } else {
+            if primary != me {
                 self.send_dvc(primary, d, out);
+            } else if self.install.is_none() {
+                self.dvcs[me as usize] = Some(d);
             }
             self.dvc_sent = Some((now, d));
         }
