@@ -2884,9 +2884,29 @@ impl Replica {
         }
     }
 
-    /// The new primary chooses the log the view starts from: the one with
-    /// the highest log view, then the highest head, from f + 1
-    /// DoViewChange messages.
+    /// The new primary chooses the log the view starts from, from f + 1
+    /// DoViewChange messages: the one with the highest log view, then the
+    /// highest head, a whole log before one that is not, then its own.
+    ///
+    /// A log that is not whole is never chosen (D315): its head may fall
+    /// short of where it ends, and the batch it cannot read may be committed
+    /// with no copy in another log offered. If the greatest log offered is
+    /// not whole, the choice is made over the whole logs alone once f + 1
+    /// of them are there, as over any f + 1 logs. Until then the primary
+    /// waits: a whole log that ends before the batch could lose it, and the
+    /// log that is not whole may still become whole and be offered again.
+    ///
+    /// A whole log that comes first holds every committed batch. A batch
+    /// committed in view w was acknowledged by f + 1 replicas, so one of the
+    /// f + 1 offering here holds it, with a log view of at least w and a
+    /// head at least where the batch starts, even where its log is not
+    /// whole. Every log whose log view is at least w and which reaches where
+    /// the batch starts holds the batch: a log is taken as a view's only
+    /// once it is that view's primary's, and is cut only where it is shown
+    /// to differ (D316). One whose log view is later than w reaches it, as
+    /// the log chosen for that view did; one of the same log view reaches
+    /// it if its head is at least that replica's. The whole log that comes
+    /// first is one or the other.
     fn choose(&mut self, now: Nanos) {
         let me = self.cfg.replica;
         let got: Vec<(u16, Dvc)> = self
@@ -2898,13 +2918,24 @@ impl Replica {
         if got.len() < self.f + 1 {
             return;
         }
-        let mut best = got[0];
-        for &(j, d) in &got[1..] {
-            let key = (d.log_view, d.head);
-            let top = (best.1.log_view, best.1.head);
-            if key > top || (key == top && j == me) {
-                best = (j, d);
+        let greatest = |offered: &[(u16, Dvc)]| {
+            let mut best = offered[0];
+            for &(j, d) in &offered[1..] {
+                let key = (d.log_view, d.head, d.whole);
+                let top = (best.1.log_view, best.1.head, best.1.whole);
+                if key > top || (key == top && j == me) {
+                    best = (j, d);
+                }
             }
+            best
+        };
+        let mut best = greatest(&got);
+        if !best.1.whole {
+            let whole: Vec<(u16, Dvc)> = got.iter().copied().filter(|(_, d)| d.whole).collect();
+            if whole.len() < self.f + 1 {
+                return;
+            }
+            best = greatest(&whole);
         }
         let commit = got.iter().map(|(_, d)| d.commit).max().unwrap_or(0);
         if commit > best.1.head {
