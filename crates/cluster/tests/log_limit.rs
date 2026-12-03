@@ -246,10 +246,10 @@ const CATCH_UP_WITHIN: usize = 4 * MAX;
 fn a_backup_that_comes_back_behind_its_peers_snapshots_while_commands_keep_coming_catches_up_within_a_bound()
  {
     let (mut g, mut newest, b, mut committed) = back_behind_snapshots(93, small_log);
-    // It comes back while commands keep coming. Its peers hold the
+    // It comes back while commands keep coming. Its peers keep the
     // batches after the snapshot they send it only while their logs have
-    // room for them; past that they release them, and it takes a newer
-    // snapshot. A snapshot here comes in one request, well before that.
+    // room for them. A snapshot here comes in one request, well before the
+    // room runs out.
     let caught_up = catch_up_under_load(&mut g, &mut newest, b, &mut committed, CATCH_UP_WITHIN);
     assert!(
         caught_up.is_some(),
@@ -269,9 +269,10 @@ const OUTRUN_ONCE_WITHIN: usize = 12 * MAX;
 fn a_backup_whose_snapshot_is_outrun_once_by_commands_that_keep_coming_takes_a_newer_one_and_catches_up_within_a_bound()
  {
     let (mut g, mut newest, b, mut committed) = back_behind_snapshots(94, small_chunks);
-    // While the snapshot comes in, the sender's log fills up; rather than
-    // refuse commands, it releases the batches after the snapshot, and the
-    // backup, finding them gone, takes a newer snapshot.
+    // A snapshot takes about as long to come in as the sender's log has
+    // room for. Rather than refuse commands, the sender releases past the
+    // snapshot it is sending: the backup, finding the batches after it
+    // gone, or the snapshot no longer named, takes a newer one.
     let caught_up = catch_up_under_load(&mut g, &mut newest, b, &mut committed, OUTRUN_ONCE_WITHIN);
     assert!(
         caught_up.is_some(),
@@ -291,10 +292,13 @@ fn a_backup_whose_snapshot_is_outrun_once_by_commands_that_keep_coming_takes_a_n
 fn a_backup_whose_snapshot_is_outrun_while_commands_keep_coming_holds_up_none_of_them_and_catches_up_once_they_pause()
  {
     let (mut g, mut newest, b, mut committed) = back_behind_snapshots(95, smaller_chunks);
-    // Each snapshot takes longer to come in than the sender's log has
-    // room for at this rate of commands, so while they keep coming the
-    // backup is outrun again and again. That is what the release hold
-    // trades for the clients: none of their commands is refused.
+    // A snapshot takes longer to come in than the sender's log has room
+    // for at this rate of commands. Rather than refuse them, the sender
+    // releases past the snapshot it is sending; it then no longer names
+    // it, and the backup starts over with the newest after a while. While
+    // the commands keep coming that happens again and again: the backup
+    // does not catch up, and none of the commands is refused. That is the
+    // trade the release hold makes.
     for _ in 0..20 * MAX {
         let k = committed.len();
         committed.push(commit_one(&mut g, &mut newest, k));
