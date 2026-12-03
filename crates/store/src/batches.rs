@@ -1085,6 +1085,12 @@ mod tests {
         assert!(!before.is_empty());
         let refused = BatchStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        // It says what to do.
+        let said = refused.to_string();
+        assert!(
+            said.contains("remove them") && said.contains("format again"),
+            "{said}"
+        );
         assert_eq!(disk.dir(LOG).list().unwrap(), before);
         assert!(!BatchStore::formatted(&*disk.dir(META)).unwrap());
     }
