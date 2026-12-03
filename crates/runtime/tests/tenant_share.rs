@@ -259,6 +259,42 @@ fn while_a_partition_takes_nothing_each_tenant_that_comes_finds_half_of_what_is_
 }
 
 #[test]
+fn requests_that_name_no_tenant_are_held_as_a_tenant_is_once_the_edge_carries_tenants() {
+    let log = MemLog::new();
+    let runtime = start(&log);
+    let mut port = runtime.edge(|| {}).unwrap();
+
+    log.hold(true);
+    fill_the_engine(&runtime, &mut port);
+    port.command(1, 1, of("a", "alice"), None, Command::Deposit(1))
+        .unwrap();
+    let (none, refusal) = flood(&mut port, 2, "");
+    let other = port.command(3, 1, of("b", "alice"), None, Command::Deposit(1));
+    port.flush();
+    let counted = (port.tenant_refused(), port.share_refused());
+    log.hold(false);
+
+    assert!(
+        other.is_ok(),
+        "requests that name no tenant kept a tenant out ({none} of them entered): {:?}",
+        other.err()
+    );
+    assert_eq!(
+        none, 13,
+        "requests that name no tenant hold at most half of what the others leave"
+    );
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert_eq!(
+        refusal.detail,
+        "the requests that name no tenant have their whole part of this edge's share of the partition's queue in use"
+    );
+    assert_eq!(counted, (1, 0), "refused as a tenant is, not at the share");
+    accepted_at(&mut port, 4 + 1 + none + 1);
+    drop(port);
+    runtime.shutdown();
+}
+
+#[test]
 fn a_tenants_part_set_at_the_share_leaves_the_share_alone_to_bound_it() {
     let log = MemLog::new();
     let runtime = Runtime::builder(Ledger)
