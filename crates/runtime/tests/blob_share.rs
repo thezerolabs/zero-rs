@@ -599,6 +599,34 @@ fn with_one_worker_a_tenants_blob_of_the_largest_size_leaves_another_tenant_room
 }
 
 #[test]
+fn with_one_or_two_workers_another_tenants_blob_of_the_largest_size_is_served() {
+    const LARGEST: usize = 1024;
+    for workers in [1, 2] {
+        let gate = Arc::new(Gate::default());
+        let runtime = gated(&gate, workers, LARGEST);
+        let mut ports: Vec<_> = (0..2).map(|_| runtime.edge(|| {}).unwrap()).collect();
+        let _open = OpenAtEnd(gate.clone());
+        let own = hold_workers(&runtime, &gate, workers);
+        let mut next = 0;
+        // Tenant a has a blob of the largest size wait; tenant b, which
+        // holds at most half of what a leaves of the bytes that may wait,
+        // still has one of the largest size wait beside it.
+        let a = send(&mut ports[0], &mut next, b"a", LARGEST);
+        assert!(a.is_ok(), "{workers} workers, tenant a: {a:?}");
+        let b = send(&mut ports[1], &mut next, b"b", LARGEST);
+        assert!(b.is_ok(), "{workers} workers, tenant b was refused: {b:?}");
+        gate.open();
+        stored(&mut ports[0], 1);
+        stored(&mut ports[1], 1);
+        for own in own {
+            assert!(matches!(own.wait_timeout(LONG), Ok(Ok(_))));
+        }
+        drop(ports);
+        runtime.shutdown();
+    }
+}
+
+#[test]
 fn a_server_that_carries_no_tenants_lets_one_blob_of_the_largest_size_wait_for_each_worker() {
     const LARGEST: usize = 1024;
     for workers in [1, 4] {
