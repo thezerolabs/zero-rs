@@ -45,9 +45,10 @@ pub enum ClusterRule {
     /// `distrusted_logs` counter), unless its disk lost or misplaced a write
     /// it reported durable, or failed a directory sync. Crashes and the
     /// other faults leave a log that follows on from where the superblock
-    /// says it starts and reaches the commit point it records; a replica
-    /// that does not trust its log cuts what it acknowledged, which is
-    /// safe only on at most f replicas.
+    /// says it starts and reaches the commit point it records. A replica
+    /// that does not trust its log forgets the views it voted in, and cuts
+    /// what it acknowledged where its batches do not follow each other;
+    /// that is safe only on at most f replicas.
     TrustedLog,
     /// A replica acknowledges a batch to its primary only once its own
     /// store has answered its write of that batch, and of every batch
