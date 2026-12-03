@@ -914,3 +914,421 @@ impl Reading<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use zr_io::{Faults, SimClock, SimDisk};
+    use zr_testkit::stores::IoSteps;
+
+    use super::*;
+
+    const VIEW: &str = "view";
+    const FILES: &str = "view/journal";
+    const MAX_BATCH: usize = 64 << 10;
+    const UNIT: u64 = MIN_UNIT as u64;
+
+    /// A journal with the smallest segments its largest record allows: the
+    /// header, one mark and the record, 19 units.
+    fn smallest() -> JournalSettings {
+        let units = 2 + batch_len(MAX_BATCH).div_ceil(UNIT as usize) as u64;
+        JournalSettings {
+            secret: 0x6a6f_7572_6e61_6c21,
+            epoch: 1,
+            segment_bytes: units * UNIT,
+            max_batch_bytes: MAX_BATCH,
+        }
+    }
+
+    /// The bytes of record `seq` of a run: a few bytes, a unit to the last
+    /// byte, several units, and every fifth the largest record there is.
+    fn payload(seq: u64) -> Vec<u8> {
+        let len = match seq % 5 {
+            0 => MAX_BATCH,
+            1 => 9,
+            2 => 5000,
+            3 => UNIT as usize - batch_len(0),
+            _ => 12_000,
+        };
+        (0..len)
+            .map(|i| (seq as usize * 31 + i * 7) as u8)
+            .collect()
+    }
+
+    /// The units the write of a record of `len` bytes takes: its mark and
+    /// its frame.
+    fn write_units(len: usize) -> u64 {
+        1 + batch_len(len).div_ceil(UNIT as usize) as u64
+    }
+
+    type Replayed = Vec<(u64, Vec<u8>)>;
+
+    /// Opens the journal under `view` and gathers what it replays.
+    fn open_after(
+        view: &dyn Dir,
+        settings: &JournalSettings,
+        after: u64,
+    ) -> Result<(Journal, Replayed), BackError> {
+        let mut replayed = Replayed::new();
+        let journal = Journal::open(view, settings, after, &mut |seq, record| {
+            replayed.push((seq, record.to_vec()));
+            true
+        })?;
+        Ok((journal, replayed))
+    }
+
+    fn append(journal: &mut Journal, bytes: &[u8]) -> Result<u64, AppendError> {
+        journal.append(|out| out.extend_from_slice(bytes))
+    }
+
+    /// The records numbered `from` to `to` of a run.
+    fn records(from: u64, to: u64) -> Replayed {
+        (from..=to).map(|seq| (seq, payload(seq))).collect()
+    }
+
+    const RECORDS: u64 = 14;
+
+    /// How far a run of commits got.
+    #[derive(Debug, Default)]
+    struct Ran {
+        /// The last record whose append returned.
+        acked: u64,
+        /// The record whose append was under way when the run ended.
+        in_flight: Option<u64>,
+        /// The record the store behind held everything up to.
+        through: u64,
+    }
+
+    /// Opens a journal under `view` and appends [`RECORDS`] records to it,
+    /// as a store does: after every fourth the store behind is taken to
+    /// hold all but the last two, and the journal lets go of what it can.
+    /// Stops at the first call that fails.
+    fn run(view: &dyn Dir) -> Ran {
+        let mut ran = Ran::default();
+        let Ok((mut journal, replayed)) = open_after(view, &smallest(), 0) else {
+            return ran;
+        };
+        assert!(replayed.is_empty());
+        for seq in 1..=RECORDS {
+            ran.in_flight = Some(seq);
+            match append(&mut journal, &payload(seq)) {
+                Ok(number) => assert_eq!(number, seq),
+                Err(_) => return ran,
+            }
+            ran.in_flight = None;
+            ran.acked = seq;
+            if seq % 4 == 0 {
+                ran.through = seq - 2;
+                if journal.release(ran.through).is_err() {
+                    return ran;
+                }
+            }
+            if journal.tend().is_err() {
+                return ran;
+            }
+        }
+        ran
+    }
+
+    /// The ways a crash treats what was not synced.
+    fn crashes() -> Vec<(&'static str, Faults)> {
+        let lose = Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        };
+        let tear = Faults {
+            crash_tear: (1, 1),
+            ..lose.clone()
+        };
+        vec![
+            ("a mix", Faults::default()),
+            (
+                "keeping",
+                Faults {
+                    crash_keep: (1, 1),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "tearing in blocks",
+                Faults {
+                    crash_tear_block: (1, 1),
+                    crash_scramble: (1, 1),
+                    ..tear.clone()
+                },
+            ),
+            (
+                "losing names",
+                Faults {
+                    crash_lose_dir: (1, 2),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "of the process alone",
+                Faults {
+                    crash_keep_cache: (1, 1),
+                    ..Faults::default()
+                },
+            ),
+            ("tearing", tear),
+            ("losing", lose),
+        ]
+    }
+
+    #[test]
+    fn a_journal_gives_back_what_was_appended_and_lets_go_of_what_is_released() {
+        let disk = SimDisk::new(1, SimClock::new(0));
+        let settings = smallest();
+        let (mut journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        assert!(replayed.is_empty());
+        assert_eq!(journal.last(), 0);
+        assert_eq!(journal.bytes(), UNIT);
+        for seq in 1..=30 {
+            let bytes = payload(seq);
+            assert_eq!(
+                journal.record_bytes(bytes.len()),
+                write_units(bytes.len()) * UNIT
+            );
+            let before = journal.written_bytes();
+            assert_eq!(append(&mut journal, &bytes).expect("append"), seq);
+            assert!(journal.written_bytes() - before >= write_units(bytes.len()) * UNIT);
+            journal.tend().expect("tend");
+        }
+        let held = journal.bytes();
+        assert!(
+            held > 6 * settings.segment_bytes,
+            "the run was meant to fill segments"
+        );
+        drop(journal);
+
+        let (mut journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        assert!(replayed == records(1, 30));
+        assert_eq!(journal.last(), 30);
+        assert_eq!(journal.bytes(), held);
+        journal.release(22).expect("release");
+        assert!(
+            journal.bytes() < held / 2,
+            "segments behind record 22 are let go of"
+        );
+        assert_eq!(append(&mut journal, &payload(31)).expect("append"), 31);
+        drop(journal);
+
+        let (journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 22).expect("open");
+        assert!(replayed == records(23, 31));
+        assert_eq!(journal.last(), 31);
+        drop(journal);
+        // The store behind may hold more than the journal was told to let
+        // go of: what it holds is not replayed.
+        let (journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 31).expect("open");
+        assert!(replayed.is_empty());
+        assert_eq!(journal.last(), 31);
+    }
+
+    #[test]
+    fn a_crash_at_any_step_of_a_run_of_commits_keeps_every_acknowledged_record() {
+        let settings = smallest();
+        let total = {
+            let disk = SimDisk::new(0, SimClock::new(0));
+            let steps = IoSteps::new();
+            let ran = run(&*steps.wrap(disk.dir(VIEW)));
+            assert_eq!(ran.acked, RECORDS, "the run with no crash");
+            steps.count()
+        };
+        assert!(total > 3 * RECORDS, "{total} steps");
+        let mut in_doubt_kept = 0;
+        let mut in_doubt_gone = 0;
+        for (kind, (name, faults)) in crashes().into_iter().enumerate() {
+            for step in 1..=total {
+                let what = format!("a crash {name} at step {step} of {total}");
+                let disk = SimDisk::new(step * 16 + kind as u64, SimClock::new(0));
+                disk.set_faults(faults.clone());
+                disk.record_rewrites();
+                let crash = disk.clone();
+                let steps = IoSteps::crash_at(step, move || crash.crash());
+                let ran = run(&*steps.wrap(disk.dir(VIEW)));
+                assert!(steps.crashed(), "{what}");
+
+                let (mut journal, replayed) =
+                    match open_after(&*disk.dir(VIEW), &settings, ran.through) {
+                        Ok(opened) => opened,
+                        Err(e) => panic!("{what}: the journal did not open after {ran:?}: {e:?}"),
+                    };
+                let mut expected = records(ran.through + 1, ran.acked);
+                if replayed.len() > expected.len()
+                    && let Some(seq) = ran.in_flight
+                {
+                    // The record under way was whole on the disk: it may
+                    // be kept, and then it is the next one.
+                    expected.push((seq, payload(seq)));
+                    in_doubt_kept += 1;
+                } else if ran.in_flight.is_some() {
+                    in_doubt_gone += 1;
+                }
+                assert!(
+                    replayed == expected,
+                    "{what}: after {ran:?} the journal gave back records {:?}",
+                    replayed.iter().map(|(seq, _)| *seq).collect::<Vec<_>>()
+                );
+                let last = expected.last().map_or(ran.through, |(seq, _)| *seq);
+                assert_eq!(journal.last(), last, "{what}");
+
+                // What a crash left after the last record does not keep
+                // the journal from going on.
+                let next = payload(last + 1);
+                assert_eq!(
+                    append(&mut journal, &next).expect("append"),
+                    last + 1,
+                    "{what}"
+                );
+                drop(journal);
+                expected.push((last + 1, next));
+                let (_, replayed) = open_after(&*disk.dir(VIEW), &settings, ran.through)
+                    .unwrap_or_else(|e| panic!("{what}: the second open after {ran:?}: {e:?}"));
+                assert!(replayed == expected, "{what}: after the second open");
+                // No unit that held anything was written a second time.
+                assert_eq!(disk.take_rewrites(), [], "{what}");
+            }
+        }
+        assert!(
+            in_doubt_kept > 0,
+            "no crash left the record under way whole"
+        );
+        assert!(in_doubt_gone > 0, "no crash took the record under way");
+    }
+
+    /// A journal of six records of a few bytes each in one segment, closed.
+    /// Record `k` is in units `2k` (its frame) after its mark in `2k - 1`.
+    fn six_records(disk: &SimDisk) -> JournalSettings {
+        let settings = smallest();
+        let (mut journal, _) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        for seq in 1..=6 {
+            assert_eq!(append(&mut journal, &[seq as u8; 40]).expect("append"), seq);
+        }
+        settings
+    }
+
+    /// Flips a bit in the body of the frame at `unit` of segment 1.
+    fn rot(disk: &SimDisk, unit: u64) {
+        let offset = unit * UNIT + BATCH_HEADER as u64 + 9;
+        assert!(disk.corrupt(FILES, &segment_name(1), offset, 0x10));
+    }
+
+    #[test]
+    fn a_record_that_fails_under_a_mark_that_vouches_for_it_is_damage_and_nothing_is_cut() {
+        for record in 1..=5u64 {
+            let disk = SimDisk::new(record, SimClock::new(0));
+            let settings = six_records(&disk);
+            rot(&disk, 2 * record);
+            let before = disk
+                .read_file(FILES, &segment_name(1))
+                .expect("the segment");
+            match open_after(&*disk.dir(VIEW), &settings, 0) {
+                Err(BackError::Damage(damage)) => {
+                    assert_eq!((damage.file, damage.unit), (1, 2 * record), "{damage:?}");
+                    assert_ne!(damage.expected, damage.found, "{damage:?}");
+                }
+                Err(e) => panic!("record {record}: {e:?}"),
+                Ok((journal, replayed)) => panic!(
+                    "record {record} of 6 fails its checksum under the mark that vouches for it, \
+                     and the journal opened with {} records, the last one {}",
+                    replayed.len(),
+                    journal.last()
+                ),
+            }
+            let after = disk
+                .read_file(FILES, &segment_name(1))
+                .expect("the segment");
+            assert!(
+                before == after,
+                "record {record}: the open changed the segment"
+            );
+            assert_eq!(disk.dir(FILES).list().expect("list"), vec![segment_name(1)]);
+        }
+    }
+
+    #[test]
+    fn a_record_that_fails_before_a_later_record_is_damage_even_with_no_mark_left() {
+        let disk = SimDisk::new(7, SimClock::new(0));
+        let settings = six_records(&disk);
+        // Record 3, and the mark after it, which says that it was written.
+        rot(&disk, 6);
+        assert!(disk.corrupt(FILES, &segment_name(1), 7 * UNIT + 20, 0x01));
+        match open_after(&*disk.dir(VIEW), &settings, 0) {
+            Err(BackError::Damage(damage)) => {
+                assert_eq!((damage.file, damage.unit), (1, 6), "{damage:?}");
+            }
+            Err(e) => panic!("{e:?}"),
+            Ok((journal, _)) => panic!(
+                "record 3 of 6 fails and record 4 follows it, and the journal opened with {} \
+                 records",
+                journal.last()
+            ),
+        }
+    }
+
+    #[test]
+    fn a_record_the_store_behind_holds_may_fail_and_is_not_damage() {
+        let disk = SimDisk::new(8, SimClock::new(0));
+        let settings = six_records(&disk);
+        rot(&disk, 4);
+        let (journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 3).expect("open");
+        assert_eq!(journal.last(), 6);
+        let numbers: Vec<u64> = replayed.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(numbers, [4, 5, 6]);
+    }
+
+    #[test]
+    fn the_last_record_failing_with_no_mark_after_it_reads_as_a_write_cut_short() {
+        let disk = SimDisk::new(9, SimClock::new(0));
+        let settings = six_records(&disk);
+        rot(&disk, 12);
+        let (mut journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        assert_eq!(replayed.len(), 5);
+        assert_eq!(journal.last(), 5);
+        // The next record goes after what is left of the one that failed.
+        assert_eq!(append(&mut journal, b"again").expect("append"), 6);
+        drop(journal);
+        let (_, replayed) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        assert_eq!(replayed.len(), 6);
+        assert_eq!(replayed[5], (6, b"again".to_vec()));
+    }
+
+    #[test]
+    fn a_journal_whose_records_are_gone_while_the_store_behind_names_one_is_damage() {
+        let disk = SimDisk::new(10, SimClock::new(0));
+        let settings = smallest();
+        match open_after(&*disk.dir(VIEW), &settings, 4) {
+            Err(BackError::Damage(_)) => {}
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => panic!("a journal with no record opened after record 4"),
+        }
+        assert!(disk.dir(FILES).list().expect("list").is_empty());
+    }
+
+    #[test]
+    fn a_journal_is_not_opened_under_another_secret_or_another_size_of_segment() {
+        let disk = SimDisk::new(11, SimClock::new(0));
+        let settings = six_records(&disk);
+        let other = JournalSettings {
+            secret: settings.secret + 1,
+            ..smallest()
+        };
+        let refused = open_after(&*disk.dir(VIEW), &other, 0).err();
+        assert!(
+            matches!(refused, Some(BackError::Store(StoreError::Invalid(_)))),
+            "{refused:?}"
+        );
+        let larger = JournalSettings {
+            segment_bytes: settings.segment_bytes + UNIT,
+            ..smallest()
+        };
+        let refused = open_after(&*disk.dir(VIEW), &larger, 0).err();
+        assert!(
+            matches!(refused, Some(BackError::Store(StoreError::Invalid(_)))),
+            "{refused:?}"
+        );
+        let (_, replayed) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        assert_eq!(replayed.len(), 6);
+    }
+}
