@@ -17,6 +17,20 @@ fn open(disk: &SimDisk, back: &MemBackDisk, config: &DiskViewConfig) -> DiskView
     DiskViewStore::open(disk.dir(DIR), config.clone(), back).expect("open")
 }
 
+/// Settings under which the table is handed on at every commit, a scan
+/// takes many pages, and the journal goes from segment to segment.
+fn small() -> DiskViewConfig {
+    DiskViewConfig {
+        table_bytes: 1 << 10,
+        scan_page_bytes: 256,
+        max_batch_bytes: 1 << 20,
+        // The smallest there is for a batch of 1 MiB: the segment's
+        // header, one mark and 257 units of record.
+        journal_segment_bytes: 259 * UNIT,
+        ..DiskViewConfig::default()
+    }
+}
+
 #[test]
 fn the_conformance_suite_passes_with_the_default_settings() {
     let disk = SimDisk::new(41, SimClock::new(0));
@@ -77,6 +91,45 @@ fn a_segment_too_small_for_the_largest_batch_is_refused_at_open() {
     assert_eq!(
         store.get(b"k").expect("get"),
         Some(vec![7u8; (64 << 10) - 25])
+    );
+}
+
+#[test]
+fn a_commit_that_repeats_its_checkpoint_with_changes_is_replayed_after_a_crash() {
+    let disk = SimDisk::new(46, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let mut store = open(&disk, &back, &small());
+    let mut first = ViewBatch::new();
+    first.put("a", "1");
+    first.put("b", "2");
+    store.commit(&first, Lsn(5)).expect("commit");
+    assert_eq!(
+        back.position(),
+        Lsn(5),
+        "the store behind holds the first commit"
+    );
+
+    // From here on the store behind makes nothing durable: the next commit
+    // is in the journal alone when the crash comes.
+    back.hold();
+    let mut second = ViewBatch::new();
+    second.put("c", "3");
+    second.delete("a");
+    store
+        .commit(&second, Lsn(5))
+        .expect("a commit that leaves the checkpoint where it is");
+    disk.crash();
+    drop(store);
+    back.release();
+    assert_eq!(back.position(), Lsn(5));
+
+    let store = open(&disk, &back, &small());
+    assert_eq!(store.checkpoint(), Lsn(5));
+    let found = |key: &[u8]| store.get(key).expect("get");
+    assert_eq!(
+        (found(b"a"), found(b"b"), found(b"c")),
+        (None, Some(b"2".to_vec()), Some(b"3".to_vec())),
+        "the second commit at checkpoint 5 was acknowledged and is not there after the crash"
     );
 }
 
