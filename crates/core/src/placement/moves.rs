@@ -217,9 +217,29 @@ impl MoveStep {
         self.partition
     }
 
+    /// The member that leaves.
+    pub fn from(&self) -> NodeId {
+        todo!()
+    }
+
+    /// Its stint.
+    pub fn from_stint(&self) -> u64 {
+        todo!()
+    }
+
+    /// The node that joins.
+    pub fn to(&self) -> NodeId {
+        todo!()
+    }
+
+    /// The target's stint, if its join has answered.
+    pub fn to_stint(&self) -> Option<u64> {
+        todo!()
+    }
+
     /// The target's stint: the one the join answered, or else that of the
     /// learner at the target whose record is this move's.
-    fn to_stint(&self, s: &MemberState) -> Option<u64> {
+    fn stint_of_to(&self, s: &MemberState) -> Option<u64> {
         self.to_stint.or_else(|| {
             s.learner
                 .filter(|l| l.record == Some((self.from, self.from_stint)))
@@ -229,7 +249,7 @@ impl MoveStep {
 
     /// Whether `change` is this move's.
     pub fn owns(&self, change: &Change, s: &MemberState) -> bool {
-        match (change, self.to_stint(s)) {
+        match (change, self.stint_of_to(s)) {
             (Change::Replace { from, to }, Some(ts)) => {
                 *from == (self.from, self.from_stint) && *to == (self.to, ts)
             }
@@ -247,7 +267,9 @@ impl MoveStep {
             return Ends::Open;
         }
         match s.members.iter().find(|m| m.0 == self.to) {
-            Some(&(_, stint)) if self.to_stint(s).is_none_or(|ts| ts == stint) => Ends::Committed,
+            Some(&(_, stint)) if self.stint_of_to(s).is_none_or(|ts| ts == stint) => {
+                Ends::Committed
+            }
             _ => Ends::FromGone,
         }
     }

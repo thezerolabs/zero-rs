@@ -558,6 +558,47 @@ fn a_slot_of_equal_bytes_keeps_the_higher_source_whatever_came_first() {
 }
 
 #[test]
+fn a_merge_of_equal_bytes_from_a_higher_source_says_the_source_rose_and_moves_no_version() {
+    let e = entry(1, 0, 3, Some(1), Some(1), &[1, 2, 3]);
+    let mut table = Table::new(4).unwrap();
+    assert_eq!(
+        table.merge(e.clone(), Source::Hint).unwrap(),
+        Merged::Adopted
+    );
+    let version = table.version();
+    assert_eq!(
+        table.merge(e.clone(), Source::Sent).unwrap(),
+        Merged::Raised
+    );
+    let slot = table.get(1).unwrap();
+    assert_eq!(slot.source(), Source::Sent);
+    assert_eq!(slot.version(), version);
+    assert_eq!(table.version(), version);
+    assert_eq!(table.merge(e.clone(), Source::Sent).unwrap(), Merged::Kept);
+    assert_eq!(
+        table.merge(e.clone(), Source::Formation).unwrap(),
+        Merged::Kept
+    );
+    assert_eq!(table.write_own(e.clone()).unwrap(), Merged::Raised);
+    assert_eq!(table.get(1).unwrap().source(), Source::Own);
+    assert_eq!(table.write_own(e).unwrap(), Merged::Kept);
+    assert_eq!(table.version(), version);
+    // Node entries the same.
+    let n = marks_of(5, 2, vec![]);
+    assert_eq!(
+        table.merge_node(n.clone(), Source::Formation),
+        Merged::Adopted
+    );
+    let version = table.version();
+    assert_eq!(table.merge_node(n.clone(), Source::Sent), Merged::Raised);
+    assert_eq!(table.merge_node(n, Source::Hint), Merged::Kept);
+    let slot = table.node(5).unwrap();
+    assert_eq!(slot.source(), Source::Sent);
+    assert_eq!(slot.version(), version);
+    assert_eq!(table.version(), version);
+}
+
+#[test]
 fn node_entries_merge_by_version_then_counter() {
     let mut table = Table::new(1).unwrap();
     let first = NodeEntry::new(9, 1, 50, false, true, vec![]).unwrap();
@@ -1551,6 +1592,131 @@ fn a_plan_with_no_node_left_to_place_on_stops_and_does_not_panic() {
     assert_eq!(fine.stop(), None);
 }
 
+#[test]
+fn the_planner_places_no_replica_on_a_node_that_is_down_or_draining() {
+    // Node 4 holds nothing: unmarked, the evening fills it.
+    let lists = Lists::new(vec![vec![1, 2], vec![1, 2], vec![1, 3], vec![2, 3]]).unwrap();
+    let open = plan(CLUSTER, &lists, &[1, 2, 3, 4], &[], &Marks::new()).unwrap();
+    assert!(open.moves().iter().any(|m| m.to == 4));
+    // Draining, it is left be.
+    let mut draining = Marks::new();
+    draining.insert(NodeEntry::new(4, 1, 0, true, true, vec![]).unwrap());
+    let planned = plan(CLUSTER, &lists, &[1, 2, 3, 4], &[], &draining).unwrap();
+    assert!(planned.moves().is_empty(), "{:?}", planned.moves());
+    assert_eq!(planned.stop(), None);
+    // Nor does a replica emptied off a node go to one draining: the plan
+    // stops instead.
+    let one = Lists::new(vec![vec![1, 2]]).unwrap();
+    let mut three = Marks::new();
+    three.insert(NodeEntry::new(3, 1, 0, true, true, vec![]).unwrap());
+    let stopped = plan(CLUSTER, &one, &[1, 2, 3], &[1], &three).unwrap();
+    assert!(stopped.moves().is_empty());
+    assert_eq!(
+        stopped.stop(),
+        Some(&PlanStop::Without {
+            partition: 0,
+            node: 1
+        })
+    );
+    // Node 3 holds one replica and is down, by node 1's vote: the evening
+    // gives it nothing.
+    let lists = Lists::new(vec![vec![1, 2], vec![1, 2], vec![1, 2], vec![1, 3]]).unwrap();
+    let open = plan(CLUSTER, &lists, &[1, 2, 3], &[], &Marks::new()).unwrap();
+    assert!(open.moves().iter().any(|m| m.to == 3));
+    let mut down = Marks::new();
+    down.insert(marks_of(1, 1, vec![3]));
+    assert_eq!(down.down(&lists), vec![3]);
+    let planned = plan(CLUSTER, &lists, &[1, 2, 3], &[], &down).unwrap();
+    assert!(planned.moves().is_empty(), "{:?}", planned.moves());
+    assert_eq!(planned.stop(), None);
+    // A fleet of three with one node down is not refused.
+    let full = Lists::new(vec![vec![1, 2, 3], vec![2, 3, 1]]).unwrap();
+    let mut down = Marks::new();
+    down.insert(marks_of(1, 1, vec![3]));
+    down.insert(marks_of(2, 1, vec![3]));
+    assert_eq!(down.down(&full), vec![3]);
+    let planned = plan(CLUSTER, &full, &[1, 2, 3], &[], &down).unwrap();
+    assert!(planned.moves().is_empty());
+    assert_eq!(planned.stop(), None);
+}
+
+/// The parts of the sharing graph of `lists`.
+fn parts(lists: &[Vec<NodeId>]) -> usize {
+    let mut parent: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+    fn find(parent: &BTreeMap<NodeId, NodeId>, mut x: NodeId) -> NodeId {
+        while parent[&x] != x {
+            x = parent[&x];
+        }
+        x
+    }
+    for list in lists {
+        for &n in list {
+            parent.entry(n).or_insert(n);
+        }
+        for pair in list.windows(2) {
+            let a = find(&parent, pair[0]);
+            let b = find(&parent, pair[1]);
+            if a != b {
+                parent.insert(a, b);
+            }
+        }
+    }
+    let roots: BTreeSet<NodeId> = parent.keys().map(|&n| find(&parent, n)).collect();
+    roots.len()
+}
+
+#[test]
+fn on_a_graph_already_in_parts_no_planned_move_adds_a_part() {
+    let mut rng = Rng(0x7a27_0006);
+    for case in 0..20 {
+        // Two islands, each uneven, and two empty nodes.
+        let mut lists = Vec::new();
+        for _ in 0..12 {
+            let island: [NodeId; 3] = if rng.below(2) == 0 {
+                [1, 2, 3]
+            } else {
+                [4, 5, 6]
+            };
+            let mut list = island.to_vec();
+            rng.shuffle(&mut list);
+            list.truncate(2);
+            lists.push(list);
+        }
+        let before = parts(&lists);
+        let planned = plan(
+            CLUSTER,
+            &Lists::new(lists.clone()).unwrap(),
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &[],
+            &Marks::new(),
+        )
+        .unwrap();
+        let mut now = lists.clone();
+        for m in planned.moves() {
+            let list = &mut now[m.partition as usize];
+            let at = list.iter().position(|&n| n == m.from).unwrap();
+            list[at] = m.to;
+            assert!(parts(&now) <= before, "case {case}: {lists:?}");
+        }
+        assert_eq!(now, lists_vec(planned.lists()), "case {case}");
+    }
+}
+
+#[test]
+fn a_replica_that_can_leave_only_by_cutting_the_graph_stops_the_plan() {
+    let lists = Lists::new(vec![vec![1, 2], vec![2]]).unwrap();
+    let stopped = plan(CLUSTER, &lists, &[1, 2, 3], &[2], &Marks::new()).unwrap();
+    assert!(stopped.moves().is_empty());
+    assert_eq!(
+        stopped.stop(),
+        Some(&PlanStop::Without {
+            partition: 0,
+            node: 2
+        })
+    );
+    assert_eq!(lists_vec(stopped.lists()), vec![vec![1, 2], vec![2]]);
+}
+
 // A move's steps.
 
 const FROM: NodeId = 1;
@@ -2102,6 +2268,54 @@ fn a_move_whose_from_was_added_back_under_another_stint_by_another_tool_forgets_
     assert_eq!(m.next(&s), Step::Forget);
 }
 
+#[test]
+fn a_move_whose_from_left_by_another_change_drops_its_own_learner_first() {
+    // Another move took `from` out of the partition, to node 5.
+    let m = the_move();
+    let gone = |learner: Option<Learner>| {
+        let mut s = MemberState::default();
+        s.members = vec![(2, 20), (3, 30), (5, 50)];
+        s.leader = Some(2);
+        s.learner = learner;
+        s.caught_up = true;
+        s
+    };
+    assert_eq!(m.next(&gone(Some(ours()))), Step::DropLearner);
+    assert_eq!(
+        m.clone().with_to_stint(40).next(&gone(Some(ours()))),
+        Step::DropLearner
+    );
+    // Told to keep it, or once it is gone, or with another move's learner
+    // there, the move stops.
+    assert_eq!(
+        m.clone().with_keep_learner(true).next(&gone(Some(ours()))),
+        Step::Stop(Stop::FromNotMember)
+    );
+    assert_eq!(m.next(&gone(None)), Step::Stop(Stop::FromNotMember));
+    let other = Learner::new(40, Some((2, 20)));
+    assert_eq!(m.next(&gone(Some(other))), Step::Stop(Stop::FromNotMember));
+    // `from` back under another stint, the target not a member: the same.
+    let mut back = gone(Some(ours()));
+    back.members = vec![(FROM, 11), (2, 20), (3, 30)];
+    assert_eq!(m.next(&back), Step::DropLearner);
+    // A cancel drops it too.
+    assert_eq!(m.cancel(&gone(Some(ours())), false), Step::DropLearner);
+}
+
+#[test]
+fn a_move_tells_its_ends_and_their_stints() {
+    let m = MoveStep::new(7, FROM, 10, TO);
+    assert_eq!(m.partition(), 7);
+    assert_eq!(m.from(), FROM);
+    assert_eq!(m.from_stint(), 10);
+    assert_eq!(m.to(), TO);
+    assert_eq!(m.to_stint(), None);
+    // The stint the join answered, not one read from a learner.
+    assert_eq!(m.clone().with_to_stint(40).to_stint(), Some(40));
+    assert!(m.owns(&own_change(), &ready()));
+    assert_eq!(m.to_stint(), None);
+}
+
 // A client's routes.
 
 #[test]
@@ -2524,4 +2738,96 @@ fn a_client_finds_a_partition_through_a_seed_once_every_node_of_its_route_is_gon
         assert!(failures <= 4, "partition {p}: {failures} failures");
         assert!(refusals <= 1, "partition {p}: {refusals} refusals");
     }
+}
+
+#[test]
+fn a_barred_address_is_never_a_target_again() {
+    let seeds = vec![addr(1, 7000), addr(2, 7000), addr(3, 7000)];
+    let mut routes = Routes::new(8, seeds.clone());
+    // A seed whose hello named another fleet.
+    routes.bar(&seeds[0]);
+    assert_eq!(routes.target(0), Target::Seed(&seeds[1]));
+    routes.failed(0, None, &seeds[1]);
+    assert_eq!(routes.target(0), Target::Seed(&seeds[2]));
+    routes.failed(0, None, &seeds[2]);
+    assert_eq!(routes.target(0), Target::Seed(&seeds[1]));
+    // The address that answered, once barred, is passed over.
+    routes.answered(0, None, &seeds[2]);
+    assert_eq!(routes.target(0), Target::Answered(&seeds[2]));
+    routes.bar(&seeds[2]);
+    assert_eq!(routes.target(0), Target::Seed(&seeds[1]));
+    // So is a member at a barred address.
+    routes.learn(&entry(0, 0, 1, Some(1), Some(4), &[4, 5, 6]), true);
+    assert!(matches!(routes.target(0), Target::Leader(4, _)));
+    routes.bar(&addr(4, 7000));
+    assert!(matches!(routes.target(0), Target::Member(5, _)));
+    // Every seed barred: once the route's members are tried they are tried
+    // again, as for a client with no seeds.
+    routes.bar(&seeds[1]);
+    routes.failed(0, Some(5), &addr(5, 7000));
+    assert!(matches!(routes.target(0), Target::Member(6, _)));
+    routes.failed(0, Some(6), &addr(6, 7000));
+    assert!(matches!(routes.target(0), Target::Member(5, _)));
+    // With no route either: nowhere.
+    assert_eq!(routes.target(1), Target::Nowhere);
+}
+
+#[test]
+fn a_failure_moves_past_only_the_address_that_failed() {
+    let seeds = vec![addr(1, 7000), addr(2, 7000)];
+    let nine = addr(9, 7000);
+    let mut routes = Routes::new(8, seeds.clone());
+    // One request went to the first seed; meanwhile another was answered
+    // at 9. The seed's failure does not forget 9.
+    routes.answered(1, None, &nine);
+    routes.failed(0, None, &seeds[0]);
+    assert_eq!(routes.target(0), Target::Answered(&nine));
+    routes.failed(0, None, &nine);
+    assert_eq!(routes.target(0), Target::Seed(&seeds[1]));
+    // A failure at an address that is neither changes nothing.
+    routes.failed(0, None, &seeds[0]);
+    routes.failed(0, None, &nine);
+    assert_eq!(routes.target(0), Target::Seed(&seeds[1]));
+    // Nor does a member's failure at an address it no longer has.
+    routes.learn(&entry(0, 0, 1, Some(1), Some(4), &[4, 5, 6]), true);
+    routes.failed(0, Some(4), &addr(4, 7999));
+    assert!(matches!(routes.target(0), Target::Leader(4, _)));
+}
+
+/// An entry whose members are `nodes`, each with only a client address at
+/// `port`.
+fn entry_at(p: u32, epoch: u64, nodes: &[NodeId], port: u16) -> Entry {
+    let members = nodes
+        .iter()
+        .map(|&n| {
+            let at = vec![Address::new(USE_CLIENT, &addr(n, port)).unwrap()];
+            Member::new(n, u64::from(n) * 10, at).unwrap()
+        })
+        .collect();
+    Entry::new(p, 0, epoch, Some(1), Some(nodes[0]), members).unwrap()
+}
+
+#[test]
+fn a_relayed_entry_fills_gaps_in_the_address_book_and_overwrites_nothing() {
+    let mut routes = Routes::new(8, vec![]);
+    // Node 3's new address, from its own answer for partition 1.
+    routes.learn(&entry_at(1, 5, &[3, 4], 7001), true);
+    assert_eq!(routes.address(3), Some(addr(3, 7001).as_str()));
+    // A table's older entry for partition 2, relayed, still names the old
+    // one: it takes partition 2's route and fills the gap for node 8, and
+    // leaves node 3's address be.
+    routes.learn(&entry_at(2, 2, &[3, 8], 7000), false);
+    assert_eq!(routes.route(2).unwrap().members(), &[3, 8]);
+    assert_eq!(routes.address(3), Some(addr(3, 7001).as_str()));
+    assert_eq!(routes.address(8), Some(addr(8, 7000).as_str()));
+    // An own entry that takes the route overwrites.
+    routes.learn(&entry_at(2, 3, &[3, 8], 7002), true);
+    assert_eq!(routes.address(3), Some(addr(3, 7002).as_str()));
+    assert_eq!(routes.address(8), Some(addr(8, 7002).as_str()));
+    // One that does not take it, a lower one, does not.
+    routes.learn(&entry_at(2, 1, &[3, 8], 7003), true);
+    assert_eq!(routes.address(3), Some(addr(3, 7002).as_str()));
+    // An answer does.
+    routes.answered(2, Some(3), &addr(3, 7004));
+    assert_eq!(routes.address(3), Some(addr(3, 7004).as_str()));
 }

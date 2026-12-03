@@ -29,6 +29,9 @@ pub enum Merged {
     Adopted,
     /// The slot kept what it held.
     Kept,
+    /// The entry equals the slot's and came from a higher source: the slot's
+    /// source rose, its entry and version did not change.
+    Raised,
     /// The slot's entry is at the largest count, so no correction can pass
     /// it. Nothing changed.
     AtLimit,

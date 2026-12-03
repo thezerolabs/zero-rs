@@ -336,6 +336,11 @@ impl Routes {
         self.restart_if_alone(p);
     }
 
+    /// Bars `addr`: it is never a target again.
+    pub fn bar(&mut self, _addr: &str) {
+        todo!()
+    }
+
     /// Takes an answer for `p` from the address `addr`: from `node`, the
     /// leader, if the reply carried a position. The route's tried set
     /// clears.
