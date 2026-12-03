@@ -115,8 +115,10 @@
 //! this process keep `--depth` commands each on their way, each sent to
 //! the primary of its partition, and an answer means a majority of the
 //! group has the command. With `--dir`, node `n` keeps its partitions in
-//! `PATH/node<n>`, written as the options after `--dir` say, and a
-//! directory a run left is taken up where that run ended. Its subscribers
+//! `PATH/node<n>`, synced as `--sync` says, and a directory a run left is
+//! taken up where that run ended. A replica's log makes plain writes and
+//! syncs, so `cluster` refuses the options of asynchronous writes
+//! (`--uring`, `--ring`, `--direct-io`, `--shared-flush`). Its subscribers
 //! subscribe at the primary of each key's partition.
 //!
 //! `compare` is run only when it is asked for, and reads options of its
@@ -622,6 +624,7 @@ fn storage_in_loop(
 /// Runs a group of three nodes in this process, and the closed loop
 /// against it.
 fn cluster(args: &Args, options: &Options) {
+    refuse_async_write_options(args, "cluster");
     let partitions = options.partitions;
     let duration = options.duration();
     let load = options.load;
@@ -634,7 +637,7 @@ fn cluster(args: &Args, options: &Options) {
                         .expect("the directory did not open")
                 })
                 .collect();
-            (dirs, describe(&format!("{path}/node<n>"), &options))
+            (dirs, describe_group(path, options.sync))
         }
         None => (Vec::new(), "memory".to_string()),
     };
@@ -982,15 +985,7 @@ fn run_compare(args: &Args) {
         "--bell: the nodes of --level quorum are started as `zr-bench cluster` starts them"
     );
     if level == Level::Quorum {
-        // A node's log makes plain writes and syncs on its disk thread;
-        // these say how asynchronous writes are made, which it makes none of.
-        for option in ["uring", "ring", "direct-io", "shared-flush"] {
-            assert!(
-                args.get(option).is_none(),
-                "--{option}: the nodes of --level quorum write their logs with plain writes and \
-                 syncs, which it does not change"
-            );
-        }
+        refuse_async_write_options(args, "--level quorum");
     }
     let bell = args.switch("bell", true);
     // Without a wait for the disk, a log on disk is written and flushed
@@ -1025,10 +1020,8 @@ fn run_compare(args: &Args) {
             })
             .collect();
         println!(
-            "a group of {REPLICAS} on the loopback interface, one partition, storage \
-             {path}/node<n>, sync {:?}: each node's log is a file for each batch, written and \
-             synced by plain calls of the node's disk thread",
-            options.sync
+            "a group of {REPLICAS} on the loopback interface, one partition, storage {}",
+            describe_group(path, options.sync)
         );
         let group = LocalGroup::start(1, &dirs).expect("the group did not start");
         let addresses: Vec<String> = group.addresses().iter().map(ToString::to_string).collect();
@@ -1131,6 +1124,33 @@ fn describe(path: &str, options: &StdOptions) -> String {
         options.ring,
         on(options.direct_io),
         on(options.shared_full_flush),
+    )
+}
+
+/// The options after `--dir` that say how asynchronous writes are made. A
+/// replica of a group makes none: its log is a file for each batch, written
+/// and synced by plain calls of its disk thread, which none of these change.
+const ASYNC_WRITE_OPTIONS: [&str; 4] = ["uring", "ring", "direct-io", "shared-flush"];
+
+/// Refuses the options of asynchronous writes to `run`, a run of a group,
+/// before it opens anything.
+fn refuse_async_write_options(args: &Args, run: &str) {
+    for option in ASYNC_WRITE_OPTIONS {
+        assert!(
+            args.get(option).is_none(),
+            "--{option}: {run} writes its replicas' logs with plain writes and syncs, which it \
+             does not change"
+        );
+    }
+}
+
+/// The storage of a group whose node `n` keeps its partitions in
+/// `path/node<n>`, as a run's first line names it: what its replicas
+/// honour, and no more.
+fn describe_group(path: &str, sync: SyncMode) -> String {
+    format!(
+        "{path}/node<n>, sync {sync:?}: each replica's log is a file for each batch, written and \
+         synced by plain calls of its disk thread"
     )
 }
 
