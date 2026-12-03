@@ -11,7 +11,7 @@
 mod support;
 
 use support::Group;
-use zero_rs_cluster::Role;
+use zero_rs_cluster::{Body, Role};
 use zr_core::Lsn;
 
 /// A settled group of three whose last batch, of three records, every
@@ -227,4 +227,87 @@ fn no_view_starts_while_the_log_that_ends_last_is_not_whole_until_f_plus_one_who
         g.nodes[p].store.batches.range(first..).next().is_none(),
         "the batch is gone from the disk"
     );
+}
+
+/// Whether replica `from` has offered its log to replica `to`, saying it is
+/// not whole, of the messages kept.
+fn offered_not_whole(g: &Group, from: usize, to: usize) -> bool {
+    g.sent.iter().any(|(f, t, m, _)| {
+        *f as usize == from
+            && *t as usize == to
+            && matches!(m.body, Body::DoViewChange { whole: false, .. })
+    })
+}
+
+#[test]
+fn a_replica_whose_log_becomes_whole_in_a_view_change_offers_it_again_and_the_view_starts() {
+    let mut g = Group::new(3, 64);
+    assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
+    g.commit_batches(2);
+    assert!(g.run_until(2_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let view = g.replica(p).view();
+    let (r, q) = ((p + 1) % 3, (p + 2) % 3);
+    // The backup that leads the next view is cut off, and the group
+    // commits two more batches without it.
+    g.isolate(r, true);
+    let next = g.commit_batches(2);
+    let (x, _) = next[0];
+    let (y, _) = next[1];
+    assert!(g.run_until(100, |g| g.replica(q).hash_at(y) == Some(next[1].1)));
+    for i in 0..3 {
+        g.crash(i);
+    }
+    g.isolate(r, false);
+    let recorded = g.nodes[p].store.superblock.unwrap().commit_lsn;
+    assert!(
+        recorded < x,
+        "the superblock does not vouch for the batches"
+    );
+    // The old primary cannot read the body of the first of them: its header
+    // says what it is, and the replica can ask for it again by its chain
+    // hash.
+    g.nodes[p].store.damage_body(x.0);
+    g.cut(q, r, true);
+    g.start(p);
+    g.start(r);
+    assert_eq!(g.replica(p).faulty(), 1, "the batch is found faulty");
+    // The old primary's log ends last and is not whole: it offers it as
+    // such to the backup that leads the next view, whose own log is whole
+    // and ends before both batches. No view starts.
+    g.sent.clear();
+    g.recording = true;
+    assert!(
+        g.run_until(1_000, |g| offered_not_whole(g, p, r)),
+        "the old primary offers its log, not whole"
+    );
+    for _ in 0..20 {
+        g.step();
+        assert_eq!(g.primary(), None, "a view started");
+    }
+    g.recording = false;
+    // The third member, which holds both batches, starts again, cut off
+    // from the leader of the view. The old primary takes the batch it
+    // could not read from it, offers its log again, whole, and the view
+    // starts from it.
+    g.start(q);
+    assert!(
+        g.run_until(5_000, |g| g.settled_among(&[p, r])),
+        "the view starts"
+    );
+    assert_eq!(g.replica(r).role(), Role::Primary);
+    assert_eq!(
+        g.replica(r).view(),
+        view + 1,
+        "in the view it first offered"
+    );
+    for i in [p, r] {
+        for &(lsn, h) in &next {
+            assert_eq!(g.replica(i).hash_at(lsn), Some(h), "replica {i}");
+        }
+        assert_eq!(g.replica(i).counters().anomalies, 0, "replica {i}");
+    }
+    assert!(g.nodes[p].store.truncated.is_empty());
+    g.cut(q, r, false);
+    assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
 }
