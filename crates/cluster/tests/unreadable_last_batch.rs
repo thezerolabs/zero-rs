@@ -1,0 +1,112 @@
+//! A replica whose last batch cannot be read, above the commit point its
+//! superblock records, in a view change where the only other member up
+//! holds that batch whole.
+//!
+//! Its disk kept no header for the batch, so the replica knows neither the
+//! batch's chain hash nor where the batch ends, and it cannot stand behind
+//! its log. The third member is down. A view must still start, from the log
+//! that holds the batch whole, and the replica must then hold the very
+//! batch its peer holds.
+
+mod support;
+
+use support::Group;
+use zero_rs_cluster::Role;
+use zr_core::Lsn;
+
+/// A settled group of three whose last batch, of three records, every
+/// replica holds and the group committed. Returns the group, its primary,
+/// and the batch's first position, last position and chain hash.
+fn three_records_committed_last(seed: u64) -> (Group, usize, u64, Lsn, u64) {
+    let mut g = Group::new(3, seed);
+    assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
+    g.commit_batches(2);
+    assert!(g.run_until(2_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let last = g.submit(p, &[b"one", b"two", b"three"]).unwrap();
+    let hash = g.replica(p).hash_at(last).unwrap();
+    assert!(
+        g.run_until(2_000, |g| g.settled()),
+        "every replica holds the batch and the group committed it"
+    );
+    (g, p, last.0 - 2, last, hash)
+}
+
+/// Stops every replica, destroys the header of replica `damaged`'s copy of
+/// the batch at `first`, and starts `damaged` and `whole` again. The third
+/// stays down.
+fn restart_two(g: &mut Group, damaged: usize, whole: usize, first: u64) {
+    for i in 0..3 {
+        g.crash(i);
+    }
+    let recorded = g.nodes[damaged].store.superblock.unwrap().commit_lsn;
+    assert!(
+        recorded.0 < first,
+        "the superblock does not vouch for the batch"
+    );
+    g.nodes[damaged].store.damage_header(first);
+    g.start(damaged);
+    g.start(whole);
+    assert_eq!(
+        g.replica(damaged).faulty(),
+        1,
+        "the batch is found faulty, not absent"
+    );
+}
+
+/// The two members up start a view and settle on a log that holds the
+/// batch, and the replica that could not read it holds the very bytes its
+/// peer holds.
+fn settles_with_the_batch(
+    g: &mut Group,
+    damaged: usize,
+    whole: usize,
+    first: u64,
+    last: Lsn,
+    hash: u64,
+) {
+    assert!(
+        g.run_until(30_000, |g| g.settled_among(&[damaged, whole])),
+        "a view starts with the two members up"
+    );
+    for i in [damaged, whole] {
+        assert_eq!(
+            g.replica(i).hash_at(last),
+            Some(hash),
+            "replica {i} holds the batch"
+        );
+        assert_eq!(g.replica(i).faulty(), 0, "replica {i}");
+        assert_eq!(g.replica(i).counters().anomalies, 0, "replica {i}");
+    }
+    assert_eq!(
+        g.nodes[damaged].store.batches[&first],
+        g.nodes[whole].store.batches[&first]
+    );
+}
+
+#[test]
+fn a_replica_that_cannot_read_its_last_batch_starts_a_view_with_the_one_peer_up_that_holds_it_whole()
+ {
+    // The old primary cannot read the batch. It hands its view on as it
+    // starts, and the peer that holds the batch leads the next view.
+    let (mut g, p, first, last, hash) = three_records_committed_last(61);
+    let (damaged, whole) = (p, (p + 1) % 3);
+    restart_two(&mut g, damaged, whole, first);
+    settles_with_the_batch(&mut g, damaged, whole, first, last, hash);
+    assert_eq!(
+        g.replica(whole).role(),
+        Role::Primary,
+        "the peer that holds the batch leads"
+    );
+    // A backup cannot read the batch, and the old primary stays down. The
+    // backup leads the next view, and takes the log its peer offers.
+    let (mut g, p, first, last, hash) = three_records_committed_last(62);
+    let (damaged, whole) = ((p + 1) % 3, (p + 2) % 3);
+    restart_two(&mut g, damaged, whole, first);
+    settles_with_the_batch(&mut g, damaged, whole, first, last, hash);
+    assert_eq!(
+        g.replica(damaged).role(),
+        Role::Primary,
+        "the replica that could not read the batch leads"
+    );
+}
