@@ -371,7 +371,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
 
     fn deliver(&mut self, token: Token<A>, outcome: Outcome<A>) {
         match token {
-            Token::Slot(slot) => slot.fill(outcome),
+            Token::Slot { tx, .. } => tx.fill(outcome),
             Token::Stream(tx) => match tx.stream.offer(outcome) {
                 Offer::Taken => {}
                 Offer::Full(Outcome::Push { key, position, .. }) => {
