@@ -105,50 +105,30 @@ fn accepted_at(port: &mut EdgePort<Ledger>, count: usize) {
 }
 
 #[test]
-fn one_tenant_on_an_edge_leaves_another_tenant_its_part_of_the_edges_share() {
+fn one_tenant_on_an_edge_leaves_another_tenant_half_of_the_rest_of_the_edges_share() {
     let log = MemLog::new();
     let runtime = start(&log);
     let mut port = runtime.edge(|| {}).unwrap();
     let share = port.share();
-    assert_eq!(share, 28);
+    assert_eq!((share, port.tenant_share()), (28, Some(14)));
 
     log.hold(true);
     fill_the_engine(&runtime, &mut port);
-    // One tenant sends to the partition until it is turned away.
-    let mut sent = 0;
-    let refusal = loop {
-        assert!(sent <= share, "the tenant was never turned away");
-        match port.command(
-            1,
-            sent as u64 + 1,
-            of("a", "alice"),
-            None,
-            Command::Deposit(1),
-        ) {
-            Ok(()) => sent += 1,
-            Err(refusal) => break refusal,
-        }
-    };
-    // Another tenant's commands for the same partition, as many as half the
-    // edge's share, all enter.
-    let part = share / 2;
-    let refused: Vec<_> = (1..=part as u64)
-        .filter_map(|request| {
-            port.command(2, request, of("b", "alice"), None, Command::Deposit(1))
-                .err()
-        })
-        .collect();
+    // One tenant sends to the partition until it is turned away, and then
+    // another.
+    let (sent, refusal) = flood(&mut port, 1, "a");
+    let (other, _) = flood(&mut port, 2, "b");
     port.flush();
     let counted = (port.tenant_refused(), port.share_refused());
     log.hold(false);
 
-    assert!(
-        refused.is_empty(),
-        "one tenant kept another out of the edge's share ({} of the second tenant's {part} commands were refused, after the first sent {sent}): {:?}",
-        refused.len(),
-        refused.first()
+    let part = share / 2;
+    assert_eq!(sent, part, "a tenant alone may have half the edge's share");
+    assert_eq!(
+        other,
+        (share - sent) / 2,
+        "another tenant may have half of what the first leaves"
     );
-    assert_eq!(sent, part, "a tenant may have half the edge's share");
     assert_eq!(refusal.code, RefusalCode::Overloaded);
     assert_eq!(
         refusal.retry_after_ms,
@@ -158,11 +138,15 @@ fn one_tenant_on_an_edge_leaves_another_tenant_its_part_of_the_edges_share() {
         refusal.detail,
         "the tenant has its whole part of this edge's share of the partition's queue in use"
     );
-    assert_eq!(counted, (1, 0), "refused for its tenant, not at the share");
+    assert_eq!(
+        counted,
+        (2, 0),
+        "refused for their tenant, not at the share"
+    );
 
     // With the disk going on again every command that entered is accepted,
     // and once the partition has taken them the tenant may send again.
-    accepted_at(&mut port, 4 + sent + part);
+    accepted_at(&mut port, 4 + sent + other);
     for request in 0..part as u64 {
         port.command(
             1,

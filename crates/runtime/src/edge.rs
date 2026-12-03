@@ -64,11 +64,22 @@
 //! thread writes. So the port's count may be too high for a while, and is
 //! never too low. A partition's marks are at most its share.
 //!
-//! Within the port's share, one tenant may have at most its part of it in a
-//! partition's queue ([`RuntimeConfig::tenant_share`], by default half the
-//! share), so that one tenant on a port cannot keep the port's other tenants
-//! out of the partition: past it the tenant's request is refused as
-//! overloaded, and the port's other requests still enter up to its share.
+//! Within the port's share, a tenant's request enters a partition's queue
+//! only while the tenant's requests in it, and two more, fit in the places
+//! of the share the port has free there: a tenant may hold at most half of
+//! what the port's other tenants leave, so that no tenant on a port can keep
+//! another out of the partition. Past it the tenant's request is refused as
+//! overloaded, and the port's other requests still enter. While the
+//! partition drains, k busy tenants settle at about share/(k+1) each; while
+//! it takes nothing (a stall), each tenant that arrives finds at most half
+//! of what is left (share/2, share/4, ...), so with a share of 7,168 about
+//! the thirteenth busy tenant finds fewer than 2 places and is refused until
+//! places come back; a tenant that holds nothing is refused only when fewer
+//! than 2 places are free. [`RuntimeConfig::tenant_share`] may bound a
+//! tenant lower still, or let the share alone bound it. Below the bounds no
+//! request can be refused, since a tenant's requests are some of the
+//! port's: while the port holds fewer than half its share in the partition,
+//! or fewer than the bound set, the tenant's count is not looked at.
 //! The tenant is the one the gateway's checks gave the request. In each
 //! partition a tenant counted there has a slot of its own, taken when its
 //! first request is counted, which is the only time its name is copied, and
@@ -454,10 +465,12 @@ impl<A: App> EdgePort<A> {
     }
 
     /// The most of one tenant's requests that this port may have in one
-    /// partition's queue at once: the tenant's part of the port's share, as
+    /// partition's queue at once, for the number of ports made so far: half
+    /// the port's share, which one tenant alone may hold, or less if
     /// [`RuntimeConfig::tenant_share`](crate::RuntimeConfig::tenant_share)
-    /// sets it for the number of ports made so far. `None` when the share
-    /// alone bounds a tenant.
+    /// sets less. While the port's other tenants hold places, a tenant may
+    /// hold at most half of what they leave (see the module's
+    /// documentation). `None` when the share alone bounds a tenant.
     pub fn tenant_share(&self) -> Option<usize> {
         self.places.part(self.share())
     }
@@ -1136,6 +1149,15 @@ const NO_TENANT: u32 = 0;
 /// No slot: what [`Slots::last`] holds when it knows none.
 const NO_SLOT: u32 = u32::MAX;
 
+/// The bound a request would pass in a partition's queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    /// The port's share.
+    Share,
+    /// What its tenant may hold.
+    Tenant,
+}
+
 /// One tenant as a port counts its requests in one partition's queue.
 struct Counted {
     /// The tenant, kept from when it took the slot until it gives it up.
@@ -1189,7 +1211,8 @@ struct Places {
     /// still be in its queue, oldest first, with the slot of the tenant it
     /// is counted under.
     in_queue: Box<[VecDeque<TenantMark>]>,
-    /// A tenant's part of the share set in the configuration, if one is.
+    /// The bound on one tenant's requests in a partition's queue set in the
+    /// configuration, if one is.
     tenant_share: Option<usize>,
     /// For each partition, the tenants counted in its queue, by slot.
     slots: Box<[Slots]>,
@@ -1243,8 +1266,8 @@ impl Places {
         }
     }
 
-    /// The same, with `tenant_share` as a tenant's part of the share if it
-    /// is set, and half the share if not.
+    /// The same, with `tenant_share` as the bound set on one tenant's
+    /// requests in a partition's queue, if one is (see [`Places::part`]).
     fn with_tenant_share(mut self, tenant_share: Option<usize>) -> Places {
         self.tenant_share = tenant_share;
         self
@@ -1270,12 +1293,22 @@ impl Places {
         self.fixed.unwrap_or(self.share)
     }
 
-    /// A tenant's part of `share`: the part set, or half the share, and at
-    /// least one. `None` if that is the whole share, which then bounds a
-    /// tenant alone.
+    /// The most of one tenant's requests that the port may have in a
+    /// partition's queue, with `share` its share: half the share, which one
+    /// tenant alone may hold under the rule that it holds at most half of
+    /// what the others leave, or the part set if that is less. `None` if
+    /// the share alone bounds a tenant: with a part set at or above the
+    /// share, or a share below two, where the rule would leave a tenant no
+    /// place.
     fn part(&self, share: usize) -> Option<usize> {
-        let part = self.tenant_share.unwrap_or(share / 2).max(1);
-        (part < share).then_some(part)
+        if share < 2 {
+            return None;
+        }
+        match self.tenant_share {
+            Some(part) if part >= share => None,
+            Some(part) => Some(part.min(share / 2)),
+            None => Some(share / 2),
+        }
     }
 
     /// Whether the port counts the tenants of its requests: in the queue,
@@ -1310,6 +1343,7 @@ impl Places {
     /// [`NO_TENANT`] if it names none or tenants are not counted in the
     /// queue under `part`, and otherwise the tenant's, which it takes if it
     /// has none yet.
+    #[cfg(test)]
     fn slot_for(
         &mut self,
         partition: PartitionId,
@@ -1319,9 +1353,16 @@ impl Places {
         if tenant.is_empty() || part.is_none() {
             return NO_TENANT;
         }
-        if let Some(slot) = self.slot_of(partition, tenant) {
-            return slot;
+        match self.slot_of(partition, tenant) {
+            Some(slot) => slot,
+            None => self.take_slot(partition, tenant),
         }
+    }
+
+    /// Gives `tenant`, which has none, a slot in `partition`: the one given
+    /// up last, or a new one. Its name is copied here only, for the slot
+    /// and for the map that finds it.
+    fn take_slot(&mut self, partition: PartitionId, tenant: &SmallBytes) -> u32 {
         let slots = &mut self.slots[partition as usize];
         let counted = Counted {
             tenant: tenant.clone(),
@@ -1380,10 +1421,11 @@ impl Places {
 
     /// Whether a request for `partition` counted under `tenant` may be
     /// sent: refused as overloaded if the tenant has its most waiting, if
-    /// the tenant has its whole part of the port's share of the partition's
-    /// queue in use, or if the port has the whole share in use (see
-    /// [`Places::has_room`]). If it may, gives the slot to count it under
-    /// once it is queued, taken for the tenant if it had none: see
+    /// the port has the whole share in use (see [`Places::has_room`]), or if
+    /// the tenant's requests in the queue and two more would not fit in the
+    /// places the port has free there, or would take it past the part set
+    /// ([`Places::part`]). If it may, gives the slot to count it under once
+    /// it is queued, taken for the tenant if it had none: see
     /// [`Places::unused`] for one that is not queued after all.
     fn admit(
         &mut self,
@@ -1400,31 +1442,62 @@ impl Places {
         } else {
             self.part(share)
         };
-        // A tenant's marks are some of the port's, so below its part and
-        // below the share no request can be refused, and its slot is not
-        // looked at.
-        let total = self.in_queue[partition as usize].len();
-        if total >= part.map_or(share, |part| part.min(share)) {
-            let at_part = |places: &mut Places| match part {
-                Some(part) => places.slot_of(partition, tenant).is_some_and(|slot| {
-                    places.slots[partition as usize].counted[slot as usize].in_queue >= part
-                }),
-                None => false,
-            };
-            let at_share = |places: &Places| places.in_queue[partition as usize].len() >= share;
-            if at_part(self) || at_share(self) {
-                // The counts may be too high: let go of the marks the
-                // partition has passed, and look again.
-                self.let_go(partition, taken());
-                if at_part(self) {
-                    return Err(self.refuse_part(retry_after_ms));
-                }
-                if at_share(self) {
-                    return Err(self.refuse_share(retry_after_ms));
-                }
+        let mut slot = match part {
+            Some(_) => self.slot_of(partition, tenant),
+            None => Some(NO_TENANT),
+        };
+        // A tenant's places are some of the port's, and its bound is at most
+        // half the share, so while the port holds fewer places than the
+        // bound no request can be refused, and none is looked at.
+        if self.in_queue[partition as usize].len() >= part.unwrap_or(share)
+            && self.bound(partition, share, part, slot).is_some()
+        {
+            // The counts may be too high: let go of the marks the partition
+            // has passed, which may give up the tenant's slot, and look
+            // again.
+            self.let_go(partition, taken());
+            slot = slot.filter(|&slot| self.holds(partition, slot));
+            match self.bound(partition, share, part, slot) {
+                Some(Bound::Share) => return Err(self.refuse_share(retry_after_ms)),
+                Some(Bound::Tenant) => return Err(self.refuse_part(retry_after_ms)),
+                None => {}
             }
         }
-        Ok(self.slot_for(partition, tenant, part))
+        Ok(match slot {
+            Some(slot) => slot,
+            None => self.take_slot(partition, tenant),
+        })
+    }
+
+    /// The bound a request counted under `slot` (`None` for a tenant with
+    /// no slot, so with nothing in the queue) would pass in `partition`, if
+    /// any, with `share` the port's share and `part` the tenant's bound
+    /// ([`Places::part`], `None` if the share alone bounds it).
+    fn bound(
+        &self,
+        partition: PartitionId,
+        share: usize,
+        part: Option<usize>,
+        slot: Option<u32>,
+    ) -> Option<Bound> {
+        let total = self.in_queue[partition as usize].len();
+        if total >= share {
+            return Some(Bound::Share);
+        }
+        let part = part?;
+        let mine = slot.map_or(0, |slot| {
+            self.slots[partition as usize].counted[slot as usize].in_queue
+        });
+        (mine >= part || mine + total + 2 > share).then_some(Bound::Tenant)
+    }
+
+    /// Whether `slot` of `partition` still holds its tenant: [`NO_TENANT`]'s
+    /// always does, and another's until it is given up.
+    fn holds(&self, partition: PartitionId, slot: u32) -> bool {
+        slot == NO_TENANT
+            || !self.slots[partition as usize].counted[slot as usize]
+                .tenant
+                .is_empty()
     }
 
     /// Whether the port has fewer than its share of requests in

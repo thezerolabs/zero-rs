@@ -264,19 +264,31 @@ pub struct RuntimeConfig {
     /// they wait for a step. 1 MiB by default.
     pub scrub_step: u64,
     /// The most of one tenant's requests that one edge port may have in one
-    /// partition's queue at once: the tenant's part of the port's share
-    /// ([`edge_share`](Self::edge_share)), so that one tenant on a port
-    /// cannot keep the port's other tenants out of a partition. A request
-    /// past it is refused as overloaded, while the port's other requests
-    /// still enter up to its share. The tenant is the one the gateway's
-    /// checks gave the request; requests that name none are not counted.
+    /// partition's queue at once, as a bound below the rule that holds every
+    /// tenant on a port: a tenant's request enters a partition's queue only
+    /// while the tenant's requests in it, and two more, fit in the places of
+    /// the port's share ([`edge_share`](Self::edge_share)) that the port has
+    /// free there, so that a tenant holds at most half of what the port's
+    /// other tenants leave and no tenant can keep another out. A request
+    /// past either is refused as overloaded, while the port's other requests
+    /// still enter. The tenant is the one the gateway's checks gave the
+    /// request; requests that name none are not counted.
     ///
-    /// `None`, the default, gives a tenant half the port's share, at least
-    /// one: 3,584 of the 7,168 places one port has with the default queue.
-    /// Behind checks that give every request the same tenant, a port then
-    /// has only that half of its share in a partition's queue. A part at or
-    /// above the share sets none, and the share alone bounds a tenant: a
-    /// part of `request_queue` gives such a port its whole share back.
+    /// While the partition drains, k busy tenants settle at about
+    /// share/(k+1) each; while it takes nothing (a stall), each tenant that
+    /// arrives finds at most half of what is left (share/2, share/4, ...),
+    /// so with a share of 7,168 about the thirteenth busy tenant finds fewer
+    /// than 2 places and is refused until places come back; a tenant that
+    /// holds nothing is refused only when fewer than 2 places are free.
+    ///
+    /// `None`, the default, sets no bound but that rule, under which one
+    /// tenant alone may hold half the port's share: 3,584 of the 7,168
+    /// places one port has with the default queue. Behind checks that give
+    /// every request the same tenant, a port then has only that half of its
+    /// share in a partition's queue. A bound at or above the share sets none,
+    /// and the share alone bounds a tenant: a bound of `request_queue` gives
+    /// such a port its whole share back. With a share below two, the share
+    /// alone bounds a tenant too.
     pub tenant_share: Option<std::num::NonZeroUsize>,
 }
 
