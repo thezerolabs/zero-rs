@@ -16,8 +16,10 @@
 //! * Memory is bounded by the settings: one table that takes commits and at
 //!   most one that is handed on. A commit that would need a third waits for
 //!   the store behind, and the wait is counted.
-//! * Damage is told by name. Once it is found, every call is refused with
-//!   one text that says where it is.
+//! * Damage is recorded in the view's directory by whoever finds it, before
+//!   the error is returned. A view that is marked so is refused by name,
+//!   call by call, in that run and after every later open, until an
+//!   operator has repaired it.
 //!
 //! Here the store behind is one kept in memory ([`MemBackDisk`]), which a
 //! test holds across a crash as a disk holds its files.

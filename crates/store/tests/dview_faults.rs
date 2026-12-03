@@ -976,3 +976,18 @@ fn a_mark_that_cannot_be_written_stops_the_store_and_the_next_open_meets_the_dam
          sometimes not ({met_again})"
     );
 }
+
+#[test]
+fn the_mark_of_a_view_is_read_without_opening_the_view() {
+    let disk = SimDisk::new(80, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let store = filled(&disk, &back, 8);
+    let at = |disk: &SimDisk| DiskViewStore::damage_at(&*disk.dir(DIR), &orders()).expect("read");
+    assert_eq!(at(&disk), None);
+    back.spoil(&key(5));
+    let text = told(store.get(&key(5)), "a lookup");
+    assert_eq!(at(&disk), Some(text.clone()));
+    drop(store);
+    disk.crash();
+    assert_eq!(at(&disk), Some(text));
+}

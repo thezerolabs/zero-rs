@@ -35,9 +35,9 @@ pub(crate) struct State {
 }
 
 impl State {
-    /// The state of a store opened over a view that was found damaged
-    /// while it was opened: nothing of the view is held, and `checkpoint`
-    /// is the last that is known of it.
+    /// The state of a store opened over a view that is marked as damaged,
+    /// or found damaged while it was opened: nothing of the view is held,
+    /// and `checkpoint` is the last that is known of it.
     pub(crate) fn unread(checkpoint: Lsn) -> State {
         State {
             active: Table::default(),
@@ -56,7 +56,7 @@ struct Unread;
 impl Unread {
     fn refusal() -> BackError {
         BackError::Store(StoreError::Corrupt(
-            "the view is damaged and nothing of it is read".into(),
+            "the view is marked as damaged and nothing of it is read".into(),
         ))
     }
 }

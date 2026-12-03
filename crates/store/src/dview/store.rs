@@ -11,7 +11,7 @@ use zr_io::{Clock, Dir, SystemClock};
 use super::back::{Back, BackError, Identity, JournalMark};
 use super::config::DiskViewConfig;
 use super::journal::{AppendError, Journal, JournalSettings};
-use super::mark::Health;
+use super::mark::{self, Health};
 use super::mem_back::{MemBack, MemBackDisk, MemBackSettings};
 use super::reader::{Reader, Shared, State};
 use super::table::{Account, Table, growth};
@@ -130,7 +130,8 @@ pub struct DiskViewStats {
     pub installs: u64,
     /// The work the store behind owed after the last commit, in bytes.
     pub owed_bytes: u64,
-    /// The times damage was found in the view.
+    /// The times damage was found in the view, a mark found at open
+    /// counting as one. Only the first is written down.
     pub findings: u64,
 }
 
@@ -157,17 +158,21 @@ pub struct DiskViewStats {
 ///
 /// Damage is stored data that fails its check where a write cut short
 /// cannot be the cause. Whoever finds it, the store or one of its readers,
-/// keeps the finding before the error is returned. From then on every call
-/// but [`ViewStore::checkpoint`] is refused with one text,
-/// [`StoreError::Corrupt`], that names the view, the file, the unit, what
-/// found the damage and when. [`DiskViewStore::damage`] gives the text.
-/// The repair is the operator's.
+/// records it in the view's directory before the error is returned: the
+/// file `DAMAGE`. From then on every call but [`ViewStore::checkpoint`] is
+/// refused with one text, [`StoreError::Corrupt`], that names the view,
+/// the file, the unit, what found the damage and when, in this run and
+/// after every later open: opening a view that is marked gives a store in
+/// that state, and reads the mark and nothing else of the view.
+/// [`DiskViewStore::damage`] gives the text. The store never removes the
+/// mark; the repair is the operator's.
 pub struct DiskViewStore {
     /// What the store shares with its readers: the tables, and what is
     /// known of damage.
     shared: Arc<Shared>,
     /// All that takes a commit. A store has none when it reads nothing of
-    /// its view: the view was found damaged while it was opened.
+    /// its view: the view was marked as damaged, or was found damaged
+    /// while it was opened.
     front: Option<Front>,
 }
 
@@ -211,9 +216,11 @@ impl DiskViewStore {
     /// other than the view's, and a journal written with another size of
     /// segment are [`StoreError::Invalid`].
     ///
-    /// A view that opening finds damaged, in the journal or by the store
-    /// behind, is opened all the same: the store that is returned refuses
-    /// every call by the damage's name. [`DiskViewStore::damage`] says
+    /// A view that is marked as damaged is opened all the same: the store
+    /// that is returned refuses every call by the damage's name, and
+    /// nothing of the view but the mark was read. Damage that opening
+    /// itself finds, in the journal or by the store behind, is recorded
+    /// first and gives the same store. [`DiskViewStore::damage`] says
     /// which store was returned.
     pub fn open(
         dir: Arc<dyn Dir>,
@@ -236,7 +243,12 @@ impl DiskViewStore {
         clock: Arc<dyn Clock>,
     ) -> Result<DiskViewStore, StoreError> {
         config.check()?;
-        let health = Health::new(clock, view_name(&config));
+        // The mark first: of a view that is marked nothing else is read.
+        let (health, marked) = Health::open(Arc::clone(&dir), clock, view_name(&config))?;
+        if let Some(checkpoint) = marked {
+            return Ok(DiskViewStore::unread(health, checkpoint, &config));
+        }
+
         let identity = Identity {
             partition: config.partition,
             name: config.projection.clone(),
@@ -336,7 +348,7 @@ impl DiskViewStore {
         })
     }
 
-    /// A store over a view of which nothing more is read, because `health`
+    /// A store over a view of which nothing is read, because `health`
     /// knows it to be damaged. It answers `checkpoint` and refuses every
     /// other call.
     fn unread(health: Health, checkpoint: Lsn, config: &DiskViewConfig) -> DiskViewStore {
@@ -352,16 +364,25 @@ impl DiskViewStore {
         }
     }
 
+    /// What is said of damage by the mark of the view kept in `dir`,
+    /// without opening the view: the text a store opened over it would
+    /// refuse every call with, or `None` for a view that is not marked.
+    /// `config` gives the names the text calls the view by.
+    pub fn damage_at(dir: &dyn Dir, config: &DiskViewConfig) -> Result<Option<String>, StoreError> {
+        Ok(mark::text_at(dir, &view_name(config))?)
+    }
+
     /// The damage the view is known to have: the text every call is
     /// refused with, or `None` while none is known.
     pub fn damage(&self) -> Option<String> {
         self.shared.health.text()
     }
 
-    /// Whether the store has stopped after a failed write or sync. Commits
-    /// are then refused until it is opened again.
+    /// Whether the store has stopped after a failed write or sync, that of
+    /// a mark of damage included. Commits are then refused until it is
+    /// opened again.
     pub fn is_failed(&self) -> bool {
-        self.front.as_ref().is_some_and(|front| front.failed)
+        self.shared.health.stopped() || self.front.as_ref().is_some_and(|front| front.failed)
     }
 
     /// The store's figures. A store that reads nothing of its view has
