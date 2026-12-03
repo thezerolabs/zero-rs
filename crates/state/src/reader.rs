@@ -379,11 +379,15 @@ impl std::error::Error for ReadError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReaderSettings {
-    /// How long a view of the newest version may be kept: 30 s.
+    /// How long a hold of the newest version lasts: 30 s. A view shares
+    /// the hold it was taken on, which serves new views only in the first
+    /// half of its time, so a view may be kept for between half of this and
+    /// all of it; `View::deadline` tells which.
     pub view_hold: Duration,
-    /// How long a view of the newest checkpoint may be kept: 10 minutes.
+    /// How long a hold of the newest checkpoint lasts: 10 minutes, kept as
+    /// `view_hold` is.
     pub scan_hold: Duration,
-    /// How long an export may be kept: 1 hour.
+    /// How long a hold for an export lasts: 1 hour, kept as `view_hold` is.
     pub export_hold: Duration,
     /// The memory that the views of a partition may keep beyond the newest
     /// version: 256 MiB. Past it, the oldest are revoked first.
@@ -1039,7 +1043,8 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// A view of the newest version. It may be kept for `view_hold`.
+    /// A view of the newest version. It may be kept until its deadline,
+    /// between half of `view_hold` and all of it from now.
     ///
     /// Taking a view while the newest version has not moved copies a
     /// reference to the hold that keeps it; otherwise a new hold takes a
@@ -1048,8 +1053,9 @@ impl Reader {
         self.take(Kind::Fresh)
     }
 
-    /// A view of the newest checkpoint, for a long scan: it may be kept for
-    /// `scan_hold`, or for `export_hold` as an export.
+    /// A view of the newest checkpoint, for a long scan: it may be kept until
+    /// its deadline, between half of `scan_hold` and all of it from now, or
+    /// of `export_hold` as an export.
     pub fn checkpoint_view(&self, export: bool) -> Result<View, ReadError> {
         self.take(if export {
             Kind::Export
