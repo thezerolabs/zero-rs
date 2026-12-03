@@ -197,11 +197,13 @@ impl fmt::Debug for PeerTls {
 /// setup fails, or that brings a record that does not decrypt, is closed
 /// alone and counted: in [`LinkStats::failed`] on the node that dialled,
 /// which tries again after a pause that doubles, and in
-/// [`LinkStats::refused`] on the node that took it. Until its handshake has
-/// named a replica of the group other than this node, a connection holds a
-/// place in the room for such connections, where its address may hold
-/// [`LinkConfig::max_unproven_per_address`] at most, or, from the address
-/// of a replica of the group, one of the slots that
+/// [`LinkStats::refused`] on the node that took it, unless the dialler
+/// ended the setup first, by closing the connection, giving up on it or
+/// turning the node down: that counts in [`LinkStats::abandoned`]. Until
+/// its handshake has named a replica of the group other than this node, a
+/// connection holds a place in the room for such connections, where its
+/// address may hold [`LinkConfig::max_unproven_per_address`] at most, or,
+/// from the address of a replica of the group, one of the slots that
 /// [`LinkConfig::reserved_for_proven`] keeps for those addresses. Its
 /// handshake must end within two seconds however the peer spaces its bytes,
 /// and ends at a stop of the links too, within a read's timeout either way,
@@ -352,12 +354,12 @@ impl LinkSecurity for Secured {
             tls: rustls::Connection::Server(conn),
             tcp,
         };
-        stream.handshake(give_up)?;
+        stream.handshake(give_up).map_err(turned_down)?;
         let peer = stream.replica(names)?;
         if peer == *me {
             return Err(refused("the certificate names this node"));
         }
-        if stream.hear(give_up)? != peer {
+        if stream.hear(give_up).map_err(turned_down)? != peer {
             return Err(refused(
                 "the peer says it is another replica than its certificate names",
             ));
@@ -389,6 +391,26 @@ fn refused(why: &str) -> io::Error {
 
 fn tls_error(err: rustls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err)
+}
+
+/// An error of a setup, made one of kind
+/// [`io::ErrorKind::ConnectionAborted`] if it is an alert from the peer:
+/// the peer turned this node down, as a replica that dials a node whose
+/// certificate does not name the replica it dialled does, and the links
+/// count the connection as abandoned, not as refused. Any other error is
+/// left as it is.
+fn turned_down(err: io::Error) -> io::Error {
+    let alert = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|tls| matches!(tls, rustls::Error::AlertReceived(_)));
+    if !alert {
+        return err;
+    }
+    match err.into_inner() {
+        Some(inner) => io::Error::new(io::ErrorKind::ConnectionAborted, inner),
+        None => io::ErrorKind::ConnectionAborted.into(),
+    }
 }
 
 /// Whether an error only says that a read or a write timed out or was

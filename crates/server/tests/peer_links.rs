@@ -626,7 +626,9 @@ fn a_node_will_not_send_to_a_peer_that_cannot_prove_it_is_the_replica_dialled() 
     wait_for(|| la.stats().dropped == v);
     let stats = la.stats();
     assert_eq!((stats.connects, stats.sent), (0, 0), "{stats:?}");
-    wait_for(|| impostor.stats().refused >= 1);
+    // Replica 0 turned the impostor down, which the impostor counts as a
+    // setup its peer abandoned.
+    wait_for(|| impostor.stats().abandoned >= 1);
     assert_eq!(impostor.stats().received, 0);
     assert_eq!(ci.count(), 0);
 }
@@ -821,7 +823,7 @@ fn stopping_tls_links_ends_their_threads_even_in_the_middle_of_a_setup() {
     // A setup cut short by a stop is not counted against the peer.
     let (a, c) = (la.stats(), lc.stats());
     assert_eq!((a.connects, a.failed, a.sent), (0, 0, 0), "{a:?}");
-    assert_eq!(c.refused, 0, "{c:?}");
+    assert_eq!((c.refused, c.abandoned), (0, 0), "{c:?}");
     drop(mute);
 }
 
@@ -965,7 +967,8 @@ fn stopping_tls_links_ends_a_setup_whose_bytes_come_one_at_a_time() {
     println!("closed {:?} after the stop", stopping.elapsed());
     // It gives its slot back, and is not counted against the peer.
     wait_for(|| lb.stats().inbound == 0);
-    assert_eq!(lb.stats().refused, 0, "{:?}", lb.stats());
+    let stats = lb.stats();
+    assert_eq!((stats.refused, stats.abandoned), (0, 0), "{stats:?}");
 }
 
 /// The first bytes of a TLS handshake from replica 0 to replica 1, as
@@ -1005,9 +1008,9 @@ fn a_connection_its_peer_gave_up_on_during_its_setup_is_not_counted_as_refused()
     wait_for(|| lb.stats().inbound_unproven == 1);
     drop(quiet);
     wait_for(|| lb.stats().inbound_unproven == 0);
-    // Neither was a setup the node refused.
+    // Neither was a setup the node refused: each is counted as abandoned.
     let stats = lb.stats();
-    assert_eq!(stats.refused, 0, "{stats:?}");
+    assert_eq!((stats.refused, stats.abandoned), (0, 2), "{stats:?}");
     assert_eq!(la.stats().connects, 1, "{:?}", la.stats());
 }
 
@@ -1169,7 +1172,9 @@ fn a_group_of_three_over_tls_on_one_machine_decides_for_every_partition() {
         let stats = tls.stats();
         assert!(stats.sent > 0 && stats.received > 0, "{stats:?}");
         // Every message of the protocol names the replica that sent it,
-        // so none was cut off for naming another.
+        // so none was cut off for naming another. A dial that a replica
+        // gave up on while its peer was still starting is abandoned, and
+        // not counted here.
         assert_eq!(stats.refused, 0, "{stats:?}");
     }
 }

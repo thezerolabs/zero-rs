@@ -31,12 +31,15 @@
 //! spaces its bytes, or over plain TCP its first whole message, which may
 //! be as long as [`LinkConfig::max_message`] (4 MiB by default, some 17
 //! Mbit/s for two seconds); otherwise it is closed and counted as refused.
-//! Over plain TCP a connection whose first message names no replica of the
-//! group is then read on, unproven, for as long as it lasts. One address
-//! holds at most [`LinkConfig::max_unproven_per_address`] unproven
-//! connections in the room there is for them, so connections that say
-//! nothing, from one address, cannot keep out the replicas at other
-//! addresses. That room is [`LinkConfig::max_inbound`] less the
+//! A connection whose peer closes it, or gives up on it, before then is
+//! counted as abandoned instead: a slow start or load shows there, an
+//! impostor does not. Over plain TCP a connection whose first message
+//! names no replica of the group is then read on, unproven, for as long as
+//! it lasts. One address holds at most
+//! [`LinkConfig::max_unproven_per_address`] unproven connections in the
+//! room there is for them, so connections that say nothing, from one
+//! address, cannot keep out the replicas at other addresses. That room is
+//! [`LinkConfig::max_inbound`] less the
 //! [`LinkConfig::reserved_for_proven`] slots kept for the addresses the
 //! group's replicas listen at: when the room is full, or a replica's address
 //! holds as many there as it may, a connection from that address takes a
@@ -123,6 +126,17 @@ impl<T: Read + Write + Send> LinkStream for T {}
 /// deadline, and past a stop. An error closes the connection and is
 /// counted; a node that was dialling tries again after a pause that
 /// doubles.
+///
+/// The kind of an error of [`accept`](Self::accept) says who ended the
+/// setup. [`io::ErrorKind::UnexpectedEof`],
+/// [`ConnectionReset`](io::ErrorKind::ConnectionReset),
+/// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) and
+/// [`BrokenPipe`](io::ErrorKind::BrokenPipe) say that the peer closed the
+/// connection, or gave up on it, before its setup ended, and the links
+/// count it in [`LinkStats::abandoned`]; a security reports a setup its
+/// peer turned down, as by an alert, as one of them. Any other kind says
+/// that this node would not take the connection, and the links count it
+/// in [`LinkStats::refused`].
 pub trait LinkSecurity: Send + Sync + 'static {
     /// Sets up a connection this node made to replica `to`. It fails unless
     /// the other end proves it is `to` and has taken the connection.
@@ -279,12 +293,15 @@ pub struct LinkStats {
     /// down, or could not prove it is the replica dialled. Each is tried
     /// again after a pause.
     pub failed: u64,
-    /// Connections from peers closed: too many at once, or too many from
-    /// one address before they proved which replica they are, a setup that
-    /// failed or took too long, over plain TCP a first whole message that
-    /// did not come in the time a setup may take, bytes the stream could
-    /// not take, a message too long, or a message that names another sender
-    /// than the replica the peer proved it is.
+    /// Connections from peers this node closed: too many at once, or too
+    /// many from one address before they proved which replica they are, a
+    /// setup it would not take (a certificate, a record or a name) or that
+    /// took too long, over plain TCP a first whole message that did not
+    /// come in the time a setup may take, bytes the stream could not take,
+    /// a message too long, or a message that names another sender than the
+    /// replica the peer proved it is. A connection its peer closed, or gave
+    /// up on, during its setup is not refused but
+    /// [`abandoned`](Self::abandoned).
     pub refused: u64,
     /// Of [`refused`](Self::refused), the connections closed as they came
     /// because their address already held as many connections that had not
@@ -293,6 +310,15 @@ pub struct LinkStats {
     /// from any address, and, if replicas of the group listen at it, found
     /// no kept slot either.
     pub refused_per_address: u64,
+    /// Connections from peers that the peer closed, or gave up on, during
+    /// their setup, before this node had taken or refused them: over a
+    /// [`LinkSecurity`], a setup the peer ended by closing or resetting the
+    /// connection, or by turning this node down; over plain TCP, a
+    /// connection closed before its first whole message. A slow start or
+    /// load shows here, an impostor does not: a connection that brings a
+    /// certificate, a record or a name this node would not take is
+    /// [`refused`](Self::refused).
+    pub abandoned: u64,
     /// Connections from a peer's address taken into the slots kept for the
     /// group's replicas ([`LinkConfig::reserved_for_proven`]), because the
     /// room for connections not yet proven was full, or their address held
@@ -339,6 +365,7 @@ struct State {
     failed: AtomicU64,
     refused: AtomicU64,
     refused_per_address: AtomicU64,
+    abandoned: AtomicU64,
     taken_into_reserve: AtomicU64,
     /// The connections from peers being read.
     held: Mutex<Held>,
@@ -755,6 +782,7 @@ impl TcpLinks {
             failed: s.failed.load(Ordering::Relaxed),
             refused: s.refused.load(Ordering::Relaxed),
             refused_per_address: s.refused_per_address.load(Ordering::Relaxed),
+            abandoned: s.abandoned.load(Ordering::Relaxed),
             taken_into_reserve: s.taken_into_reserve.load(Ordering::Relaxed),
             inbound,
             inbound_unproven,
@@ -891,7 +919,9 @@ fn prepare(stream: &TcpStream) -> io::Result<()> {
 /// so that a connection that says nothing gives its slot back as it does
 /// over a security (D397). A setup that proves a replica of the group, or
 /// over plain TCP a first message that names one, proves the connection,
-/// which then takes the place of any older connection of that replica.
+/// which then takes the place of any older connection of that replica. A
+/// setup the peer ended, by closing the connection or giving up on it, is
+/// counted as abandoned; one this node would not take, as refused.
 fn take(state: &State, mut tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut slot: Slot) {
     match tcp.try_clone() {
         Ok(socket) => slot.socket = Some(socket),
@@ -922,10 +952,25 @@ fn take(state: &State, mut tcp: TcpStream, inbound: &dyn Inbound, node: &Node, m
             );
         }
         _ if state.stop.load(Ordering::Relaxed) => {}
+        Err(e) if peer_left(&e) => {
+            state.abandoned.fetch_add(1, Ordering::Relaxed);
+        }
         _ => {
             state.refused.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Whether an error says that the peer closed the connection, or gave up
+/// on it (see [`LinkSecurity`]).
+fn peer_left(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
 /// Whether an error only says that a read or a write timed out or was
@@ -941,7 +986,8 @@ fn waits(e: &io::Error) -> bool {
 /// stop, or until `by` if it is given. Returns false at the end of the
 /// stream, on an error, at a stop or at `by`. Bytes the stream could not
 /// take, and bytes that have not all come by `by`, count the connection as
-/// refused; a stop counts nothing.
+/// refused; with `by`, the peer closing the connection or giving up on it
+/// first counts it as abandoned; a stop counts nothing.
 fn fill<S: Read + ?Sized>(
     state: &State,
     stream: &mut S,
@@ -957,17 +1003,23 @@ fn fill<S: Read + ?Sized>(
             state.refused.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        match stream.read(&mut buf[got..]) {
-            Ok(0) => return false,
-            Ok(n) => got += n,
-            Err(e) if waits(&e) => {}
-            Err(e) => {
-                if e.kind() == io::ErrorKind::InvalidData {
-                    state.refused.fetch_add(1, Ordering::Relaxed);
-                }
+        let left = match stream.read(&mut buf[got..]) {
+            Ok(0) => true,
+            Ok(n) => {
+                got += n;
+                continue;
+            }
+            Err(e) if waits(&e) => continue,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                state.refused.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
+            Err(e) => peer_left(&e),
+        };
+        if left && by.is_some() && !state.stop.load(Ordering::Relaxed) {
+            state.abandoned.fetch_add(1, Ordering::Relaxed);
         }
+        return false;
     }
     true
 }
@@ -983,10 +1035,12 @@ fn sender(message: &[u8]) -> Option<u16> {
 /// connection is proven, but the runtime believes the sender a message
 /// names (D394). With `first_by`, over plain TCP, the first message must
 /// have come whole by then, or the connection is closed and counted as
-/// refused; if it names a replica of the group other than this node as its
-/// sender, it proves the connection's `slot`. A first message that names no
-/// such replica is taken as any other, since plain links check nothing, and
-/// leaves the connection unproven for as long as it lasts.
+/// refused, or as abandoned if its peer closed it first, as a setup is
+/// over a security; if it names a replica of the group other than this
+/// node as its sender, it proves the connection's `slot`. A first message
+/// that names no such replica is taken as any other, since plain links
+/// check nothing, and leaves the connection unproven for as long as it
+/// lasts.
 fn read<S: Read + ?Sized>(
     state: &State,
     stream: &mut S,

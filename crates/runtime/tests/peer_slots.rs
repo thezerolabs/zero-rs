@@ -179,6 +179,31 @@ fn a_plain_connection_that_stops_inside_its_first_message_is_closed_when_its_set
 }
 
 #[test]
+fn a_plain_connection_closed_before_its_first_whole_message_is_counted_as_abandoned() {
+    let (la, _ca, lb, cb) = pair(LinkConfig::default());
+    // The length of a message and the first half of it, then the peer
+    // closes the connection; and a connection closed before a byte.
+    let bytes = frame(&[message(0, 1)]);
+    for sent in [bytes.len() / 2, 0] {
+        let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
+        conn.write_all(&bytes[..sent]).unwrap();
+        wait_for(|| lb.stats().inbound_unproven == 1);
+        drop(conn);
+        wait_for(|| lb.stats().inbound_unproven == 0);
+    }
+    // Neither was a connection the node refused.
+    let stats = lb.stats();
+    assert_eq!((stats.refused, stats.abandoned), (0, 2), "{stats:?}");
+    assert_eq!(cb.count(), 0);
+    // A connection closed after its first whole message is not counted.
+    until_heard(&la, &cb);
+    la.stop();
+    wait_for(|| lb.stats().inbound == 0);
+    let stats = lb.stats();
+    assert_eq!((stats.refused, stats.abandoned), (0, 2), "{stats:?}");
+}
+
+#[test]
 fn a_plain_connection_that_has_brought_a_whole_message_may_then_be_quiet() {
     let (_la, _ca, lb, cb) = pair(LinkConfig::default());
     let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
