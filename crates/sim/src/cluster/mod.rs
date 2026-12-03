@@ -242,8 +242,10 @@ pub struct ClusterPlan {
     ///
     /// It is how a run gives the disks of at most f replicas what a group
     /// is not expected to survive on a majority of its disks: calls that
-    /// fail, a disk that is full, bits that rot, and writes reported
-    /// durable that are lost or misdirected (DX16022).
+    /// fail, a disk that is full, and bits that rot. Writes reported
+    /// durable that are lost or misdirected go there too when a run asks
+    /// for them, though a group does not yet survive them even on one
+    /// replica (DX16507).
     pub damaged_disk: Option<Faults>,
     /// How long the group may take to settle once the faults stop.
     pub settle_within: Nanos,
