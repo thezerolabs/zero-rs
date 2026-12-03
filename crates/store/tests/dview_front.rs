@@ -50,6 +50,39 @@ fn the_conformance_suite_passes_with_a_crash_before_every_reopening() {
 }
 
 #[test]
+fn the_conformance_suite_passes_with_small_settings() {
+    for steps in [1, 3] {
+        let disk = SimDisk::new(43, SimClock::new(0));
+        let back = MemBackDisk::taking(steps);
+        check_view_store(&mut || Box::new(open(&disk, &back, &small())));
+        let store = open(&disk, &back, &small());
+        let stats = store.stats();
+        assert!(stats.back_entries > 100, "{stats:?}");
+        assert!(
+            back.position() > Lsn(20),
+            "the store behind took what was committed"
+        );
+    }
+}
+
+#[test]
+fn the_conformance_suite_passes_with_small_settings_and_a_crash_before_every_reopening() {
+    for steps in [1, 3] {
+        let disk = SimDisk::new(44, SimClock::new(0));
+        let back = MemBackDisk::taking(steps);
+        check_view_store(&mut || {
+            disk.crash();
+            Box::new(open(&disk, &back, &small()))
+        });
+        assert!(disk.stats().crashes >= 4);
+        assert!(
+            back.position() > Lsn(20),
+            "the store behind took what was committed"
+        );
+    }
+}
+
+#[test]
 fn a_segment_too_small_for_the_largest_batch_is_refused_at_open() {
     let disk = SimDisk::new(45, SimClock::new(0));
     let back = MemBackDisk::new();
