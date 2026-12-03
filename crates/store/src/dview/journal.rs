@@ -41,7 +41,7 @@
 //! record whose body fails, is passed over as a write a crash cut short,
 //! unless something written later shows that it was more than that: a mark
 //! that vouches for a record that is not there, or a record further on.
-//! The journal is then taken to end there.
+//! That is damage, and it is reported with its place, never cut away.
 
 use std::collections::VecDeque;
 use std::io;
@@ -301,9 +301,6 @@ struct Walk {
     /// where damage is reported, once something later shows that it was
     /// not a write cut short.
     suspect: Option<Damage>,
-    /// Whether something was met that a crash cannot have left: the journal
-    /// is taken to end before it.
-    ended: bool,
 }
 
 impl Walk {
@@ -326,21 +323,18 @@ impl Walk {
     }
 
     /// What is found at `unit` of segment `file` cannot have been left by
-    /// the journal's own writes and a crash: the journal is taken to end
-    /// before it.
+    /// the journal's own writes and a crash.
     fn broken(&mut self, file: u64, unit: u32) -> Result<bool, BackError> {
-        self.doubt(file, unit, 0, 0);
-        self.ended = true;
-        Ok(false)
+        let damage = self.suspect.take();
+        Err(BackError::Damage(
+            damage.unwrap_or_else(|| damage_at(file, unit, 0, 0)),
+        ))
     }
 
     /// Takes the next thing a segment holds. `whole` says, of a frame,
     /// whether it passes its checks, and `found` the checksum of its body
     /// as read. Returns whether it is a record that is kept.
     fn item(&mut self, file: u64, item: &Item, whole: bool, found: u32) -> Result<bool, BackError> {
-        if self.ended {
-            return Ok(false);
-        }
         match &item.kind {
             ItemKind::Zero => Ok(false),
             ItemKind::Other => {
@@ -480,7 +474,6 @@ impl Journal {
                 kept: None,
                 hash: 0,
                 suspect: None,
-                ended: false,
             },
             frame: Vec::new(),
         };
