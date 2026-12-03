@@ -581,6 +581,9 @@ blob for good, so none of those is lost.
   held it cannot be repaired. If more than f replicas cannot trust their
   superblocks at once, the group may wait for good: there is no way yet for
   an operator to tell it what to trust (D311).
+- **A write that a disk reports done and then loses, or puts in another
+  place.** It can lose acknowledged commands even on one replica of a
+  group.
 - **A node whose disk is lost whole must be started without `new_group`.**
   Started with it, the node cannot be told from a new one: it is formatted
   afresh, and the group may lose what it acknowledged (D354).
