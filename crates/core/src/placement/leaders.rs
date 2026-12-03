@@ -365,15 +365,25 @@ fn rendezvous(cluster: u64, p: u32, node: NodeId) -> u64 {
 /// 3. a partition whose eligible members are all at the cap takes one by an
 ///    augmenting path, found breadth first and lowest node first: each
 ///    partition on the path passes to the next member, and the last is under
-///    the cap. Where none exists the cap is raised by one; if it was, the
-///    passes run again with the final cap, so that the answer, fed back as
-///    the present leaders, comes back the same;
+///    the cap. Where none exists the cap is raised: by one at least, and to
+///    what the nodes the search reached must carry, as no lower cap holds
+///    the partitions only they can lead. If it was raised, the passes run
+///    again with the final cap, so that the answer, fed back as the present
+///    leaders, comes back the same;
 /// 4. the floor pass: each node under `floor(P' / k)`, lowest first, takes
 ///    partitions by paths through partitions it is a member of, to their
 ///    leaders, ending at a node above the floor; each partition on the path
 ///    passes one step back. A node no path raises is [short](Leaders::short).
 ///
 /// The same lists and marks give the same answer on every node.
+///
+/// The cost, in partition-member links examined, for `L` links: at most
+/// `3 L`, and `L` more for each search, so `(3 P' + k + 3) L` in all. It is
+/// linear while the leaders spread under the cap without searching, and
+/// quadratic in the partitions at worst: when many partitions crowd onto a
+/// few nodes, there are searches for most of them, and each may run
+/// through most of the lists. It is for a helper thread, on copied lists,
+/// not for a path that serves requests.
 pub fn preferred_leaders(cluster: u64, lists: &Lists, marks: &Marks) -> Leaders {
     let down: BTreeSet<NodeId> = marks.down(lists).into_iter().collect();
     let holders: BTreeSet<NodeId> = lists.lists.iter().flatten().copied().collect();
@@ -433,6 +443,7 @@ pub fn preferred_leaders(cluster: u64, lists: &Lists, marks: &Marks) -> Leaders 
         leader: Vec::new(),
         count: Vec::new(),
         led: Vec::new(),
+        reached: Vec::new(),
         steps: 0,
         searches: 0,
     };
@@ -475,6 +486,8 @@ struct Run<'a> {
     leader: Vec<Option<u32>>,
     count: Vec<u32>,
     led: Vec<Vec<u32>>,
+    /// The nodes the last failed search reached, by place.
+    reached: Vec<bool>,
     steps: u64,
     searches: u64,
 }
@@ -511,14 +524,45 @@ impl Run<'_> {
         // A failed search has looked at every member of `p`, each at the
         // cap, so after the raise the rendezvous among them costs nothing
         // more.
-        for p in rest {
-            if !self.augment(p, cap) {
-                cap += 1;
-                let best = self.pick(p, cap);
-                self.set(p, best.expect("a live partition has an eligible member"));
+        for (j, &p) in rest.iter().enumerate() {
+            if self.augment(p, cap) {
+                continue;
             }
+            cap = self.raised(&rest[j + 1..], cap);
+            let best = self.pick(p, cap);
+            self.set(p, best.expect("a live partition has an eligible member"));
         }
         cap
+    }
+
+    /// The cap after a failed search for a partition: at least one more,
+    /// and at least what the nodes the search reached must carry.
+    ///
+    /// The search reached a set `S` of nodes, each at the cap, and every
+    /// partition they lead has all its eligible members in `S`. Those
+    /// partitions, the one searched for and those still to come whose
+    /// members all lie in `S` can be led only by `S`, so no cap below their
+    /// number over `|S|` can hold them. The cap these jumps end at is still
+    /// the least the lists allow, as each is at most that, and the answer
+    /// comes from the run again at the final cap, so it is the same as
+    /// raising by one each time.
+    fn raised(&mut self, still: &[u32], cap: u32) -> u32 {
+        let in_s = &self.reached;
+        let size = in_s.iter().filter(|&&r| r).count() as u64;
+        let mut demand: u64 = 1
+            + (0..in_s.len())
+                .filter(|&i| in_s[i])
+                .map(|i| u64::from(self.count[i]))
+                .sum::<u64>();
+        for &q in still {
+            let c = &self.cands[q as usize];
+            self.steps += c.len() as u64;
+            if c.iter().all(|&i| in_s[i as usize]) {
+                demand += 1;
+            }
+        }
+        let least = demand.div_ceil(size.max(1));
+        (cap + 1).max(u32::try_from(least).unwrap_or(u32::MAX))
     }
 
     fn set(&mut self, p: u32, i: u32) {
@@ -599,6 +643,7 @@ impl Run<'_> {
             }
         }
         let Some(end) = end else {
+            self.reached = via.iter().map(Option::is_some).collect();
             return false;
         };
         let mut node = end;
