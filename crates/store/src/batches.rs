@@ -974,6 +974,67 @@ mod tests {
         assert!(found.repairs);
     }
 
+    /// The first position of each batch a start reported.
+    fn firsts(found: &Boot) -> Vec<u64> {
+        found.batches.iter().map(|b| b.first).collect()
+    }
+
+    #[test]
+    fn a_removal_takes_out_each_batch_that_starts_in_its_range_and_no_other_for_good() {
+        let disk = formatted(40);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 4, b"kept");
+        // 5 holds positions 5 and 6; 7, 8 and 9 one each.
+        let mut parent = check_batch(&frames[3]).unwrap().hash();
+        for (first, payloads) in [
+            (5, &[&b"five"[..], &b"six"[..]][..]),
+            (7, &[&b"seven"[..]][..]),
+            (8, &[&b"eight"[..]][..]),
+            (9, &[&b"nine"[..]][..]),
+        ] {
+            let (f, h) = batch(first, parent, payloads);
+            parent = h;
+            let op = DiskOp::Append { first, frame: f };
+            assert_eq!(store.run(op), DiskDone::Done);
+        }
+        // 7 and 8 lose their headers: the start reports each as faulty,
+        // and a store that tells a batch only by its header would report
+        // them as one.
+        drop(store);
+        lose_header(&disk, 7);
+        lose_header(&disk, 8);
+        let (mut store, found, _) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 3, 4, 5, 7, 8, 9]);
+        // The range starts inside 5, which starts before it and stays.
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 6, last: 8 }),
+            DiskDone::Done
+        );
+        assert_eq!(store.stats().removed, 2);
+        drop(store);
+        disk.crash();
+        let (mut store, found, _) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 3, 4, 5, 9], "durable once done");
+        assert!(found.batches.iter().all(|b| b.intact));
+        // Again, and over a range where nothing starts: nothing changes.
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 6, last: 8 }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Remove {
+                first: 10,
+                last: 20
+            }),
+            DiskDone::Done
+        );
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 3, 4, 5, 9]);
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
     #[test]
     fn what_a_store_ran_whole_survives_a_crash_and_reads_back() {
         let disk = formatted(1);

@@ -2291,6 +2291,25 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_in_the_middle_of_the_log_fails_and_touches_nothing() {
+        let disk = formatted(13);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 8, b"kept");
+        let knew = fingerprint(&store);
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 3, last: 5 }),
+            DiskDone::Failed
+        );
+        assert!(store.stopped());
+        assert_eq!(fingerprint(&store), knew);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
+    #[test]
     fn what_a_store_ran_whole_survives_a_crash_and_reads_back() {
         let disk = formatted(1);
         assert!(SegmentStore::formatted(&*disk.dir(META)).unwrap());
