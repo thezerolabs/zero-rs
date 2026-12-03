@@ -25,6 +25,8 @@ mod clock;
 mod flush;
 mod fs;
 pub mod mem;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub mod rdma;
 mod sim;
 mod std_fs;
 pub mod thread;

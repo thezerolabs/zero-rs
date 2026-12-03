@@ -1,0 +1,40 @@
+# Every call the binding makes into the verbs library: the 27 exported symbols
+# it resolves, and the 4 calls of the data path it makes through the context's
+# table. One line each: name | version | C type | Rust type.
+#
+# gen.sh compiles an assignment of each C name to a pointer of the C type with
+# -Werror against the release's headers, so the C type is the header's. The
+# Rust test signatures_match_the_call_list checks that each Rust type is the
+# C type's translation, and that each line has its declaration in sys.rs.
+# The version "table" marks an entry of struct ibv_context_ops.
+ibv_get_device_list | IBVERBS_1.1 | struct ibv_device **(*)(int *) | unsafe extern "C" fn(*mut c_int) -> *mut *mut IbvDevice
+ibv_free_device_list | IBVERBS_1.1 | void (*)(struct ibv_device **) | unsafe extern "C" fn(*mut *mut IbvDevice)
+ibv_get_device_name | IBVERBS_1.1 | const char *(*)(struct ibv_device *) | unsafe extern "C" fn(*mut IbvDevice) -> *const c_char
+ibv_open_device | IBVERBS_1.1 | struct ibv_context *(*)(struct ibv_device *) | unsafe extern "C" fn(*mut IbvDevice) -> *mut IbvContext
+ibv_close_device | IBVERBS_1.1 | int (*)(struct ibv_context *) | unsafe extern "C" fn(*mut IbvContext) -> c_int
+ibv_query_device | IBVERBS_1.1 | int (*)(struct ibv_context *, struct ibv_device_attr *) | unsafe extern "C" fn(*mut IbvContext, *mut IbvDeviceAttr) -> c_int
+ibv_query_port | IBVERBS_1.1 | int (*)(struct ibv_context *, uint8_t, struct _compat_ibv_port_attr *) | unsafe extern "C" fn(*mut IbvContext, u8, *mut CompatIbvPortAttr) -> c_int
+ibv_query_gid | IBVERBS_1.1 | int (*)(struct ibv_context *, uint8_t, int, union ibv_gid *) | unsafe extern "C" fn(*mut IbvContext, u8, c_int, *mut IbvGid) -> c_int
+ibv_alloc_pd | IBVERBS_1.1 | struct ibv_pd *(*)(struct ibv_context *) | unsafe extern "C" fn(*mut IbvContext) -> *mut IbvPd
+ibv_dealloc_pd | IBVERBS_1.1 | int (*)(struct ibv_pd *) | unsafe extern "C" fn(*mut IbvPd) -> c_int
+ibv_reg_mr | IBVERBS_1.1 | struct ibv_mr *(*)(struct ibv_pd *, void *, size_t, int) | unsafe extern "C" fn(*mut IbvPd, *mut c_void, usize, c_int) -> *mut IbvMr
+ibv_dereg_mr | IBVERBS_1.1 | int (*)(struct ibv_mr *) | unsafe extern "C" fn(*mut IbvMr) -> c_int
+ibv_create_cq | IBVERBS_1.1 | struct ibv_cq *(*)(struct ibv_context *, int, void *, struct ibv_comp_channel *, int) | unsafe extern "C" fn(*mut IbvContext, c_int, *mut c_void, *mut IbvCompChannel, c_int) -> *mut IbvCq
+ibv_destroy_cq | IBVERBS_1.1 | int (*)(struct ibv_cq *) | unsafe extern "C" fn(*mut IbvCq) -> c_int
+ibv_get_cq_event | IBVERBS_1.1 | int (*)(struct ibv_comp_channel *, struct ibv_cq **, void **) | unsafe extern "C" fn(*mut IbvCompChannel, *mut *mut IbvCq, *mut *mut c_void) -> c_int
+ibv_ack_cq_events | IBVERBS_1.1 | void (*)(struct ibv_cq *, unsigned int) | unsafe extern "C" fn(*mut IbvCq, c_uint)
+ibv_create_qp | IBVERBS_1.1 | struct ibv_qp *(*)(struct ibv_pd *, struct ibv_qp_init_attr *) | unsafe extern "C" fn(*mut IbvPd, *mut IbvQpInitAttr) -> *mut IbvQp
+ibv_modify_qp | IBVERBS_1.1 | int (*)(struct ibv_qp *, struct ibv_qp_attr *, int) | unsafe extern "C" fn(*mut IbvQp, *mut IbvQpAttr, c_int) -> c_int
+ibv_query_qp | IBVERBS_1.1 | int (*)(struct ibv_qp *, struct ibv_qp_attr *, int, struct ibv_qp_init_attr *) | unsafe extern "C" fn(*mut IbvQp, *mut IbvQpAttr, c_int, *mut IbvQpInitAttr) -> c_int
+ibv_destroy_qp | IBVERBS_1.1 | int (*)(struct ibv_qp *) | unsafe extern "C" fn(*mut IbvQp) -> c_int
+ibv_get_async_event | IBVERBS_1.1 | int (*)(struct ibv_context *, struct ibv_async_event *) | unsafe extern "C" fn(*mut IbvContext, *mut IbvAsyncEvent) -> c_int
+ibv_ack_async_event | IBVERBS_1.1 | void (*)(struct ibv_async_event *) | unsafe extern "C" fn(*mut IbvAsyncEvent)
+ibv_fork_init | IBVERBS_1.1 | int (*)(void) | unsafe extern "C" fn() -> c_int
+ibv_create_comp_channel | IBVERBS_1.0 | struct ibv_comp_channel *(*)(struct ibv_context *) | unsafe extern "C" fn(*mut IbvContext) -> *mut IbvCompChannel
+ibv_destroy_comp_channel | IBVERBS_1.0 | int (*)(struct ibv_comp_channel *) | unsafe extern "C" fn(*mut IbvCompChannel) -> c_int
+_ibv_query_gid_table | IBVERBS_1.11 | ssize_t (*)(struct ibv_context *, struct ibv_gid_entry *, size_t, uint32_t, size_t) | unsafe extern "C" fn(*mut IbvContext, *mut IbvGidEntry, usize, u32, usize) -> isize
+ibv_is_fork_initialized | IBVERBS_1.13 | enum ibv_fork_status (*)(void) | unsafe extern "C" fn() -> c_uint
+poll_cq | table | int (*)(struct ibv_cq *, int, struct ibv_wc *) | unsafe extern "C" fn(*mut IbvCq, c_int, *mut IbvWc) -> c_int
+req_notify_cq | table | int (*)(struct ibv_cq *, int) | unsafe extern "C" fn(*mut IbvCq, c_int) -> c_int
+post_send | table | int (*)(struct ibv_qp *, struct ibv_send_wr *, struct ibv_send_wr **) | unsafe extern "C" fn(*mut IbvQp, *mut IbvSendWr, *mut *mut IbvSendWr) -> c_int
+post_recv | table | int (*)(struct ibv_qp *, struct ibv_recv_wr *, struct ibv_recv_wr **) | unsafe extern "C" fn(*mut IbvQp, *mut IbvRecvWr, *mut *mut IbvRecvWr) -> c_int

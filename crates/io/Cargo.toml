@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# A fabric inside the process beneath the RDMA verbs, for tests of what sits above them.
+rdma-stand-in = []
+
 [dependencies]
 zr-base.workspace = true
 zr-core.workspace = true

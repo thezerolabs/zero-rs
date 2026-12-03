@@ -1,0 +1,274 @@
+# The layouts of rdma-core v50.0's verbs header, for layouts_match_the_v50_header.
+# Made by crates/io/src/rdma/layout/gen.sh from gen.c; do not edit.
+# Archive: rdma-core-50.0.tar.gz, sha256 405b9dd551120da9d1b8944c5ad24ab1f478fb13caedf5bf0d47053a6d6e20cc
+# Compiler: cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+# Command: gen.sh <tree> rdma-core-50.0.tar.gz <scratch>
+# Headers linked by the include shim: infiniband/verbs.h=libibverbs/verbs.h infiniband/verbs_api.h=libibverbs/verbs_api.h infiniband/ib_user_ioctl_verbs.h=kernel-headers/rdma/ib_user_ioctl_verbs.h
+# Call list: 31 entries of calls.txt compiled with -Werror against these headers: passed
+pointer 8
+offset struct ibv_device node_type 16
+offset struct ibv_device transport_type 20
+offset struct ibv_device name 24
+offset struct ibv_device dev_name 88
+offset struct ibv_context device 0
+offset struct ibv_context ops 8
+offset struct ibv_context cmd_fd 264
+offset struct ibv_context async_fd 268
+offset struct ibv_context num_comp_vectors 272
+offset struct ibv_context mutex 280
+offset struct ibv_context ops.poll_cq 96
+offset struct ibv_context ops.req_notify_cq 104
+offset struct ibv_context ops.post_send 208
+offset struct ibv_context ops.post_recv 216
+size struct ibv_context_ops 256
+offset struct ibv_context_ops poll_cq 88
+offset struct ibv_context_ops req_notify_cq 96
+offset struct ibv_context_ops post_send 200
+offset struct ibv_context_ops post_recv 208
+size struct ibv_comp_channel 16
+offset struct ibv_comp_channel context 0
+offset struct ibv_comp_channel fd 8
+offset struct ibv_comp_channel refcnt 12
+offset struct ibv_cq context 0
+offset struct ibv_cq channel 8
+offset struct ibv_cq cq_context 16
+offset struct ibv_cq handle 24
+offset struct ibv_cq cqe 28
+offset struct ibv_cq mutex 32
+offset struct ibv_qp context 0
+offset struct ibv_qp qp_context 8
+offset struct ibv_qp pd 16
+offset struct ibv_qp send_cq 24
+offset struct ibv_qp recv_cq 32
+offset struct ibv_qp srq 40
+offset struct ibv_qp handle 48
+offset struct ibv_qp qp_num 52
+offset struct ibv_qp state 56
+offset struct ibv_qp qp_type 60
+offset struct ibv_qp mutex 64
+size struct ibv_mr 48
+offset struct ibv_mr context 0
+offset struct ibv_mr pd 8
+offset struct ibv_mr addr 16
+offset struct ibv_mr length 24
+offset struct ibv_mr handle 32
+offset struct ibv_mr lkey 36
+offset struct ibv_mr rkey 40
+size struct ibv_device_attr 232
+offset struct ibv_device_attr fw_ver 0
+offset struct ibv_device_attr node_guid 64
+offset struct ibv_device_attr sys_image_guid 72
+offset struct ibv_device_attr max_mr_size 80
+offset struct ibv_device_attr page_size_cap 88
+offset struct ibv_device_attr vendor_id 96
+offset struct ibv_device_attr vendor_part_id 100
+offset struct ibv_device_attr hw_ver 104
+offset struct ibv_device_attr max_qp 108
+offset struct ibv_device_attr max_qp_wr 112
+offset struct ibv_device_attr device_cap_flags 116
+offset struct ibv_device_attr max_sge 120
+offset struct ibv_device_attr max_cq 128
+offset struct ibv_device_attr max_cqe 132
+offset struct ibv_device_attr max_mr 136
+offset struct ibv_device_attr max_pd 140
+offset struct ibv_device_attr atomic_cap 164
+offset struct ibv_device_attr max_srq_sge 220
+offset struct ibv_device_attr max_pkeys 224
+offset struct ibv_device_attr local_ca_ack_delay 226
+offset struct ibv_device_attr phys_port_cnt 227
+size struct ibv_port_attr 56
+offset struct ibv_port_attr state 0
+offset struct ibv_port_attr max_mtu 4
+offset struct ibv_port_attr active_mtu 8
+offset struct ibv_port_attr gid_tbl_len 12
+offset struct ibv_port_attr lid 34
+offset struct ibv_port_attr phys_state 45
+offset struct ibv_port_attr link_layer 46
+offset struct ibv_port_attr flags 47
+offset struct ibv_port_attr port_cap_flags2 48
+offset struct ibv_port_attr active_speed_ex 52
+size struct _compat_ibv_port_attr 48
+offset struct _compat_ibv_port_attr state 0
+offset struct _compat_ibv_port_attr max_mtu 4
+offset struct _compat_ibv_port_attr active_mtu 8
+offset struct _compat_ibv_port_attr gid_tbl_len 12
+offset struct _compat_ibv_port_attr lid 34
+offset struct _compat_ibv_port_attr phys_state 45
+offset struct _compat_ibv_port_attr link_layer 46
+offset struct _compat_ibv_port_attr flags 47
+size union ibv_gid 16
+offset union ibv_gid raw 0
+size struct ibv_gid_entry 32
+offset struct ibv_gid_entry gid 0
+offset struct ibv_gid_entry gid_index 16
+offset struct ibv_gid_entry port_num 20
+offset struct ibv_gid_entry gid_type 24
+offset struct ibv_gid_entry ndev_ifindex 28
+size struct ibv_async_event 16
+offset struct ibv_async_event element 0
+offset struct ibv_async_event event_type 8
+size struct ibv_qp_cap 20
+offset struct ibv_qp_cap max_send_wr 0
+offset struct ibv_qp_cap max_recv_wr 4
+offset struct ibv_qp_cap max_send_sge 8
+offset struct ibv_qp_cap max_recv_sge 12
+offset struct ibv_qp_cap max_inline_data 16
+size struct ibv_qp_init_attr 64
+offset struct ibv_qp_init_attr qp_context 0
+offset struct ibv_qp_init_attr send_cq 8
+offset struct ibv_qp_init_attr recv_cq 16
+offset struct ibv_qp_init_attr srq 24
+offset struct ibv_qp_init_attr cap 32
+offset struct ibv_qp_init_attr qp_type 52
+offset struct ibv_qp_init_attr sq_sig_all 56
+size struct ibv_global_route 24
+offset struct ibv_global_route dgid 0
+offset struct ibv_global_route flow_label 16
+offset struct ibv_global_route sgid_index 20
+offset struct ibv_global_route hop_limit 21
+offset struct ibv_global_route traffic_class 22
+size struct ibv_ah_attr 32
+offset struct ibv_ah_attr grh 0
+offset struct ibv_ah_attr dlid 24
+offset struct ibv_ah_attr sl 26
+offset struct ibv_ah_attr src_path_bits 27
+offset struct ibv_ah_attr static_rate 28
+offset struct ibv_ah_attr is_global 29
+offset struct ibv_ah_attr port_num 30
+size struct ibv_qp_attr 144
+offset struct ibv_qp_attr qp_state 0
+offset struct ibv_qp_attr cur_qp_state 4
+offset struct ibv_qp_attr path_mtu 8
+offset struct ibv_qp_attr path_mig_state 12
+offset struct ibv_qp_attr qkey 16
+offset struct ibv_qp_attr rq_psn 20
+offset struct ibv_qp_attr sq_psn 24
+offset struct ibv_qp_attr dest_qp_num 28
+offset struct ibv_qp_attr qp_access_flags 32
+offset struct ibv_qp_attr cap 36
+offset struct ibv_qp_attr ah_attr 56
+offset struct ibv_qp_attr alt_ah_attr 88
+offset struct ibv_qp_attr pkey_index 120
+offset struct ibv_qp_attr alt_pkey_index 122
+offset struct ibv_qp_attr en_sqd_async_notify 124
+offset struct ibv_qp_attr sq_draining 125
+offset struct ibv_qp_attr max_rd_atomic 126
+offset struct ibv_qp_attr max_dest_rd_atomic 127
+offset struct ibv_qp_attr min_rnr_timer 128
+offset struct ibv_qp_attr port_num 129
+offset struct ibv_qp_attr timeout 130
+offset struct ibv_qp_attr retry_cnt 131
+offset struct ibv_qp_attr rnr_retry 132
+offset struct ibv_qp_attr alt_port_num 133
+offset struct ibv_qp_attr alt_timeout 134
+offset struct ibv_qp_attr rate_limit 136
+size struct ibv_sge 16
+offset struct ibv_sge addr 0
+offset struct ibv_sge length 8
+offset struct ibv_sge lkey 12
+size struct ibv_send_wr 128
+offset struct ibv_send_wr wr_id 0
+offset struct ibv_send_wr next 8
+offset struct ibv_send_wr sg_list 16
+offset struct ibv_send_wr num_sge 24
+offset struct ibv_send_wr opcode 28
+offset struct ibv_send_wr send_flags 32
+offset struct ibv_send_wr imm_data 36
+offset struct ibv_send_wr wr 40
+offset struct ibv_send_wr qp_type 72
+offset struct ibv_send_wr bind_mw 80
+size struct ibv_recv_wr 32
+offset struct ibv_recv_wr wr_id 0
+offset struct ibv_recv_wr next 8
+offset struct ibv_recv_wr sg_list 16
+offset struct ibv_recv_wr num_sge 24
+size struct ibv_wc 48
+offset struct ibv_wc wr_id 0
+offset struct ibv_wc status 8
+offset struct ibv_wc opcode 12
+offset struct ibv_wc vendor_err 16
+offset struct ibv_wc byte_len 20
+offset struct ibv_wc imm_data 24
+offset struct ibv_wc qp_num 28
+offset struct ibv_wc src_qp 32
+offset struct ibv_wc wc_flags 36
+offset struct ibv_wc pkey_index 40
+offset struct ibv_wc slid 42
+offset struct ibv_wc sl 44
+offset struct ibv_wc dlid_path_bits 45
+signed enum ibv_fork_status 0
+signed enum ibv_node_type 1
+signed enum ibv_transport_type 1
+enum IBV_NODE_CA 1
+enum IBV_TRANSPORT_IB 0
+enum IBV_TRANSPORT_IWARP 1
+enum IBV_FORK_DISABLED 0
+enum IBV_FORK_ENABLED 1
+enum IBV_FORK_UNNEEDED 2
+enum IBV_PORT_ACTIVE 4
+enum IBV_LINK_LAYER_UNSPECIFIED 0
+enum IBV_LINK_LAYER_INFINIBAND 1
+enum IBV_LINK_LAYER_ETHERNET 2
+enum IBV_GID_TYPE_IB 0
+enum IBV_GID_TYPE_ROCE_V1 1
+enum IBV_GID_TYPE_ROCE_V2 2
+enum IBV_MTU_256 1
+enum IBV_MTU_512 2
+enum IBV_MTU_1024 3
+enum IBV_MTU_2048 4
+enum IBV_MTU_4096 5
+enum IBV_ACCESS_LOCAL_WRITE 1
+enum IBV_QPT_RC 2
+enum IBV_QPS_RESET 0
+enum IBV_QPS_INIT 1
+enum IBV_QPS_RTR 2
+enum IBV_QPS_RTS 3
+enum IBV_QPS_ERR 6
+enum IBV_QP_STATE 1
+enum IBV_QP_ACCESS_FLAGS 8
+enum IBV_QP_PKEY_INDEX 16
+enum IBV_QP_PORT 32
+enum IBV_QP_AV 128
+enum IBV_QP_PATH_MTU 256
+enum IBV_QP_TIMEOUT 512
+enum IBV_QP_RETRY_CNT 1024
+enum IBV_QP_RNR_RETRY 2048
+enum IBV_QP_RQ_PSN 4096
+enum IBV_QP_MAX_QP_RD_ATOMIC 8192
+enum IBV_QP_MIN_RNR_TIMER 32768
+enum IBV_QP_SQ_PSN 65536
+enum IBV_QP_MAX_DEST_RD_ATOMIC 131072
+enum IBV_QP_CAP 524288
+enum IBV_QP_DEST_QPN 1048576
+enum IBV_WR_SEND 2
+enum IBV_WR_SEND_WITH_IMM 3
+enum IBV_SEND_SIGNALED 2
+enum IBV_SEND_INLINE 8
+enum IBV_WC_SUCCESS 0
+enum IBV_WC_LOC_LEN_ERR 1
+enum IBV_WC_WR_FLUSH_ERR 5
+enum IBV_WC_RETRY_EXC_ERR 12
+enum IBV_WC_RNR_RETRY_EXC_ERR 13
+enum IBV_WC_SEND 0
+enum IBV_WC_RECV 128
+enum IBV_WC_WITH_IMM 2
+enum IBV_EVENT_CQ_ERR 0
+enum IBV_EVENT_QP_FATAL 1
+enum IBV_EVENT_QP_REQ_ERR 2
+enum IBV_EVENT_QP_ACCESS_ERR 3
+enum IBV_EVENT_COMM_EST 4
+enum IBV_EVENT_SQ_DRAINED 5
+enum IBV_EVENT_PATH_MIG 6
+enum IBV_EVENT_PATH_MIG_ERR 7
+enum IBV_EVENT_DEVICE_FATAL 8
+enum IBV_EVENT_PORT_ACTIVE 9
+enum IBV_EVENT_PORT_ERR 10
+enum IBV_EVENT_LID_CHANGE 11
+enum IBV_EVENT_PKEY_CHANGE 12
+enum IBV_EVENT_SM_CHANGE 13
+enum IBV_EVENT_SRQ_ERR 14
+enum IBV_EVENT_SRQ_LIMIT_REACHED 15
+enum IBV_EVENT_QP_LAST_WQE_REACHED 16
+enum IBV_EVENT_CLIENT_REREGISTER 17
+enum IBV_EVENT_GID_CHANGE 18
+enum IBV_EVENT_WQ_FATAL 19
