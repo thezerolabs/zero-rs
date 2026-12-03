@@ -938,13 +938,14 @@ mod model {
     /// What a sender of a drop does, and what the partition does once it has
     /// made room, over a count of places with a share of one that is full
     /// until the partition gives its one place back. The drop is sent once,
-    /// whichever of the two comes last.
-    #[test]
-    fn a_drop_that_waits_at_the_share_is_sent_once_room_comes_back() {
-        check(|| {
+    /// whichever of the two comes last, and holds the one place. With
+    /// `fenced` false the two fences are left out.
+    fn a_drop_that_waits_at_the_share(fenced: bool) {
+        check(move || {
             let queued = Arc::new(QueuedCount::new());
             assert!(queued.reserve(1));
             let waiting = Arc::new(WaitingCount::new());
+            let unfenced = Arc::new(AtomicUsize::new(0));
             let held = Arc::new(Mutex::new(VecDeque::new()));
             let sent = Arc::new(AtomicUsize::new(0));
             let room = {
@@ -952,29 +953,79 @@ mod model {
                 move || queued.reserve(1)
             };
             let sender = {
-                let (waiting, held, sent, room) =
-                    (waiting.clone(), held.clone(), sent.clone(), room.clone());
+                let (waiting, unfenced, held, sent, room) = (
+                    waiting.clone(),
+                    unfenced.clone(),
+                    held.clone(),
+                    sent.clone(),
+                    room.clone(),
+                );
                 thread::spawn(move || {
-                    if waiting.get() == 0 && room() {
+                    let waits = if fenced {
+                        waiting.get()
+                    } else {
+                        unfenced.load(Ordering::Relaxed)
+                    };
+                    if waits == 0 && room() {
                         sent.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                     let mut held = held.lock().unwrap();
                     held.push_back(());
-                    waiting.held();
-                    send_held(&mut held, &waiting, &sent, &room);
+                    if fenced {
+                        waiting.held();
+                        send_held(&mut held, &waiting, &sent, &room);
+                    } else {
+                        unfenced.fetch_add(1, Ordering::Relaxed);
+                        if room() && held.pop_front().is_some() {
+                            sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 })
             };
             // The partition takes the one request from the queue.
             queued.release(1);
-            if waiting.any_after_room() {
-                send_held(&mut held.lock().unwrap(), &waiting, &sent, &room);
+            let waits = if fenced {
+                waiting.any_after_room()
+            } else {
+                unfenced.load(Ordering::Relaxed) > 0
+            };
+            if waits {
+                let mut held = held.lock().unwrap();
+                if fenced {
+                    send_held(&mut held, &waiting, &sent, &room);
+                } else if !held.is_empty() && room() {
+                    held.pop_front();
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
             }
             sender.join().unwrap();
             assert_eq!(sent.load(Ordering::Relaxed), 1, "the drop was sent once");
             assert!(held.lock().unwrap().is_empty());
-            assert_eq!(waiting.get(), 0);
+            assert_eq!(queued.get(), 1, "the drop holds the one place");
+            if fenced {
+                assert_eq!(waiting.get(), 0);
+            }
         });
+    }
+
+    #[test]
+    fn a_drop_that_waits_at_the_share_is_sent_once_room_comes_back() {
+        a_drop_that_waits_at_the_share(true);
+    }
+
+    /// The same steps without the two fences: the drop is still sent once.
+    /// At the share each side looks for room by changing the one count of
+    /// places, which the partition changes too to give a place back, and
+    /// every change of it is ordered with every other and acquires what was
+    /// done before the one it follows. So whichever of the two changes it
+    /// last sees what the other did before: the sender sees the place given
+    /// back, or the partition sees the drop counted. At a full queue
+    /// (below) room is seen only through loads, and there the fences are
+    /// what makes it so.
+    #[test]
+    fn without_the_fences_a_drop_that_waits_at_the_share_is_still_sent_once() {
+        a_drop_that_waits_at_the_share(false);
     }
 
     /// The same with the queue full rather than the share: room comes back
