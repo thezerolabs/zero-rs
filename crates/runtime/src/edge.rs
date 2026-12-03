@@ -98,7 +98,8 @@
 //!
 //! With [`RuntimeConfig::tenant_in_flight`] the port also counts the
 //! requests of each tenant that wait for their answers, blob jobs included,
-//! so that one tenant cannot use the port's whole share. An answer names
+//! so that one tenant cannot hold the port's whole bound on those
+//! ([`EdgePort::limit`]). An answer names
 //! the connection and the request id, not the tenant, so the port keeps
 //! the tenant of each such request until its answer comes, and keeps
 //! nothing by request when no tenant is counted. A connection may send a
@@ -134,17 +135,25 @@
 //! each subscription of a port that is gone the next time it has an item
 //! for it.
 //!
-//! The embedding program is one more source, held to the same share once a
-//! port has been made. What it sends through its handle, the subscriptions
-//! it makes and the drops of those it lets go each take a place, marked as
-//! a port's are; any thread may send for it, so its marks for a partition
-//! are kept under a lock. Past its share a request is refused as
-//! overloaded, and the ports still enter. It has no thread to keep a drop
-//! waiting on, so a drop of its own past its share, or that finds the queue
-//! full, is let go, and the partition ends that subscription the next time
-//! it has an item for it. Before the first port is made nothing but the
-//! queue bounds it, and what it queued then carries no mark, so until the
-//! partition has taken those its count is too low by as many. The default
+//! The embedding program is one more source, held to the same share while a
+//! port is alive. What it sends through its handle, the subscriptions it
+//! makes and the drops of those it lets go each take a place. Any thread may
+//! send for it, so its places in a partition's queue are one count, kept
+//! without a lock: a sender takes a place with one `fetch_add` and goes in
+//! only if the count was below the share, and gives the place back if it is
+//! refused or the queue is full; the partition gives back the places of the
+//! embedding program's requests it has taken, once a turn. No two senders
+//! both pass at the last place. Past its share a request is refused as
+//! overloaded, and the ports still enter. A drop of its own is never
+//! refused and never let go: past its share, or with the queue full, it
+//! waits in the runtime and goes first, on the program's next call for that
+//! partition and as soon as the partition has taken requests from the
+//! queue; only a queue that has closed lets it go. While no port is alive,
+//! before the first is made and once every port made has been dropped, as
+//! when the servers on the runtime have stopped, nothing but the queue
+//! bounds it; its requests are counted all the same, so that its share
+//! holds the moment a port is made, what it queued before included. The
+//! default
 //! share counts the embedding program as one more port and keeps an eighth
 //! of the queue back (see [`RuntimeConfig::edge_share`]), so the shares of
 //! all the sources come to less than the queue; shares set by hand may come
@@ -385,6 +394,8 @@ impl<A: App> EdgePort<A> {
         shared: Arc<Shared<A>>,
         notify: Box<dyn Notify>,
     ) -> (EdgePort<A>, Arc<EdgeShared<A>>) {
+        // The embedding program is held to a share while a port is alive.
+        shared.port_made();
         let (tx, rx) = mpsc::channel(shared.cfg.edge_queue);
         let capacity = tx.capacity();
         let limit = capacity / 2;
@@ -711,9 +722,12 @@ impl<A: App> EdgePort<A> {
 
     /// Passes `payload` on to the subscribers of `key`, for `tenant`, the
     /// tenant the gateway's checks gave the request. The tenant is only
-    /// counted (see
-    /// [`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight));
-    /// the partition is not told it.
+    /// counted, in the partition's queue (see
+    /// [`RuntimeConfig::tenant_share`](crate::RuntimeConfig::tenant_share))
+    /// and, with
+    /// [`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight),
+    /// among the requests that wait for their answers; the partition is not
+    /// told it.
     pub fn signal_for(
         &mut self,
         conn: u64,
@@ -762,9 +776,12 @@ impl<A: App> EdgePort<A> {
     /// Subscribes the request to `key`, as [`EdgePort::subscribe`] does, or
     /// from after `after` as [`EdgePort::subscribe_after`] does, for
     /// `tenant`, the tenant the gateway's checks gave the request. The
-    /// tenant is only counted (see
-    /// [`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight));
-    /// the partition is not told it.
+    /// tenant is only counted, in the partition's queue (see
+    /// [`RuntimeConfig::tenant_share`](crate::RuntimeConfig::tenant_share))
+    /// and, with
+    /// [`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight),
+    /// among the requests that wait for their answers; the port keeps it
+    /// for the subscription's drop. The partition is not told it.
     pub fn subscribe_for(
         &mut self,
         conn: u64,
@@ -1193,6 +1210,7 @@ impl<A: App> Drop for EdgePort<A> {
         // What was sent last is carried out, though nobody takes the answer.
         self.flush();
         self.me.closed.store(true, Ordering::SeqCst);
+        self.shared.port_gone();
     }
 }
 
@@ -2488,6 +2506,67 @@ mod tests {
 
         log.hold(false);
         assert_eq!(drain(&mut port), 12);
+    }
+
+    #[test]
+    fn the_embedding_programs_count_follows_its_requests_and_a_drop_past_its_share_waits() {
+        let log = MemLog::new();
+        let gate = Arc::new(Gate::default());
+        let runtime = Runtime::builder(Held { gate })
+            .configure(|cfg| {
+                cfg.edge_share = NonZeroUsize::new(3);
+                cfg.engine.max_waiting = 1;
+            })
+            .storage(HeldLog(log.clone()))
+            .start()
+            .unwrap();
+        let handle = runtime.handle();
+        let embedded = &runtime.shared.parts[0].embedded;
+        let mut subscription = handle.subscribe("s");
+        assert!(matches!(
+            subscription.recv_timeout(LONG).unwrap(),
+            Some(Outcome::Subscribed { .. })
+        ));
+        wait_for("the subscription's place to come back", || {
+            embedded.counts() == (0, 0)
+        });
+        // The log holds the first command in flight, so that the engine,
+        // which takes one at a time, takes nothing more.
+        log.hold(true);
+        let mut calls = vec![handle.command("k", 1)];
+        wait_for("the engine to take the first command", || {
+            handle.stats_snapshot(0).unwrap().engine.waiting == 1
+        });
+        // Before any port is made the queue alone bounds the embedding
+        // program, and its requests are counted all the same.
+        calls.extend((0..2).map(|_| handle.command("k", 1)));
+        assert_eq!(embedded.counts(), (0, 2));
+        let port = runtime.edge(|| {}).unwrap();
+        assert_eq!(handle.share(), Some(3));
+        calls.push(handle.command("k", 1));
+        let refused = handle.command("k", 1);
+        assert!(
+            calls.iter().all(|call| !call.is_ready()) && refused.is_ready(),
+            "the share counts the two queued before the port was made"
+        );
+        assert_eq!(embedded.counts(), (0, 3));
+        assert_eq!(handle.share_refused(0), 1);
+        // A drop past the share waits, outside the count, and is not
+        // refused.
+        drop(subscription);
+        assert_eq!(embedded.counts(), (1, 3));
+        assert_eq!(handle.share_refused(0), 1);
+        log.hold(false);
+        wait_for("the drop to go and every place to come back", || {
+            embedded.counts() == (0, 0)
+        });
+        wait_for("the subscription to end", || {
+            handle.stats_snapshot(0).unwrap().engine.subscriptions == 0
+        });
+        for call in calls {
+            assert!(matches!(call.wait(), Outcome::Accepted { .. }));
+        }
+        drop(port);
     }
 
     #[test]

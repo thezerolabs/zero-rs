@@ -18,7 +18,7 @@ use zr_engine::{Caller, Engine, EngineStats, Outcome};
 use crate::config::Profile;
 use crate::edge::EdgeEvent;
 use crate::request::{Request, Token};
-use crate::shared::{AWAKE, IN_RING, PARKED, Shared, shutting_down};
+use crate::shared::{AWAKE, IN_RING, PARKED, Shared, from_embedding, shutting_down};
 use crate::stream::Offer;
 
 /// How long the thread sleeps at a time while a write is on its way to the
@@ -245,11 +245,17 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 self.arriving = false;
             }
             let appending = self.engine.is_appending();
-            let mut taken = 0;
+            let (mut taken, mut embedded) = (0, 0);
             while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
                 let Some(request) = self.rx.pop() else { break };
+                embedded += usize::from(from_embedding(&request));
                 self.offer(request);
                 taken += 1;
+            }
+            if taken > 0 {
+                // The places of the embedding program's requests come back,
+                // once for the turn.
+                self.shared.taken_from_queue(self.id, embedded);
             }
             self.arriving |= appending && taken > 0;
             worked |= taken > 0;

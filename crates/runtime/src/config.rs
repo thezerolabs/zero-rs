@@ -237,8 +237,11 @@ pub struct RuntimeConfig {
     /// counts as `request_queue`.
     pub edge_share: Option<std::num::NonZeroUsize>,
     /// The most requests of one tenant that one edge port may have waiting
-    /// for their answers, blob jobs included, so that one tenant cannot use
-    /// the port's whole share. A request past it is refused as overloaded.
+    /// for their answers, blob jobs included, so that one tenant cannot hold
+    /// the port's whole bound on those
+    /// ([`EdgePort::limit`](crate::EdgePort::limit)). A request past it is
+    /// refused as overloaded. Its part of the port's share of each
+    /// partition's queue is [`tenant_share`](Self::tenant_share)'s.
     /// Requests that name no tenant are not counted. `None`, the default,
     /// sets no limit.
     pub tenant_in_flight: Option<std::num::NonZeroUsize>,

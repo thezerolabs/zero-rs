@@ -329,8 +329,9 @@ impl<A: App> Subscription<A> {
 impl<A: App> Drop for Subscription<A> {
     fn drop(&mut self) {
         self.stream.gone.store(true, Ordering::Relaxed);
-        // Best effort. If the queue is full the partition finds out the next
-        // time it has an item for this subscriber.
+        // The drop is never refused: if it finds no room it waits in the
+        // runtime and goes first once there is room. Only a closed queue
+        // lets it go, with the partition.
         if let Some(token) = self.token.take() {
             let request = Request::Drop {
                 to: Token::Stream(token),

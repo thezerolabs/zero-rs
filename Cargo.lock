@@ -1228,6 +1228,7 @@ name = "zero-rs-runtime"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "loom",
  "zero-rs-base",
  "zero-rs-blob",
  "zero-rs-cluster",

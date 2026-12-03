@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
 
@@ -14,9 +14,9 @@ use zr_io::{Clock, Doorbell};
 use crate::blob::{BlobJob, BlobShared};
 use crate::catchup::CatchUpLink;
 use crate::config::RuntimeConfig;
-use crate::edge::{EdgeShared, no_blobs, out_of_queue, share_for};
+use crate::edge::{EdgeShared, no_blobs, share_for};
 use crate::group::GroupInbox;
-use crate::request::Request;
+use crate::request::{Request, Token};
 use crate::stats::{AtomicEngineStats, PartitionStats};
 
 /// A partition's thread is awake, or about to look at its queue.
@@ -47,7 +47,7 @@ pub(crate) struct PartShared<A: App> {
     pub(crate) queue_refused: CachePadded<AtomicU64>,
     /// What the embedding program holds of the queue. Its senders write it,
     /// so it has a line of its own too.
-    pub(crate) embedded: CachePadded<Embedded>,
+    pub(crate) embedded: CachePadded<Embedded<A>>,
     /// Subscriptions catching up from the log, on their way to the follower
     /// thread and back.
     pub(crate) catch_up: CatchUpLink<A>,
@@ -172,26 +172,192 @@ impl<A: App> PartShared<A> {
     }
 }
 
-/// What the embedding program holds of one partition's queue: the marks of
-/// its requests that may still be in it, as a port keeps them (see the
-/// documentation of `edge.rs`), and its requests refused at its share.
-///
-/// Any thread may send for the embedding program, so its marks are kept
-/// under a lock, held for the look at the share, the push and the read of
-/// the mark. It is taken only while the embedding program is held to a share
-/// (see [`Shared::embedded_share`]).
-#[derive(Debug, Default)]
-pub(crate) struct Embedded {
-    marks: Mutex<VecDeque<usize>>,
+/// What the embedding program holds of one partition's queue: a count of
+/// its requests in it, its drops that wait for room, and its requests
+/// refused at its share (see [`Shared::send`]).
+pub(crate) struct Embedded<A: App> {
+    /// Its requests in the queue, counted whether or not it is held to a
+    /// share, so that the count is right the moment a share holds.
+    queued: QueuedCount,
+    /// How many of its drops wait in `held`. Every sender reads it, and the
+    /// partition once a turn, so that the lock is taken only when one waits.
+    waiting: WaitingCount,
+    /// Its drops that found no room, oldest first.
+    held: Mutex<VecDeque<Request<A>>>,
     refused: AtomicU64,
 }
 
-impl Embedded {
+impl<A: App> Default for Embedded<A> {
+    fn default() -> Embedded<A> {
+        Embedded {
+            queued: QueuedCount::new(),
+            waiting: WaitingCount::new(),
+            held: Mutex::new(VecDeque::new()),
+            refused: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<A: App> Embedded<A> {
     /// How many of the embedding program's requests were refused because
     /// they would have taken it past its share of the queue.
     pub(crate) fn refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
     }
+
+    /// How many of its drops wait for room in the queue, and how many of
+    /// its requests are counted in it.
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.waiting.get(), self.queued.get())
+    }
+}
+
+// Built with `--cfg loom`, the two counts below are made of loom's atomic and
+// fence, so that the models at the end of this file run their code as it is.
+#[cfg(not(all(test, loom)))]
+use std::sync::atomic::{AtomicUsize as CountCell, fence as count_fence};
+
+#[cfg(all(test, loom))]
+use loom::sync::atomic::{AtomicUsize as CountCell, fence as count_fence};
+
+/// The count of the embedding program's requests in one partition's queue,
+/// kept without a lock: any thread may send for the embedding program.
+///
+/// A sender takes a place with one `fetch_add` before it pushes. While a
+/// share holds, it goes in only if the count it found was below the share;
+/// otherwise, or if its request does not go in, it gives the place back
+/// with one `fetch_sub`. The partition gives back the places of the
+/// embedding program's requests it takes, once a turn, after it has handed
+/// them to the engine: for the length of a turn the count may be above what
+/// is in the queue by the requests of that turn, never below. Every request is
+/// counted, whether or not a share holds, so the count is right the moment
+/// a port is made. All of them change the one count, and every change is
+/// ordered with every other, so no two senders both pass at the last place.
+/// A sender may find the count raised for a moment by one that is about to
+/// give its place back, and be refused although a place would have been
+/// free a moment later: only while senders race for the share's last
+/// places, and it is told what a sender at the share is told.
+pub(crate) struct QueuedCount(CountCell);
+
+impl QueuedCount {
+    pub(crate) fn new() -> QueuedCount {
+        QueuedCount(CountCell::new(0))
+    }
+
+    /// Takes a place, if fewer than `share` are taken while a share holds
+    /// (`share` is not zero), and says whether it did.
+    #[inline]
+    pub(crate) fn reserve(&self, share: usize) -> bool {
+        let before = self.0.fetch_add(1, Ordering::AcqRel);
+        if share == 0 || before < share {
+            return true;
+        }
+        self.release(1);
+        false
+    }
+
+    /// Gives back `places` taken.
+    #[inline]
+    pub(crate) fn release(&self, places: usize) {
+        if places > 0 {
+            self.0.fetch_sub(places, Ordering::AcqRel);
+        }
+    }
+
+    /// The places taken.
+    #[cfg(any(test, loom))]
+    pub(crate) fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// How many of the embedding program's drops wait for room in one
+/// partition's queue. It is changed only under the lock of the drops that
+/// wait, and read without it.
+///
+/// A drop waits when it finds no room, and room comes back when the
+/// partition takes requests from the queue or a sender gives back a place
+/// it took for a moment. The one that holds a drop counts it and then looks
+/// for room once more; the one that makes room makes it and then looks
+/// whether a drop waits. A fence between the two steps on both sides makes
+/// sure that at least one of them sees the other, so a drop never waits
+/// with room free and nobody to send it.
+pub(crate) struct WaitingCount(CountCell);
+
+impl WaitingCount {
+    pub(crate) fn new() -> WaitingCount {
+        WaitingCount(CountCell::new(0))
+    }
+
+    /// Counts a drop that now waits. The caller looks for room after this.
+    pub(crate) fn held(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        count_fence(Ordering::SeqCst);
+    }
+
+    /// Takes off `sent` drops that have gone into the queue, or were let go
+    /// with a queue that closed.
+    pub(crate) fn gone(&self, sent: usize) {
+        if sent > 0 {
+            self.0.fetch_sub(sent, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a drop waits, read by one that has just made room.
+    pub(crate) fn any_after_room(&self) -> bool {
+        count_fence(Ordering::SeqCst);
+        self.0.load(Ordering::Relaxed) > 0
+    }
+
+    /// The drops that wait, read on a sender's way in.
+    #[inline]
+    pub(crate) fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The embedding program's share of each partition's queue, worked out
+/// each time an edge port is made or dropped and read by every sender of the
+/// embedding program (see [`Shared::embedded_share`]).
+#[derive(Debug, Default)]
+pub(crate) struct EmbeddedShare {
+    /// How many edge ports are alive, under a lock so that the share is
+    /// stored from the count as it stands.
+    alive: Mutex<u32>,
+    /// The share, or zero while the embedding program is held to none.
+    share: AtomicUsize,
+}
+
+/// Why a request of the embedding program did not go into the queue.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NoRoom {
+    /// It would have taken the embedding program past its share.
+    Share,
+    /// The queue was full, or closed.
+    Queue,
+}
+
+/// Whether `request` was sent by the embedding program, through its handle
+/// or a subscription of its own, and not by an edge port: what the
+/// partition gives back in [`Shared::taken_from_queue`].
+#[inline]
+pub(crate) fn from_embedding<A: App>(request: &Request<A>) -> bool {
+    let to = match request {
+        Request::Command { to, .. }
+        | Request::Query { to, .. }
+        | Request::Signal { to, .. }
+        | Request::Subscribe { to, .. }
+        | Request::Unsubscribe { to, .. }
+        | Request::Drop { to, .. } => to,
+    };
+    !matches!(to, Token::Edge { .. })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// How often a partition's thread has slept, and how.
@@ -239,6 +405,7 @@ pub(crate) struct Shared<A: App> {
     pub(crate) parts: Vec<PartShared<A>>,
     pub(crate) edges: Box<[OnceLock<Arc<EdgeShared<A>>>]>,
     pub(crate) next_edge: AtomicU32,
+    pub(crate) embedded_share: EmbeddedShare,
     pub(crate) blobs: Option<BlobShared>,
     /// Present when uploads are staged: the partitions' floors, the pin
     /// followers' horizons and what they found missing.
@@ -266,103 +433,202 @@ impl<A: App> Shared<A> {
     /// it, or hands the request back with the reason.
     ///
     /// The embedding program is one more source of requests beside the edge
-    /// ports, held to the same share of each partition's queue (see
-    /// [`Shared::embedded_share`]): past it a request is refused as
-    /// overloaded, and the ports still enter. A drop past it is handed back
-    /// as one that finds the queue full is, and its sender lets it go.
+    /// ports, held to the same share of each partition's queue while a port
+    /// is alive (see [`Shared::embedded_share`]): past it a request is
+    /// refused as overloaded, and the ports still enter. Its requests in the
+    /// queue are counted without a lock ([`QueuedCount`]): one `fetch_add`
+    /// on the way in, and the partition gives the places back once a turn.
+    ///
+    /// A drop is never refused and never let go. One that finds no room,
+    /// past the share or with the queue full, waits here and goes first, on
+    /// the next call and as soon as the partition has taken requests from
+    /// the queue; it is told it was taken. Only a queue that has closed lets
+    /// a drop go: the partition and its subscriptions are gone.
     #[allow(
         clippy::result_large_err,
         reason = "the request is handed back whole so its caller can be answered; boxing it would allocate"
     )]
+    #[inline]
     pub(crate) fn send(
         &self,
         partition: PartitionId,
         request: Request<A>,
     ) -> Result<(), (Request<A>, Refusal)> {
-        match self.embedded_share() {
-            Some(share) => self.enqueue_within(partition, share, request)?,
-            None => self.enqueue(partition, request)?,
-        }
-        self.parts[partition as usize].wake();
-        Ok(())
-    }
-
-    /// The most of the embedding program's requests that may be in one
-    /// partition's queue at once: the share each port has
-    /// ([`RuntimeConfig::edge_share`]), once a port has been made. Before
-    /// that there is no other source to leave room for, and nothing is
-    /// counted: the queue alone bounds it. `None` too when the share is the
-    /// whole queue, which the queue bounds already.
-    ///
-    /// The requests it queued before the first port was made carry no mark,
-    /// so for as long as they are in the queue its count is too low by as
-    /// many.
-    pub(crate) fn embedded_share(&self) -> Option<usize> {
-        let ports = self.next_edge.load(Ordering::Relaxed);
-        if ports == 0 {
-            return None;
-        }
-        let queue = self.cfg.request_queue;
-        let share = share_for(
-            queue,
-            self.cfg.max_edges,
-            self.cfg.edge_share.map(NonZeroUsize::get),
-            ports,
-        );
-        (share < queue).then_some(share)
-    }
-
-    /// Queues a request of the embedding program's for a partition while
-    /// fewer than `share` of its requests are in the queue, without waking
-    /// the partition, or hands it back with the reason. Its marks are let go
-    /// as a port's are, once its count has reached the share.
-    #[allow(
-        clippy::result_large_err,
-        reason = "the request is handed back whole so its caller can be answered; boxing it would allocate"
-    )]
-    fn enqueue_within(
-        &self,
-        partition: PartitionId,
-        share: usize,
-        request: Request<A>,
-    ) -> Result<(), (Request<A>, Refusal)> {
         let part = &self.parts[partition as usize];
-        let mut marks = part
-            .embedded
-            .marks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let room = marks.len() < share || {
-            let taken = part.tx.taken();
-            while marks.front().is_some_and(|mark| out_of_queue(*mark, taken)) {
-                marks.pop_front();
+        let share = self.embedded_share.share.load(Ordering::Relaxed);
+        if part.embedded.waiting.get() != 0 {
+            return self.send_slowly(part, share, request);
+        }
+        match push_counted(part, share, request) {
+            Ok(()) => {
+                part.wake();
+                Ok(())
             }
-            marks.len() < share
-        };
-        let pushed = if room {
-            part.tx.push(request)
-        } else {
-            Err(request)
-        };
-        if pushed.is_ok() {
-            marks.push_back(part.tx.pushed());
+            // A drop waits. A refusal has given back the place it took for a
+            // moment, which a drop that waits may have been refused for.
+            Err((request, _))
+                if matches!(request, Request::Drop { .. })
+                    || part.embedded.waiting.any_after_room() =>
+            {
+                self.send_slowly(part, share, request)
+            }
+            Err((request, why)) => Err(self.refused(part, request, why)),
         }
-        drop(marks);
-        let Err(request) = pushed else {
-            return Ok(());
-        };
-        // A queue that closed is told as such: the partition may take
-        // nothing from it again, and its places never come back.
-        if room || part.tx.is_closed() {
-            return Err(self.not_queued(part, request));
+    }
+
+    /// A request of the embedding program's that found no room for `why`,
+    /// handed back with what its sender is told: that the queue has closed,
+    /// that the embedding program has its whole share in use, or that the
+    /// queue is full. The refusals at the share are counted.
+    #[cold]
+    fn refused(
+        &self,
+        part: &PartShared<A>,
+        request: Request<A>,
+        why: NoRoom,
+    ) -> (Request<A>, Refusal) {
+        if why == NoRoom::Queue || part.tx.is_closed() {
+            return self.not_queued(part, request);
         }
-        if !matches!(request, Request::Drop { .. } | Request::Unsubscribe { .. }) {
+        if !matches!(request, Request::Unsubscribe { .. }) {
             part.embedded.refused.fetch_add(1, Ordering::Relaxed);
         }
         let mut refusal = Refusal::overloaded(self.cfg.engine.retry_after_ms);
         refusal.detail =
             "the embedding program has its whole share of the partition's queue in use".into();
-        Err((request, refusal))
+        (request, refusal)
+    }
+
+    /// The way in for a request of the embedding program's while its drops
+    /// wait, or once it has found no room: under the lock of the drops that
+    /// wait, they go first and then the request. A drop that finds no room
+    /// waits behind them; any other request is refused for the reason the
+    /// first that could not go found.
+    #[cold]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the request is handed back whole so its caller can be answered; boxing it would allocate"
+    )]
+    fn send_slowly(
+        &self,
+        part: &PartShared<A>,
+        share: usize,
+        request: Request<A>,
+    ) -> Result<(), (Request<A>, Refusal)> {
+        let embedded = &part.embedded;
+        let mut held = lock(&embedded.held);
+        // A request that has just found no room tries again only once the
+        // drops that wait have gone: it may have found the count raised for
+        // a moment by a drop, or by a sender about to give its place back.
+        let (mut sent, mut stopped) = send_held(part, share, &mut held);
+        let mut request = Some(request);
+        if stopped.is_none() {
+            match push_counted(part, share, request.take().expect("not sent yet")) {
+                Ok(()) => sent = true,
+                Err((back, why)) => {
+                    request = Some(back);
+                    stopped = Some(why);
+                }
+            }
+        }
+        let outcome = match (request, stopped) {
+            (None, _) => Ok(()),
+            (Some(request), _) if part.tx.is_closed() => {
+                // Nothing is taken from a queue that has closed, so what
+                // waits for it is let go.
+                embedded.waiting.gone(held.len());
+                held.clear();
+                Err(self.not_queued(part, request))
+            }
+            (Some(request @ Request::Drop { .. }), _) => {
+                held.push_back(request);
+                embedded.waiting.held();
+                // Room that came back before the drop was counted is found
+                // here; room that comes back after it, by whoever makes it.
+                sent |= send_held(part, share, &mut held).0;
+                Ok(())
+            }
+            (Some(request), why) => Err(self.refused(part, request, why.unwrap_or(NoRoom::Queue))),
+        };
+        drop(held);
+        if sent {
+            part.wake();
+        }
+        outcome
+    }
+
+    /// What a partition does once a turn in which it took requests from its
+    /// queue, `embedded` of them the embedding program's: gives back their
+    /// places, and sends the embedding program's drops that wait if room has
+    /// come back. The partition does not wake itself; it looks at its queue
+    /// again before it sleeps.
+    #[inline]
+    pub(crate) fn taken_from_queue(&self, partition: PartitionId, embedded: usize) {
+        let part = &self.parts[partition as usize];
+        part.embedded.queued.release(embedded);
+        if part.embedded.waiting.any_after_room() {
+            self.send_waiting(part);
+        }
+    }
+
+    #[cold]
+    fn send_waiting(&self, part: &PartShared<A>) {
+        let share = self.embedded_share.share.load(Ordering::Relaxed);
+        let mut held = lock(&part.embedded.held);
+        send_held(part, share, &mut held);
+        if part.tx.is_closed() {
+            part.embedded.waiting.gone(held.len());
+            held.clear();
+        }
+    }
+
+    /// The most of the embedding program's requests that may be in one
+    /// partition's queue at once: the share each port has
+    /// ([`RuntimeConfig::edge_share`]), while a port is alive. While none is,
+    /// before the first port is made and once every port made has been
+    /// dropped, there is no other source to leave room for, and nothing is
+    /// held back: the queue alone bounds it. `None` too when the share is
+    /// the whole queue, which the queue bounds already. Its requests are
+    /// counted all the same, so that the share holds the moment a port is
+    /// made, the requests queued before it included.
+    pub(crate) fn embedded_share(&self) -> Option<usize> {
+        let share = self.embedded_share.share.load(Ordering::Relaxed);
+        (share != 0).then_some(share)
+    }
+
+    /// Counts an edge port made, and works out the embedding program's
+    /// share anew.
+    pub(crate) fn port_made(&self) {
+        let mut alive = lock(&self.embedded_share.alive);
+        *alive += 1;
+        self.set_embedded_share(*alive);
+    }
+
+    /// Counts an edge port dropped, and works out the embedding program's
+    /// share anew: none once no port is alive.
+    pub(crate) fn port_gone(&self) {
+        let mut alive = lock(&self.embedded_share.alive);
+        *alive = alive.saturating_sub(1);
+        self.set_embedded_share(*alive);
+    }
+
+    /// Stores the embedding program's share for `alive` ports alive, under
+    /// the lock of that count. The share is worked out for every port made,
+    /// those that are gone too, as a port's is.
+    fn set_embedded_share(&self, alive: u32) {
+        let queue = self.cfg.request_queue;
+        let share = if alive == 0 {
+            0
+        } else {
+            share_for(
+                queue,
+                self.cfg.max_edges,
+                self.cfg.edge_share.map(NonZeroUsize::get),
+                self.next_edge.load(Ordering::SeqCst),
+            )
+        };
+        let share = if share < queue { share } else { 0 };
+        self.embedded_share.share.store(share, Ordering::Relaxed);
     }
 
     /// Queues a request for a partition without waking it, or hands it back
@@ -445,6 +711,299 @@ impl<A: App> Shared<A> {
     }
 }
 
+/// Pushes a request of the embedding program's into the queue of `part`,
+/// counted against `share` unless it is zero, or hands it back with why it
+/// found no room.
+#[inline]
+#[allow(
+    clippy::result_large_err,
+    reason = "the request is handed back whole so it can wait or be answered; boxing it would allocate"
+)]
+fn push_counted<A: App>(
+    part: &PartShared<A>,
+    share: usize,
+    request: Request<A>,
+) -> Result<(), (Request<A>, NoRoom)> {
+    if !part.embedded.queued.reserve(share) {
+        return Err((request, NoRoom::Share));
+    }
+    match part.tx.push(request) {
+        Ok(()) => Ok(()),
+        Err(request) => {
+            part.embedded.queued.release(1);
+            Err((request, NoRoom::Queue))
+        }
+    }
+}
+
+/// Sends the embedding program's drops that wait, oldest first, until one
+/// finds no room. Says whether any went, and why the first that could not
+/// go found no room. The caller holds the lock of `held`.
+fn send_held<A: App>(
+    part: &PartShared<A>,
+    share: usize,
+    held: &mut VecDeque<Request<A>>,
+) -> (bool, Option<NoRoom>) {
+    let mut sent = 0;
+    let mut stopped = None;
+    while let Some(request) = held.pop_front() {
+        match push_counted(part, share, request) {
+            Ok(()) => sent += 1,
+            Err((back, why)) => {
+                held.push_front(back);
+                stopped = Some(why);
+                break;
+            }
+        }
+    }
+    part.embedded.waiting.gone(sent);
+    (sent > 0, stopped)
+}
+
 pub(crate) fn shutting_down() -> Refusal {
     Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down")
+}
+
+/// Models of the embedding program's count of places and of its drops that
+/// wait, under loom.
+///
+/// The counts are the code of [`QueuedCount`] and [`WaitingCount`] itself:
+/// built with `--cfg loom`, their atomic and fence are loom's. The steps of
+/// a sender and of the partition around them are those of
+/// [`Shared::send`], `send_slowly`, `send_held` and
+/// [`Shared::taken_from_queue`], written out again here over the counts,
+/// because those are tied to the partition's queue and its requests. If
+/// they change there, they have to change here.
+///
+/// The models are built and run by nothing but this command, from the root
+/// of the repository:
+///
+/// ```text
+/// RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 \
+///   cargo test -p zero-rs-runtime --lib --release --target-dir target/loom -- model::
+/// ```
+#[cfg(all(test, loom))]
+mod model {
+    use std::collections::VecDeque;
+
+    use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use loom::sync::{Arc, Mutex};
+    use loom::thread;
+
+    use super::{QueuedCount, WaitingCount};
+
+    /// Runs `body` under every schedule within the bound on preemptions.
+    fn check(body: impl Fn() + Send + Sync + 'static) {
+        let mut model = loom::model::Builder::new();
+        if model.preemption_bound.is_none() {
+            model.preemption_bound = Some(3);
+        }
+        model.check(body);
+    }
+
+    #[test]
+    fn two_senders_at_the_last_place_of_the_share_never_both_pass() {
+        check(|| {
+            // A share of two with one place taken: one place is left.
+            let queued = Arc::new(QueuedCount::new());
+            assert!(queued.reserve(2));
+            let senders: Vec<_> = (0..2)
+                .map(|_| {
+                    let queued = queued.clone();
+                    thread::spawn(move || queued.reserve(2))
+                })
+                .collect();
+            let passed = senders
+                .into_iter()
+                .map(|sender| usize::from(sender.join().unwrap()))
+                .sum::<usize>();
+            assert_eq!(passed, 1, "exactly one sender takes the last place");
+            assert_eq!(queued.get(), 2, "the one refused gave its place back");
+        });
+    }
+
+    #[test]
+    fn places_the_partition_gives_back_while_senders_race_are_counted_once() {
+        check(|| {
+            // A share of two, full; the partition takes one of the two from
+            // the queue while two senders try for a place.
+            let queued = Arc::new(QueuedCount::new());
+            assert!(queued.reserve(2) && queued.reserve(2));
+            let senders: Vec<_> = (0..2)
+                .map(|_| {
+                    let queued = queued.clone();
+                    thread::spawn(move || queued.reserve(2))
+                })
+                .collect();
+            queued.release(1);
+            let passed = senders
+                .into_iter()
+                .map(|sender| usize::from(sender.join().unwrap()))
+                .sum::<usize>();
+            // At most the place given back is taken, and the count is what
+            // is in the queue: the one left and those that passed.
+            assert!(passed <= 1, "{passed} senders passed for one place");
+            assert_eq!(queued.get(), 1 + passed);
+        });
+    }
+
+    #[test]
+    fn requests_sent_while_no_share_holds_are_counted_as_the_partition_takes_them() {
+        check(|| {
+            // No share holds (zero): every request goes in, and is counted.
+            // One is in the queue; the partition takes it while two more
+            // are sent.
+            let queued = Arc::new(QueuedCount::new());
+            assert!(queued.reserve(0));
+            let senders: Vec<_> = (0..2)
+                .map(|_| {
+                    let queued = queued.clone();
+                    thread::spawn(move || queued.reserve(0))
+                })
+                .collect();
+            queued.release(1);
+            for sender in senders {
+                assert!(sender.join().unwrap(), "no share holds");
+            }
+            // The count is what is in the queue, the moment a share holds.
+            assert_eq!(queued.get(), 2);
+        });
+    }
+
+    /// What a sender of a drop does, and what the partition does once it has
+    /// made room, over a count of places with a share of one that is full
+    /// until the partition gives its one place back. The drop is sent once,
+    /// whichever of the two comes last.
+    #[test]
+    fn a_drop_that_waits_at_the_share_is_sent_once_room_comes_back() {
+        check(|| {
+            let queued = Arc::new(QueuedCount::new());
+            assert!(queued.reserve(1));
+            let waiting = Arc::new(WaitingCount::new());
+            let held = Arc::new(Mutex::new(VecDeque::new()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let room = {
+                let queued = queued.clone();
+                move || queued.reserve(1)
+            };
+            let sender = {
+                let (waiting, held, sent, room) =
+                    (waiting.clone(), held.clone(), sent.clone(), room.clone());
+                thread::spawn(move || {
+                    if waiting.get() == 0 && room() {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    let mut held = held.lock().unwrap();
+                    held.push_back(());
+                    waiting.held();
+                    send_held(&mut held, &waiting, &sent, &room);
+                })
+            };
+            // The partition takes the one request from the queue.
+            queued.release(1);
+            if waiting.any_after_room() {
+                send_held(&mut held.lock().unwrap(), &waiting, &sent, &room);
+            }
+            sender.join().unwrap();
+            assert_eq!(sent.load(Ordering::Relaxed), 1, "the drop was sent once");
+            assert!(held.lock().unwrap().is_empty());
+            assert_eq!(waiting.get(), 0);
+        });
+    }
+
+    /// The same with the queue full rather than the share: room comes back
+    /// when the partition takes a request, which the sender sees only
+    /// through the queue's own atomics.
+    fn a_drop_that_waits_for_a_full_queue(fenced: bool) {
+        check(move || {
+            let full = Arc::new(AtomicBool::new(true));
+            let waiting = Arc::new(WaitingCount::new());
+            let unfenced = Arc::new(AtomicUsize::new(0));
+            let held = Arc::new(Mutex::new(VecDeque::new()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let room = {
+                let full = full.clone();
+                move || !full.load(Ordering::Acquire)
+            };
+            let sender = {
+                let (waiting, unfenced, held, sent, room) = (
+                    waiting.clone(),
+                    unfenced.clone(),
+                    held.clone(),
+                    sent.clone(),
+                    room.clone(),
+                );
+                thread::spawn(move || {
+                    if room() {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    let mut held = held.lock().unwrap();
+                    held.push_back(());
+                    if fenced {
+                        waiting.held();
+                        send_held(&mut held, &waiting, &sent, &room);
+                    } else {
+                        unfenced.fetch_add(1, Ordering::Relaxed);
+                        if room() && held.pop_front().is_some() {
+                            sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            };
+            // The partition takes a request from the full queue.
+            full.store(false, Ordering::Release);
+            let waits = if fenced {
+                waiting.any_after_room()
+            } else {
+                unfenced.load(Ordering::Relaxed) > 0
+            };
+            if waits {
+                let mut held = held.lock().unwrap();
+                if fenced {
+                    send_held(&mut held, &waiting, &sent, &room);
+                } else if room() && held.pop_front().is_some() {
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            sender.join().unwrap();
+            assert_eq!(
+                sent.load(Ordering::Relaxed),
+                1,
+                "a drop waits with room free and nobody to send it"
+            );
+        });
+    }
+
+    #[test]
+    fn a_drop_that_waits_for_a_full_queue_is_sent_once_room_comes_back() {
+        a_drop_that_waits_for_a_full_queue(true);
+    }
+
+    /// The same steps without the two fences: the sender can miss the room
+    /// while the partition misses the drop. This is what shows that the
+    /// model above can fail.
+    #[test]
+    #[should_panic(expected = "a drop waits with room free")]
+    fn without_the_fences_a_drop_can_wait_with_room_free() {
+        a_drop_that_waits_for_a_full_queue(false);
+    }
+
+    /// `send_held` over the model's drops: oldest first, each while there
+    /// is room.
+    fn send_held(
+        held: &mut VecDeque<()>,
+        waiting: &WaitingCount,
+        sent: &AtomicUsize,
+        room: &impl Fn() -> bool,
+    ) {
+        let mut gone = 0;
+        while !held.is_empty() && room() {
+            held.pop_front();
+            gone += 1;
+        }
+        waiting.gone(gone);
+        sent.fetch_add(gone, Ordering::Relaxed);
+    }
 }
