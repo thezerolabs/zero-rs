@@ -179,8 +179,8 @@ pub(crate) struct Journal {
     /// Its chain hash; 0 before the first record, and where the record is
     /// one the store behind holds and the journal no longer does.
     hash: u64,
-    /// The units taken since the journal was opened, with those it held
-    /// then.
+    /// The units taken since the journal was opened, with those it still
+    /// held once the open had let go of what the store behind holds.
     written: u64,
     /// Whether the current segment holds something that was written and
     /// synced since the journal was opened. Until it does, no crash may
@@ -550,11 +550,6 @@ impl Journal {
         } else {
             (after, 0)
         };
-        let written: u64 = holding
-            .iter()
-            .chain([&current])
-            .map(|segment| u64::from(segment.tail))
-            .sum();
         let mut journal = Journal {
             file: dir.open(&segment_name(current.seq))?,
             dir,
@@ -567,7 +562,7 @@ impl Journal {
             ahead: Ahead::None,
             last,
             hash,
-            written,
+            written: 0,
             anchored: false,
             records: Records::new(),
             plain: Vec::new(),
@@ -582,6 +577,10 @@ impl Journal {
         if !spare.is_empty() || oldest(&journal) != before {
             journal.dir.sync()?;
         }
+        // What the journal holds once it has let go of what the store
+        // behind holds is what it counts from: a count that took in the
+        // segments let go of would hand on a table of a few commits.
+        journal.written = journal.held_units();
         if pos > after && !walk.vouched {
             journal.restate(&reading.last)?;
         }
@@ -667,13 +666,19 @@ impl Journal {
 
     /// The bytes of the segments held, up to the end of what each holds.
     pub(crate) fn bytes(&self) -> u64 {
+        self.held_units() * self.layout.unit() as u64
+    }
+
+    /// The units of the segments held, up to the end of what each holds.
+    fn held_units(&self) -> u64 {
         let behind: u64 = self.behind.iter().map(|s| u64::from(s.tail)).sum();
-        (behind + u64::from(self.current.tail)) * self.layout.unit() as u64
+        behind + u64::from(self.current.tail)
     }
 
     /// The bytes the journal has taken since it was opened, with those it
-    /// held then. It only grows: the difference between two readings is
-    /// what was written between them.
+    /// still held once the open had let go of what the store behind holds.
+    /// It only grows: the difference between two readings is what was
+    /// written between them.
     pub(crate) fn written_bytes(&self) -> u64 {
         self.written * self.layout.unit() as u64
     }
