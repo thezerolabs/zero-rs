@@ -1,6 +1,8 @@
 //! The server side of the protocol, driven over an in-memory connection
 //! with a gateway that records what it is handed.
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use zero_rs_wire::frame::{
     self, ClientHello, Direction, Frame, FrameDecoder, FrameError, HEADER_LEN, ServerHello,
@@ -630,7 +632,7 @@ fn the_in_flight_limit_stops_reading_and_answers_resume_it() {
 }
 
 #[test]
-fn a_ping_behind_the_in_flight_limit_waits_its_turn() {
+fn a_ping_at_the_in_flight_limit_is_answered_unless_a_request_is_ahead_of_it() {
     let config = WireConfig {
         max_in_flight: 1,
         ..WireConfig::default()
@@ -640,23 +642,119 @@ fn a_ping_behind_the_in_flight_limit_waits_its_turn() {
     bytes.extend_from_slice(&ping_frame(b"one"));
     bytes.extend_from_slice(&message_frame(&command(2)));
     bytes.extend_from_slice(&ping_frame(b"two"));
+    bytes.extend_from_slice(&message_frame(&command(3)));
     rig.send(&bytes);
+    // The limit is reached, and the ping right behind it is answered all
+    // the same: a client whose requests are all in flight still hears from
+    // the server. The one behind the next request waits with it.
     assert_eq!(rig.gateway.messages, vec![command(1)]);
-    assert!(rig.read().is_empty());
+    assert_eq!(rig.read(), vec![pong(b"one")]);
 
     rig.deliver(1, Reply::Signalled);
     assert_eq!(rig.gateway.messages, vec![command(1), command(2)]);
     assert_eq!(
         rig.read(),
-        vec![reply_event(1, Reply::Signalled), pong(b"one")]
+        vec![reply_event(1, Reply::Signalled), pong(b"two")]
     );
 
     rig.deliver(2, Reply::Signalled);
     assert_eq!(
-        rig.read(),
-        vec![reply_event(2, Reply::Signalled), pong(b"two")]
+        rig.gateway.messages,
+        vec![command(1), command(2), command(3)]
     );
+    assert_eq!(rig.read(), vec![reply_event(2, Reply::Signalled)]);
+    rig.deliver(3, Reply::Signalled);
     assert_eq!(rig.carrier.in_flight(), 0);
+}
+
+#[test]
+fn a_ping_at_the_in_flight_limit_is_answered_however_it_arrives() {
+    let config = WireConfig {
+        max_in_flight: 1,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config.clone());
+    rig.send(&message_frame(&command(1)));
+    assert_eq!(rig.counts(), (1, 0));
+
+    // A byte at a time.
+    let ping = ping_frame(b"piece by piece");
+    for byte in &ping[..ping.len() - 1] {
+        rig.send(&[*byte]);
+        assert!(rig.read().is_empty());
+    }
+    rig.send(&ping[ping.len() - 1..]);
+    assert_eq!(rig.read(), vec![pong(b"piece by piece")]);
+
+    // Several at once: the empty one a keepalive sends, and the longest one
+    // there may be.
+    let longest = [7u8; frame::MAX_PING];
+    let mut bytes = ping_frame(b"");
+    bytes.extend_from_slice(&ping_frame(b"a"));
+    bytes.extend_from_slice(&ping_frame(&longest));
+    rig.send(&bytes);
+    assert_eq!(
+        rig.read(),
+        vec![
+            pong(b""),
+            pong(b"a"),
+            ClientEvent::Pong(Bytes::copy_from_slice(&longest))
+        ]
+    );
+
+    // A ping behind a request the limit holds back waits for it.
+    rig.send(&message_frame(&command(2)));
+    rig.send(&ping_frame(b"behind"));
+    assert_eq!(rig.gateway.messages, vec![command(1)]);
+    assert!(rig.read().is_empty());
+    rig.deliver(1, Reply::Signalled);
+    assert_eq!(rig.gateway.messages, vec![command(1), command(2)]);
+    assert_eq!(
+        rig.read(),
+        vec![reply_event(1, Reply::Signalled), pong(b"behind")]
+    );
+    assert!(rig.carrier.is_open());
+
+    // The stream ends inside a ping: the client is told, as anywhere else.
+    let mut rig = Rig::open(config);
+    rig.send(&message_frame(&command(1)));
+    rig.send(&ping[..7]);
+    rig.client.finish(S).unwrap();
+    rig.drive();
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+    assert!(before.is_empty(), "{before:?}");
+    assert_eq!(detail, "the stream ended inside a frame");
+}
+
+#[test]
+fn past_the_in_flight_limit_the_carrier_reads_no_more_than_a_chunk_ahead_for_pings() {
+    let config = WireConfig {
+        max_in_flight: 1,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    rig.send(&message_frame(&command(1)));
+    assert_eq!(rig.counts(), (1, 0));
+    // Sixty requests of about a kilobyte behind the limit, and a ping at the
+    // very end.
+    let mut bytes = Vec::new();
+    for request in 2..=61 {
+        let message = Message::command(request, "put", "key", vec![request as u8; 1000]);
+        bytes.extend_from_slice(&message_frame(&message));
+    }
+    bytes.extend_from_slice(&ping_frame(b"end"));
+    assert!(bytes.len() > 60_000);
+    rig.send(&bytes);
+    rig.drive();
+    rig.drive();
+    // Looking for pings, the carrier read one chunk of 16 KiB, found a
+    // request in front of it and read no further.
+    let room = rig.client.write(S, &[0u8; 64 * 1024]).unwrap();
+    let unread = bytes.len() - 16 * 1024;
+    assert_eq!(room, 64 * 1024 - unread, "room for {room} bytes");
+    assert!(rig.read().is_empty());
+    assert_eq!(rig.gateway.messages, vec![command(1)]);
+    assert!(rig.carrier.is_open());
 }
 
 #[test]
@@ -3225,9 +3323,8 @@ impl Seam {
         }
     }
 
-    /// The requests the client was refused since the last call, in order.
-    /// Panics if it was sent anything else.
-    fn refusals(&mut self) -> Vec<RequestId> {
+    /// What the client was sent since the last read, in order.
+    fn events(&mut self) -> Vec<ClientEvent> {
         let (bytes, _) = self.client.read_available(S).expect("read failed");
         let mut input = &bytes[..];
         let mut events = Vec::new();
@@ -3235,6 +3332,12 @@ impl Seam {
             events_of(got, &FrameLimits::default(), &mut events);
         }
         events
+    }
+
+    /// The requests the client was refused since the last read, in order.
+    /// Panics if it was sent anything else.
+    fn refusals(&mut self) -> Vec<RequestId> {
+        self.events()
             .into_iter()
             .map(|event| match event {
                 ClientEvent::Outbound(Outbound {
@@ -3460,12 +3563,16 @@ fn the_carrier_ends_a_subscription_on_what_the_gateway_ends_it_on() {
     rig.deliver(3, refused(RefusalCode::Stopped, ""));
     assert_eq!(rig.counts(), (0, 0));
 
-    // An unsubscribe the gateway refuses at once ends nothing.
+    // An unsubscribe the gateway refuses at once ends its subscription too,
+    // here and in the gateway, which tells the backend: the client takes a
+    // refusal under the subscription's id to end it. A refusal that comes
+    // later for the id changes nothing.
     rig.send(&message_frame(&Message::subscribe(4, "t")));
     rig.deliver(4, subscribed());
     rig.gateway.refuse.push_back(Refusal::overloaded(1));
     rig.send(&message_frame(&Message::unsubscribe(4, "t")));
-    assert_eq!(rig.counts(), (0, 1));
+    assert_eq!(rig.counts(), (0, 0));
+    assert_eq!(rig.gateway.dropped, vec![4]);
     rig.deliver(4, refused(RefusalCode::Stopped, ""));
     assert_eq!(rig.counts(), (0, 0));
 
@@ -3479,6 +3586,187 @@ fn the_carrier_ends_a_subscription_on_what_the_gateway_ends_it_on() {
     rig.deliver(6, subscribed());
     assert_eq!(rig.counts(), (0, 1));
     assert!(!rig.carrier.is_done());
+}
+
+/// The subscriptions a client takes to be open, as WIRE.md section 7.3
+/// says it should: `Subscribed` opens one for a subscribe the client is
+/// waiting on, and a refusal, `Lagged` or `Unsubscribed` under the id ends
+/// it, and ends the wait for a subscribe too.
+#[derive(Default)]
+struct Subscriber {
+    asked: BTreeSet<RequestId>,
+    open: BTreeSet<RequestId>,
+}
+
+impl Subscriber {
+    fn asked(&mut self, request: RequestId) {
+        self.asked.insert(request);
+    }
+
+    fn take(&mut self, events: &[ClientEvent]) {
+        for event in events {
+            let ClientEvent::Outbound(Outbound { request, reply }) = event else {
+                continue;
+            };
+            match reply {
+                Reply::Subscribed { .. } => {
+                    if self.asked.remove(request) {
+                        self.open.insert(*request);
+                    }
+                }
+                Reply::Refused(_) | Reply::Lagged { .. } | Reply::Unsubscribed => {
+                    self.asked.remove(request);
+                    self.open.remove(request);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unsubscribe_over_the_frame_limit_ends_its_subscription_on_both_sides() {
+    let config = WireConfig {
+        max_frame: 1024,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::new(config);
+    let mut codec = ClientCodec::new(ClientConfig::default());
+    let mut client = Subscriber::default();
+    // One subscription in place, and one still being made.
+    let open = codec.request(Message::subscribe(0, "t")).unwrap();
+    let making = codec.request(Message::subscribe(0, "t")).unwrap();
+    client.asked(open);
+    client.asked(making);
+    let sent = codec.output().to_vec();
+    codec.advance(sent.len());
+    rig.send(&sent);
+    rig.deliver(open, subscribed());
+    client.take(&receive_all(&mut rig, &mut codec));
+    assert_eq!(client.open, BTreeSet::from([open]));
+    assert_eq!(rig.counts(), (1, 2));
+
+    // Each is ended with a credential far longer than a frame the server
+    // takes.
+    for request in [open, making] {
+        let unsubscribe = Message::unsubscribe(request, "t").with_credential(vec![b'c'; 2000]);
+        assert_eq!(codec.request(unsubscribe), Ok(request));
+    }
+    let sent = codec.output().to_vec();
+    codec.advance(sent.len());
+    rig.send(&sent);
+    let events = receive_all(&mut rig, &mut codec);
+    assert_eq!(refusal_code(&events, open), Some(RefusalCode::TooLarge));
+    assert_eq!(refusal_code(&events, making), Some(RefusalCode::TooLarge));
+    client.take(&events);
+    // Both sides take the two to have ended, and the backend is told to let
+    // them go.
+    assert!(client.open.is_empty());
+    assert_eq!(rig.carrier.subscriptions(), 0);
+    assert_eq!(rig.gateway.dropped, vec![open, making]);
+
+    // The subscribe still owed its answer gets it, which opens nothing on
+    // either side and frees its slot.
+    assert_eq!(rig.counts(), (1, 0));
+    rig.deliver(making, subscribed());
+    client.take(&receive_all(&mut rig, &mut codec));
+    assert!(client.open.is_empty());
+    assert_eq!(rig.counts(), (0, 0));
+    // The id names nothing any more.
+    rig.send(&message_frame(&query(open)));
+    let last = rig.gateway.messages.last().unwrap();
+    assert_eq!((last.kind, last.request), (Kind::Query, open));
+    assert_eq!(rig.counts(), (1, 0));
+    assert!(rig.carrier.is_open());
+}
+
+#[test]
+fn an_unsubscribe_the_gateway_refuses_at_once_ends_its_subscription_on_both_sides() {
+    let t = || Bytes::from_static(b"t");
+
+    // Under a key that is not the subscription's.
+    let mut seam = Seam::open();
+    seam.send(&Message::subscribe(1, "t"));
+    seam.reply(1, subscribed());
+    seam.events();
+    seam.send(&Message::unsubscribe(1, "not-t"));
+    assert_eq!(seam.refusals(), vec![1]);
+    assert_eq!(seam.gateway(), (0, 0));
+    assert_eq!(seam.carrier(), (0, 0));
+    assert_eq!(seam.gateway.backend().dropped, vec![(1, t())]);
+    // What the backend still sends for it goes nowhere.
+    seam.reply(1, push(1));
+    assert!(seam.events().is_empty());
+
+    // While an unsubscribe for it waits.
+    let mut seam = Seam::open();
+    seam.send(&Message::subscribe(1, "t"));
+    seam.reply(1, subscribed());
+    seam.send(&Message::unsubscribe(1, "t"));
+    seam.events();
+    seam.send(&Message::unsubscribe(1, "t"));
+    assert_eq!(seam.refusals(), vec![1]);
+    assert_eq!(seam.gateway(), (1, 0));
+    assert_eq!(seam.carrier(), (1, 0));
+    assert_eq!(seam.gateway.backend().dropped, vec![(1, t())]);
+    // The first is answered as ever, which frees its slot on both sides.
+    seam.reply(1, Reply::Unsubscribed);
+    assert_eq!(seam.events(), vec![reply_event(1, Reply::Unsubscribed)]);
+    assert_eq!(seam.gateway(), (0, 0));
+    assert_eq!(seam.carrier(), (0, 0));
+
+    // While the subscribe itself is on its way, with a credential longer
+    // than the gateway takes.
+    let mut seam = Seam::open();
+    seam.send(&Message::subscribe(1, "t"));
+    let long = vec![b'c'; Limits::default().max_credential + 1];
+    seam.send(&Message::unsubscribe(1, "t").with_credential(long));
+    assert_eq!(seam.refusals(), vec![1]);
+    assert_eq!(seam.gateway(), (1, 0));
+    assert_eq!(seam.carrier(), (1, 0));
+    assert_eq!(seam.gateway.backend().dropped, vec![(1, t())]);
+    // The subscribe is answered all the same, which opens nothing.
+    seam.reply(1, subscribed());
+    assert_eq!(seam.events(), vec![reply_event(1, subscribed())]);
+    assert_eq!(seam.gateway(), (0, 0));
+    assert_eq!(seam.carrier(), (0, 0));
+    seam.reply(1, push(1));
+    assert!(seam.events().is_empty());
+}
+
+#[test]
+fn a_message_the_server_cannot_read_under_the_id_of_a_subscription_ends_it_on_both_sides() {
+    let mut rig = Rig::open(WireConfig::default());
+    for request in 1..=3 {
+        rig.send(&message_frame(&Message::subscribe(request, "t")));
+        rig.deliver(request, subscribed());
+    }
+    rig.read();
+    assert_eq!(rig.counts(), (0, 3));
+    // An unsubscribe with a flag that must be understood and is not, alone
+    // and in a batch: the server cannot read it, nor tell it from the
+    // unsubscribe it may be. Then a message of a kind it does not know.
+    let unsubscribe = Kind::Unsubscribe as u8;
+    let mut bytes = raw_frame(frame::MESSAGE, &[unsubscribe, 0x04, 1, 1, b't']);
+    let entry = [unsubscribe, 0x04, 2, 1, b't'];
+    let mut body = vec![1, 0, 0, 0, entry.len() as u8];
+    body.extend_from_slice(&entry);
+    bytes.extend_from_slice(&raw_frame(frame::MESSAGE_BATCH, &body));
+    bytes.extend_from_slice(&raw_frame(frame::MESSAGE, &[9, 0, 3, 1, 2, 3]));
+    rig.send(&bytes);
+    // Each is refused under the id of its subscription, which the client
+    // takes to end it, and it ends here and in the gateway, which tells the
+    // backend.
+    assert_eq!(bad_messages(&rig.read()), vec![1, 2, 3]);
+    assert_eq!(rig.counts(), (0, 0));
+    assert_eq!(rig.gateway.dropped, vec![1, 2, 3]);
+    assert!(
+        rig.gateway
+            .messages
+            .iter()
+            .all(|m| m.kind == Kind::Subscribe)
+    );
+    assert!(rig.carrier.is_open());
 }
 
 #[test]
