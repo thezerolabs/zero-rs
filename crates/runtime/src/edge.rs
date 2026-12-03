@@ -1348,7 +1348,7 @@ pub(crate) const MAX_QUEUE: usize = 1 << 30;
 
 /// How far behind a newer mark of its queue a mark is out of it, whatever
 /// has been read of the queue's count: twice the most a queue holds.
-const OUT_BEHIND: usize = 2 * MAX_QUEUE;
+const OUT_BEHIND: u64 = 2 * MAX_QUEUE as u64;
 
 /// What keeps the drops and unsubscribes that wait at a port for a
 /// partition from going.
@@ -1392,8 +1392,10 @@ struct TenantMark {
 }
 
 /// A port's marks in one queue, oldest first, and how many of them are
-/// counted under a tenant's slot. A queue's counts are full `usize`s that
-/// wrap; a mark keeps its count less the base, in 32 bits, and a count the
+/// counted under a tenant's slot. A queue's counts are its 64-bit positions
+/// on every target ([`mpsc::Sender::pushed`]),
+/// compared by their wrapping difference; a mark keeps its count less the
+/// base, in 32 bits, and a count the
 /// queue has reached is compared with it by its difference from the base,
 /// so that a mark left far behind, by a port that has sent nothing for a
 /// long while, is still seen to be out.
@@ -1401,7 +1403,7 @@ struct Marks {
     /// The count the marks' counts are taken from. It moves up only when a
     /// mark comes whose count from it would not fit in 32 bits
     /// ([`Places::rebase`]).
-    base: usize,
+    base: u64,
     /// The marks, their counts never going down from one to the next.
     marks: VecDeque<TenantMark>,
     /// How many of them are counted under a tenant's slot: the others are
@@ -1426,9 +1428,9 @@ impl Marks {
     /// The count, from the base, up to which the marks are out of the
     /// queue once it has had `taken` taken from it: `None` if none is,
     /// with `taken` before the base, and `u32::MAX` if all are.
-    fn out_to(&self, taken: usize) -> Option<u32> {
+    fn out_to(&self, taken: u64) -> Option<u32> {
         let from_base = taken.wrapping_sub(self.base);
-        if (from_base as isize) < 0 {
+        if (from_base as i64) < 0 {
             return None;
         }
         Some(u32::try_from(from_base).unwrap_or(u32::MAX))
@@ -1959,7 +1961,7 @@ impl Places {
         tenant: &SmallBytes,
         ports: u32,
         retry_after_ms: u32,
-        taken: impl FnOnce() -> usize,
+        taken: impl FnOnce() -> u64,
     ) -> Result<u32, Refusal> {
         let share = self.share(ports);
         if tenant.is_empty() && !self.carries_tenants {
@@ -2002,7 +2004,7 @@ impl Places {
         share: usize,
         part: Option<usize>,
         weight: Option<Weight>,
-        taken: impl FnOnce() -> usize,
+        taken: impl FnOnce() -> u64,
     ) -> Result<u32, (Bound, Measure)> {
         // Requests that name no tenant are held as a tenant is, under a slot
         // of their own, once the port has carried a tenant's request.
@@ -2124,7 +2126,7 @@ impl Places {
         partition: PartitionId,
         slot: u32,
         ports: u32,
-        taken: impl FnOnce() -> usize,
+        taken: impl FnOnce() -> u64,
     ) -> Option<Bound> {
         let share = self.share(ports);
         let part = if slot != NO_TENANT || self.carries_tenants {
@@ -2144,7 +2146,7 @@ impl Places {
     /// once the partition has taken `taken` requests from it, and takes
     /// them off their tenants' counts by slot; a tenant left with none gives
     /// its slot up. In the blob queue the bytes of the marks go with them.
-    fn let_go(&mut self, partition: PartitionId, taken: usize) {
+    fn let_go(&mut self, partition: PartitionId, taken: u64) {
         let at = partition as usize;
         let marks = &mut self.in_queue[at];
         let Some(out) = marks.out_to(taken) else {
@@ -2222,7 +2224,7 @@ impl Places {
         bytes: usize,
         ports: u32,
         retry_after_ms: u32,
-        taken: impl FnOnce() -> usize,
+        taken: impl FnOnce() -> u64,
     ) -> Result<Option<BlobPlace>, Refusal> {
         let Some((at, queue)) = self.blob_queue else {
             return Ok(None);
@@ -2269,7 +2271,7 @@ impl Places {
     /// Notes a request that names no tenant just put in `partition`'s queue,
     /// which had then been given `mark` requests.
     #[cfg(test)]
-    fn queued(&mut self, partition: PartitionId, mark: usize) {
+    fn queued(&mut self, partition: PartitionId, mark: u64) {
         self.queued_in(partition, mark, NO_TENANT);
     }
 
@@ -2277,7 +2279,7 @@ impl Places {
     /// had then been given `mark` requests, and counts it under the tenant
     /// while a tenant's part is less than the share.
     #[cfg(test)]
-    fn queued_for(&mut self, partition: PartitionId, mark: usize, tenant: SmallBytes) {
+    fn queued_for(&mut self, partition: PartitionId, mark: u64, tenant: SmallBytes) {
         let part = self.part(self.last_share());
         let slot = self.slot_for(partition, &tenant, part);
         self.queued_in(partition, mark, slot);
@@ -2286,7 +2288,7 @@ impl Places {
     /// Notes a request just put in `partition`'s queue, which had then been
     /// given `mark` requests, counted under `slot`, as
     /// [`Places::admit`] gave it.
-    fn queued_in(&mut self, partition: PartitionId, mark: usize, slot: u32) {
+    fn queued_in(&mut self, partition: PartitionId, mark: u64, slot: u32) {
         let at = partition as usize;
         // The mark is counted under its slot first, so that a move of the
         // base, which lets go of the marks it leaves behind, cannot give up
@@ -2313,12 +2315,12 @@ impl Places {
     /// `mark` if none is, so that every count kept is less than
     /// [`OUT_BEHIND`].
     #[cold]
-    fn rebase(&mut self, partition: PartitionId, mark: usize) -> u32 {
+    fn rebase(&mut self, partition: PartitionId, mark: u64) -> u32 {
         self.let_go(partition, mark.wrapping_sub(OUT_BEHIND));
         let marks = &mut self.in_queue[partition as usize];
         match marks.marks.front().map(|oldest| oldest.at) {
             Some(up) => {
-                marks.base = marks.base.wrapping_add(up as usize);
+                marks.base = marks.base.wrapping_add(u64::from(up));
                 for kept in &mut marks.marks {
                     kept.at -= up;
                 }
@@ -2336,14 +2338,14 @@ impl Places {
     /// Notes a blob job just put in the blob queue, which had then been
     /// given `mark` jobs, counted as `place` says, as
     /// [`Places::admit_blob`] gave it: every mark there has its bytes.
-    fn blob_queued(&mut self, place: BlobPlace, mark: usize) {
+    fn blob_queued(&mut self, place: BlobPlace, mark: u64) {
         self.queued_in(place.at, mark, place.slot);
         self.blob_bytes.queued(place.slot, place.bytes);
     }
 
     /// How many of the port's requests may still be in `partition`'s queue
     /// once the partition has taken `taken` requests from it.
-    fn in_queue(&self, partition: PartitionId, taken: usize) -> usize {
+    fn in_queue(&self, partition: PartitionId, taken: u64) -> usize {
         let marks = &self.in_queue[partition as usize];
         marks.len() - marks.out(marks.out_to(taken))
     }
@@ -3278,7 +3280,7 @@ mod tests {
         );
         let mut places = Places::new(1, 16, 1, Some(8), None).with_tenant_share(Some(2));
         assert_eq!(places.part(8), Some(2));
-        for (mark, tenant) in [(1usize, &a), (2, &a), (3, &none), (4, &b)] {
+        for (mark, tenant) in [(1u64, &a), (2, &a), (3, &none), (4, &b)] {
             places.admit(0, tenant, 1, 1, || 0).unwrap();
             places.queued_for(0, mark, tenant.clone());
         }
@@ -3410,14 +3412,14 @@ mod tests {
             for request in 0..rounds {
                 let partition = (request % 8) as PartitionId;
                 // The partitions take each request `window` requests later.
-                let taken = request.saturating_sub(window) as usize;
+                let taken = request.saturating_sub(window);
                 let tenant = &names[(request % tenants) as usize];
                 places.admit(partition, tenant, 1, 1, || taken).unwrap();
-                places.queued_for(partition, request as usize + 1, tenant.clone());
+                places.queued_for(partition, request + 1, tenant.clone());
             }
             let took = started.elapsed();
             for partition in 0..8 {
-                places.let_go(partition, rounds as usize);
+                places.let_go(partition, rounds);
                 assert!(places.in_queue_by_tenant[partition as usize].is_empty());
             }
             println!(
@@ -3530,13 +3532,13 @@ mod tests {
     fn the_partitions_count_is_read_only_at_the_share_and_counts_wrap() {
         let mut places = Places::new(1, 16, 1, Some(2), None);
         let none = SmallBytes::new();
-        // Counts wrap at the top of a `usize`, and are compared by their
+        // Counts wrap at the top of a `u64`, and are compared by their
         // difference.
-        places.queued(0, usize::MAX);
+        places.queued(0, u64::MAX);
         places.queued(0, 0);
-        assert!(places.admit(0, &none, 1, 1, || usize::MAX - 1).is_err());
-        assert!(places.admit(0, &none, 1, 1, || usize::MAX).is_ok());
-        assert_eq!(places.in_queue(0, usize::MAX), 1);
+        assert!(places.admit(0, &none, 1, 1, || u64::MAX - 1).is_err());
+        assert!(places.admit(0, &none, 1, 1, || u64::MAX).is_ok());
+        assert_eq!(places.in_queue(0, u64::MAX), 1);
         assert_eq!(places.in_queue(0, 0), 0);
         // Below the share, the partition's count is not read.
         let mut read = false;
@@ -3552,10 +3554,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn counts_are_compared_across_the_top_of_32_bits() {
         let none = SmallBytes::new();
-        let top = 1usize << 32;
+        let top = 1u64 << 32;
         // Marks on both sides of 2^32.
         let mut places = Places::new(1, 16, 1, Some(3), None);
         places.queued(0, top - 1);
@@ -3584,14 +3585,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn a_mark_the_partition_took_long_ago_is_out_however_far_behind_it_is() {
         let none = SmallBytes::new();
         // A port sent one request and then none while the partition took
         // 2^31 or more from other ports: the request is out, and the port
         // has its whole share again.
         for behind in [
-            1usize << 31,
+            1u64 << 31,
             (1 << 31) + 1,
             (1 << 32) - 1,
             1 << 32,
@@ -3653,11 +3653,9 @@ mod tests {
 
     /// A count from the base of the marks that does not fit in 32 bits:
     /// the oldest mark is at 1, and the next is 2^32 + 1 after it.
-    #[cfg(target_pointer_width = "64")]
-    const FAR: usize = 1 + (1 << 32) + 1;
+    const FAR: u64 = 1 + (1 << 32) + 1;
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn a_mark_that_moves_the_base_keeps_its_tenants_slot_which_is_given_up_once() {
         let t = SmallBytes::from("t");
         let mut places = Places::new(1, 16, 1, Some(8), None);
@@ -3678,7 +3676,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn letting_go_after_a_mark_that_moved_the_base_takes_no_count_below_none() {
         let (t, u) = (SmallBytes::from("t"), SmallBytes::from("u"));
         let mut places = Places::new(1, 16, 1, Some(8), None);
@@ -3699,7 +3696,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn a_tenant_after_a_mark_that_moved_the_base_counts_under_a_slot_of_its_own() {
         let (t, u) = (SmallBytes::from("t"), SmallBytes::from("u"));
         let mut places = Places::new(1, 16, 1, Some(8), None);
@@ -3718,7 +3714,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn a_blob_job_that_moves_the_base_keeps_its_tenants_slot_and_bytes() {
         let (t, u) = (SmallBytes::from("t"), SmallBytes::from("u"));
         let mut places = Places::new(1, 16, 1, None, None).with_blob_queue(Some((64, 4_096)));
@@ -3810,9 +3805,9 @@ mod tests {
             for request in 0..rounds {
                 let partition = (request % partitions as u64) as PartitionId;
                 // The partitions take each request `window` requests later.
-                let taken = request.saturating_sub(window) as usize;
+                let taken = request.saturating_sub(window);
                 places.admit(partition, &tenant, 1, 1, || taken).unwrap();
-                places.queued(partition, request as usize + 1);
+                places.queued(partition, request + 1);
                 places.sent((1, request), false, tenant.clone());
                 if request >= window {
                     places.answered((1, request - window), false);
@@ -3823,10 +3818,7 @@ mod tests {
                 places.answered((1, request), false);
             }
             for partition in 0..partitions {
-                assert_eq!(
-                    places.in_queue(partition as PartitionId, rounds as usize),
-                    0
-                );
+                assert_eq!(places.in_queue(partition as PartitionId, rounds), 0);
             }
             assert!(places.waiting.is_empty() && places.tenants.is_empty());
             println!(
@@ -3844,7 +3836,7 @@ mod tests {
         let tenant = SmallBytes::new();
         // The partition takes each request four requests later, and the
         // port sends many more than the queue holds.
-        for request in 0..10_000usize {
+        for request in 0..10_000u64 {
             let taken = request.saturating_sub(4);
             places.admit(0, &tenant, 1, 1, || taken).unwrap();
             places.queued(0, request + 1);

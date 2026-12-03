@@ -235,21 +235,21 @@ impl<T> Sender<T> {
         self.len() == 0
     }
 
-    /// How many values have been pushed since the queue was made, wrapping
-    /// at the top of a `usize`. Read by a sender just after its own push,
-    /// it is past the position that push wrote: the value is out of the
-    /// queue once [`Sender::taken`] has reached it.
-    pub fn pushed(&self) -> usize {
-        // The position is 64 bits wide; its low bits are the count that
-        // wraps at the top of a `usize`.
-        (self.queue.tail.load(Ordering::Relaxed) & !CLOSED) as usize
+    /// How many values have been pushed since the queue was made, as a
+    /// `u64` whatever the width of a `usize`, so that a caller keeps its
+    /// counts the same on every target. Read by a sender just after its own
+    /// push, it is past the
+    /// position that push wrote: the value is out of the queue once
+    /// [`Sender::taken`] has reached it.
+    pub fn pushed(&self) -> u64 {
+        self.queue.tail.load(Ordering::Relaxed) & !CLOSED
     }
 
     /// How many values the receiver has taken since the queue was made,
-    /// wrapping as [`Sender::pushed`] does. It may lag behind the receiver,
+    /// counted as [`Sender::pushed`] is. It may lag behind the receiver,
     /// and never runs ahead of it.
-    pub fn taken(&self) -> usize {
-        self.queue.head.load(Ordering::Relaxed) as usize
+    pub fn taken(&self) -> u64 {
+        self.queue.head.load(Ordering::Relaxed)
     }
 }
 
@@ -530,7 +530,7 @@ mod tests {
     fn a_queue_fills_drains_and_keeps_its_order_across_2_to_the_31_and_2_to_the_32() {
         for start in starts_below_the_counts_of_32_bits(4) {
             let (tx, mut rx) = channel_starting_at::<u64>(4, start);
-            assert_eq!((tx.pushed(), tx.taken()), (start as usize, start as usize));
+            assert_eq!((tx.pushed(), tx.taken()), (start, start));
             let mut next = 0;
             // Full, refused and drained, four laps around the ring.
             for _ in 0..4 {
@@ -553,7 +553,7 @@ mod tests {
                 assert_eq!(tx.len(), 1, "start {start:#x}");
                 assert_eq!(rx.pop(), Some(next + i), "start {start:#x}");
             }
-            let at = (start + next + 8) as usize;
+            let at = start + next + 8;
             assert_eq!((tx.pushed(), tx.taken()), (at, at), "start {start:#x}");
         }
     }
@@ -574,7 +574,7 @@ mod tests {
             assert_eq!(tx.push(9), Err(9));
             assert_eq!(tx.len(), 0, "start {start:#x}");
             assert_eq!(rx.pop(), None);
-            let at = (start + 6) as usize;
+            let at = start + 6;
             assert_eq!((tx.pushed(), tx.taken()), (at, at), "start {start:#x}");
         }
         // Closed empty with its positions at the count itself: where a close
