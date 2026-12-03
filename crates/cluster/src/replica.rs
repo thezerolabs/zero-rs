@@ -1259,6 +1259,21 @@ impl Replica {
         };
         self.counters.released += gone as u64;
         self.forget_released();
+        // A catch-up that stands below the new start goes on from it, as it
+        // does when a snapshot moves the start. What was released is
+        // committed, so this log equals its source's up to there, and the
+        // source's headers of positions this log no longer holds would show
+        // nothing but that they were released. An answer to what was asked
+        // from below arrives for a position the catch-up no longer stands
+        // at, and is dropped.
+        if let (Some(s), Some(hash)) = (self.sync.as_mut(), self.log.base_hash()) {
+            s.matched = s.matched.max(upto);
+            if s.shown < upto {
+                s.shown = upto;
+                s.shown_hash = hash;
+                s.asked = None;
+            }
+        }
         if self.write_superblock(out) {
             self.issue(DiskOp::Release { upto }, Pending::Release, out);
             self.releasing = true;
