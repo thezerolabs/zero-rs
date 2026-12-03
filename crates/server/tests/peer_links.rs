@@ -601,13 +601,19 @@ fn a_node_will_not_send_to_a_peer_that_cannot_prove_it_is_the_replica_dialled() 
         ..LinkConfig::default()
     };
     let mut group = Group::new();
+    // Replica 0 dials replica 1's address until it stops, so the group
+    // keeps the address while it may.
+    group.hold();
     let (la, _ca) = group.node(0, ours.peer(0), cfg);
     // Replica 2, with a certificate from the group's authority, listens
     // where replica 0 looks for replica 1.
     let (impostor, ci) = group.node(1, ours.peer(2), cfg);
+    // Messages until four dials have failed, however long their setups
+    // take.
     let began = Instant::now();
     let mut v = 0;
-    while began.elapsed() < Duration::from_millis(700) {
+    while la.stats().failed < 4 {
+        assert!(began.elapsed() < PATIENCE, "{:?}", la.stats());
         v += 1;
         la.send(1, message(0, v));
         std::thread::sleep(Duration::from_millis(2));
@@ -615,15 +621,31 @@ fn a_node_will_not_send_to_a_peer_that_cannot_prove_it_is_the_replica_dialled() 
     let stats = la.stats();
     let ms = began.elapsed().as_secs_f64() * 1000.0;
     // Each failure is tried again after a pause that doubles from ten
-    // milliseconds, so in `ms` there are at most this many.
+    // milliseconds, the links' first pause, so in `ms` there are at most
+    // this many.
     let most = 1 + (ms / 10.0 + 1.0).log2().floor() as u64;
     assert!(
-        (4..=most).contains(&stats.failed),
+        stats.failed <= most,
         "{} failures in {ms:.0} ms: {stats:?}",
         stats.failed
     );
-    // Every message was dropped; none went to the impostor.
+    // Every message was dropped; none went to the impostor. Once each is
+    // counted, no dial is under way, and the pause after the last failure
+    // has begun.
     wait_for(|| la.stats().dropped == v);
+    // A failed dial is tried again for the first message that comes once
+    // its pause has passed, which is ten milliseconds after the first
+    // failure and twice as long after each next one: a message sent that
+    // long after the failure is not dropped unsent but dialled for. Twice.
+    for _ in 0..2 {
+        let failed = la.stats().failed;
+        std::thread::sleep(Duration::from_millis(10 << (failed - 1)));
+        v += 1;
+        assert!(la.send(1, message(0, v)));
+        wait_for(|| la.stats().dropped == v);
+        let stats = la.stats();
+        assert_eq!(stats.failed, failed + 1, "{stats:?}");
+    }
     let stats = la.stats();
     assert_eq!((stats.connects, stats.sent), (0, 0), "{stats:?}");
     // Replica 0 turned the impostor down, which the impostor counts as a
