@@ -176,6 +176,7 @@ fn struck(stats: &SimStats) -> Vec<(&'static str, u64)> {
         ("sector(s) scrambled", stats.scrambled_sectors),
         ("block(s) torn whole", stats.torn_blocks),
         ("read(s) failed", stats.failed_reads),
+        ("read(s) cut short", stats.short_reads),
         ("bit(s) flipped", stats.rotted_bits),
         ("synced write(s) lost", stats.lost_writes),
         (

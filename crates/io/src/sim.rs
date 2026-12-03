@@ -287,6 +287,17 @@ pub struct Faults {
     /// it began, with no deadline after which it stops and says so
     /// (DX16019).
     pub hang: (u64, u64),
+    /// The chance that a read returns fewer bytes than the file holds where
+    /// it reads: some of them, or none, interrupted before it moved a byte.
+    /// The rest is there for the next read, which can be cut short again. A
+    /// read of one byte or none is never cut short.
+    ///
+    /// It models what a read call may do: a signal that comes during the
+    /// read, a file system or a network disk that answers in parts. It is
+    /// there to find a reader that takes the shorter answer for the end of
+    /// the file: a log that cuts off what follows, a store that takes a
+    /// snapshot it read in part for one that is damaged.
+    pub short_read: (u64, u64),
 }
 
 impl Default for Faults {
@@ -316,6 +327,7 @@ impl Default for Faults {
             stall: (0, 1),
             stall_for: (10_000_000, 5_000_000_000),
             hang: (0, 1),
+            short_read: (0, 1),
         }
     }
 }
@@ -394,6 +406,9 @@ pub struct SimStats {
     pub stalled_nanos: u64,
     /// Write-and-syncs that were begun and hang ([`Faults::hang`]).
     pub hung_write_syncs: u64,
+    /// Reads that returned fewer bytes than the file held where they read,
+    /// or none, interrupted ([`Faults::short_read`]).
+    pub short_reads: u64,
 }
 
 impl SimStats {
@@ -1398,6 +1413,47 @@ impl Disk {
         if let Some(d) = self.dir_of(id) {
             d.stats.rotted_bits += 1;
         }
+    }
+
+    /// How many of the `there` bytes that a read of the file `id` could
+    /// return it does return: all of them, or, by the chance of the fault
+    /// settings, fewer, and none for a read interrupted before it moved a
+    /// byte. A read of one byte or none is never cut short, and no random
+    /// choice is made for it, nor for any read while the settings cut none.
+    fn cut_short(&mut self, id: u64, there: usize) -> usize {
+        let (n, d) = self.faults.short_read;
+        if n == 0 || there < 2 || self.undisturbed > 0 || !self.rng.chance(n, d) {
+            return there;
+        }
+        let left = self.rng.below(there as u64) as usize;
+        self.stats.short_reads += 1;
+        if let Some(d) = self.dir_of(id) {
+            d.stats.short_reads += 1;
+        }
+        left
+    }
+
+    /// One read of the file `id` as a device answers it: up to `buf.len()`
+    /// bytes at `offset`, fewer at the end of the file, and by the chance of
+    /// the fault settings fewer than there are, or none, interrupted.
+    fn read(&mut self, id: u64, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let len = self.files[&id].current.len();
+        let start = (offset as usize).min(len);
+        let there = buf.len().min(len - start);
+        self.stall();
+        if self.read_fails(id) {
+            return Err(injected("read"));
+        }
+        let n = self.cut_short(id, there);
+        if n == 0 && there > 0 {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        // What a read that is not cut short covers is what it always
+        // covered, so the bit that rots is the one it always was.
+        self.rot(id, offset, n);
+        let content = &self.files[&id].current;
+        buf[..n].copy_from_slice(&content[start..start + n]);
+        Ok(n)
     }
 
     /// How many of the `grow` bytes a file with a name is to get longer by
@@ -2438,16 +2494,7 @@ impl File for SimFile {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut d = self.live()?;
-        d.stall();
-        if d.read_fails(self.id) {
-            return Err(injected("read"));
-        }
-        d.rot(self.id, offset, buf.len());
-        let content = &d.files[&self.id].current;
-        let start = (offset as usize).min(content.len());
-        let n = buf.len().min(content.len() - start);
-        buf[..n].copy_from_slice(&content[start..start + n]);
-        Ok(n)
+        d.read(self.id, offset, buf)
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
@@ -4589,6 +4636,41 @@ mod tests {
         });
         assert_eq!(disk.stats().failed_reads, failed as u64);
         assert_eq!(buf, [7; 64]);
+    }
+
+    #[test]
+    fn a_read_the_disk_cuts_short_still_fills_the_buffer_or_stops_at_the_end_of_the_file() {
+        let (disk, _) = disk(6);
+        let dir = disk.dir("p");
+        let bytes: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 253) as u8).collect();
+        durable_file(&dir, "a", &bytes);
+        disk.set_faults(Faults {
+            short_read: (1, 2),
+            stall: (1, 9),
+            read_fail: (0, 1),
+            ..Faults::default()
+        });
+        let f = dir.open("a").unwrap();
+        let mut rng = Rng::new(17);
+        for _ in 0..2000 {
+            let offset = rng.below(21_000);
+            let len = rng.below(5000) as usize;
+            let mut buf = vec![0xa5u8; len];
+            let n = f.read_at(offset, &mut buf).unwrap();
+            let start = (offset as usize).min(bytes.len());
+            let there = len.min(bytes.len() - start);
+            assert_eq!(n, there, "a read of {len} bytes at {offset}");
+            assert_eq!(buf[..n], bytes[start..start + n], "a read at {offset}");
+        }
+        let cut = disk.stats().short_reads;
+        assert!(cut > 600, "only {cut} of 2000 reads were cut short");
+        disk.undisturbed(|| {
+            let mut buf = vec![0u8; 5000];
+            for _ in 0..200 {
+                assert_eq!(f.read_at(100, &mut buf).unwrap(), 5000);
+            }
+        });
+        assert_eq!(disk.stats().short_reads, cut);
     }
 
     /// The bits in which `left` differs from `right`.

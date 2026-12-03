@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use zero_rs_store::FileSnapshotStore;
 use zr_base::{Rng, crc32c};
 use zr_core::{Lsn, SnapshotStore, StoreError};
-use zr_io::{Dir, SimClock, SimDisk};
+use zr_io::{Dir, Faults, SimClock, SimDisk};
 use zr_testkit::stores::{IoSteps, StepKind};
 
 const DIR: &str = "snapshots";
@@ -775,4 +775,43 @@ fn files_with_other_names_are_not_snapshots() {
         ("notes.txt", b"hello"),
     ]);
     assert!(found.expect("latest") == Some((Lsn(5), payload)));
+}
+
+#[test]
+fn snapshots_read_back_in_short_pieces_are_whole_and_the_newest_stays_the_newest() {
+    let mut cut = 0;
+    for seed in 0..60 {
+        let disk = disk(seed);
+        disk.set_faults(Faults {
+            short_read: (1, 2),
+            ..disk.faults()
+        });
+        let older = pattern(3000 + seed as usize * 37, seed);
+        let newer = pattern(9000 + seed as usize * 101, seed + 1000);
+        let mut store = FileSnapshotStore::open(disk.dir(DIR), 2).expect("open");
+        store.save(Lsn(10), &older).expect("save the older");
+        store.save(Lsn(20), &newer).expect("save the newer");
+        for _ in 0..3 {
+            let mut store = FileSnapshotStore::open(disk.dir(DIR), 2).expect("open again");
+            for lsn in [20, 10] {
+                let checked = store.check(Lsn(lsn));
+                assert!(
+                    matches!(checked, Ok(true)),
+                    "seed {seed}: the snapshot at {lsn} checked as {checked:?}"
+                );
+            }
+            let found = latest(&mut store, &format!("seed {seed}"));
+            assert!(
+                found
+                    == Some(Saved {
+                        lsn: 20,
+                        bytes: newer.clone()
+                    }),
+                "seed {seed}: latest found {}",
+                describe(&found)
+            );
+        }
+        cut += disk.stats().short_reads;
+    }
+    assert!(cut > 200, "only {cut} reads were cut short");
 }
