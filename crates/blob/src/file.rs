@@ -428,20 +428,10 @@ impl BlobConfig {
     }
 }
 
-/// What a blob store counts for one tenant, under tenant keying. See
-/// Tenants in [`crate::file`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TenantUse {
-    /// The tenant's blobs staged now, not counting those found staged when
-    /// the store was opened.
-    pub staged: usize,
-    /// The length of the content of those blobs, added up.
-    pub staged_bytes: u64,
-    /// The bytes of new blobs the tenant has kept for good by `finish`
-    /// since the store was opened. Counted only under
-    /// [`BlobConfig::max_added_bytes_per_tenant`], and 0 without it.
-    pub added_bytes: u64,
-}
+/// What a blob store counts for one tenant, under tenant keying: see
+/// Tenants in [`crate::file`]. The bytes a tenant adds are counted only
+/// under [`BlobConfig::max_added_bytes_per_tenant`].
+pub use zr_core::TenantUse;
 
 /// Why a blob of `len` bytes cannot be staged within `limits`, if it
 /// cannot, when `staged` blobs of their length added up are staged, and
@@ -2572,6 +2562,12 @@ impl BlobStore for FileBlobStore {
     /// The time in `swept.time`, or zero if there is none.
     fn swept(&self) -> Result<Timestamp, StoreError> {
         Ok(Timestamp(*self.shared.swept()))
+    }
+
+    /// What the store counts for `tenant`, as
+    /// [`FileBlobStore::tenant_use`] tells it.
+    fn tenant_use(&self, tenant: &[u8]) -> Option<TenantUse> {
+        Some(FileBlobStore::tenant_use(self, tenant))
     }
 }
 
