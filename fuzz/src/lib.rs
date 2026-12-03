@@ -3,8 +3,9 @@
 //! Each target is a module of [`targets`] with two functions: `run`, which
 //! takes one input, and `seeds`, which gives the inputs its corpus starts
 //! from, built from the inputs of the crates' own tests. The binaries in
-//! `fuzz_targets/` hand libFuzzer's inputs to `run`, and `examples/seeds.rs`
-//! writes the seeds out. `scripts/fuzz.sh` builds and runs them.
+//! `fuzz_targets/` hand libFuzzer's inputs to [`Target::fuzz`], which runs
+//! them under the target's time limit, and `examples/seeds.rs` writes the
+//! seeds out. `scripts/fuzz.sh` builds and runs them.
 //!
 //! A target fails an input by panicking. Besides the panics of the code
 //! under test, the targets check what the code promises and they can see:
@@ -12,8 +13,8 @@
 //! connection holds for its client go back to the server's budget once the
 //! connection is closed, that the subscriptions the native carrier, the
 //! gateway and the backend count for a connection agree, and that the work
-//! an input causes stays within a bound that grows with the input
-//! ([`work`]).
+//! an input causes, and the time it takes, stay within bounds that grow
+//! with the input ([`work`]).
 
 #![forbid(unsafe_code)]
 
@@ -24,7 +25,9 @@ pub mod values;
 pub mod web;
 pub mod work;
 
-/// A fuzz target: its binary's name and its two functions.
+use work::Linear;
+
+/// A fuzz target: its binary's name, its two functions and its time limit.
 #[derive(Copy, Clone, Debug)]
 pub struct Target {
     /// The name of the binary, and of the directories of its corpus.
@@ -33,73 +36,153 @@ pub struct Target {
     pub run: fn(&[u8]),
     /// The inputs its corpus starts from.
     pub seeds: fn() -> Vec<Vec<u8>>,
+    /// The nanoseconds one input may take, for each byte of its length,
+    /// in the build `scripts/fuzz.sh` makes ([`work::timed`]).
+    pub time: Linear,
 }
+
+impl Target {
+    /// Runs one input from libFuzzer, under the target's time limit.
+    pub fn fuzz(&self, data: &[u8]) {
+        work::timed(self.name, self.time, data, self.run);
+    }
+}
+
+/// A time limit of `base` milliseconds and `per_kib` milliseconds for each
+/// KiB of input.
+///
+/// Each target's limit comes from what `scripts/fuzz.sh stats` measured over
+/// its corpus, with a margin of ten times on each part: the base is ten
+/// times the most an input of up to 1 KiB took, and at least 100 ms; the
+/// part for each KiB is ten times the most time for each byte that a longer
+/// input took, and at least 10 ms. The work an input causes does not follow
+/// its length closely, since a few bytes can ask for a flood of requests or
+/// a long filler line, so the base is large enough for the shortest inputs
+/// that do the most.
+const fn millis(base: u64, per_kib: u64) -> Linear {
+    Linear {
+        base: base * 1_000_000,
+        per_unit: per_kib * 1_000_000 / 1024,
+    }
+}
+
+/// The codec of the gateway's messages.
+pub const GATEWAY_CODEC: Target = Target {
+    name: "fuzz_gateway_codec",
+    run: targets::gateway_codec::run,
+    seeds: targets::gateway_codec::seeds,
+    time: millis(100, 190),
+};
+
+/// HPACK, QPACK and their Huffman code.
+pub const HCODEC: Target = Target {
+    name: "fuzz_hcodec",
+    run: targets::hcodec::run,
+    seeds: targets::hcodec::seeds,
+    time: millis(100, 20),
+};
+
+/// The native protocol's frames and carrier.
+pub const WIRE_FRAME: Target = Target {
+    name: "fuzz_wire_frame",
+    run: targets::wire::run,
+    seeds: targets::wire::seeds,
+    time: millis(250, 340),
+};
+
+/// HTTP/1.1 connections.
+pub const H1: Target = Target {
+    name: "fuzz_h1",
+    run: targets::h1::run,
+    seeds: targets::h1::seeds,
+    time: millis(150, 140),
+};
+
+/// WebSocket frames and connections.
+pub const WS: Target = Target {
+    name: "fuzz_ws",
+    run: targets::ws::run,
+    seeds: targets::ws::seeds,
+    time: millis(100, 60),
+};
+
+/// HTTP/2 connections.
+pub const H2: Target = Target {
+    name: "fuzz_h2",
+    run: targets::h2::run,
+    seeds: targets::h2::seeds,
+    time: millis(400, 390),
+};
+
+/// HTTP/3 connections.
+pub const H3: Target = Target {
+    name: "fuzz_h3",
+    run: targets::h3::run,
+    seeds: targets::h3::seeds,
+    time: millis(200, 400),
+};
+
+/// MQTT packets and connections.
+pub const MQTT: Target = Target {
+    name: "fuzz_mqtt",
+    run: targets::mqtt::run,
+    seeds: targets::mqtt::seeds,
+    time: millis(100, 70),
+};
+
+/// SMTP connections.
+pub const SMTP: Target = Target {
+    name: "fuzz_smtp",
+    run: targets::smtp::run,
+    seeds: targets::smtp::seeds,
+    time: millis(1_100, 80),
+};
+
+/// The JMAP binding.
+pub const JMAP: Target = Target {
+    name: "fuzz_jmap",
+    run: targets::jmap::run,
+    seeds: targets::jmap::seeds,
+    time: millis(500, 240),
+};
+
+/// The record log's files.
+pub const RECORD_WAL: Target = Target {
+    name: "fuzz_record_wal",
+    run: targets::record_wal::run,
+    seeds: targets::record_wal::seeds,
+    time: millis(100, 20),
+};
+
+/// Snapshots, blobs and stores.
+pub const SNAPSHOT_BLOB: Target = Target {
+    name: "fuzz_snapshot_blob",
+    run: targets::snapshot_blob::run,
+    seeds: targets::snapshot_blob::seeds,
+    time: millis(550, 220),
+};
+
+/// The segments of a replica's log.
+pub const REPLICA_SEGMENT: Target = Target {
+    name: "fuzz_replica_segment",
+    run: targets::replica_segment::run,
+    seeds: targets::replica_segment::seeds,
+    time: millis(100, 60),
+};
 
 /// Every target.
 pub const TARGETS: &[Target] = &[
-    Target {
-        name: "fuzz_gateway_codec",
-        run: targets::gateway_codec::run,
-        seeds: targets::gateway_codec::seeds,
-    },
-    Target {
-        name: "fuzz_hcodec",
-        run: targets::hcodec::run,
-        seeds: targets::hcodec::seeds,
-    },
-    Target {
-        name: "fuzz_wire_frame",
-        run: targets::wire::run,
-        seeds: targets::wire::seeds,
-    },
-    Target {
-        name: "fuzz_h1",
-        run: targets::h1::run,
-        seeds: targets::h1::seeds,
-    },
-    Target {
-        name: "fuzz_ws",
-        run: targets::ws::run,
-        seeds: targets::ws::seeds,
-    },
-    Target {
-        name: "fuzz_h2",
-        run: targets::h2::run,
-        seeds: targets::h2::seeds,
-    },
-    Target {
-        name: "fuzz_h3",
-        run: targets::h3::run,
-        seeds: targets::h3::seeds,
-    },
-    Target {
-        name: "fuzz_mqtt",
-        run: targets::mqtt::run,
-        seeds: targets::mqtt::seeds,
-    },
-    Target {
-        name: "fuzz_smtp",
-        run: targets::smtp::run,
-        seeds: targets::smtp::seeds,
-    },
-    Target {
-        name: "fuzz_jmap",
-        run: targets::jmap::run,
-        seeds: targets::jmap::seeds,
-    },
-    Target {
-        name: "fuzz_record_wal",
-        run: targets::record_wal::run,
-        seeds: targets::record_wal::seeds,
-    },
-    Target {
-        name: "fuzz_snapshot_blob",
-        run: targets::snapshot_blob::run,
-        seeds: targets::snapshot_blob::seeds,
-    },
-    Target {
-        name: "fuzz_replica_segment",
-        run: targets::replica_segment::run,
-        seeds: targets::replica_segment::seeds,
-    },
+    GATEWAY_CODEC,
+    HCODEC,
+    WIRE_FRAME,
+    H1,
+    WS,
+    H2,
+    H3,
+    MQTT,
+    SMTP,
+    JMAP,
+    RECORD_WAL,
+    SNAPSHOT_BLOB,
+    REPLICA_SEGMENT,
 ];

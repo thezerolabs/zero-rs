@@ -3,4 +3,4 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-libfuzzer_sys::fuzz_target!(|data: &[u8]| zr_fuzz::targets::record_wal::run(data));
+libfuzzer_sys::fuzz_target!(|data: &[u8]| zr_fuzz::RECORD_WAL.fuzz(data));
