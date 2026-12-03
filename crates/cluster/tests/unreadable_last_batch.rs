@@ -173,3 +173,58 @@ fn a_new_primary_that_cannot_read_its_last_batch_of_one_record_starts_its_view_f
         "the replica that could not read the batch leads"
     );
 }
+
+#[test]
+fn no_view_starts_while_the_log_that_ends_last_is_not_whole_until_f_plus_one_whole_logs_are_offered()
+ {
+    let mut g = Group::new(3, 65);
+    assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
+    g.commit_batches(2);
+    assert!(g.run_until(2_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let (r, q) = ((p + 1) % 3, (p + 2) % 3);
+    // The primary writes a batch that no backup receives.
+    g.isolate(p, true);
+    let last = g.submit(p, &[b"one", b"two", b"three"]).unwrap();
+    let first = last.0 - 2;
+    assert!(
+        g.run_until(100, |g| g.nodes[p].store.batches.contains_key(&first)),
+        "the primary writes the batch"
+    );
+    for i in 0..3 {
+        g.crash(i);
+    }
+    g.isolate(p, false);
+    let recorded = g.nodes[p].store.superblock.unwrap().commit_lsn;
+    assert!(
+        recorded.0 < first,
+        "the superblock does not vouch for the batch"
+    );
+    g.nodes[p].store.damage_header(first);
+    // The old primary's log ends last, and it cannot stand behind it. The
+    // only other log offered is whole and ends before the batch, which,
+    // for all the group can tell, may be committed: no view starts.
+    g.start(p);
+    g.start(r);
+    assert_eq!(g.replica(p).faulty(), 1, "the batch is found faulty");
+    for _ in 0..3_000 {
+        g.step();
+        assert_eq!(g.primary(), None, "a view started");
+    }
+    assert!(g.nodes[p].store.truncated.is_empty());
+    assert_eq!(g.replica(p).faulty(), 1);
+    // The third member comes back with a whole log. Two whole logs are
+    // f + 1 of them: the view starts from them, and the batch that no
+    // other replica ever held is cut.
+    g.start(q);
+    assert!(g.run_until(30_000, |g| g.settled()), "the group settles");
+    for i in 0..3 {
+        assert_eq!(g.replica(i).head(), Lsn(first - 1), "replica {i}");
+        assert_eq!(g.replica(i).faulty(), 0, "replica {i}");
+        assert_eq!(g.replica(i).counters().anomalies, 0, "replica {i}");
+    }
+    assert!(
+        g.nodes[p].store.batches.range(first..).next().is_none(),
+        "the batch is gone from the disk"
+    );
+}
