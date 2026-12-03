@@ -200,14 +200,26 @@ pub struct RuntimeConfig {
     /// this number as a port's share of a partition's queue is by default
     /// (see [`RuntimeConfig::edge_share`], which is not applied here), and
     /// one tenant's jobs on a port at most half of what the port's other
-    /// jobs leave. The bytes of the blobs that wait are held alike: at most
-    /// [`RuntimeConfig::max_blob`] for each blob worker may wait, one port's
-    /// blobs at most its share of that, worked out the same way, and one
-    /// tenant's on a port at most half of what the port's other jobs leave
-    /// of it, a blob larger than half the port's share counting as half. A
-    /// job past any of these is refused as overloaded. The embedding
-    /// program's own blob jobs are bounded by this number and by the bytes
-    /// alone. At most 2^30: a start with more is refused.
+    /// jobs leave.
+    ///
+    /// The bytes of the blobs that wait are bounded too: at most
+    /// [`RuntimeConfig::max_blob`] for each blob worker. Until an edge port
+    /// sends a blob job that names a tenant, or one from a port that has
+    /// carried a tenant's request, that bound alone holds the ports' blobs,
+    /// as it always holds the embedding program's. From then on at least
+    /// two blobs of the largest size may wait, whatever the number of
+    /// workers, and one tenant's blobs, over every port, at most half of
+    /// what the others leave of those bytes, the blobs that name no tenant
+    /// counting as one more tenant. Within a port, a tenant's blobs (and,
+    /// once the port has carried a tenant, those that name none) are also
+    /// held to the port's share of the bytes, worked out as its share of
+    /// the places is, and to half of what the port's other blobs leave of
+    /// it, a blob larger than half the port's share counting as half.
+    ///
+    /// A job past any of these is refused as overloaded; a blob larger than
+    /// `max_blob` is refused as too large before any of them is looked at.
+    /// The embedding program's own blob jobs are bounded by this number and
+    /// by the bytes alone. At most 2^30: a start with more is refused.
     pub blob_queue: usize,
     /// How many threads do blob work. Each takes the next job when it is
     /// free, so a large blob being stored holds up only the thread storing
@@ -217,8 +229,10 @@ pub struct RuntimeConfig {
     /// At least one.
     pub blob_workers: usize,
     /// The largest blob that may be stored or loaded through the runtime.
-    /// The blobs that wait for the blob workers may hold this many bytes
-    /// for each worker (see [`RuntimeConfig::blob_queue`]).
+    /// A larger one is refused as too large, before any bound on the blobs
+    /// that wait is looked at. The blobs that wait for the blob workers may
+    /// hold this many bytes for each worker, and for at least two once an
+    /// edge port carries tenants (see [`RuntimeConfig::blob_queue`]).
     pub max_blob: u64,
     /// How long a staged upload is kept unless a committed fact names it.
     ///
