@@ -5,7 +5,7 @@
 
 mod support;
 
-use support::{Group, Store};
+use support::{Group, MS, Store};
 use zero_rs_cluster::{Body, DiskOp, Role};
 
 /// The position each acknowledgement that replica `i` sent while the group
@@ -241,5 +241,59 @@ fn an_acknowledgement_sent_before_a_backup_lost_its_log_that_arrives_late_is_not
     assert!(
         holds(b) || holds(away),
         "it is committed while only the primary holds it"
+    );
+}
+
+#[test]
+fn a_backup_that_lost_its_log_counts_again_within_one_heartbeat_of_holding_a_batch_again() {
+    let mut g = Group::new(3, 46);
+    assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
+    g.commit_batches(3);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    let away = (p + 2) % 3;
+
+    // The third replica hears nothing from the primary, but can still
+    // answer the backup's recovery; the primary's own store is slow.
+    g.cut(p, away, true);
+    g.nodes[p].store.paused = true;
+    let last = g.submit(p, &[b"held"]).unwrap().0;
+    for _ in 0..4 {
+        g.exchange();
+    }
+    g.crash(b);
+    g.nodes[b].store = Store::default();
+    g.start(b);
+    g.exchange();
+    g.nodes[p].store.paused = false;
+    g.exchange();
+    assert!(
+        g.replica(p).commit().0 < last,
+        "nothing counts for the backup"
+    );
+
+    // The backup recovers and writes the batch again. Its acknowledgement
+    // counts once it carries a heartbeat round sent after its recovery
+    // began: the cost of not counting what it sent before is one heartbeat
+    // at most.
+    let beat = g.config(p).heartbeat;
+    let mut held_at = None;
+    for _ in 0..20_000 {
+        if g.replica(p).commit().0 >= last {
+            break;
+        }
+        if held_at.is_none() && g.nodes[b].store.batches.contains_key(&last) {
+            held_at = Some(g.now);
+        }
+        g.step();
+    }
+    assert!(g.replica(p).commit().0 >= last, "the batch is committed");
+    let held_at = held_at.expect("the backup held the batch again first");
+    assert!(
+        g.now <= held_at + beat + 5 * MS,
+        "committed {} ms after the backup held the batch again, a heartbeat is {} ms",
+        (g.now - held_at) / MS,
+        beat / MS
     );
 }
