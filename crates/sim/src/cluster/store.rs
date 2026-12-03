@@ -78,10 +78,9 @@ impl LogStore {
         let unit = [4096, 4096, 8192][rng.below(3) as usize];
         let units = [8, 12, 32, 128][rng.below(4) as usize];
         let secret = LogSecret::new(rng.next_u64());
-        match Shape::new(unit, units, secret, SIM_CLUSTER) {
-            Some(shape) => LogStore::Segments(shape),
-            None => LogStore::Batches,
-        }
+        let shape = Shape::new(unit, units, secret, SIM_CLUSTER)
+            .expect("every shape drawn here is one the store of segments takes");
+        LogStore::Segments(shape)
     }
 
     /// The largest batch the store takes, in bytes, if it takes fewer than
