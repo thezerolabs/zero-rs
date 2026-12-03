@@ -3309,6 +3309,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_segment_that_lost_its_header_after_one_that_lost_its_last_batch_and_its_end_still_starts_and_reports_that_batch()
+     {
+        let disk = formatted(31);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 5, b"across");
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        assert_eq!(place(&store, 4), (2, 2, 1));
+        drop(store);
+        // In the first segment, the mark at the head of the write of 3, its
+        // frame, the mark that covers it and the mark that ends the segment;
+        // then the second segment's header. The mark at the head of the
+        // second segment's first write still says that 3 ended there.
+        for unit in 7..=10 {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        assert!(disk.corrupt(LOG, &segment_file(2), 2000, 0x01));
+        let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(12));
+        let (mut store, found, _) =
+            started.unwrap_or_else(|e| panic!("the start was refused: {e}"));
+        assert_eq!(
+            found_as(&found),
+            vec![
+                (1, true, true),
+                (2, true, true),
+                (3, false, false),
+                (4, true, true),
+                (5, true, true)
+            ]
+        );
+        let op = DiskOp::Replace {
+            first: 3,
+            frame: frames[2].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
     }
 
     #[test]
