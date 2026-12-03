@@ -3774,6 +3774,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_whole_frame_written_where_another_batch_lies_is_damage_and_not_a_log_a_crash_cannot_leave()
+    {
+        let disk = formatted(41);
+        let (mut store, _, _) = boot_n(&disk, 16);
+        let frames = append(&mut store, 5, b"misplaced");
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        assert_eq!(place(&store, 5), (2, 2, 1));
+        drop(store);
+        // The unit that holds the frame of 5, as the store wrote it, lands
+        // over the frame of 3 too, as a write the disk put in two places
+        // would.
+        let mut unit = vec![0; UNIT as usize];
+        let from = disk.dir(LOG).open(&segment_file(2)).unwrap();
+        assert!(read_full(&*from, 2 * UNIT, &mut unit).unwrap());
+        drop(from);
+        let mut file = disk.dir(LOG).open(&segment_file(1)).unwrap();
+        file.write_at(8 * UNIT, &unit).unwrap();
+        file.sync().unwrap();
+        drop(file);
+        let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(16));
+        let (mut store, found, _) =
+            started.unwrap_or_else(|e| panic!("the start was refused: {e}"));
+        assert_eq!(firsts(&found), vec![1, 2, 3, 4, 5]);
+        let intact: Vec<bool> = found.batches.iter().map(|b| b.intact).collect();
+        assert_eq!(intact, vec![true, true, false, true, true]);
+        let op = DiskOp::Replace {
+            first: 3,
+            frame: frames[2].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 16);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
     }
 
     #[test]
