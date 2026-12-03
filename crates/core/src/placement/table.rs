@@ -34,7 +34,14 @@ pub enum Merged {
     AtLimit,
 }
 
-/// One partition's slot.
+/// One partition's slot: its entry, where the entry came from, and the
+/// table's version when it was taken.
+///
+/// The version is a field of the slot, not a value beside it. The writer
+/// gives the new entry its version before the swap and replaces the slot
+/// whole, so a reader that takes a slot can never pair a new entry with an
+/// old version, and an answer from before the change cannot pass a compare
+/// against it.
 #[derive(Clone, Debug)]
 pub struct Slot {
     entry: Entry,
@@ -59,7 +66,7 @@ impl Slot {
     }
 }
 
-/// One node's slot.
+/// One node's slot, versioned as a [`Slot`] is.
 #[derive(Clone, Debug)]
 pub struct NodeSlot {
     entry: NodeEntry,
