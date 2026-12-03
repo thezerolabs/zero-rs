@@ -240,6 +240,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         if cfg.request_queue < 2 || cfg.edge_queue < 4 || cfg.blob_queue < 1 {
             return bad("a queue is too small to be of use");
         }
+        if cfg.request_queue > crate::edge::MAX_QUEUE || cfg.blob_queue > crate::edge::MAX_QUEUE {
+            return bad("request_queue and blob_queue may have at most 2^30 places");
+        }
         if cfg.edge_queue < 4 * (cfg.partitions as usize + 1) {
             return bad("edge_queue must be at least four times the number of partitions plus one");
         }

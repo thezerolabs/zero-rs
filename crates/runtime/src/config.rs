@@ -48,7 +48,8 @@ pub struct RuntimeConfig {
     /// by the runtime.
     pub engine: EngineConfig,
     /// How many requests may wait in front of each partition. When the queue
-    /// is full, a request is refused as overloaded.
+    /// is full, a request is refused as overloaded. At most 2^30: a start
+    /// with more is refused.
     pub request_queue: usize,
     /// The size of each edge port's queue. Half of it is kept for answers,
     /// which is also the most requests a port may have outstanding.
@@ -206,7 +207,7 @@ pub struct RuntimeConfig {
     /// of it, a blob larger than half the port's share counting as half. A
     /// job past any of these is refused as overloaded. The embedding
     /// program's own blob jobs are bounded by this number and by the bytes
-    /// alone.
+    /// alone. At most 2^30: a start with more is refused.
     pub blob_queue: usize,
     /// How many threads do blob work. Each takes the next job when it is
     /// free, so a large blob being stored holds up only the thread storing
