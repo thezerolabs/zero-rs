@@ -1919,10 +1919,16 @@ fn holds(world: &ClusterWorld, i: usize, lsn: Lsn) -> bool {
 }
 
 /// A calm group of three on `store` in which every call of one backup's
-/// disk stalls for 300 ms. A write goes on through the primary and the
-/// other backup, while the stalled backup's store, and so its
-/// acknowledgement, waits out the stalls. Returns how long its store took
-/// to answer.
+/// disk stalls for 300 ms, and every write-and-sync takes as long. A write
+/// goes on through the primary and the other backup, while the stalled
+/// backup's store, and so its acknowledgement, waits. Returns how long its
+/// store took to answer.
+///
+/// The batch store makes a batch durable with calls that block (a file
+/// made, written and synced), and each of them stalls. The store of
+/// segments makes each write of its log one write-and-sync in flight, which
+/// takes the disk's time for it; a stall holds only the calls of the store
+/// that block (its reads, the superblock, cuts, releases and starts).
 fn stalled_backup(seed: u64, store: LogStore) -> Nanos {
     let mut cfg = calm_config(seed, 3);
     cfg.store = store;
@@ -1935,6 +1941,7 @@ fn stalled_backup(seed: u64, store: LogStore) -> Nanos {
     world.disk(b).set_faults(Faults {
         stall: (1, 1),
         stall_for: (300 * MS, 300 * MS),
+        latency: (300 * MS, 300 * MS),
         ..faults.clone()
     });
     let lsn = world.write(p).expect("a settled primary takes a write");
@@ -1944,7 +1951,7 @@ fn stalled_backup(seed: u64, store: LogStore) -> Nanos {
     });
     assert!(
         !holds(&world, b, lsn),
-        "seed {seed}: replica {b}'s store answered within {} ms, though every call of its disk stalls for 300 ms",
+        "seed {seed}, {store:?}: replica {b}'s store answered within {} ms, though its disk takes 300 ms over every call",
         (world.now() - start) / MS
     );
     until(&mut world, 10_000 * MS, |w| holds(w, b, lsn));
