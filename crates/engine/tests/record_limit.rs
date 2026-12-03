@@ -8,7 +8,8 @@
 //!
 //! Each fact is encoded into a buffer of its own, emptied first, so an
 //! encoder that cuts or clears the buffer it is handed takes away nothing of
-//! the record: its record is stored whole, and the log reads to its end. A
+//! the record: its record is stored whole, and the log reads to its end. One
+//! that panics leaves a poisoned engine and nothing of its record. A
 //! timer that leads to a record too large is recorded as fired with nothing
 //! else, under its key unless the key alone is too large. When that record
 //! does not fit beside what the batch being built holds, the timer keeps its
@@ -17,8 +18,12 @@
 //! timers ahead of it can, by one append for each new batch they fill: of a
 //! run of due timers none of whose records fits beside another's, the k-th
 //! waits k appends if one was in flight when they fell due, k - 1 if none
-//! was. The after-commit hook is shown the key the record was written with.
+//! was. The timers fired before and after a batch goes on one tick share one
+//! burst, and a timer waits while the batch being built is held back for more
+//! commands. The after-commit hook is shown the key the record was written
+//! with.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use zr_core::record::RecordView;
@@ -29,7 +34,7 @@ use zr_core::{
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Balance, Command, Ledger};
 
-use zero_rs_engine::{Caller, Engine, EngineConfig, Outcome};
+use zero_rs_engine::{Caller, Engine, EngineConfig, Outcome, POISONED};
 
 /// A command whose fact [`Cutter`] encodes by cutting six bytes off the
 /// buffer it is handed, as many as there are, before it writes the fact.
@@ -57,6 +62,16 @@ const BIG: u64 = 1_000_007;
 /// A command whose fact [`Cutter`] applies by setting three timers under
 /// [`LONG_KEY`], due at 100, 200 and 250, each leading to [`BIG`].
 const LONG3: u64 = 1_000_008;
+/// A command whose fact [`Cutter`] encodes as if the buffer held the record
+/// before it: it reads the byte before its own, and panics when there is
+/// none.
+const PANICS: u64 = 1_000_009;
+/// A command whose fact [`Cutter`] applies by setting six timers under the
+/// key `t`, all due at 100, each leading to a deposit of 4.
+const SIX: u64 = 1_000_010;
+/// A command whose fact [`Cutter`] applies by setting one timer under
+/// [`LONG_KEY`], due at 5,000, that leads to [`BIG`].
+const LATE: u64 = 1_000_011;
 
 /// The most framed bytes the log takes in one append, in the tests that
 /// fill a batch. The engine counts a batch as full from half of it.
@@ -117,6 +132,15 @@ impl App for Cutter {
                 (8, 200, &LONG_KEY, 3),
                 (9, 250, &LONG_KEY, 3),
             ],
+            SIX => &[
+                (10, 100, b"t", 2),
+                (11, 100, b"t", 2),
+                (12, 100, b"t", 2),
+                (13, 100, b"t", 2),
+                (14, 100, b"t", 2),
+                (15, 100, b"t", 2),
+            ],
+            LATE => &[(16, 5_000, &LONG_KEY, 3)],
             _ => {
                 *state += fact;
                 return;
@@ -151,6 +175,10 @@ impl App for Cutter {
                 out.extend_from_slice(&fact.to_le_bytes());
             }
             BIG => out.resize(out.len() + 2000, 0),
+            PANICS => {
+                let before = *out.last().expect("a byte before the fact");
+                out.push(before);
+            }
             CLEARED => {
                 out.clear();
                 out.extend_from_slice(&fact.to_le_bytes());
@@ -178,14 +206,12 @@ impl App for Cutter {
 type Cut = Engine<Cutter, u64, ()>;
 
 fn open(log: &MemLog) -> Cut {
-    Engine::open(
-        Arc::new(Cutter),
-        (),
-        Box::new(log.reopen()),
-        None,
-        EngineConfig::default(),
-    )
-    .expect("the log reads to its end")
+    open_with(log, EngineConfig::default())
+}
+
+fn open_with(log: &MemLog, cfg: EngineConfig) -> Cut {
+    Engine::open(Arc::new(Cutter), (), Box::new(log.reopen()), None, cfg)
+        .expect("the log reads to its end")
 }
 
 /// Ticks until the engine has nothing left to do, and returns what came out.
@@ -565,6 +591,171 @@ fn with_no_append_in_flight_the_kth_due_timer_waits_k_minus_one_appends_when_the
         ]
     );
     assert_eq!(timers, [None, None, Some(7), Some(8), Some(9)]);
+}
+
+/// A fact encoder that panics, here one written as if the buffer held the
+/// record before its fact, unwinds out of `command` and leaves a poisoned
+/// engine. Nothing of the record it was encoding has a position or goes to
+/// the log: the next call stops the engine and refuses the command waiting
+/// in the batch being built, and the log holds what it held.
+#[test]
+fn a_fact_encoder_that_panics_leaves_a_poisoned_engine_and_nothing_of_its_record() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    e.command(1, &Caller::key(b"a"), None, 3);
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, 3))]);
+
+    e.command(2, &Caller::key(b"a"), None, 4);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        e.command(3, &Caller::key(b"a"), None, PANICS);
+    }));
+    assert!(
+        unwound.is_err(),
+        "the encoder's panic came out of the command"
+    );
+    assert!(e.is_poisoned());
+    assert_eq!(
+        e.assigned(),
+        Lsn(2),
+        "the record being encoded has no position"
+    );
+
+    assert!(!e.tick());
+    let out: Vec<_> = std::iter::from_fn(|| e.next_outcome()).collect();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].0, 2);
+    let refusal = out[0].1.refusal().expect("the command waiting is refused");
+    assert!(refusal.detail.contains(POISONED), "{refusal:?}");
+    assert!(e.is_stopped());
+    assert_eq!(log.payloads().len(), 1, "nothing more went to the log");
+
+    let again = open(&log);
+    assert_eq!(again.assigned(), Lsn(1));
+    assert_eq!(*again.state(), 3);
+}
+
+/// The due timers fired on one tick are `timer_burst` at most: those that
+/// fit beside the command of the batch being built and those that lead the
+/// batch begun after it share one burst, and the rest fire on the next tick.
+#[test]
+fn the_timers_fired_before_and_after_a_batch_goes_share_one_burst() {
+    let log = MemLog::with_max_batch(SMALL);
+    let cfg = EngineConfig {
+        timer_burst: 4,
+        ..EngineConfig::default()
+    };
+    let mut e = open_with(&log, cfg);
+    e.set_time(Timestamp(10));
+    e.command(1, &Caller::key(b"t"), None, SIX);
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, SIX))]);
+
+    // Six timers fall due while a command waits in the batch being built.
+    // Some of them fit beside it, but fewer than four: the command's record
+    // is 433 bytes, and the batch counts as full from 512.
+    log.hold(true);
+    e.command(2, &Caller::key(&WIDE), None, 3);
+    e.set_time(Timestamp(300));
+    e.tick();
+    assert_eq!(e.stats().timers_fired, 4, "one burst on one tick");
+    assert_eq!(e.assigned(), Lsn(6));
+
+    // The command's batch ends: it held the command and the timers that fit
+    // beside it. The other two timers fire now.
+    log.hold(false);
+    e.tick();
+    let beside = log.payloads().len() - 2;
+    assert!(
+        (1..4).contains(&beside),
+        "{beside} timers went beside the command"
+    );
+    assert_eq!(e.stats().timers_fired, 6);
+    assert_eq!(settle(&mut e), vec![(2, accepted(2, 3))]);
+
+    let timers: Vec<Option<u64>> = log
+        .payloads()
+        .iter()
+        .map(|p| RecordView::parse(p).unwrap().timer)
+        .collect();
+    assert_eq!(
+        timers,
+        [
+            None,
+            None,
+            Some(10),
+            Some(11),
+            Some(12),
+            Some(13),
+            Some(14),
+            Some(15)
+        ]
+    );
+    let stats = e.stats();
+    assert_eq!((stats.timers_fired, stats.timers_dropped), (6, 0));
+    assert_eq!(*e.state(), 3 + 6 * 4);
+}
+
+/// A due timer whose record does not fit beside the batch being built waits
+/// while that batch is held back for more commands, as a log whose appends
+/// wait for a shared full flush asks (D419), and leads the batch begun after
+/// it when the wait runs out.
+#[test]
+fn a_due_timer_with_no_room_beside_a_batch_held_back_for_more_commands_leads_the_next_batch() {
+    let log = MemLog::with_max_batch(SMALL);
+    log.share_full_flushes(true);
+    let mut e = open(&log);
+    e.set_time(Timestamp(10));
+    e.command(1, &Caller::key(b"t"), None, LATE);
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, LATE))]);
+
+    // An append of three records that takes 1,600 ns: a batch that holds
+    // fewer may then wait a sixteenth of that, 100 ns, for more.
+    e.set_time(Timestamp(20));
+    log.hold(true);
+    for token in 2..5 {
+        e.command(token, &Caller::key(b"a"), None, 3);
+    }
+    e.tick();
+    e.set_time(Timestamp(1_620));
+    log.hold(false);
+    e.tick();
+    let mut out: Vec<_> = std::iter::from_fn(|| e.next_outcome()).collect();
+    assert_eq!(
+        out,
+        [
+            (2, accepted(2, 3)),
+            (3, accepted(3, 6)),
+            (4, accepted(4, 9))
+        ]
+    );
+
+    // The timer falls due while one command waits in the batch being built.
+    // Its record, 729 bytes, does not fit beside the command's, and the
+    // batch is held back.
+    e.set_time(Timestamp(5_000));
+    e.command(5, &Caller::key(&WIDE), None, 3);
+    let appends = log.appends();
+    e.tick();
+    e.set_time(Timestamp(5_099));
+    e.tick();
+    assert_eq!(e.stats().timers_fired, 0, "the timer waits for the batch");
+    assert_eq!(log.appends(), appends, "the batch is held back");
+    assert_eq!(e.assigned(), Lsn(5));
+
+    // The wait runs out: the batch goes, and the timer leads the next.
+    e.set_time(Timestamp(5_100));
+    e.tick();
+    let stats = e.stats();
+    assert_eq!((stats.timers_fired, stats.timers_dropped), (1, 1));
+    assert_eq!((stats.gathers, stats.gather_timeouts), (1, 1));
+    assert_eq!(e.assigned(), Lsn(6));
+    out.extend(settle(&mut e));
+    assert_eq!(out[3..], [(5, accepted(5, 12))]);
+    let timers: Vec<Option<u64>> = log
+        .payloads()
+        .iter()
+        .map(|p| RecordView::parse(p).unwrap().timer)
+        .collect();
+    assert_eq!(timers, [None, None, None, None, None, Some(16)]);
 }
 
 /// A timer whose record is too large is recorded with nothing else under its
