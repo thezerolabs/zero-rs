@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Hooks, LogError, Lsn, PartitionId, QueryCtx, Refusal,
-    RefusalCode,
+    App, ApplyCtx, CodecError, DecideCtx, Hooks, KeyRange, LogError, Lsn, NotLoaded, PartitionId,
+    QueryCtx, Refusal, RefusalCode, StateVersion, StoreError, TableId,
 };
 use zr_testkit::MemLog;
 
@@ -149,6 +149,33 @@ fn answers(out: &[(u64, Out)], token: u64) -> Vec<&Out> {
         .collect()
 }
 
+/// A version of tables that holds nothing.
+struct EmptyVersion;
+
+impl StateVersion for EmptyVersion {
+    fn position(&self) -> Lsn {
+        Lsn::ZERO
+    }
+
+    fn get_in_memory(&self, _table: TableId, _key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {
+        Ok(None)
+    }
+
+    fn get(&self, _table: TableId, _key: &[u8], _out: &mut Vec<u8>) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    fn range(
+        &self,
+        _table: TableId,
+        _range: KeyRange<'_>,
+        _limit: usize,
+        _visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+}
+
 /// What each public function of the engine does once the engine is
 /// poisoned. Every function is here, so that one added later has to be
 /// thought about: `every_public_function_of_the_engine_is_accounted_for`
@@ -204,6 +231,10 @@ const CALLS: &[(&str, &str)] = &[
     ("end_subscriptions", "nothing"),
     ("tick", "nothing"),
     ("next_outcome", "nothing"),
+    ("take_version", "nothing"),
+    ("next_load", "nothing"),
+    ("loaded", "nothing"),
+    ("residency", "reads"),
 ];
 
 /// Makes every call a driver can make on `e`, in which the application has
@@ -256,6 +287,11 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     assert!(drain(e).is_empty());
     assert!(e.is_idle());
     assert!(e.next_timer().is_none());
+    // An engine with no tables takes no version and has no load to give,
+    // so none can be handed back to `loaded`, and no tags.
+    e.take_version(Arc::new(EmptyVersion));
+    assert!(e.next_load().is_none());
+    assert!(e.residency().is_none());
     // No call that returned made the engine whole again.
     assert!(e.is_poisoned());
     assert_eq!(e.stop_reason(), Some(POISONED));
