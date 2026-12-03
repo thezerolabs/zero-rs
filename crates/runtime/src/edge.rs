@@ -62,7 +62,15 @@
 //! takes them, so the port reads it only when its own count has reached its
 //! share, and a request below the share costs no read of what another
 //! thread writes. So the port's count may be too high for a while, and is
-//! never too low. A partition's marks are at most its share.
+//! never too low. A partition's marks are at most its share. A mark keeps
+//! its count in 32 bits, from a base the port keeps for the queue, and with
+//! its tenant's slot (below) fits in eight bytes. A queue has at most 2^30
+//! places, so a mark 2^31 behind a newer one of its queue is out of it: when
+//! a count would not fit, the marks that far behind are let go and the base
+//! moves up to the oldest left. A count the partition has reached is
+//! compared with the marks by its difference from the base, so a mark left
+//! however far behind, by a port that has sent nothing for a long while, is
+//! still seen to be out.
 //!
 //! Within the port's share, a tenant's request enters a partition's queue
 //! only while the tenant's requests in it, and two more, fit in the places
@@ -92,9 +100,14 @@
 //! slot of their own, and gives the place back by that slot as the port lets
 //! the mark go, so a tenant's count, like the port's, may be too high for a
 //! while and is never too low, and the port reads what the partition has
-//! taken only once one of them has reached its bound. The tenant a request
+//! taken only once one of them has reached its bound. The requests that
+//! name no tenant are counted as the marks not under a tenant's slot, so
+//! that a port whose requests name none counts nothing but its marks. The
+//! tenant a request
 //! names is found in its partition by comparing it with the one found last,
 //! and only when they differ by a hash. Nothing is kept by request for it.
+//! A request that names no tenant, on a port that has carried none, is held
+//! by the share alone, and nothing of the tenants is looked at for it.
 //!
 //! The port's blob jobs are held the same way in the runtime's blob queue
 //! ([`RuntimeConfig::blob_queue`]): the port has a share of it worked out as
@@ -1304,12 +1317,16 @@ fn default_share(queue: usize, ports: usize) -> usize {
     ((queue - reserve) / (ports + 1)).max(1)
 }
 
-/// Whether a request whose mark is `mark` is out of its partition's queue
-/// once the partition has taken `taken` requests from it. Both counts wrap,
-/// so they are compared by their difference.
-pub(crate) fn out_of_queue(mark: usize, taken: usize) -> bool {
-    taken.wrapping_sub(mark) as isize >= 0
-}
+/// The most places a queue may have whose marks a port keeps: a partition's
+/// queue or the blob queue. A queue holds at most this many (its size
+/// rounded up to a power of two), so a mark that is [`OUT_BEHIND`] or more
+/// behind a newer mark of the same queue is out of it, and the marks kept
+/// are counted in 32 bits ([`Marks`]).
+pub(crate) const MAX_QUEUE: usize = 1 << 30;
+
+/// How far behind a newer mark of its queue a mark is out of it, whatever
+/// has been read of the queue's count: twice the most a queue holds.
+const OUT_BEHIND: usize = 2 * MAX_QUEUE;
 
 /// What keeps the drops and unsubscribes that wait at a port for a
 /// partition from going.
@@ -1338,14 +1355,68 @@ enum Waiting {
     },
 }
 
-/// One of a port's requests that may still be in a partition's queue.
+/// One of a port's requests that may still be in a partition's queue, in
+/// eight bytes.
+#[derive(Clone, Copy)]
 struct TenantMark {
     /// How many requests the queue had been given just after this one went
-    /// in: it is out of the queue once the partition has taken as many.
-    at: usize,
+    /// in, counted from the base of the port's marks there
+    /// ([`Marks::base`]): it is out of the queue once the partition has
+    /// taken as many.
+    at: u32,
     /// The slot of the tenant it is counted under in that partition
     /// ([`Slots`]): [`NO_TENANT`] for one counted under none.
     slot: u32,
+}
+
+/// A port's marks in one queue, oldest first, and how many of them are
+/// counted under a tenant's slot. A queue's counts are full `usize`s that
+/// wrap; a mark keeps its count less the base, in 32 bits, and a count the
+/// queue has reached is compared with it by its difference from the base,
+/// so that a mark left far behind, by a port that has sent nothing for a
+/// long while, is still seen to be out.
+struct Marks {
+    /// The count the marks' counts are taken from. It moves up only when a
+    /// mark comes whose count from it would not fit in 32 bits
+    /// ([`Places::rebase`]).
+    base: usize,
+    /// The marks, their counts never going down from one to the next.
+    marks: VecDeque<TenantMark>,
+    /// How many of them are counted under a tenant's slot: the others are
+    /// [`NO_TENANT`]'s, whose count is kept so and nowhere else.
+    named: usize,
+}
+
+impl Marks {
+    fn new() -> Marks {
+        Marks {
+            base: 0,
+            marks: VecDeque::new(),
+            named: 0,
+        }
+    }
+
+    /// How many marks are kept.
+    fn len(&self) -> usize {
+        self.marks.len()
+    }
+
+    /// The count, from the base, up to which the marks are out of the
+    /// queue once it has had `taken` taken from it: `None` if none is,
+    /// with `taken` before the base, and `u32::MAX` if all are.
+    fn out_to(&self, taken: usize) -> Option<u32> {
+        let from_base = taken.wrapping_sub(self.base);
+        if (from_base as isize) < 0 {
+            return None;
+        }
+        Some(u32::try_from(from_base).unwrap_or(u32::MAX))
+    }
+
+    /// How many of the oldest marks are out of the queue up to `out`
+    /// ([`Marks::out_to`]).
+    fn out(&self, out: Option<u32>) -> usize {
+        out.map_or(0, |out| self.marks.partition_point(|mark| mark.at <= out))
+    }
 }
 
 /// The slot of the requests counted under no tenant, in every partition.
@@ -1504,7 +1575,9 @@ impl BlobBytes {
 struct Counted {
     /// The tenant, kept from when it took the slot until it gives it up.
     tenant: SmallBytes,
-    /// How many of the port's marks in the queue are this tenant's.
+    /// How many of the port's marks in the queue are this tenant's: none
+    /// kept here for [`NO_TENANT`], whose marks are those not counted under
+    /// a tenant ([`Marks::named`]).
     in_queue: usize,
     /// How many of the tenant's drops and unsubscribes wait at the port for
     /// the partition, or are on their way to its queue.
@@ -1556,7 +1629,7 @@ struct Places {
     /// For each partition, a mark for each of this port's requests that may
     /// still be in its queue, oldest first, with the slot of the tenant it
     /// is counted under.
-    in_queue: Box<[VecDeque<TenantMark>]>,
+    in_queue: Box<[Marks]>,
     /// The bound on one tenant's requests in a partition's queue set in the
     /// configuration, if one is.
     tenant_share: Option<usize>,
@@ -1601,6 +1674,10 @@ impl Places {
         fixed: Option<usize>,
         tenant_limit: Option<usize>,
     ) -> Places {
+        assert!(
+            queue <= MAX_QUEUE,
+            "a queue of more than 2^30 places, whose marks would not be counted right"
+        );
         Places {
             queue,
             max_ports,
@@ -1609,7 +1686,7 @@ impl Places {
             fixed: fixed.map(|share| share.min(queue)),
             share: default_share(queue, 1),
             share_ports: 1,
-            in_queue: (0..partitions).map(|_| VecDeque::new()).collect(),
+            in_queue: (0..partitions).map(|_| Marks::new()).collect(),
             tenant_share: None,
             carries_tenants: false,
             slots: (0..partitions).map(|_| Slots::new()).collect(),
@@ -1638,13 +1715,17 @@ impl Places {
         let Some((size, bytes)) = queue else {
             return self;
         };
+        assert!(
+            size <= MAX_QUEUE,
+            "a queue of more than 2^30 places, whose marks would not be counted right"
+        );
         let at = self.in_queue.len();
         fn grown<T>(queues: Box<[T]>, more: T) -> Box<[T]> {
             let mut queues = queues.into_vec();
             queues.push(more);
             queues.into_boxed_slice()
         }
-        self.in_queue = grown(std::mem::take(&mut self.in_queue), VecDeque::new());
+        self.in_queue = grown(std::mem::take(&mut self.in_queue), Marks::new());
         self.slots = grown(std::mem::take(&mut self.slots), Slots::new());
         self.in_queue_by_tenant =
             grown(std::mem::take(&mut self.in_queue_by_tenant), HashMap::new());
@@ -1858,8 +1939,20 @@ impl Places {
         retry_after_ms: u32,
         taken: impl FnOnce() -> usize,
     ) -> Result<u32, Refusal> {
-        self.admit_tenant(tenant, retry_after_ms)?;
         let share = self.share(ports);
+        if tenant.is_empty() && !self.carries_tenants {
+            // A request that names no tenant, on a port that has carried
+            // none: the share alone holds it, as it held every request
+            // before tenants were counted, and nothing else is looked at.
+            if self.in_queue[partition as usize].len() >= share {
+                self.let_go(partition, taken());
+                if self.in_queue[partition as usize].len() >= share {
+                    return Err(self.refuse_share(retry_after_ms));
+                }
+            }
+            return Ok(NO_TENANT);
+        }
+        self.admit_tenant(tenant, retry_after_ms)?;
         let part = self.part(share);
         self.place(partition, tenant, share, part, None, taken)
             .map_err(|(bound, _)| match bound {
@@ -1956,10 +2049,20 @@ impl Places {
         slot: Option<u32>,
     ) -> Option<Bound> {
         let total = self.in_queue[partition as usize].len();
-        let mine = slot.map_or(0, |slot| {
-            self.slots[partition as usize].counted[slot as usize].in_queue
-        });
+        let mine = slot.map_or(0, |slot| self.in_queue_under(partition, slot));
         over(total, mine, 1, share, part)
+    }
+
+    /// How many of the port's marks in `partition`'s queue are counted
+    /// under `slot`.
+    fn in_queue_under(&self, partition: PartitionId, slot: u32) -> usize {
+        let at = partition as usize;
+        if slot == NO_TENANT {
+            let marks = &self.in_queue[at];
+            marks.len() - marks.named
+        } else {
+            self.slots[at].counted[slot as usize].in_queue
+        }
     }
 
     /// The bound a blob job that counts as `weight`, counted under `slot` as
@@ -2020,19 +2123,35 @@ impl Places {
     /// its slot up. In the blob queue the bytes of the marks go with them.
     fn let_go(&mut self, partition: PartitionId, taken: usize) {
         let at = partition as usize;
-        let mut gone = 0;
-        while let Some(&TenantMark { at: mark, slot }) = self.in_queue[at].front() {
-            if !out_of_queue(mark, taken) {
-                break;
+        let marks = &mut self.in_queue[at];
+        let Some(out) = marks.out_to(taken) else {
+            return;
+        };
+        let gone = if marks.named == 0 {
+            // Every mark is NO_TENANT's, whose count is the marks left: the
+            // marks go, and nothing else changes.
+            let gone = marks.out(Some(out));
+            marks.marks.drain(..gone);
+            gone
+        } else {
+            let mut gone = 0;
+            while let Some(&TenantMark { at: mark, slot }) = self.in_queue[at].marks.front() {
+                if mark > out {
+                    break;
+                }
+                self.in_queue[at].marks.pop_front();
+                gone += 1;
+                if slot != NO_TENANT {
+                    self.in_queue[at].named -= 1;
+                    let counted = &mut self.slots[at].counted[slot as usize];
+                    counted.in_queue -= 1;
+                    if counted.in_queue == 0 {
+                        self.unused(partition, slot);
+                    }
+                }
             }
-            self.in_queue[at].pop_front();
-            gone += 1;
-            let counted = &mut self.slots[at].counted[slot as usize];
-            counted.in_queue -= 1;
-            if counted.in_queue == 0 {
-                self.unused(partition, slot);
-            }
-        }
+            gone
+        };
         if gone > 0 && self.blob_queue.is_some_and(|(blobs, _)| blobs == partition) {
             self.blob_bytes.let_go(gone);
         }
@@ -2143,8 +2262,45 @@ impl Places {
     /// given `mark` requests, counted under `slot`, as
     /// [`Places::admit`] gave it.
     fn queued_in(&mut self, partition: PartitionId, mark: usize, slot: u32) {
-        self.in_queue[partition as usize].push_back(TenantMark { at: mark, slot });
-        self.slots[partition as usize].counted[slot as usize].in_queue += 1;
+        let at = partition as usize;
+        let count = match u32::try_from(mark.wrapping_sub(self.in_queue[at].base)) {
+            Ok(count) => count,
+            Err(_) => self.rebase(partition, mark),
+        };
+        let marks = &mut self.in_queue[at];
+        marks.marks.push_back(TenantMark { at: count, slot });
+        if slot != NO_TENANT {
+            marks.named += 1;
+            self.slots[at].counted[slot as usize].in_queue += 1;
+        }
+    }
+
+    /// Makes room to count `mark` in `partition`'s queue when its count
+    /// from the base of the port's marks there does not fit in 32 bits, and
+    /// gives its count from the new base. The marks [`OUT_BEHIND`] or more
+    /// behind it are out of the queue, which holds at most [`MAX_QUEUE`],
+    /// and are let go; the base moves up to the oldest mark left, or to
+    /// `mark` if none is, so that every count kept is less than
+    /// [`OUT_BEHIND`].
+    #[cold]
+    fn rebase(&mut self, partition: PartitionId, mark: usize) -> u32 {
+        self.let_go(partition, mark.wrapping_sub(OUT_BEHIND));
+        let marks = &mut self.in_queue[partition as usize];
+        match marks.marks.front().map(|oldest| oldest.at) {
+            Some(up) => {
+                marks.base = marks.base.wrapping_add(up as usize);
+                for kept in &mut marks.marks {
+                    kept.at -= up;
+                }
+            }
+            None => marks.base = mark,
+        }
+        let count = mark.wrapping_sub(marks.base);
+        assert!(
+            count < OUT_BEHIND,
+            "a mark {count} past the oldest one kept of its queue, which holds at most 2^30"
+        );
+        count as u32
     }
 
     /// Notes a blob job just put in the blob queue, which had then been
@@ -2159,7 +2315,7 @@ impl Places {
     /// once the partition has taken `taken` requests from it.
     fn in_queue(&self, partition: PartitionId, taken: usize) -> usize {
         let marks = &self.in_queue[partition as usize];
-        marks.len() - marks.partition_point(|mark| out_of_queue(mark.at, taken))
+        marks.len() - marks.out(marks.out_to(taken))
     }
 
     /// Counts, under its tenant, a request sent under `id` that waits for
