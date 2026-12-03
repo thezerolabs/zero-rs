@@ -3,4 +3,4 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-libfuzzer_sys::fuzz_target!(|data: &[u8]| zr_fuzz::targets::smtp::run(data));
+libfuzzer_sys::fuzz_target!(|data: &[u8]| zr_fuzz::SMTP.fuzz(data));
