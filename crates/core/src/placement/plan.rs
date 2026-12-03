@@ -94,7 +94,9 @@ impl Plan {
 ///    present leaders that are still members.
 ///
 /// Refused: fewer nodes outside `without` than the longest list, or node
-/// 65,535 in `fleet` or `without`.
+/// 65,535 in `fleet` or `without`. With no node outside `without` at all,
+/// which the lists allow only when every list is empty, the plan makes no
+/// move and stops with [`PlanStop::NoNodes`].
 pub fn plan(
     cluster: u64,
     lists: &Lists,
@@ -118,6 +120,14 @@ pub fn plan(
         return Err(PlacementError::Invalid(
             "fewer nodes to hold replicas than the longest list",
         ));
+    }
+    if targets.is_empty() {
+        return Ok(Plan {
+            moves: Vec::new(),
+            lists: lists.clone(),
+            leaders: preferred_leaders(cluster, lists, marks),
+            stop: Some(PlanStop::NoNodes),
+        });
     }
     let mut state = State::new(lists.clone(), &all);
     let mut moves = Vec::new();
@@ -176,7 +186,10 @@ fn even(state: &mut State, targets: &[NodeId], moves: &mut Vec<Move>) -> Option<
     loop {
         let mut by_load: Vec<NodeId> = targets.to_vec();
         by_load.sort_by_key(|&n| (state.held(n), n));
-        let least = state.held(by_load[0]);
+        let Some(&first) = by_load.first() else {
+            return Some(PlanStop::NoNodes);
+        };
+        let least = state.held(first);
         let mut heavy: Vec<NodeId> = by_load
             .iter()
             .copied()
