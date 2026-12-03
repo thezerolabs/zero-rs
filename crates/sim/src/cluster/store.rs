@@ -28,6 +28,8 @@ pub const CLUSTER_SNAP_DIR: &str = "snap";
 struct Work {
     pending: Pending,
     due: Nanos,
+    /// Whether it writes a batch over one that cannot be read.
+    over: bool,
 }
 
 /// One replica's store, while the replica runs.
@@ -37,6 +39,9 @@ pub struct ReplicaStore {
     latency: (Nanos, Nanos),
     queue: VecDeque<DiskOp>,
     work: Option<Work>,
+    /// Whether the operation last reported was to write a batch over one
+    /// that cannot be read.
+    over: bool,
 }
 
 impl ReplicaStore {
@@ -71,6 +76,7 @@ impl ReplicaStore {
             latency,
             queue: VecDeque::new(),
             work: None,
+            over: false,
         };
         Ok((store, boot, stats))
     }
@@ -108,6 +114,12 @@ impl ReplicaStore {
         self.store.take_held()
     }
 
+    /// Whether the operation last reported by [`ReplicaStore::advance`]
+    /// was to write a batch over one that cannot be read.
+    pub(crate) fn wrote_over(&self) -> bool {
+        self.over
+    }
+
     /// Takes the next step of the operation under way, which is due at or
     /// before `now`. Returns its report if it is done; the next operation
     /// then starts at once.
@@ -118,6 +130,7 @@ impl ReplicaStore {
             self.work = Some(work);
             return None;
         };
+        self.over = work.over;
         if done == DiskDone::Failed {
             self.queue.clear();
         } else {
@@ -137,9 +150,10 @@ impl ReplicaStore {
         let Some(op) = self.queue.pop_front() else {
             return;
         };
+        let over = matches!(op, DiskOp::Overwrite { .. });
         let pending = self.store.begin(op);
         let due = now + self.delay();
-        self.work = Some(Work { pending, due });
+        self.work = Some(Work { pending, due, over });
     }
 }
 

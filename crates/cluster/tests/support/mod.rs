@@ -56,6 +56,12 @@ pub struct Store {
     /// itself, since a report has no way to say where a run at the end of
     /// the log ends.
     pub runs_as_one: bool,
+    /// The first position of every batch written over one that could not
+    /// be read.
+    pub written_over: Vec<u64>,
+    /// The first position of every batch that was to be written over
+    /// another and did not take its place: nothing was written.
+    pub refused: Vec<u64>,
 }
 
 impl Store {
@@ -103,6 +109,25 @@ impl Store {
             DiskOp::Append { first, frame } | DiskOp::Replace { first, frame } => {
                 self.batches.insert(first, frame);
                 DiskDone::Done
+            }
+            DiskOp::Overwrite { first, frame } => {
+                // A replica asks this only for a batch its store holds,
+                // with a batch that starts there. The batch after it, if
+                // one follows, must start right after its last position:
+                // otherwise the batch that was there held other positions.
+                assert!(self.batches.contains_key(&first), "no batch at {first}");
+                let h = decode_batch_header(&frame).expect("a batch");
+                assert_eq!(h.first.0, first);
+                let next = self.batches.range(first + 1..).next().map(|(&at, _)| at);
+                let fits = next.is_none_or(|at| at == h.last().0 + 1);
+                if fits {
+                    self.batches.insert(first, frame);
+                    self.written_over.push(first);
+                    DiskDone::Done
+                } else {
+                    self.refused.push(first);
+                    DiskDone::Refused
+                }
             }
             DiskOp::Truncate { after } => {
                 let _ = self.batches.split_off(&(after + 1));

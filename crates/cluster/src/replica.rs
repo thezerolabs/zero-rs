@@ -218,6 +218,13 @@ enum Status {
 enum Pending {
     /// An append or a replace.
     Write,
+    /// A batch to be written over a batch that cannot be read, asked for
+    /// in `view`. Until the store has answered, the log's batch there is
+    /// what the disk held: without a header, and faulty.
+    Overwrite {
+        header: BatchHeader,
+        view: u64,
+    },
     Truncate,
     /// A read, to look for damage or to serve the batch to a peer.
     Read {
@@ -388,6 +395,11 @@ enum Kind {
     Append,
     /// A faulty batch to replace.
     Replace,
+    /// A batch of the log followed in `view`, to write over the batch of
+    /// this log at its position, which cannot be read and so is not shown
+    /// to differ from it (D316). While the view lasts, the log followed
+    /// holds that batch there.
+    Overwrite { view: u64 },
 }
 
 /// A batch asked of a peer by chain hash.
@@ -942,8 +954,10 @@ impl Replica {
             // the superblock's chain hash below; the part after it is not
             // known to be, and is treated as any batch above the commit
             // point without a header: kept if the log followed shows that
-            // very batch there, cut off with what follows otherwise
-            // (DX15124, DX15133).
+            // very batch there, written over with the batch the log
+            // followed shows there if it may be that batch, cut off with
+            // what follows only where it is shown to differ (DX15124,
+            // DX15133).
             match self.log.index_holding(c) {
                 Some(i) if self.log.get(i).header.is_none() && !self.log.get(i).intact => {
                     self.log.cut(i, c);
@@ -1147,6 +1161,16 @@ impl Replica {
         }
         match op {
             Pending::Write | Pending::Truncate => self.writes -= 1,
+            Pending::Overwrite { header, view } => {
+                self.writes -= 1;
+                // Only the store's word that the batch there is another
+                // one cuts anything.
+                match done {
+                    DiskDone::Done => self.written_over(now, header, view, true, out),
+                    DiskDone::Refused => self.written_over(now, header, view, false, out),
+                    _ => self.counters.anomalies += 1,
+                }
+            }
             Pending::Superblock(state) => self.sb_durable = state,
             Pending::Read { first, serve } => {
                 let bytes = match done {
@@ -1555,7 +1579,10 @@ impl Replica {
     fn issue(&mut self, op: DiskOp, pending: Pending, out: &mut Vec<Output>) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
-        if matches!(pending, Pending::Write | Pending::Truncate) {
+        if matches!(
+            pending,
+            Pending::Write | Pending::Truncate | Pending::Overwrite { .. }
+        ) {
             self.writes += 1;
         }
         self.ops.push_back((seq, pending));
@@ -1800,7 +1827,10 @@ impl Replica {
         self.svc_sent = None;
         self.dvc_sent = None;
         self.dvcs.fill(None);
-        self.fetch.retain(|_, f| f.kind == Kind::Replace);
+        // What is asked for to repair a batch of this log, or to write over
+        // one, outlives the view: the batch is safe to write whatever view
+        // comes.
+        self.fetch.retain(|_, f| f.kind != Kind::Append);
         self.arrived.clear();
     }
 
@@ -2098,7 +2128,7 @@ impl Replica {
             return;
         };
         s.goal = s.goal.max(h.last().0);
-        self.offer(h, frame, out);
+        self.offer(now, h, frame, out);
     }
 
     fn on_commit(&mut self, now: Nanos, from: u16, view: u64, body: Body, out: &mut Vec<Output>) {
@@ -2585,7 +2615,7 @@ impl Replica {
         }
         self.log_view = self.view;
         self.sync = None;
-        self.fetch.retain(|_, f| f.kind == Kind::Replace);
+        self.fetch.retain(|_, f| f.kind != Kind::Append);
         self.arrived.clear();
         self.write_superblock(out);
         if let Some(i) = self.install.as_mut() {
@@ -2775,6 +2805,24 @@ impl Replica {
         let learn_base = !base_known && s.shown == base;
         if s.asked.is_none() && s.want.len() < window && (s.shown < s.goal || learn_base) {
             let after = s.shown;
+            // The next batch of this log cannot be read, and the source's
+            // batch for its position is on its way or a batch is in the
+            // store's hands there: the source's headers are asked for
+            // again once the store has answered, and the batch can be
+            // told. A batch asked for in an earlier view is not waited
+            // for: no peer may hold it, and the source of this view says
+            // what its log holds there.
+            let view = self.view;
+            let asked = self
+                .fetch
+                .get(&(after + 1))
+                .is_some_and(|f| f.kind == Kind::Overwrite { view });
+            let writing = self.ops.iter().any(
+                |(_, p)| matches!(p, Pending::Overwrite { header, .. } if header.first.0 == after + 1),
+            );
+            if asked || writing {
+                return;
+            }
             s.asked = Some((after, now));
             let source = s.source;
             self.send(source, Body::HeadersRequest { after }, out);
@@ -2852,11 +2900,13 @@ impl Replica {
     }
 
     /// Takes the header of the source's batch that follows what the source
-    /// has shown so far. Returns false if it cannot be taken.
-    fn take_header(&mut self, h: BatchHeader, out: &mut Vec<Output>) -> bool {
+    /// has shown so far. Returns false if it cannot be taken, or not yet.
+    fn take_header(&mut self, now: Nanos, h: BatchHeader, out: &mut Vec<Output>) -> bool {
         let first = h.first.0;
-        let Some((want_empty, matched)) =
-            self.sync.as_ref().map(|s| (s.want.is_empty(), s.matched))
+        let Some((want_empty, matched, source)) = self
+            .sync
+            .as_ref()
+            .map(|s| (s.want.is_empty(), s.matched, s.source))
         else {
             return false;
         };
@@ -2908,9 +2958,22 @@ impl Replica {
                 self.counters.anomalies += 1;
                 return false;
             }
-            // It differs from the source's batch, or cannot be told from
-            // it, so it is not committed: the source's log holds every
-            // committed batch (D316).
+            if first > self.commit && self.may_be(i, &h) {
+                // It cannot be read, so nothing shows that it differs from
+                // the source's batch: it may be the very batch this replica
+                // acknowledged, and that batch may be committed. It stays,
+                // and the source's batch is written over it. Until the
+                // store has answered that write the header is not taken:
+                // the log's batch is what the disk holds, the catch-up
+                // stands before it, and the log, with a faulty batch above
+                // its commit point, is offered to no view change (D315,
+                // D316).
+                self.ask_over(now, first, h.hash(), source, out);
+                return false;
+            }
+            // It is shown to differ from the source's batch, so it is not
+            // committed: the source's log holds every committed batch
+            // (D316).
             self.truncate(matched, out);
         }
         let Some(s) = self.sync.as_mut() else {
@@ -2930,9 +2993,118 @@ impl Replica {
         }
     }
 
+    /// Whether batch `i` of this log, which starts where `h` starts and is
+    /// not known to be `h`, may be `h` all the same: it has no header and
+    /// is faulty, and nothing known of it rules `h` out. Its chain hash is
+    /// not known and it ends where `h` ends; or it is the last batch, whose
+    /// end is not known; or `h` ends inside it, where a store that reports
+    /// neighbouring batches without headers as one may hold a batch that
+    /// ends there, which only that store can tell. A batch with a header,
+    /// one that ends before `h` does, or one that ends where `h` ends with
+    /// another chain hash is shown to differ from `h`.
+    fn may_be(&self, i: usize, h: &BatchHeader) -> bool {
+        let e = self.log.get(i);
+        if e.header.is_some() || e.intact {
+            return false;
+        }
+        let last = h.last().0;
+        if last < e.last {
+            return true;
+        }
+        e.hash.is_none() && (last == e.last || i + 1 == self.log.len())
+    }
+
+    /// Whether the store has in hand a batch to write over the batch that
+    /// starts at `first`.
+    fn writing_over(&self, first: u64) -> bool {
+        self.ops
+            .iter()
+            .any(|(_, p)| matches!(p, Pending::Overwrite { header, .. } if header.first.0 == first))
+    }
+
+    /// Asks `peer` for the batch with chain hash `hash`, which the log
+    /// followed in this view holds at `first`, to write it over the batch
+    /// of this log that starts there. Nothing is asked while a batch is in
+    /// the store's hands there: its answer comes first. The same batch
+    /// asked for in an earlier view is taken for this view's. A batch of
+    /// another log asked for before, or the same positions asked for as
+    /// one batch to replace, gives way to it.
+    fn ask_over(&mut self, now: Nanos, first: u64, hash: u64, peer: u16, out: &mut Vec<Output>) {
+        if self.writing_over(first) {
+            return;
+        }
+        let kind = Kind::Overwrite { view: self.view };
+        if let Some(f) = self.fetch.get_mut(&first)
+            && matches!(f.kind, Kind::Overwrite { .. })
+            && f.hash == hash
+        {
+            f.kind = kind;
+            return;
+        }
+        let fetch = Fetch {
+            hash,
+            kind,
+            peer,
+            at: now,
+        };
+        self.fetch.insert(first, fetch);
+        self.send(peer, Body::RepairRequest { first, hash }, out);
+    }
+
+    /// The store answered the write of batch `h`, asked for in `view`,
+    /// over a batch that could not be read. Nothing is done if that batch
+    /// was cut, released or written since.
+    ///
+    /// Done: the batch of this log there is `h` now, whole; where `h` ends
+    /// inside it, what follows is a batch without a header, as it was.
+    ///
+    /// Refused: what the store holds shows that the batch there is
+    /// another one than `h`. While the view lasts in which `h` was asked
+    /// for, the log followed holds `h` there, so the batch is shown to
+    /// differ from it, and the log is cut before it (D316). In a later
+    /// view nothing is cut: the batch is judged against the log followed
+    /// then.
+    fn written_over(
+        &mut self,
+        now: Nanos,
+        h: BatchHeader,
+        view: u64,
+        done: bool,
+        out: &mut Vec<Output>,
+    ) {
+        let first = h.first.0;
+        let Some(i) = self.log.index_starting(first) else {
+            return;
+        };
+        if !self.may_be(i, &h) {
+            return;
+        }
+        if !done {
+            if view == self.view {
+                self.truncate(first - 1, out);
+            }
+            return;
+        }
+        let last = h.last().0;
+        if last < self.log.get(i).last {
+            self.log.split(i, h);
+            self.counters.splits += 1;
+        } else {
+            if last > self.log.get(i).last {
+                self.log.set_last_end(last);
+            }
+            self.log.learn(i, h.hash(), Some(h));
+        }
+        self.log.rewritten(i, h, self.done_seq);
+        self.counters.repaired += 1;
+        if self.sync.as_ref().is_some_and(|s| s.exact) {
+            self.wait_on(now);
+        }
+    }
+
     /// A Prepare from the primary: its header extends what the primary has
     /// shown, and its batch is kept for when its turn to be appended comes.
-    fn offer(&mut self, h: BatchHeader, frame: Bytes, out: &mut Vec<Output>) {
+    fn offer(&mut self, now: Nanos, h: BatchHeader, frame: Bytes, out: &mut Vec<Output>) {
         let first = h.first.0;
         let Some((shown, shown_hash)) = self.sync.as_ref().map(|s| (s.shown, s.shown_hash)) else {
             return;
@@ -2942,13 +3114,13 @@ impl Replica {
                 self.counters.anomalies += 1;
                 return;
             }
-            if !self.take_header(h, out) {
+            if !self.take_header(now, h, out) {
                 return;
             }
             if self.wanted(&h) {
                 self.arrived.insert(first, frame);
             }
-            self.drain_early(out);
+            self.drain_early(now, out);
         } else if first > shown + 1 {
             if self.early.len() < self.cfg.pipeline {
                 self.early.insert(first, (h, frame));
@@ -2959,7 +3131,7 @@ impl Replica {
     }
 
     /// Takes the Prepares that arrived ahead of their turn and now follow.
-    fn drain_early(&mut self, out: &mut Vec<Output>) {
+    fn drain_early(&mut self, now: Nanos, out: &mut Vec<Output>) {
         while let Some((&first, _)) = self.early.first_key_value() {
             let Some((shown, shown_hash)) = self.sync.as_ref().map(|s| (s.shown, s.shown_hash))
             else {
@@ -2980,7 +3152,7 @@ impl Replica {
             if h.parent != shown_hash {
                 continue;
             }
-            if !self.take_header(h, out) {
+            if !self.take_header(now, h, out) {
                 return;
             }
             if self.wanted(&h) {
@@ -3092,11 +3264,11 @@ impl Replica {
             else {
                 return;
             };
-            if h.first.0 != shown + 1 || h.parent != shown_hash || !self.take_header(h, out) {
+            if h.first.0 != shown + 1 || h.parent != shown_hash || !self.take_header(now, h, out) {
                 break;
             }
         }
-        self.drain_early(out);
+        self.drain_early(now, out);
     }
 
     fn on_headers_request(
@@ -3224,7 +3396,10 @@ impl Replica {
             if base >= first && f.hash == hash && !self.would_refuse(base) {
                 let need = match f.kind {
                     Kind::Replace => self.log.starting(first).map(|e| e.last),
-                    Kind::Append => Some(base),
+                    // The end of a batch that cannot be read is not known:
+                    // the peer's snapshot takes its place from the peer's
+                    // base.
+                    Kind::Append | Kind::Overwrite { .. } => Some(base),
                 };
                 if let Some(need) = need {
                     self.want_snapshot(now, from, need.min(base));
@@ -3264,6 +3439,29 @@ impl Replica {
                 }
                 self.fetch.remove(&first);
                 self.replace(i, h, frame, out);
+            }
+            Kind::Overwrite { view } => {
+                // Still the batch that could not be read, above the commit
+                // point, after a batch the frame chains onto: anything else
+                // has been judged since, and the frame is not for it.
+                let fits = first > self.commit
+                    && self.log.hash_at(first - 1) == Some(h.parent)
+                    && self
+                        .log
+                        .index_starting(first)
+                        .is_some_and(|i| self.may_be(i, &h))
+                    && !self.writing_over(first);
+                if !fits {
+                    self.fetch.remove(&first);
+                    return;
+                }
+                if !self.room() {
+                    return;
+                }
+                self.fetch.remove(&first);
+                self.held = self.held.min(first - 1);
+                let op = DiskOp::Overwrite { first, frame };
+                self.issue(op, Pending::Overwrite { header: h, view }, out);
             }
         }
     }
@@ -3327,6 +3525,10 @@ impl Replica {
                     .log
                     .starting(first)
                     .is_some_and(|e| !e.intact && e.hash == Some(f.hash)),
+                Some(f) if matches!(f.kind, Kind::Overwrite { .. }) => !self
+                    .log
+                    .starting(first)
+                    .is_some_and(|e| !e.intact && e.header.is_none()),
                 Some(_) => false,
                 None => continue,
             };
