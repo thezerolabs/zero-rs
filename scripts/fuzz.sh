@@ -11,7 +11,8 @@
 #   scripts/fuzz.sh stats [<target>[,<target>...]|all]
 #       Runs each target once over its corpus with ZR_FUZZ_STATS set, and prints the most work
 #       it measured for inputs of each size, the time among it (the least of three runs of each
-#       input): what its bounds on work and its time limit are set from (D462).
+#       input): what its bounds on work and its time limit are set from (D462). For a
+#       differential target, also how many inputs stop at each disagreement named open.
 #   scripts/fuzz.sh seeds [<dir>]
 #       Writes every target's seed corpus into <dir> (default fuzz/corpus).
 #   scripts/fuzz.sh check
@@ -41,7 +42,8 @@ fi
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="${FUZZ_WORK:-$root/target/fuzz}"
 all="fuzz_wire_frame fuzz_gateway_codec fuzz_record_wal fuzz_h1 fuzz_h2 fuzz_hcodec fuzz_h3
-  fuzz_ws fuzz_mqtt fuzz_smtp fuzz_jmap fuzz_snapshot_blob fuzz_replica_segment"
+  fuzz_ws fuzz_mqtt fuzz_smtp fuzz_jmap fuzz_snapshot_blob fuzz_replica_segment fuzz_h1_diff
+  fuzz_hcodec_diff"
 
 # limits <target>: the longest input in bytes, the seconds after which libFuzzer takes an input
 # for a hang (each target's own time limit, which grows with the input, is far less: D462), the
@@ -52,6 +54,8 @@ limits() {
     fuzz_record_wal | fuzz_snapshot_blob) echo 8192 60 2048 512 ;;
     fuzz_wire_frame | fuzz_ws | fuzz_jmap) echo 16384 60 2048 512 ;;
     fuzz_replica_segment) echo 32768 60 2048 512 ;;
+    fuzz_h1_diff) echo 16384 60 2048 512 ;;
+    fuzz_hcodec_diff) echo 4096 30 2048 256 ;;
     *) echo 32768 60 2048 512 ;;
   esac
 }
@@ -134,6 +138,10 @@ stats() {
   ZR_FUZZ_STATS=1 "$bin/$t" -runs=0 -max_len="$1" -timeout="$2" -rss_limit_mb="$3" \
     -malloc_limit_mb="$4" "$corpus" $seeds > "$out" 2>&1 ||
     echo "fuzz: $t: an input failed, so the inputs after it were not measured: see $out"
+  # A differential target prints each open finding an input stops at, once for each of the
+  # three runs of the input.
+  sed -n 's/^zr-fuzz-open //p' "$out" | sort | uniq -c |
+    awk '{ n = $1; $1 = ""; printf "fuzz:%s: %d inputs stop here\n", $0, n / 3 }'
   sed -n 's/^zr-fuzz-stats //p' "$out" | awk -v t="$t" '
     {
       i = index($0, ": "); what = substr($0, 1, i - 1); split(substr($0, i + 2), f, " ")
