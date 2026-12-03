@@ -429,11 +429,16 @@ impl BatchStore {
     /// The copy is made in a spare file that a start leaves as long as the
     /// largest file of a batch it found, so that it takes no more room on
     /// the disk than the file it replaces, and a start on a full disk
-    /// makes it. On a file system that writes every change to new blocks
-    /// (copy on write) the copy can still need room. When the disk has no
-    /// room for it, full or over a quota, the start leaves the last file as
-    /// it is, its name as the write that made it left it, and counts it
-    /// ([`BootStats::uncopied`]).
+    /// makes it. The spare is no longer than the largest batch a replica
+    /// accepts, its `max_batch_bytes` with the header, and the sector of
+    /// its persist record: 1 MiB and 512 bytes by default. It is room
+    /// held back: on a disk that is nearly full, appends find it full about
+    /// one batch sooner. On a file system that writes every change to new
+    /// blocks (copy on write), or that compresses what it writes, the
+    /// spare's zeros may hold no room, and the copy can still need room.
+    /// When the disk has no room for it, full or over a quota, the start
+    /// leaves the last file as it is, its name as the write that made it
+    /// left it, and counts it ([`BootStats::uncopied`]).
     pub fn boot(
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
