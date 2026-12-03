@@ -648,19 +648,35 @@ fn a_refusal_that_comes_after_the_view_it_was_asked_in_cuts_nothing_and_the_batc
     // The store answers now, and refuses: the batch on disk held other
     // positions than the batch of the view that is over. Nothing is cut on
     // that: the log followed next says what stands there.
+    let head = g.replica(x).head();
     g.nodes[x].store.paused = false;
-    g.run(50);
+    assert!(
+        g.run_until(50, |g| !g.nodes[x].store.refused.is_empty()),
+        "the store answers"
+    );
     assert_eq!(g.nodes[x].store.refused, [first]);
     assert!(
         g.nodes[x].store.truncated.is_empty(),
         "the log was cut: {:?}",
         g.nodes[x].store.truncated
     );
+    assert!(
+        !g.nodes[x]
+            .store
+            .pending
+            .iter()
+            .any(|op| matches!(op, DiskOp::Truncate { .. })),
+        "the log is being cut"
+    );
+    assert_eq!(g.replica(x).head(), head);
     let b = g.replica(x).batch_holding(Lsn(first)).expect("the batch");
     assert!(!b.intact, "{b:?}");
-    // The primary is heard again. A view starts, its log holds the same
-    // batch of one position there, the store refuses it again, and now
-    // the batch is shown to differ from the log followed.
+    // A view starts, with the primary or without it: with its write
+    // answered the replica offers its log, as not whole, and the third,
+    // whose log is whole, may choose its own. The log of that view holds
+    // the same batch of one position there; it is asked for in that view,
+    // the store refuses it again, and now the batch is shown to differ
+    // from the log followed.
     g.isolate(q, false);
     assert!(g.run_until(30_000, |g| g.settled()), "the group settles");
     assert_eq!(g.nodes[x].store.refused, [first, first]);
