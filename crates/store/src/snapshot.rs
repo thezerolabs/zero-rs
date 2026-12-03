@@ -50,12 +50,20 @@
 //! thus never makes room for a new snapshot at the cost of the one below
 //! it, which may be the only one left to start from.
 //!
+//! A file told from its header alone to be one this store cannot read (a
+//! format version it does not know, a size over its limit) is left where
+//! it is and does not count either. Each save with snapshots to remove
+//! reads its header again while fewer snapshots than the store keeps count
+//! above it; once as many count above it, it goes with the snapshots below
+//! them.
+//!
 //! When every file reads back whole, the same snapshots go as when each
 //! counted unread. What this costs is the reading: after the store is
 //! opened, its first save with snapshots to remove reads back, whole, at
 //! most `keep - 1` snapshots that are whole and each damaged one it meets
-//! on the way, fewer when `latest` or `check` has read them, and the saves
-//! after it read none.
+//! on the way, fewer when `latest` or `check` has read them; the saves
+//! after it read no snapshot whole, only the header of a file this store
+//! cannot read, as above.
 //!
 //! # A name in doubt
 //!
@@ -1529,5 +1537,39 @@ mod tests {
         drop(store);
         let mut store = FileSnapshotStore::open(dir, 2).unwrap();
         assert_eq!(store.latest().unwrap(), Some((Lsn(10), b"ten".to_vec())));
+    }
+
+    #[test]
+    fn a_snapshot_refused_by_its_header_is_read_again_at_each_save_until_enough_count_above_it() {
+        let disk = disk();
+        // Three snapshots, the newest over the limit of the store opened
+        // next, whose first save leaves it and does not count it: the one
+        // at 10 stays below the three that count.
+        let opened_again = |name: &str| {
+            let dir = disk.dir(name);
+            let mut store = FileSnapshotStore::open(dir.clone(), 3).unwrap();
+            store.save(Lsn(10), b"ten").unwrap();
+            store.save(Lsn(20), b"twenty").unwrap();
+            store.save(Lsn(30), &[3; 100]).unwrap();
+            drop(store);
+            let mut store = FileSnapshotStore::open(dir.clone(), 3).unwrap();
+            store.set_max_bytes(50);
+            store.save(Lsn(40), b"forty").unwrap();
+            assert_eq!(names(&dir), [10, 20, 30, 40].map(snapshot_name));
+            (dir, store)
+        };
+        // While fewer than three count above it, it stays and still does
+        // not count; once three do, it goes with the one below it.
+        let (dir, mut store) = opened_again("s");
+        store.save(Lsn(50), b"fifty").unwrap();
+        assert_eq!(names(&dir), [20, 30, 40, 50].map(snapshot_name));
+        store.save(Lsn(60), b"sixty").unwrap();
+        assert_eq!(names(&dir), [40, 50, 60].map(snapshot_name));
+        // The next save reads its header again: under a limit it is not
+        // over, it reads back whole and counts, and the two below it go.
+        let (dir, mut store) = opened_again("t");
+        store.set_max_bytes(DEFAULT_MAX_SNAPSHOT_BYTES);
+        store.save(Lsn(50), b"fifty").unwrap();
+        assert_eq!(names(&dir), [30, 40, 50].map(snapshot_name));
     }
 }
