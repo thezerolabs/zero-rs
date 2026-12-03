@@ -3,17 +3,18 @@
 //! for.
 
 use std::collections::VecDeque;
-use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_runtime::{
-    Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PartitionStats, PeerLinks,
-    QueryMode, ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, TcpLinks,
+    Call, DirStorage, DroppedMessage, GroupConfig, Inbound, LinkConfig, Outcome, PartitionStats,
+    PeerLinks, QueryMode, ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, TcpLinks,
 };
+use zr_cluster::{Body, DecodeError, Message};
 use zr_core::{
     App, ApplyCtx, CodecError, Committed, DecideCtx, IdemKey, Lsn, PartitionId, QueryCtx,
     RefusalCode, Sink, SinkError,
@@ -1362,4 +1363,120 @@ fn a_committed_round_of_a_group_of_three_counts_the_same_hand_offs_and_wake_ups_
         runs.push(figures(&sum));
     }
     assert_eq!(runs[0], runs[1], "the same on each run");
+}
+
+/// A hello as a node sends it first on each connection to another: a frame
+/// of the node, not of a partition, as bit 31 of its length says, of kind
+/// 1 and of the first version of that kind, with the CRC-32C of what
+/// follows it, then the cluster, the node, and the lowest and highest
+/// versions of the peer protocol it speaks.
+fn hello(cluster: u64, node: u16, lowest: u16, highest: u16) -> Vec<u8> {
+    let mut rest = Vec::new();
+    rest.extend_from_slice(&cluster.to_le_bytes());
+    rest.extend_from_slice(&node.to_le_bytes());
+    rest.extend_from_slice(&lowest.to_le_bytes());
+    rest.extend_from_slice(&highest.to_le_bytes());
+    let len = (2 + 4 + rest.len()) as u32;
+    let mut out = (len | 1 << 31).to_le_bytes().to_vec();
+    out.extend_from_slice(&[1, 1]);
+    out.extend_from_slice(&zr_base::crc32c(&rest).to_le_bytes());
+    out.extend_from_slice(&rest);
+    out
+}
+
+/// A message as the links put it on the wire: after its length.
+fn frame(message: &[u8]) -> Vec<u8> {
+    let mut out = (message.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(message);
+    out
+}
+
+/// Waits until `what` holds, for at most [`PATIENCE`].
+#[track_caller]
+fn wait_for(what: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !what() {
+        assert!(Instant::now() < deadline, "timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// How many messages from peers partition 0 of `node` has taken.
+fn delivered(node: &Runtime<Ledger>) -> u64 {
+    node.stats_snapshot(0)
+        .and_then(|stats| stats.group)
+        .map_or(0, |group| group.hand.delivered)
+}
+
+#[test]
+fn a_message_of_a_tag_this_node_does_not_know_is_dropped_counted_and_recorded_and_the_link_stays_up()
+ {
+    // Node 0 of a group of three runs alone. The addresses of the others
+    // stay bound while it runs, so that nothing else takes them.
+    let listeners: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    let mut listeners = listeners.into_iter();
+    let cfg = LinkConfig {
+        cluster_id: 7,
+        ..LinkConfig::default()
+    };
+    let tcp = Arc::new(TcpLinks::new(0, listeners.next().unwrap(), peers.clone(), cfg).unwrap());
+    let _held: Vec<TcpListener> = listeners.collect();
+    let mut group = GroupConfig::new(7, 0, 3);
+    group.new_group = true;
+    group.tune = quick;
+    let node = start(&disk(), group, tcp.clone(), |_| {}).unwrap();
+
+    // A peer that says it is node 1, and speaks the first version only.
+    let mut conn = TcpStream::connect(peers[0]).unwrap();
+    conn.set_read_timeout(Some(PATIENCE)).unwrap();
+    conn.write_all(&hello(7, 1, 1, 1)).unwrap();
+    // The node answers with its own hello.
+    let mut answer = [0u8; 24];
+    conn.read_exact(&mut answer).unwrap();
+    assert_eq!(answer[..], hello(7, 0, 1, 1)[..]);
+
+    // A message that begins as every message does, with its tag, cluster,
+    // partition, sender and view, but of a tag the first version does not
+    // have: as a node gets one that a newer node added.
+    let mut unknown = vec![0xee];
+    unknown.extend_from_slice(&7u64.to_le_bytes());
+    unknown.extend_from_slice(&0u32.to_le_bytes());
+    unknown.extend_from_slice(&1u16.to_le_bytes());
+    unknown.extend_from_slice(&1u64.to_le_bytes());
+    unknown.extend_from_slice(b"whatever");
+    conn.write_all(&frame(&unknown)).unwrap();
+    wait_for(|| node.health().unknown_messages == 1);
+
+    // One it knows, after it on the same connection, is taken.
+    let before = delivered(&node);
+    let mut known = Vec::new();
+    Message::new(7, 0, 1, 1, Body::StartViewChange).encode(&mut known);
+    conn.write_all(&frame(&known)).unwrap();
+    wait_for(|| delivered(&node) > before);
+
+    let health = node.health();
+    assert_eq!(
+        (health.unknown_messages, health.unreadable_messages),
+        (1, 0)
+    );
+    assert_eq!(
+        health.last_dropped,
+        [DroppedMessage {
+            from: Some(1),
+            version: 1,
+            error: DecodeError::UnknownTag(0xee),
+        }]
+    );
+    // The connection is still read, proven by its hello, and nothing was
+    // refused.
+    let stats = tcp.stats();
+    assert_eq!(
+        (stats.refused, stats.inbound, stats.inbound_unproven),
+        (0, 1, 0),
+        "{stats:?}"
+    );
+    node.shutdown();
 }
