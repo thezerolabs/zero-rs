@@ -248,6 +248,12 @@ fn free_addresses(count: usize) -> Vec<SocketAddr> {
 /// and a node counts whatever listens at a peer's address as that peer.
 const NOWHERE: [&str; 2] = ["127.0.0.1:1", "127.0.0.1:2"];
 
+/// A port below 1024 that a node is told to listen at when it is to fail
+/// to: not one of [`NOWHERE`], so that on a system that lets any user
+/// listen there, that node does not listen where another test counts on
+/// nothing listening.
+const NOT_MINE: &str = "127.0.0.1:3";
+
 /// Whether a node ended because the port it was to listen at for its peers
 /// had been taken since it was found free.
 fn lost_its_port(why: &str) -> bool {
@@ -425,12 +431,12 @@ fn a_group_is_started_again_when_a_node_after_the_first_cannot_listen_for_its_pe
     // On the first try node 1 is to listen where it may not, as when
     // another process took its port: it ends at once, while the other two
     // wait for it to listen and print nothing more.
-    let refused = TcpListener::bind(NOWHERE[0]).is_err();
+    let refused = TcpListener::bind(NOT_MINE).is_err();
     let group = Group::start_at(
         |tried| {
             let mut peers = free_addresses(3);
             if tried == 0 {
-                peers[1] = NOWHERE[0].parse().expect("an address");
+                peers[1] = NOT_MINE.parse().expect("an address");
             }
             peers
         },
