@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bytes::Bytes;
 use zr_cluster::{
     Boot, Config, DiskDone, DiskOp, Feed, Found, OpenReader, Output, ReadPoint, Replica, Role,
-    replicated,
+    replicated as replicated_log,
 };
 use zr_core::{
     Hooks, IdemKey, Log, LogError, LogReader, Lsn, Position, Promise, Records, Refusal,
@@ -478,7 +478,11 @@ fn a_held_refusal_and_a_rejection_wait_for_the_durable_point_whatever_the_promis
     for (token, outcome, release) in &out[1..] {
         match token {
             2 | 3 => assert!(matches!(outcome, Outcome::Rejected(_)), "{outcome:?}"),
-            _ => assert!(refused(outcome, RefusalCode::NoSuchPosition), "{outcome:?}"),
+            _ => assert_eq!(
+                outcome.refusal(),
+                Some(&Refusal::no_such_position()),
+                "{outcome:?}"
+            ),
         }
         assert_eq!(*release, durable(1), "{token}");
     }
@@ -681,7 +685,7 @@ fn replay_reads_only_to_the_durable_point() {
     let mut g = Alone::new();
     g.ready();
     let start = g.replica.head();
-    let (mut log, feed) = replicated(start, g.point.clone(), g.open(), 1 << 20);
+    let (mut log, feed) = replicated_log(start, g.point.clone(), g.open(), 1 << 20);
     assert_eq!((log.last(), log.durable()), (start, start));
 
     // A batch the group commits.
