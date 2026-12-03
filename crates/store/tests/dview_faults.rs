@@ -1,11 +1,15 @@
 //! Crashes, failed writes and syncs, and damage, against the front of the
 //! view store larger than memory on a simulated disk, over a store behind
 //! it that is kept in memory.
+//!
+//! `ZR_SIM_SEEDS` sets how many seeds the runs with the default settings
+//! make, over their three parts together: 30 unless it says more. With 300
+//! they make the whole matrix, as the runs with other settings do; that
+//! takes a release build.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
-use std::{panic, thread};
 
 use zero_rs_store::dview::{BackUnderTest, DiskViewConfig, DiskViewStore};
 use zr_base::Rng;
@@ -27,16 +31,26 @@ const UNIT: u64 = 4096;
 const SEEDS: u64 = 300;
 const ROUNDS: usize = 3;
 const COMMITS_PER_ROUND: usize = 14;
-/// The runs with the default settings that every run of the tests makes.
-/// They are fewer than the others: with segments of 128 MiB every open
-/// reads as much, and a run opens the store seventeen times. All of
-/// [`SEEDS`] are run with those settings by a test that is run on its own.
+/// The runs with the default settings that every run of the tests makes,
+/// unless `ZR_SIM_SEEDS` asks for more. They are fewer than the others:
+/// with segments of 128 MiB every open reads as much, and a run opens the
+/// store seventeen times. `ZR_SIM_SEEDS=300` runs all of [`SEEDS`] with
+/// those settings.
 const DEFAULT_SEEDS: u64 = 30;
 /// The parts those runs are split into, which the harness runs side by
 /// side.
 const PARTS: u64 = 3;
-/// The threads the test that is run on its own splits its runs over.
-const THREADS: u64 = 6;
+
+/// How many seeds the runs with the default settings make in all:
+/// [`DEFAULT_SEEDS`], or more if `ZR_SIM_SEEDS` says so. A smaller number
+/// is not taken: with fewer runs a part may not meet both outcomes of a
+/// batch in doubt, which the tally requires.
+fn default_seeds() -> u64 {
+    std::env::var("ZR_SIM_SEEDS")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .map_or(DEFAULT_SEEDS, |asked| asked.max(DEFAULT_SEEDS))
+}
 
 fn open<B: BackUnderTest>(disk: &SimDisk, back: &B, config: &DiskViewConfig) -> DiskViewStore {
     B::open_store(back, disk.dir(DIR), config.clone())
@@ -1594,17 +1608,6 @@ impl Tally {
         self.installs += stats.installs;
         self.waits += stats.waits;
     }
-
-    /// Takes in what other runs came across.
-    fn add(&mut self, other: Tally) {
-        self.crashes += other.crashes;
-        self.in_doubt_survived += other.in_doubt_survived;
-        self.in_doubt_lost += other.in_doubt_lost;
-        self.crashed_while_opening += other.crashed_while_opening;
-        self.kinds.extend(other.kinds);
-        self.installs += other.installs;
-        self.waits += other.waits;
-    }
 }
 
 /// Runs the scenario of `seed`: rounds of opening the store and committing
@@ -1842,8 +1845,15 @@ pub(crate) fn a_crash_at_any_step_loses_nothing_acknowledged_with_the_default_ta
 /// One part of the runs with the default settings that every run of the
 /// tests makes.
 fn crashes_with_the_default_settings<B: BackUnderTest>(part: u64) {
-    let seeds = part * DEFAULT_SEEDS / PARTS..(part + 1) * DEFAULT_SEEDS / PARTS;
+    let all = default_seeds();
+    let seeds = part * all / PARTS..(part + 1) * all / PARTS;
     let runs = seeds.end - seeds.start;
+    println!(
+        "part {} of {PARTS} of the runs with the default settings: seeds {} to {}, {runs} of {all}",
+        part + 1,
+        seeds.start,
+        seeds.end - 1
+    );
     let tally = crash_matrix::<B>(seeds, default_setup);
     in_the_journal_alone(&tally, runs);
 }
@@ -1864,27 +1874,6 @@ pub(crate) fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknow
     B: BackUnderTest,
 >() {
     crashes_with_the_default_settings::<B>(2);
-}
-
-pub(crate) fn three_hundred_runs_with_the_default_settings_lose_nothing_acknowledged_to_a_crash<
-    B: BackUnderTest,
->() {
-    let mut tally = Tally::default();
-    thread::scope(|scope| {
-        let parts: Vec<_> = (0..THREADS)
-            .map(|part| {
-                let seeds = part * SEEDS / THREADS..(part + 1) * SEEDS / THREADS;
-                scope.spawn(move || crash_matrix::<B>(seeds, default_setup))
-            })
-            .collect();
-        for part in parts {
-            match part.join() {
-                Ok(found) => tally.add(found),
-                Err(panicked) => panic::resume_unwind(panicked),
-            }
-        }
-    });
-    in_the_journal_alone(&tally, SEEDS);
 }
 
 /// A fault a test injects at one step.
@@ -2361,14 +2350,6 @@ macro_rules! dview_faults_over {
             #[test]
             fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_3_of_3() {
                 super::with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_3_of_3::<$back>();
-            }
-
-            #[test]
-            #[ignore = "300 runs of 3 crashes each with the default settings, under which every open reads \
-            a segment of 128 MiB: about 35 minutes of processor time in a debug build, so it \
-            is run on its own and with --release"]
-            fn three_hundred_runs_with_the_default_settings_lose_nothing_acknowledged_to_a_crash() {
-                super::three_hundred_runs_with_the_default_settings_lose_nothing_acknowledged_to_a_crash::<$back>();
             }
 
             #[test]
