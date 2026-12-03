@@ -1581,9 +1581,11 @@ impl Tally {
 }
 
 /// Runs the scenario of `seed`: rounds of opening the store and committing
-/// batches. Round `r` crashes at step `crashes[r]` of that round; a round
-/// without an entry runs to its end. The disk then crashes once more and
-/// the store is checked a last time. Returns the steps of the last round.
+/// batches, with a step of the owner after one commit in three, drawn
+/// apart from the batches. Round `r` crashes at step `crashes[r]` of that
+/// round; a round without an entry runs to its end. The disk then crashes
+/// once more and the store is checked a last time. Returns the steps of the
+/// last round.
 fn crash_run(
     seed: u64,
     setup: &Setup,
@@ -1602,6 +1604,7 @@ fn crash_run(
     for round in 0..rounds {
         let what = format!("seed {seed}, round {round}");
         let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(round as u64));
+        let mut stepping = Rng::new(seed.wrapping_mul(7_919).wrapping_add(round as u64) ^ 0x57e9);
         let steps = match crashes.get(round) {
             Some(&at) => {
                 let disk = disk.clone();
@@ -1648,6 +1651,15 @@ fn crash_run(
                             in_doubt = Some(next);
                             break;
                         }
+                    }
+                    if stepping.below(3) == 0
+                        && let Err(e) = store.step()
+                    {
+                        assert!(
+                            steps.crashed(),
+                            "{what}: a step failed without a crash: {e}"
+                        );
+                        break;
                     }
                 }
                 assert!(
@@ -1952,6 +1964,9 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
     disk.record_rewrites();
     let back = MemBackDisk::taking(setup.back_steps);
     let mut rng = Rng::new(seed ^ 0xfa17);
+    // The owner steps after one commit in four, drawn apart from the
+    // batches.
+    let mut stepping = Rng::new(seed ^ 0x57e9_fa17);
     let mut acked = Model::default();
     let mut in_doubt: Option<Model> = None;
 
@@ -2004,6 +2019,20 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
                             // the commit is acknowledged, and the store has
                             // stopped.
                             assert!(reached(&steps), "{what}: stopped before the fault");
+                            failed = true;
+                            stopped_and_answering(&mut store, &disk, &steps, &acked, &what);
+                            break;
+                        }
+                        if stepping.below(4) == 0
+                            && let Err(e) = store.step()
+                        {
+                            // The fault fell in the step: nothing was in
+                            // doubt, and the store has stopped.
+                            assert!(
+                                reached(&steps),
+                                "{what}: a step failed before the fault: {e}"
+                            );
+                            assert!(matches!(e, StoreError::Io(_)), "{what}: {e}");
                             failed = true;
                             stopped_and_answering(&mut store, &disk, &steps, &acked, &what);
                             break;
