@@ -1,11 +1,12 @@
 //! What a backup tells its primary it holds: its log as far as its own
 //! store has answered every write, with every batch whole, and no further,
-//! wherever the commit point stands.
+//! wherever the commit point stands; and that what a backup acknowledged
+//! stops counting once it starts again without its log.
 
 mod support;
 
-use support::Group;
-use zero_rs_cluster::{Body, DiskOp};
+use support::{Group, Store};
+use zero_rs_cluster::{Body, DiskOp, Role};
 
 /// The position each acknowledgement that replica `i` sent while the group
 /// recorded reported, in the order they were sent.
@@ -117,5 +118,64 @@ fn a_backup_does_not_acknowledge_a_damaged_batch_until_it_has_written_it_again()
         g.run_until(2_000, |g| acknowledged(g, b).iter().max() == Some(&head)),
         "it acknowledged up to {:?} once its repair was on its disk",
         acknowledged(&g, b).iter().max()
+    );
+}
+
+#[test]
+fn a_backup_that_starts_again_without_its_log_no_longer_counts_for_what_it_acknowledged_before() {
+    let mut g = Group::new(3, 44);
+    assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
+    g.commit_batches(3);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    let away = (p + 2) % 3;
+
+    // The third replica is cut off and the primary's own store is slow: the
+    // next batch is acknowledged by the backup alone.
+    g.isolate(away, true);
+    g.nodes[p].store.paused = true;
+    g.recording = true;
+    let last = g.submit(p, &[b"held"]).unwrap().0;
+    for _ in 0..4 {
+        g.exchange();
+    }
+    assert!(
+        acknowledged(&g, b).contains(&last),
+        "the backup acknowledged the batch"
+    );
+    assert!(
+        g.replica(p).commit().0 < last,
+        "the primary has not written it"
+    );
+
+    // The backup loses its disk and starts again, recovering; the primary
+    // hears it, and then its own write completes.
+    g.crash(b);
+    g.nodes[b].store = Store::default();
+    g.start(b);
+    assert_eq!(g.replica(b).role(), Role::Recovering);
+    g.exchange();
+    g.nodes[p].store.paused = false;
+    g.exchange();
+
+    // One copy of the batch is not enough: it is committed only once another
+    // replica holds it again.
+    assert!(
+        g.replica(p).commit().0 < last,
+        "the primary committed {last}, which only it holds"
+    );
+    g.isolate(away, false);
+    for _ in 0..20_000 {
+        if g.replica(p).commit().0 >= last {
+            break;
+        }
+        g.step();
+    }
+    assert!(g.replica(p).commit().0 >= last, "the batch is committed");
+    let holds = |i: usize| g.nodes[i].store.batches.contains_key(&last);
+    assert!(
+        holds(b) || holds(away),
+        "it is committed while only the primary holds it"
     );
 }
