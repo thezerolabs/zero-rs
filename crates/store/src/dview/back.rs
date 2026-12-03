@@ -136,6 +136,9 @@ pub(crate) enum FoundBy {
     Step,
     /// A check of everything the back holds.
     Check,
+    /// A backup, which found the back's mark of the journal naming a
+    /// record the journal never held.
+    Backup,
 }
 
 impl FoundBy {
@@ -148,6 +151,7 @@ impl FoundBy {
             FoundBy::Scan => "a scan",
             FoundBy::Step => "the work of the store behind the journal",
             FoundBy::Check => "a check",
+            FoundBy::Backup => "a backup",
         }
     }
 }
@@ -159,9 +163,11 @@ impl FoundBy {
 pub(crate) struct Damage {
     /// What found it.
     pub found_by: FoundBy,
-    /// The file: for the journal, the number of the segment.
+    /// The file: for the journal, the number of the segment. For a backup,
+    /// the record of the journal the back's mark names.
     pub file: u64,
-    /// The unit of the file where it was found.
+    /// The unit of the file where it was found. For a backup, the epoch the
+    /// back's mark names.
     pub unit: u64,
     /// The first position of the changes the file holds, where it is known.
     /// A file may hold changes from a wide span of positions: one that

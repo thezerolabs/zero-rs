@@ -8,7 +8,7 @@ use std::time::Instant;
 use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
 use zr_io::{Clock, Dir, SystemClock};
 
-use super::back::{Back, BackError, Identity, JournalMark};
+use super::back::{Back, BackError, Damage, FoundBy, Identity, JournalMark};
 use super::config::DiskViewConfig;
 use super::journal::{AppendError, Journal, JournalSettings};
 use super::mark::{self, Health};
@@ -485,14 +485,18 @@ impl Front {
             .backup(to, None)
             .map_err(|e| self.shared.tell(e))?;
         if info.mark.epoch != self.epoch || info.mark.seq > self.journal.last() {
-            return Err(StoreError::Corrupt(format!(
-                "the copy stands at record {} of epoch {} of the journal, whose last record is \
-                 {} of epoch {}",
-                info.mark.seq,
-                info.mark.epoch,
-                self.journal.last(),
-                self.epoch
-            )));
+            // The store behind says it holds a record of the journal that
+            // the journal never held: what it keeps of where it stands is
+            // damaged, and it is recorded as every other damage is.
+            return Err(self.shared.tell(BackError::Damage(Damage {
+                found_by: FoundBy::Backup,
+                file: info.mark.seq,
+                unit: info.mark.epoch,
+                first: Lsn(0),
+                last: info.position,
+                expected: 0,
+                found: 0,
+            })));
         }
         Ok(info.position)
     }

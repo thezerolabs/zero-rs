@@ -15,9 +15,11 @@
 //! The mark is 4096 bytes, numbers little-endian: the magic `ZRVD`, the
 //! version (1), what found the damage (1 the reading of the journal, 2 the
 //! opening of the store behind it, 3 a lookup, 4 a scan, 5 that store's own
-//! work, 6 a check) and four bytes of zero; then, eight bytes each, the
-//! file, the unit, the first and the last position of the changes the file
-//! holds, the view's checkpoint when the damage was found and the time,
+//! work, 6 a check, 7 a backup) and four bytes of zero; then, eight bytes
+//! each, the file, the unit (for a backup, the record and the epoch of the
+//! journal that the mark of the store behind names), the first and the last
+//! position of the changes the file holds, the view's checkpoint when the
+//! damage was found and the time,
 //! in nanoseconds since 1970; then the checksum that was expected and the
 //! one that was found, and the CRC-32C of the 72 bytes before it. The rest
 //! is zero.
@@ -53,6 +55,7 @@ fn code(found_by: FoundBy) -> u32 {
         FoundBy::Scan => 4,
         FoundBy::Step => 5,
         FoundBy::Check => 6,
+        FoundBy::Backup => 7,
     }
 }
 
@@ -65,6 +68,7 @@ fn found_by(code: u32) -> Option<FoundBy> {
         4 => FoundBy::Scan,
         5 => FoundBy::Step,
         6 => FoundBy::Check,
+        7 => FoundBy::Backup,
         _ => return None,
     })
 }
@@ -160,9 +164,17 @@ impl Finding {
     /// they are known.
     fn place(&self, view: &str) -> String {
         let damage = &self.damage;
-        let file = match damage.found_by {
-            FoundBy::Journal => format!("segment {} of the journal", damage.file),
-            _ => format!("file {}", damage.file),
+        let place = match damage.found_by {
+            FoundBy::Journal => format!(
+                "segment {} of the journal at unit {}",
+                damage.file, damage.unit
+            ),
+            FoundBy::Backup => format!(
+                "the mark of the journal the store behind keeps, which names record {} of epoch \
+                 {}",
+                damage.file, damage.unit
+            ),
+            _ => format!("file {} at unit {}", damage.file, damage.unit),
         };
         let mut known = Vec::new();
         if damage.last > Lsn(0) {
@@ -183,10 +195,8 @@ impl Finding {
             format!(" ({})", known.join("; "))
         };
         format!(
-            "{view} is damaged: {} found it in {file} at unit {}{known} on {}, with the view at \
-             position {}",
+            "{view} is damaged: {} found it in {place}{known} on {}, with the view at position {}",
             damage.found_by.words(),
-            damage.unit,
             utc(self.at),
             self.checkpoint,
         )
@@ -469,9 +479,11 @@ mod tests {
             FoundBy::Scan,
             FoundBy::Step,
             FoundBy::Check,
+            FoundBy::Backup,
         ] {
             assert_eq!(found_by(code(found)), Some(found));
         }
+        assert_eq!(found_by(8), None);
     }
 
     #[test]
@@ -515,6 +527,17 @@ mod tests {
         journal.damage.found = journal.damage.expected;
         let text = journal.recorded(VIEW, MARK_NAME);
         assert!(text.contains("at unit 42 on 2001-09-09"), "{text}");
+        let mut backup = journal;
+        backup.damage.found_by = FoundBy::Backup;
+        backup.damage.last = Lsn(180);
+        let text = backup.recorded(VIEW, MARK_NAME);
+        assert!(
+            text.contains(
+                "a backup found it in the mark of the journal the store behind keeps, which \
+                 names record 7 of epoch 42 (changes from position 100 to 180) on 2001-09-09"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
