@@ -110,3 +110,33 @@ fn a_replica_that_cannot_read_its_last_batch_starts_a_view_with_the_one_peer_up_
         "the replica that could not read the batch leads"
     );
 }
+
+#[test]
+fn a_replica_that_cannot_read_its_last_batch_starts_a_view_with_the_one_peer_up_whose_log_view_is_later()
+ {
+    let (mut g, p, first, last, hash) = three_records_committed_last(63);
+    let view = g.replica(p).view();
+    let (damaged, whole) = ((p + 1) % 3, (p + 2) % 3);
+    // A backup stops. The other two go on into a later view without it and
+    // commit one more batch there.
+    g.crash(damaged);
+    g.crash(p);
+    g.start(p);
+    assert!(
+        g.run_until(30_000, |g| g.settled_among(&[p, whole])),
+        "the other two start a later view"
+    );
+    let next = g.commit_batches(1);
+    assert!(g.run_until(2_000, |g| g.settled_among(&[p, whole])));
+    // Every replica stops. The backup that stopped first cannot read its
+    // last batch, and starts with the peer whose log view is later; the old
+    // primary stays down. The backup's log is the older one, so the view
+    // starts from its peer's.
+    restart_two(&mut g, damaged, whole, first);
+    assert_eq!(g.replica(damaged).log_view(), view);
+    assert!(g.replica(whole).log_view() > view);
+    settles_with_the_batch(&mut g, damaged, whole, first, last, hash);
+    for &(lsn, h) in &next {
+        assert_eq!(g.replica(damaged).hash_at(lsn), Some(h));
+    }
+}
