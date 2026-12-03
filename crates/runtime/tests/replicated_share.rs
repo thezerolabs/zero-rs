@@ -81,6 +81,17 @@ impl Hold {
     }
 }
 
+/// Lets the hold go when dropped, before the runtime is: a test that fails
+/// while the partition is held then fails at once, instead of waiting at the
+/// hold for each decision left.
+struct LetGo(Arc<Hold>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 /// The ledger, whose decisions wait at the hold while it is set.
 struct Held {
     ledger: Ledger,
@@ -152,38 +163,9 @@ impl App for Held {
     }
 }
 
-/// Sends commands through `handle` until the queue holds exactly the share,
-/// and returns those taken. Each refusal must be the share's, and the queue
-/// never holds more than the share. The partition is held, so it takes
-/// none of them, and the queue comes to hold the whole share.
-fn fill_share(handle: &Handle<Held>, share: usize) -> Vec<Call<Outcome<Held>>> {
-    let mut calls = Vec::new();
-    let deadline = Instant::now() + LONG;
-    while handle.queued(0) < share {
-        assert!(Instant::now() < deadline, "the queue never held the share");
-        let call = handle.command("alice", Command::Deposit(1));
-        if call.is_ready() {
-            match call.wait() {
-                Outcome::Refused(refusal) => {
-                    assert_eq!(refusal.code, RefusalCode::Overloaded);
-                    assert_eq!(
-                        refusal.detail,
-                        "the embedding program has its whole share of the partition's queue in use"
-                    );
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                other => panic!("the embedding program was answered {other:?}"),
-            }
-        } else {
-            calls.push(call);
-        }
-        assert!(
-            handle.queued(0) <= share,
-            "{} of the embedding program's requests are in the queue, past its share of {share}",
-            handle.queued(0)
-        );
-    }
-    calls
+/// A command of the embedding program's, offered to the held partition.
+fn deposit(handle: &Handle<Held>) -> Call<Outcome<Held>> {
+    handle.command("alice", Command::Deposit(1))
 }
 
 #[test]
@@ -208,6 +190,7 @@ fn a_replicated_partition_holds_the_embedding_program_to_its_share_and_gives_pla
         .group(group, Arc::new(Alone))
         .start()
         .unwrap();
+    let _let_go = LetGo(hold.clone());
     let handle = runtime.handle();
     // The group has its primary once a deposit is accepted.
     wait_for("the group to take a deposit", || {
@@ -225,20 +208,44 @@ fn a_replicated_partition_holds_the_embedding_program_to_its_share_and_gives_pla
     // Twice: the places of the first round must have come back for the
     // second to fill the share again.
     for round in 0..2 {
-        // The partition takes one deposit and stops in its decision.
+        // The partition takes one deposit and stops in its decision. That
+        // deposit keeps its place in the share until the partition's turn
+        // is over, so the queue takes the rest of the share.
         hold.set(true);
-        let first = handle.command("alice", Command::Deposit(1));
+        let mut calls = vec![deposit(&handle)];
         wait_for("the partition to stop at the hold", || {
             hold.stopped.load(Ordering::SeqCst) == round + 1
         });
-        let calls = fill_share(&handle, share);
+        for sent in 1..share {
+            let call = deposit(&handle);
+            assert!(
+                !call.is_ready(),
+                "round {round}: deposit {sent} of the share was answered at once"
+            );
+            calls.push(call);
+        }
+        assert_eq!(handle.queued(0), share - 1, "round {round}");
+        // One more is refused for the share, and the queue holds no more.
         let refused = handle.share_refused(0);
-        // One more is refused for the share, with the queue full to it.
-        assert!(handle.command("alice", Command::Deposit(1)).is_ready());
+        let past = deposit(&handle);
+        assert!(
+            past.is_ready(),
+            "round {round}: the deposit past the share waits"
+        );
+        match past.wait() {
+            Outcome::Refused(refusal) => {
+                assert_eq!(refusal.code, RefusalCode::Overloaded);
+                assert_eq!(
+                    refusal.detail,
+                    "the embedding program has its whole share of the partition's queue in use"
+                );
+            }
+            other => panic!("round {round}: the deposit past the share was answered {other:?}"),
+        }
         assert_eq!(handle.share_refused(0), refused + 1, "round {round}");
-        assert_eq!(handle.queued(0), share, "round {round}");
+        assert_eq!(handle.queued(0), share - 1, "round {round}");
         hold.set(false);
-        for call in std::iter::once(first).chain(calls) {
+        for call in calls {
             let Ok(outcome) = call.wait_timeout(LONG) else {
                 panic!("round {round}: a call was never answered");
             };
