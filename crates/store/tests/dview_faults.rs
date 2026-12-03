@@ -472,9 +472,11 @@ fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_d
         let second = disk.read_file(JOURNAL, SEGMENT_2).expect("segment 2");
         second[UNIT as usize..].iter().any(|byte| *byte != 0)
     };
-    // The steps the open and the nine commits take, from a disk of its
-    // own. The tenth commit is one write and one sync, in the second
-    // segment, which was made ahead.
+    // The steps the open, the nine commits and a step take, from a disk of
+    // its own. The owner steps once while the first segment fills its
+    // second half, and the second segment is made ahead, its header
+    // written: the tenth commit is one write and one sync, in the second
+    // segment.
     let before = {
         let disk = SimDisk::new(7, SimClock::new(0));
         let back = MemBackDisk::new();
@@ -483,6 +485,9 @@ fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_d
             DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back).expect("open");
         for n in 1..=FILLS {
             store.commit(&entry(n), Lsn(n)).expect("commit");
+            if n == 5 {
+                store.step().expect("step");
+            }
         }
         assert_eq!(back.position(), Lsn(FILLS));
         assert!(!after_header(&disk));
@@ -517,6 +522,9 @@ fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_d
             DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back).expect("open");
         for n in 1..=FILLS {
             store.commit(&entry(n), Lsn(n)).expect("commit");
+            if n == 5 {
+                store.step().expect("step");
+            }
         }
         assert!(store.commit(&entry(FILLS + 1), Lsn(FILLS + 1)).is_err());
         assert_eq!(back.position(), Lsn(FILLS));
@@ -766,6 +774,11 @@ fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_dura
         for n in 1..=9 {
             assert_eq!(store.stats().frozen_bytes, 0, "{what}: before commit {n}");
             store.commit(&entry(n), Lsn(n)).expect("commit");
+            // The owner steps once while the first segment fills its second
+            // half: the second segment's header is written then.
+            if n == 5 {
+                store.step().expect("step");
+            }
         }
         assert!(store.stats().frozen_bytes > 0, "{what}");
         // The tenth commit goes on to the second segment, and its write
