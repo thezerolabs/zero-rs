@@ -1897,15 +1897,9 @@ fn a_join_is_refused_while_a_learner_of_another_move_is_present() {
     let same = Learner::new(40, record);
     assert_eq!(join(Some(&same), record, 2, 2), JoinAnswer::Has(40));
     let other = Learner::new(40, Some((2, 20)));
-    assert_eq!(
-        join(Some(&other), record, 1, 2),
-        JoinAnswer::Refused(other.clone())
-    );
+    assert_eq!(join(Some(&other), record, 1, 2), JoinAnswer::Refused(other));
     let added = Learner::new(40, None);
-    assert_eq!(
-        join(Some(&added), record, 1, 2),
-        JoinAnswer::Refused(added.clone())
-    );
+    assert_eq!(join(Some(&added), record, 1, 2), JoinAnswer::Refused(added));
     // An add's join meets an add's learner: the same record, no move.
     assert_eq!(join(Some(&added), None, 1, 2), JoinAnswer::Has(40));
 }
