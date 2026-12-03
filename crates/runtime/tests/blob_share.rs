@@ -517,7 +517,8 @@ fn hold_workers(
 fn one_tenant_cannot_fill_the_bytes_that_may_wait_through_more_ports_than_workers() {
     const LARGEST: usize = 1024;
     let gate = Arc::new(Gate::default());
-    // Two workers, so 2 x 1,024 bytes may wait, and three ports.
+    // Two workers, and three ports. Once the ports carry tenants at least
+    // three blobs of the largest size may wait: 3 x 1,024 bytes.
     let runtime = gated(&gate, 2, LARGEST);
     let mut ports: Vec<_> = (0..3).map(|_| runtime.edge(|| {}).unwrap()).collect();
     let _open = OpenAtEnd(gate.clone());
@@ -539,9 +540,9 @@ fn one_tenant_cannot_fill_the_bytes_that_may_wait_through_more_ports_than_worker
             (RefusalCode::Overloaded, TENANT_BYTES_EVERYWHERE)
         );
     }
-    // Tenant b then finds half of what a leaves: (2,048 - 1,024) / 2 = 512
+    // Tenant b then finds half of what a leaves: (3,072 - 1,024) / 2 = 1,024
     // bytes, and not one more.
-    let b = send(&mut ports[1], &mut next, b"b", 512);
+    let b = send(&mut ports[1], &mut next, b"b", LARGEST);
     assert!(b.is_ok(), "tenant b was refused: {b:?}");
     let refusal = send(&mut ports[2], &mut next, b"b", 1).unwrap_err();
     assert_eq!(refusal.detail, TENANT_BYTES_EVERYWHERE);
@@ -570,9 +571,9 @@ fn one_tenant_cannot_fill_the_bytes_that_may_wait_through_more_ports_than_worker
 fn with_one_worker_a_tenants_blob_of_the_largest_size_leaves_another_tenant_room() {
     const LARGEST: usize = 1024;
     let gate = Arc::new(Gate::default());
-    // One worker. Once the ports carry tenants, twice the largest blob may
-    // wait, so that a tenant, which holds at most half of what the others
-    // leave, can still have a blob of the largest size wait.
+    // One worker. Once the ports carry tenants, three times the largest
+    // blob may wait, so that a tenant, which holds at most half of what the
+    // others leave, can still have a blob of the largest size wait.
     let runtime = gated(&gate, 1, LARGEST);
     let mut ports: Vec<_> = (0..2).map(|_| runtime.edge(|| {}).unwrap()).collect();
     let _open = OpenAtEnd(gate.clone());
@@ -585,8 +586,8 @@ fn with_one_worker_a_tenants_blob_of_the_largest_size_leaves_another_tenant_room
         (refusal.code, refusal.detail.as_str()),
         (RefusalCode::Overloaded, TENANT_BYTES_EVERYWHERE)
     );
-    // Tenant b finds (2,048 - 1,024) / 2 = 512 bytes.
-    let b = send(&mut ports[1], &mut next, b"b", 512);
+    // Tenant b finds (3,072 - 1,024) / 2 = 1,024 bytes.
+    let b = send(&mut ports[1], &mut next, b"b", LARGEST);
     assert!(b.is_ok(), "tenant b was refused: {b:?}");
     gate.open();
     stored(&mut ports[0], 1);

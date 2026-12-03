@@ -207,8 +207,10 @@ pub struct RuntimeConfig {
     /// sends a blob job that names a tenant, or one from a port that has
     /// carried a tenant's request, that bound alone holds the ports' blobs,
     /// as it always holds the embedding program's. From then on at least
-    /// two blobs of the largest size may wait, whatever the number of
-    /// workers, and one tenant's blobs, over every port, at most half of
+    /// three blobs of the largest size may wait, whatever the number of
+    /// workers, so that one tenant's blob of the largest size that waits
+    /// leaves another tenant room for one of its own, and one tenant's
+    /// blobs, over every port, at most half of
     /// what the others leave of those bytes, the blobs that name no tenant
     /// counting as one more tenant. Within a port, a tenant's blobs (and,
     /// once the port has carried a tenant, those that name none) are also
@@ -231,8 +233,9 @@ pub struct RuntimeConfig {
     /// The largest blob that may be stored or loaded through the runtime.
     /// A larger one is refused as too large, before any bound on the blobs
     /// that wait is looked at. The blobs that wait for the blob workers may
-    /// hold this many bytes for each worker, and for at least two once an
-    /// edge port carries tenants (see [`RuntimeConfig::blob_queue`]).
+    /// hold this many bytes for each worker, and for at least three once an
+    /// edge port carries tenants (see [`RuntimeConfig::blob_queue`]); a
+    /// server that carries no tenant keeps one for each worker.
     pub max_blob: u64,
     /// How long a staged upload is kept unless a committed fact names it.
     ///
