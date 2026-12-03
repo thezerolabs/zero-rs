@@ -164,6 +164,79 @@ fn a_group_that_releases_its_logs_behind_snapshots_runs_far_past_the_most_batche
     }
 }
 
+/// Logs as [`small_log`], with snapshots sent in chunks of 16 bytes: a
+/// snapshot takes four requests.
+fn small_chunks(c: &mut Config) {
+    small_log(c);
+    c.snapshot_chunk = 16;
+}
+
+/// Logs as [`small_log`], with snapshots sent in chunks of 8 bytes: a
+/// snapshot takes seven requests.
+fn smaller_chunks(c: &mut Config) {
+    small_log(c);
+    c.snapshot_chunk = 8;
+}
+
+/// A group of three tuned by `tune` commits `2 * MAX` commands, a backup
+/// goes away, the group commits `4 * MAX` more while its peers release far
+/// past the backup's log, and the backup comes back. Returns the group,
+/// the standbys' newest snapshots, the backup, and the commands committed.
+fn back_behind_snapshots(
+    seed: u64,
+    tune: fn(&mut Config),
+) -> (Group, Vec<u64>, usize, Vec<(Lsn, u64)>) {
+    let mut g = Group::tuned(3, seed, tune);
+    let mut newest = vec![0; 3];
+    assert!(run_until(&mut g, &mut newest, 5_000, |g| g.settled()));
+    let mut committed = Vec::new();
+    for k in 0..2 * MAX {
+        committed.push(commit_one(&mut g, &mut newest, k));
+    }
+    let b = (g.primary().unwrap() + 1) % 3;
+    g.crash(b);
+    for k in 2 * MAX..6 * MAX {
+        committed.push(commit_one(&mut g, &mut newest, k));
+    }
+    g.start(b);
+    (g, newest, b, committed)
+}
+
+/// Submits commands, each once the one before is committed, at most
+/// `within` of them, until backup `b` has caught up: it is a settled
+/// backup of the primary's view holding the command before the last.
+/// Returns how many commands that took.
+fn catch_up_under_load(
+    g: &mut Group,
+    newest: &mut [u64],
+    b: usize,
+    committed: &mut Vec<(Lsn, u64)>,
+    within: usize,
+) -> Option<usize> {
+    for n in 0..within {
+        let k = committed.len();
+        committed.push(commit_one(g, newest, k));
+        let before = committed[committed.len() - 2].0;
+        let p = g.primary().expect("a primary");
+        let (r, view) = (g.replica(b), g.replica(p).view());
+        if r.settled() && r.view() == view && r.head() >= before && r.faulty() == 0 {
+            return Some(n + 1);
+        }
+    }
+    None
+}
+
+/// Checks that every replica that is up holds every command committed
+/// after the start of its log, and counted no anomaly.
+fn all_hold(g: &Group, committed: &[(Lsn, u64)]) {
+    for (i, r) in g.up() {
+        for &(lsn, hash) in committed.iter().filter(|(lsn, _)| *lsn > r.base()) {
+            assert_eq!(r.hash_at(lsn), Some(hash), "replica {i} at {lsn:?}");
+        }
+        assert_eq!(r.counters().anomalies, 0);
+    }
+}
+
 /// How many commands, each submitted once the one before is committed, a
 /// backup that comes back behind its peers' snapshots may take to catch
 /// up: the group's logs turn over four times meanwhile.
@@ -172,36 +245,12 @@ const CATCH_UP_WITHIN: usize = 4 * MAX;
 #[test]
 fn a_backup_that_comes_back_behind_its_peers_snapshots_while_commands_keep_coming_catches_up_within_a_bound()
  {
-    let mut g = Group::tuned(3, 93, small_log);
-    let mut newest = vec![0; 3];
-    assert!(run_until(&mut g, &mut newest, 5_000, |g| g.settled()));
-    let mut committed = Vec::new();
-    for k in 0..2 * MAX {
-        committed.push(commit_one(&mut g, &mut newest, k));
-    }
-    // A backup goes away, and its peers release far past its log.
-    let b = (g.primary().unwrap() + 1) % 3;
-    g.crash(b);
-    for k in 2 * MAX..6 * MAX {
-        committed.push(commit_one(&mut g, &mut newest, k));
-    }
+    let (mut g, mut newest, b, mut committed) = back_behind_snapshots(93, small_log);
     // It comes back while commands keep coming. Its peers hold the
     // batches after the snapshot they send it only while their logs have
     // room for them; past that they release them, and it takes a newer
-    // snapshot. It has caught up once it is a settled backup of the
-    // primary's view holding the command before the last.
-    g.start(b);
-    let mut caught_up = None;
-    for n in 0..CATCH_UP_WITHIN {
-        committed.push(commit_one(&mut g, &mut newest, 6 * MAX + n));
-        let before = committed[committed.len() - 2].0;
-        let p = g.primary().expect("a primary");
-        let (r, view) = (g.replica(b), g.replica(p).view());
-        if r.settled() && r.view() == view && r.head() >= before && r.faulty() == 0 {
-            caught_up = Some(n);
-            break;
-        }
-    }
+    // snapshot. A snapshot here comes in one request, well before that.
+    let caught_up = catch_up_under_load(&mut g, &mut newest, b, &mut committed, CATCH_UP_WITHIN);
     assert!(
         caught_up.is_some(),
         "the backup did not catch up within {CATCH_UP_WITHIN} commands; it installed snapshots at {:?}",
@@ -209,12 +258,54 @@ fn a_backup_that_comes_back_behind_its_peers_snapshots_while_commands_keep_comin
     );
     assert!(!g.nodes[b].installed.is_empty());
     assert!(run_until(&mut g, &mut newest, 5_000, |g| g.settled()));
-    for (i, r) in g.up() {
-        for &(lsn, hash) in committed.iter().filter(|(lsn, _)| *lsn > r.base()) {
-            assert_eq!(r.hash_at(lsn), Some(hash), "replica {i} at {lsn:?}");
-        }
-        assert_eq!(r.counters().anomalies, 0);
+    all_hold(&g, &committed);
+}
+
+/// How many commands a backup whose first snapshot was outrun may take
+/// to catch up: the group's logs turn over twelve times meanwhile.
+const OUTRUN_ONCE_WITHIN: usize = 12 * MAX;
+
+#[test]
+fn a_backup_whose_snapshot_is_outrun_once_by_commands_that_keep_coming_takes_a_newer_one_and_catches_up_within_a_bound()
+ {
+    let (mut g, mut newest, b, mut committed) = back_behind_snapshots(94, small_chunks);
+    // While the snapshot comes in, the sender's log fills up; rather than
+    // refuse commands, it releases the batches after the snapshot, and the
+    // backup, finding them gone, takes a newer snapshot.
+    let caught_up = catch_up_under_load(&mut g, &mut newest, b, &mut committed, OUTRUN_ONCE_WITHIN);
+    assert!(
+        caught_up.is_some(),
+        "the backup did not catch up within {OUTRUN_ONCE_WITHIN} commands; it installed snapshots at {:?}",
+        g.nodes[b].installed
+    );
+    assert!(
+        g.nodes[b].installed.len() >= 2,
+        "it took a newer snapshot: {:?}",
+        g.nodes[b].installed
+    );
+    assert!(run_until(&mut g, &mut newest, 5_000, |g| g.settled()));
+    all_hold(&g, &committed);
+}
+
+#[test]
+fn a_backup_whose_snapshot_is_outrun_while_commands_keep_coming_holds_up_none_of_them_and_catches_up_once_they_pause()
+ {
+    let (mut g, mut newest, b, mut committed) = back_behind_snapshots(95, smaller_chunks);
+    // Each snapshot takes longer to come in than the sender's log has
+    // room for at this rate of commands, so while they keep coming the
+    // backup is outrun again and again. That is what the release hold
+    // trades for the clients: none of their commands is refused.
+    for _ in 0..20 * MAX {
+        let k = committed.len();
+        committed.push(commit_one(&mut g, &mut newest, k));
     }
+    // Once they pause, it catches up.
+    assert!(
+        run_until(&mut g, &mut newest, 1_000, |g| g.settled()),
+        "the backup catches up once the commands pause"
+    );
+    assert!(!g.nodes[b].installed.is_empty());
+    all_hold(&g, &committed);
 }
 
 #[test]
