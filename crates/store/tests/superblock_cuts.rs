@@ -428,3 +428,45 @@ fn a_power_cut_at_any_point_of_a_superblock_write_leaves_the_state_relied_on_or_
         "during a superblock write left neither the state relied on nor the one being written",
     );
 }
+
+#[test]
+fn a_power_cut_at_any_point_of_a_start_leaves_the_state_relied_on_before_it() {
+    let mut lost = Vec::new();
+    let mut cuts = 0;
+    for (way, faults) in ways() {
+        for seed in 0..SEEDS {
+            for call in 1.. {
+                let (disk, cut, store, held) = relying(seed, &faults);
+                // The process ends with the power on: all it wrote is
+                // durable, and nothing is on its way.
+                drop(store);
+                cut.after(call);
+                let started = BatchStore::boot(disk.dir(LOG), cut.dir(META)).is_ok();
+                let written = places(&cut.take_writes());
+                let (boot, stats) = start(&disk);
+                if !cut.happened() {
+                    // The start ended before that many calls.
+                    assert!(started, "a start that was not cut");
+                    assert_eq!(boot.superblock, Some(relied()), "a start that was not cut");
+                    break;
+                }
+                cuts += 1;
+                // A start changes nothing the replica relied on, so the
+                // state is there whether the start ended or not.
+                if boot.superblock != Some(relied()) {
+                    lost.push(format!(
+                        "writes {way}, disk {seed}: the state relied on lay at {held}; the \
+                         start, cut after its call {call}, had written {written}; the next \
+                         start {}",
+                        found(&boot, &stats)
+                    ));
+                }
+            }
+        }
+    }
+    none_lost(
+        &lost,
+        cuts,
+        "during a start lost the state the replica relied on before it",
+    );
+}
