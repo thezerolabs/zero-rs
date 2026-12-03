@@ -322,7 +322,7 @@ server gave it.
 | 8 | `RateLimited` | the caller is over a rate limit, or the connection has as many subscriptions as it may | no |
 | 9 | `NotFound` | the thing named does not exist | no |
 | 10 | `Unsupported` | not supported here | no |
-| 11 | `ShuttingDown` | the server is shutting down | yes, for a command that was already on its way to the log |
+| 11 | `ShuttingDown` | the server is shutting down, or is closing a connection that was idle for its idle timeout or on which a frame arrived below its minimum rate (section 8.3) | yes, for a command that was already on its way to the log |
 | 12 | `Internal` | a fault inside the server, such as a handler that panicked; also, in place of the reply to a command that was carried out, when that reply is longer than the client takes (section 8.2) | yes: the outcome is not known |
 | 13 | `NotLeader` | the replica is not the primary of its partition's group; one more field follows the detail: a `var` hint, 0 for none, n + 1 for replica n | yes: the outcome is not known |
 
@@ -356,7 +356,8 @@ answers come back as they are ready, in any order.
 * An unsubscribe is the one message that reuses an id: it carries the id
   of the subscription it ends. Any other request under the id of a
   subscription that has not ended is refused with `BadMessage` under that
-  id, from the subscribe on, answered or not.
+  id, from the subscribe on, answered or not, and the refusal ends the
+  subscription (section 7.3).
 * The id of a subscribe must be greater than the id of every request the
   client has sent before it on the connection: requests of every kind,
   blobs among them, answered or not, taken or refused. A subscribe under
@@ -370,8 +371,17 @@ answers come back as they are ready, in any order.
 A `PING` is answered by a `PONG` with the same body. A client that has its
 pong has every answer the server had queued before the ping; answers to
 requests still being worked on may come after it, in any order (section
-7.1). A server answers pings while it works on requests, but not while it
-has stopped reading the connection (section 8.3).
+7.1).
+
+A server answers pings while it works on requests, and also while it holds
+as many unanswered requests as it takes (`max_in_flight`, section 8.3):
+it then reads on for pings alone, no more than 16 KiB ahead of the last
+frame it took, and answers those at the front of what the client sent. It
+stops at the first frame that is not a ping, so a ping behind a request
+the server has not taken waits until it has taken that request. A client
+that keeps to the server's `max_in_flight` is therefore answered while all
+its requests are in flight. No ping is answered while output waits for the
+client past `max_pending_output`, nor after a `GOAWAY`.
 
 ### 7.3 Subscriptions
 
@@ -383,9 +393,16 @@ until a final reply for that id: `Unsubscribed`, `Lagged` or `Refused`.
 * `Lagged` and `Refused` come when the server ends the subscription itself,
   and answer no request: the client was too slow for it, or the partition
   stopped, stepped down or is shutting down.
-* A `Refused` that answers an unsubscribe ends the subscription too: the
-  server refuses an unsubscribe it has taken only when it holds the
-  subscription no longer.
+* A `Refused` under the id of a subscription ends it, whatever it answers,
+  on both sides: the server ends the subscription as it sends the refusal.
+  So does a refusal of the subscribe itself. The server refuses an
+  unsubscribe it has taken only when it holds the subscription no longer;
+  it also refuses one at once, for example one over its limits (section
+  8.1) or under a key that is not the subscription's, and refuses a
+  message it cannot read (section 5), which may be the unsubscribe, and
+  any other request sent under the id (section 7.1). If the subscribe had
+  not been answered by then, its answer still comes, after the refusal,
+  and opens nothing.
 * If the server ends a subscription while the client's unsubscribe for it
   is on its way, the client is sent one final reply for the id, the answer
   to the unsubscribe. A client that has sent an unsubscribe and is sent
@@ -481,11 +498,11 @@ it goes to.
 
 | Setting | Default | What happens at it |
 |---|---|---|
-| `max_in_flight` | 1024 | When this many requests are unanswered, the server stops reading the connection until it has answered one. A client that goes on sending is held back by the transport's flow control. The server looks between frames, so a batch can take the count past it; the gateway still refuses each message past its own limit. |
+| `max_in_flight` | 1024 | When this many requests are unanswered, the server takes no more until it has answered one. It reads on only for the pings at the front of what the client sent, at most 16 KiB ahead, and answers them (section 7.2). A client that goes on sending is held back by the transport's flow control. The server looks between frames, so a batch can take the count past it; the gateway still refuses each message past its own limit. |
 | `max_subscriptions` | 1024 | A subscribe beyond it is refused with `RateLimited`. |
-| `max_pending_output` | 4 MiB | While this much output waits for the client to take it, the server reads no further requests. Replies are never dropped. A push that leaves more than this waiting closes the connection without a word: the client is too slow for its subscriptions. |
-| `idle_timeout` | 60 s | A connection with no complete frame from the client for this long is closed without a word. Time during which the client waits for the server, with a request unanswered or output still on its way, does not count. A client with nothing to say sends a `PING`. |
-| `min_rate` | 1024 bytes a second | A frame that has begun to arrive is held to this rate in place of the idle timeout: it may stand still for as long as the idle timeout, and the bytes that arrive buy time only at this rate. One that arrives more slowly is closed without a word. Output that waits for the client is held to the same rate with the write timeout. |
+| `max_pending_output` | 4 MiB | While this much output waits for the client to take it, the server reads nothing, pings included. Replies are never dropped. A push that leaves more than this waiting closes the connection without a word: the client is too slow for its subscriptions. |
+| `idle_timeout` | 60 s | A connection with no complete frame from the client for this long is closed with a `GOAWAY` of the code `ShuttingDown`, whose detail says so. Time during which the client waits for the server, with a request unanswered or output still on its way, does not count. A client with nothing to say sends a `PING`. |
+| `min_rate` | 1024 bytes a second | A frame that has begun to arrive is held to this rate in place of the idle timeout: it may stand still for as long as the idle timeout, and the bytes that arrive buy time only at this rate. One that arrives more slowly closes the connection with a `GOAWAY` of the code `ShuttingDown`, whose detail says so, and what the frame held is let go at once. Output that waits for the client is held to the same rate with the write timeout. |
 | `write_timeout` | 30 s | Output that the client does not take for this long, at the rate above, closes the connection without a word. It is also the longest a server waits for a client to take what was queued ahead of a `GOAWAY`. |
 | `preface_timeout` | 5 s | Section 4. |
 
@@ -508,15 +525,20 @@ ends inside a frame.
 A `GOAWAY` is the last frame a server sends. The frames queued before it are
 sent first, then the `GOAWAY`, then the server ends its side of the stream.
 Requests that were not answered by then get no answer: the outcome of each
-is not known. A server sends one on its own account too: `ShuttingDown`
-when it shuts down, `Overloaded` when it is short of memory, `TooLarge` for
-a push that does not fit a frame.
+is not known. Once it has sent a `GOAWAY` a server reads nothing more, so a
+request that arrives after it is neither taken nor answered. A server sends
+one on its own account too: `ShuttingDown` when it shuts down, when a
+connection has been idle for the idle timeout and when a frame arrives
+below the minimum rate (section 8.3), `Overloaded` when it is short of
+memory, `TooLarge` for a push that does not fit a frame.
 
-A server closes a connection without a `GOAWAY` on a bad preface, at the
-preface, idle, minimum-rate and write timeouts, and for a client too slow
-for its pushes (section 8.3). A client cannot tell these from a lost
-connection; for all of them, the outcome of every request it has not had
-an answer to is not known.
+A server closes a connection without a `GOAWAY` on a bad preface and at the
+preface timeout, when the client has not shown that it speaks the protocol;
+when output, a `GOAWAY` among it, waits for the client past the write
+timeout; for a client too slow for its pushes (section 8.3); when it is so
+short of memory that it cannot hold a `GOAWAY`; and when the stream itself
+fails. A client cannot tell these from a lost connection; for all of them,
+the outcome of every request it has not had an answer to is not known.
 
 A client that has finished ends its side of the stream between frames. The
 server then answers the requests it still holds and ends its own side. A
@@ -540,8 +562,12 @@ A short list for a client written from this document:
    what follows its detail.
 6. Send a `PING` when you have sent nothing for a while, well within the
    server's idle timeout; a missing `PONG` says the server or the path to
-   it has gone.
-7. After a `GOAWAY`, or a connection lost in any other way, take the outcome
+   it has gone. Keep to the server's `max_in_flight` and the server answers
+   it however long its requests take (section 7.2).
+7. Take any `Refused` under the id of a subscription as its end, and a
+   `Subscribed` that comes after it as the answer to the subscribe, which
+   opens nothing (section 7.3).
+8. After a `GOAWAY`, or a connection lost in any other way, take the outcome
    of every unanswered request as not known. Send again only what is safe
    to (section 7.4), and subscribe again after the last position you had;
    the rest of a record whose pushes the loss cut in two, and the signals
