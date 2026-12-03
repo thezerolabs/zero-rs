@@ -376,3 +376,79 @@ fn a_tenant_that_sends_four_blobs_of_the_largest_size_leaves_another_tenant_on_i
     drop(port);
     runtime.shutdown();
 }
+
+#[test]
+fn a_blob_over_the_largest_size_is_refused_as_too_large_before_any_bound_is_looked_at() {
+    const LARGEST: usize = 1024;
+    // Two servers: with a tenant at its part of a port's share of the blob
+    // queue, and with a tenant at its most in flight.
+    for in_flight in [None, std::num::NonZeroUsize::new(3)] {
+        let gate = Arc::new(Gate::default());
+        let runtime = Runtime::builder(Ledger)
+            .memory()
+            .blobs(Gated {
+                inner: Box::new(zr_blob::MemBlobStore::new()),
+                gate: gate.clone(),
+            })
+            .configure(|cfg| {
+                cfg.blob_workers = 1;
+                cfg.blob_queue = 64;
+                cfg.max_blob = LARGEST as u64;
+                cfg.tenant_in_flight = in_flight;
+            })
+            .start()
+            .unwrap();
+        let mut port = runtime.edge(|| {}).unwrap();
+        let _open = OpenAtEnd(gate.clone());
+        let mut next = 0;
+        hold_worker(&mut port, &gate, &mut next);
+        let why = match in_flight {
+            // One port has (64 - 64 / 8) / 2 = 28 places of the blob queue,
+            // and a tenant alone 14.
+            None => {
+                assert_eq!(flood(&mut port, b"a", &mut next), 14);
+                "with the tenant at its part of the port's share"
+            }
+            Some(_) => {
+                let detail = "the tenant has 3 requests waiting on this edge, the most one edge takes for one tenant";
+                assert_eq!(flood_until(&mut port, b"a", &mut next, detail), 3);
+                "with the tenant at its most in flight"
+            }
+        };
+        next += 1;
+        let refusal = port
+            .store_blob_for(
+                1,
+                next,
+                Bytes::from_static(b"a"),
+                Bytes::from(vec![7; LARGEST + 1]),
+            )
+            .unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.retry_after_ms),
+            (RefusalCode::TooLarge, 0),
+            "a blob to store, {why}: {refusal:?}"
+        );
+        next += 1;
+        let too_long = BlobRef {
+            hash: [7; 32],
+            len: LARGEST as u64 + 1,
+        };
+        let refusal = port
+            .load_blob_for(1, next, Bytes::from_static(b"a"), too_long)
+            .unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.retry_after_ms),
+            (RefusalCode::TooLarge, 0),
+            "a blob to load, {why}: {refusal:?}"
+        );
+        assert_eq!(
+            (port.share_refused(), port.tenant_refused()),
+            (0, 1),
+            "{why}"
+        );
+        gate.open();
+        drop(port);
+        runtime.shutdown();
+    }
+}
