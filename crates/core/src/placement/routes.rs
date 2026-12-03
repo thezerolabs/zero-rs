@@ -192,9 +192,11 @@ impl Routes {
     /// named (`own` if `from` is a member and named its own). Returns the
     /// node to try next, if the entry names a leader other than `from`.
     ///
-    /// A route that named `from`, refused by it as no member, has failed. A
-    /// route whose leader refused is left with no leader: `from` does not
-    /// lead at that rank.
+    /// A route that names `from`, refused by it as no member, has failed:
+    /// before the entry is learned, and after, if the entry is the same
+    /// wrong one, so that the next own answer replaces it. A route whose
+    /// leader refused is left with no leader: `from` does not lead at that
+    /// rank.
     pub fn refused(
         &mut self,
         p: u32,
@@ -206,29 +208,38 @@ impl Routes {
             return None;
         }
         let known = self.known.entry(p).or_default();
-        if let Some(r) = &mut known.route
-            && !own
-            && r.names(from)
-        {
-            r.failed = true;
-        }
         known.last_failed = Some(from);
+        Self::refused_by(&mut known.route, from, own);
         if let Some(e) = entry {
             self.learn(e, own);
-        }
-        if let Some(r) = self.known.get_mut(&p).and_then(|k| k.route.as_mut())
-            && r.leader == Some(from)
-        {
-            r.leader = None;
+            let known = self.known.entry(p).or_default();
+            Self::refused_by(&mut known.route, from, own);
         }
         entry.and_then(Entry::leader).filter(|&l| l != from)
     }
 
+    /// Marks what a refusal by `from` shows of `route`: failed if `from`
+    /// refused as no member and the route names it; no leader if it named
+    /// `from` as leader.
+    fn refused_by(route: &mut Option<Route>, from: NodeId, own: bool) {
+        if let Some(r) = route {
+            if !own && r.names(from) {
+                r.failed = true;
+            }
+            if r.leader == Some(from) {
+                r.leader = None;
+            }
+        }
+    }
+
     /// Takes a failure to reach a node for `p`: `node` if the request went to
-    /// one the route names, none if it went to a seed or an answered address.
+    /// one the route names, none if it went to the address that last
+    /// answered or to a seed. With none, the last answered address is
+    /// forgotten if there is one, as [`Routes::target`] tries it before the
+    /// seeds; else the next seed is taken.
     pub fn failed(&mut self, p: u32, node: Option<NodeId>) {
         let Some(node) = node else {
-            if !self.seeds.is_empty() {
+            if self.answered.take().is_none() && !self.seeds.is_empty() {
                 self.seed = (self.seed + 1) % self.seeds.len();
             }
             return;

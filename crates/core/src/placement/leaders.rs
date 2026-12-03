@@ -308,7 +308,12 @@ impl Leaders {
         self.steps
     }
 
-    /// The searches for an augmenting path or a node above the floor.
+    /// The searches for an augmenting path or a node above the floor: at
+    /// most `3 P' + k`, as passes 1 to 3 run at most twice and search at
+    /// most once for each partition each time, and the floor pass searches
+    /// once for each raise, at most `P'` in all, and once for each node it
+    /// leaves short. With the steps' bound, the worst case is
+    /// `(3 P' + k + 3) L` links.
     pub fn searches(&self) -> u64 {
         self.searches
     }
