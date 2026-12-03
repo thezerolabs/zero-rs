@@ -3551,6 +3551,69 @@ mod tests {
         assert!(found.batches.iter().all(|b| b.intact));
     }
 
+    #[test]
+    fn a_start_whose_writes_at_an_open_end_failed_leaves_the_next_start_the_same_open_batch() {
+        // The frame of 2 and the mark that covers it: the log's end is open,
+        // and a start keeps 2 as a batch without a header.
+        let open = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 2, b"open");
+            assert_eq!(place(&store, 2), (1, 5, 1));
+            drop(store);
+            for unit in [5, 6] {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            (disk, frames)
+        };
+        // A write of that start fails, then the machine stops. Its answer
+        // does not matter: the next start must find the same log, whatever
+        // part of the first one's work reached the disk.
+        let (disk, mut frames) = open(34);
+        disk.fail_next_writes_in(LOG, 1);
+        drop(SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(12)));
+        disk.fail_next_writes_in(LOG, 0);
+        disk.crash();
+        let (mut store, found, _) = boot_n(&disk, 12);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, false, false)],
+            "the start dropped the open batch an earlier start kept"
+        );
+        let op = DiskOp::Replace {
+            first: 2,
+            frame: frames[1].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        extend(&mut store, &mut frames, 1, b"closed");
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+        // The machine stops right after each step that start issues, before
+        // the step is durable.
+        for stop in 1.. {
+            let (disk, frames) = open(35);
+            let first = SegmentStore::start(disk.dir(LOG), disk.dir(META), shape(12), Some(stop));
+            if first.unwrap().is_some() {
+                break;
+            }
+            disk.crash();
+            let (mut store, found, _) = boot_n(&disk, 12);
+            assert_eq!(
+                found_as(&found),
+                vec![(1, true, true), (2, false, false)],
+                "stop {stop}: the start dropped the open batch an earlier start kept"
+            );
+            let op = DiskOp::Replace {
+                first: 2,
+                frame: frames[1].clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done, "stop {stop}");
+        }
+    }
+
     }
 
     #[test]
