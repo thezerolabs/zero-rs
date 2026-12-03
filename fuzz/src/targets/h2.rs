@@ -40,6 +40,13 @@ const BOUNDS: Bounds = Bounds {
     },
 };
 
+/// The nanoseconds a run allows itself for each drive of the carrier,
+/// beyond the time limit for its input's length ([`Edge::allow_time_per_drive`]):
+/// ten times the 5 us a drive measured on the input whose drives make its
+/// time, 2.41 s for 481,179 drives, a block of 25,271 bytes of input sent
+/// through a window of one byte.
+const TIME_PER_DRIVE: u64 = 50_000;
+
 /// What a client sends first.
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -351,6 +358,7 @@ fn connection(input: &mut Input<'_>, mut units: u64) -> u64 {
     let (handler, tally) = web::handler(small);
     let carrier = H2Carrier::new(handler, config);
     let mut edge = Edge::new("h2", Box::new(carrier), &setup, false, BOUNDS, units);
+    edge.allow_time_per_drive(TIME_PER_DRIVE);
     edge.start();
     let s = StreamId::SINGLE;
     if !input.bool() {
@@ -679,8 +687,32 @@ fn long_send() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{connection, long_send, run};
+    use super::{TIME_PER_DRIVE, connection, long_send, run};
     use crate::input::Input;
+    use crate::work;
+
+    /// Through a window of one byte each byte the server reads takes a
+    /// drive, so that the time of such a run follows its drives, not the
+    /// length of its input: the run allows itself time for each drive, and
+    /// a block of about 10,000 bytes read a byte at a time takes at least
+    /// as many.
+    #[test]
+    fn a_block_sent_through_a_window_of_one_byte_is_allowed_time_for_each_drive() {
+        let data = long_send();
+        let allowed = work::allowed(&data, run);
+        assert_eq!(
+            allowed % TIME_PER_DRIVE,
+            0,
+            "the run allows itself time for whole drives"
+        );
+        let drives = allowed / TIME_PER_DRIVE;
+        assert!(
+            drives >= 10_000,
+            "{} bytes of input sent a block of about 10,000 bytes through a window of one byte, \
+             and the run allowed itself time for {drives} drives",
+            data.len()
+        );
+    }
 
     /// The shape of the two slow inputs of a run of a million: a block of
     /// frames sent at once through a window of one byte. The client moved

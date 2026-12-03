@@ -722,6 +722,9 @@ pub struct Edge {
     tally: Option<Tally>,
     /// What the carrier keeps of the budget once its connection has closed.
     kept: Option<Box<dyn FnOnce() -> usize>>,
+    /// The nanoseconds the run allows itself for each drive
+    /// ([`Edge::allow_time_per_drive`]).
+    time_per_drive: u64,
 }
 
 impl Edge {
@@ -775,7 +778,22 @@ impl Edge {
             peak: 0,
             tally: None,
             kept: None,
+            time_per_drive: 0,
         }
+    }
+
+    /// Allows the run `nanos` for each time the carrier is driven, beyond
+    /// its target's time limit for the length of its input
+    /// ([`crate::work::allow`]), counted when the connection ends.
+    ///
+    /// Through a window of one byte each byte the server reads or writes
+    /// takes a drive, so a few bytes of input that ask for a long block, or
+    /// for many answers, make the time follow the drives and not the input.
+    /// The drives themselves are held to the input by the bounds: those
+    /// that move no byte by [`Bounds::drives`], and the bytes the server
+    /// sends by [`Bounds::sent`], each checked as it happens.
+    pub fn allow_time_per_drive(&mut self, nanos: u64) {
+        self.time_per_drive = nanos;
     }
 
     /// Holds the counts of subscriptions to each other from here on, each
@@ -1202,6 +1220,7 @@ impl Edge {
             "{}: bytes of the budget are held after the connection was dropped",
             self.name
         );
+        crate::work::allow(self.time_per_drive.saturating_mul(self.drives));
         note(self.name, self.peak as u64, self.units);
         let idle = self.drives.saturating_sub(self.sent + self.taken_in);
         note("idle drives", idle, self.units);
