@@ -3603,6 +3603,146 @@ mod tests {
         }
     }
 
+    /// Checks that the slots of the queue counted at `at` add up: no slot
+    /// is free twice, no two tenants share a slot, each tenant's slot holds
+    /// its name, and each slot counts as many marks as the queue keeps under
+    /// it, and as many bytes in the blob queue, so that no count has
+    /// wrapped; a slot with marks is its tenant's.
+    fn the_slots_add_up(places: &Places, at: usize) {
+        let slots = &places.slots[at];
+        let mut free = slots.free.clone();
+        free.sort_unstable();
+        free.dedup();
+        assert_eq!(free.len(), slots.free.len(), "a slot is free twice");
+        let by_tenant = &places.in_queue_by_tenant[at];
+        let mut held: Vec<u32> = by_tenant.values().copied().collect();
+        held.sort_unstable();
+        held.dedup();
+        assert_eq!(held.len(), by_tenant.len(), "two tenants share a slot");
+        for (tenant, &slot) in by_tenant {
+            assert_eq!(slots.counted[slot as usize].tenant, *tenant);
+        }
+        let marks = &places.in_queue[at];
+        let blobs = places
+            .blob_queue
+            .is_some_and(|(blobs, _)| blobs as usize == at);
+        for (slot, counted) in slots.counted.iter().enumerate().skip(1) {
+            let kept = marks.marks.iter().filter(|mark| mark.slot as usize == slot);
+            assert_eq!(counted.in_queue, kept.count(), "slot {slot}'s count");
+            if counted.in_queue > 0 {
+                assert_eq!(
+                    by_tenant.get(counted.tenant.as_slice()),
+                    Some(&(slot as u32)),
+                    "slot {slot} has marks and is not its tenant's"
+                );
+            }
+            if blobs {
+                let bytes = places.blob_bytes.marks.iter();
+                let bytes = bytes.filter(|(of, _)| *of as usize == slot).map(|(_, b)| b);
+                assert_eq!(places.blob_bytes.of(Some(slot as u32)), bytes.sum());
+            }
+        }
+        let named = marks.marks.iter().filter(|mark| mark.slot != NO_TENANT);
+        assert_eq!(marks.named, named.count());
+    }
+
+    /// A count from the base of the marks that does not fit in 32 bits:
+    /// the oldest mark is at 1, and the next is 2^32 + 1 after it.
+    #[cfg(target_pointer_width = "64")]
+    const FAR: usize = 1 + (1 << 32) + 1;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_mark_that_moves_the_base_keeps_its_tenants_slot_which_is_given_up_once() {
+        let t = SmallBytes::from("t");
+        let mut places = Places::new(1, 16, 1, Some(8), None);
+        let slot = places.admit(0, &t, 1, 1, || 0).unwrap();
+        places.queued_in(0, 1, slot);
+        // Queuing the next moves the base past the first, which goes; the
+        // tenant keeps its slot for the mark being counted.
+        assert_eq!(places.admit(0, &t, 1, 1, || 0).unwrap(), slot);
+        places.queued_in(0, FAR, slot);
+        the_slots_add_up(&places, 0);
+        assert_eq!(places.in_queue_of(0, &t), 1);
+        assert!(!places.slots[0].free.contains(&slot));
+        // Once it goes too, the slot is given up, once.
+        places.let_go(0, FAR);
+        the_slots_add_up(&places, 0);
+        assert_eq!(places.in_queue_of(0, &t), 0);
+        assert_eq!(places.slots[0].free, [slot]);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn letting_go_after_a_mark_that_moved_the_base_takes_no_count_below_none() {
+        let (t, u) = (SmallBytes::from("t"), SmallBytes::from("u"));
+        let mut places = Places::new(1, 16, 1, Some(8), None);
+        let slot = places.admit(0, &t, 1, 1, || 0).unwrap();
+        places.queued_in(0, 1, slot);
+        let slot = places.admit(0, &t, 1, 1, || 0).unwrap();
+        places.queued_in(0, FAR, slot);
+        // Another tenant's request, then all of them taken.
+        let other = places.admit(0, &u, 1, 1, || 0).unwrap();
+        places.queued_in(0, FAR + 1, other);
+        places.let_go(0, FAR + 1);
+        let counts = places.slots[0]
+            .counted
+            .iter()
+            .map(|counted| counted.in_queue);
+        assert!(counts.into_iter().all(|count| count == 0));
+        the_slots_add_up(&places, 0);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_tenant_after_a_mark_that_moved_the_base_counts_under_a_slot_of_its_own() {
+        let (t, u) = (SmallBytes::from("t"), SmallBytes::from("u"));
+        let mut places = Places::new(1, 16, 1, Some(8), None);
+        let slot = places.admit(0, &t, 1, 1, || 0).unwrap();
+        places.queued_in(0, 1, slot);
+        let slot = places.admit(0, &t, 1, 1, || 0).unwrap();
+        places.queued_in(0, FAR, slot);
+        let other = places.admit(0, &u, 1, 1, || 0).unwrap();
+        assert_ne!(other, slot, "two tenants share a count");
+        places.queued_in(0, FAR + 1, other);
+        the_slots_add_up(&places, 0);
+        assert_eq!(
+            (places.in_queue_of(0, &t), places.in_queue_of(0, &u)),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_blob_job_that_moves_the_base_keeps_its_tenants_slot_and_bytes() {
+        let (t, u) = (SmallBytes::from("t"), SmallBytes::from("u"));
+        let mut places = Places::new(1, 16, 1, None, None).with_blob_queue(Some((64, 4_096)));
+        let blob = places.admit_blob(&t, 100, 1, 1, || 0).unwrap().unwrap();
+        places.blob_queued(blob, 1);
+        let again = places.admit_blob(&t, 100, 1, 1, || 0).unwrap().unwrap();
+        assert_eq!(again.slot, blob.slot);
+        places.blob_queued(again, FAR);
+        the_slots_add_up(&places, 1);
+        assert_eq!(places.blob_bytes.of(Some(blob.slot)), 100);
+        // Another tenant's job counts under a slot of its own, with its own
+        // bytes.
+        let other = places.admit_blob(&u, 10, 1, 1, || 0).unwrap().unwrap();
+        assert_ne!(other.slot, blob.slot, "two tenants share a count");
+        places.blob_queued(other, FAR + 1);
+        the_slots_add_up(&places, 1);
+        assert_eq!(places.blob_bytes.of(Some(other.slot)), 10);
+        // Once the workers have taken them all, nothing is counted, and no
+        // count went below none.
+        places.let_go(1, FAR + 1);
+        the_slots_add_up(&places, 1);
+        assert_eq!(places.blob_bytes.total, 0);
+        let counts = places.slots[1]
+            .counted
+            .iter()
+            .map(|counted| counted.in_queue);
+        assert!(counts.into_iter().all(|count| count == 0));
+    }
+
     #[test]
     #[should_panic(expected = "a queue of more than 2^30 places")]
     fn a_queue_of_more_places_than_marks_can_count_is_refused() {
