@@ -1521,7 +1521,8 @@ fn answer_sample(script: &mut Script) {
 /// with damage done; the request of the tests as early data and with no
 /// content type; the session for a caller, refused, and shared; the event
 /// source asked for with nothing it must say, and resumed for the two
-/// accounts from an id; an upload and a download.
+/// accounts from an id; an upload and a download; and sixteen calls
+/// rejected with answers nested 65,535 deep, a few bytes of input each.
 pub fn seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     let compact = squeezed(SAMPLE);
@@ -1672,6 +1673,9 @@ pub fn seeds() -> Vec<Vec<u8>> {
         upload_seed(),
         download_seed(),
     ]);
+
+    // Sixteen rejections nested as deep as a few bytes can ask for.
+    seeds.push(deep_rejections(u16::MAX));
     seeds
 }
 
@@ -1702,6 +1706,24 @@ fn session_seed(answer: u8) -> Vec<u8> {
         1 => script.byte(6).byte(2).piece(b"who are you?").u32(0),
         _ => script.byte(6).byte(9).piece(b"").u32(0),
     };
+    script.build()
+}
+
+/// Sixteen calls, each rejected with `{"deep":` and objects nested `depth`
+/// deep and left open, which the binding writes back whole as the error's
+/// description: a few bytes of input for each rejection of up to 320 KiB.
+fn deep_rejections(depth: u16) -> Vec<u8> {
+    let mut script = Script::new();
+    // The server's limits; a POST of JSON; a Request object using one
+    // capability, with sixteen calls of `Email/set` for the account `A1`.
+    script.byte(0).byte(0).byte(3).byte(0x02).byte(0).byte(16);
+    for _ in 0..16 {
+        script.byte(8).byte(0).byte(0).byte(0);
+    }
+    // Each call rejected, with a body of objects nested `depth` deep.
+    for _ in 0..16 {
+        script.byte(5).byte(0x75).u16(depth);
+    }
     script.build()
 }
 
@@ -1768,9 +1790,10 @@ mod tests {
     //! Each seed made for one case runs clean.
 
     use super::{
-        download_seed, event_source_seed, run, sample_seed, session_seed,
+        deep_rejections, download_seed, event_source_seed, run, sample_seed, session_seed,
         unreadable_event_source_seed, upload_seed,
     };
+    use crate::work;
 
     #[test]
     fn a_request_sent_as_early_data_is_answered_425() {
@@ -1825,5 +1848,24 @@ mod tests {
     #[test]
     fn a_download_loads_the_blob_its_url_names() {
         run(&download_seed());
+    }
+
+    /// Rejections built large from a few bytes each, the shape of an input
+    /// a run of a million found: 383 bytes whose answers came to 3,576,523
+    /// bytes, written back escaped into a response of 5,007,997, took 607 ms
+    /// on each run against a limit of 590 ms for 383 bytes. The time grows
+    /// with what was built and written back, so the run allows itself time
+    /// for that, at least a nanosecond for each byte.
+    #[test]
+    fn answers_built_large_from_a_few_bytes_are_allowed_time_for_what_was_built() {
+        let depth = 8_192;
+        let data = deep_rejections(depth);
+        let built = 16 * (br#"{"deep":"#.len() + 5 * usize::from(depth) + 2);
+        let allowed = work::allowed(&data, run);
+        assert!(
+            allowed >= built as u64,
+            "{} bytes of input built {built} bytes of answers, and the run allowed itself {allowed} ns",
+            data.len()
+        );
     }
 }

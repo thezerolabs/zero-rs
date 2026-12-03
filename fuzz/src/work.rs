@@ -6,14 +6,17 @@
 //! as the rounds a connection takes to come to rest and the bytes it sends.
 //! Work that neither allocates nor moves bytes, such as a scan over bytes
 //! already held, shows only as time, so each input is also held to a time
-//! limit that grows with its length ([`timed`]). The server the targets run
-//! on is shared, and a slow moment of the machine must not look like a slow
-//! input: the wall clock only picks out the inputs to look at again, and an
-//! input fails only if it is over its limit on the thread's own CPU clock,
-//! each of the times it is run again. libFuzzer's `-timeout`, more than
-//! three times the limit of the longest input, so more than the three runs
-//! of an input that fails, is left to catch an input that never returns.
+//! limit that grows with its length ([`timed`]), and, where a target builds
+//! much from a few bytes, with what it built ([`allow`]). The server the
+//! targets run on is shared, and a slow moment of the machine must not look
+//! like a slow input: the wall clock only picks out the inputs to look at
+//! again, and an input fails only if it is over its limit on the thread's
+//! own CPU clock, each of the times it is run again. libFuzzer's
+//! `-timeout`, more than three times the limit of the longest input, so
+//! more than the three runs of an input that fails, is left to catch an
+//! input that never returns.
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use zr_base::alloc::Counting;
@@ -72,8 +75,44 @@ pub fn stats_wanted() -> bool {
 /// again on the thread's CPU clock before it fails.
 const AGAIN: usize = 2;
 
+thread_local! {
+    /// The nanoseconds the run under way has allowed itself beyond its
+    /// target's time limit ([`allow`]).
+    static ALLOWED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Allows the run under way `nanos` more than its target's time limit
+/// gives for the length of its input ([`timed`]).
+///
+/// A target that builds much from a few bytes calls this with a bound of
+/// its own on the time of what it built: three bytes of input can ask for
+/// an answer nested 65,535 deep, which the code under test reads and may
+/// write back, and that work grows with what was built, not with the
+/// input. The rest of the run is still held to the limit for the input's
+/// length.
+pub fn allow(nanos: u64) {
+    ALLOWED.with(|allowed| allowed.set(allowed.get().saturating_add(nanos)));
+}
+
+/// The nanoseconds a run of `run` on `data` allows itself beyond its
+/// target's time limit ([`allow`]).
+pub fn allowed(data: &[u8], run: impl Fn(&[u8])) -> u64 {
+    once(data, &run).1
+}
+
+/// Runs `run` on `data` once: the nanoseconds it took on the wall clock,
+/// and the nanoseconds it allowed itself ([`allow`]).
+fn once(data: &[u8], run: &impl Fn(&[u8])) -> (u64, u64) {
+    ALLOWED.with(|allowed| allowed.set(0));
+    let start = Instant::now();
+    run(data);
+    let wall = nanos_since(start);
+    (wall, ALLOWED.with(Cell::get))
+}
+
 /// Runs `run` on `data`, and fails the input if it takes longer than
-/// `limit` gives for its length, in nanoseconds.
+/// `limit` gives for its length, in nanoseconds, and what the run allowed
+/// itself for what it built ([`allow`]).
 ///
 /// One run is timed on the wall clock, which costs next to nothing. Only an
 /// input over its limit there is run again, [`AGAIN`] times, on the
@@ -84,22 +123,27 @@ const AGAIN: usize = 2;
 /// times and the least of the three is noted, in microseconds.
 pub fn timed(what: &str, limit: Linear, data: &[u8], run: impl Fn(&[u8])) {
     let units = data.len() as u64;
-    let start = Instant::now();
-    run(data);
-    let wall = nanos_since(start);
+    let (wall, allowed) = once(data, &run);
     if stats_wanted() {
-        let least = (0..2).fold(wall, |least, _| {
-            let start = Instant::now();
-            run(data);
-            least.min(nanos_since(start))
-        });
+        let least = (0..2).fold(wall, |least, _| least.min(once(data, &run).0));
         note("time in microseconds", least / 1_000, units);
+        if allowed > 0 {
+            note(
+                "time allowed for what was built, in microseconds",
+                allowed / 1_000,
+                units,
+            );
+        }
     }
-    if let Err(least) = judge(limit, units, wall, || cpu_time(|| run(data))) {
+    let held = Linear {
+        base: limit.base.saturating_add(allowed),
+        ..limit
+    };
+    if let Err(least) = judge(held, units, wall, || cpu_time(|| run(data))) {
         panic!(
             "{what}: an input of {units} bytes took {least} ns on each run, over its time limit \
-             of {} ns ({} + {} for each byte)",
-            limit.at(units),
+             of {} ns ({} + {} for each byte, and {allowed} for what the run built)",
+            held.at(units),
             limit.base,
             limit.per_unit
         );
@@ -210,6 +254,26 @@ mod tests {
         let mut times = [9_000, 4_000].into_iter();
         let judged = judge(LIMIT, 100, 2_001, || times.next().unwrap());
         assert_eq!(judged, Err(4_000), "the least of the runs again is given");
+    }
+
+    /// What a run allows itself is added up over the run, and a run allows
+    /// itself nothing of what the run before it did.
+    #[test]
+    fn a_run_allows_itself_what_it_says_and_no_more() {
+        let run = |data: &[u8]| {
+            for &b in data {
+                allow(u64::from(b));
+            }
+        };
+        assert_eq!(allowed(&[5, 7], run), 12);
+        assert_eq!(allowed(&[], run), 0);
+        assert_eq!(allowed(&[1], |_| allow(u64::MAX)), u64::MAX);
+        let twice = |_: &[u8]| {
+            allow(u64::MAX);
+            allow(1);
+        };
+        assert_eq!(allowed(&[1], twice), u64::MAX);
+        assert_eq!(allowed(&[9], run), 9);
     }
 
     #[test]
