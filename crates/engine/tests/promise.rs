@@ -16,7 +16,8 @@ use zr_cluster::{
     replicated,
 };
 use zr_core::{
-    Hooks, Log, LogError, LogReader, Lsn, Position, Promise, Records, RefusalCode, Release,
+    Hooks, IdemKey, Log, LogError, LogReader, Lsn, Position, Promise, Records, Refusal,
+    RefusalCode, Release,
 };
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query};
@@ -720,4 +721,251 @@ fn replay_reads_only_to_the_durable_point() {
     assert!(result.is_ok(), "{result:?}");
     let lsns: Vec<Lsn> = seen.iter().map(|(lsn, _)| *lsn).collect();
     assert_eq!(lsns, vec![first, Lsn(first.0 + 1), second]);
+}
+
+// ---- answers at the memory point
+
+fn replicated(through: u64) -> Release {
+    Release {
+        promise: Promise::Replicated,
+        durable_through: Lsn(through),
+    }
+}
+
+fn answer(lsn: u64, balance: u64) -> Out {
+    Outcome::Answer {
+        position: pos(lsn),
+        answer: Answer(balance),
+    }
+}
+
+#[test]
+fn a_replicated_answer_is_released_at_the_memory_point_and_says_replicated() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    let a = Caller::key(b"a");
+    e.command_with(1, &a, None, Command::Deposit(5), Promise::Replicated);
+    assert!(
+        released(&mut e).is_empty(),
+        "nothing is released before its append completes"
+    );
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(1), Lsn::ZERO));
+    assert_eq!(released(&mut e), vec![(1, accepted(1, 5), replicated(0))]);
+
+    // A read at the memory point, and a subscription made there, are
+    // answered there too, and so is what is pushed to it.
+    e.query_with(2, &a, None, &Query::Balance, Promise::Replicated);
+    e.subscribe_with(3, b"a", Promise::Replicated);
+    assert_eq!(
+        released(&mut e),
+        vec![
+            (2, answer(1, 5), replicated(0)),
+            (3, Outcome::Subscribed { position: pos(1) }, replicated(0)),
+        ]
+    );
+    e.command_with(4, &a, None, Command::Deposit(7), Promise::Replicated);
+    run(&mut e);
+    let out = released(&mut e);
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(out[0], (4, accepted(2, 12), replicated(0)));
+    assert!(
+        matches!(&out[1], (3, Outcome::Push { position, .. }, r) if *position == pos(2) && *r == replicated(0)),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn an_answer_released_by_the_durable_point_first_says_durable() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    let a = Caller::key(b"a");
+    log.hold(true);
+    e.command_with(1, &a, None, Command::Deposit(5), Promise::Replicated);
+    run(&mut e);
+    assert_eq!(log.appends(), 1);
+    assert_eq!(e.settled(), Lsn::ZERO, "the append has not completed");
+    assert!(released(&mut e).is_empty());
+
+    // The durable point passes the completion the engine has not collected.
+    log.make_durable(1);
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn::ZERO, Lsn(1)));
+    assert_eq!(released(&mut e), vec![(1, accepted(1, 5), durable(1))]);
+    log.hold(false);
+    run(&mut e);
+    assert_eq!(e.settled(), Lsn(1));
+    assert!(e.is_idle());
+
+    // Both points reached in the same advance.
+    e.command_with(2, &a, None, Command::Deposit(7), Promise::Replicated);
+    assert!(e.tick(), "the append begins");
+    log.make_durable(2);
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(2), Lsn(2)));
+    assert_eq!(released(&mut e), vec![(2, accepted(2, 12), durable(2))]);
+}
+
+#[test]
+fn a_repeat_is_answered_under_its_own_promise() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    let a = Caller::key(b"a");
+    let idem = Some(IdemKey(7));
+    let repeat = || Outcome::Accepted {
+        position: pos(1),
+        reply: Balance(5),
+        duplicate: true,
+    };
+    e.command(1, &a, idem, Command::Deposit(5));
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(1), Lsn::ZERO));
+    assert!(released(&mut e).is_empty());
+
+    // The first command's record is held in memory: a repeat that asks for
+    // no more is answered at once, and one that asks for durable waits.
+    e.command_with(2, &a, idem, Command::Deposit(5), Promise::Replicated);
+    e.command_with(3, &a, idem, Command::Deposit(5), Promise::Durable);
+    assert_eq!(released(&mut e), vec![(2, repeat(), replicated(0))]);
+
+    log.make_durable(1);
+    run(&mut e);
+    assert_eq!(
+        released(&mut e),
+        vec![(1, accepted(1, 5), durable(1)), (3, repeat(), durable(1))]
+    );
+
+    // Once the record is durable, a repeat is durable whatever it asked.
+    e.command_with(4, &a, idem, Command::Deposit(5), Promise::Replicated);
+    e.command(5, &a, idem, Command::Deposit(5));
+    assert_eq!(
+        released(&mut e),
+        vec![(4, repeat(), durable(1)), (5, repeat(), durable(1))]
+    );
+    assert_eq!(e.assigned(), Lsn(1), "no repeat wrote a record");
+}
+
+#[test]
+fn with_the_mode_off_a_request_for_replicated_is_answered_durably() {
+    // A log of one point: its appends complete once they are durable.
+    let mem = MemLog::new();
+    let mut e: E = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(mem.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    let a = Caller::key(b"a");
+    e.subscribe_with(1, b"a", Promise::Replicated);
+    e.command_with(
+        2,
+        &a,
+        Some(IdemKey(3)),
+        Command::Deposit(5),
+        Promise::Replicated,
+    );
+    e.query_with(3, &a, None, &Query::Balance, Promise::Replicated);
+    e.subscribe_after_with(4, b"a", Lsn::ZERO, Promise::Replicated);
+    run(&mut e);
+    e.command_with(
+        5,
+        &a,
+        Some(IdemKey(3)),
+        Command::Deposit(5),
+        Promise::Replicated,
+    );
+    let out = released(&mut e);
+    let tokens: Vec<u64> = out.iter().map(|o| o.0).collect();
+    assert_eq!(tokens, vec![5, 1, 2, 1, 3, 4], "{out:?}");
+    for (token, _, release) in &out {
+        assert_eq!(*release, durable(1), "{token}");
+    }
+}
+
+#[test]
+fn at_a_stop_a_replicated_answer_the_memory_point_covered_is_released_as_replicated() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    e.command_with(
+        1,
+        &Caller::key(b"a"),
+        None,
+        Command::Deposit(5),
+        Promise::Durable,
+    );
+    e.command_with(
+        2,
+        &Caller::key(b"b"),
+        None,
+        Command::Deposit(7),
+        Promise::Replicated,
+    );
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(2), Lsn::ZERO));
+
+    // One more, whose append has not completed when the engine steps down.
+    log.hold(true);
+    e.command_with(
+        3,
+        &Caller::key(b"c"),
+        None,
+        Command::Deposit(9),
+        Promise::Replicated,
+    );
+    assert!(e.tick());
+    assert_eq!(log.appends(), 2);
+    e.step_down(Some(1));
+
+    let out = released(&mut e);
+    let tokens: Vec<u64> = out.iter().map(|o| o.0).collect();
+    assert_eq!(tokens, vec![1, 2, 3], "{out:?}");
+    assert!(refused(&out[0].1, RefusalCode::NotLeader), "{out:?}");
+    assert_eq!(out[0].2, durable(0));
+    assert_eq!(out[1].1, accepted(2, 7));
+    assert_eq!(out[1].2, replicated(0), "held in memory, it says so");
+    assert!(refused(&out[2].1, RefusalCode::NotLeader), "{out:?}");
+    assert_eq!(out[2].2, durable(0));
+}
+
+#[test]
+fn end_subscriptions_holds_each_notice_at_its_subscriptions_point() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    e.subscribe_with(1, b"a", Promise::Durable);
+    e.subscribe_with(2, b"a", Promise::Replicated);
+    assert_eq!(released(&mut e).len(), 2);
+    e.command_with(
+        3,
+        &Caller::key(b"b"),
+        None,
+        Command::Deposit(5),
+        Promise::Replicated,
+    );
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(1), Lsn::ZERO));
+
+    e.end_subscriptions(Refusal::new(RefusalCode::Stopped, "the partition moves"));
+    let out = released(&mut e);
+    let tokens: Vec<u64> = out.iter().map(|o| o.0).collect();
+    assert_eq!(
+        tokens,
+        vec![3, 2],
+        "the notice of the subscription made at the memory point is released there: {out:?}"
+    );
+    assert!(
+        matches!(&out[1], (2, Outcome::Ended { refusal, .. }, r) if refusal.code == RefusalCode::Stopped && *r == replicated(0)),
+        "{out:?}"
+    );
+
+    log.make_durable(1);
+    run(&mut e);
+    let out = released(&mut e);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(
+        matches!(&out[0], (1, Outcome::Ended { .. }, r) if *r == durable(1)),
+        "{out:?}"
+    );
+    assert!(e.is_idle());
 }
