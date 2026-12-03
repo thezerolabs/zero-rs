@@ -4,11 +4,12 @@
 //! it follows (D316). A batch whose header its disk destroyed shows nothing:
 //! it may be the very batch the replica acknowledged, and that batch may be
 //! committed. So it stays on disk until the batch of the log followed has
-//! been written over it, and until then the replica offers no log in a view
-//! change. A log that ended before the batch, offered at the log view the
-//! batch was acknowledged in, could be chosen with the vote of a replica
-//! that never held the batch, and the position would be committed a second
-//! time, with another batch.
+//! been written over it, and until then the replica offers no whole log in
+//! a view change: the log it offers says it is not whole, and is never the
+//! one chosen. A whole log that ended before the batch, offered at the log
+//! view the batch was acknowledged in, could be chosen with the vote of a
+//! replica that never held the batch, and the position would be committed a
+//! second time, with another batch.
 //!
 //! The batch written over it counts for nothing until the store has
 //! answered: it is not held, not acknowledged, not served to a peer and not
@@ -100,14 +101,17 @@ fn asks_for(g: &mut Group, i: usize, first: u64) -> bool {
     false
 }
 
-/// The head of every log replica `i` offered in a view change, of the
-/// messages kept.
+/// The head of every log replica `i` offered as whole in a view change, of
+/// the messages kept. A log offered as not whole is never chosen, and its
+/// head is only where it ends at least.
 fn offered(g: &Group, i: usize) -> Vec<u64> {
     g.sent
         .iter()
         .filter(|(from, ..)| *from as usize == i)
         .filter_map(|(_, _, m, _)| match m.body {
-            Body::DoViewChange { head, .. } => Some(head),
+            Body::DoViewChange {
+                head, whole: true, ..
+            } => Some(head),
             _ => None,
         })
         .collect()
