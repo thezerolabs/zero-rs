@@ -1322,6 +1322,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero-rs-state"
+version = "0.2.0"
+dependencies = [
+ "loom",
+ "zero-rs-base",
+ "zero-rs-core",
+ "zero-rs-io",
+]
+
+[[package]]
 name = "zero-rs-store"
 version = "0.2.0"
 dependencies = [
