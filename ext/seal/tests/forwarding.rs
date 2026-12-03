@@ -32,24 +32,11 @@ fn deposit(amount: u64, note: &[u8]) -> Fact {
 }
 
 fn decide_ctx<'a>(principal: &'a [u8], tenant: &'a [u8]) -> DecideCtx<'a> {
-    DecideCtx {
-        now: Timestamp(5),
-        partition: 2,
-        lsn: Lsn(9),
-        key: b"account-1",
-        principal,
-        tenant,
-    }
+    DecideCtx::new(Timestamp(5), 2, Lsn(9), b"account-1", principal, tenant)
 }
 
 fn query_ctx(lsn: u64) -> QueryCtx<'static> {
-    QueryCtx {
-        partition: 2,
-        lsn: Lsn(lsn),
-        key: b"account-1",
-        principal: b"alice",
-        tenant: b"acme",
-    }
+    QueryCtx::new(2, Lsn(lsn), b"account-1", b"alice", b"acme")
 }
 
 #[test]
@@ -127,13 +114,7 @@ fn apply_is_forwarded_with_its_timers() {
     let mut state = app.init(2);
     let mut timers = Timers::default();
 
-    let mut ctx = ApplyCtx {
-        lsn: Lsn(4),
-        at: Timestamp(77),
-        key: b"account-1",
-        replay: false,
-        timers: &mut timers,
-    };
+    let mut ctx = ApplyCtx::new(Lsn(4), Timestamp(77), b"account-1", false, &mut timers);
     app.apply(&mut state, &deposit(5, b"note"), &mut ctx);
     assert_eq!(
         state,
@@ -154,13 +135,7 @@ fn apply_is_forwarded_with_its_timers() {
         }]
     );
 
-    let mut ctx = ApplyCtx {
-        lsn: Lsn(5),
-        at: Timestamp(78),
-        key: b"account-1",
-        replay: true,
-        timers: &mut timers,
-    };
+    let mut ctx = ApplyCtx::new(Lsn(5), Timestamp(78), b"account-1", true, &mut timers);
     app.apply(&mut state, &Fact::Marked(4), &mut ctx);
     assert_eq!(state.facts, 2);
     assert_eq!(timers.cancelled, vec![4]);

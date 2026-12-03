@@ -1,13 +1,21 @@
 //! The application: commands in, facts out.
 
+use std::fmt;
+
 use crate::error::CodecError;
 use crate::ids::{Lsn, PartitionId, Timestamp};
+use crate::state::{ReadSet, StateRead, StateWrite, TableSpec, no_tables, no_tables_mut};
+
+#[cfg(doc)]
+use crate::state::NotLoaded;
 use crate::store::BlobRef;
 
 /// An application built on the engine.
 ///
 /// One type implements this trait for the whole application, and the engine
-/// is generic over it, so every call on the hot path is a direct call.
+/// is generic over it, so every call on the hot path is a direct call. The
+/// partition's tables ([`App::tables`]) are reached through trait objects in
+/// the contexts, one indirect call each.
 ///
 /// The rules the engine keeps for you:
 ///
@@ -17,7 +25,13 @@ use crate::store::BlobRef;
 /// * A command that carries an [`IdemKey`](crate::IdemKey) the partition
 ///   still remembers is not decided again; the stored reply is returned.
 /// * `apply` is also how state is rebuilt after a restart, so it must depend
-///   only on the state, the fact and the context it is given.
+///   only on the state, the fact and the context it is given, and on the
+///   records the fact names ahead ([`App::apply_reads`]).
+/// * A run of `decide` or `query` that reads data not in memory is
+///   discarded with all it returned, and runs again once the data is in
+///   ([`NotLoaded`](crate::NotLoaded)). Commands for other keys go on
+///   meanwhile, so a command set aside so is decided after commands for
+///   other keys that arrived after it.
 pub trait App: Send + Sync + Sized + 'static {
     /// A request to change state.
     type Command: Send + 'static;
@@ -112,16 +126,55 @@ pub trait App: Send + Sync + Sized + 'static {
     /// Decodes a stored reply for a repeated command.
     fn decode_reply(&self, bytes: &[u8]) -> Result<Self::Reply, CodecError>;
 
-    /// Writes a snapshot of the state to `out` and returns `true`, or returns
-    /// `false` if this application does not support snapshots. Without
-    /// snapshots a restart replays the whole log.
+    /// Writes a snapshot of [`App::State`] to `out` and returns `true`, or
+    /// returns `false` if this application does not support snapshots.
+    /// Without snapshots a restart replays the whole log.
+    ///
+    /// It covers `State` only: the tables are the kernel's to keep. An
+    /// application that declares tables must return `true`, if only with
+    /// an empty snapshot, and a start is refused otherwise, because without
+    /// it no checkpoint could be taken and the log could never be released.
     fn snapshot(&self, _state: &Self::State, _out: &mut Vec<u8>) -> bool {
         false
     }
-    /// Rebuilds the state from a snapshot written by [`App::snapshot`].
+    /// Rebuilds [`App::State`] from a snapshot written by [`App::snapshot`].
     fn restore(&self, _partition: PartitionId, _bytes: &[u8]) -> Result<Self::State, CodecError> {
         Err(CodecError::unsupported())
     }
+
+    // ---- the tables the kernel keeps
+
+    /// The partition's tables. Called once, at start; the default is none.
+    ///
+    /// A table's id, its kind, its filters' bits a key and its mark
+    /// `appended` are fixed when it is first recorded. A table may be added
+    /// later; a start that finds a recorded table missing, or one of those
+    /// changed, is refused.
+    fn tables(&self) -> &[TableSpec] {
+        &[]
+    }
+
+    /// Names the keys and ranges that `decide` is likely to read for
+    /// `command`, routed by `key`, so that they are loaded before its turn.
+    ///
+    /// A hint: a wrong one costs time, never correctness. It is called on
+    /// the thread that received the command, and once more on the partition
+    /// thread when a run of `decide` misses. The default names nothing.
+    fn prefetch(&self, _command: &Self::Command, _key: &[u8], _reads: &mut ReadSet) {}
+
+    /// Names what `query` is likely to read, as [`App::prefetch`] does for a
+    /// command.
+    fn prefetch_query(&self, _query: &Self::Query, _key: &[u8], _reads: &mut ReadSet) {}
+
+    /// Names the records `apply` reads for `fact`, through
+    /// [`StateWrite::named`].
+    ///
+    /// Not a hint: `named` on a key not named here is a fault of the
+    /// application. At most [`limits::FACT_NAMED`](crate::limits::FACT_NAMED)
+    /// keys a fact, and [`limits::RECORD_NAMED`](crate::limits::RECORD_NAMED)
+    /// distinct keys a record, in tables marked
+    /// [`TableSpec::read_by_apply`], by key only. The default names none.
+    fn apply_reads(&self, _fact: &Self::Fact, _reads: &mut ReadSet) {}
 
     // ---- what crosses the network (server mode only)
 
@@ -148,7 +201,11 @@ pub trait App: Send + Sync + Sized + 'static {
 }
 
 /// What a decider may know besides the state and the command.
-#[derive(Clone, Debug)]
+///
+/// Built with [`DecideCtx::new`], so that a field added later is not a
+/// break; its fields may then be set one by one.
+#[derive(Clone)]
+#[non_exhaustive]
 pub struct DecideCtx<'a> {
     /// The time stamped on this command's record.
     pub now: Timestamp,
@@ -156,6 +213,9 @@ pub struct DecideCtx<'a> {
     pub partition: PartitionId,
     /// The position the command's record gets if it is accepted. It is unique
     /// and increasing, so it can seed identifiers.
+    ///
+    /// A run that misses is discarded with everything made from it, the
+    /// hook's command included; only the run that is recorded counts.
     pub lsn: Lsn,
     /// The routing key the command arrived with.
     pub key: &'a [u8],
@@ -163,9 +223,57 @@ pub struct DecideCtx<'a> {
     pub principal: &'a [u8],
     /// The tenant, as a check slot established. Empty when unknown.
     pub tenant: &'a [u8],
+    /// The partition's tables, as the engine holds them in memory. An
+    /// application that declares no table has a store with none.
+    pub store: &'a dyn StateRead,
+}
+
+impl<'a> DecideCtx<'a> {
+    /// A context with a store that has no table.
+    pub fn new(
+        now: Timestamp,
+        partition: PartitionId,
+        lsn: Lsn,
+        key: &'a [u8],
+        principal: &'a [u8],
+        tenant: &'a [u8],
+    ) -> DecideCtx<'a> {
+        DecideCtx {
+            now,
+            partition,
+            lsn,
+            key,
+            principal,
+            tenant,
+            store: no_tables(),
+        }
+    }
+
+    /// The same context, reading the tables through `store`.
+    pub fn with_store(mut self, store: &'a dyn StateRead) -> DecideCtx<'a> {
+        self.store = store;
+        self
+    }
+}
+
+impl fmt::Debug for DecideCtx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecideCtx")
+            .field("now", &self.now)
+            .field("partition", &self.partition)
+            .field("lsn", &self.lsn)
+            .field("key", &self.key)
+            .field("principal", &self.principal)
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What `apply` may know and do besides changing the state.
+///
+/// Built with [`ApplyCtx::new`], so that a field added later is not a
+/// break.
+#[non_exhaustive]
 pub struct ApplyCtx<'a> {
     /// The position of the record the fact is in.
     pub lsn: Lsn,
@@ -177,10 +285,55 @@ pub struct ApplyCtx<'a> {
     pub replay: bool,
     /// The partition's durable timers.
     pub timers: &'a mut dyn TimerOps,
+    /// The partition's tables, to write. It reads only what the fact named
+    /// ahead ([`App::apply_reads`]). An application that declares no table
+    /// has a store with none.
+    pub store: &'a mut dyn StateWrite,
+}
+
+impl<'a> ApplyCtx<'a> {
+    /// A context with a store that has no table.
+    pub fn new(
+        lsn: Lsn,
+        at: Timestamp,
+        key: &'a [u8],
+        replay: bool,
+        timers: &'a mut dyn TimerOps,
+    ) -> ApplyCtx<'a> {
+        ApplyCtx {
+            lsn,
+            at,
+            key,
+            replay,
+            timers,
+            store: no_tables_mut(),
+        }
+    }
+
+    /// The same context, writing the tables through `store`.
+    pub fn with_store(mut self, store: &'a mut dyn StateWrite) -> ApplyCtx<'a> {
+        self.store = store;
+        self
+    }
+}
+
+impl fmt::Debug for ApplyCtx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApplyCtx")
+            .field("lsn", &self.lsn)
+            .field("at", &self.at)
+            .field("key", &self.key)
+            .field("replay", &self.replay)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a query may know besides the state.
-#[derive(Clone, Debug)]
+///
+/// Built with [`QueryCtx::new`], so that a field added later is not a
+/// break; its fields may then be set one by one.
+#[derive(Clone)]
+#[non_exhaustive]
 pub struct QueryCtx<'a> {
     /// The partition answering.
     pub partition: PartitionId,
@@ -193,6 +346,47 @@ pub struct QueryCtx<'a> {
     pub principal: &'a [u8],
     /// The tenant, as a check slot established. Empty when unknown.
     pub tenant: &'a [u8],
+    /// The partition's tables, as the engine holds them in memory. An
+    /// application that declares no table has a store with none.
+    pub store: &'a dyn StateRead,
+}
+
+impl<'a> QueryCtx<'a> {
+    /// A context with a store that has no table.
+    pub fn new(
+        partition: PartitionId,
+        lsn: Lsn,
+        key: &'a [u8],
+        principal: &'a [u8],
+        tenant: &'a [u8],
+    ) -> QueryCtx<'a> {
+        QueryCtx {
+            partition,
+            lsn,
+            key,
+            principal,
+            tenant,
+            store: no_tables(),
+        }
+    }
+
+    /// The same context, reading the tables through `store`.
+    pub fn with_store(mut self, store: &'a dyn StateRead) -> QueryCtx<'a> {
+        self.store = store;
+        self
+    }
+}
+
+impl fmt::Debug for QueryCtx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueryCtx")
+            .field("partition", &self.partition)
+            .field("lsn", &self.lsn)
+            .field("key", &self.key)
+            .field("principal", &self.principal)
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A durable timer. Timers are set and cancelled while applying facts, so they
@@ -226,14 +420,28 @@ pub trait Hooks<A: App>: Send + 'static {
     /// record's facts until the record is durable only if this is `true`.
     const AFTER_COMMIT: bool = false;
 
-    /// Runs before `decide`, and may change the command or reject it. This is
-    /// where work such as sealing fields belongs.
+    /// Runs before every run of `decide`, with that run's context, and may
+    /// give a command to decide in this run in place of `command`, or reject
+    /// it. This is where work such as sealing fields belongs.
+    ///
+    /// `Ok(None)` decides the command as it is; `Ok(Some(c))` decides `c` in
+    /// this run, while the command set aside stays as it arrived, so the next
+    /// run starts from it again; `Err` rejects the command.
+    ///
+    /// A command whose data is not in memory runs more than once, and the
+    /// hook with it. A read of `ctx.store` that misses makes the run a miss,
+    /// whatever the hook returns, a rejection included. So what the hook
+    /// keeps in `self` must not assume a run is final: a counter there counts
+    /// runs, not commands, and work that must happen once for a command
+    /// belongs in [`Hooks::after_commit`]. `Ok(Some(c))` builds `c` anew at
+    /// every run, which allocates if it holds heap data; a hook that only
+    /// passes or rejects allocates nothing.
     fn before_decide(
         &mut self,
-        _command: &mut A::Command,
+        _command: &A::Command,
         _ctx: &DecideCtx<'_>,
-    ) -> Result<(), A::Rejection> {
-        Ok(())
+    ) -> Result<Option<A::Command>, A::Rejection> {
+        Ok(None)
     }
 
     /// Runs after a record is durable, with its facts, if

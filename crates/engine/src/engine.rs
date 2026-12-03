@@ -1152,7 +1152,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         token: T,
         caller: &Caller<'_>,
         idem: Option<IdemKey>,
-        mut command: A::Command,
+        command: A::Command,
         at: Point,
     ) {
         self.stats.commands += 1;
@@ -1195,23 +1195,27 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return self.hold_at(at, token, outcome);
         }
 
-        let ctx = DecideCtx {
-            now: self.now,
-            partition: self.cfg.partition,
-            lsn: self.assigned.next(),
-            key: caller.key,
-            principal: caller.principal,
-            tenant: caller.tenant,
+        let ctx = DecideCtx::new(
+            self.now,
+            self.cfg.partition,
+            self.assigned.next(),
+            caller.key,
+            caller.principal,
+            caller.tenant,
+        );
+        let replaced = match self.hooks.before_decide(&command, &ctx) {
+            Ok(replaced) => replaced,
+            Err(rejection) => {
+                self.stats.rejected += 1;
+                return self.hold(token, Outcome::Rejected(rejection));
+            }
         };
-        if let Err(rejection) = self.hooks.before_decide(&mut command, &ctx) {
-            self.stats.rejected += 1;
-            return self.hold(token, Outcome::Rejected(rejection));
-        }
+        let command = replaced.as_ref().unwrap_or(&command);
         self.facts.clear();
         let reply = match self
             .core
             .app
-            .decide(&self.core.state, &command, &ctx, &mut self.facts)
+            .decide(&self.core.state, command, &ctx, &mut self.facts)
         {
             Ok(reply) => reply,
             Err(rejection) => {
@@ -1306,13 +1310,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             // answer would.
             return self.refuse_held(token, Refusal::no_such_position());
         }
-        let ctx = QueryCtx {
-            partition: self.cfg.partition,
-            lsn: self.assigned,
-            key: caller.key,
-            principal: caller.principal,
-            tenant: caller.tenant,
-        };
+        let ctx = QueryCtx::new(
+            self.cfg.partition,
+            self.assigned,
+            caller.key,
+            caller.principal,
+            caller.tenant,
+        );
         let (app, state) = (&self.core.app, &self.core.state);
         let answer = match catch_unwind(AssertUnwindSafe(|| app.query(state, query, &ctx))) {
             Ok(answer) => answer,
@@ -2538,14 +2542,14 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             self.facts.clear();
             self.reply.clear();
             if let Some(command) = self.core.app.on_timer(&self.core.state, &timer) {
-                let ctx = DecideCtx {
-                    now: self.now,
-                    partition: self.cfg.partition,
-                    lsn: self.assigned.next(),
-                    key: &timer.key,
-                    principal: b"",
-                    tenant: b"",
-                };
+                let ctx = DecideCtx::new(
+                    self.now,
+                    self.cfg.partition,
+                    self.assigned.next(),
+                    &timer.key,
+                    b"",
+                    b"",
+                );
                 let decided =
                     self.core
                         .app

@@ -1532,13 +1532,7 @@ impl Served {
                     Want::Query(k) => {
                         let q = &self.answered[*k];
                         self.counts.records += 1;
-                        let ctx = QueryCtx {
-                            partition: self.cfg.partition,
-                            lsn: *at,
-                            key: &q.key,
-                            principal: &[],
-                            tenant: &[],
-                        };
+                        let ctx = QueryCtx::new(self.cfg.partition, *at, &q.key, &[], &[]);
                         let want = self.app.query(core.state(), &q.query, &ctx);
                         if want != q.answer {
                             protocol.broke(

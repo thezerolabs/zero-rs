@@ -7,6 +7,7 @@ use crate::app::App;
 use crate::error::{SinkError, StoreError};
 use crate::ids::{Lsn, PartitionId, Timestamp};
 use crate::scrub::Scrub;
+use crate::state::{KeyRange, NotLoaded, StateWrite, TableId, TableSpec};
 
 /// Holds snapshots of one partition's state, so a restart does not have to
 /// replay the whole log.
@@ -586,6 +587,113 @@ pub trait Sink: Send + 'static {
 
     /// Delivers a batch of records from one partition.
     fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError>;
+}
+
+/// A store of a partition's tables, as its standby keeps it: the kernel's
+/// side, which the engine and the runtime use and an application does not.
+///
+/// **Not stable.** It is outside the surface the kernel keeps from one
+/// release to the next, and it changes when the store on disk lands.
+///
+/// The standby is its only writer. It applies each committed record through
+/// [`StateStore::record`], publishes versions for the engine, loaders and
+/// readers ([`StateStore::publish`]), and saves its checkpoint with the
+/// kernel's own part of the state. Nothing uncommitted ever enters it.
+#[doc(hidden)]
+pub trait StateStore: Send + 'static {
+    /// The tables it was opened with.
+    fn tables(&self) -> &[TableSpec];
+
+    /// The tables its checkpoint recorded, if it was restored from one.
+    fn recorded(&self) -> Option<&[TableSpec]>;
+
+    /// The position of the last record it applied.
+    fn position(&self) -> Lsn;
+
+    /// The writer for the record at `lsn`, whose writes the store takes
+    /// at once. `None` for a record at or below its position, which it has
+    /// applied already and ignores, so a record is applied once across a
+    /// restart at any point.
+    fn record(&mut self, lsn: Lsn) -> Option<&mut dyn StateWrite>;
+
+    /// Publishes a version at its position if anything changed since the
+    /// last one, and returns it. When to call it is the caller's to say.
+    fn publish(&mut self) -> Option<Arc<dyn StateVersion>>;
+
+    /// The newest version published.
+    fn version(&self) -> Arc<dyn StateVersion>;
+
+    /// Whether a reader waits for a position the store holds and no
+    /// published version shows yet, so a version should be published soon.
+    fn wanted(&self) -> bool;
+
+    /// One step of background work. Returns whether it did any.
+    fn step(&mut self) -> Result<bool, StoreError>;
+
+    /// Whether the standby must wait before its next boundary, so the
+    /// engine should refuse new commands until it need not.
+    fn must_wait(&self) -> bool;
+
+    /// Writes the store's checkpoint at its position to `out`, to be saved
+    /// with the kernel's part of the state, or sent to a peer.
+    fn checkpoint(&mut self, out: &mut Vec<u8>) -> Result<(), StoreError>;
+
+    /// Replaces what it holds with a checkpoint written by
+    /// [`StateStore::checkpoint`] at `at`. Returns the bytes it took.
+    fn restore(&mut self, at: Lsn, bytes: &[u8]) -> Result<usize, StoreError>;
+}
+
+/// A version of a partition's tables that its store published: what was
+/// committed up to one position, which never changes.
+///
+/// **Not stable**, as [`StateStore`] is not.
+#[doc(hidden)]
+pub trait StateVersion: Send + Sync + 'static {
+    /// The position it holds everything up to.
+    fn position(&self) -> Lsn;
+
+    /// The record under `key`, read from memory only: [`NotLoaded`] when
+    /// the answer would need the disk. For the engine, on its own thread.
+    fn get_in_memory(&self, table: TableId, key: &[u8]) -> Result<Option<&[u8]>, NotLoaded>;
+
+    /// The record under `key`, read from memory or from the disk, appended
+    /// to `out`. Returns whether there is one. For loaders and readers.
+    fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, StoreError>;
+
+    /// The records of `range` in its order, at most `limit` of them, read
+    /// from memory or from the disk. Returns true when the range was read to
+    /// its end. For loaders and readers.
+    fn range(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        limit: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StoreError>;
+}
+
+/// The lanes of a counter as a store keeps them: each number as 16 bytes,
+/// little end first.
+///
+/// Not stable, as [`StateStore`] is not.
+#[doc(hidden)]
+pub fn counter_lanes(bytes: &[u8], lanes: &mut [i128]) {
+    lanes.fill(0);
+    for (lane, chunk) in lanes.iter_mut().zip(bytes.as_chunks::<16>().0) {
+        *lane = i128::from_le_bytes(*chunk);
+    }
+}
+
+/// Adds `add` to the counter kept as `bytes` (16 bytes a lane, `lanes` of
+/// them), wrapping. A counter of fewer bytes reads as zero where it ends.
+///
+/// Not stable, as [`StateStore`] is not.
+#[doc(hidden)]
+pub fn counter_add(bytes: &mut Vec<u8>, lanes: usize, add: &[i128]) {
+    bytes.resize(lanes * 16, 0);
+    for (chunk, a) in bytes.as_chunks_mut::<16>().0.iter_mut().zip(add) {
+        *chunk = i128::from_le_bytes(*chunk).wrapping_add(*a).to_le_bytes();
+    }
 }
 
 #[cfg(test)]

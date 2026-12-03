@@ -295,14 +295,7 @@ mod tests {
     }
 
     fn ctx(key: &[u8]) -> DecideCtx<'_> {
-        DecideCtx {
-            now: Timestamp(1),
-            partition: 0,
-            lsn: Lsn(1),
-            key,
-            principal: b"",
-            tenant: b"",
-        }
+        DecideCtx::new(Timestamp(1), 0, Lsn(1), key, b"", b"")
     }
 
     fn blob(byte: u8, len: u64) -> BlobRef {
@@ -339,13 +332,7 @@ mod tests {
         app.blob_refs(&facts[0], &mut named);
         assert_eq!(named, vec![message]);
         let mut timers = NoTimers;
-        let mut apply = ApplyCtx {
-            lsn: Lsn(1),
-            at: Timestamp(1),
-            key: b"ann",
-            replay: false,
-            timers: &mut timers,
-        };
+        let mut apply = ApplyCtx::new(Lsn(1), Timestamp(1), b"ann", false, &mut timers);
         app.apply(&mut state, &facts[0], &mut apply);
         assert_eq!(state.count(b"ann"), 1);
 
