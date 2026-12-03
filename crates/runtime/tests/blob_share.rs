@@ -120,6 +120,11 @@ const PART_BYTES: &str =
 /// The same for the requests that name no tenant.
 const NO_TENANT_BYTES: &str = "the requests that name no tenant have their whole part of this edge's share of the blob queue's bytes in use";
 
+/// The refusal of a blob past its tenant's part of the bytes that may wait
+/// in the blob queue, over every edge port.
+const TENANT_BYTES_EVERYWHERE: &str =
+    "the tenant has its whole part of the blob queue's bytes in use, over every edge";
+
 /// Stores blobs for `tenant` through `port` until one is refused, and
 /// returns how many were queued. The refusal must be for the tenant's part.
 fn flood(port: &mut EdgePort<Ledger>, tenant: &'static [u8], next: &mut u64) -> usize {
@@ -451,4 +456,141 @@ fn a_blob_over_the_largest_size_is_refused_as_too_large_before_any_bound_is_look
         drop(port);
         runtime.shutdown();
     }
+}
+
+/// Stores a blob of `bytes` bytes for `tenant` through `port`, under the
+/// request id after `next`.
+fn send(
+    port: &mut EdgePort<Ledger>,
+    next: &mut u64,
+    tenant: &'static [u8],
+    bytes: usize,
+) -> Result<(), zr_core::Refusal> {
+    *next += 1;
+    port.store_blob_for(
+        1,
+        *next,
+        Bytes::from_static(tenant),
+        Bytes::from(vec![7; bytes]),
+    )
+}
+
+/// A runtime with `workers` blob workers, blobs of at most `largest` bytes
+/// and a blob store whose writes wait at `gate`.
+fn gated(gate: &Arc<Gate>, workers: usize, largest: usize) -> Runtime<Ledger> {
+    Runtime::builder(Ledger)
+        .memory()
+        .blobs(Gated {
+            inner: Box::new(zr_blob::MemBlobStore::new()),
+            gate: gate.clone(),
+        })
+        .configure(|cfg| {
+            cfg.blob_workers = workers;
+            cfg.blob_queue = 64;
+            cfg.max_blob = largest as u64;
+        })
+        .start()
+        .unwrap()
+}
+
+/// Holds every one of the `workers` blob workers at the gate with a blob of
+/// the embedding program's, so that the ports' blobs wait in the queue, and
+/// gives the calls that wait for them.
+fn hold_workers(
+    runtime: &Runtime<Ledger>,
+    gate: &Gate,
+    workers: usize,
+) -> Vec<zero_rs_runtime::Call<Result<BlobRef, zr_core::Refusal>>> {
+    gate.close();
+    let handle = runtime.handle();
+    let own: Vec<_> = (0..workers)
+        .map(|_| handle.store_blob(Bytes::from_static(b"held")))
+        .collect();
+    gate.wait_held(workers);
+    own
+}
+
+#[test]
+fn one_tenant_cannot_fill_the_bytes_that_may_wait_through_more_ports_than_workers() {
+    const LARGEST: usize = 1024;
+    let gate = Arc::new(Gate::default());
+    // Two workers, so 2 x 1,024 bytes may wait, and three ports.
+    let runtime = gated(&gate, 2, LARGEST);
+    let mut ports: Vec<_> = (0..3).map(|_| runtime.edge(|| {}).unwrap()).collect();
+    let _open = OpenAtEnd(gate.clone());
+    let own = hold_workers(&runtime, &gate, 2);
+    let mut next = 0;
+
+    // Tenant a sends a blob of the largest size through each port. Over
+    // every port a tenant holds at most half of what the others leave of
+    // the bytes that may wait: the first is taken, the others are refused.
+    let a: Vec<_> = ports
+        .iter_mut()
+        .map(|port| send(port, &mut next, b"a", LARGEST))
+        .collect();
+    assert!(a[0].is_ok(), "tenant a was refused: {:?}", a[0]);
+    for refused in &a[1..] {
+        let refusal = refused.as_ref().unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.detail.as_str()),
+            (RefusalCode::Overloaded, TENANT_BYTES_EVERYWHERE)
+        );
+    }
+    // Tenant b then finds half of what a leaves: (2,048 - 1,024) / 2 = 512
+    // bytes, and not one more.
+    let b = send(&mut ports[1], &mut next, b"b", 512);
+    assert!(b.is_ok(), "tenant b was refused: {b:?}");
+    let refusal = send(&mut ports[2], &mut next, b"b", 1).unwrap_err();
+    assert_eq!(refusal.detail, TENANT_BYTES_EVERYWHERE);
+    let refused: Vec<_> = ports.iter().map(|port| port.tenant_refused()).collect();
+    assert_eq!(refused, [0, 1, 2]);
+
+    // Once the workers have taken them, tenant a's count is back to none.
+    gate.open();
+    stored(&mut ports[0], 1);
+    stored(&mut ports[1], 1);
+    for own in own {
+        assert!(matches!(own.wait_timeout(LONG), Ok(Ok(_))));
+    }
+    let own = hold_workers(&runtime, &gate, 2);
+    assert!(send(&mut ports[2], &mut next, b"a", LARGEST).is_ok());
+    gate.open();
+    stored(&mut ports[2], 1);
+    for own in own {
+        assert!(matches!(own.wait_timeout(LONG), Ok(Ok(_))));
+    }
+    drop(ports);
+    runtime.shutdown();
+}
+
+#[test]
+fn with_one_worker_a_tenants_blob_of_the_largest_size_leaves_another_tenant_room() {
+    const LARGEST: usize = 1024;
+    let gate = Arc::new(Gate::default());
+    // One worker. Once the ports carry tenants, twice the largest blob may
+    // wait, so that a tenant, which holds at most half of what the others
+    // leave, can still have a blob of the largest size wait.
+    let runtime = gated(&gate, 1, LARGEST);
+    let mut ports: Vec<_> = (0..2).map(|_| runtime.edge(|| {}).unwrap()).collect();
+    let _open = OpenAtEnd(gate.clone());
+    let own = hold_workers(&runtime, &gate, 1);
+    let mut next = 0;
+    let first = send(&mut ports[0], &mut next, b"a", LARGEST);
+    assert!(first.is_ok(), "{first:?}");
+    let refusal = send(&mut ports[1], &mut next, b"a", LARGEST).unwrap_err();
+    assert_eq!(
+        (refusal.code, refusal.detail.as_str()),
+        (RefusalCode::Overloaded, TENANT_BYTES_EVERYWHERE)
+    );
+    // Tenant b finds (2,048 - 1,024) / 2 = 512 bytes.
+    let b = send(&mut ports[1], &mut next, b"b", 512);
+    assert!(b.is_ok(), "tenant b was refused: {b:?}");
+    gate.open();
+    stored(&mut ports[0], 1);
+    stored(&mut ports[1], 1);
+    for own in own {
+        assert!(matches!(own.wait_timeout(LONG), Ok(Ok(_))));
+    }
+    drop(ports);
+    runtime.shutdown();
 }
