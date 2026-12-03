@@ -1,6 +1,14 @@
 //! How a replica is set up.
 
 use zr_core::Nanos;
+use zr_core::record::GROUP_RECORD_MAX;
+use zr_wal::batch::BATCH_HEADER;
+
+/// The least `max_batch_bytes` may be: a batch that holds the longest group
+/// record with its frame of four bytes, after the batch's header. Below it a
+/// change of the group's members could not be written, and the engine of a
+/// member that becomes the primary refuses the log.
+const GROUP_BATCH: usize = BATCH_HEADER + GROUP_RECORD_MAX + 4;
 
 /// The most replicas a group may have. Replica numbers are `u16` on the
 /// wire (the leader hint of a refusal is one), and a group much larger than
@@ -76,7 +84,8 @@ pub struct Config {
     /// (D320). A runtime refuses a group whose log cannot hold twice its
     /// `snapshot_every` (D487).
     pub max_batches: usize,
-    /// The largest batch, header included, that a replica accepts.
+    /// The largest batch, header included, that a replica accepts. At least
+    /// 6,100 bytes, so that a batch holds the longest group record.
     pub max_batch_bytes: usize,
     /// The most headers in one message.
     pub headers_per_message: usize,
@@ -173,8 +182,11 @@ impl Config {
         {
             return Err("a bound is zero");
         }
-        if self.max_batch_bytes <= zr_wal::batch::BATCH_HEADER {
-            return Err("the largest batch cannot hold a record");
+        if self.max_batch_bytes < GROUP_BATCH {
+            return Err(
+                "the largest batch cannot hold the longest group record: it must be 6,100 bytes \
+                 or more",
+            );
         }
         if self.max_clock_drift >= self.lease_duration {
             return Err("the drift allowed for takes the whole lease");
@@ -219,5 +231,19 @@ mod tests {
         // Under the round of heartbeats, the lease is never used.
         c.query_mode = QueryMode::Quorum;
         assert!(c.check().is_ok());
+    }
+
+    #[test]
+    fn the_largest_batch_holds_the_longest_group_record() {
+        assert_eq!(GROUP_BATCH, 6_100);
+        let mut c = Config::new(1, 0, 0, 3, 0);
+        c.max_batch_bytes = GROUP_BATCH - 1;
+        let why = c.check().expect_err("a batch of 6,099 bytes is refused");
+        assert!(
+            why.contains("longest group record") && why.contains("6,100"),
+            "{why}"
+        );
+        c.max_batch_bytes = GROUP_BATCH;
+        assert_eq!(c.check(), Ok(()));
     }
 }
