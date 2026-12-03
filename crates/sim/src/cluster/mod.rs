@@ -379,6 +379,9 @@ pub struct ClusterReport {
     pub dropped_at_start: u64,
     /// Superblocks not trusted at a start.
     pub untrusted: u64,
+    /// Starts at which a replica did not trust the log beside its
+    /// superblock ([`ClusterRule::TrustedLog`]).
+    pub distrusted_logs: u64,
     /// Batches released from the front of a log, behind a snapshot or by
     /// installing one.
     pub released: u64,
@@ -509,6 +512,7 @@ fn add(sum: &mut Counters, c: &Counters) {
     sum.found_faulty += c.found_faulty;
     sum.scrub_passes += c.scrub_passes;
     sum.anomalies += c.anomalies;
+    sum.distrusted_logs += c.distrusted_logs;
     sum.released += c.released;
     sum.chunks_sent += c.chunks_sent;
     sum.chunks_dropped += c.chunks_dropped;
@@ -705,6 +709,7 @@ impl ClusterWorld {
         r.splits = c.splits;
         r.probed = c.probed;
         r.truncated = c.truncated;
+        r.distrusted_logs = c.distrusted_logs;
         r.found_faulty = c.found_faulty;
         r.released = c.released;
         r.installed = c.installed;
@@ -1185,6 +1190,16 @@ impl ClusterWorld {
                 let found = boot.batches.len();
                 match Replica::new(cfg, boot, now, &mut self.out) {
                     Ok(r) => {
+                        let s = self.nodes[i].disk.stats();
+                        let lied = s.lost_writes + s.misdirected_writes + s.failed_dir_syncs;
+                        if r.counters().distrusted_logs > 0 && lied == 0 {
+                            self.history.broke(
+                                ClusterRule::TrustedLog,
+                                format!(
+                                    "replica {i} did not trust the log beside its superblock, and its disk lost no write, misplaced none and failed no directory sync"
+                                ),
+                            );
+                        }
                         self.nodes[i].replica = Some(r);
                         self.nodes[i].store = Some(store);
                         self.held(i);
