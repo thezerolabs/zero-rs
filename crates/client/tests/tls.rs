@@ -1329,17 +1329,29 @@ fn a_write_that_stalls_under_tls_times_out_and_later_sends_every_byte_once() {
         .unwrap();
     client.set_autoflush(false);
     let mut sent = 0;
+    // A connection that took nothing for 40 ms is not always full: the
+    // kernel can still move what the server's side has room for, under one
+    // segment, on a timer of its own, and then take more from the client.
+    // On a busy machine that can fall within the next flush, which then
+    // sends everything queued. So the client fills the connection until a
+    // flush, too, times out; a few MiB fill it.
     let error = loop {
-        assert!(sent < 400, "100 MiB went into a connection nobody reads");
-        match client.send(Message::signal(0, "note", "k", cargo(sent + 1))) {
-            Ok(_) => sent += 1,
+        let error = loop {
+            assert!(sent < 400, "100 MiB went into a connection nobody reads");
+            match client.send(Message::signal(0, "note", "k", cargo(sent + 1))) {
+                Ok(_) => sent += 1,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert_eq!(error.to_string(), "timed out sending to the server");
+        assert!(client.unsent() > 0);
+        match client.flush() {
             Err(error) => break error,
+            // The kernel took all that was queued.
+            Ok(()) => assert_eq!(client.unsent(), 0),
         }
     };
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
-    assert_eq!(error.to_string(), "timed out sending to the server");
-    assert!(client.unsent() > 0);
-    let error = client.flush().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
 
     // A call that waits is held to its own limit too, though it is the
