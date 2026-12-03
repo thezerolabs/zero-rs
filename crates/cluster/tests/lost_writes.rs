@@ -153,13 +153,21 @@ fn a_replica_that_lost_batches_it_acknowledged_forms_no_view_with_a_peer_that_ne
     assert_eq!(g.replica(q).head(), Lsn(2));
     assert_eq!(g.nodes[b].store.superblock.unwrap().commit_lsn, Lsn(8));
 
-    // Both stop, and `b`'s disk lost the batch at 5. Only the primary's
-    // disk holds every batch committed now.
+    // `b` stops, and its disk lost the batch at 5. It starts again, learns
+    // the view from the primary and `q`, and is the primary's backup
+    // again; then the primary stops before `b` has followed its log. Only
+    // the primary's disk holds every batch committed now.
     g.crash(b);
-    g.crash(p);
-    g.cut(p, q, false);
     g.nodes[b].store.batches.remove(&5);
     g.try_start(b).expect("it starts");
+    assert!(g.run_until(1_000, |g| g.replica(b).role() == Role::Backup));
+    assert_eq!(
+        g.replica(b).head(),
+        Lsn(4),
+        "it has not followed the primary's log yet"
+    );
+    g.crash(p);
+    g.cut(p, q, false);
 
     // With `q`, which never had the batches after 2, `b` forms no view: a
     // view chosen from their logs would lose what was committed.
