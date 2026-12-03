@@ -45,6 +45,10 @@ pub enum Merged {
 /// whole, so a reader that takes a slot can never pair a new entry with an
 /// old version, and an answer from before the change cannot pass a compare
 /// against it.
+///
+/// A merge of the same entry from a higher source raises the slot's source
+/// in place and leaves its version: it says [`Merged::Raised`], and a writer
+/// that publishes slots publishes that one again.
 #[derive(Clone, Debug)]
 pub struct Slot {
     entry: Entry,
@@ -153,8 +157,8 @@ impl Table {
     }
 
     /// Takes `entry` if it outranks the slot's. At equal bytes the slot keeps
-    /// the higher of the two sources. Refused if the partition is outside the
-    /// table.
+    /// the higher of the two sources, and says [`Merged::Raised`] if that is
+    /// the new one. Refused if the partition is outside the table.
     pub fn merge(&mut self, entry: Entry, source: Source) -> Result<Merged, PlacementError> {
         let p = self.index(&entry)?;
         Ok(self.put(p, entry, source))
@@ -173,11 +177,11 @@ impl Table {
                     };
                     Merged::Adopted
                 }
-                Ordering::Equal => {
-                    slot.source = slot.source.max(source);
-                    Merged::Kept
+                Ordering::Equal if source > slot.source => {
+                    slot.source = source;
+                    Merged::Raised
                 }
-                Ordering::Less => Merged::Kept,
+                Ordering::Equal | Ordering::Less => Merged::Kept,
             },
             None => {
                 self.version += 1;
@@ -259,11 +263,11 @@ impl Table {
                     };
                     Merged::Adopted
                 }
-                Ordering::Equal => {
-                    slot.source = slot.source.max(source);
-                    Merged::Kept
+                Ordering::Equal if source > slot.source => {
+                    slot.source = source;
+                    Merged::Raised
                 }
-                Ordering::Less => Merged::Kept,
+                Ordering::Equal | Ordering::Less => Merged::Kept,
             },
             empty => {
                 self.version += 1;

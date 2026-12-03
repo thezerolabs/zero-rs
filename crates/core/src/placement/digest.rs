@@ -344,6 +344,12 @@ impl Table {
     /// Takes every entry and node entry of an answer, from `source`, and
     /// returns how many it adopted. Entries for partitions outside the table
     /// are passed over.
+    ///
+    /// It says only how many. A writer that publishes each slot that changes
+    /// merges the answer's [`Entries::entries`] and [`Entries::nodes`] one by
+    /// one with [`Table::merge`] and [`Table::merge_node`], and publishes the
+    /// slots they say were [adopted](Merged::Adopted) or
+    /// [raised](Merged::Raised): no scan of the table is needed.
     pub fn take(&mut self, entries: &Entries, source: Source) -> usize {
         let mut adopted = 0;
         for e in &entries.entries {
