@@ -231,6 +231,7 @@ fn chaos(
     let reached = match group(base, replicas).store {
         LogStore::Batches => reached.batches,
         LogStore::Segments(_) => reached.segments,
+        other => panic!("the chaos names no counts for the store {other:?}"),
     };
     for name in reached {
         assert!(COUNTS.contains(name), "{name} is not a count of the chaos");
@@ -1305,6 +1306,7 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) -> u64 {
             }
             pairs
         }
+        other => panic!("no headers are lost on the store {other:?}"),
     };
     world.restart(i);
     let end = before[at + len - 1].0;
@@ -1340,6 +1342,7 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) -> u64 {
         // of the run in one segment is reported joined to it, and split.
         LogStore::Segments(_) if at + len == files.len() => joined + pairs,
         LogStore::Segments(_) => joined,
+        other => panic!("no headers are lost on the store {other:?}"),
     };
     assert_eq!(
         counts.splits, splits,

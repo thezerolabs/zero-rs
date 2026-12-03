@@ -12,6 +12,7 @@ use crate::linear::{Op, OpKind, check_linearizable};
 
 /// A rule of the replicated cluster that a simulated run checks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum ClusterRule {
     /// Committed batches are the same everywhere: no two replicas, and no
     /// replica at two moments, saw different chain hashes committed at one
