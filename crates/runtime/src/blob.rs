@@ -777,6 +777,8 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     /// A port's job that stores `bytes` bytes for `tenant`.
@@ -830,5 +832,67 @@ mod tests {
         blobs.taken(&store(b"a", 500));
         assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
         assert!(blobs.lock_by_tenant().is_empty());
+    }
+
+    /// One blob counted in and out of the bytes that wait, as a row of
+    /// [`what_counting_a_ports_blob_costs`] does it.
+    type Step = fn(&BlobShared, &Bytes, &BlobJob);
+
+    #[test]
+    fn what_counting_a_ports_blob_costs() {
+        let rounds: u64 = 200_000;
+        let none = Bytes::new();
+        let job = store(b"", 1_000);
+        let rows: [(&str, bool, Step); 3] = [
+            (
+                "the steps every blob took before tenants were counted",
+                false,
+                |blobs, _, job| {
+                    assert!(blobs.admit_within(1_000, blobs.may_wait));
+                    blobs.release(job.waits());
+                },
+            ),
+            (
+                "a port's blob on a server that carries no tenant, with no lock",
+                false,
+                |blobs, none, job| {
+                    assert!(blobs.admit_from_port(none, 1_000, false).is_ok());
+                    blobs.taken(job);
+                },
+            ),
+            (
+                "a port's blob that names no tenant on a server that carries tenants, let in under the lock",
+                true,
+                |blobs, none, job| {
+                    assert!(blobs.admit_from_port(none, 1_000, true).is_ok());
+                    blobs.taken(job);
+                },
+            ),
+        ];
+        for threads in [1, 8] {
+            for (label, tenants, step) in rows {
+                // Eight workers and blobs of at most 1 MiB, so that eight
+                // threads' blobs at once are never refused.
+                let blobs = BlobShared::new(mpsc::channel(16), 8, 1 << 20);
+                blobs.carries_tenants.store(tenants, Ordering::SeqCst);
+                let started = Instant::now();
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(|| {
+                            for _ in 0..rounds {
+                                step(&blobs, &none, &job);
+                            }
+                        });
+                    }
+                });
+                let took = started.elapsed();
+                assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
+                assert_eq!(blobs.untenanted.load(Ordering::SeqCst), 0);
+                println!(
+                    "MEASURE blob bytes, {threads} threads, {label}: {} ns a blob in each thread",
+                    took.as_nanos() / u128::from(rounds)
+                );
+            }
+        }
     }
 }

@@ -3457,8 +3457,9 @@ mod tests {
                 // The partitions take each request `window` requests later.
                 let taken = request.saturating_sub(window);
                 let tenant = &names[(request % tenants) as usize];
-                places.admit(partition, tenant, 1, 1, || taken).unwrap();
-                places.queued_for(partition, request + 1, tenant.clone());
+                // Counted under the slot admit gives, as a port does.
+                let slot = places.admit(partition, tenant, 1, 1, || taken).unwrap();
+                places.queued_in(partition, request + 1, slot);
             }
             let took = started.elapsed();
             for partition in 0..8 {
@@ -3467,6 +3468,62 @@ mod tests {
             }
             println!(
                 "MEASURE edge places, 8 partitions, {tenants} tenants counted in the queue: {} ns a request to admit and count, with {window} waiting",
+                took.as_nanos() / u128::from(rounds)
+            );
+        }
+    }
+
+    #[test]
+    fn what_counting_tenants_with_long_names_whose_slots_come_and_go_costs_a_request() {
+        let rounds: u64 = 200_000;
+        // Names of 36 bytes, as the text of a UUID is.
+        let named =
+            |n: u64| SmallBytes::from(format!("{n:08x}-0000-4000-8000-000000000000").as_str());
+        for (partitions, queue, tenants, window, label) in [
+            (
+                8,
+                16_384,
+                1,
+                4_096,
+                "8 partitions, 1 tenant counted in the queue, 4096 waiting",
+            ),
+            (
+                1,
+                16,
+                1,
+                0,
+                "1 partition, 1 tenant, its marks let go each time the port is at its part",
+            ),
+            (
+                1,
+                16,
+                64,
+                0,
+                "1 partition, 64 tenants in turn, their marks let go each time the port nears its share",
+            ),
+        ] {
+            let mut places = Places::new(partitions, queue, 1, None, None);
+            let names: Vec<SmallBytes> = (0..tenants).map(named).collect();
+            assert!(names.iter().all(|name| name.len() == 36));
+            let started = Instant::now();
+            for request in 0..rounds {
+                let partition = (request % partitions as u64) as PartitionId;
+                // The partitions take each request `window` requests later:
+                // with none, everything sent before is taken, and its marks
+                // go the next time the port looks.
+                let taken = request.saturating_sub(window);
+                let tenant = &names[(request % tenants) as usize];
+                let slot = places.admit(partition, tenant, 1, 1, || taken).unwrap();
+                places.queued_in(partition, request + 1, slot);
+            }
+            let took = started.elapsed();
+            for partition in 0..partitions {
+                places.let_go(partition as PartitionId, rounds);
+                the_slots_add_up(&places, partition);
+                assert_eq!(places.in_queue(partition as PartitionId, rounds), 0);
+            }
+            println!(
+                "MEASURE edge places, 36-byte names, {label}: {} ns a request to admit and count",
                 took.as_nanos() / u128::from(rounds)
             );
         }
