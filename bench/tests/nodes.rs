@@ -101,15 +101,9 @@ impl NodeProcess {
     fn line_with(&mut self, what: &str) -> Result<String, String> {
         let deadline = Instant::now() + PATIENCE;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok((at, line)) => {
-                    self.said.push(line.clone());
-                    self.when.push(at);
-                    if line.contains(what) {
-                        return Ok(line);
-                    }
-                }
+            match self.next_line(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) if line.contains(what) => return Ok(line),
+                Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     let story = self.end();
                     return Err(format!("no line with {what:?} in {PATIENCE:?}; {story}"));
@@ -117,6 +111,15 @@ impl NodeProcess {
                 Err(RecvTimeoutError::Disconnected) => return Err(self.end()),
             }
         }
+    }
+
+    /// The next line the node prints, if it comes within `wait`; the error
+    /// is that it did not, or that the node has ended.
+    fn next_line(&mut self, wait: Duration) -> Result<String, RecvTimeoutError> {
+        let (at, line) = self.lines.recv_timeout(wait)?;
+        self.said.push(line.clone());
+        self.when.push(at);
+        Ok(line)
     }
 
     /// Waits for the node to end by itself, and says whether it ended
@@ -178,16 +181,47 @@ impl NodeProcess {
     }
 }
 
-/// Ends every node of `nodes` but the one numbered `but`, and says what
-/// each printed and wrote to its standard error, by number.
-fn the_others(nodes: &mut [NodeProcess], but: usize) -> String {
-    let mut stories = String::new();
-    for (number, node) in nodes.iter_mut().enumerate() {
-        if number != but {
-            let _ = write!(stories, "\nnode {number} {}", node.end());
+/// Waits until every node of `nodes` has printed a line that holds `what`,
+/// and returns those lines, by node.
+///
+/// A node that waits for its peers to listen prints nothing while one of
+/// them is missing, for as long as it was given to run. So the nodes are
+/// watched all at once, and a node that ends is seen at once, whichever it
+/// is. If one ends first, or the lines do not all come in time, every node
+/// is ended, and the error says what each printed and wrote to its
+/// standard error.
+fn lines_with(nodes: &mut [NodeProcess], what: &str) -> Result<Vec<String>, String> {
+    let deadline = Instant::now() + PATIENCE;
+    let mut found: Vec<Option<String>> = vec![None; nodes.len()];
+    let mut why = loop {
+        if found.iter().all(Option::is_some) {
+            return Ok(found.into_iter().flatten().collect());
         }
+        if Instant::now() >= deadline {
+            break format!("not every node printed a line with {what:?} in {PATIENCE:?}");
+        }
+        let mut ended = None;
+        for (number, (node, found)) in nodes.iter_mut().zip(&mut found).enumerate() {
+            if found.is_some() {
+                continue;
+            }
+            match node.next_line(Duration::from_millis(5)) {
+                Ok(line) if line.contains(what) => *found = Some(line),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    ended = Some(number);
+                    break;
+                }
+            }
+        }
+        if let Some(number) = ended {
+            break format!("node {number} ended before it printed a line with {what:?}");
+        }
+    };
+    for (number, node) in nodes.iter_mut().enumerate() {
+        let _ = write!(why, "\nnode {number} {}", node.end());
     }
-    stories
+    Err(why)
 }
 
 impl Drop for NodeProcess {
@@ -245,7 +279,8 @@ impl Group {
         let mut clash = String::new();
         // Another process may take a port between the moment it is found
         // free and the moment a node listens at it: then the whole group is
-        // started again, at other ports.
+        // started again, at other ports. The node that lost its port ends,
+        // and the others wait for it to listen.
         for tries in 1..=5 {
             let peers: Vec<String> = peers(tries - 1).iter().map(SocketAddr::to_string).collect();
             let mut nodes: Vec<NodeProcess> = (0..3)
@@ -258,30 +293,20 @@ impl Group {
                     NodeProcess::start(&args)
                 })
                 .collect();
-            let mut clients = Vec::new();
-            let mut failed = None;
-            for (number, node) in nodes.iter_mut().enumerate() {
-                match node.line_with("takes the native protocol at ") {
-                    Ok(line) => clients.push(last_word(&line).parse().expect("an address")),
-                    Err(why) => {
-                        failed = Some((number, why));
-                        break;
-                    }
-                }
-            }
-            match failed {
-                None => {
+            match lines_with(&mut nodes, "takes the native protocol at ") {
+                Ok(lines) => {
+                    let clients = lines
+                        .iter()
+                        .map(|line| last_word(line).parse().expect("an address"))
+                        .collect();
                     return Group {
                         nodes,
                         clients,
                         tries,
                     };
                 }
-                Some((_, why)) if lost_its_port(&why) => clash = why,
-                Some((number, why)) => {
-                    let others = the_others(&mut nodes, number);
-                    panic!("a node did not start: node {number}: {why}{others}")
-                }
+                Err(why) if lost_its_port(&why) => clash = why,
+                Err(why) => panic!("a node did not start: {why}"),
             }
         }
         panic!("no group could be started in five tries: {clash}");
