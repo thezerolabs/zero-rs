@@ -368,7 +368,7 @@ impl BatchStore {
         if log.list()?.iter().any(|name| batch_of(name).is_some()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "a new replica's directory holds batches",
+                "a new replica's log directory holds batches: remove them if the log they hold is not wanted, then format again",
             ));
         }
         let mut superblock = Superblock::open(meta).map_err(log_io)?;
