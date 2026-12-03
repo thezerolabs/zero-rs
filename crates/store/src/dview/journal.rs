@@ -39,6 +39,22 @@
 //! vouches for it. It writes nothing over the record itself: a crash while
 //! opening can harm the copy and nothing else.
 //!
+//! # Letting go
+//!
+//! A segment whose every record the store behind the table holds is
+//! removed. The store behind keeps the number of the last record it holds,
+//! and a journal that holds nothing under a store that holds records of it
+//! reads as a journal that was lost. So the segment that stays must hold
+//! something no crash can take, and what a segment held when the journal
+//! was opened does not count: it may be what a write that failed, or one
+//! that was never synced, left in the cache. A segment is therefore
+//! removed only once the segment that takes the writes holds something
+//! that was written there and synced since the journal was opened: a
+//! record, or the last record written again. Where there is neither, a
+//! mark is written there first and synced, for this alone. It names the
+//! record the store behind holds everything up to, and so vouches for
+//! nothing the journal answers for.
+//!
 //! # Reading
 //!
 //! Opening reads every segment and walks what lies on its units in order.
@@ -166,6 +182,11 @@ pub(crate) struct Journal {
     /// The units taken since the journal was opened, with those it held
     /// then.
     written: u64,
+    /// Whether the current segment holds something that was written and
+    /// synced since the journal was opened. Until it does, no crash may
+    /// find it the only segment: all it is known to hold durably is its
+    /// header, and a journal of a header alone is one that holds nothing.
+    anchored: bool,
     records: Records,
     plain: Vec<u8>,
     out: Vec<u8>,
@@ -547,13 +568,18 @@ impl Journal {
             last,
             hash,
             written,
+            anchored: false,
             records: Records::new(),
             plain: Vec::new(),
             out: Vec::new(),
         };
-        let held = journal.behind.len();
+        // Room is made before more is taken. The segment that stays may
+        // hold nothing durable yet, the last record included: the release
+        // sees to that itself, before it removes anything.
+        let oldest = |journal: &Journal| journal.behind.front().map(|segment| segment.seq);
+        let before = oldest(&journal);
         journal.release(after)?;
-        if !spare.is_empty() || journal.behind.len() < held {
+        if !spare.is_empty() || oldest(&journal) != before {
             journal.dir.sync()?;
         }
         if pos > after && !walk.vouched {
@@ -627,6 +653,7 @@ impl Journal {
             last: 0,
             hash: 0,
             written: 1,
+            anchored: false,
             records: Records::new(),
             plain: Vec::new(),
             out,
@@ -708,6 +735,7 @@ impl Journal {
         self.current.tail += units;
         self.current.last = seq;
         self.written += u64::from(units);
+        self.anchored = true;
         self.last = seq;
         self.hash = hash;
         Ok(())
@@ -737,6 +765,7 @@ impl Journal {
         self.current.tail += units;
         self.current.last = self.current.last.max(self.last);
         self.written += u64::from(units);
+        self.anchored = true;
 
         // The mark only now: it says the sync above returned.
         let at = u64::from(self.current.tail) * unit as u64;
@@ -792,6 +821,7 @@ impl Journal {
         };
         self.file = file;
         self.written += 1;
+        self.anchored = false;
         Ok(())
     }
 
@@ -843,8 +873,30 @@ impl Journal {
     }
 
     /// Lets go of the segments whose every record is numbered `through` or
-    /// lower, oldest first. The current segment is never let go of.
+    /// lower, oldest first. `through` is a record the store behind the
+    /// table holds everything up to, durably. The current segment is never
+    /// let go of.
+    ///
+    /// Before the first is removed, the current segment holds something
+    /// that was written and synced since the journal was opened: where no
+    /// record was, a mark is written for it here. If that mark needs a new
+    /// segment and the disk has no room for one, nothing is let go of and
+    /// nothing is written: a later call does it.
+    ///
+    /// A failed write or sync leaves what the journal holds in doubt, as
+    /// one of [`Journal::append`] does: the journal must not be written
+    /// before it is opened again.
     pub(crate) fn release(&mut self, through: u64) -> Result<(), StoreError> {
+        if self
+            .behind
+            .front()
+            .is_none_or(|oldest| oldest.last > through)
+        {
+            return Ok(());
+        }
+        if !self.anchored && !self.anchor(through)? {
+            return Ok(());
+        }
         while let Some(oldest) = self.behind.front() {
             if oldest.last > through {
                 break;
@@ -853,6 +905,49 @@ impl Journal {
             self.behind.pop_front();
         }
         Ok(())
+    }
+
+    /// Writes a mark after everything the current segment holds and syncs
+    /// it, so that the segment holds something no crash can take. Returns
+    /// false, with nothing written, if the mark needs a new segment and
+    /// the disk has no room for one.
+    ///
+    /// What the segment held when the journal was opened is not known to
+    /// be durable, and a sync now would not make it so: a sync says
+    /// nothing of a write that an earlier sync failed on.
+    ///
+    /// The mark names `through`, a record the store behind the table
+    /// holds, and not the journal's last record, which may not be durable
+    /// yet when an open lets go of segments. A mark for a record the store
+    /// behind holds is never read as damage, whatever becomes of the
+    /// journal's records around it.
+    fn anchor(&mut self, through: u64) -> Result<bool, StoreError> {
+        match self.room(1) {
+            Ok(()) => {}
+            Err(AppendError::Refused(_)) => return Ok(false),
+            Err(AppendError::Failed(e)) => return Err(e),
+        }
+        let unit = self.layout.unit() as u64;
+        let at = u64::from(self.current.tail) * unit;
+        let through = through.min(self.last);
+        self.out.clear();
+        let mark = Mark {
+            through,
+            // The chain hash is kept for the last record alone.
+            hash: if through == self.last { self.hash } else { 0 },
+            open: false,
+            seq: self.current.seq,
+            at,
+            end: at + unit,
+            copies: Vec::new(),
+        };
+        mark.encode(self.layout, &mut self.out);
+        self.file.write_at(at, &self.out)?;
+        self.file.sync()?;
+        self.current.tail += 1;
+        self.written += 1;
+        self.anchored = true;
+        Ok(true)
     }
 }
 
@@ -981,7 +1076,7 @@ impl Reading<'_> {
 #[cfg(test)]
 mod tests {
     use zr_io::{Faults, SimClock, SimDisk};
-    use zr_testkit::stores::IoSteps;
+    use zr_testkit::stores::{IoSteps, StepKind};
 
     use super::*;
 
@@ -1178,6 +1273,9 @@ mod tests {
         assert!(replayed == records(1, 30));
         assert_eq!(journal.last(), 30);
         assert_eq!(journal.bytes(), held + settings.segment_bytes);
+        // This journal has written nothing yet, and its segment is full:
+        // the release goes on to the next one and puts a mark there before
+        // it removes anything.
         journal.release(22).expect("release");
         assert!(
             journal.bytes() < held / 2,
@@ -1195,6 +1293,182 @@ mod tests {
         let (journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 31).expect("open");
         assert!(replayed.is_empty());
         assert_eq!(journal.last(), 31);
+    }
+
+    /// A disk on which a crash takes everything that was not synced.
+    fn losing(seed: u64) -> SimDisk {
+        let disk = SimDisk::new(seed, SimClock::new(0));
+        disk.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        });
+        disk
+    }
+
+    #[test]
+    fn a_release_before_anything_was_written_writes_and_syncs_a_mark_before_it_removes() {
+        let disk = losing(3);
+        let settings = smallest();
+        let (mut journal, _) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        // Records 1 to 4 fill 12 units of segment 1, record 5 all of
+        // segment 2, and records 6 to 9 12 units of segment 3.
+        for seq in 1..=9 {
+            assert_eq!(append(&mut journal, &payload(seq)).expect("append"), seq);
+            journal.tend().expect("tend");
+        }
+        assert_eq!(journal.bytes(), (12 + 19 + 12) * UNIT);
+        drop(journal);
+        // This open writes record 9 again, in 3 units, and a mark for it.
+        let (journal, _) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        assert_eq!(journal.bytes(), (12 + 19 + 16) * UNIT);
+        drop(journal);
+
+        // This one finds nothing to write. What its segment holds it read
+        // from the cache, which says nothing of the disk.
+        let steps = IoSteps::new();
+        let view = steps.wrap(disk.dir(VIEW));
+        let (mut journal, replayed) = open_after(&*view, &settings, 0).expect("open");
+        assert!(replayed == records(1, 9));
+        assert!(!steps.trace().contains(&StepKind::Write));
+        let opened = steps.count() as usize;
+        // Nothing to let go of: nothing is written.
+        journal.release(3).expect("release");
+        assert_eq!(steps.count() as usize, opened);
+        // Segments 1 and 2 go, after a mark in segment 3 that is synced.
+        journal.release(5).expect("release");
+        assert_eq!(
+            steps.trace()[opened..],
+            [
+                StepKind::Write,
+                StepKind::FileSync,
+                StepKind::Remove,
+                StepKind::Remove
+            ]
+        );
+        assert_eq!(journal.bytes(), 17 * UNIT);
+        // A record that was appended and synced does as well as a mark:
+        // segment 3 goes with no write before it.
+        assert_eq!(append(&mut journal, &payload(10)).expect("append"), 10);
+        let appended = steps.count() as usize;
+        journal.release(9).expect("release");
+        assert_eq!(steps.trace()[appended..], [StepKind::Remove]);
+        drop(journal);
+
+        disk.crash();
+        let (journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 9).expect("open");
+        assert!(replayed == records(10, 10));
+        assert_eq!(journal.last(), 10);
+    }
+
+    #[test]
+    fn a_write_that_failed_in_a_new_segment_never_leaves_that_segment_the_only_one() {
+        let settings = smallest();
+        let mut left_a_part = 0;
+        for seed in 0..16 {
+            let what = format!("seed {seed}");
+            let disk = losing(seed);
+            let (mut journal, _) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+            for seq in 1..=4 {
+                assert_eq!(append(&mut journal, &payload(seq)).expect("append"), seq);
+                journal.tend().expect("tend");
+            }
+            // Segment 2 is there, with its header, before the fault.
+            journal.tend().expect("tend");
+            let second = disk.read_file(FILES, &segment_name(2)).expect("segment 2");
+            assert!(second[..UNIT as usize].iter().any(|byte| *byte != 0));
+            // Record 5 goes to segment 2, and its write fails part of the
+            // way through.
+            disk.fail_next_writes(1);
+            match append(&mut journal, &payload(5)) {
+                Err(AppendError::Failed(_)) => {}
+                other => panic!("{what}: {other:?}"),
+            }
+            drop(journal);
+            let second = disk.read_file(FILES, &segment_name(2)).expect("segment 2");
+            let part = second[UNIT as usize..].iter().any(|byte| *byte != 0);
+            left_a_part += u32::from(part);
+
+            // The store behind holds the four records before. The machine
+            // stayed up: the open reads what the write left, from the
+            // cache, and lets go of segment 1. A write that left all of
+            // the record but zeros left the record: it is shown.
+            let (journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 4)
+                .unwrap_or_else(|e| panic!("{what}: the open after the failed write: {e:?}"));
+            let shown = journal.last();
+            assert!(shown == 4 || shown == 5, "{what}: {shown}");
+            assert!(replayed == records(5, shown), "{what}");
+            let files = disk.dir(FILES).list().expect("list");
+            assert_eq!(
+                files.contains(&segment_name(1)),
+                !part,
+                "{what}: a part of the write was left: {part}, and the journal holds {files:?}"
+            );
+            drop(journal);
+
+            // Now the machine goes down. What stays is a journal, not the
+            // header of one, and it holds what the open showed.
+            disk.crash();
+            let (mut journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 4)
+                .unwrap_or_else(|e| panic!("{what}: the open after the crash: {e:?}"));
+            assert!(replayed == records(5, shown), "{what}");
+            assert_eq!(journal.last(), shown, "{what}");
+            let next = shown + 1;
+            assert_eq!(append(&mut journal, &payload(next)).expect("append"), next);
+            drop(journal);
+            disk.crash();
+            let (journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 4)
+                .unwrap_or_else(|e| panic!("{what}: the open after the second crash: {e:?}"));
+            assert!(replayed == records(5, next), "{what}");
+            assert_eq!(journal.last(), next, "{what}");
+        }
+        assert!(left_a_part > 0, "no failed write left a part of itself");
+    }
+
+    #[test]
+    fn a_release_whose_mark_finds_no_room_on_the_disk_lets_go_of_nothing_until_there_is_room() {
+        let disk = losing(5);
+        let settings = smallest();
+        let (mut journal, _) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        for seq in 1..=5 {
+            assert_eq!(append(&mut journal, &payload(seq)).expect("append"), seq);
+        }
+        drop(journal);
+        // This open writes record 5 again: the copy and its mark fill
+        // segment 3. It also makes the file of segment 4, which the next
+        // open would remove, making room: it is removed here instead.
+        let (journal, _) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        assert_eq!(journal.bytes(), (12 + 19 + 19) * UNIT);
+        drop(journal);
+        disk.dir(FILES).remove(&segment_name(4)).expect("remove");
+        disk.set_room(Some(0));
+
+        // This open writes nothing, and its segment is full: the mark a
+        // release needs has to go to the next segment, for which the disk
+        // has no room.
+        let (mut journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        assert!(replayed == records(1, 5));
+        let held = journal.bytes();
+        journal
+            .release(5)
+            .expect("a release with no room for its mark");
+        assert_eq!(journal.bytes(), held);
+        let files = disk.dir(FILES).list().expect("list");
+        for seq in 1..=3 {
+            assert!(files.contains(&segment_name(seq)), "{files:?}");
+        }
+
+        // With room, the mark goes into segment 4, and the three segments
+        // before it, whose every record the store behind holds, go.
+        disk.set_room(None);
+        journal.release(5).expect("release");
+        assert_eq!(journal.bytes(), 2 * UNIT);
+        drop(journal);
+        disk.crash();
+        let (mut journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 5).expect("open");
+        assert!(replayed.is_empty());
+        assert_eq!(journal.last(), 5);
+        assert_eq!(append(&mut journal, &payload(6)).expect("append"), 6);
     }
 
     #[test]
