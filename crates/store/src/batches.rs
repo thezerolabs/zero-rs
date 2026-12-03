@@ -1062,6 +1062,71 @@ mod tests {
     }
 
     #[test]
+    fn a_release_left_in_doubt_by_a_failed_directory_sync_leaves_a_log_the_replica_starts_from_beside_an_untrusted_superblock()
+     {
+        use zr_cluster::{Config, Replica, Role};
+        let mut gaps = 0;
+        for seed in 0..32 {
+            let disk = formatted(700 + seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 6, b"released");
+            let hash = |k: usize| check_batch(&frames[k]).unwrap().hash();
+            let state = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(6),
+                commit_chain_hash: hash(5),
+                base: Lsn(4),
+                base_chain_hash: hash(3),
+                ..SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            // The files go and the sync of the directory fails: which of
+            // the removals a crash of the machine keeps is settled then.
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            assert_eq!(store.run(DiskOp::Release { upto: 4 }), DiskDone::Failed);
+            drop(store);
+            // The process starts again on the machine's cache, which shows
+            // none of them.
+            disk.crash_process();
+            let (store, found, _) = boot(&disk);
+            assert_eq!(firsts(&found), [5, 6], "seed {seed}");
+            drop(store);
+            // The machine crashes, and the next start finds a copy of the
+            // superblock damaged: it names no base.
+            disk.crash();
+            let back: Vec<u64> = (1..=4)
+                .filter(|&first| disk.dir(LOG).exists(&batch_file(first)).unwrap())
+                .collect();
+            let gap = back.windows(2).any(|w| w[1] > w[0] + 1)
+                || back.last().is_some_and(|&last| last < 4);
+            gaps += u32::from(gap);
+            let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+            sb.write_at(100, &[0xa5; 8]).unwrap();
+            sb.sync().unwrap();
+            drop(sb);
+            let (_, found, _) = boot(&disk);
+            assert!(found.superblock.is_none(), "seed {seed}");
+            let reported = firsts(&found);
+            // The replica starts from what the store reports, whatever
+            // came back below the base: it recovers, and its log holds
+            // every batch after the base, each of which it acknowledged.
+            let mut out = Vec::new();
+            let replica = Replica::new(Config::new(9, 0, 1, 3, seed), found, 0, &mut out)
+                .unwrap_or_else(|e| {
+                    panic!("seed {seed}: {back:?} came back, {reported:?} reported: {e:?}")
+                });
+            assert_eq!(replica.role(), Role::Recovering, "seed {seed}");
+            assert!(replica.base() <= Lsn(4), "seed {seed}: {reported:?}");
+            assert_eq!(replica.head(), Lsn(6), "seed {seed}: {reported:?}");
+            assert_eq!(replica.hash_at(Lsn(5)), Some(hash(4)), "seed {seed}");
+            assert_eq!(replica.hash_at(Lsn(6)), Some(hash(5)), "seed {seed}");
+        }
+        assert!(gaps > 0, "no crash left a gap among the files released");
+    }
+
+    #[test]
     fn a_damaged_batch_written_again_is_whole_and_its_neighbours_are_untouched() {
         let disk = formatted(3);
         let (mut store, _, _) = boot(&disk);
