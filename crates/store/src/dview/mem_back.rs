@@ -107,8 +107,8 @@ impl MemBackDisk {
         }
     }
 
-    /// From now on no step makes anything durable, until
-    /// [`MemBackDisk::release`].
+    /// From now on no step makes anything durable, and a store that must
+    /// wait for its back waits, until [`MemBackDisk::release`].
     pub fn hold(&self) {
         self.lock().held = true;
     }
@@ -134,6 +134,20 @@ impl MemBackDisk {
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Returns once the back is not held.
+    fn wait_released(&self) {
+        let mut durable = self.lock();
+        durable.waiting += 1;
+        while durable.held {
+            durable = self
+                .inner
+                .1
+                .wait(durable)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        durable.waiting -= 1;
     }
 }
 
@@ -295,6 +309,14 @@ impl Back for MemBack {
 
     fn ready(&self) -> bool {
         self.pending.is_none()
+    }
+
+    fn wait(&mut self) -> Result<(), BackError> {
+        while self.pending.is_some() {
+            self.disk.wait_released();
+            self.step(u64::MAX)?;
+        }
+        Ok(())
     }
 
     fn version(&self) -> Arc<dyn BackVersion> {

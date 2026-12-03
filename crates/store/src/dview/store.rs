@@ -3,6 +3,7 @@
 
 use std::mem;
 use std::sync::Arc;
+use std::time::Instant;
 
 use zr_core::{Lsn, StoreError, ViewBatch, ViewStore};
 use zr_io::Dir;
@@ -12,7 +13,7 @@ use super::config::DiskViewConfig;
 use super::journal::{AppendError, Journal, JournalSettings};
 use super::mem_back::{MemBack, MemBackDisk};
 use super::reader::{Shared, State};
-use super::table::{Account, Table};
+use super::table::{Account, Table, growth};
 use crate::util::{le_u32, le_u64, stopped};
 
 /// The bytes of a record before its entries: the checkpoint and the two
@@ -87,6 +88,15 @@ fn told(e: BackError) -> StoreError {
     }
 }
 
+/// Whether `e` says the disk has no room.
+fn no_room(e: &StoreError) -> bool {
+    match e {
+        StoreError::Full(_) => true,
+        StoreError::Io(e) => e.kind() == std::io::ErrorKind::StorageFull,
+        _ => false,
+    }
+}
+
 /// Figures of a [`DiskViewStore`], read with [`DiskViewStore::stats`].
 ///
 /// A size counts an entry as 8 bytes, its key and its value; a deleted key
@@ -131,9 +141,11 @@ pub struct DiskViewStats {
 /// journal that covered it are let go of. A key is read from the table that
 /// takes commits, then from the one handed on, then from the store behind.
 ///
-/// There is never a second table handed on while the first is owed: the
-/// table that takes commits takes them until the store behind is ready for
-/// it.
+/// Memory is bounded by the settings, whatever the store behind does: there
+/// is never a second table handed on while the first is owed. A commit that
+/// would fill the table while one is owed waits for the store behind before
+/// it writes anything. The waits and their time are counted
+/// ([`DiskViewStats::waits`]).
 ///
 /// When a commit returns an error, nothing that can be read has changed. A
 /// failed write or sync stops the store: every later commit is refused,
@@ -365,6 +377,14 @@ impl DiskViewStore {
             || self.behind() >= self.config.journal_bound()
     }
 
+    /// Whether a batch that may add `grows` bytes to the table, and whose
+    /// record takes `record` bytes of journal, would leave the table to be
+    /// handed on.
+    fn would_fill(&self, grows: u64, record: u64) -> bool {
+        self.shared.account.active().saturating_add(grows) >= self.config.table_bytes
+            || self.behind().saturating_add(record) >= self.config.journal_bound()
+    }
+
     /// Freezes the table that takes commits and hands it to the store
     /// behind, which is ready for it. A new table takes the commits.
     fn hand_on(&mut self) -> Result<(), BackError> {
@@ -455,9 +475,31 @@ impl ViewStore for DiskViewStore {
                 "a commit at checkpoint {checkpoint} is behind the current checkpoint {current}"
             )));
         }
-        self.check_batch(batch)?;
+        let size = self.check_batch(batch)?;
         if batch.is_empty() && checkpoint == current {
             return Ok(());
+        }
+
+        // The one place a commit waits for more than its own sync: the
+        // table this batch would fill cannot be handed on while the one
+        // before it is owed, and a second table is never frozen.
+        if !self.back.ready() && self.would_fill(growth(batch), self.journal.record_bytes(size)) {
+            let began = Instant::now();
+            let waited = self.back.wait();
+            let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.waits += 1;
+            self.wait_nanos = self.wait_nanos.saturating_add(nanos);
+            let settled = match waited {
+                Ok(()) => self.settle(),
+                // No room on the disk: nothing was written, and the store
+                // goes on.
+                Err(BackError::Store(e)) if no_room(&e) => return Err(e),
+                Err(e) => Err(told(e)),
+            };
+            if let Err(e) = settled {
+                self.failed = true;
+                return Err(e);
+            }
         }
 
         let written = self.journal.append(|out| encode(out, batch, checkpoint));

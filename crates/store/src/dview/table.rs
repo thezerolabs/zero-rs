@@ -42,6 +42,16 @@ pub(crate) fn entry_size(key: usize, value: usize) -> u64 {
     8 + key as u64 + value as u64
 }
 
+/// The most `batch` can add to a table: the size of every entry it names.
+pub(crate) fn growth(batch: &ViewBatch) -> u64 {
+    let puts = batch
+        .puts
+        .iter()
+        .map(|(key, value)| entry_size(key.len(), value.len()));
+    let deletes = batch.deletes.iter().map(|key| entry_size(key.len(), 0));
+    puts.chain(deletes).fold(0, u64::saturating_add)
+}
+
 /// The bytes the store's tables hold, kept where any thread can read them.
 ///
 /// The table that takes commits is counted by the store. A table handed to

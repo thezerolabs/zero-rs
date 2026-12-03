@@ -636,6 +636,12 @@ impl Journal {
         self.written * self.layout.unit() as u64
     }
 
+    /// The bytes the journal takes for a record of `payload` bytes.
+    pub(crate) fn record_bytes(&self, payload: usize) -> u64 {
+        let units = 1 + u64::from(self.layout.frame_units(batch_len(payload)));
+        units * self.layout.unit() as u64
+    }
+
     /// Writes the next record, whose bytes `fill` appends, and syncs it.
     /// Returns its number.
     pub(crate) fn append(&mut self, fill: impl FnOnce(&mut Vec<u8>)) -> Result<u64, AppendError> {

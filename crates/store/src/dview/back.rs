@@ -220,6 +220,10 @@ pub(crate) trait Back: Send {
     /// install is owed or while the back is at a bound of its own.
     fn ready(&self) -> bool;
 
+    /// Does owed work, waiting where it must, until [`Back::ready`] is
+    /// true. The front calls it only at its own hard bound.
+    fn wait(&mut self) -> Result<(), BackError>;
+
     /// The back as it is now, for readers. Later steps do not change what
     /// it shows.
     fn version(&self) -> Arc<dyn BackVersion>;

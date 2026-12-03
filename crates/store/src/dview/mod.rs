@@ -12,8 +12,9 @@
 //! * The journal keeps every commit the store behind does not hold. Opening
 //!   reads it and puts those commits back into the table; nothing is ever
 //!   cut from it.
-//! * There are two tables at most: one that takes commits and one that is
-//!   handed on.
+//! * Memory is bounded by the settings: one table that takes commits and at
+//!   most one that is handed on. A commit that would need a third waits for
+//!   the store behind, and the wait is counted.
 //!
 //! Here the store behind is one kept in memory ([`MemBackDisk`]), which a
 //! test holds across a crash as a disk holds its files.

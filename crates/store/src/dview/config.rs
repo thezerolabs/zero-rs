@@ -28,7 +28,8 @@ pub struct DiskViewConfig {
     pub scan_page_bytes: usize,
     /// The size the table in memory may reach before it is handed to the
     /// store behind it, where an entry counts as 8 bytes plus its key and
-    /// value. Default 64 MiB.
+    /// value. The store holds at most two tables, each at most this and one
+    /// batch more. Default 64 MiB.
     pub table_bytes: u64,
     /// The size of a segment of the journal. A whole number of units of
     /// 4096 bytes (of the device's alignment for direct writes, where that
