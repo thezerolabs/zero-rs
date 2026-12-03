@@ -94,12 +94,18 @@ fn a_blob_put_after_the_first_opening_was_cut_short_is_there_after_a_crash() {
     drop(FileBlobStore::new(steps.wrap(disk(0).dir(DIR))).unwrap());
     let count = steps.count();
     assert!(count > SHARDS as u64, "{count} steps to open a new store");
-    for seed in SEEDS {
+    // Each seed picks its own step. One more case dies at the last step,
+    // the sync of the store's directory once every subdirectory is made,
+    // which the seeds pick only now and then.
+    let cuts = SEEDS
+        .map(|seed| (seed, None))
+        .chain([(SEEDS.start, Some(count))]);
+    for (seed, last) in cuts {
         let disk = disk(seed);
         let mut rng = Rng::new(seed);
         // The process dies before that step, with some of the subdirectories
         // made and nothing synced above them; the machine stays up.
-        let at = 1 + rng.below(count);
+        let at = last.unwrap_or_else(|| 1 + rng.below(count));
         let dying = disk.clone();
         let steps = IoSteps::crash_at(at, move || dying.crash_process());
         assert!(FileBlobStore::new(steps.wrap(disk.dir(DIR))).is_err());
