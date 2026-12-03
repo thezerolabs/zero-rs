@@ -74,10 +74,17 @@ pub enum Body {
         log_view: u64,
         /// The sender's commit point.
         commit: u64,
-        /// The last position of the sender's log.
+        /// The last position of the sender's log. Where `whole` is false
+        /// its last batch may end later: a batch whose header is gone is
+        /// taken to end where it starts.
         head: u64,
-        /// The chain hash there.
+        /// The chain hash there, or 0 where it is not known.
         head_hash: u64,
+        /// Whether the sender's log may be the one the view starts from:
+        /// the chain hash of every batch known, and every batch above the
+        /// commit point intact. A log that is not whole is never chosen,
+        /// and its head is a lower bound (D315).
+        whole: bool,
     },
     /// From the new primary: the view has started, with this log.
     StartView {
@@ -298,11 +305,13 @@ impl Message {
                 commit,
                 head,
                 head_hash,
+                whole,
             } => {
                 put_u64(out, *log_view);
                 put_u64(out, *commit);
                 put_u64(out, *head);
                 put_u64(out, *head_hash);
+                out.push(u8::from(*whole));
             }
             Body::StartView { commit, head } => {
                 put_u64(out, *commit);
@@ -431,6 +440,11 @@ impl Message {
                 commit: r.u64()?,
                 head: r.u64()?,
                 head_hash: r.u64()?,
+                whole: match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(DecodeError("a flag is neither 0 nor 1")),
+                },
             },
             START_VIEW => Body::StartView {
                 commit: r.u64()?,
@@ -656,6 +670,14 @@ mod tests {
                 commit: 2,
                 head: 6,
                 head_hash: 5,
+                whole: true,
+            },
+            Body::DoViewChange {
+                log_view: 1,
+                commit: 2,
+                head: 4,
+                head_hash: 0,
+                whole: false,
             },
             Body::StartView { commit: 2, head: 6 },
             Body::HeadersRequest { after: 4 },
@@ -771,6 +793,37 @@ mod tests {
             assert!(Message::decode(&Bytes::from(out)).is_err());
         }
         assert!(Message::decode(&Bytes::from_static(&[0; 40])).is_err());
+    }
+
+    #[test]
+    fn a_do_view_change_whose_flag_is_neither_0_nor_1_is_refused() {
+        for whole in [false, true] {
+            let m = Message {
+                cluster_id: 7,
+                partition: 3,
+                from: 2,
+                view: 9,
+                body: Body::DoViewChange {
+                    log_view: 1,
+                    commit: 2,
+                    head: 6,
+                    head_hash: 5,
+                    whole,
+                },
+            };
+            let mut out = Vec::new();
+            m.encode(&mut out);
+            assert_eq!(
+                out.last(),
+                Some(&u8::from(whole)),
+                "the flag is the last byte"
+            );
+            *out.last_mut().unwrap() = 2;
+            assert_eq!(
+                Message::decode(&Bytes::from(out)),
+                Err(DecodeError("a flag is neither 0 nor 1"))
+            );
+        }
     }
 
     #[test]

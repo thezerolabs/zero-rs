@@ -427,6 +427,9 @@ struct Dvc {
     commit: u64,
     head: u64,
     head_hash: u64,
+    /// Whether the log may be chosen; where it may not, `head` is a lower
+    /// bound of where it ends (D315).
+    whole: bool,
 }
 
 /// A replica asking its peers whether they have stopped hearing from the
@@ -1218,12 +1221,14 @@ impl Replica {
                 commit,
                 head,
                 head_hash,
+                whole,
             } => {
                 let d = Dvc {
                     log_view,
                     commit,
                     head,
                     head_hash,
+                    whole,
                 };
                 self.on_dvc(now, from, view, d, out)
             }
@@ -1746,6 +1751,7 @@ impl Replica {
             commit: d.commit,
             head: d.head,
             head_hash: d.head_hash,
+            whole: d.whole,
         };
         self.send(to, body, out);
     }
@@ -2864,6 +2870,7 @@ impl Replica {
                 commit: self.commit,
                 head,
                 head_hash: self.log.hash_at(head).unwrap_or(0),
+                whole: self.clean(),
             };
             if primary == me {
                 self.dvcs[me as usize] = Some(d);
