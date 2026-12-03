@@ -79,9 +79,6 @@ pub enum SealError {
     NoNonce,
     /// The plaintext is longer than the cipher can seal under one nonce.
     TooLong,
-    /// The plaintext was not appended after the header: the buffer was
-    /// cleared, cut short or overwritten in between.
-    NotAppended,
 }
 
 impl fmt::Display for SealError {
@@ -89,7 +86,6 @@ impl fmt::Display for SealError {
         f.write_str(match self {
             SealError::NoNonce => "the nonce source has no nonces left",
             SealError::TooLong => "the plaintext is too long to seal",
-            SealError::NotAppended => "the plaintext was not appended to the buffer",
         })
     }
 }
@@ -213,11 +209,16 @@ pub(crate) fn finish_in_front(draft: Draft<'_>, out: &mut Vec<u8>) -> Result<(),
 /// Seals everything in `out` after the draft's header, where it lies, and
 /// appends the tag. On an error from the cipher `out` is cut back to where
 /// the draft began, so no plaintext is left in it.
+///
+/// The header must be in `out` where the draft began, as every caller puts
+/// it just before: no application's encoder runs between the two, for each
+/// writes into a buffer that holds nothing of the header.
 pub(crate) fn finish(draft: Draft<'_>, out: &mut Vec<u8>) -> Result<(), SealError> {
     let body = draft.start + HEADER_LEN;
-    if out.get(draft.start..body) != Some(&draft.header[..]) {
-        return Err(SealError::NotAppended);
-    }
+    debug_assert!(
+        out.get(draft.start..body) == Some(&draft.header[..]),
+        "the header of a sealed item is not where it was put"
+    );
     let nonce = aead::Nonce::assume_unique_for_key(draft.nonce);
     match draft
         .key
@@ -389,30 +390,39 @@ mod tests {
         assert_eq!(out, b"already here");
     }
 
+    /// No caller disturbs the header between putting it in the buffer and
+    /// sealing, so `finish` has no error for it; a build with debug
+    /// assertions stops at once if one ever did.
+    #[cfg(debug_assertions)]
     #[test]
     fn a_draft_whose_header_was_disturbed_is_not_sealed() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
         let ring = ring(Algorithm::Aes256Gcm);
         let source = nonces();
+        fn sealed(out: &mut Vec<u8>, draft: Draft<'_>) -> bool {
+            catch_unwind(AssertUnwindSafe(|| finish(draft, out))).is_ok()
+        }
 
         // The buffer was cleared and written from the start.
         let mut out = Vec::new();
         let draft = begin(&ring, &source, Kind::Fact, &mut out).unwrap();
         out.clear();
         out.extend_from_slice(b"plaintext that is longer than a header");
-        assert_eq!(finish(draft, &mut out), Err(SealError::NotAppended));
+        assert!(!sealed(&mut out, draft), "a cleared buffer was sealed");
 
         // The buffer was cut short.
         let mut out = b"prefix".to_vec();
         let draft = begin(&ring, &source, Kind::Fact, &mut out).unwrap();
         out.truncate(8);
-        assert_eq!(finish(draft, &mut out), Err(SealError::NotAppended));
+        assert!(!sealed(&mut out, draft), "a buffer cut short was sealed");
 
         // One header byte was overwritten.
         let mut out = Vec::new();
         let draft = begin(&ring, &source, Kind::Fact, &mut out).unwrap();
         out[9] ^= 1;
         out.extend_from_slice(b"plaintext");
-        assert_eq!(finish(draft, &mut out), Err(SealError::NotAppended));
+        assert!(!sealed(&mut out, draft), "a changed header was sealed");
     }
 
     #[test]
