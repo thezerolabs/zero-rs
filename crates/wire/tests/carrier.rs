@@ -3482,64 +3482,141 @@ fn a_subscription_that_ends_while_its_unsubscribe_waits_is_ended_once_in_either_
 
 #[test]
 fn a_request_under_the_id_of_a_subscription_is_refused_before_it_reaches_the_gateway() {
-    let mut rig = Rig::open(WireConfig::default());
-    rig.send(&message_frame(&Message::subscribe(1, "t")));
-    assert_eq!(rig.counts(), (1, 1));
+    // Each kind of request, one in a batch beside a command with an id of
+    // its own, and one too large to take.
+    let config = WireConfig {
+        max_frame: 1024,
+        ..WireConfig::default()
+    };
+    let under: [fn(RequestId) -> Vec<u8>; 8] = [
+        |id| message_frame(&query(id)),
+        |id| message_frame(&command(id)),
+        |id| message_frame(&Message::signal(id, "typing", "t", "")),
+        |id| message_frame(&Message::subscribe(id, "other")),
+        |id| {
+            let mut bytes = Vec::new();
+            frame::put_store_blob(&mut bytes, id, b"", b"hello", usize::MAX).unwrap();
+            bytes
+        },
+        |id| {
+            let mut bytes = Vec::new();
+            frame::put_load_blob(&mut bytes, id, b"", &sample_blob()).unwrap();
+            bytes
+        },
+        |id| batch_frame(b"", &[query(id), command(id + 1)]),
+        |id| message_frame(&Message::command(id, "n", "k", vec![1u8; 2000])),
+    ];
+    const BATCH: usize = 6;
+    let mut rig = Rig::open(config);
+    let mut client = Subscriber::default();
+    let mut dropped = Vec::new();
+    let mut id = 0;
 
     // While the subscribe waits for its answer, and once it is in place,
-    // nothing else may go under its id.
-    for round in 0..2 {
-        let mut bytes = message_frame(&query(1));
-        bytes.extend_from_slice(&message_frame(&command(1)));
-        bytes.extend_from_slice(&message_frame(&Message::signal(1, "typing", "t", "")));
-        bytes.extend_from_slice(&message_frame(&Message::subscribe(1, "other")));
-        frame::put_store_blob(&mut bytes, 1, b"", b"hello", usize::MAX).unwrap();
-        frame::put_load_blob(&mut bytes, 1, b"", &sample_blob()).unwrap();
-        // In a batch too.
-        bytes.extend_from_slice(&batch_frame(b"", &[query(1), command(2)]));
-        rig.send(&bytes);
-        let events = rig.read();
-        let refused: Vec<(RequestId, RefusalCode)> = events
-            .iter()
-            .filter_map(|event| match event {
-                ClientEvent::Outbound(Outbound {
-                    request,
-                    reply: Reply::Refused(refusal),
-                }) => Some((*request, refusal.code)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(refused, vec![(1, RefusalCode::BadMessage); 7], "{events:?}");
-        assert!(rig.gateway.stored.is_empty());
-        assert!(rig.gateway.loaded.is_empty());
-        // Only the command of the batch, which has an id of its own, went
-        // on.
-        let taken: Vec<RequestId> = rig.gateway.take().iter().map(|m| m.request).collect();
-        if round == 0 {
-            assert_eq!(taken, vec![1, 2]);
-            assert_eq!(rig.counts(), (2, 1));
-            rig.deliver(2, answer(1));
-            rig.deliver(1, subscribed());
-        } else {
-            assert_eq!(taken, vec![2]);
-            assert_eq!(rig.counts(), (1, 1));
-            rig.deliver(2, answer(1));
+    // nothing else may go under its id. The refusal is under that id, which
+    // the client takes to end the subscription, so it ends here and in the
+    // gateway too.
+    for answered in [false, true] {
+        for (at, request) in under.iter().enumerate() {
+            id += 10;
+            rig.send(&message_frame(&Message::subscribe(id, "t")));
+            client.asked(id);
+            if answered {
+                rig.deliver(id, subscribed());
+            }
+            client.take(&rig.read());
+            assert_eq!(rig.gateway.take().len(), 1);
+            assert_eq!(rig.counts(), (usize::from(!answered), 1));
+
+            rig.send(&request(id));
+            let events = rig.read();
+            assert_eq!(bad_messages(&events), vec![id], "{at}: {events:?}");
+            client.take(&events);
+            assert!(client.asked.is_empty() && client.open.is_empty(), "{at}");
+            assert_eq!(rig.carrier.subscriptions(), 0, "{at}");
+            dropped.push(id);
+            assert_eq!(rig.gateway.dropped, dropped, "{at}");
+            assert!(rig.gateway.stored.is_empty() && rig.gateway.loaded.is_empty());
+            // Only the command of the batch, which has an id of its own,
+            // went on.
+            let taken: Vec<RequestId> = rig.gateway.take().iter().map(|m| m.request).collect();
+            match at {
+                BATCH => {
+                    assert_eq!(taken, vec![id + 1]);
+                    rig.deliver(id + 1, answer(1));
+                }
+                _ => assert!(taken.is_empty(), "{at}: {taken:?}"),
+            }
+            rig.read();
+            if !answered {
+                // The subscribe is answered all the same, which opens nothing
+                // on either side and frees its slot.
+                assert_eq!(rig.counts(), (1, 0), "{at}");
+                rig.deliver(id, subscribed());
+                client.take(&rig.read());
+                assert!(client.open.is_empty(), "{at}");
+            }
+            assert_eq!(rig.counts(), (0, 0), "{at}");
         }
-        assert_eq!(rig.counts(), (0, 1));
-        rig.read();
     }
 
-    // Its unsubscribe is the one message that may, and when that is
-    // answered the id is free.
-    rig.send(&message_frame(&Message::unsubscribe(1, "t")));
-    assert_eq!(rig.gateway.take().len(), 1);
-    rig.send(&message_frame(&query(1)));
+    // Its unsubscribe is the one message that may go under it. Anything
+    // else sent while that waits is refused all the same, and ends the
+    // subscription at once.
+    id += 10;
+    rig.send(&message_frame(&Message::subscribe(id, "t")));
+    rig.deliver(id, subscribed());
+    rig.send(&message_frame(&Message::unsubscribe(id, "t")));
+    assert_eq!(rig.gateway.take().len(), 2);
+    rig.read();
+    assert_eq!(rig.counts(), (1, 1));
+    rig.send(&message_frame(&query(id)));
+    assert_eq!(bad_messages(&rig.read()), vec![id]);
     assert!(rig.gateway.take().is_empty());
-    rig.deliver(1, Reply::Unsubscribed);
+    dropped.push(id);
+    assert_eq!(rig.gateway.dropped, dropped);
+    assert_eq!(rig.counts(), (1, 0));
+    // The unsubscribe is answered as ever, and the id names nothing.
+    rig.deliver(id, Reply::Unsubscribed);
     assert_eq!(rig.counts(), (0, 0));
-    rig.send(&message_frame(&query(1)));
+    rig.send(&message_frame(&query(id)));
     assert_eq!(rig.gateway.take().len(), 1);
     assert_eq!(rig.counts(), (1, 0));
+}
+
+#[test]
+fn a_request_under_the_id_of_a_subscription_ends_it_in_the_gateway_too() {
+    let t = || Bytes::from_static(b"t");
+
+    // Once it is in place.
+    let mut seam = Seam::open();
+    seam.send(&Message::subscribe(1, "t"));
+    seam.reply(1, subscribed());
+    seam.events();
+    seam.send(&query(1));
+    assert_eq!(seam.refusals(), vec![1]);
+    assert_eq!(seam.gateway(), (0, 0));
+    assert_eq!(seam.carrier(), (0, 0));
+    assert_eq!(seam.gateway.backend().dropped, vec![(1, t())]);
+    // What the backend still sends for it goes nowhere.
+    seam.reply(1, push(1));
+    assert!(seam.events().is_empty());
+
+    // While the subscribe is on its way.
+    let mut seam = Seam::open();
+    seam.send(&Message::subscribe(1, "t"));
+    seam.send(&command(1));
+    assert_eq!(seam.refusals(), vec![1]);
+    assert_eq!(seam.gateway(), (1, 0));
+    assert_eq!(seam.carrier(), (1, 0));
+    assert_eq!(seam.gateway.backend().dropped, vec![(1, t())]);
+    // The subscribe is answered all the same, which opens nothing.
+    seam.reply(1, subscribed());
+    assert_eq!(seam.events(), vec![reply_event(1, subscribed())]);
+    assert_eq!(seam.gateway(), (0, 0));
+    assert_eq!(seam.carrier(), (0, 0));
+    seam.reply(1, push(1));
+    assert!(seam.events().is_empty());
 }
 
 #[test]
