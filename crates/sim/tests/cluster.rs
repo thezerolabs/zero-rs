@@ -989,6 +989,7 @@ fn frames_about_views(log_view: u64) -> [Body; 7] {
             commit: 0,
             head: 0,
             head_hash: 0,
+            whole: true,
         },
         Body::StartView { commit: 0, head: 0 },
         Body::Commit {

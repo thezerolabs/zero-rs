@@ -75,6 +75,7 @@ fn frames() -> Vec<Body> {
             commit: 0,
             head: 0,
             head_hash: 0,
+            whole: true,
         },
         Body::StartView { commit: 0, head: 0 },
         Body::Commit {
@@ -160,6 +161,7 @@ fn a_do_view_change_that_names_a_log_view_after_its_own_view_is_refused() {
             commit: 0,
             head: 0,
             head_hash: 0,
+            whole: true,
         };
         hand(&mut g, to, from as u16, view + 1, body);
         if log_view > view + 1 {
@@ -349,6 +351,7 @@ fn a_frame_that_changes_the_view_counts_only_from_a_member_of_the_group() {
                 commit: 0,
                 head: 0,
                 head_hash: 0,
+                whole: true,
             },
             Body::StartView { commit: 0, head: 0 },
             Body::Commit {
