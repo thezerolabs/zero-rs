@@ -123,7 +123,11 @@ pub trait File: Send {
     fn len(&self) -> io::Result<u64>;
 
     /// Reads into `buf` at `offset`. Returns the number of bytes read, which
-    /// is less than `buf.len()` only at the end of the file.
+    /// is less than `buf.len()` only at the end of the file. A read that the
+    /// system answers in parts, or that a signal interrupts, is not seen
+    /// here: the files of this crate read on until they have what they asked
+    /// for or the end of the file, in one loop that the simulated disk's
+    /// reads go through too.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
 
     /// Writes all of `data` at `offset`, extending the file if needed.
@@ -228,9 +232,137 @@ pub fn check_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Reads `buf.len()` bytes at `offset` through `raw`, one read call of the
+/// file as the system answers it: up to as many bytes as it is given room
+/// for, fewer at the end of the file, and fewer anywhere, or an error of
+/// the kind `Interrupted`, when a signal comes or the file system answers in
+/// parts. Calls `raw` again for the rest until the buffer is full, `raw`
+/// returns 0 at the end of the file, or it fails with another error, and
+/// makes a call that was interrupted again. Returns the bytes read, fewer
+/// than `buf.len()` only at the end of the file, as [`File::read_at`]
+/// promises.
+///
+/// Every file of this crate reads through it, the simulated disk's too, so
+/// that a read cut short is handled in one place and the simulator's short
+/// reads test that place. What it costs a read that the first call answers
+/// whole is one comparison besides that call; a read that ends at the end
+/// of the file makes a second call, which returns 0.
+pub(crate) fn read_whole(
+    offset: u64,
+    buf: &mut [u8],
+    mut raw: impl FnMut(u64, &mut [u8]) -> io::Result<usize>,
+) -> io::Result<usize> {
+    let want = buf.len();
+    let mut done = 0;
+    loop {
+        match raw(offset + done as u64, &mut buf[done..]) {
+            // `raw` never returns more than it was given room for; `>=` only
+            // keeps a call that broke that promise from indexing past the end.
+            Ok(n) if n >= want - done => return Ok(want),
+            Ok(0) => return Ok(done),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file of `len` bytes, each its own offset's low byte, read through
+    /// [`read_whole`] by a raw read that answers with at most the next of
+    /// `answers` bytes per call (0 standing for an interrupted call) and in
+    /// full once they are used up. Returns what was read and the offsets of
+    /// the calls made.
+    fn read_through(
+        len: u64,
+        offset: u64,
+        want: usize,
+        answers: &[usize],
+    ) -> (io::Result<usize>, Vec<u8>, Vec<u64>) {
+        let mut calls = Vec::new();
+        let mut answers = answers.iter();
+        let mut buf = vec![0xeeu8; want];
+        let read = read_whole(offset, &mut buf, |at, part| {
+            calls.push(at);
+            let there = (part.len() as u64).min(len.saturating_sub(at)) as usize;
+            let n = match answers.next() {
+                Some(0) if there > 0 => return Err(io::ErrorKind::Interrupted.into()),
+                Some(&most) => there.min(most),
+                None => there,
+            };
+            for (i, b) in part[..n].iter_mut().enumerate() {
+                *b = (at + i as u64) as u8;
+            }
+            Ok(n)
+        });
+        (read, buf, calls)
+    }
+
+    #[test]
+    fn a_read_answered_whole_takes_one_call_and_one_at_the_end_of_the_file_takes_two() {
+        let (read, buf, calls) = read_through(10_000, 100, 4096, &[]);
+        assert_eq!(read.unwrap(), 4096);
+        assert_eq!(calls, [100]);
+        assert!(buf.iter().enumerate().all(|(i, b)| *b == (100 + i) as u8));
+
+        // Over the end: the first call returns what there is, the second 0.
+        let (read, buf, calls) = read_through(1000, 900, 4096, &[]);
+        assert_eq!(read.unwrap(), 100);
+        assert_eq!(calls, [900, 1000]);
+        assert!(
+            buf[..100]
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == (900 + i) as u8)
+        );
+        assert!(buf[100..].iter().all(|b| *b == 0xee));
+
+        // At or past the end, one call that returns 0.
+        let (read, _, calls) = read_through(1000, 1000, 64, &[]);
+        assert_eq!(read.unwrap(), 0);
+        assert_eq!(calls, [1000]);
+        let (read, _, calls) = read_through(1000, 5000, 64, &[]);
+        assert_eq!(read.unwrap(), 0);
+        assert_eq!(calls, [5000]);
+
+        // An empty buffer: one call, which has no room to fill.
+        let (read, _, calls) = read_through(1000, 10, 0, &[]);
+        assert_eq!(read.unwrap(), 0);
+        assert_eq!(calls, [10]);
+    }
+
+    #[test]
+    fn a_read_cut_short_or_interrupted_reads_on_from_where_it_stopped() {
+        let (read, buf, calls) = read_through(10_000, 7, 1000, &[300, 0, 1, 0, 0, 450]);
+        assert_eq!(read.unwrap(), 1000);
+        assert_eq!(calls, [7, 307, 307, 308, 308, 308, 758]);
+        assert!(buf.iter().enumerate().all(|(i, b)| *b == (7 + i) as u8));
+
+        // Cut short and then at the end of the file.
+        let (read, buf, calls) = read_through(500, 0, 1000, &[200, 0]);
+        assert_eq!(read.unwrap(), 500);
+        assert_eq!(calls, [0, 200, 200, 500]);
+        assert!(buf[..500].iter().enumerate().all(|(i, b)| *b == i as u8));
+    }
+
+    #[test]
+    fn a_read_that_fails_is_given_up_with_its_error() {
+        let mut calls = 0;
+        let mut buf = [0u8; 100];
+        let read = read_whole(0, &mut buf, |_, part| {
+            calls += 1;
+            if calls == 1 {
+                Ok(part.len() / 2)
+            } else {
+                Err(io::Error::other("the device is gone"))
+            }
+        });
+        assert_eq!(read.unwrap_err().to_string(), "the device is gone");
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn names_must_be_single_components() {

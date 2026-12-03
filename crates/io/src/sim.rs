@@ -81,7 +81,7 @@ use zr_core::Nanos;
 
 use crate::clock::{Clock, SimClock};
 use crate::flush::{gather_bound, smoothed};
-use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
+use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name, read_whole};
 
 /// The unit in which a write can be torn.
 const SECTOR: usize = 512;
@@ -293,10 +293,15 @@ pub struct Faults {
     /// read of one byte or none is never cut short.
     ///
     /// It models what a read call may do: a signal that comes during the
-    /// read, a file system or a network disk that answers in parts. It is
-    /// there to find a reader that takes the shorter answer for the end of
-    /// the file: a log that cuts off what follows, a store that takes a
-    /// snapshot it read in part for one that is damaged.
+    /// read, a file system or a network disk that answers in parts. The cut
+    /// is made below [`File::read_at`], in the one call it makes of the
+    /// disk, and `read_at` reads on through the loop every file of this
+    /// crate reads through, so that this fault tests the loop the real
+    /// files use: a reader never sees a read cut short. It is there to find
+    /// a file whose reads stop short, and so a reader that would take the
+    /// shorter answer for the end of the file: a log that cuts off what
+    /// follows, a store that takes a snapshot it read in part for one that
+    /// is damaged.
     pub short_read: (u64, u64),
 }
 
@@ -1433,13 +1438,20 @@ impl Disk {
         left
     }
 
-    /// One read of the file `id` as a device answers it: up to `buf.len()`
-    /// bytes at `offset`, fewer at the end of the file, and by the chance of
-    /// the fault settings fewer than there are, or none, interrupted.
-    fn read(&mut self, id: u64, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    /// One read call of the file `id` as the system answers it: up to
+    /// `buf.len()` bytes at `offset`, fewer at the end of the file, and by
+    /// the chance of the fault settings fewer than there are, or none,
+    /// interrupted. `more` says that it asks for the rest of a read: at the
+    /// end of the file such a call is answered from the size of the file,
+    /// with no random choice, so that a read which ends at the end of the
+    /// file makes the choices it made before it was read in a loop.
+    fn read(&mut self, id: u64, offset: u64, buf: &mut [u8], more: bool) -> io::Result<usize> {
         let len = self.files[&id].current.len();
         let start = (offset as usize).min(len);
         let there = buf.len().min(len - start);
+        if more && there == 0 {
+            return Ok(0);
+        }
         self.stall();
         if self.read_fails(id) {
             return Err(injected("read"));
@@ -2494,7 +2506,12 @@ impl File for SimFile {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut d = self.live()?;
-        d.read(self.id, offset, buf)
+        let mut more = false;
+        read_whole(offset, buf, |at, part| {
+            let read = d.read(self.id, at, part, more);
+            more = true;
+            read
+        })
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
