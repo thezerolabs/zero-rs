@@ -969,3 +969,174 @@ fn end_subscriptions_holds_each_notice_at_its_subscriptions_point() {
     );
     assert!(e.is_idle());
 }
+
+// ---- the three queues
+
+#[test]
+fn the_engine_appends_the_next_batch_once_the_memory_point_covers_the_last() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    deposit(&mut e, 1, b"a", 5);
+    run(&mut e);
+    assert_eq!(
+        (e.settled(), e.durable(), log.appends()),
+        (Lsn(1), Lsn::ZERO, 1)
+    );
+
+    // The next batch goes once the last has completed, durable or not.
+    log.hold(true);
+    deposit(&mut e, 2, b"a", 7);
+    assert!(e.tick());
+    assert_eq!(log.appends(), 2);
+    // One append at a time.
+    deposit(&mut e, 3, b"a", 1);
+    run(&mut e);
+    assert_eq!(log.appends(), 2);
+    log.hold(false);
+    run(&mut e);
+    assert_eq!(
+        (log.appends(), e.settled(), e.durable()),
+        (3, Lsn(3), Lsn::ZERO)
+    );
+    assert!(released(&mut e).is_empty());
+
+    log.make_durable(3);
+    run(&mut e);
+    assert_eq!(
+        released(&mut e),
+        vec![
+            (1, accepted(1, 5), durable(3)),
+            (2, accepted(2, 12), durable(3)),
+            (3, accepted(3, 13), durable(3)),
+        ]
+    );
+}
+
+#[test]
+fn a_replicated_answer_is_not_held_behind_an_earlier_durable_one() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    let a = Caller::key(b"a");
+    deposit(&mut e, 1, b"a", 5);
+    e.command_with(
+        2,
+        &Caller::key(b"b"),
+        None,
+        Command::Deposit(7),
+        Promise::Replicated,
+    );
+    e.query(3, &a, None, &Query::Balance);
+    e.query_with(4, &a, None, &Query::Balance, Promise::Replicated);
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(2), Lsn::ZERO));
+    assert_eq!(
+        released(&mut e),
+        vec![
+            (2, accepted(2, 7), replicated(0)),
+            (4, answer(2, 5), replicated(0)),
+        ]
+    );
+
+    log.make_durable(2);
+    run(&mut e);
+    assert_eq!(
+        released(&mut e),
+        vec![
+            (1, accepted(1, 5), durable(2)),
+            (3, answer(2, 5), durable(2)),
+        ]
+    );
+}
+
+/// What a test compares of an outcome for a subscriber.
+fn item(outcome: &Out) -> (u64, Vec<u8>) {
+    match outcome {
+        Outcome::Push { position, body, .. } => (position.lsn.0, body.to_vec()),
+        Outcome::Unsubscribed => (0, b"unsubscribed".to_vec()),
+        other => panic!("not an item for a subscriber: {other:?}"),
+    }
+}
+
+#[test]
+fn a_subscribers_items_stay_in_one_queue_and_in_order() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    e.subscribe_with(10, b"a", Promise::Replicated);
+    e.subscribe(11, b"a");
+    assert_eq!(released(&mut e).len(), 2);
+
+    // Items for both, from requests made with either promise.
+    let a = Caller::key(b"a");
+    e.command(1, &a, None, Command::Deposit(1));
+    e.command_with(2, &a, None, Command::Deposit(2), Promise::Replicated);
+    e.signal(3, b"a", Bytes::from_static(b"hello"));
+    e.unsubscribe(10, b"a");
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(2), Lsn::ZERO));
+    let mut out = released(&mut e);
+    for (token, outcome, release) in &out {
+        assert!(
+            ![1, 3, 11].contains(token),
+            "released before the durable point: {token} {outcome:?}"
+        );
+        assert_eq!(*release, replicated(0), "{token}");
+    }
+
+    log.make_durable(2);
+    run(&mut e);
+    let later = released(&mut e);
+    for (token, outcome, release) in &later {
+        assert_eq!(*release, durable(2), "{token} {outcome:?}");
+    }
+    out.extend(later);
+    let of = |token: u64| -> Vec<(u64, Vec<u8>)> {
+        out.iter()
+            .filter(|o| o.0 == token)
+            .map(|o| item(&o.1))
+            .collect()
+    };
+    let pushes = vec![
+        (1, b"deposited 1".to_vec()),
+        (2, b"deposited 2".to_vec()),
+        (2, b"hello".to_vec()),
+    ];
+    let mut then_unsubscribed = pushes.clone();
+    then_unsubscribed.push((0, b"unsubscribed".to_vec()));
+    assert_eq!(of(10), then_unsubscribed);
+    assert_eq!(of(11), pushes);
+}
+
+#[test]
+fn the_settled_queue_releases_at_the_higher_of_settled_and_durable() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    let a = Caller::key(b"a");
+    e.command_with(1, &a, None, Command::Deposit(5), Promise::Replicated);
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(1), Lsn::ZERO));
+    assert_eq!(released(&mut e), vec![(1, accepted(1, 5), replicated(0))]);
+
+    // The next append has not completed, and the durable point passes it.
+    log.hold(true);
+    e.command_with(2, &a, None, Command::Deposit(7), Promise::Replicated);
+    e.command(3, &a, None, Command::Deposit(1));
+    e.query_with(4, &a, None, &Query::Balance, Promise::Replicated);
+    run(&mut e);
+    assert_eq!(e.settled(), Lsn(1));
+    assert!(released(&mut e).is_empty());
+    log.make_durable(3);
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(1), Lsn(3)));
+    assert_eq!(
+        released(&mut e),
+        vec![
+            (2, accepted(2, 12), durable(3)),
+            (3, accepted(3, 13), durable(3)),
+            (4, answer(3, 13), durable(3)),
+        ]
+    );
+    log.hold(false);
+    run(&mut e);
+    assert_eq!(e.settled(), Lsn(3));
+    assert!(e.is_idle());
+}
