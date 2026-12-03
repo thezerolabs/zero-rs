@@ -564,9 +564,11 @@ A short list for a client written from this document:
    server's idle timeout; a missing `PONG` says the server or the path to
    it has gone. Keep to the server's `max_in_flight` and the server answers
    it however long its requests take (section 7.2).
-7. Take any `Refused` under the id of a subscription as its end, and a
-   `Subscribed` that comes after it as the answer to the subscribe, which
-   opens nothing (section 7.3).
+7. Send nothing under the id of a subscription but its unsubscribe:
+   anything else is refused, and the refusal ends the subscription (section
+   7.1). Take any `Refused` under the id as its end, and a `Subscribed` that
+   comes after it as the answer to the subscribe, which opens nothing
+   (section 7.3).
 8. After a `GOAWAY`, or a connection lost in any other way, take the outcome
    of every unanswered request as not known. Send again only what is safe
    to (section 7.4), and subscribe again after the last position you had;
