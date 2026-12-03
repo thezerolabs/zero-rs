@@ -311,3 +311,186 @@ fn a_replica_whose_log_becomes_whole_in_a_view_change_offers_it_again_and_the_vi
     g.cut(q, r, false);
     assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
 }
+
+/// How a replica's disk damaged the last three batches of its log.
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    /// The header of each is gone, and the store reports each by itself.
+    Headers,
+    /// The header of each is gone, and the store reports the first two as
+    /// one batch without a header: it tells where a batch starts only by
+    /// its header. The last is reported by itself.
+    HeadersRunAsOne,
+    /// As `HeadersRunAsOne`, beside a superblock that records the commit
+    /// point at the end of the first: the run reported is cut there when
+    /// the replica starts.
+    HeadersRunAcrossCommit,
+    /// The body of the last is damaged; its header is kept.
+    LastBody,
+}
+
+/// The head of every log replica `i` offered in a view change, and whether
+/// it said the log is whole, of the messages kept.
+fn offers(g: &Group, i: usize) -> Vec<(u64, bool)> {
+    g.sent
+        .iter()
+        .filter(|(from, ..)| *from as usize == i)
+        .filter_map(|(_, _, m, _)| match m.body {
+            Body::DoViewChange { head, whole, .. } => Some((head, whole)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_replica_that_cannot_read_its_last_batches_offers_a_log_that_ends_no_earlier_than_the_last_it_acknowledged()
+ {
+    for (seed, damage) in [
+        (67, Damage::Headers),
+        (68, Damage::HeadersRunAsOne),
+        (69, Damage::HeadersRunAcrossCommit),
+        (70, Damage::LastBody),
+    ] {
+        // Three batches of two records each. Every replica holds the first
+        // two; the last is committed with the acknowledgement of one backup,
+        // the other cut off.
+        let mut g = Group::new(3, seed);
+        assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
+        g.commit_batches(2);
+        assert!(g.run_until(2_000, |g| g.settled()));
+        let p = g.primary().unwrap();
+        let (r, t) = ((p + 1) % 3, (p + 2) % 3);
+        let mut tail = Vec::new();
+        for k in 0..3u8 {
+            if k == 2 {
+                g.isolate(t, true);
+            }
+            let (a, b) = ([b'a', k], [b'b', k]);
+            let last = g.submit(p, &[&a, &b]).unwrap();
+            let hash = g.replica(p).hash_at(last).unwrap();
+            if k < 2 {
+                assert!(g.run_until(2_000, |g| g.settled()), "batch {k} everywhere");
+            } else {
+                assert!(
+                    g.run_until(2_000, |g| g.replica(p).commit() == last),
+                    "the last batch is committed with one backup's acknowledgement"
+                );
+            }
+            tail.push((last.0 - 1, last, hash));
+        }
+        let (x, y, z) = (tail[0].0, tail[1].0, tail[2].0);
+        for i in 0..3 {
+            g.crash(i);
+        }
+        g.isolate(t, false);
+        let recorded = g.nodes[r].store.superblock.unwrap().commit_lsn;
+        assert!(
+            recorded.0 < x,
+            "{damage:?}: the superblock vouches for none"
+        );
+        let found = match damage {
+            Damage::Headers | Damage::HeadersRunAsOne | Damage::HeadersRunAcrossCommit => {
+                for &(first, ..) in &tail {
+                    g.nodes[r].store.damage_header(first);
+                }
+                g.nodes[r].store.runs_as_one = !matches!(damage, Damage::Headers);
+                match damage {
+                    Damage::HeadersRunAsOne => 2,
+                    _ => 3,
+                }
+            }
+            Damage::LastBody => {
+                g.nodes[r].store.damage_body(z);
+                1
+            }
+        };
+        if matches!(damage, Damage::HeadersRunAcrossCommit) {
+            // The replica learned that the first was committed before it
+            // stopped, and wrote that to its superblock, as it does once
+            // enough batches are committed past what the superblock records.
+            let sb = g.nodes[r].store.superblock.as_mut().unwrap();
+            sb.commit_lsn = tail[0].1;
+            sb.commit_chain_hash = tail[0].2;
+        }
+        // The primary stays down. The backup that holds every batch cannot
+        // stand behind its log; the other holds a whole log that ends before
+        // the last batch.
+        g.start(r);
+        g.start(t);
+        assert_eq!(g.replica(r).faulty(), found, "{damage:?}");
+        match damage {
+            Damage::HeadersRunAsOne => {
+                let run = g.replica(r).batch_holding(Lsn(y)).unwrap();
+                assert_eq!(run.first, Lsn(x), "the first two are found as one");
+                assert_eq!(run.last, Lsn(z - 1));
+            }
+            Damage::HeadersRunAcrossCommit => {
+                assert_eq!(g.replica(r).commit(), tail[0].1);
+                let first = g.replica(r).batch_holding(Lsn(x)).unwrap();
+                assert_eq!(first.last, tail[0].1, "the run is cut at the commit point");
+                let rest = g.replica(r).batch_holding(Lsn(y)).unwrap();
+                assert_eq!((rest.first, rest.last), (Lsn(y), Lsn(z - 1)));
+            }
+            _ => {}
+        }
+        assert!(
+            g.replica(r).head().0 >= z,
+            "{damage:?}: the log is known to reach the last batch"
+        );
+        // Its log is the only one up that holds the last batch, which is
+        // committed: no view starts, and every log it offers says it is not
+        // whole and ends no earlier than where the last batch starts.
+        g.sent.clear();
+        g.recording = true;
+        for _ in 0..3_000 {
+            g.step();
+            assert_eq!(g.primary(), None, "{damage:?}: a view started");
+        }
+        g.recording = false;
+        let offered = offers(&g, r);
+        assert!(!offered.is_empty(), "{damage:?}: it offers its log");
+        for (head, whole) in offered {
+            assert!(!whole && head >= z, "{damage:?}: offered {head} {whole}");
+        }
+        for (head, whole) in offers(&g, t) {
+            assert!(
+                whole && head == tail[1].1.0,
+                "{damage:?}: offered {head} {whole}"
+            );
+        }
+        assert!(g.nodes[r].store.truncated.is_empty(), "{damage:?}");
+        // The primary starts again, with the last batch whole. The view
+        // starts from its log, and every replica holds every batch.
+        g.start(p);
+        assert!(
+            g.run_until(30_000, |g| g.settled()),
+            "{damage:?}: the group settles"
+        );
+        for i in 0..3 {
+            for &(first, last, hash) in &tail {
+                assert_eq!(
+                    g.replica(i).hash_at(last),
+                    Some(hash),
+                    "{damage:?}: replica {i} holds the batch at {first}"
+                );
+            }
+            assert_eq!(g.replica(i).faulty(), 0, "{damage:?}: replica {i}");
+            assert_eq!(
+                g.replica(i).counters().anomalies,
+                0,
+                "{damage:?}: replica {i}"
+            );
+        }
+        for &(first, ..) in &tail {
+            assert_eq!(
+                g.nodes[r].store.batches[&first], g.nodes[p].store.batches[&first],
+                "{damage:?}: the batch at {first}"
+            );
+        }
+        assert!(
+            g.nodes[r].store.truncated.is_empty(),
+            "{damage:?}: the replica cut its log: {:?}",
+            g.nodes[r].store.truncated
+        );
+    }
+}
