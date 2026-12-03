@@ -247,6 +247,11 @@ pub struct BootStats {
     pub leftovers: u64,
     /// Superblocks that could not be trusted.
     pub untrusted: u64,
+    /// Files of batches found empty, removed: a cut empties each file
+    /// before it removes it, so one found empty is a file whose removal a
+    /// crash undid, or an append's whose first write never reached the
+    /// disk.
+    pub empty: u64,
     /// Starts that could not copy the file of the log's last batch for
     /// want of room on the disk: its name is left as the write that made it
     /// left it.
@@ -288,8 +293,12 @@ enum Job {
         file: Box<dyn File>,
         new: bool,
     },
+    /// A cut: the files of the batches after it, highest first, each
+    /// emptied and synced in a phase of its own (`emptied` of them so far),
+    /// then all removed, and the directory synced once.
     Truncate {
-        left: Vec<String>,
+        names: Vec<String>,
+        emptied: usize,
     },
     Read {
         first: u64,
@@ -388,13 +397,17 @@ impl BatchStore {
     /// of the machine keeps. No later sync changes that, and the cache
     /// still shows every change. The store stops at such a failure, so the
     /// only names in doubt are that of the file it made last, which holds
-    /// the log's last batch, and that of the file a cut removed last, which
-    /// held the batch after it. A start makes both again, so that its own
-    /// sync of the directory settles them: the last file is copied under
-    /// another name and the copy renamed over it, and a file is made under
-    /// the name after it and removed. The names a release removed are not
-    /// made again: a start removes any that comes back, below the base its
-    /// superblock names.
+    /// the log's last batch, and those of the files the cut under way
+    /// removed. A cut empties each of its files, and syncs it, before it
+    /// removes any, so a file it removed that a crash brings back is
+    /// empty, whatever batch is left last and whatever the superblock
+    /// says. A start settles them all with its own sync of the directory:
+    /// it copies the last file under another name and renames the copy
+    /// over it, it removes every file of a batch it finds empty, wherever
+    /// it lies, and it makes a file under the name after the last batch
+    /// and removes it. The names a release removed are not made again: a
+    /// start removes any that comes back, below the base its superblock
+    /// names.
     ///
     /// The copy is written as an append writes a batch, a step at a time,
     /// each synced, so that no one write the disk loses or misdirects at a
@@ -454,7 +467,15 @@ impl BatchStore {
         }
         let mut batches = Vec::with_capacity(names.len());
         let mut held = Vec::new();
-        let last = names.len().checked_sub(1);
+        // The last file that is not empty: the file of an append that
+        // never completed is told from that of a damaged batch only there.
+        let mut last = None;
+        for (i, (_, name)) in names.iter().enumerate().rev() {
+            if log.open(name)?.len()? > 0 {
+                last = Some(i);
+                break;
+            }
+        }
         // The name of the file of the last batch reported, and the length
         // of the longest file of a batch found.
         let mut last_name = None;
@@ -462,6 +483,15 @@ impl BatchStore {
         for (i, (first, name)) in names.iter().enumerate() {
             let mut file = log.open(name)?;
             let bytes = read_all(&*file)?;
+            if bytes.is_empty() {
+                // Emptied by a cut whose removal of it a crash undid, or
+                // made by an append whose first write never reached the
+                // disk: it holds no batch.
+                drop(file);
+                log.remove(name)?;
+                stats.empty += 1;
+                continue;
+            }
             longest = longest.max(bytes.len() as u64);
             let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
             let record = record_of(&bytes, *first);
@@ -662,11 +692,15 @@ impl BatchStore {
                     .filter_map(|name| batch_of(&name).map(|first| (first, name)))
                     .filter(|(first, _)| *first > after)
                     .collect();
-                // Removed from the highest down, so that whatever a crash
-                // keeps, the log has no gap.
+                // Emptied from the highest down, so that whatever a crash
+                // keeps, the batches left have no gap; and only then
+                // removed, so that a crash or a failed sync of the
+                // directory that undoes a removal brings back an empty
+                // file, which a start removes.
                 left.sort_unstable_by(|a, b| b.cmp(a));
                 Job::Truncate {
-                    left: left.into_iter().map(|(_, name)| name).collect(),
+                    names: left.into_iter().map(|(_, name)| name).collect(),
+                    emptied: 0,
                 }
             }
             DiskOp::Read { first } => Job::Read { first },
@@ -713,19 +747,23 @@ impl BatchStore {
                 }
                 Ok(Some(DiskDone::Done))
             }
-            Job::Truncate { left } => {
-                let Some(name) = left.first().cloned() else {
+            Job::Truncate { names, emptied } => {
+                if let Some(name) = names.get(*emptied) {
+                    let mut file = self.log.open(name)?;
+                    file.set_len(0)?;
+                    file.sync()?;
+                    *emptied += 1;
+                    return Ok(None);
+                }
+                if names.is_empty() {
                     return Ok(Some(DiskDone::Done));
-                };
-                self.log.remove(&name)?;
+                }
+                for name in names.iter() {
+                    self.log.remove(name)?;
+                }
                 self.log.sync()?;
-                left.remove(0);
-                self.stats.removed += 1;
-                Ok(if left.is_empty() {
-                    Some(DiskDone::Done)
-                } else {
-                    None
-                })
+                self.stats.removed += names.len() as u64;
+                Ok(Some(DiskDone::Done))
             }
             Job::Read { first } => {
                 self.stats.read += 1;
@@ -1111,15 +1149,16 @@ mod tests {
             let disk = formatted(600 + seed);
             let (mut store, _, _) = boot(&disk);
             let frames = append(&mut store, 5, b"cut");
-            // A cut removes the last batch first, and the sync of the
-            // directory after that removal fails.
+            // A cut empties the files of the two batches after 3, removes
+            // both, and the one sync of the directory after the removals
+            // fails.
             disk.fail_next_dir_syncs_in(LOG, 1);
             assert_eq!(store.run(DiskOp::Truncate { after: 3 }), DiskDone::Failed);
             drop(store);
             doubted += u32::from(in_doubt(&disk));
             disk.crash_process();
             let (mut store, found, _) = boot(&disk);
-            assert_eq!(firsts(&found), [1, 2, 3, 4], "seed {seed}");
+            assert_eq!(firsts(&found), [1, 2, 3], "seed {seed}");
             // The replica cuts again, and the batch after the cut is a
             // longer one this time: it holds the position of the batch
             // whose removal was in doubt.
