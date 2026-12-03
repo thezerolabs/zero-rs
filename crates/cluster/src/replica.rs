@@ -716,7 +716,7 @@ pub struct Replica {
     transfer: Option<Transfer>,
     /// The position after the base of the snapshot last given to the store
     /// to install, where the store said a batch starts: asked only where
-    /// that base lies inside a batch without a header (DX16918).
+    /// that base lies inside a batch without a header.
     starts: Option<u64>,
     counters: Counters,
 }
@@ -4079,7 +4079,7 @@ impl Replica {
         if let Some(id) = install {
             // Where the base lies inside a batch without a header, only the
             // store can tell whether a batch of it ends there: it is asked
-            // first, and answers before it installs (DX16918).
+            // first, and answers before it installs.
             self.starts = None;
             if self.across(id.base).is_some() {
                 let first = id.base + 1;
@@ -4289,7 +4289,7 @@ impl Replica {
     /// It is one batch across `base`, which is then shown to differ from
     /// the committed log, where a batch ends at `base`; or several that the
     /// store reports as one, a batch of which may end there. Only the store
-    /// can tell which (DX16918).
+    /// can tell which.
     fn across(&self, base: u64) -> Option<usize> {
         if base <= self.log.base() || self.commit > base {
             return None;
@@ -4302,7 +4302,7 @@ impl Replica {
     /// Where a snapshot taken at `base`, whose chain hash there is `hash`,
     /// is installed over batches after `base` and this log does not know
     /// its chain hash at `base`, keeps those batches if nothing shows that
-    /// they differ from the committed log (D316, DX16907): a batch without
+    /// they differ from the committed log (D316): a batch without
     /// a header ends at `base`, and the batch after it has none either or
     /// follows `hash`; or `base` lies inside a batch without a header and
     /// the store said a batch starts right after `base` (`starts`), so that
