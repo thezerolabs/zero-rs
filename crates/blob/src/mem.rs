@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sha2::{Digest, Sha256};
-use zr_core::{BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, PartitionId, StoreError, Timestamp};
+use zr_core::{
+    BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, PartitionId, StoreError, TenantUse, Timestamp,
+};
 
-use crate::file::{BlobConfig, MAX_BLOB_BYTES, TenantUse, no_room, past_added};
+use crate::file::{BlobConfig, MAX_BLOB_BYTES, no_room, past_added};
 use crate::scope::Namer;
 
 /// A blob being written.
@@ -440,6 +442,10 @@ impl BlobStore for MemBlobStore {
     fn save_pinned(&mut self, partition: PartitionId, upto: Lsn) -> Result<(), StoreError> {
         self.lock().pinned.insert(partition, upto);
         Ok(())
+    }
+
+    fn tenant_use(&self, tenant: &[u8]) -> Option<TenantUse> {
+        Some(MemBlobStore::tenant_use(self, tenant))
     }
 }
 

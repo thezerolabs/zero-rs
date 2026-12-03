@@ -240,6 +240,21 @@ pub enum BlobPin {
     Missing,
 }
 
+/// What a blob store counts for one tenant, when it keeps blobs apart by
+/// tenant. See [`BlobStore::tenant_use`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TenantUse {
+    /// The tenant's blobs staged now, not counting those found staged when
+    /// the store was opened.
+    pub staged: usize,
+    /// The length of the content of those blobs, added up.
+    pub staged_bytes: u64,
+    /// The bytes of new blobs the tenant has kept for good by `finish`
+    /// since the store was opened. Counted only where the store bounds what
+    /// one tenant may add, and 0 otherwise.
+    pub added_bytes: u64,
+}
+
 /// Stores bodies that are too large for the log, named by their content.
 ///
 /// `finish` returns only once the blob is durable under its final name, so a
@@ -398,6 +413,16 @@ pub trait BlobStore: Send + 'static {
     /// checks it against its name. `None`, the default, for a store that has
     /// none; then nothing is read back.
     fn scrubber(&self) -> Option<Box<dyn Scrub>> {
+        None
+    }
+
+    /// What the store counts for `tenant`, read by code that holds the
+    /// store as a `dyn BlobStore`. A store that keeps blobs apart by tenant
+    /// counts each tenant's on its own; one whose blob names are shared
+    /// counts 0 for every tenant. `None` from a store that keeps no such
+    /// counts, which is the default.
+    fn tenant_use(&self, tenant: &[u8]) -> Option<TenantUse> {
+        let _ = tenant;
         None
     }
 }
