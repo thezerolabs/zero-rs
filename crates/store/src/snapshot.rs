@@ -127,11 +127,16 @@
 //! the log go up to it (DX11704). One that is whole counts among the
 //! snapshots kept from then on. One that fails is no longer held: it does
 //! not count among the snapshots kept, so the next save does not remove the
-//! snapshot before it to make room for it. Its file is removed, as the file
-//! of a damaged snapshot that `latest` passes over is, so that a store
-//! opened later does not list it either. That removal is best effort: a
-//! file that could not be removed, or that a crash brings back, is listed
-//! when the store is next opened and fails again when it is next read.
+//! snapshot before it to make room for it. Its file is removed while
+//! another snapshot that counts stands, as the files of damaged snapshots
+//! that `latest` passes over are removed once it finds an intact one, so
+//! that a store opened later does not list it either. While none counts,
+//! the file stays: the log may be released up to it already, and a start
+//! that finds no whole snapshot reaching its log is then told which one the
+//! disk damaged (`latest_for`). That removal is best effort: a file that
+//! could not be removed, that a crash brings back, or that stayed, is
+//! listed when the store is next opened and fails again when it is next
+//! read.
 //!
 //! # Failures
 //!
@@ -506,7 +511,8 @@ impl FileSnapshotStore {
     /// Reads the snapshot held at `lsn` back, a piece at a time, and says
     /// whether it is whole. One that is whole counts toward the number kept
     /// from then on. One that is not is no longer held, and its file is
-    /// removed as far as that succeeds.
+    /// removed as far as that succeeds, if another snapshot counts. A save
+    /// has just counted the one it wrote, so `prune` always removes it.
     fn read_back(&mut self, lsn: u64) -> Result<bool, StoreError> {
         let whole = match open_at(&*self.dir, lsn, self.max_bytes)? {
             Some(opened) => check_file(&*opened.file, lsn, opened.len)?,
@@ -518,10 +524,13 @@ impl FileSnapshotStore {
         }
         self.held.remove(&lsn);
         self.counted.remove(&lsn);
-        // Best effort, as for a damaged snapshot that `latest` passes over.
-        // A file that is not removed, or that a crash brings back, is listed
-        // when the store is next opened and fails again when it is next read.
-        if remove_if_present(&*self.dir, &snapshot_name(lsn)).is_ok() {
+        // With no other snapshot known to be whole, this file may be all
+        // that shows what the log was released behind: it stays, as the
+        // damaged files `latest` passes over stay until it finds an intact
+        // one. Otherwise it goes, best effort, as those do. A file that is
+        // not removed, or that a crash brings back, is listed when the store
+        // is next opened and fails again when it is next read.
+        if !self.counted.is_empty() && remove_if_present(&*self.dir, &snapshot_name(lsn)).is_ok() {
             let _ = self.dir.sync();
         }
         Ok(false)
@@ -667,8 +676,11 @@ impl SnapshotStore for FileSnapshotStore {
     /// One that is damaged or gone is no longer held from then on: it does
     /// not count among the snapshots kept, so the next save does not remove
     /// the one before it to make room, and `latest` does not try it. Its
-    /// file is removed, as far as that succeeds, so that a store opened
-    /// later does not list it either. A position at which no snapshot is
+    /// file is removed, as far as that succeeds, while another snapshot
+    /// that counts stands, so that a store opened later does not list it
+    /// either; while none counts, the file stays, for a start whose log no
+    /// longer holds what it covered to name (see "Checking" in the module
+    /// documentation). A position at which no snapshot is
     /// held, one whose name is in doubt among them, gets `Ok(false)`, and
     /// nothing is read or removed.
     ///
