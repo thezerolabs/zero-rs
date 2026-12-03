@@ -245,6 +245,94 @@ fn a_commit_waits_for_a_store_behind_that_does_not_finish_and_memory_and_journal
     assert_eq!(seen, COMMITS);
 }
 
+/// A batch whose one entry fills a table of [`small`] on its own.
+fn filler(n: u64) -> ViewBatch {
+    let mut batch = ViewBatch::new();
+    batch.put(format!("filler/{n}"), vec![n as u8; 1100]);
+    batch
+}
+
+#[test]
+fn a_table_the_store_behind_holds_is_read_from_there_before_the_next_table_is_handed_on() {
+    let disk = SimDisk::new(54, SimClock::new(0));
+    let back = MemBackDisk::new();
+    // With these settings every commit hands its table on.
+    let mut store = open(&disk, &back, &small());
+    let mut first = filler(0);
+    first.put("k", "old");
+    store.commit(&first, Lsn(1)).expect("commit");
+    assert_eq!(
+        back.position(),
+        Lsn(1),
+        "the first table was not made durable"
+    );
+    assert_eq!(store.stats().frozen_bytes, 0);
+
+    // The store behind makes nothing durable from here on. The second
+    // table deletes `k` and puts `j`; it is handed on and owed.
+    back.hold();
+    let mut second = ViewBatch::new();
+    second.delete("k");
+    second.put("j", "new");
+    store.commit(&second, Lsn(2)).expect("commit");
+    assert!(
+        store.stats().frozen_bytes > 0,
+        "the second table was not handed on: {:?}",
+        store.stats()
+    );
+
+    // The next commit waits for the store behind, whose wait makes the
+    // second table durable and then finds no room. The commit is refused
+    // and the store goes on.
+    back.release();
+    back.full_after_wait();
+    match store.commit(&filler(1), Lsn(3)) {
+        Err(StoreError::Full(_)) => {}
+        other => panic!("the commit whose wait found no room returned {other:?}"),
+    }
+    assert!(
+        !store.is_failed(),
+        "a wait that found no room stopped the store"
+    );
+    assert_eq!(store.stats().waits, 1, "{:?}", store.stats());
+    assert_eq!(
+        back.position(),
+        Lsn(2),
+        "the wait did not make the second table durable"
+    );
+
+    // The store behind is held again, and it is ready: the next commit
+    // does not wait, and its table is handed on.
+    back.hold();
+    store.commit(&filler(2), Lsn(3)).expect("commit");
+    assert!(
+        store.stats().frozen_bytes > 0,
+        "the third table was not handed on: {:?}",
+        store.stats()
+    );
+    assert_eq!(store.checkpoint(), Lsn(3));
+
+    // The second table's changes are read, from the store and from a
+    // reader alike.
+    let reader: Arc<dyn ViewReader> = store.reader().expect("a reader");
+    for (view, what) in [
+        (Through::Store(&store), "the store"),
+        (Through::Reader(&*reader), "a reader"),
+    ] {
+        assert_eq!(
+            (view.get(b"j").expect("get"), view.get(b"k").expect("get")),
+            (Some(b"new".to_vec()), None),
+            "{what} lost the changes of a table the store behind holds: `j` was put and `k` \
+             deleted there"
+        );
+    }
+    back.release();
+    store.step().expect("step");
+    assert_eq!(back.position(), Lsn(3));
+    assert_eq!(store.get(b"j").expect("get"), Some(b"new".to_vec()));
+    assert_eq!(store.get(b"k").expect("get"), None);
+}
+
 #[test]
 fn a_view_whose_every_commit_the_store_behind_holds_hands_nothing_on_when_it_is_opened() {
     let disk = SimDisk::new(48, SimClock::new(0));

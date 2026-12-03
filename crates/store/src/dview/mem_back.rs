@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::mem;
 use std::ops::Bound;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -66,6 +67,9 @@ struct Durable {
     /// Whether the next step that would make a set of changes durable
     /// fails, and if so whether the set reaches the disk all the same.
     failing: Option<bool>,
+    /// Whether the next wait reports no room once it has made the set it
+    /// owes durable.
+    full_after_wait: bool,
 }
 
 impl Durable {
@@ -152,6 +156,7 @@ impl MemBackDisk {
             spoiled: None,
             spoiled_open: false,
             failing: None,
+            full_after_wait: false,
         };
         MemBackDisk {
             inner: Arc::new((Mutex::new(durable), Condvar::new())),
@@ -199,6 +204,14 @@ impl MemBackDisk {
     /// next open finds; without it the set is lost.
     pub fn fail_next_step(&self, kept: bool) {
         self.lock().failing = Some(kept);
+    }
+
+    /// The next wait makes the set that is owed durable, as every wait
+    /// does, and then reports no room on the disk, once: a back that held
+    /// the set and then met a bound of its own. The contract allows it,
+    /// since the back can be asked again.
+    pub fn full_after_wait(&self) {
+        self.lock().full_after_wait = true;
     }
 
     fn lock(&self) -> MutexGuard<'_, Durable> {
@@ -444,6 +457,13 @@ impl Back for MemBack {
         while self.pending.is_some() {
             self.disk.wait_released();
             self.step(u64::MAX)?;
+        }
+        if mem::take(&mut self.disk.lock().full_after_wait) {
+            return Err(StoreError::Full(
+                "the back kept in memory was made to find no room after it made its set durable"
+                    .into(),
+            )
+            .into());
         }
         Ok(())
     }
