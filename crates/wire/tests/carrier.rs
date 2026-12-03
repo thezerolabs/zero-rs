@@ -267,6 +267,16 @@ fn expect_goaway(rig: &mut Rig, code: RefusalCode) -> (Vec<ClientEvent>, String)
     (events, detail)
 }
 
+/// Expects the server to have closed the connection when one of its clocks
+/// ran out, with a `GOAWAY` of the code `ShuttingDown` whose detail
+/// contains `why`, and the stream ended cleanly. Returns the events before
+/// the goodbye.
+fn timed_out(rig: &mut Rig, why: &str) -> Vec<ClientEvent> {
+    let (events, detail) = expect_goaway(rig, RefusalCode::ShuttingDown);
+    assert!(detail.contains(why), "{detail}");
+    events
+}
+
 /// A deterministic source of pseudo-random numbers.
 struct Rng(u64);
 
@@ -929,11 +939,57 @@ fn a_quiet_connection_is_closed_after_the_idle_timeout() {
     rig.now = deadline - 1;
     rig.drive();
     assert!(!rig.carrier.is_done());
+    // The client is told why, and the stream ends cleanly.
     rig.now = deadline;
     rig.drive();
     assert!(rig.carrier.is_done());
-    assert_eq!(rig.closed(), abandoned("idle timeout"));
-    assert!(rig.nothing_to_read());
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::ShuttingDown);
+    assert!(before.is_empty(), "{before:?}");
+    assert_eq!(
+        detail,
+        "the connection was idle: no frame came from the client for 60000 ms"
+    );
+}
+
+#[test]
+fn a_request_that_arrives_after_the_idle_goodbye_is_neither_taken_nor_answered() {
+    let mut rig = Rig::open(WireConfig::default());
+    // The client takes the goodbye a few bytes at a time, so the connection
+    // is still closing when its request comes.
+    rig.client.set_window(4);
+    rig.now += 60 * SECOND;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+    assert!(!rig.carrier.is_open());
+    rig.send(&message_frame(&command(1)));
+    rig.send(&ping_frame(b"there?"));
+    assert!(rig.gateway.messages.is_empty());
+
+    rig.client.set_window(64 * 1024);
+    let before = timed_out(&mut rig, "idle");
+    assert!(before.is_empty(), "{before:?}");
+    assert!(rig.gateway.messages.is_empty());
+    assert_eq!(rig.counts(), (0, 0));
+}
+
+#[test]
+fn an_idle_goodbye_the_client_does_not_take_is_given_up_after_the_write_timeout() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.client.set_window(4);
+    rig.now += 60 * SECOND;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+    assert!(rig.carrier.pending_output() > 0);
+    let deadline = rig.now + 30 * SECOND;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+
+    rig.now = deadline - 1;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+    rig.now = deadline;
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("client is not reading"));
 }
 
 #[test]
@@ -965,7 +1021,7 @@ fn part_of_a_frame_does_not_count_against_the_idle_timeout() {
     rig.now = deadline;
     rig.drive();
     assert!(rig.carrier.is_done());
-    assert_eq!(rig.closed(), abandoned("idle timeout"));
+    assert!(timed_out(&mut rig, "idle").is_empty());
     assert!(rig.gateway.messages.is_empty());
 }
 
@@ -987,7 +1043,10 @@ fn the_idle_clock_stops_while_the_client_waits_for_the_server() {
     rig.now = deadline;
     rig.drive();
     assert!(rig.carrier.is_done());
-    assert_eq!(rig.closed(), abandoned("idle timeout"));
+    assert_eq!(
+        timed_out(&mut rig, "idle"),
+        vec![reply_event(1, answer(10))]
+    );
 }
 
 #[test]
@@ -3817,7 +3876,7 @@ fn a_blob_sent_below_the_minimum_rate_is_closed_and_what_it_held_is_given_back()
     );
     // Not much sooner either: it was given what its bytes were worth.
     assert!(rig.now > start + grace * 19 / 10);
-    assert_eq!(rig.closed(), abandoned("frame is arriving too slowly"));
+    assert!(timed_out(&mut rig, "minimum rate").is_empty());
     assert_eq!(rig.gateway.budget.used(), before);
     assert!(rig.gateway.stored.is_empty());
 }
@@ -3848,9 +3907,13 @@ fn a_frame_that_has_begun_has_a_time_of_its_own_in_place_of_the_idle_clock() {
     rig.now = deadline;
     rig.drive();
     assert!(rig.carrier.is_done());
-    assert_eq!(rig.closed(), abandoned("frame is arriving too slowly"));
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::ShuttingDown);
+    assert!(before.is_empty(), "{before:?}");
+    assert_eq!(
+        detail,
+        "a frame arrived more slowly than the minimum rate of 1024 bytes a second"
+    );
     assert!(rig.gateway.messages.is_empty());
-    assert!(rig.nothing_to_read());
 }
 
 #[test]
@@ -3891,7 +3954,7 @@ fn bytes_of_a_frame_that_come_once_the_time_is_up_buy_no_more_of_it() {
     rig.now += grace;
     rig.send(&bytes[100..40_000]);
     assert!(rig.carrier.is_done());
-    assert_eq!(rig.closed(), abandoned("frame is arriving too slowly"));
+    assert!(timed_out(&mut rig, "minimum rate").is_empty());
     assert!(rig.gateway.stored.is_empty());
 }
 
@@ -3952,7 +4015,7 @@ fn a_frame_is_not_held_to_the_rate_while_the_carrier_does_not_read() {
         } else {
             rig.now = deadline;
             rig.drive();
-            assert_eq!(rig.closed(), abandoned("frame is arriving too slowly"));
+            assert!(timed_out(&mut rig, "minimum rate").is_empty());
         }
     }
 }
@@ -3984,7 +4047,10 @@ fn with_no_minimum_rate_a_frame_has_no_time_of_its_own() {
     assert_eq!(rig.carrier.next_timeout(), Some(deadline));
     rig.now = deadline;
     rig.drive();
-    assert_eq!(rig.closed(), abandoned("idle timeout"));
+    assert_eq!(
+        timed_out(&mut rig, "idle"),
+        vec![reply_event(1, answer(10))]
+    );
 }
 
 /// A frame of type `kind` with `body`, written by hand.
