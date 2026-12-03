@@ -11,7 +11,7 @@ use zr_core::{App, PartitionId, Refusal, RefusalCode, partition_of};
 use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
 
-use crate::blob::{BlobJob, BlobShared, too_large};
+use crate::blob::{BlobJob, BlobShared, PastBytes, too_large};
 use crate::catchup::CatchUpLink;
 use crate::config::RuntimeConfig;
 use crate::edge::{EdgeShared, no_blobs, share_for};
@@ -668,41 +668,83 @@ impl<A: App> Shared<A> {
         (request, refusal)
     }
 
-    /// Queues a job for the blob workers, or hands it back with the reason.
+    /// Queues a job of the embedding program's for the blob workers, or
+    /// hands it back with the reason.
     #[allow(
         clippy::result_large_err,
         reason = "the job is handed back whole so its caller can be answered; boxing it would allocate"
     )]
     pub(crate) fn blob(&self, job: BlobJob) -> Result<(), (BlobJob, Refusal)> {
+        self.queue_blob(job, None)
+            .map_err(|(job, refusal, _)| (job, refusal))
+    }
+
+    /// Queues a job of an edge port's for the blob workers, `tenants` if
+    /// the port carries tenants, or hands it back with the reason and
+    /// whether it was refused at its tenant's part of the bytes that may
+    /// wait, over every port ([`BlobShared::admit_from_port`]).
+    #[allow(
+        clippy::result_large_err,
+        reason = "the job is handed back whole so its caller can be answered; boxing it would allocate"
+    )]
+    pub(crate) fn port_blob(
+        &self,
+        job: BlobJob,
+        tenants: bool,
+    ) -> Result<(), (BlobJob, Refusal, bool)> {
+        self.queue_blob(job, Some(tenants))
+    }
+
+    /// Queues a job for the blob workers: an edge port's, with whether the
+    /// port carries tenants, or the embedding program's (`None`).
+    #[allow(
+        clippy::result_large_err,
+        reason = "the job is handed back whole so its caller can be answered; boxing it would allocate"
+    )]
+    fn queue_blob(&self, job: BlobJob, port: Option<bool>) -> Result<(), (BlobJob, Refusal, bool)> {
         let Some(blobs) = &self.blobs else {
-            return Err((job, no_blobs()));
+            return Err((job, no_blobs(), false));
         };
         if job.blob_len() > blobs.max_blob {
-            return Err((job, too_large()));
+            return Err((job, too_large(), false));
         }
+        let retry = self.cfg.engine.retry_after_ms;
         let waits = job.waits();
         // The queue is bounded in jobs and, for the blobs to be stored, in
         // bytes: a blob that waits is in memory that nothing else counts.
         // It is counted before it is queued, so that the worker that takes
         // it never takes off what was not yet added.
-        let refused = if blobs.admit(waits) {
-            match blobs.tx.push(job) {
+        let admitted = match port {
+            None => blobs.admit(waits).then_some(()).ok_or(PastBytes::Bound),
+            Some(tenants) => blobs.admit_from_port(job.tenant(), waits, tenants),
+        };
+        let refused = match admitted {
+            Ok(()) => match blobs.tx.push(job) {
                 Ok(()) => {
                     blobs.wake();
                     return Ok(());
                 }
                 Err(job) => {
-                    blobs.release(waits);
+                    blobs.taken(&job);
                     job
                 }
+            },
+            Err(PastBytes::Tenant) => {
+                let mut refusal = Refusal::overloaded(retry);
+                refusal.detail = if job.tenant().is_empty() {
+                    "the requests that name no tenant have their whole part of the blob queue's bytes in use, over every edge"
+                } else {
+                    "the tenant has its whole part of the blob queue's bytes in use, over every edge"
+                }
+                .into();
+                return Err((job, refusal, true));
             }
-        } else {
-            job
+            Err(PastBytes::Bound) => job,
         };
         if blobs.tx.is_closed() {
-            return Err((refused, shutting_down()));
+            return Err((refused, shutting_down(), false));
         }
-        Err((refused, Refusal::overloaded(self.cfg.engine.retry_after_ms)))
+        Err((refused, Refusal::overloaded(retry), false))
     }
 
     pub(crate) fn edge(&self, id: u32) -> Option<&Arc<EdgeShared<A>>> {
