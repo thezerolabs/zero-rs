@@ -1,7 +1,8 @@
 //! An edge port's share of the blob queue, and a tenant's part of it: the
 //! blob jobs of a port, and of one tenant on it, are held by the rule and
-//! the arithmetic that hold its requests in a partition's queue, so that one
-//! tenant cannot fill the queue for every other, through one port or more.
+//! the arithmetic that hold its requests in a partition's queue, in places
+//! and in the bytes of the blobs that wait, so that one tenant cannot fill
+//! the queue for every other, through one port or more.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -41,14 +42,18 @@ impl Gate {
         *self.state.lock().unwrap() = (false, 0);
     }
 
-    /// Waits until a write has come to the gate.
-    fn wait_held(&self) {
+    /// Waits until `writes` writes have come to the gate.
+    fn wait_held(&self, writes: usize) {
         let state = self.state.lock().unwrap();
         let (state, _) = self
             .changed
-            .wait_timeout_while(state, LONG, |state| state.1 == 0)
+            .wait_timeout_while(state, LONG, |state| state.1 < writes)
             .unwrap();
-        assert!(state.1 > 0, "no write came to the gate");
+        assert!(
+            state.1 >= writes,
+            "{} of {writes} writes came to the gate",
+            state.1
+        );
     }
 }
 
@@ -93,6 +98,13 @@ impl BlobStore for Gated {
     fn read(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
         self.inner.read(blob, offset, buf)
     }
+
+    fn share(&self) -> Option<Box<dyn BlobStore>> {
+        Some(Box::new(Gated {
+            inner: self.inner.share()?,
+            gate: self.gate.clone(),
+        }))
+    }
 }
 
 /// The refusal of a job past its tenant's part.
@@ -100,6 +112,13 @@ const PART: &str = "the tenant has its whole part of this edge's share of the bl
 
 /// The refusal of a job past the port's share.
 const SHARE: &str = "this edge has its whole share of the blob queue in use";
+
+/// The refusal of a blob past its tenant's part of the bytes.
+const PART_BYTES: &str =
+    "the tenant has its whole part of this edge's share of the blob queue's bytes in use";
+
+/// The same for the requests that name no tenant.
+const NO_TENANT_BYTES: &str = "the requests that name no tenant have their whole part of this edge's share of the blob queue's bytes in use";
 
 /// Stores blobs for `tenant` through `port` until one is refused, and
 /// returns how many were queued. The refusal must be for the tenant's part.
@@ -157,7 +176,7 @@ fn hold_worker_for(
         Bytes::from_static(b"held"),
     )
     .unwrap();
-    gate.wait_held();
+    gate.wait_held(1);
 }
 
 /// Reads `count` answers from `port`, each a blob stored.
@@ -268,6 +287,92 @@ fn an_edge_port_is_held_to_its_share_of_the_blob_queue() {
         };
         assert!(stored_own.is_ok(), "round {round}: {stored_own:?}");
     }
+    drop(port);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_tenant_that_sends_four_blobs_of_the_largest_size_leaves_another_tenant_on_its_port_room() {
+    const LARGEST: usize = 1024;
+    let gate = Arc::new(Gate::default());
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(Gated {
+            inner: Box::new(zr_blob::MemBlobStore::new()),
+            gate: gate.clone(),
+        })
+        .configure(|cfg| {
+            cfg.blob_workers = 4;
+            cfg.blob_queue = 64;
+            cfg.max_blob = LARGEST as u64;
+        })
+        .start()
+        .unwrap();
+    // With four workers 4 x 1,024 bytes may wait. One port has
+    // (4,096 - 4,096 / 8) / 2 = 1,792 of them, and a tenant alone half that,
+    // 896, as a port has of a partition's queue of 4,096 places; a blob
+    // larger than a tenant's part counts as the part. The queue's 64 places
+    // bound nothing here.
+    let mut port = runtime.edge(|| {}).unwrap();
+    let handle = runtime.handle();
+    let _open = OpenAtEnd(gate.clone());
+    // The embedding program's blobs hold the four workers at the gate, so
+    // that the port's blobs wait in the queue.
+    gate.close();
+    let own: Vec<_> = (0..4)
+        .map(|_| handle.store_blob(Bytes::from_static(b"held")))
+        .collect();
+    gate.wait_held(4);
+    let mut next = 0;
+    let mut send = |port: &mut EdgePort<Ledger>, tenant: &'static [u8], bytes: usize| {
+        next += 1;
+        port.store_blob_for(
+            1,
+            next,
+            Bytes::from_static(tenant),
+            Bytes::from(vec![7; bytes]),
+        )
+    };
+
+    // Tenant a sends four blobs of the largest size, as many as the bytes
+    // that may wait. Tenant b then finds half of what a leaves of the
+    // port's share: (1,792 - 896) / 2 = 448 bytes.
+    let a: Vec<_> = (0..4).map(|_| send(&mut port, b"a", LARGEST)).collect();
+    let b = send(&mut port, b"b", 448);
+    assert!(b.is_ok(), "tenant b was refused: {b:?}");
+    assert!(a[0].is_ok(), "tenant a was refused: {:?}", a[0]);
+    for refused in &a[1..] {
+        let refusal = refused.as_ref().unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.detail.as_str()),
+            (RefusalCode::Overloaded, PART_BYTES)
+        );
+    }
+    let refusal = send(&mut port, b"b", 1).unwrap_err();
+    assert_eq!(refusal.detail, PART_BYTES);
+    // Requests that name no tenant count as one more tenant, now that the
+    // port carries tenants: (1,792 - 1,344) / 2 = 224 bytes.
+    let none = send(&mut port, b"", 224);
+    assert!(none.is_ok(), "{none:?}");
+    let refusal = send(&mut port, b"", 1).unwrap_err();
+    assert_eq!(refusal.detail, NO_TENANT_BYTES);
+    // A blob over the limit is refused as too large, not as overloaded.
+    let refusal = send(&mut port, b"a", LARGEST + 1).unwrap_err();
+    assert_eq!(refusal.code, RefusalCode::TooLarge);
+    assert_eq!((port.share_refused(), port.tenant_refused()), (0, 5));
+
+    gate.open();
+    stored(&mut port, 3);
+    for own in own {
+        let Ok(stored_own) = own.wait_timeout(LONG) else {
+            panic!("the embedding program's blob was never stored");
+        };
+        assert!(stored_own.is_ok(), "{stored_own:?}");
+    }
+    // Once the queue has drained, tenant a's largest blob is taken again.
+    let again = send(&mut port, b"a", LARGEST);
+    assert!(again.is_ok(), "{again:?}");
+    stored(&mut port, 1);
     drop(port);
     runtime.shutdown();
 }
