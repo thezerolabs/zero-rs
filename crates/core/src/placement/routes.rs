@@ -1,7 +1,7 @@
 //! A client's routes: what it knows of each partition's members and leader,
 //! and where its next request goes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Entry, NodeId, USE_CLIENT};
 
@@ -156,6 +156,11 @@ impl Known {
 /// higher or names other members, and after each full round of the seeds,
 /// so that members that have come back are tried again; a client with no
 /// seeds and no answered address starts again once every member is tried.
+///
+/// The address book holds each node's client address. A route that an own
+/// entry gives overwrites the addresses of its members; any other entry only
+/// fills gaps, and an answer overwrites the address it came from. An address
+/// [barred](Routes::bar) is never a target again.
 #[derive(Clone, Debug)]
 pub struct Routes {
     partitions: u32,
@@ -166,6 +171,7 @@ pub struct Routes {
     known: BTreeMap<u32, Known>,
     book: BTreeMap<NodeId, String>,
     answered: Option<String>,
+    barred: BTreeSet<String>,
     max_hops: u32,
 }
 
@@ -180,6 +186,7 @@ impl Routes {
             known: BTreeMap::new(),
             book: BTreeMap::new(),
             answered: None,
+            barred: BTreeSet::new(),
             max_hops: MAX_HOPS,
         }
     }
@@ -235,7 +242,7 @@ impl Routes {
         }
         for m in entry.members() {
             if let Some(a) = m.address(USE_CLIENT) {
-                if replace {
+                if replace && own {
                     self.book.insert(m.node(), a.to_owned());
                 } else {
                     self.book.entry(m.node()).or_insert_with(|| a.to_owned());
@@ -336,9 +343,28 @@ impl Routes {
         self.restart_if_alone(p);
     }
 
-    /// Bars `addr`: it is never a target again.
-    pub fn bar(&mut self, _addr: &str) {
-        todo!()
+    /// Bars `addr`: it is never a target again, as a member's address, the
+    /// last answered address or a seed. A node whose hello names another
+    /// fleet is barred so.
+    pub fn bar(&mut self, addr: &str) {
+        if self.answered.as_deref() == Some(addr) {
+            self.answered = None;
+        }
+        self.barred.insert(addr.to_owned());
+    }
+
+    /// The address of `node` if it is known and not barred.
+    fn usable(&self, node: NodeId) -> Option<&str> {
+        self.address(node).filter(|a| !self.barred.contains(*a))
+    }
+
+    /// The place of the seed in turn: the first not barred from the current
+    /// one on, round the list.
+    fn seed_in_turn(&self) -> Option<usize> {
+        let n = self.seeds.len();
+        (0..n)
+            .map(|j| (self.seed + j) % n)
+            .find(|&i| !self.barred.contains(&self.seeds[i]))
     }
 
     /// Takes an answer for `p` from the address `addr`: from `node`, the
@@ -362,7 +388,8 @@ impl Routes {
     /// Where the next request for `p` goes: the route's leader if it has an
     /// address, is not stale and has not been tried; else the first member
     /// of the route, in its order, with an address and not tried; else the
-    /// address that last answered anything; else the seed in turn.
+    /// address that last answered anything; else the seed in turn. No
+    /// barred address is chosen.
     pub fn target(&self, p: u32) -> Target<'_> {
         if let Some(known) = self.known.get(&p)
             && let Some(r) = &known.route
@@ -372,51 +399,55 @@ impl Routes {
             if let Some(l) = r.leader
                 && !r.stale
                 && known.place(l).is_none_or(fresh)
-                && let Some(a) = self.address(l)
+                && let Some(a) = self.usable(l)
             {
                 return Target::Leader(l, a);
             }
             for (i, &m) in r.members.iter().enumerate() {
                 if fresh(i)
-                    && let Some(a) = self.address(m)
+                    && let Some(a) = self.usable(m)
                 {
                     return Target::Member(m, a);
                 }
             }
         }
-        if let Some(a) = &self.answered {
+        if let Some(a) = &self.answered
+            && !self.barred.contains(a)
+        {
             return Target::Answered(a);
         }
-        match self.seeds.get(self.seed) {
-            Some(a) => Target::Seed(a),
+        match self.seed_in_turn() {
+            Some(i) => Target::Seed(&self.seeds[i]),
             None => Target::Nowhere,
         }
     }
 
     /// Moves past `addr` as a fallback: forgets it if it last answered, else
     /// takes the next seed if it is the seed in turn. A full round of the
-    /// seeds, or forgetting the answered address when there are no seeds,
-    /// ends a lap.
+    /// seeds, or forgetting the answered address when no seed is left, ends
+    /// a lap.
     fn move_past(&mut self, addr: &str) {
         if self.answered.as_deref() == Some(addr) {
             self.answered = None;
-            if self.seeds.is_empty() {
+            if self.seed_in_turn().is_none() {
                 self.lap += 1;
             }
-        } else if self.seeds.get(self.seed).is_some_and(|s| s == addr) {
-            self.seed = (self.seed + 1) % self.seeds.len();
-            if self.seed == 0 {
+        } else if let Some(i) = self.seed_in_turn()
+            && self.seeds[i] == addr
+        {
+            // The round ends where the search for the seed in turn went past
+            // the last seed, or where this one is the last.
+            if i < self.seed || i + 1 == self.seeds.len() {
                 self.lap += 1;
             }
+            self.seed = (i + 1) % self.seeds.len();
         }
     }
 
-    /// With no answered address and no seeds to fall back on, a route whose
+    /// With no answered address and no seed to fall back on, a route whose
     /// every member has been tried starts again.
     fn restart_if_alone(&mut self, p: u32) {
-        if self.answered.is_none()
-            && self.seeds.is_empty()
-            && matches!(self.target(p), Target::Nowhere)
+        if matches!(self.target(p), Target::Nowhere)
             && let Some(known) = self.known.get_mut(&p)
         {
             known.tried = 0;
