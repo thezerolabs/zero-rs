@@ -9,6 +9,9 @@
 //!
 //! * A commit is one write to the journal and one sync, then a change of
 //!   the table in memory. Its size does not depend on the size of the view.
+//!   The header of the journal's next segment is written and synced by a
+//!   step of the owner's; a commit that goes on to a segment whose header
+//!   no step wrote writes and syncs that header first.
 //! * The journal keeps every commit the store behind does not hold. Opening
 //!   reads it and puts those commits back into the table; nothing is ever
 //!   cut from it, and what cannot be the trace of a crash is reported as

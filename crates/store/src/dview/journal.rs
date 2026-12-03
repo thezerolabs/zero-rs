@@ -457,8 +457,9 @@ enum Found {
     /// A segment with its header that holds something.
     Holds(Segment),
     /// A file with nothing the journal needs: a segment whose making did
-    /// not finish, one made ahead and never written, or one whose every
-    /// record the store behind holds.
+    /// not finish, one made ahead and never written, or one without a
+    /// header whose every record the store behind holds. A segment with its
+    /// header and any record holds something.
     Spare,
 }
 

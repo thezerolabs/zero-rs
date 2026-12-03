@@ -382,6 +382,11 @@ impl Health {
     /// the finding stays known for as long as the store lives, and an open
     /// that finds no mark meets the same damage at the first read that
     /// needs it.
+    ///
+    /// The lock is held while the mark is made, written, synced, renamed
+    /// and the directory synced, so that a second finder does not return
+    /// before the mark is durable; `damage` and `stats` wait behind it
+    /// meanwhile. A call refused on a sound view reads only the flag.
     pub(crate) fn record(&self, damage: Damage, checkpoint: Lsn) -> StoreError {
         let mut known = self.lock();
         known.findings += 1;
