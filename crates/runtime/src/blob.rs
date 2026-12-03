@@ -144,6 +144,9 @@ pub(crate) struct BlobShared {
     /// The bytes of the edge ports' blobs that wait, by tenant, those that
     /// name none under the empty name. A tenant with none is taken off.
     by_tenant: Mutex<HashMap<Bytes, u64>>,
+    /// How many times `by_tenant` has been locked.
+    #[cfg(test)]
+    locks: AtomicUsize,
 }
 
 /// Why a blob job of an edge port's was not let into the queue.
@@ -181,7 +184,16 @@ impl BlobShared {
             may_wait_tenants: max_blob.saturating_mul(workers.max(2) as u64),
             carries_tenants: AtomicBool::new(false),
             by_tenant: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            locks: AtomicUsize::new(0),
         }
+    }
+
+    /// The bytes that wait by tenant, locked.
+    fn lock_by_tenant(&self) -> MutexGuard<'_, HashMap<Bytes, u64>> {
+        #[cfg(test)]
+        self.locks.fetch_add(1, Ordering::SeqCst);
+        self.by_tenant.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The most bytes of blobs that may wait in the queue once the ports
@@ -226,7 +238,7 @@ impl BlobShared {
         bytes: u64,
         tenants: bool,
     ) -> Result<(), PastBytes> {
-        let mut by_tenant = self.by_tenant.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_tenant = self.lock_by_tenant();
         if tenants || !tenant.is_empty() {
             self.carries_tenants.store(true, Ordering::SeqCst);
         }
@@ -269,7 +281,7 @@ impl BlobShared {
         }
         // Under the lock that a port's admission reads both counts under,
         // so that it sees them alike.
-        let mut by_tenant = self.by_tenant.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_tenant = self.lock_by_tenant();
         self.release(bytes);
         let left = by_tenant.get_mut(tenant).map(|mine| {
             *mine = mine.saturating_sub(bytes);
@@ -654,4 +666,62 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
         pool.taken(&job);
         refuse(&shared, job, shutting_down())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A port's job that stores `bytes` bytes for `tenant`.
+    fn store(tenant: &'static [u8], bytes: usize) -> BlobJob {
+        BlobJob::Store {
+            to: StoreTo::Edge {
+                edge: 0,
+                conn: 1,
+                request: 1,
+            },
+            tenant: Bytes::from_static(tenant),
+            data: Bytes::from(vec![0; bytes]),
+        }
+    }
+
+    #[test]
+    fn a_server_that_carries_no_tenant_lets_its_ports_blobs_in_and_out_with_no_lock() {
+        // Two workers and blobs of at most 1,024 bytes: 2,048 may wait.
+        let blobs = BlobShared::new(mpsc::channel(16), 2, 1_024);
+        let none = Bytes::new();
+        for _ in 0..3 {
+            // A blob to store, counted from before it is queued until a
+            // worker takes it, and a load, which counts no bytes.
+            let job = store(b"", 1_000);
+            assert!(blobs.admit_from_port(&none, 1_000, false).is_ok());
+            assert!(blobs.admit_from_port(&none, 1_000, false).is_ok());
+            // The bound to the byte: 48 more fill it, and one more is
+            // refused.
+            assert!(blobs.admit_from_port(&none, 48, false).is_ok());
+            assert!(blobs.admit_from_port(&none, 1, false).is_err());
+            assert_eq!(blobs.waiting.load(Ordering::SeqCst), 2_048);
+            blobs.taken(&store(b"", 48));
+            blobs.taken(&job);
+            blobs.taken(&job);
+            assert!(blobs.admit_from_port(&none, 0, false).is_ok());
+            assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(blobs.locks.load(Ordering::SeqCst), 0, "a lock was taken");
+
+        // Once a tenant is seen, the blobs that name none are held as one
+        // tenant: at most half of what the others leave.
+        let a = Bytes::from_static(b"a");
+        assert!(blobs.admit_from_port(&a, 0, false).is_ok());
+        assert!(blobs.admit_from_port(&none, 1_000, false).is_ok());
+        assert!(matches!(
+            blobs.admit_from_port(&none, 1_000, false),
+            Err(PastBytes::Tenant)
+        ));
+        assert!(blobs.admit_from_port(&a, 500, false).is_ok());
+        blobs.taken(&store(b"", 1_000));
+        blobs.taken(&store(b"a", 500));
+        assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
+        assert!(blobs.lock_by_tenant().is_empty());
+    }
 }
