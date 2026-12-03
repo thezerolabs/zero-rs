@@ -38,7 +38,7 @@ pub enum PlanStop {
         held: u32,
     },
     /// No node is left to place replicas on: none is named, or every node
-    /// named is to be emptied.
+    /// named is to be emptied, down or draining.
     NoNodes,
 }
 
@@ -77,13 +77,18 @@ impl Plan {
 /// The moves that empty the nodes in `without` and then even the replicas
 /// over the rest of the fleet, and the preferred leaders after them.
 ///
-/// The fleet is `fleet` with every node the lists name. No move cuts the
-/// sharing graph (the nodes that hold a replica, with an edge where two
-/// share a partition): a move that would leave more parts than there were is
-/// never planned.
+/// The fleet is `fleet` with every node the lists name. No move leaves more
+/// parts of the sharing graph (the nodes that hold a replica, with an edge
+/// where two share a partition) than there were: on a connected graph no
+/// move cuts it; on one already in parts a move may split a part while it
+/// joins another, as the count stays.
+///
+/// A node the marks show [down](Marks::down) or draining takes no replica:
+/// neither phase moves one to it, and the evening neither fills nor relieves
+/// it. To empty one, name it in `without`.
 ///
 /// 1. Each replica on a node in `without`, by partition, goes to the least
-///    loaded node outside `without` that lacks the partition, the lower node
+///    loaded node that may take one and lacks the partition, the lower node
 ///    on a tie, or the next least loaded where that one would cut the graph.
 /// 2. Then, while the most loaded node holds two or more above the least,
 ///    one replica moves from the first to the second: of a partition the
@@ -94,9 +99,8 @@ impl Plan {
 ///    present leaders that are still members.
 ///
 /// Refused: fewer nodes outside `without` than the longest list, or node
-/// 65,535 in `fleet` or `without`. With no node outside `without` at all,
-/// which the lists allow only when every list is empty, the plan makes no
-/// move and stops with [`PlanStop::NoNodes`].
+/// 65,535 in `fleet` or `without`. With no node left to take a replica, the
+/// plan makes no move and stops with [`PlanStop::NoNodes`].
 pub fn plan(
     cluster: u64,
     lists: &Lists,
@@ -121,6 +125,12 @@ pub fn plan(
             "fewer nodes to hold replicas than the longest list",
         ));
     }
+    // The nodes that may take a replica.
+    let down: BTreeSet<NodeId> = marks.down(lists).into_iter().collect();
+    let targets: Vec<NodeId> = targets
+        .into_iter()
+        .filter(|n| !down.contains(n) && !marks.get(*n).is_some_and(|e| e.draining()))
+        .collect();
     if targets.is_empty() {
         return Ok(Plan {
             moves: Vec::new(),
