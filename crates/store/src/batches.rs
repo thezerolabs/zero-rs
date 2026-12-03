@@ -1431,6 +1431,55 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_left_in_doubt_is_settled_by_the_next_start_beside_a_superblock_it_cannot_trust() {
+        let mut doubted = 0;
+        for seed in 0..32 {
+            let disk = formatted(1100 + seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 3, b"released");
+            let hash = |k: usize| check_batch(&frames[k]).unwrap().hash();
+            let state = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(2),
+                commit_chain_hash: hash(1),
+                base: Lsn(2),
+                base_chain_hash: hash(1),
+                ..SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            assert_eq!(store.run(DiskOp::Release { upto: 2 }), DiskDone::Done);
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            assert_eq!(store.run(DiskOp::Truncate { after: 2 }), DiskDone::Failed);
+            drop(store);
+            // A copy of the superblock is damaged: the start knows no base.
+            let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+            sb.write_at(100, &[0xa5; 8]).unwrap();
+            sb.sync().unwrap();
+            drop(sb);
+            disk.crash_process();
+            let (store, found, stats) = boot(&disk);
+            assert_eq!(stats.untrusted, 1, "seed {seed}");
+            assert!(
+                found.batches.is_empty(),
+                "seed {seed}: {:?}",
+                firsts(&found)
+            );
+            doubted += u32::from(disk.durable_names(LOG).contains(&batch_file(3)));
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            assert!(
+                found.batches.is_empty(),
+                "seed {seed}: {:?}",
+                firsts(&found)
+            );
+        }
+        assert!(doubted > 0, "no failed sync left the cut in doubt");
+    }
+
+    #[test]
     fn a_failed_write_stops_the_store_and_what_follows_fails() {
         let disk = formatted(4);
         let (mut store, _, _) = boot(&disk);
