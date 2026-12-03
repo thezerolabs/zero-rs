@@ -97,6 +97,53 @@ fn reads_that_fail_by_chance_break_no_rule_and_a_start_that_could_not_read_is_tr
     );
 }
 
+#[test]
+fn reads_cut_short_by_chance_break_no_rule_and_every_acknowledged_command_is_found() {
+    let all = seeds(17_000, SEEDS);
+    let count = all.len() as u64;
+    let runs = each(all, |seed| {
+        let mut world = world(cfg(seed));
+        world.disk().set_faults(Faults {
+            short_read: (1, 3),
+            ..world.disk().faults()
+        });
+        let mut load = Load::new(Mix::all());
+        let plan = Plan {
+            steps: STEPS,
+            ..Plan::default()
+        };
+        let report = drive(&mut world, &plan, &mut load).map_err(failed)?;
+        if let Err(e) = load.one_answer_each() {
+            fail(&world, e);
+        }
+        let looked_up = load.acknowledged_are_in_the_log(&mut world);
+        Ok([
+            report.disk.short_reads,
+            report.stats.recoveries,
+            report.checked.acknowledged,
+            looked_up,
+        ])
+    });
+    let runs = all_passed(runs);
+    let [short_reads, recoveries, acknowledged, looked_up] = total(&runs);
+    println!("{count} seeds of {STEPS} steps:");
+    println!("  {short_reads} reads cut short, {recoveries} recoveries");
+    println!(
+        "  checked: {acknowledged} acknowledged commands against the history, {looked_up} looked up in the log"
+    );
+    if one_seed() {
+        return;
+    }
+    assert!(
+        short_reads >= 20 * count,
+        "only {short_reads} reads were cut short in {count} seeds"
+    );
+    assert!(
+        looked_up >= 10 * count,
+        "only {looked_up} acknowledged commands were looked up"
+    );
+}
+
 /// A world that has written a log of some length and settled, the
 /// directory of its log, and the name of the log's first segment.
 fn settled_world(seed: u64) -> (World<Ledger>, String, String) {

@@ -1,10 +1,11 @@
 //! Every fault of the simulated disk at once.
 //!
 //! One node first: a log padded to its write unit, on a disk whose calls
-//! fail, that fills up, stalls, leaves a write-and-sync hanging, and at a
-//! crash keeps its cache, tears by blocks and leaves torn sectors as noise.
-//! A seed passes when every rule holds, or when the node refuses to go on
-//! and says that what it holds is damaged, on a disk that did damage it.
+//! fail, that fills up, stalls, cuts reads short, leaves a write-and-sync
+//! hanging, and at a crash keeps its cache, tears by blocks and leaves torn
+//! sectors as noise. A seed passes when every rule holds, or when the node
+//! refuses to go on and says that what it holds is damaged, on a disk that
+//! did damage it.
 //! One node cannot do better than that on such a disk, and it may never do
 //! worse: nothing acknowledged is lost unseen, and nothing is acknowledged
 //! early.
@@ -128,6 +129,7 @@ fn faults_of_a_node(base: Faults) -> Faults {
         stall: when("stall", true, (1, 20)),
         stall_for: (1_000_000, 2_000_000_000),
         hang: when("hang", true, (1, 80)),
+        short_read: when("short_read", true, (1, 8)),
         rot: when("rot", false, (1, 400)),
         lost_write: when("lost_write", false, (1, 60)),
         misdirected_write: when("misdirected_write", false, (1, 60)),
@@ -183,6 +185,7 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
             disk.lost_writes + disk.misdirected_writes,
             acknowledged,
             looked_up,
+            disk.short_reads,
         ])
     });
     let runs = all_passed(runs);
@@ -203,12 +206,13 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
         lied,
         acknowledged,
         looked_up,
+        short_reads,
     ] = total(&runs);
     println!(
         "one node, {count} seeds of {steps} steps: {kept} kept every rule, {halted} halted and said the disk damaged what they held"
     );
     println!(
-        "  {crashes} crashes of the machine and {process_crashes} of the process alone; failed: {dir_syncs} directory syncs, {calls} creations, renames, removals and resizes, {reads} reads; {no_room} calls found the disk full"
+        "  {crashes} crashes of the machine and {process_crashes} of the process alone; failed: {dir_syncs} directory syncs, {calls} creations, renames, removals and resizes, {reads} reads; {no_room} calls found the disk full; {short_reads} reads cut short"
     );
     println!(
         "  {scrambled} sectors and {torn_blocks} blocks left as noise, {stalls} calls stalled, {hung} write-and-syncs hung, {rotted} bits rotted, {lied} synced writes lost or misdirected"
@@ -229,6 +233,7 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
         ("blocks left as noise", torn_blocks),
         ("stalled calls", stalls),
         ("write-and-syncs that hung", hung),
+        ("reads cut short", short_reads),
     ] {
         assert!(n > 0, "no {what} in {count} seeds");
     }
