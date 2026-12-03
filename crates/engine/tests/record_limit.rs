@@ -468,10 +468,13 @@ fn a_too_large_timer_fires_bare_and_without_its_key_if_the_key_alone_is_too_larg
     assert_eq!(again.next_timer(), None);
 }
 
-/// What the after-commit hook is shown: each record's position, key and
-/// number of facts.
+/// One record as the after-commit hook is shown it: its position, its key
+/// and its number of facts.
+type Shown = (u64, Vec<u8>, usize);
+
+/// What the after-commit hook is shown, record by record.
 #[derive(Clone, Default)]
-struct Seen(Arc<Mutex<Vec<(u64, Vec<u8>, usize)>>>);
+struct Seen(Arc<Mutex<Vec<Shown>>>);
 
 impl Hooks<Cutter> for Seen {
     const AFTER_COMMIT: bool = true;
