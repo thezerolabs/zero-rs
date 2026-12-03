@@ -207,6 +207,11 @@ fn free_addresses(count: usize) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// An address on the loopback interface at which nothing listens: a port
+/// below 1024, which a user other than the system's own may not listen at
+/// where the system keeps those ports for itself.
+const NOWHERE: &str = "127.0.0.1:1";
+
 /// Whether a node ended because the port it was to listen at for its peers
 /// had been taken since it was found free.
 fn lost_its_port(why: &str) -> bool {
@@ -218,6 +223,8 @@ fn lost_its_port(why: &str) -> bool {
 struct Group {
     nodes: Vec<NodeProcess>,
     clients: Vec<SocketAddr>,
+    /// How many times the group was started, this last time included.
+    tries: usize,
 }
 
 impl Group {
@@ -225,15 +232,22 @@ impl Group {
     /// is given its number, the peers, a port of its own for the native
     /// protocol, and what `more` gives for its number.
     fn start(more: impl Fn(usize) -> Vec<String>) -> Group {
+        Group::start_at(|_| free_addresses(3), more)
+    }
+
+    /// Starts a group as [`Group::start`] does, with the addresses at which
+    /// the nodes listen for each other that `peers` gives for each try,
+    /// counted from 0.
+    fn start_at(
+        peers: impl Fn(usize) -> Vec<SocketAddr>,
+        more: impl Fn(usize) -> Vec<String>,
+    ) -> Group {
         let mut clash = String::new();
         // Another process may take a port between the moment it is found
         // free and the moment a node listens at it: then the whole group is
         // started again, at other ports.
-        for _ in 0..5 {
-            let peers: Vec<String> = free_addresses(3)
-                .iter()
-                .map(SocketAddr::to_string)
-                .collect();
+        for tries in 1..=5 {
+            let peers: Vec<String> = peers(tries - 1).iter().map(SocketAddr::to_string).collect();
             let mut nodes: Vec<NodeProcess> = (0..3)
                 .map(|node| {
                     let mut args = strings(&["node", "--id", &node.to_string()]);
@@ -256,7 +270,13 @@ impl Group {
                 }
             }
             match failed {
-                None => return Group { nodes, clients },
+                None => {
+                    return Group {
+                        nodes,
+                        clients,
+                        tries,
+                    };
+                }
                 Some((_, why)) if lost_its_port(&why) => clash = why,
                 Some((number, why)) => {
                     let others = the_others(&mut nodes, number);
@@ -370,6 +390,32 @@ fn three_node_processes_form_a_group_and_commit_a_command() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert_eq!(balance(&mut client, "alice"), 1);
+}
+
+#[test]
+fn a_group_is_started_again_when_a_node_after_the_first_cannot_listen_for_its_peers() {
+    // On the first try node 1 is to listen where it may not, as when
+    // another process took its port: it ends at once, while the other two
+    // wait for it to listen and print nothing more.
+    let refused = TcpListener::bind(NOWHERE).is_err();
+    let group = Group::start_at(
+        |tried| {
+            let mut peers = free_addresses(3);
+            if tried == 0 {
+                peers[1] = NOWHERE.parse().expect("an address");
+            }
+            peers
+        },
+        |_| strings(&["--partitions", "1"]),
+    );
+    // Where this user may listen at that port, node 1 did, and the group
+    // formed at once.
+    if refused {
+        assert_eq!(group.tries, 2);
+    }
+    let mut client = group.client();
+    deposit(&mut client, "alice");
     assert_eq!(balance(&mut client, "alice"), 1);
 }
 
