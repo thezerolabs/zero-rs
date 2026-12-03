@@ -385,7 +385,11 @@ impl Alone {
                 total: 0,
                 bytes: Bytes::new(),
             },
-            DiskOp::SnapWrite { .. } | DiskOp::SnapInstall { .. } => DiskDone::Refused,
+            // A replica alone follows no log, so it is never given a batch
+            // to write over one it cannot read, nor a snapshot of a peer.
+            DiskOp::Overwrite { .. } | DiskOp::SnapWrite { .. } | DiskOp::SnapInstall { .. } => {
+                DiskDone::Refused
+            }
         }
     }
 

@@ -386,6 +386,12 @@ pub struct ClusterReport {
     /// Runs reported at a start that went on past the superblock's commit
     /// point.
     pub runs_across_commit: u64,
+    /// Batches written over a batch a replica could not read, which was so
+    /// never shown to differ from them.
+    pub written_over: u64,
+    /// Batches that were to be written over one a replica could not read
+    /// and did not take its place: the batch there held other positions.
+    pub overwrites_refused: u64,
     /// Batches truncated.
     pub truncated: u64,
     /// Starts checked against a cut: of a replica whose store had answered
@@ -1001,7 +1007,16 @@ impl ClusterWorld {
         };
         self.mix(0xd15c ^ ((i as u64) << 8));
         self.history.answered(i, done == DiskDone::Failed);
-        if done == DiskDone::Refused {
+        let over = self.nodes[i].store.as_ref().is_some_and(|s| s.wrote_over());
+        if over && done == DiskDone::Done {
+            self.report.written_over += 1;
+            self.note(|| format!("replica {i}: a batch was written over one it could not read"));
+        } else if over && done == DiskDone::Refused {
+            self.report.overwrites_refused += 1;
+            self.note(|| {
+                format!("replica {i}: a batch did not take the place of one it could not read")
+            });
+        } else if done == DiskDone::Refused {
             self.report.installs_refused += 1;
             self.note(|| format!("replica {i}: a snapshot received was refused at its install"));
         }
@@ -1109,7 +1124,9 @@ impl ClusterWorld {
                 }
                 Output::Disk(op) => {
                     self.mix(0xd0 ^ ((i as u64) << 8));
-                    if let DiskOp::Append { frame, .. } | DiskOp::Replace { frame, .. } = &op
+                    if let DiskOp::Append { frame, .. }
+                    | DiskOp::Replace { frame, .. }
+                    | DiskOp::Overwrite { frame, .. } = &op
                         && let Ok(header) = check_batch(frame)
                     {
                         self.archive.insert(header.hash(), frame.clone());
@@ -1119,9 +1136,9 @@ impl ClusterWorld {
                         // answers nothing more.
                         if !s.stopped() {
                             let write = match &op {
-                                DiskOp::Append { first, .. } | DiskOp::Replace { first, .. } => {
-                                    Some(*first)
-                                }
+                                DiskOp::Append { first, .. }
+                                | DiskOp::Replace { first, .. }
+                                | DiskOp::Overwrite { first, .. } => Some(*first),
                                 _ => None,
                             };
                             self.history.given(i, write);

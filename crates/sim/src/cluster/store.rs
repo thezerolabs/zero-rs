@@ -133,15 +133,22 @@ pub struct ReplicaStore {
     /// What it began or answered that the check of cuts follows, since
     /// this was last taken.
     steps: Vec<Step>,
+    /// Whether the operation under way writes a batch over one that
+    /// cannot be read.
+    writing_over: bool,
+    /// Whether the operation last reported was to write a batch over one
+    /// that cannot be read.
+    over: bool,
 }
 
 /// What a store began, or answered, that the check of cuts follows
 /// ([`ClusterRule::Cut`](super::ClusterRule::Cut)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// A write of the batch from `first` to `last` began: an append or a
-    /// repair. A batch whose header does not decode is taken to end at
-    /// the end of every log.
+    /// A write of the batch from `first` to `last` began: an append, a
+    /// repair, or a batch written over one that cannot be read. A batch
+    /// whose header does not decode is taken to end at the end of every
+    /// log.
     Writes {
         /// Its first position.
         first: u64,
@@ -226,6 +233,8 @@ impl ReplicaStore {
             answer: None,
             cutting: None,
             steps: Vec::new(),
+            writing_over: false,
+            over: false,
         };
         Ok((store, boot, stats))
     }
@@ -297,6 +306,12 @@ impl ReplicaStore {
         std::mem::take(&mut self.steps)
     }
 
+    /// Whether the operation last reported by [`ReplicaStore::advance`]
+    /// was to write a batch over one that cannot be read.
+    pub(crate) fn wrote_over(&self) -> bool {
+        self.over
+    }
+
     /// Takes the next step of the operation under way, which is due at or
     /// before `now`. Returns its report if it is done, once the calls of
     /// its last step have taken the time they stalled for; the next
@@ -333,6 +348,7 @@ impl ReplicaStore {
             Inner::Segments { pending, .. } => *pending = None,
         }
         self.due = None;
+        self.over = std::mem::take(&mut self.writing_over);
         if let Some(after) = self.cutting.take() {
             match (&done, &self.inner) {
                 (DiskDone::Done, _) => self.steps.push(Step::Cut { after }),
@@ -372,8 +388,11 @@ impl ReplicaStore {
         let Some(op) = self.queue.pop_front() else {
             return;
         };
+        self.writing_over = matches!(op, DiskOp::Overwrite { .. });
         match &op {
-            DiskOp::Append { first, frame } | DiskOp::Replace { first, frame } => {
+            DiskOp::Append { first, frame }
+            | DiskOp::Replace { first, frame }
+            | DiskOp::Overwrite { first, frame } => {
                 let last = decode_batch_header(frame).map_or(u64::MAX, |h| h.last().0);
                 self.steps.push(Step::Writes {
                     first: *first,

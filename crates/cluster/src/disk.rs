@@ -38,6 +38,27 @@ pub enum DiskOp {
         /// The batch, as the log stores it.
         frame: Bytes,
     },
+    /// Write the batch over the batch that starts at the same position,
+    /// which cannot be read, if it may be that batch: it takes its place
+    /// and no more. No other batch starts inside its positions, and the
+    /// batch that follows, if one does, starts right after its last
+    /// position, or after a batch without a header that is left of the
+    /// place where the store can tell one.
+    ///
+    /// The store answers [`DiskDone::Refused`], and writes nothing, only
+    /// where what it holds shows that the batch there is another one: it
+    /// held other positions, or lies where this batch could not have been
+    /// written. Where it cannot tell, because no batch starts there or it
+    /// does not know where the batch lies, it fails as for any operation
+    /// it cannot carry out. What could not be read is never removed to
+    /// make room: until the batch is durable a start finds a batch at that
+    /// position, the old one or the new one, whole or not (D316).
+    Overwrite {
+        /// The batch's first position.
+        first: u64,
+        /// The batch, as the log stores it.
+        frame: Bytes,
+    },
     /// Remove every batch after position `after`, which ends a batch or
     /// is 0.
     Truncate {
@@ -103,8 +124,9 @@ pub enum DiskDone {
         bytes: Bytes,
     },
     /// A snapshot received failed its checks, or there is nowhere to keep
-    /// it. Nothing was installed. It is not a failure of the store, which
-    /// goes on.
+    /// it: nothing was installed. Or the batch that a batch was to be
+    /// written over is shown to be another one: nothing was written. It is
+    /// not a failure of the store, which goes on.
     Refused,
     /// A write or a sync failed. The store has stopped.
     Failed,

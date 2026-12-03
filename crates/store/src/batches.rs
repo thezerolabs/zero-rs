@@ -31,7 +31,14 @@
 //! [`DiskOp::Replace`] writes a damaged batch again with the bytes of the
 //! one that was there, in its own file, so a write torn by a crash harms no
 //! other batch, and the persist record of the file still tells the batch as
-//! one that completed (D350).
+//! one that completed (D350). [`DiskOp::Overwrite`] writes a batch over one
+//! that cannot be read, in that batch's file, and only where the file is
+//! the place of exactly that batch: the next file, if there is one, is
+//! named by the position after its last. The steps are a replace's, so
+//! the record, which a batch that completed left other than zeros, stays
+//! so from the first write to the last: a crash in between leaves a batch
+//! at that position, the old one or the new one, whole or faulty, and
+//! never an append to drop.
 
 use std::io;
 use std::sync::Arc;
@@ -241,6 +248,11 @@ fn log_io(e: LogError) -> io::Error {
     }
 }
 
+/// The error for an operation the store cannot carry out as asked.
+fn refuse(why: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why.to_string())
+}
+
 /// What a start found and did, for the report of a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BootStats {
@@ -274,6 +286,11 @@ pub struct StoreStats {
     pub appended: u64,
     /// Faulty batches written over.
     pub replaced: u64,
+    /// Batches that could not be read, written over with another.
+    pub overwritten: u64,
+    /// Batches that were to be written over one that could not be read and
+    /// did not take its place: nothing was written.
+    pub unfit: u64,
     /// Batch files removed by truncation.
     pub removed: u64,
     /// Batch files removed as the log was released.
@@ -294,14 +311,28 @@ pub struct StoreStats {
     pub failed: u64,
 }
 
+/// What a write of a batch is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    /// A batch in a new file.
+    Appended,
+    /// A damaged batch, again.
+    Replaced,
+    /// Another batch over one that could not be read.
+    Overwritten,
+}
+
 enum Job {
-    /// An append (`new`) or a replace: the batch is in the cache, and the
-    /// record follows once it is durable.
+    /// An append, a replace or an overwrite: the batch is in the cache,
+    /// and the record follows once it is durable.
     Write {
         frame: Bytes,
         file: Box<dyn File>,
-        new: bool,
+        wrote: Wrote,
     },
+    /// A batch that does not take the place of the one it was to be
+    /// written over: nothing is written.
+    Unfit,
     /// A cut: the files of the batches after it, highest first, each
     /// emptied and synced in a phase of its own (`emptied` of them so far),
     /// then all removed, and the directory synced once.
@@ -681,7 +712,7 @@ impl BatchStore {
                 Job::Write {
                     frame,
                     file,
-                    new: true,
+                    wrote: Wrote::Appended,
                 }
             }
             DiskOp::Replace { first, frame } => {
@@ -694,7 +725,24 @@ impl BatchStore {
                 Job::Write {
                     frame,
                     file,
-                    new: false,
+                    wrote: Wrote::Replaced,
+                }
+            }
+            DiskOp::Overwrite { first, frame } => {
+                if !self.takes_the_place(first, &frame)? {
+                    self.stats.unfit += 1;
+                    return Ok(Job::Unfit);
+                }
+                if let Some((_, hash)) = hash_of(&frame) {
+                    self.held.push(Held::Writing { first, hash });
+                }
+                let mut file = self.log.open(&batch_file(first))?;
+                file.write_at(BATCH_AT, &frame)?;
+                file.set_len(BATCH_AT + frame.len() as u64)?;
+                Job::Write {
+                    frame,
+                    file,
+                    wrote: Wrote::Overwritten,
                 }
             }
             DiskOp::Truncate { after } => {
@@ -739,22 +787,55 @@ impl BatchStore {
         })
     }
 
+    /// Whether the batch in `frame` takes exactly the place of the batch
+    /// whose file is named by `first`: the next file, if there is one, is
+    /// named by the position after the batch's last. A file named by a
+    /// position inside the batch, or one that leaves positions between,
+    /// shows that the batch which was written there held other positions.
+    /// It is an error, as for any operation the store cannot carry out, if
+    /// no file is named by `first` or the batch does not start there:
+    /// nothing then shows what the batch there is.
+    fn takes_the_place(&self, first: u64, frame: &[u8]) -> io::Result<bool> {
+        let header = decode_batch_header(frame).map_err(refuse)?;
+        if header.first.0 != first {
+            return Err(refuse(
+                "a batch that does not start where it is to be written",
+            ));
+        }
+        let mut found = false;
+        let mut next = None;
+        for at in self.log.list()?.iter().filter_map(|name| batch_of(name)) {
+            if at == first {
+                found = true;
+            } else if at > first && next.is_none_or(|n| at < n) {
+                next = Some(at);
+            }
+        }
+        if !found {
+            return Err(refuse("a batch to write over one the store does not hold"));
+        }
+        Ok(next.is_none_or(|n| n == header.last().0 + 1))
+    }
+
     /// One phase of the work under way. Returns the report once it is done.
     fn phase(&mut self, job: &mut Job, phase: u32) -> io::Result<Option<DiskDone>> {
         match job {
             Job::Failed => Ok(Some(DiskDone::Failed)),
-            Job::Write { frame, file, new } => {
+            Job::Unfit => Ok(Some(DiskDone::Refused)),
+            Job::Write { frame, file, wrote } => {
                 if phase == 1 {
                     file.sync()?;
                     file.write_at(0, &record_for(frame))?;
                     return Ok(None);
                 }
                 file.sync()?;
-                if *new {
-                    self.log.sync()?;
-                    self.stats.appended += 1;
-                } else {
-                    self.stats.replaced += 1;
+                match *wrote {
+                    Wrote::Appended => {
+                        self.log.sync()?;
+                        self.stats.appended += 1;
+                    }
+                    Wrote::Replaced => self.stats.replaced += 1,
+                    Wrote::Overwritten => self.stats.overwritten += 1,
                 }
                 if let Some((first, hash)) = hash_of(frame) {
                     self.held.push(Held::Durable { first, hash });
@@ -1021,11 +1102,26 @@ mod tests {
     const META: &str = "meta";
 
     fn frame(first: u64, parent: u64, payload: &[u8]) -> (Bytes, u64) {
+        batch(first, parent, &[payload])
+    }
+
+    /// A batch of one record for each payload.
+    fn batch(first: u64, parent: u64, payloads: &[&[u8]]) -> (Bytes, u64) {
         let mut records = Records::new();
-        records.push(payload);
+        for payload in payloads {
+            records.push(payload);
+        }
         let mut out = Vec::new();
         let hash = encode_batch(&mut out, Lsn(first), 1, parent, &records);
         (Bytes::from(out), hash)
+    }
+
+    /// Destroys the header of the batch that starts at `first` and the
+    /// persist record of its file: nothing on the disk says what the batch
+    /// is.
+    fn lose_header(disk: &SimDisk, first: u64) {
+        assert!(disk.corrupt(LOG, &batch_file(first), 10, 0x01));
+        assert!(disk.corrupt(LOG, &batch_file(first), BATCH_AT + 10, 0x01));
     }
 
     fn formatted(seed: u64) -> SimDisk {
@@ -1981,6 +2077,197 @@ mod tests {
             spare < longest,
             "the spare is {spare} bytes, as long as the longest batch's file"
         );
+    }
+
+    #[test]
+    fn a_batch_is_written_over_one_that_cannot_be_read_only_where_it_takes_exactly_its_place() {
+        let disk = formatted(40);
+        let (mut store, _, _) = boot(&disk);
+        // Batches at 1 and 2, one of three records at 3, and one at 6.
+        let frames = append(&mut store, 2, b"before");
+        let parent = check_batch(&frames[1]).unwrap().hash();
+        let (three, hash) = batch(3, parent, &[b"a", b"b", b"c"]);
+        let (after, _) = frame(6, hash, b"after");
+        for (first, frame) in [(3, three), (6, after)] {
+            let op = DiskOp::Append { first, frame };
+            assert_eq!(store.run(op), DiskDone::Done);
+        }
+        drop(store);
+        lose_header(&disk, 3);
+        let names = [1, 2, 3, 6].map(batch_file);
+        let files = || names.clone().map(|name| disk.read_file(LOG, &name));
+        let before = files();
+        let (mut store, found, stats) = boot(&disk);
+        assert_eq!(stats.faulty, 1);
+        let lost = &found.batches[2];
+        assert_eq!((lost.first, lost.header, lost.intact), (3, None, false));
+        // Not a batch that ends before the next one starts, nor one that
+        // reaches into it: the files show that the batch there held other
+        // positions.
+        let (short, _) = frame(3, parent, b"short");
+        let (long, _) = batch(3, parent, &[b"a", b"b", b"c", b"d"]);
+        for frame in [short, long] {
+            let op = DiskOp::Overwrite { first: 3, frame };
+            assert_eq!(store.run(op), DiskDone::Refused);
+        }
+        assert_eq!(store.stats().unfit, 2);
+        assert!(!store.stopped(), "the store goes on");
+        assert_eq!(before, files(), "a batch that was refused changed a file");
+        // Another batch of the same three positions takes its place.
+        let (same, same_hash) = batch(3, parent, &[b"x", b"y", b"z"]);
+        let op = DiskOp::Overwrite {
+            first: 3,
+            frame: same.clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        assert_eq!(store.stats().overwritten, 1);
+        assert_eq!(store.stats().replaced, 0);
+        assert_eq!(
+            store.run(DiskOp::Read { first: 3 }),
+            DiskDone::Read(Some(same))
+        );
+        drop(store);
+        disk.crash();
+        let (_, found, stats) = boot(&disk);
+        assert_eq!(found.batches.len(), 4);
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(found.batches[2].header.map(|h| h.hash()), Some(same_hash));
+        assert_eq!(stats.faulty, 0);
+        let now = files();
+        for k in [0, 1, 3] {
+            assert_eq!(before[k], now[k], "the file of another batch changed");
+        }
+    }
+
+    #[test]
+    fn a_batch_to_be_written_over_one_fails_where_nothing_shows_what_the_batch_there_is() {
+        // No batch starts at the position, or the batch to write starts
+        // elsewhere than it is said to: nothing shows that the batch there
+        // is another one, and nothing can be written. The store fails, as
+        // for any operation it cannot carry out, and what it holds is as it
+        // was.
+        for elsewhere in [false, true] {
+            let disk = formatted(42 + u64::from(elsewhere));
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 3, b"batch");
+            drop(store);
+            lose_header(&disk, 3);
+            let names = [1, 2, 3].map(batch_file);
+            let files = || names.clone().map(|name| disk.read_file(LOG, &name));
+            let before = files();
+            let (mut store, _, _) = boot(&disk);
+            let parent = check_batch(&frames[2]).unwrap().hash();
+            let (other, _) = frame(4, parent, b"other");
+            let first = if elsewhere { 3 } else { 4 };
+            let op = DiskOp::Overwrite {
+                first,
+                frame: other,
+            };
+            assert_eq!(store.run(op), DiskDone::Failed);
+            assert!(store.stopped());
+            assert_eq!(store.stats().unfit, 0);
+            assert_eq!(before, files());
+        }
+    }
+
+    #[test]
+    fn the_last_batch_of_a_log_that_cannot_be_read_is_written_over_with_a_longer_or_a_shorter_one()
+    {
+        let disk = formatted(41);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 3, &[7u8; 900]);
+        drop(store);
+        let parent = check_batch(&frames[1]).unwrap().hash();
+        let (long, _) = batch(3, parent, &[&[8u8; 2000], &[9u8; 2000]]);
+        let (short, _) = frame(3, parent, b"short");
+        for (round, frame) in [long, short].into_iter().enumerate() {
+            lose_header(&disk, 3);
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(found.batches.len(), 3, "round {round}: it is found");
+            assert_eq!(found.batches[2].header, None);
+            let op = DiskOp::Overwrite {
+                first: 3,
+                frame: frame.clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            assert_eq!(
+                store.run(DiskOp::Read { first: 3 }),
+                DiskDone::Read(Some(frame.clone()))
+            );
+            drop(store);
+            disk.crash();
+            let (_, found, stats) = boot(&disk);
+            assert!(found.batches.iter().all(|b| b.intact), "round {round}");
+            assert_eq!(found.batches[2].header, check_batch(&frame).ok());
+            assert_eq!(stats, BootStats::default());
+        }
+    }
+
+    #[test]
+    fn a_crash_while_a_batch_is_written_over_one_that_cannot_be_read_leaves_a_batch_at_its_position()
+     {
+        for seed in 0..96 {
+            let disk = formatted(200 + seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 3, &[6u8; 1500]);
+            drop(store);
+            // The batch that cannot be read is the last of the log, or the
+            // one before it.
+            let at = 2 + seed % 2;
+            let others = [1, 5 - at].map(batch_file);
+            lose_header(&disk, at);
+            let before = others.clone().map(|name| disk.read_file(LOG, &name));
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(found.batches.len(), 3);
+            assert_eq!(found.batches[at as usize - 1].header, None);
+            // A crash tears every write that was not synced, and scrambles
+            // what it can, or leaves whole blocks as noise.
+            let blocks = seed / 6 % 2 == 1;
+            let mut faults = Faults {
+                crash_keep: (0, 1),
+                crash_tear: (1, 1),
+                ..Faults::default()
+            };
+            if blocks {
+                faults.crash_tear_block = (1, 1);
+            } else {
+                faults.crash_scramble = (1, 1);
+            }
+            disk.set_faults(faults);
+            let parent = check_batch(&frames[at as usize - 2]).unwrap().hash();
+            let (new, new_hash) = frame(at, parent, &[3u8; 2600]);
+            let mut pending = store.begin(DiskOp::Overwrite {
+                first: at,
+                frame: new,
+            });
+            // It comes while the batch is written, or once the batch is
+            // synced and its record is being written, or after the end.
+            let steps = seed / 2 % 3;
+            let mut done = None;
+            for _ in 0..steps {
+                done = store.step(&mut pending);
+            }
+            assert_eq!(done, (steps == 2).then_some(DiskDone::Done));
+            drop(pending);
+            drop(store);
+            disk.crash();
+            let (_, found, stats) = boot(&disk);
+            assert_eq!(found.batches.len(), 3, "seed {seed}: a batch was dropped");
+            assert_eq!(stats.dropped, 0, "seed {seed}");
+            let there = &found.batches[at as usize - 1];
+            assert_eq!(there.first, at);
+            if steps == 2 || (steps == 1 && !blocks) {
+                // The batch was synced before the crash. Only a write torn
+                // in blocks reaches it after that: its record shares a
+                // block with the start of the batch.
+                assert!(there.intact, "seed {seed}");
+                assert_eq!(there.header.map(|h| h.hash()), Some(new_hash));
+            }
+            let others_whole = found.batches.iter().filter(|b| b.first != at);
+            assert!(others_whole.clone().all(|b| b.intact), "seed {seed}");
+            let after = others.clone().map(|name| disk.read_file(LOG, &name));
+            assert_eq!(before, after, "seed {seed}: a neighbour changed");
+        }
     }
 
     #[test]

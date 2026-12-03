@@ -590,6 +590,9 @@ enum After {
         closes: bool,
         /// Whether the batch is the last of the log.
         ends: bool,
+        /// Whether the frame is another batch written over one that could
+        /// not be read, not a damaged batch written again.
+        over: bool,
     },
 }
 
@@ -619,6 +622,9 @@ enum Job {
         /// Whether what was received is synced and checked.
         checked: bool,
     },
+    /// A batch that does not take the place of the one it was to be
+    /// written over: nothing is written.
+    Unfit,
     Failed,
 }
 
@@ -1264,7 +1270,20 @@ impl SegmentStore {
     fn job(&mut self, op: DiskOp) -> io::Result<Job> {
         let (ios, after) = match op {
             DiskOp::Append { first, frame } => self.plan_append(first, &frame)?,
-            DiskOp::Replace { first, frame } => self.plan_repair(first, &frame)?,
+            // A repair is of the batch that is there: one shown to be
+            // another cannot be carried out.
+            DiskOp::Replace { first, frame } => self
+                .plan_repair(first, &frame, false)?
+                .ok_or_else(|| refuse("a repair that does not fit the batch it is for"))?,
+            DiskOp::Overwrite { first, frame } => match self.plan_repair(first, &frame, true)? {
+                Some(plan) => plan,
+                // The batch found there is shown to be another one:
+                // nothing is written, and the store goes on.
+                None => {
+                    self.stats.unfit += 1;
+                    return Ok(Job::Unfit);
+                }
+            },
             DiskOp::Truncate { after } => {
                 self.held.push(Held::Above { after });
                 (self.plan_cut(after), After::Nothing)
@@ -1609,7 +1628,20 @@ impl SegmentStore {
     /// positions do, what is left of the units is a batch without a header
     /// that starts after it, and a repair of the open end of the
     /// log closes it.
-    fn plan_repair(&mut self, first: u64, frame: &[u8]) -> io::Result<(Vec<Io>, After)> {
+    ///
+    /// `None` where the frame does not fit and what the store holds shows
+    /// that the batch found there is another one: its header is known and
+    /// is not this one, or its units and positions are known and this
+    /// batch would need more units, reach past its positions, or fill its
+    /// units and leave positions over. It is an error where nothing shows
+    /// that: no batch starts at `first`, the frame is not a batch that
+    /// starts there, or the store does not know where the batch lies.
+    fn plan_repair(
+        &mut self,
+        first: u64,
+        frame: &[u8],
+        over: bool,
+    ) -> io::Result<Option<(Vec<Io>, After)>> {
         let layout = self.disk.shape.layout;
         let mut bytes = Vec::new();
         let header = encode_replica_frame(&mut bytes, layout, frame).map_err(refuse)?;
@@ -1657,8 +1689,18 @@ impl SegmentStore {
                     && (!short || rest.is_some())
             }
         };
-        if header.first.0 != first || !fits {
-            return Err(refuse("a repair that does not fit the batch it is for"));
+        if header.first.0 != first {
+            return Err(refuse(
+                "a repair that does not start at the batch it is for",
+            ));
+        }
+        if batch.header.is_none() && batch.units == 0 {
+            return Err(refuse(
+                "a repair of a batch that lies in no one run of units",
+            ));
+        }
+        if !fits {
+            return Ok(None);
         }
         self.held.push(Held::Writing {
             first,
@@ -1677,8 +1719,9 @@ impl SegmentStore {
             rest,
             closes,
             ends,
+            over,
         };
-        Ok((ios, after))
+        Ok(Some((ios, after)))
     }
 
     /// Takes note of what a list of steps did, now that all are durable.
@@ -1750,6 +1793,7 @@ impl SegmentStore {
                 rest,
                 closes,
                 ends,
+                over,
             } => {
                 let count = self.segs.len();
                 let mut list = false;
@@ -1781,7 +1825,11 @@ impl SegmentStore {
                 } else if ends && rest.is_none() && self.last == Some(header.last().0) {
                     self.hash = Some(header.hash());
                 }
-                self.stats.replaced += 1;
+                if over {
+                    self.stats.overwritten += 1;
+                } else {
+                    self.stats.replaced += 1;
+                }
                 self.held.push(Held::Durable {
                     first: header.first.0,
                     hash: header.hash(),
@@ -1797,6 +1845,7 @@ impl SegmentStore {
     fn advance(&mut self, pending: &mut Pending) -> io::Result<Option<DiskDone>> {
         match &mut pending.job {
             Job::Failed => Ok(Some(DiskDone::Failed)),
+            Job::Unfit => Ok(Some(DiskDone::Refused)),
             Job::Steps { ios, at, after } => {
                 if let Some(io) = ios.get(*at) {
                     if !self.disk.settle(io)? {
@@ -3393,6 +3442,155 @@ mod tests {
         assert_eq!(report(&found), want(&frames));
         assert!(found.batches.iter().all(|b| b.intact));
         assert_eq!(read(&mut reader, 1, 9).unwrap(), (records_of(&frames), 5));
+    }
+
+    #[test]
+    fn another_batch_is_written_over_a_run_whose_headers_are_lost_where_it_fits_and_refused_where_not()
+     {
+        let disk = formatted(117);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 4, b"run");
+        drop(store);
+        for unit in 5..=9 {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, _) = boot(&disk);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, false, false), (4, true, true)]
+        );
+        let parent = check_batch(&frames[0]).unwrap().hash();
+        // A batch that reaches into the batch after the run does not take
+        // its place. Nothing is written, and the store goes on.
+        let (long, _) = batch(2, parent, &[b"a", b"b", b"c"]);
+        let op = DiskOp::Overwrite {
+            first: 2,
+            frame: long,
+        };
+        assert_eq!(store.run(op), DiskDone::Refused);
+        assert_eq!(store.stats().unfit, 1);
+        assert!(!store.stopped());
+        assert_eq!(place(&store, 2), (1, 5, 5));
+        agrees(&disk, 16, &store);
+        // Another batch of the first position of the run does: what is
+        // left of the units is a batch that starts after it.
+        let (other, hash) = frame(2, parent, b"other");
+        let op = DiskOp::Overwrite {
+            first: 2,
+            frame: other.clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        assert_eq!(store.stats().overwritten, 1);
+        assert_eq!(store.stats().replaced, 0);
+        assert_eq!(place(&store, 2), (1, 5, 1));
+        assert_eq!(place(&store, 3), (1, 6, 4));
+        assert_eq!(
+            store.run(DiskOp::Read { first: 2 }),
+            DiskDone::Read(Some(other))
+        );
+        let found = agrees(&disk, 16, &store);
+        assert_eq!(
+            found_as(&found),
+            vec![
+                (1, true, true),
+                (2, true, true),
+                (3, false, false),
+                (4, true, true)
+            ]
+        );
+        assert_eq!(found.batches[1].header.map(|h| h.hash()), Some(hash));
+    }
+
+    #[test]
+    fn a_batch_to_be_written_over_one_fails_where_nothing_shows_what_the_batch_there_is() {
+        // No batch starts at the position, or the batch to write starts
+        // elsewhere than it is said to: nothing shows that the batch there
+        // is another one, and nothing can be written. The store fails, as
+        // for any operation it cannot carry out, and a start finds what it
+        // found before.
+        for elsewhere in [false, true] {
+            let disk = formatted(119 + u64::from(elsewhere));
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 4, b"run");
+            drop(store);
+            for unit in 5..=9 {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            let run = vec![(1, true, true), (2, false, false), (4, true, true)];
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(found_as(&found), run);
+            let first = if elsewhere { 2 } else { 3 };
+            let op = DiskOp::Overwrite {
+                first,
+                frame: frames[2].clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Failed);
+            assert!(store.stopped());
+            assert_eq!(store.stats().unfit, 0);
+            drop(store);
+            let (_, found, _) = boot(&disk);
+            assert_eq!(found_as(&found), run);
+        }
+    }
+
+    #[test]
+    fn the_open_end_of_a_log_is_written_over_with_a_batch_of_no_more_units_than_the_one_that_was_there()
+     {
+        for smaller in [false, true] {
+            let disk = formatted(121 + u64::from(smaller));
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let mut frames = append(&mut store, 1, b"first");
+            let parent = check_batch(&frames[0]).unwrap().hash();
+            // The last batch takes two units. Its header and the mark
+            // after it are lost: the log is open there.
+            let (two, _) = frame(2, parent, &[7; 5000]);
+            let op = DiskOp::Append {
+                first: 2,
+                frame: two.clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            assert_eq!(place(&store, 2), (1, 5, 2));
+            drop(store);
+            for unit in [5, 7] {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            let (mut store, found, _) = boot_n(&disk, 12);
+            assert_eq!(found_as(&found), vec![(1, true, true), (2, false, false)]);
+            assert!(store.open);
+            assert_eq!(place(&store, 2), (1, 5, 2));
+            // A batch that needs three units was never written in two: the
+            // batch there is another one.
+            let (three, _) = frame(2, parent, &[9; 9000]);
+            let op = DiskOp::Overwrite {
+                first: 2,
+                frame: three,
+            };
+            assert_eq!(store.run(op), DiskDone::Refused);
+            assert_eq!(store.stats().unfit, 1);
+            assert!(!store.stopped());
+            assert!(store.open);
+            agrees(&disk, 12, &store);
+            // The batch that was there, or another of no more units,
+            // closes the log, and the log goes on.
+            let over = if smaller {
+                frame(2, parent, b"small").0
+            } else {
+                two.clone()
+            };
+            let op = DiskOp::Overwrite {
+                first: 2,
+                frame: over.clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            assert_eq!(store.stats().overwritten, 1);
+            assert!(!store.open);
+            frames.push(over);
+            assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+            extend(&mut store, &mut frames, 2, b"closed");
+            let found = agrees(&disk, 12, &store);
+            assert_eq!(report(&found), want(&frames));
+            assert!(found.batches.iter().all(|b| b.intact));
+        }
     }
 
     #[test]
