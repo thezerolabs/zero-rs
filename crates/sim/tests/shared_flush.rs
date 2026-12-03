@@ -440,7 +440,7 @@ fn a_failed_shared_flush_stops_every_partition_waiting_for_it_and_loses_nothing_
             ok(world, recovered);
             check(world);
         }
-        let token = world.query(b"alice", None, &Query::Balance);
+        let token = world.query(b"alice", None, Query::Balance);
         let out = world.settle();
         match answer(world, &out, token) {
             Outcome::Answer {

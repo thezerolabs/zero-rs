@@ -194,8 +194,7 @@ fn a_batch_that_is_full_is_written_at_once() {
     rig.deposit(5);
     assert!(rig.e.is_gathering());
     for token in 6..=8 {
-        rig.e
-            .query(token, &Caller::key(b"a"), None, &Query::Balance);
+        rig.e.query(token, &Caller::key(b"a"), None, Query::Balance);
     }
     assert!(!rig.e.can_accept(), "four outcomes wait");
     assert!(rig.e.tick());

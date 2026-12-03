@@ -62,7 +62,8 @@ struct Waiting<A: App, T> {
     principal: Vec<u8>,
     tenant: Vec<u8>,
     after: Option<Lsn>,
-    query: A::Query,
+    /// Taken by the engine when the read is ready.
+    query: Option<A::Query>,
 }
 
 struct Seat<A: App, T, H: Hooks<A>> {
@@ -309,8 +310,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
         for o in out.drain(..) {
             match o {
                 Output::ReadReady { id, .. } if self.queries.contains_key(&id) => {
-                    match (self.seat.as_mut(), self.queries.get(&id)) {
-                        (Some(seat), Some(w)) => {
+                    match (self.seat.as_mut(), self.queries.get_mut(&id)) {
+                        (Some(seat), Some(w)) if w.query.is_some() => {
                             self.stats.queries_read += 1;
                             let caller = Caller {
                                 key: &w.key,
@@ -321,8 +322,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
                             // the engine has taken it. If the application
                             // panics while it answers, the query is still
                             // here for `halt` to refuse (DX11202).
-                            seat.engine
-                                .query(w.token.clone(), &caller, w.after, &w.query);
+                            if let Some(query) = w.query.take() {
+                                seat.engine.query(w.token.clone(), &caller, w.after, query);
+                            }
                             self.queries.remove(&id);
                         }
                         _ => {
@@ -402,7 +404,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
                         principal: caller.principal.to_vec(),
                         tenant: caller.tenant.to_vec(),
                         after,
-                        query,
+                        query: Some(query),
                     },
                 );
                 // The barrier can pass at once: a group of one replica has

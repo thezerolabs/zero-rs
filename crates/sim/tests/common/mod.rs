@@ -485,7 +485,7 @@ impl Load {
             }
             54..=65 => {
                 let query = [Query::Balance, Query::Total, Query::Reminded][rng.below(3) as usize];
-                world.query(key, None, &query)
+                world.query(key, None, query)
             }
             66..=77 if !self.sent.is_empty() => self.resend(world, rng),
             78..=85 if self.mix.timers => {
@@ -532,7 +532,7 @@ impl Load {
                     world.unsubscribe(token, ACCOUNTS[account]);
                     token
                 } else {
-                    world.query(key, None, &Query::Total)
+                    world.query(key, None, Query::Total)
                 }
             }
             93..=95 if self.mix.subscribed > 0 => world.signal(key, b"ping"),

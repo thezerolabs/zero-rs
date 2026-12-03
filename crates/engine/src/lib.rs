@@ -38,10 +38,13 @@ mod error;
 mod follow;
 mod gather;
 mod idem;
+mod load;
 mod member;
+mod park;
 mod part;
 mod pins;
 mod subs;
+mod table;
 mod timers;
 
 pub use catchup::{
@@ -52,6 +55,8 @@ pub use error::{EngineError, POISONED};
 pub use follow::{
     Follower, Replica, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_get, view_scan,
 };
+#[doc(hidden)]
+pub use load::{LoadJob, Residency};
 pub use member::{Member, MemberStats};
 pub use part::Core;
 pub use pins::{BlobPinFollower, BlobPins, MissingBlob, RECENT_MISSING, SharedBlobStore};

@@ -221,7 +221,7 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     assert!(e.is_poisoned());
     // refused
     e.command(10, &a, None, 1);
-    e.query(11, &a, None, &0);
+    e.query(11, &a, None, 0);
     e.signal(12, b"a", Bytes::from_static(b"s"));
     e.subscribe(13, b"a");
     e.subscribe_after(14, b"a", Lsn(0));
@@ -387,7 +387,7 @@ fn a_driver_that_halts_a_poisoned_engine_keeps_its_own_reason() {
     assert!(e.is_poisoned());
 
     e.command(3, &a, None, 1);
-    e.query(4, &a, None, &0);
+    e.query(4, &a, None, 0);
     assert!(!e.tick());
     let out = drain(&mut e);
     for token in [3, 4] {
@@ -415,7 +415,7 @@ fn a_query_that_panics_is_refused_alone_and_the_engine_goes_on() {
     settle(&mut e);
 
     // The engine takes the panic itself: its driver sees none.
-    e.query(2, &a, None, &UNANSWERED);
+    e.query(2, &a, None, UNANSWERED);
     let out = settle(&mut e);
     let given = answers(&out, 2);
     assert_eq!(given.len(), 1, "{out:?}");
@@ -431,7 +431,7 @@ fn a_query_that_panics_is_refused_alone_and_the_engine_goes_on() {
     // A query has the state to read only, so nothing was left half done,
     // and the engine decides and answers as before.
     e.command(3, &a, None, 2);
-    e.query(4, &a, None, &1);
+    e.query(4, &a, None, 1);
     let out = settle(&mut e);
     assert!(
         matches!(answers(&out, 3).as_slice(), [Outcome::Accepted { .. }]),
@@ -457,7 +457,7 @@ fn a_query_that_panics_on_records_not_yet_durable_is_refused_once_they_are() {
 
     // The panic came from reading a state with a record that is not
     // durable, so what it said waits for that record, as an answer would.
-    e.query(2, &a, None, &UNANSWERED);
+    e.query(2, &a, None, UNANSWERED);
     let early = drain(&mut e);
     assert!(early.is_empty(), "{early:?}");
     log.hold(false);
@@ -480,7 +480,7 @@ fn a_query_that_panics_on_records_a_failed_append_loses_is_told_only_that_the_pa
     log.hold(true);
     e.command(1, &a, None, 5);
     e.tick();
-    e.query(2, &a, None, &UNANSWERED);
+    e.query(2, &a, None, UNANSWERED);
     let mut out = drain(&mut e);
     log.hold(false);
     e.tick();

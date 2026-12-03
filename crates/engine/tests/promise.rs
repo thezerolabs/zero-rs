@@ -380,8 +380,8 @@ fn a_default_query_is_released_only_at_the_durable_point() {
     deposit(&mut e, 1, b"a", 5);
     run(&mut e);
     let a = Caller::key(b"a");
-    e.query(2, &a, None, &Query::Balance);
-    e.query_with(3, &a, None, &Query::Balance, Promise::Durable);
+    e.query(2, &a, None, Query::Balance);
+    e.query_with(3, &a, None, Query::Balance, Promise::Durable);
     assert!(
         released(&mut e).is_empty(),
         "a default query reads the state at the last position given, which only memory holds"
@@ -461,7 +461,7 @@ fn a_held_refusal_and_a_rejection_wait_for_the_durable_point_whatever_the_promis
     }
     for (token, promise) in [(4, Promise::Durable), (5, Promise::Replicated)] {
         // A position the partition has not reached.
-        e.query_with(token, &a, Some(Lsn(9)), &Query::Balance, promise);
+        e.query_with(token, &a, Some(Lsn(9)), Query::Balance, promise);
     }
     run(&mut e);
     assert!(
@@ -765,7 +765,7 @@ fn a_replicated_answer_is_released_at_the_memory_point_and_says_replicated() {
 
     // A read at the memory point, and a subscription made there, are
     // answered there too, and so is what is pushed to it.
-    e.query_with(2, &a, None, &Query::Balance, Promise::Replicated);
+    e.query_with(2, &a, None, Query::Balance, Promise::Replicated);
     e.subscribe_with(3, b"a", Promise::Replicated);
     assert_eq!(
         released(&mut e),
@@ -876,7 +876,7 @@ fn with_the_mode_off_a_request_for_replicated_is_answered_durably() {
         Command::Deposit(5),
         Promise::Replicated,
     );
-    e.query_with(3, &a, None, &Query::Balance, Promise::Replicated);
+    e.query_with(3, &a, None, Query::Balance, Promise::Replicated);
     e.subscribe_after_with(4, b"a", Lsn::ZERO, Promise::Replicated);
     run(&mut e);
     e.command_with(
@@ -1035,8 +1035,8 @@ fn a_replicated_answer_is_not_held_behind_an_earlier_durable_one() {
         Command::Deposit(7),
         Promise::Replicated,
     );
-    e.query(3, &a, None, &Query::Balance);
-    e.query_with(4, &a, None, &Query::Balance, Promise::Replicated);
+    e.query(3, &a, None, Query::Balance);
+    e.query_with(4, &a, None, Query::Balance, Promise::Replicated);
     run(&mut e);
     assert_eq!((e.settled(), e.durable()), (Lsn(2), Lsn::ZERO));
     assert_eq!(
@@ -1130,7 +1130,7 @@ fn the_settled_queue_releases_at_the_higher_of_settled_and_durable() {
     log.hold(true);
     e.command_with(2, &a, None, Command::Deposit(7), Promise::Replicated);
     e.command(3, &a, None, Command::Deposit(1));
-    e.query_with(4, &a, None, &Query::Balance, Promise::Replicated);
+    e.query_with(4, &a, None, Query::Balance, Promise::Replicated);
     run(&mut e);
     assert_eq!(e.settled(), Lsn(1));
     assert!(released(&mut e).is_empty());

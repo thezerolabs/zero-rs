@@ -377,7 +377,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     principal: &principal,
                     tenant: &tenant,
                 };
-                self.engine.query(to, &caller, after, &query);
+                self.engine.query(to, &caller, after, query);
             }
             Request::Signal { to, key, payload } => {
                 self.mark(&to);

@@ -569,7 +569,7 @@ where
 
     /// Offers a query for `key` and returns its token. `after` asks for an
     /// answer that reflects at least that position.
-    pub fn query(&mut self, key: &[u8], after: Option<Lsn>, query: &A::Query) -> u64 {
+    pub fn query(&mut self, key: &[u8], after: Option<Lsn>, query: A::Query) -> u64 {
         self.stats.requests += 1;
         let engine = self.engine.as_mut().expect(DOWN);
         let token = self

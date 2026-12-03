@@ -102,7 +102,7 @@ fn an_engine_that_steps_down_refuses_what_it_held_as_not_leader_naming_the_prima
     deposit(&mut e, 2, b"a", 7);
     e.tick();
     deposit(&mut e, 3, b"a", 1);
-    e.query(4, &a, None, &Query::Balance);
+    e.query(4, &a, None, Query::Balance);
     e.subscribe(52, b"a");
     assert!(drain(&mut e).is_empty());
 
@@ -132,7 +132,7 @@ fn an_engine_that_steps_down_refuses_what_it_held_as_not_leader_naming_the_prima
     let appends = log.appends();
     log.hold(false);
     deposit(&mut e, 6, b"a", 1);
-    e.query(7, &a, None, &Query::Balance);
+    e.query(7, &a, None, Query::Balance);
     e.signal(8, b"a", Bytes::new());
     e.subscribe(9, b"a");
     e.unsubscribe(10, b"a");

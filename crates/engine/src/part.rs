@@ -2,11 +2,14 @@
 //! it. The engine holds one of these, and so does a follower that rebuilds
 //! the same state from the log to take snapshots.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use zr_base::crc32c;
 use zr_core::record::{RecordView, get_var, put_var};
-use zr_core::{App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, Timer, TimerOps, Timestamp};
+use zr_core::{
+    App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, StateWrite, Timer, TimerOps, Timestamp,
+};
 
 use crate::error::EngineError;
 use crate::idem::{IdemTable, Place};
@@ -52,6 +55,8 @@ pub struct Core<A: App> {
     pub(crate) state: A::State,
     pub(crate) idem: IdemTable,
     pub(crate) timers: Timers,
+    /// The stamp of the `set` that made each timer.
+    pub(crate) stamps: Stamps,
     pub(crate) applied: Lsn,
     /// The time on the last record applied.
     pub(crate) at: Timestamp,
@@ -74,12 +79,14 @@ impl<A: App> Core<A> {
         idem_bytes: usize,
     ) -> Core<A> {
         let state = app.init(partition);
+        let stamps = Stamps::new(!app.tables().is_empty());
         Core {
             app,
             partition,
             state,
             idem: IdemTable::new(idem_entries, idem_bytes),
             timers: Timers::default(),
+            stamps,
             applied: Lsn::ZERO,
             at: Timestamp(0),
             idem_entries,
@@ -156,6 +163,10 @@ impl<A: App> Core<A> {
     /// idempotency key is remembered where the table files it, for the scope
     /// it comes with, or, with none, for any caller, as one read from a
     /// record written before scopes is.
+    ///
+    /// `store` is where `apply` writes the tables: the engine's table on the
+    /// primary, the store on a standby, none for an application without
+    /// tables.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit(
         &mut self,
@@ -167,6 +178,7 @@ impl<A: App> Core<A> {
         reply: &[u8],
         facts: &[A::Fact],
         replay: bool,
+        mut store: Option<&mut dyn StateWrite>,
     ) {
         debug_assert_eq!(lsn, self.applied.next());
         // Cleared below, once every fact is applied. If the application
@@ -175,9 +187,17 @@ impl<A: App> Core<A> {
         if let Some(id) = timer {
             // The timer fired. Its facts may set it again.
             self.timers.remove(id);
+            self.stamps.remove(id);
         }
         for fact in facts {
-            let mut ctx = ApplyCtx::new(lsn, at, key, replay, &mut self.timers);
+            let mut timers = Stamped {
+                timers: &mut self.timers,
+                stamps: &mut self.stamps,
+            };
+            let mut ctx = ApplyCtx::new(lsn, at, key, replay, &mut timers);
+            if let Some(store) = store.as_deref_mut() {
+                ctx = ctx.with_store(store);
+            }
             self.app.apply(&mut self.state, fact, &mut ctx);
         }
         if let Some((place, scope)) = idem {
@@ -199,6 +219,31 @@ impl<A: App> Core<A> {
     /// is poisoned ([`Core::is_poisoned`]), and every later call returns
     /// [`EngineError::Poisoned`].
     pub fn apply_record(&mut self, lsn: Lsn, payload: &[u8]) -> Result<(), EngineError> {
+        self.apply_record_in(lsn, payload, None)
+    }
+
+    /// Applies one record read from the log as [`Core::apply_record`] does,
+    /// writing the partition's tables into `store`: what a standby does with
+    /// the store it keeps.
+    ///
+    /// **Not stable**: the standby's path, for the runtime and the
+    /// simulator.
+    #[doc(hidden)]
+    pub fn apply_record_to(
+        &mut self,
+        lsn: Lsn,
+        payload: &[u8],
+        store: &mut dyn StateWrite,
+    ) -> Result<(), EngineError> {
+        self.apply_record_in(lsn, payload, Some(store))
+    }
+
+    fn apply_record_in(
+        &mut self,
+        lsn: Lsn,
+        payload: &[u8],
+        store: Option<&mut dyn StateWrite>,
+    ) -> Result<(), EngineError> {
         if self.poisoned {
             return Err(EngineError::Poisoned);
         }
@@ -235,7 +280,7 @@ impl<A: App> Core<A> {
             .idem
             .map(|k| (self.idem.place(k, view.key, view.scope), view.scope));
         self.commit(
-            lsn, view.at, view.key, idem, view.timer, view.reply, &facts, true,
+            lsn, view.at, view.key, idem, view.timer, view.reply, &facts, true, store,
         );
         facts.clear();
         self.scratch = facts;
@@ -403,12 +448,19 @@ impl<A: App> Core<A> {
         if !cur.0.is_empty() {
             return Err(bad("has bytes left over"));
         }
+        // A timer restored gets a new stamp: no command made before is still
+        // waiting for it.
+        let mut stamps = Stamps::new(!app.tables().is_empty());
+        for timer in timers.in_order() {
+            stamps.set(timer.id);
+        }
         Ok(Core {
             app,
             partition,
             state,
             idem,
             timers,
+            stamps,
             applied: lsn,
             at: Timestamp(at),
             idem_entries,
@@ -438,6 +490,63 @@ impl<A: App> Core<A> {
             &bytes,
         )
         .map(Some)
+    }
+}
+
+/// A stamp for each timer set, from a counter of its own: what a timer's
+/// command set aside for data carries, so that it is dropped if its timer
+/// was cancelled or set again meanwhile. Never written to a record or a
+/// snapshot, and kept only for an application with tables, the only one
+/// whose timers' commands are set aside.
+pub(crate) struct Stamps {
+    on: bool,
+    by_id: HashMap<u64, u64>,
+    next: u64,
+}
+
+impl Stamps {
+    fn new(on: bool) -> Stamps {
+        Stamps {
+            on,
+            by_id: HashMap::new(),
+            next: 0,
+        }
+    }
+
+    fn set(&mut self, id: u64) {
+        if self.on {
+            self.next += 1;
+            self.by_id.insert(id, self.next);
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        if self.on {
+            self.by_id.remove(&id);
+        }
+    }
+
+    /// The stamp of the timer set under `id`, if one is.
+    pub(crate) fn get(&self, id: u64) -> Option<u64> {
+        self.by_id.get(&id).copied()
+    }
+}
+
+/// The timers as `apply` sees them, stamping each `set`.
+struct Stamped<'a> {
+    timers: &'a mut Timers,
+    stamps: &'a mut Stamps,
+}
+
+impl TimerOps for Stamped<'_> {
+    fn set(&mut self, timer: Timer) {
+        self.stamps.set(timer.id);
+        self.timers.set(timer);
+    }
+
+    fn cancel(&mut self, id: u64) -> bool {
+        self.stamps.remove(id);
+        self.timers.cancel(id)
     }
 }
 
