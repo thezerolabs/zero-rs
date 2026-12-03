@@ -272,7 +272,9 @@ pub struct RuntimeConfig {
     /// other tenants leave and no tenant can keep another out. A request
     /// past either is refused as overloaded, while the port's other requests
     /// still enter. The tenant is the one the gateway's checks gave the
-    /// request; requests that name none are not counted.
+    /// request. Once a port has let a request in under a tenant, the
+    /// requests that name none are held as one more tenant is; until then
+    /// they have the port's whole share.
     ///
     /// While the partition drains, k busy tenants settle at about
     /// share/(k+1) each; while it takes nothing (a stall), each tenant that

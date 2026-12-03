@@ -76,7 +76,11 @@
 //! the thirteenth busy tenant finds fewer than 2 places and is refused until
 //! places come back; a tenant that holds nothing is refused only when fewer
 //! than 2 places are free. [`RuntimeConfig::tenant_share`] may bound a
-//! tenant lower still, or let the share alone bound it. Below the bounds no
+//! tenant lower still, or let the share alone bound it. Once the port has
+//! let a request in under a tenant, the requests that name no tenant are
+//! held as one more tenant is, so that they cannot keep a tenant out
+//! either; a port whose requests have named no tenant has its whole share
+//! for them. Below the bounds no
 //! request can be refused, since a tenant's requests are some of the
 //! port's: while the port holds fewer than half its share in the partition,
 //! or fewer than the bound set, the tenant's count is not looked at.
@@ -475,9 +479,9 @@ impl<A: App> EdgePort<A> {
         self.places.part(self.share())
     }
 
-    /// How many requests this port has refused for their tenant: because
-    /// the tenant had its whole part of the port's share of a partition's
-    /// queue in use
+    /// How many requests this port has refused for their tenant, the
+    /// requests that name none counted as one: because the tenant had its
+    /// whole part of the port's share of a partition's queue in use
     /// ([`RuntimeConfig::tenant_share`](crate::RuntimeConfig::tenant_share)),
     /// or had as many requests waiting as
     /// [`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight)
@@ -1214,6 +1218,10 @@ struct Places {
     /// The bound on one tenant's requests in a partition's queue set in the
     /// configuration, if one is.
     tenant_share: Option<usize>,
+    /// Whether the port has let a request in under a tenant, from when on
+    /// the requests that name none are held as a tenant is. Until then a
+    /// port whose requests name no tenant has its whole share for them.
+    carries_tenants: bool,
     /// For each partition, the tenants counted in its queue, by slot.
     slots: Box<[Slots]>,
     /// For each partition, the slot of each tenant counted in its queue. A
@@ -1255,6 +1263,7 @@ impl Places {
             share_ports: 1,
             in_queue: (0..partitions).map(|_| VecDeque::new()).collect(),
             tenant_share: None,
+            carries_tenants: false,
             slots: (0..partitions).map(|_| Slots::new()).collect(),
             in_queue_by_tenant: (0..partitions).map(|_| HashMap::new()).collect(),
             tenant_limit,
@@ -1314,11 +1323,13 @@ impl Places {
     /// Whether the port counts the tenants of its requests: in the queue,
     /// while a tenant's part is less than the share as last worked out, or
     /// while they wait for their answers.
+    #[cfg(test)]
     fn counts_tenants(&self) -> bool {
         self.tenant_limit.is_some() || self.part(self.last_share()).is_some()
     }
 
     /// How many of the marks in `partition`'s queue are `tenant`'s.
+    #[cfg(test)]
     fn in_queue_of(&self, partition: PartitionId, tenant: &SmallBytes) -> usize {
         match self.in_queue_by_tenant[partition as usize].get(tenant.as_slice()) {
             Some(&slot) => self.slots[partition as usize].counted[slot as usize].in_queue,
@@ -1437,14 +1448,17 @@ impl Places {
     ) -> Result<u32, Refusal> {
         self.admit_tenant(tenant, retry_after_ms)?;
         let share = self.share(ports);
-        let part = if tenant.is_empty() {
-            None
-        } else {
+        // Requests that name no tenant are held as a tenant is, under a slot
+        // of their own, once the port has carried a tenant's request.
+        let named = !tenant.is_empty();
+        let part = if named || self.carries_tenants {
             self.part(share)
+        } else {
+            None
         };
         let mut slot = match part {
-            Some(_) => self.slot_of(partition, tenant),
-            None => Some(NO_TENANT),
+            Some(_) if named => self.slot_of(partition, tenant),
+            _ => Some(NO_TENANT),
         };
         // A tenant's places are some of the port's, and its bound is at most
         // half the share, so while the port holds fewer places than the
@@ -1459,9 +1473,12 @@ impl Places {
             slot = slot.filter(|&slot| self.holds(partition, slot));
             match self.bound(partition, share, part, slot) {
                 Some(Bound::Share) => return Err(self.refuse_share(retry_after_ms)),
-                Some(Bound::Tenant) => return Err(self.refuse_part(retry_after_ms)),
+                Some(Bound::Tenant) => return Err(self.refuse_part(named, retry_after_ms)),
                 None => {}
             }
+        }
+        if named && part.is_some() {
+            self.carries_tenants = true;
         }
         Ok(match slot {
             Some(slot) => slot,
@@ -1546,13 +1563,18 @@ impl Places {
         refusal
     }
 
-    /// Counts a refusal at a tenant's part of the share, and makes it.
-    fn refuse_part(&mut self, retry_after_ms: u32) -> Refusal {
+    /// Counts a refusal at what a tenant may hold of the share, and makes
+    /// it: of a tenant if `named`, and otherwise of the requests that name
+    /// none.
+    fn refuse_part(&mut self, named: bool, retry_after_ms: u32) -> Refusal {
         self.tenant_refused += 1;
         let mut refusal = Refusal::overloaded(retry_after_ms);
-        refusal.detail =
+        refusal.detail = if named {
             "the tenant has its whole part of this edge's share of the partition's queue in use"
-                .into();
+        } else {
+            "the requests that name no tenant have their whole part of this edge's share of the partition's queue in use"
+        }
+        .into();
         refusal
     }
 
@@ -2378,24 +2400,30 @@ mod tests {
         );
         assert_eq!((port.tenant_refused(), port.share_refused()), (2, 0));
 
-        // Another tenant, and requests that name none, still enter up to the
-        // port's share.
+        // Another tenant, the requests that name none and a third tenant
+        // still enter, each while what it holds and two more fit in the
+        // places left: of the 5 left, 2 and then 1 of the 3 left, and with 2
+        // left, 1 for a tenant that holds nothing.
         port.command(2, 1, of("b", "k"), None, 1).unwrap();
         port.signal_for(2, 2, "b", "k", Bytes::new()).unwrap();
         port.command(3, 1, Origin::key("k"), None, 1).unwrap();
-        port.query(3, 2, Origin::key("k"), None, ()).unwrap();
-        port.command(3, 3, Origin::key("k"), None, 1).unwrap();
-        assert_eq!((port.waiting_in(0), handle.queued(0)), (8, 8));
-        let refusal = port.command(2, 3, of("b", "k"), None, 1).unwrap_err();
+        let refusal = port.query(3, 2, Origin::key("k"), None, ()).unwrap_err();
         assert_eq!(
             refusal.detail,
-            "this edge has its whole share of the partition's queue in use"
+            "the requests that name no tenant have their whole part of this edge's share of the partition's queue in use"
         );
-        assert_eq!((port.tenant_refused(), port.share_refused()), (2, 1));
+        port.command(4, 1, of("c", "k"), None, 1).unwrap();
+        assert_eq!((port.waiting_in(0), handle.queued(0)), (7, 7));
+        let refusal = port.command(5, 1, of("d", "k"), None, 1).unwrap_err();
+        assert_eq!(
+            refusal.detail,
+            "the tenant has its whole part of this edge's share of the partition's queue in use"
+        );
+        assert_eq!((port.tenant_refused(), port.share_refused()), (4, 0));
 
         // Once the partition has taken them, the tenant's places come back.
         gate.open();
-        assert_eq!(drain(&mut port), 9);
+        assert_eq!(drain(&mut port), 8);
         for request in 10..13 {
             port.command(1, request, of("a", "k"), None, 1).unwrap();
         }
