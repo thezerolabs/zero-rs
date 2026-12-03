@@ -367,7 +367,7 @@ mod tests {
     fn a_superblock_with_both_copies_damaged_is_made_again_and_not_trusted() {
         let disk = disk();
         assert!(disk.corrupt(CLUSTER_META_DIR, SUPERBLOCK_NAME, 20, 0x01));
-        assert!(disk.corrupt(CLUSTER_META_DIR, SUPERBLOCK_NAME, 520, 0x01));
+        assert!(disk.corrupt(CLUSTER_META_DIR, "superblock.1", 20, 0x01));
         let (_, boot, stats) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
         assert!(boot.superblock.is_none());
         assert_eq!(stats.remade, 1);
