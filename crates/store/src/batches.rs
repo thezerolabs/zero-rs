@@ -1530,6 +1530,20 @@ mod tests {
     }
 
     #[test]
+    fn a_start_on_a_disk_with_no_room_left_reports_every_batch() {
+        let disk = formatted(1300);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 3, &[3u8; 2000]);
+        drop(store);
+        disk.set_room(Some(0));
+        let (_, found, stats) = BatchStore::boot(disk.dir(LOG), disk.dir(META))
+            .unwrap_or_else(|e| panic!("a start on a full disk failed: {e}"));
+        assert_eq!(firsts(&found), [1, 2, 3]);
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(stats.dropped, 0);
+    }
+
+    #[test]
     fn a_failed_write_stops_the_store_and_what_follows_fails() {
         let disk = formatted(4);
         let (mut store, _, _) = boot(&disk);
