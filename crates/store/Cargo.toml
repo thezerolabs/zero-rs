@@ -15,5 +15,10 @@ zr-wal.workspace = true
 zr-cluster.workspace = true
 bytes.workspace = true
 
+[features]
+# What the simulator reads a segment's file with, and drives its writes by:
+# hidden, and not part of the crate's API.
+simulator = []
+
 [dev-dependencies]
 zr-testkit.workspace = true

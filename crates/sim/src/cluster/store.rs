@@ -42,6 +42,7 @@ const SETTING: &str = "ZR_SIM_STORE";
 
 /// Which store each replica of a group keeps its log in.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LogStore {
     /// A file for each batch: the store a runtime runs.
     Batches,

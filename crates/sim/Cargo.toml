@@ -13,7 +13,7 @@ zr-base.workspace = true
 zr-io.workspace = true
 zr-engine.workspace = true
 zr-wal.workspace = true
-zr-store.workspace = true
+zr-store = { workspace = true, features = ["simulator"] }
 zr-cluster.workspace = true
 zr-testkit.workspace = true
 bytes.workspace = true

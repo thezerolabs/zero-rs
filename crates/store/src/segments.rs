@@ -136,6 +136,8 @@ impl Shape {
 
     /// The layout of the log's frames and marks: the size of a unit, and
     /// the secret they are sealed under.
+    #[cfg(any(test, feature = "simulator"))]
+    #[doc(hidden)]
     pub fn layout(self) -> Layout {
         self.layout
     }
@@ -344,7 +346,7 @@ struct Disk {
     failure: Option<io::Error>,
     counters: SegmentCounters,
     /// Whether each write is one write-and-sync in flight, polled
-    /// ([`SegmentStore::poll_writes`]).
+    /// (`SegmentStore::poll_writes`).
     polled: bool,
     /// The segment whose file has a write-and-sync in flight.
     in_flight: Option<u64>,
@@ -1164,6 +1166,8 @@ impl SegmentStore {
         self.tracked = true;
     }
 
+    #[cfg(any(test, feature = "simulator"))]
+    #[doc(hidden)]
     /// From now on makes each write of the log durable as one
     /// write-and-sync in flight, which [`SegmentStore::step`] looks at and
     /// does not wait for: a step that finds it still in flight returns
@@ -2101,15 +2105,20 @@ impl LogReader for SegmentReader {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 /// The bytes of a mark before its copies of headers, as
 /// [`zr_wal::segments::Mark`] lays it out.
 const MARK_HEAD: usize = 48;
+#[cfg(any(test, feature = "simulator"))]
 /// One copy of a header in a mark: the unit its frame starts at, in 4
 /// bytes, then the header.
 const MARK_COPY: usize = 4 + FRAME_HEADER;
+#[cfg(any(test, feature = "simulator"))]
 /// The bytes of a batch's header.
 const FRAME_HEADER: usize = 48;
 
+#[cfg(any(test, feature = "simulator"))]
+#[doc(hidden)]
 /// What one part of a file of a segment is, as [`parts`] tells them apart.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PartKind {
@@ -2147,6 +2156,8 @@ pub enum PartKind {
     Other,
 }
 
+#[cfg(any(test, feature = "simulator"))]
+#[doc(hidden)]
 /// Where one part of a file of a segment lies, and what it is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Part {
@@ -2158,6 +2169,8 @@ pub struct Part {
     pub kind: PartKind,
 }
 
+#[cfg(any(test, feature = "simulator"))]
+#[doc(hidden)]
 /// Where the parts of `bytes`, all of the file of segment `seq` of a log of
 /// the shape `shape`, lie, in order, without gaps or overlaps.
 ///
@@ -2256,6 +2269,7 @@ pub fn parts(shape: Shape, seq: u64, bytes: &[u8]) -> Vec<Part> {
     merged
 }
 
+#[cfg(any(test, feature = "simulator"))]
 /// The parts of one file as [`parts`] finds them.
 struct Parts {
     list: Vec<Part>,
@@ -2265,6 +2279,7 @@ struct Parts {
     unit: u64,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl Parts {
     /// The offset of unit `unit`.
     fn at(&self, unit: u32) -> u64 {
