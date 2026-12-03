@@ -140,6 +140,49 @@ fn held(lists: &[Vec<NodeId>]) -> BTreeMap<NodeId, u32> {
     counts
 }
 
+/// A fleet grown round `full` nodes: each partition on nodes 1 to `full`,
+/// but each of nodes `full + 1` to 64 takes the place of the last of them in
+/// `each` partitions, one partition after another; every present leader node
+/// 1.
+fn grown(partitions: u32, full: NodeId, each: u32) -> Lists {
+    let mut lists = vec![(1..=full).collect::<Vec<NodeId>>(); partitions as usize];
+    let mut p = 0;
+    for node in full + 1..=64 {
+        for _ in 0..each {
+            let list = &mut lists[p % partitions as usize];
+            let last = list.len() - 1;
+            list[last] = node;
+            p += 1;
+        }
+    }
+    let mut lists = Lists::new(lists).unwrap();
+    for p in 0..partitions {
+        lists.set_leader(p, Some(1)).unwrap();
+    }
+    lists
+}
+
+/// The ring of nodes 1 to 64 with three replicas, and eight nodes added,
+/// each in place of the last member of 20 partitions drawn at random.
+fn skewed(partitions: u32) -> Lists {
+    let nodes: Vec<NodeId> = (1..=64).collect();
+    let mut lists = ring_lists(&nodes, partitions, 3);
+    let mut rng = Rng(4_096);
+    for extra in 65..=72 {
+        for _ in 0..20 {
+            let p = rng.below(u64::from(partitions)) as u32;
+            let mut members = lists.members(p).to_vec();
+            if members.contains(&extra) {
+                continue;
+            }
+            let last = members.len() - 1;
+            members[last] = extra;
+            lists.set(p, members).unwrap();
+        }
+    }
+    lists
+}
+
 /// The ring's lists, each led by its first node.
 fn ring_lists(nodes: &[NodeId], partitions: u32, replicas: usize) -> Lists {
     let mut lists = Lists::new(ring(nodes, partitions, replicas).unwrap()).unwrap();
@@ -1456,6 +1499,61 @@ fn preferred_leaders_fed_back_once_come_back_the_same_on_random_uneven_lists() {
     );
     assert!(raised >= 10, "{raised} cases raised the cap");
     assert!(short >= 10, "{short} cases left nodes short");
+}
+
+#[test]
+fn preferred_leaders_on_spread_skewed_and_crowded_fleets_stay_within_their_stated_work() {
+    // 16,384 partitions only when asked: the tests build without
+    // optimisation, and the crowded fleets take long there.
+    let sizes: &[u32] = if std::env::var_os("ZR_PLACEMENT_LARGE").is_some() {
+        &[4_096, 16_384]
+    } else {
+        &[4_096]
+    };
+    let nodes: Vec<NodeId> = (1..=64).collect();
+    for &partitions in sizes {
+        let fleets = [
+            ("the ring", ring_lists(&nodes, partitions, 3)),
+            ("the ring and eight added nodes", skewed(partitions)),
+            ("grown round 3, one replica each", grown(partitions, 3, 1)),
+            ("grown round 3, 64 replicas each", grown(partitions, 3, 64)),
+            (
+                "grown round 15, 32 replicas each",
+                grown(partitions, 15, 32),
+            ),
+        ];
+        for (name, lists) in fleets {
+            let links: u64 = (0..partitions).map(|p| lists.members(p).len() as u64).sum();
+            let started = Instant::now();
+            let answer = preferred_leaders(CLUSTER, &lists, &Marks::new());
+            let took = started.elapsed();
+            let ceiling = 3 * u64::from(partitions) + answer.eligible().len() as u64;
+            assert!(
+                answer.searches() <= ceiling,
+                "{name}, P {partitions}: {} searches, the ceiling {ceiling}",
+                answer.searches()
+            );
+            let bound = 3 * links + answer.searches() * links;
+            assert!(
+                answer.steps() <= bound,
+                "{name}, P {partitions}: {} steps, the bound {bound}",
+                answer.steps()
+            );
+            for p in 0..partitions {
+                let leader = answer.get(p).unwrap();
+                assert!(lists.members(p).contains(&leader));
+                assert!(answer.count(leader) <= answer.cap());
+            }
+            println!(
+                "preferred_leaders, {name}, P {partitions}: {} steps, {:.1} for each link, \
+                 {} searches, the cap {}, in {took:?}",
+                answer.steps(),
+                answer.steps() as f64 / links as f64,
+                answer.searches(),
+                answer.cap()
+            );
+        }
+    }
 }
 
 #[test]
