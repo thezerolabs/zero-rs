@@ -1557,6 +1557,39 @@ fn preferred_leaders_on_spread_skewed_and_crowded_fleets_stay_within_their_state
 }
 
 #[test]
+fn preferred_leaders_raise_the_cap_to_what_the_full_nodes_must_carry_in_one_step() {
+    // 4,096 partitions on nodes 1 to 3, but 61 new nodes each in place of
+    // node 3 in one partition: the other 4,035 partitions can be led only by
+    // nodes 1 to 3, so the cap is 1,345, far above ceil(4,096 / 64) = 64.
+    // Raised by one at a time, it would take a failed search through the
+    // three nodes' partitions for each of some 1,300 raises, each longer
+    // than the last.
+    let lists = grown(4_096, 3, 1);
+    let links = 4_096 * 3;
+    let answer = preferred_leaders(CLUSTER, &lists, &Marks::new());
+    let mut fingerprint = Vec::new();
+    for p in 0..4_096 {
+        fingerprint.extend_from_slice(&answer.get(p).unwrap().to_le_bytes());
+    }
+    println!(
+        "a fleet grown round 3 at P 4096: {} steps, {} searches, the cap {}; \
+         the answers' fingerprint {:016x}",
+        answer.steps(),
+        answer.searches(),
+        answer.cap(),
+        fnv1a64(&fingerprint)
+    );
+    assert_eq!(answer.cap(), 1_345);
+    assert_eq!(answer.short().len(), 61);
+    assert!(
+        answer.steps() <= 32 * links,
+        "{} steps, {} for each link",
+        answer.steps(),
+        answer.steps() / links
+    );
+}
+
+#[test]
 fn preferred_leaders_at_4096_partitions_and_64_nodes_stays_within_its_stated_work() {
     let nodes: Vec<NodeId> = (1..=64).collect();
     let marks = Marks::new();
