@@ -220,21 +220,20 @@ impl DiskViewStore {
             segment_bytes: config.journal_segment_bytes,
             max_batch_bytes: config.max_batch_bytes,
         };
-        // Every record whose checkpoint is past the position the back stands
-        // at goes back into the table.
+        // Every record after the one the back holds everything up to goes
+        // back into the table, whatever its checkpoint: a commit may leave
+        // the checkpoint where it is.
         let mut active = Table::default();
         let mut checkpoint = position;
-        let journal = Journal::open(dir, &settings, mark.seq, &mut |_, record| {
-            if record.len() >= 8 && le_u64(record, 0) <= position.0 {
-                return true;
+        let journal = Journal::open(dir, &settings, mark.seq, &mut |_, record| match replay(
+            record,
+            &mut active,
+        ) {
+            Some(at) if at >= checkpoint => {
+                checkpoint = at;
+                true
             }
-            match replay(record, &mut active) {
-                Some(at) if at >= checkpoint => {
-                    checkpoint = at;
-                    true
-                }
-                _ => false,
-            }
+            _ => false,
         })
         .map_err(told)?;
 
