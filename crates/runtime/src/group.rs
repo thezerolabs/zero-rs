@@ -85,7 +85,9 @@ use crate::links::{Inbound, PeerLinks};
 use crate::partition::guarded;
 use crate::request::{Request, Token};
 use crate::runtime::{MakeSink, MakeView, Runtime, reaches};
-use crate::shared::{AWAKE, PARKED, PartShared, Shared, shutting_down};
+use crate::shared::{
+    AWAKE, EmbeddedShare, PARKED, PartShared, Shared, from_embedding, shutting_down,
+};
 use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, GroupStats, bump};
 use crate::storage::Storage;
 use crate::stream::Offer;
@@ -1014,10 +1016,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.peers.clear();
             lock(&self.inbox.disk).clear();
             let _ = self.inbox.take_answer();
-            let mut refused = false;
+            let (mut refused, mut embedded) = (false, 0);
             while let Some(request) = self.rx.pop() {
+                embedded += usize::from(from_embedding(&request));
                 self.refuse(request, Refusal::new(RefusalCode::Stopped, reason.clone()));
                 refused = true;
+            }
+            if refused {
+                // The embedding program's places come back, and its drops
+                // that wait come in to be refused too.
+                shared.taken_from_queue(self.id, embedded);
             }
             self.wake_edges();
             if refused {
@@ -1099,11 +1107,17 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // its backups' leases is answered as of this time, so the margin
         // for drift need not cover the work above (D382).
         let now = self.now();
-        let mut taken = 0;
+        let (mut taken, mut embedded) = (0, 0);
         while taken < self.shared.cfg.intake_burst && self.can_accept() {
             let Some(request) = self.rx.pop() else { break };
+            embedded += usize::from(from_embedding(&request));
             self.offer(request, now);
             taken += 1;
+        }
+        if taken > 0 {
+            // The places of the embedding program's requests come back, once
+            // for the turn.
+            self.shared.taken_from_queue(self.id, embedded);
         }
         if taken > 0 || self.member.engine().is_some() {
             // The engine decides what it was given and what its timers
@@ -1919,6 +1933,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         parts,
         edges: (0..cfg.max_edges).map(|_| OnceLock::new()).collect(),
         next_edge: AtomicU32::new(0),
+        embedded_share: EmbeddedShare::default(),
         blobs: None,
         pins: None,
         sweep_error: Mutex::new(None),

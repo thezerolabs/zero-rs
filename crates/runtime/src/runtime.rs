@@ -27,7 +27,7 @@ use crate::group::GroupConfig;
 use crate::links::PeerLinks;
 use crate::partition::Partition;
 use crate::request::{Request, Token};
-use crate::shared::{PartShared, Shared, Sleeps, shutting_down};
+use crate::shared::{EmbeddedShare, PartShared, Shared, Sleeps, shutting_down};
 use crate::slot::{self, Call};
 use crate::stats::PartitionStats;
 use crate::storage::{DirStorage, Storage};
@@ -527,6 +527,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             parts,
             edges: (0..cfg.max_edges).map(|_| OnceLock::new()).collect(),
             next_edge: AtomicU32::new(0),
+            embedded_share: EmbeddedShare::default(),
             blobs: blob_shared,
             pins,
             sweep_error: Mutex::new(None),
@@ -1304,18 +1305,22 @@ impl<A: App> Handle<A> {
     /// partition's queue at once, its share of each partition's queue: the
     /// share an edge port has
     /// ([`RuntimeConfig::edge_share`](crate::RuntimeConfig::edge_share)),
-    /// once a port has been made. `None` while it is held to no share of its
-    /// own: before the first port is made, and when the share is the whole
-    /// queue. Past it a request, a subscription included, is refused as
-    /// overloaded, and the drop of a subscription is let go.
+    /// while a port is alive. `None` while it is held to no share of its
+    /// own: before the first port is made, once every port made has been
+    /// dropped (a server's goes when the server stops), and when the share
+    /// is the whole queue. Past it a request, a subscription included, is
+    /// refused as overloaded. The drop of a subscription is never refused
+    /// and never let go: past the share, or with the queue full, it waits
+    /// and goes first, on the next call for its partition and as soon as the
+    /// partition has taken requests from its queue.
     pub fn share(&self) -> Option<usize> {
         self.shared.embedded_share()
     }
 
     /// How many of the embedding program's requests to a partition were
     /// refused because they would have taken it past its share of the
-    /// partition's queue (see [`Handle::share`]). A drop that was let go is
-    /// not counted. Zero for a partition that does not exist.
+    /// partition's queue (see [`Handle::share`]). A drop is never refused,
+    /// so never counted. Zero for a partition that does not exist.
     pub fn share_refused(&self, partition: PartitionId) -> u64 {
         self.shared
             .parts

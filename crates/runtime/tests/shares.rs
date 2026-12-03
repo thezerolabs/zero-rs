@@ -195,7 +195,7 @@ fn accepted_of(calls: Vec<Call<Outcome<Ledger>>>, code: RefusalCode) -> usize {
 }
 
 #[test]
-fn past_its_share_the_embedding_program_is_refused_and_counted_and_a_drop_of_its_own_is_let_go() {
+fn past_its_share_the_embedding_program_is_refused_and_counted_and_a_drop_of_its_own_waits() {
     let log = MemLog::new();
     let runtime = start(&log, |_| {});
     let handle = runtime.handle();
@@ -214,7 +214,7 @@ fn past_its_share_the_embedding_program_is_refused_and_counted_and_a_drop_of_its
     let (calls, refusal) = flood(&handle);
     let mut refused = handle.subscribe("alice");
     let subscription = refused.recv_timeout(LONG).unwrap();
-    // A drop past the share is let go, not counted.
+    // A drop past the share waits for room, and is not counted.
     drop(kept);
     let counted = handle.share_refused(0);
     let stats = handle.stats_snapshot(0).unwrap();
@@ -268,7 +268,7 @@ fn drops_past_the_embedding_programs_share_leave_no_subscription_once_the_queue_
         handle.stats_snapshot(0).unwrap().engine.subscriptions == 10
     });
 
-    // With its whole share in the queue, the embedding program lets them go.
+    // With its whole share in the queue, the drops find no room.
     log.hold(true);
     let (calls, _) = flood(&handle);
     drop(subscriptions);
@@ -277,7 +277,7 @@ fn drops_past_the_embedding_programs_share_leave_no_subscription_once_the_queue_
     assert_eq!(accepted_of(calls, RefusalCode::Overloaded), queued);
 
     // Once the queue has drained, none of them is left in the engine.
-    wait_for("the subscriptions let go to end", || {
+    wait_for("the subscriptions dropped to end", || {
         handle.stats_snapshot(0).unwrap().engine.subscriptions == 0
     });
     drop(port);

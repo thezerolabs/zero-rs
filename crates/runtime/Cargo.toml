@@ -20,3 +20,12 @@ bytes.workspace = true
 [dev-dependencies]
 zr-testkit.workspace = true
 zr-blob.workspace = true
+
+# The models of the embedding program's count of places (src/shared.rs) are
+# built and run only with RUSTFLAGS="--cfg loom". No other build asks for
+# this crate.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
