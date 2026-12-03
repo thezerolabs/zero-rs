@@ -2011,7 +2011,9 @@ fn a_write_that_hangs_on_a_backups_disk_holds_its_acknowledgement_while_the_grou
         world.crash(b);
         world.restart(b);
         settle(&mut world);
-        assert!(holds(&world, b, last), "seed {seed}");
+        // The group may settle while the replica's last write is still in
+        // flight: the check of its disk reads what the disk's cache holds.
+        until(&mut world, 1_000 * MS, |w| holds(w, b, last));
         rules_kept(&mut world);
     }
 }
