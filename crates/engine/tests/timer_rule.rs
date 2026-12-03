@@ -8,7 +8,8 @@
 //! goes to the log alone in a batch of its own, and the timers due when the
 //! change comes lead the first batch begun after it: a timer that fires
 //! while a change of members is pending has its record after the group
-//! record. A change that fires a timer runs the application, and a panic of
+//! record. A change fires the timers due when it comes as a tick does, one
+//! whose record is too large bare, and so runs the application: a panic of
 //! it there leaves a poisoned engine and nothing of the change in the log.
 //!
 //! A timer can always be written as a record with no facts and no key, 28
@@ -24,8 +25,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_core::record::{RecordView, RecordWriter};
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Log, LogError, LogReader, Lsn, PartitionId, Position,
-    QueryCtx, Records, Timer, Timestamp,
+    App, ApplyCtx, CodecError, DecideCtx, Hooks, Log, LogError, LogReader, Lsn, PartitionId,
+    Position, QueryCtx, Records, Timer, Timestamp,
 };
 
 use zero_rs_engine::{Caller, Engine, EngineConfig, EngineError, Outcome, POISONED};
@@ -40,11 +41,21 @@ const ARM: u64 = 1_000_001;
 /// The command that sets one timer, due at `START + 10` under the key `t`,
 /// that the application cannot handle: it panics in `on_timer`.
 const ARM_BAD: u64 = 1_000_002;
+/// The command that sets two timers due at `START + 10` whose records are
+/// too large for a log that takes 1,024 bytes at once: one under the key
+/// `t` that leads to [`BIG`], and one under [`HUGE_KEY`] that leads to a
+/// deposit of 4.
+const ARM_HUGE: u64 = 1_000_003;
+/// A command whose fact [`Clock`] encodes as 2,000 bytes.
+const BIG: u64 = 1_000_004;
+/// A routing key too long for any record of a log that takes 1,024 bytes at
+/// once.
+const HUGE_KEY: [u8; 2000] = [b'k'; 2000];
 
 // ---- the application
 
 /// An application that adds up the deposits it is sent and sets timers for
-/// [`ARM`] and [`ARM_BAD`].
+/// [`ARM`], [`ARM_BAD`] and [`ARM_HUGE`].
 struct Clock;
 
 impl App for Clock {
@@ -72,19 +83,22 @@ impl App for Clock {
     }
 
     fn apply(&self, state: &mut u64, fact: &u64, ctx: &mut ApplyCtx<'_>) {
-        let timers: &[(u64, u64, u8)] = match *fact {
-            ARM => &[(1, START + 10, 4), (2, START + 30, 5)],
-            ARM_BAD => &[(3, START + 10, 0)],
+        // Each timer as its id, when it is due, its key, and what it leads
+        // to in `on_timer`.
+        let timers: &[(u64, u64, &[u8], u8)] = match *fact {
+            ARM => &[(1, START + 10, b"t", 4), (2, START + 30, b"t", 5)],
+            ARM_BAD => &[(3, START + 10, b"t", 0)],
+            ARM_HUGE => &[(4, START + 10, b"t", 9), (5, START + 10, &HUGE_KEY, 4)],
             _ => {
                 *state += fact;
                 return;
             }
         };
-        for &(id, due, leads_to) in timers {
+        for &(id, due, key, leads_to) in timers {
             ctx.timers.set(Timer {
                 id,
                 due: Timestamp(due),
-                key: b"t".to_vec(),
+                key: key.to_vec(),
                 payload: vec![leads_to],
             });
         }
@@ -94,11 +108,18 @@ impl App for Clock {
 
     fn on_timer(&self, _state: &u64, timer: &Timer) -> Option<u64> {
         assert!(timer.payload[0] != 0, "a timer that cannot be handled");
-        Some(u64::from(timer.payload[0]))
+        Some(match timer.payload[0] {
+            9 => BIG,
+            leads_to => u64::from(leads_to),
+        })
     }
 
     fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
-        out.extend_from_slice(&fact.to_le_bytes());
+        if *fact == BIG {
+            out.resize(out.len() + 2000, 0);
+        } else {
+            out.extend_from_slice(&fact.to_le_bytes());
+        }
     }
 
     fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
@@ -508,6 +529,102 @@ fn an_unwind_out_of_a_change_leaves_a_poisoned_engine_and_nothing_of_the_change_
     assert_eq!(reopened.assigned(), Lsn(1));
     assert_eq!(*reopened.state(), 0);
     assert_eq!(reopened.next_timer(), Some(Timestamp(START + 10)));
+}
+
+/// One record as the after-commit hook is shown it: its position, its key
+/// and its number of facts.
+type Shown = (u64, Vec<u8>, usize);
+
+/// What the after-commit hook is shown, record by record.
+#[derive(Clone, Default)]
+struct Seen(Arc<Mutex<Vec<Shown>>>);
+
+impl Hooks<Clock> for Seen {
+    const AFTER_COMMIT: bool = true;
+
+    fn after_commit(&mut self, lsn: Lsn, key: &[u8], facts: &[u64]) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((lsn.0, key.to_vec(), facts.len()));
+    }
+}
+
+/// A change fires the timers due when it comes, as a tick does, and one
+/// whose record is too large is written bare there too: under its key, or
+/// without it if the key alone is too large. The after-commit hook is shown
+/// each record with the key it was written with.
+#[test]
+fn a_change_writes_a_too_large_timer_bare_and_the_hook_is_shown_the_key_it_was_written_with() {
+    /// Ticks until the engine has nothing left to do, dropping what comes
+    /// out.
+    fn idle(e: &mut Engine<Clock, u64, Seen>) {
+        for _ in 0..100 {
+            e.tick();
+            while e.next_outcome().is_some() {}
+            if e.is_idle() {
+                return;
+            }
+        }
+        panic!("the engine never became idle");
+    }
+
+    let log = GroupLog::new();
+    log.set_max_batch(1_024);
+    let seen = Seen::default();
+    let mut e: Engine<Clock, u64, Seen> = Engine::open(
+        Arc::new(Clock),
+        seen.clone(),
+        Box::new(log.clone()),
+        None,
+        EngineConfig::default(),
+    )
+    .expect("a log of 1,024 bytes opens");
+    e.set_time(Timestamp(START));
+    e.command(1, &Caller::key(b"t"), None, ARM_HUGE);
+    idle(&mut e);
+
+    e.set_time(Timestamp(START + 20));
+    assert_eq!(e.change(b"members"), Ok(Lsn(2)));
+    let stats = e.stats();
+    assert_eq!(
+        (stats.timers_fired, stats.timers_dropped),
+        (2, 2),
+        "both timers were fired by the change"
+    );
+    assert_eq!(e.assigned(), Lsn(4));
+    idle(&mut e);
+
+    assert_eq!(
+        appends(&log),
+        [
+            vec![format!("[{ARM_HUGE}]")],
+            vec!["group".to_string()],
+            vec!["timer 4: []".to_string(), "timer 5: []".to_string()],
+        ]
+    );
+    let keys: Vec<Vec<u8>> = log
+        .records()
+        .iter()
+        .map(|r| RecordView::parse(r).unwrap().key.to_vec())
+        .collect();
+    assert_eq!(keys[2..], [b"t".to_vec(), Vec::new()]);
+    let shown: Vec<Shown> = seen
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(lsn, _, _)| *lsn != 2)
+        .cloned()
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (1, b"t".to_vec(), 1),
+            (3, b"t".to_vec(), 0),
+            (4, Vec::new(), 0)
+        ]
+    );
 }
 
 /// The record of a timer with no facts and no key, with its frame.
