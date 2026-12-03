@@ -454,8 +454,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 None => error,
             };
             let mut snapshots = storage.snapshots(partition).map_err(refused)?;
+            // A start that lacks records because the disk damaged the
+            // snapshots that held them is told so here, as damage.
             let snapshot = match &mut snapshots {
-                Some(store) => store.latest().map_err(|e| refused(e.into()))?,
+                Some(store) => store.latest_for(first).map_err(|e| refused(e.into()))?,
                 None => None,
             };
             if let Some(damage) = &kept {

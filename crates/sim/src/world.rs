@@ -1167,7 +1167,9 @@ where
 
         let store_error = |e: StoreError| SimError::Engine(EngineError::Store(e));
         let mut store = self.snapshots.open().map_err(store_error)?;
-        let snapshot = store.latest().map_err(store_error)?;
+        // A start that lacks records because the disk damaged the snapshots
+        // that held them is told so here, as damage.
+        let snapshot = store.latest_for(first).map_err(store_error)?;
         let cfg = self.cfg.engine.clone();
         let mut engine = Engine::open(
             self.app.clone(),
