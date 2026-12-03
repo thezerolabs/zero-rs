@@ -288,9 +288,6 @@ pub fn check_tables(
     recorded: Option<&[TableSpec]>,
     snapshots: bool,
 ) -> Result<(), TablesRefused> {
-    if declared.len() < usize::MAX {
-        return Ok(());
-    }
     for (at, spec) in declared.iter().enumerate() {
         let invalid = |why: String| Err(TablesRefused::Invalid(why));
         if spec.id.0 >= KERNEL_TABLES {
