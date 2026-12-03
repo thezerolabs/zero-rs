@@ -1320,15 +1320,14 @@ impl<A: App> Handle<A> {
         self.shared.embedded_share()
     }
 
-    /// How many of the embedding program's requests to a partition were
-    /// refused because they would have taken it past its share of the
-    /// partition's queue (see [`Handle::share`]). A drop is never refused,
-    /// so never counted. Zero for a partition that does not exist.
-    pub fn share_refused(&self, partition: PartitionId) -> u64 {
-        self.shared
-            .parts
-            .get(partition as usize)
-            .map_or(0, |part| part.embedded.refused())
+    /// How many of the embedding program's requests were refused because
+    /// they would have taken it past its share of a partition's queue (see
+    /// [`Handle::share`]), over every partition, as
+    /// [`EdgePort::share_refused`](crate::EdgePort::share_refused) counts a
+    /// port's. A drop is never refused, so never counted.
+    pub fn share_refused(&self) -> u64 {
+        let parts = self.shared.parts.iter();
+        parts.map(|part| part.embedded.refused()).sum()
     }
 
     /// One partition's counters, read at once from what the partition last

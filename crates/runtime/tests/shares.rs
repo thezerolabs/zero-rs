@@ -216,7 +216,7 @@ fn past_its_share_the_embedding_program_is_refused_and_counted_and_a_drop_of_its
     let subscription = refused.recv_timeout(LONG).unwrap();
     // A drop past the share waits for room, and is not counted.
     drop(kept);
-    let counted = handle.share_refused(0);
+    let counted = handle.share_refused();
     let stats = handle.stats_snapshot(0).unwrap();
     log.hold(false);
 
@@ -300,7 +300,7 @@ fn a_share_of_the_whole_queue_holds_the_embedding_program_to_none_of_its_own() {
     assert_eq!(refusal.code, RefusalCode::Overloaded);
     assert_eq!(refusal.detail, "", "refused for the full queue");
     assert_eq!(stats.queued, 64);
-    assert_eq!((stats.queue_refused, handle.share_refused(0)), (1, 0));
+    assert_eq!((stats.queue_refused, handle.share_refused()), (1, 0));
     assert_eq!(calls.len(), 4 + 64, "four in the engine, the queue full");
     assert_eq!(accepted_of(calls, RefusalCode::Overloaded), 4 + 64);
     drop(port);
@@ -327,7 +327,7 @@ fn an_embedding_program_at_its_share_is_told_that_the_partition_stopped() {
         Outcome::Refused(refusal) => assert_eq!(refusal.code, RefusalCode::Stopped),
         other => panic!("the embedding program was answered {other:?}"),
     }
-    assert_eq!(handle.share_refused(0), 1, "only the flood's last command");
+    assert_eq!(handle.share_refused(), 1, "only the flood's last command");
     drop(port);
     runtime.shutdown();
 }
