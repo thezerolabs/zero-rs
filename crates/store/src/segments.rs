@@ -3435,6 +3435,35 @@ mod tests {
         assert!(found.batches.iter().all(|b| b.intact));
     }
 
+    #[test]
+    fn a_start_beside_a_superblock_it_cannot_trust_never_reports_a_log_that_starts_after_a_batch_it_held()
+     {
+        let disk = formatted(33);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        append(&mut store, 3, b"start");
+        drop(store);
+        // The damage of the test before, and a superblock that cannot be
+        // trusted: nothing says where the log starts. A log that starts at 2
+        // would be taken as one released through 1, past the snapshot the
+        // replica restores from; one that is lost is recovered from peers.
+        assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
+        for unit in 1..=3 {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+        sb.write_at(100, &[0xa5; 8]).unwrap();
+        sb.sync().unwrap();
+        for start in 0..2 {
+            let (_, found, _) = boot_n(&disk, 12);
+            assert!(found.superblock.is_none());
+            assert!(
+                found.batches.first().is_none_or(|b| b.first == 1),
+                "start {start} reported a log that starts after a batch it held: {:?}",
+                firsts(&found)
+            );
+        }
+    }
+
     }
 
     #[test]
