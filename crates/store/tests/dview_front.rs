@@ -3,8 +3,10 @@
 //! rules.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, mpsc};
-use std::thread;
+use std::panic;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use zero_rs_store::dview::{DiskViewConfig, DiskViewStore, MemBackDisk};
@@ -550,6 +552,69 @@ fn same_entries(view: &Through<'_>, model: &Entries, prefix: &[u8], limit: usize
     );
 }
 
+/// The map after each commit of a run, by the number of the commit, for a
+/// reader that runs beside the commits. The map a commit leaves is put
+/// here before the commit begins, and `done` names the last commit that
+/// returned.
+#[derive(Default)]
+struct History {
+    maps: Mutex<Vec<Entries>>,
+    done: AtomicUsize,
+    stop: AtomicBool,
+}
+
+impl History {
+    fn maps(&self) -> std::sync::MutexGuard<'_, Vec<Entries>> {
+        self.maps.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Looks keys up through `reader`, on a thread of its own, until it is
+/// told to stop. Each lookup is checked against the maps of the commits
+/// that may have been the last applied while it ran: from the last that
+/// had returned before it to the last that had begun after it. Returns the
+/// number of lookups.
+fn read_beside(reader: Arc<dyn ViewReader>, history: Arc<History>, seed: u64) -> JoinHandle<u64> {
+    thread::spawn(move || {
+        let mut rng = Rng::new(seed ^ 0x6265_7369_6465);
+        let mut lookups = 0;
+        while !history.stop.load(Ordering::Acquire) {
+            let table = ["user", "order", "item"][rng.below(3) as usize];
+            let key = format!("{table}/{:03}", rng.below(60)).into_bytes();
+            let first = history.done.load(Ordering::Acquire);
+            let found = reader
+                .get(&key)
+                .unwrap_or_else(|e| panic!("seed {seed}: a lookup beside the commits failed: {e}"));
+            let maps = history.maps();
+            let last = maps.len() - 1;
+            assert!(
+                maps[first..=last]
+                    .iter()
+                    .any(|map| map.get(&key) == found.as_ref()),
+                "seed {seed}: the key {} read beside the commits as {:?} bytes, which no map from \
+                 commit {first} to commit {last} holds",
+                String::from_utf8_lossy(&key),
+                found.map(|value| value.len())
+            );
+            drop(maps);
+            lookups += 1;
+            thread::yield_now();
+        }
+        lookups
+    })
+}
+
+/// Stops the reader beside the commits and returns its lookups.
+fn stop_beside(beside: JoinHandle<u64>, history: &History) -> u64 {
+    history.stop.store(true, Ordering::Release);
+    let lookups = match beside.join() {
+        Ok(lookups) => lookups,
+        Err(panicked) => panic::resume_unwind(panicked),
+    };
+    history.stop.store(false, Ordering::Release);
+    lookups
+}
+
 #[test]
 fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
     const SEEDS: u64 = 60;
@@ -567,6 +632,7 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
     // the machine, after a crash of the process alone.
     let mut reopenings = [0u64; 3];
     let mut installs = 0;
+    let mut lookups_beside = 0;
     for seed in 0..SEEDS {
         let config = match seed % 6 {
             0 | 1 => small(),
@@ -591,6 +657,16 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
         let mut model = Entries::new();
         let mut checkpoint = 0;
         let mut store = open(&disk, &back, &config);
+        // A reader on a thread of its own looks keys up while the commits
+        // go on.
+        let history = Arc::new(History::default());
+        history.maps().push(Entries::new());
+        let mut commits = 0;
+        let mut beside = read_beside(
+            store.reader().expect("a reader"),
+            Arc::clone(&history),
+            seed,
+        );
         for step in 0..STEPS {
             let what = format!("seed {seed}, step {step}");
             match rng.below(20) {
@@ -600,6 +676,7 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
                     // and answers as the store did.
                     let reader: Arc<dyn ViewReader> = store.reader().expect("a reader");
                     installs += store.stats().installs;
+                    lookups_beside += stop_beside(beside, &history);
                     drop(store);
                     let how = rng.below(3) as usize;
                     match how {
@@ -616,6 +693,11 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
                     assert_eq!(store.damage(), None, "{what}");
                     assert_eq!(store.checkpoint(), Lsn(checkpoint), "{what}");
                     same_entries(&Through::Store(&store), &model, b"", usize::MAX, &what);
+                    beside = read_beside(
+                        store.reader().expect("a reader"),
+                        Arc::clone(&history),
+                        seed,
+                    );
                 }
                 1..=9 => {
                     let mut batch = ViewBatch::new();
@@ -633,15 +715,18 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
                         batch.delete(some_key(&mut rng));
                     }
                     checkpoint += rng.below(3);
-                    store
-                        .commit(&batch, Lsn(checkpoint))
-                        .unwrap_or_else(|e| panic!("{what}: a commit failed: {e}"));
                     for (key, value) in &batch.puts {
                         model.insert(key.clone(), value.clone());
                     }
                     for key in &batch.deletes {
                         model.remove(key);
                     }
+                    history.maps().push(model.clone());
+                    store
+                        .commit(&batch, Lsn(checkpoint))
+                        .unwrap_or_else(|e| panic!("{what}: a commit failed: {e}"));
+                    commits += 1;
+                    history.done.store(commits, Ordering::Release);
                     assert_eq!(store.checkpoint(), Lsn(checkpoint), "{what}");
                 }
                 read => {
@@ -669,6 +754,7 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
         // At the end the machine crashes, and everything is there.
         let what = format!("seed {seed}, at the end");
         installs += store.stats().installs;
+        lookups_beside += stop_beside(beside, &history);
         drop(store);
         disk.crash();
         let store = open(&disk, &back, &config);
@@ -688,5 +774,9 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
     assert!(
         installs > SEEDS,
         "the stores behind took {installs} tables in all"
+    );
+    assert!(
+        lookups_beside > SEEDS * 10,
+        "the readers beside the commits looked up {lookups_beside} keys in all"
     );
 }
