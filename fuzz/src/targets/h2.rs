@@ -646,12 +646,53 @@ pub fn seeds() -> Vec<Vec<u8>> {
         .u32(0x00ff_ffff);
     script.byte(19).u32(0).byte(0).piece(b"bye");
     seeds.push(script.build());
+
+    seeds.push(long_send());
     seeds
+}
+
+/// A request with a long header block, then a frame of no known type, sent
+/// at once through a window of one byte, so that the server reads them a
+/// byte at a time.
+fn long_send() -> Vec<u8> {
+    let mut client = Client::new(4096);
+    let mut fields = web::owned(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.org"),
+        (":path", "/"),
+    ]);
+    let long: Vec<u8> = (0..6000u32).map(|i| b'a' + (i % 26) as u8).collect();
+    fields.push((b"x-long".to_vec(), long));
+    let mut bytes = frame(
+        HEADERS,
+        END_HEADERS | END_STREAM,
+        client.open(),
+        &client.block(&fields),
+    );
+    bytes.extend(frame(0x20, 0, 0, &[0x5a; 4000]));
+    let mut script = Script::new();
+    script.byte(0x04).byte(0).byte(0).byte(0);
+    script.byte(22).piece(&bytes);
+    script.build()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::run;
+    use super::{connection, long_send, run};
+    use crate::input::Input;
+
+    /// The shape of the two slow inputs of a run of a million: a block of
+    /// frames sent at once through a window of one byte. The client moved
+    /// all it had yet to send for each byte written, so that 25,271 bytes
+    /// of input, 481,082 bytes of frames, took 3.4 s, most of it moving
+    /// 115.6 GB; the edge checks that it moves each byte once at most.
+    #[test]
+    fn a_block_sent_through_a_window_of_one_byte_is_moved_once_at_most() {
+        let data = long_send();
+        let units = connection(&mut Input::new(&data), data.len() as u64);
+        assert_eq!(units, data.len() as u64);
+    }
 
     /// Floods of requests over a window of one byte, whose requests the
     /// server answers in full before it reads their resets. Until each
