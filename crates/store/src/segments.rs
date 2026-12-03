@@ -3614,6 +3614,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_last_write_that_lost_every_unit_below_a_trusted_commit_point_is_kept_as_an_open_batch() {
+        let disk = formatted(36);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 3, b"committed");
+        let last = check_batch(&frames[2]).unwrap();
+        let state = SuperblockState {
+            cluster_id: 9,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: last.last(),
+            commit_chain_hash: last.hash(),
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        drop(store);
+        // The whole write of 3: the mark at its head, its frame and the
+        // mark that covers it. The mark that covers 2 is whole, and the
+        // superblock says the log reached 3 and was committed there.
+        for unit in [7, 8, 9] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, _) = boot_n(&disk, 12);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, true, true), (3, false, false)],
+            "the start dropped the units of a batch its superblock's commit point covers"
+        );
+        let op = DiskOp::Replace {
+            first: 3,
+            frame: frames[2].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
     }
 
     #[test]
