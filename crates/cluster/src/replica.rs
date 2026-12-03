@@ -171,6 +171,12 @@ pub struct Counters {
     /// Events the protocol rules out, such as a peer's log that differs at
     /// a committed position. Always 0 unless something is wrong.
     pub anomalies: u64,
+    /// Starts that did not trust the log beside the superblock: batches
+    /// that do not follow each other, or a log that does not reach the
+    /// commit point the superblock records. A crash leaves no such log, so
+    /// this is 0 unless the disk lost or misplaced a write it reported
+    /// durable, or failed a directory sync.
+    pub distrusted_logs: u64,
     /// Batches released from the front of its log.
     pub released: u64,
     /// Chunks of its snapshots sent to peers.
@@ -887,6 +893,9 @@ impl Replica {
                 // order (D308), so no later start trusts that log.
                 let damaged = boot.superblock.is_some_and(|sb| !sb.recovering);
                 let cut = kept < found.len();
+                if damaged || cut {
+                    r.counters.distrusted_logs += 1;
+                }
                 if skip > 0 && skip == boot.batches.len() {
                     // No batch says where the log starts: every one goes.
                     r.issue(DiskOp::Truncate { after: 0 }, Pending::Truncate, out);

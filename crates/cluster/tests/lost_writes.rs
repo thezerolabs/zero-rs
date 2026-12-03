@@ -204,11 +204,13 @@ fn a_replica_that_stops_while_it_recovers_from_a_lost_write_starts_again_as_reco
     // more, from the log it cut.
     g.try_start(b).expect("it starts again");
     assert_eq!(role(&g, b), Some(Role::Recovering));
+    assert_eq!(g.replica(b).counters().distrusted_logs, 1);
     g.run(200);
     assert!(!g.nodes[b].store.batches.contains_key(&6));
     g.crash(b);
     g.try_start(b).expect("it starts once more");
     assert_eq!(role(&g, b), Some(Role::Recovering));
+    assert_eq!(g.replica(b).counters().distrusted_logs, 0);
 
     // Once it reaches its peers, it catches up.
     g.isolate(b, false);
@@ -357,6 +359,26 @@ fn a_replica_alone_whose_disk_lost_or_misplaced_a_write_does_not_start_and_names
         }
         assert_eq!(g.try_start(0).err(), Some(BootError(named)));
     }
+}
+
+#[test]
+fn a_start_that_does_not_trust_its_log_is_counted_and_one_that_trusts_it_is_not() {
+    let (mut g, b, committed) = stopped_backup(3, 195, every_commit);
+    g.start(b);
+    assert_eq!(g.replica(b).counters().distrusted_logs, 0);
+    assert!(g.run_until(20_000, |g| g.settled()));
+    g.crash(b);
+    g.nodes[b].store.batches.remove(&5);
+    g.try_start(b).expect("it starts");
+    assert_eq!(g.replica(b).counters().distrusted_logs, 1);
+    assert!(g.run_until(20_000, |g| g.settled()));
+    all_hold(&g, &committed);
+    // Once it has caught up, its next start trusts its log again.
+    g.crash(b);
+    g.try_start(b).expect("it starts again");
+    assert_eq!(g.replica(b).counters().distrusted_logs, 0);
+    assert!(g.run_until(20_000, |g| g.settled()));
+    all_hold(&g, &committed);
 }
 
 #[test]
