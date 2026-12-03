@@ -2728,6 +2728,12 @@ impl Replica {
         if self.status != Status::Normal {
             return;
         }
+        // What the sender acknowledged before it started again may have
+        // gone with its disk: no batch is committed on it from now on. It
+        // counts again once the sender acknowledges anew.
+        if self.is_primary() {
+            self.acks[from as usize] = 0;
+        }
         let body = Body::RecoveryResponse {
             nonce,
             commit: self.commit,
