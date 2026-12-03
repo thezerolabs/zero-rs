@@ -522,7 +522,13 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     now: Timestamp,
     /// The last position given to a record.
     assigned: Lsn,
-    /// The last position the log has confirmed.
+    /// The last position whose append the log has completed.
+    settled: Lsn,
+    /// The log's durable point ([`Log::durable`]), read on every advance
+    /// after the append in flight is polled. It never moves back, and on a
+    /// log with two points it may be below `settled`, or pass it before the
+    /// completion is collected. What rests on a record is released, and its
+    /// hooks run, once it is durable.
     durable: Lsn,
     building: Records,
     /// The last position of the batch in flight.
@@ -652,6 +658,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             });
         }
 
+        let durable = log.durable().min(last);
         let hard = log.max_batch().min(FORMAT_LIMIT);
         let soft = cfg.max_batch_bytes.min(hard / 2).max(1);
         let gather = Gather::new(log.shares_full_flushes());
@@ -664,7 +671,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             soft,
             now,
             assigned: last,
-            durable: last,
+            settled: last,
+            durable,
             building: Records::new(),
             flying: None,
             change: None,
@@ -719,14 +727,17 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.assigned
     }
 
-    /// The last position known durable.
+    /// The last position known durable: the log's durable point
+    /// ([`Log::durable`]). On a log of one point it is where the last append
+    /// completed, the same as [`Engine::settled`].
     pub fn durable(&self) -> Lsn {
         self.durable
     }
 
-    /// The last position whose append the log has completed.
+    /// The last position whose append the log has completed. On a log with
+    /// two points it may be above [`Engine::durable`].
     pub fn settled(&self) -> Lsn {
-        self.durable
+        self.settled
     }
 
     /// The time the engine was last given.
@@ -886,15 +897,17 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.gather.end();
     }
 
-    /// Whether there is nothing in flight, nothing to write and nothing
-    /// waiting to be released. An idle engine needs no ticks until the next
-    /// message or [`Engine::next_timer`].
+    /// Whether there is nothing in flight, nothing to write, nothing
+    /// waiting to be released, and nothing completed that is not durable yet.
+    /// An idle engine needs no ticks until the next message or
+    /// [`Engine::next_timer`].
     pub fn is_idle(&self) -> bool {
         self.flying.is_none()
             && self.change.is_none()
             && self.building.is_empty()
             && self.ready.is_empty()
             && self.held.is_empty()
+            && self.durable >= self.settled
     }
 
     /// When the earliest timer is due, or when the batch held back for more
@@ -1581,13 +1594,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 None => {}
                 Some(Ok(lsn)) if lsn == last => {
                     self.flying = None;
-                    self.durable = lsn;
+                    self.settled = lsn;
                     self.stats.batches += 1;
                     self.gather.ended(self.now);
-                    self.run_after_commit();
                     if self.change.as_ref().is_some_and(|c| c.at == lsn) {
-                        // The group record is durable: what was built
-                        // meanwhile is the next to go.
+                        // The group record's append has completed: what was
+                        // built meanwhile is the next to go.
                         self.change = None;
                     }
                     progress = true;
@@ -1603,6 +1615,14 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     return true;
                 }
             }
+        }
+        // Read after the poll, so that a log of one point is durable where
+        // its append just completed.
+        let durable = self.log.durable();
+        if durable > self.durable {
+            self.durable = durable;
+            self.run_after_commit();
+            progress = true;
         }
         progress |= self.fire_timers();
         if self.flying.is_none()
