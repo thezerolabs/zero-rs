@@ -76,7 +76,8 @@ pub struct MemberState {
     /// Whether that learner's views and sinks are live.
     pub views_live: bool,
     /// The nodes that report the committed change's epoch adopted and
-    /// durable.
+    /// durable. Only those in `members` count toward the majority; `from`,
+    /// which adopted the entry that removed it, never does.
     pub durable: Vec<NodeId>,
     /// Whether the member that left has forgotten the partition.
     pub forgotten: bool,
@@ -252,7 +253,12 @@ impl MoveStep {
     pub fn next(&self, s: &MemberState) -> Step {
         match self.ends(s) {
             Ends::Committed => {
-                return if s.durable.len() < s.members.len() / 2 + 1 {
+                let durable = s
+                    .members
+                    .iter()
+                    .filter(|m| s.durable.contains(&m.0))
+                    .count();
+                return if durable < s.members.len() / 2 + 1 {
                     Step::Commit
                 } else if self.keep || s.forgotten {
                     Step::Done
