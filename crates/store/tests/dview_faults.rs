@@ -2,14 +2,21 @@
 //! view store larger than memory on a simulated disk, over a store behind
 //! it that is kept in memory.
 
+use std::sync::Arc;
+
 use zero_rs_store::dview::{DiskViewConfig, DiskViewStore, MemBackDisk};
-use zr_core::{Lsn, StoreError, ViewBatch, ViewStore};
+use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::stores::{IoSteps, StepKind};
+use zr_wal::batch::BATCH_HEADER;
 
 /// The view's directory on the simulated disk, and its journal's.
 const DIR: &str = "view";
 const JOURNAL: &str = "view/journal";
+/// The name of the journal's first segment.
+const SEGMENT_1: &str = "00000000000000000001.jseg";
+/// The name of the mark of damage in the view's directory.
+const MARK: &str = "DAMAGE";
 const UNIT: u64 = 4096;
 
 fn open(disk: &SimDisk, back: &MemBackDisk, config: &DiskViewConfig) -> DiskViewStore {
@@ -277,4 +284,318 @@ fn filled(disk: &SimDisk, back: &MemBackDisk, count: u64) -> DiskViewStore {
     }
     assert_eq!(back.position(), Lsn(count));
     store
+}
+
+/// The text of the damage a call told of.
+fn told<T: std::fmt::Debug>(result: Result<T, StoreError>, call: &str) -> String {
+    match result {
+        Err(StoreError::Corrupt(text)) => text,
+        other => panic!("{call} that meets damage returned {other:?}"),
+    }
+}
+
+/// Checks that every call of `store` but the one for its checkpoint is
+/// refused with `text`.
+fn refuses_everything(store: &mut DiskViewStore, text: &str, what: &str) {
+    let refused = |result: Result<(), StoreError>, call: &str| match result {
+        Err(StoreError::Corrupt(told)) => assert_eq!(told, text, "{what}: {call}"),
+        Err(e) => panic!("{what}: {call} on a damaged view failed with {e}"),
+        Ok(()) => panic!("{what}: {call} on a damaged view was answered"),
+    };
+    let checkpoint = store.checkpoint();
+    refused(store.commit(&entry(900), Lsn(checkpoint.0 + 1)), "a commit");
+    refused(
+        store.commit(&ViewBatch::new(), checkpoint),
+        "a commit of nothing",
+    );
+    refused(store.get(&key(1)).map(|_| ()), "a lookup");
+    refused(store.scan(b"", &mut |_, _| true), "a scan");
+    refused(store.check().map(|_| ()), "a check");
+    let elsewhere = SimDisk::new(1, SimClock::new(0));
+    refused(
+        store.backup(&*elsewhere.dir("backup")).map(|_| ()),
+        "a backup",
+    );
+    let reader: Arc<dyn ViewReader> = store.reader().expect("a reader");
+    refused(reader.get(&key(1)).map(|_| ()), "a reader's lookup");
+    refused(reader.scan(b"", &mut |_, _| true), "a reader's scan");
+    assert_eq!(reader.checkpoint(), checkpoint, "{what}");
+    assert_eq!(store.checkpoint(), checkpoint, "{what}");
+}
+
+/// What holds once `store` has told of damage with `text`: the mark is
+/// durable, every call is refused with that text, and after a crash an open
+/// gives a store that refuses with it too.
+fn marked_and_refused(
+    disk: &SimDisk,
+    back: &MemBackDisk,
+    config: &DiskViewConfig,
+    mut store: DiskViewStore,
+    text: &str,
+    what: &str,
+) {
+    let names = disk.durable_names(DIR);
+    assert!(
+        names.iter().any(|name| name == MARK),
+        "{what}: the damage was told and no mark of it is durable in the view's directory, \
+         which holds {names:?}"
+    );
+    assert!(
+        text.starts_with("the view \"orders\" of partition 3 is damaged: "),
+        "{what}: {text}"
+    );
+    assert!(text.contains(" UTC, with the view at position "), "{text}");
+    assert!(
+        text.ends_with(
+            "it is recorded in the file DAMAGE of the view's directory, and repair is the \
+             operator's"
+        ),
+        "{what}: {text}"
+    );
+    let checkpoint = store.checkpoint();
+    assert_eq!(store.damage().as_deref(), Some(text), "{what}");
+    refuses_everything(&mut store, text, what);
+    assert!(!store.is_failed(), "{what}");
+    assert_eq!(store.stats().findings, 1, "{what}");
+
+    // A crash just after, one that takes all that was not synced: the
+    // mark was durable, the file and its name, before the error was
+    // returned.
+    disk.set_faults(Faults {
+        crash_keep: (0, 1),
+        crash_tear: (0, 1),
+        ..Faults::default()
+    });
+    disk.crash();
+    drop(store);
+    let mut store = DiskViewStore::open(disk.dir(DIR), config.clone(), back)
+        .unwrap_or_else(|e| panic!("{what}: a view that is marked did not open: {e}"));
+    assert_eq!(
+        store.damage().as_deref(),
+        Some(text),
+        "{what}: after a crash"
+    );
+    assert_eq!(store.checkpoint(), checkpoint, "{what}: after a crash");
+    refuses_everything(&mut store, text, what);
+    assert_eq!(store.stats().findings, 1, "{what}: after a crash");
+    assert!(disk.dir(DIR).exists(MARK).expect("exists"), "{what}");
+}
+
+#[test]
+fn damage_a_lookup_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash() {
+    let disk = SimDisk::new(61, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let store = filled(&disk, &back, 8);
+    back.spoil(&key(5));
+    // What is not damaged is read as before.
+    assert_eq!(store.get(&key(4)).expect("get"), Some(value(4)));
+    let text = told(store.get(&key(5)), "a lookup");
+    for part in [
+        "a lookup found it in file 1 at unit 4 ",
+        "(changes from position 0 to 8; checksum ",
+        "with the view at position 8;",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    marked_and_refused(&disk, &back, &orders(), store, &text, "a lookup");
+}
+
+#[test]
+fn damage_a_scan_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash() {
+    let disk = SimDisk::new(62, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let store = filled(&disk, &back, 8);
+    back.spoil(&key(7));
+    let mut visited = Vec::new();
+    let scanned = store.scan(b"key/", &mut |key, _| {
+        visited.push(key.to_vec());
+        true
+    });
+    let text = told(scanned, "a scan");
+    assert!(
+        text.contains("a scan found it in file 1 at unit 6 "),
+        "{text}"
+    );
+    // The pages before the damage were visited; nothing at it or past it
+    // was.
+    assert!(!visited.is_empty(), "the scan visited nothing");
+    assert!(
+        visited.iter().all(|found| *found < key(7)),
+        "the scan went on past the damage: {visited:?}"
+    );
+    marked_and_refused(&disk, &back, &orders(), store, &text, "a scan");
+}
+
+#[test]
+fn damage_a_check_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash() {
+    let disk = SimDisk::new(63, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let store = filled(&disk, &back, 8);
+    assert_eq!(store.check().expect("check"), Lsn(8));
+    back.spoil(&key(2));
+    let text = told(store.check(), "a check");
+    assert!(
+        text.contains("a check found it in file 1 at unit 1 "),
+        "{text}"
+    );
+    marked_and_refused(&disk, &back, &orders(), store, &text, "a check");
+}
+
+#[test]
+fn damage_the_store_behind_finds_at_its_work_is_marked_and_the_durable_commit_is_acknowledged() {
+    let disk = SimDisk::new(64, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let mut store = filled(&disk, &back, 8);
+    back.spoil(&key(5));
+    // The commit is durable in the journal before the store behind is
+    // asked for anything: it is acknowledged, and every call after it is
+    // refused.
+    store
+        .commit(&entry(9), Lsn(9))
+        .expect("a commit that was durable before the damage was found");
+    let text = store
+        .damage()
+        .expect("the store behind found damage at its work, and the store knows of none");
+    for part in [
+        "the work of the store behind the journal found it in file 1 at unit 4 ",
+        "with the view at position 9;",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    marked_and_refused(&disk, &back, &orders(), store, &text, "the store behind");
+}
+
+#[test]
+fn damage_an_open_finds_in_the_store_behind_is_marked_and_the_open_gives_a_store_that_refuses() {
+    let disk = SimDisk::new(65, SimClock::new(0));
+    let back = MemBackDisk::new();
+    drop(filled(&disk, &back, 8));
+    back.spoil_open();
+    let store = DiskViewStore::open(disk.dir(DIR), orders(), &back)
+        .unwrap_or_else(|e| panic!("a view whose store behind is damaged did not open: {e}"));
+    let text = store
+        .damage()
+        .expect("the store behind is damaged, and the store opened without a word of it");
+    assert!(
+        text.contains("the opening of the store behind the journal found it in file 0 at unit 0 "),
+        "{text}"
+    );
+    // Nothing of the view was read: its position is not known.
+    assert_eq!(store.checkpoint(), Lsn(0));
+    marked_and_refused(&disk, &back, &orders(), store, &text, "an open");
+}
+
+#[test]
+fn a_journal_record_that_fails_under_a_mark_is_marked_and_the_open_gives_a_store_that_refuses() {
+    let disk = SimDisk::new(66, SimClock::new(0));
+    let back = MemBackDisk::new();
+    // Nothing is handed to the store behind: the six commits are in the
+    // journal alone, record `k` in unit `2k` behind the mark in `2k - 1`.
+    let config = DiskViewConfig {
+        partition: 3,
+        projection: "orders".into(),
+        ..journal_only()
+    };
+    let mut store = open(&disk, &back, &config);
+    for n in 1..=6 {
+        store.commit(&entry(n), Lsn(n)).expect("commit");
+    }
+    drop(store);
+    assert_eq!(back.position(), Lsn(0));
+    // A bit of the third record flips. The mark written with the fourth
+    // vouches for it: it was whole once, so this is no write cut short.
+    let offset = 6 * UNIT + BATCH_HEADER as u64 + 9;
+    assert!(disk.corrupt(JOURNAL, SEGMENT_1, offset, 0x10));
+
+    let store = DiskViewStore::open(disk.dir(DIR), config.clone(), &back)
+        .unwrap_or_else(|e| panic!("a view whose journal is damaged did not open: {e}"));
+    let text = store.damage().expect(
+        "a record fails under a mark that vouches for it, and the store opened without a word \
+         of damage",
+    );
+    for part in [
+        "the reading of the journal found it in segment 1 of the journal at unit 6 ",
+        "with the view at position 2;",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    // The view stood at the last record before the damage.
+    assert_eq!(store.checkpoint(), Lsn(2));
+    marked_and_refused(&disk, &back, &config, store, &text, "a journal record");
+}
+
+#[test]
+fn a_mark_that_cannot_be_written_stops_the_store_and_the_next_open_meets_the_damage_again() {
+    let mut marked = 0;
+    let mut met_again = 0;
+    // The steps of the writing: the file made, written and synced, then
+    // renamed, and the directory synced.
+    for step in 0..5u64 {
+        for (kind, (name, faults)) in crashes().into_iter().enumerate() {
+            let what = format!("step {step} of the writing fails, crashes {name}");
+            let disk = SimDisk::new(700 + step * 16 + kind as u64, SimClock::new(0));
+            disk.set_faults(faults);
+            let back = MemBackDisk::new();
+            let mut store = filled(&disk, &back, 8);
+            back.spoil(&key(5));
+            match step {
+                0 => disk.fail_next_creates_in(DIR, 1),
+                1 => disk.fail_next_writes_in(DIR, 1),
+                2 => disk.fail_next_syncs_in(DIR, 1),
+                3 => disk.fail_next_renames_in(DIR, 1),
+                _ => disk.fail_next_dir_syncs_in(DIR, 1),
+            }
+            let text = told(store.get(&key(5)), "a lookup");
+            assert!(
+                text.contains("a lookup found it in file 1 at unit 4 "),
+                "{what}: {text}"
+            );
+            assert!(
+                text.contains("it could not be recorded in the view's directory"),
+                "{what}: {text}"
+            );
+            // The finding is kept for as long as the store lives, and the
+            // writing is not tried again.
+            assert!(store.is_failed(), "{what}");
+            assert_eq!(store.damage().as_deref(), Some(&text[..]), "{what}");
+            let written = disk.stats();
+            refuses_everything(&mut store, &text, &what);
+            assert_eq!(disk.stats(), written, "{what}: the store wrote again");
+
+            disk.crash();
+            drop(store);
+            let mut store = DiskViewStore::open(disk.dir(DIR), orders(), &back)
+                .unwrap_or_else(|e| panic!("{what}: the view did not open: {e}"));
+            match store.damage() {
+                // The mark reached the disk all the same, whole or cut
+                // short, under one of its names.
+                Some(found) => {
+                    assert!(found.contains("damaged"), "{what}: {found}");
+                    refuses_everything(&mut store, &found, &what);
+                    marked += 1;
+                }
+                // Nothing of the mark is left: the same read meets the
+                // same damage, and this time it is recorded.
+                None => {
+                    let again = told(store.get(&key(5)), "a lookup");
+                    assert!(
+                        again.contains("a lookup found it in file 1 at unit 4 "),
+                        "{what}: {again}"
+                    );
+                    assert!(
+                        again.contains("it is recorded in the file DAMAGE"),
+                        "{what}: {again}"
+                    );
+                    let names = disk.durable_names(DIR);
+                    assert!(names.iter().any(|name| name == MARK), "{what}: {names:?}");
+                    met_again += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        marked > 0 && met_again > 0,
+        "a mark whose writing failed should sometimes be found by the next open ({marked}) and \
+         sometimes not ({met_again})"
+    );
 }
