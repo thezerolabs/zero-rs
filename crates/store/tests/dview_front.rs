@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use zero_rs_store::dview::{DiskViewConfig, DiskViewStore, MemBackDisk};
+use zero_rs_store::dview::{BackUnderTest, DiskViewConfig, DiskViewStore};
 use zr_base::Rng;
 use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
 use zr_io::{SimClock, SimDisk};
@@ -18,8 +18,8 @@ use zr_testkit::stores::check_view_store;
 const DIR: &str = "view";
 const UNIT: u64 = 4096;
 
-fn open(disk: &SimDisk, back: &MemBackDisk, config: &DiskViewConfig) -> DiskViewStore {
-    DiskViewStore::open(disk.dir(DIR), config.clone(), back).expect("open")
+fn open<B: BackUnderTest>(disk: &SimDisk, back: &B, config: &DiskViewConfig) -> DiskViewStore {
+    B::open_store(back, disk.dir(DIR), config.clone()).expect("open")
 }
 
 /// Settings under which the table is handed on at every commit, a scan
@@ -36,31 +36,28 @@ fn small() -> DiskViewConfig {
     }
 }
 
-#[test]
-fn the_conformance_suite_passes_with_the_default_settings() {
+pub(crate) fn the_conformance_suite_passes_with_the_default_settings<B: BackUnderTest>() {
     let disk = SimDisk::new(41, SimClock::new(0));
-    let back = MemBackDisk::new();
-    check_view_store(&mut || Box::new(open(&disk, &back, &DiskViewConfig::default())));
+    let back = B::fresh();
+    check_view_store(&mut || Box::new(open::<B>(&disk, &back, &DiskViewConfig::default())));
 }
 
-#[test]
-fn the_conformance_suite_passes_with_a_crash_before_every_reopening() {
+pub(crate) fn the_conformance_suite_passes_with_a_crash_before_every_reopening<B: BackUnderTest>() {
     let disk = SimDisk::new(42, SimClock::new(0));
-    let back = MemBackDisk::new();
+    let back = B::fresh();
     check_view_store(&mut || {
         disk.crash();
-        Box::new(open(&disk, &back, &DiskViewConfig::default()))
+        Box::new(open::<B>(&disk, &back, &DiskViewConfig::default()))
     });
     assert!(disk.stats().crashes >= 4);
 }
 
-#[test]
-fn the_conformance_suite_passes_with_small_settings() {
+pub(crate) fn the_conformance_suite_passes_with_small_settings<B: BackUnderTest>() {
     for steps in [1, 3] {
         let disk = SimDisk::new(43, SimClock::new(0));
-        let back = MemBackDisk::taking(steps);
-        check_view_store(&mut || Box::new(open(&disk, &back, &small())));
-        let store = open(&disk, &back, &small());
+        let back = B::taking(steps);
+        check_view_store(&mut || Box::new(open::<B>(&disk, &back, &small())));
+        let store = open::<B>(&disk, &back, &small());
         let stats = store.stats();
         assert!(stats.back_entries > 100, "{stats:?}");
         assert!(
@@ -70,14 +67,15 @@ fn the_conformance_suite_passes_with_small_settings() {
     }
 }
 
-#[test]
-fn the_conformance_suite_passes_with_small_settings_and_a_crash_before_every_reopening() {
+pub(crate) fn the_conformance_suite_passes_with_small_settings_and_a_crash_before_every_reopening<
+    B: BackUnderTest,
+>() {
     for steps in [1, 3] {
         let disk = SimDisk::new(44, SimClock::new(0));
-        let back = MemBackDisk::taking(steps);
+        let back = B::taking(steps);
         check_view_store(&mut || {
             disk.crash();
-            Box::new(open(&disk, &back, &small()))
+            Box::new(open::<B>(&disk, &back, &small()))
         });
         assert!(disk.stats().crashes >= 4);
         assert!(
@@ -87,10 +85,9 @@ fn the_conformance_suite_passes_with_small_settings_and_a_crash_before_every_reo
     }
 }
 
-#[test]
-fn a_segment_too_small_for_the_largest_batch_is_refused_at_open() {
+pub(crate) fn a_segment_too_small_for_the_largest_batch_is_refused_at_open<B: BackUnderTest>() {
     let disk = SimDisk::new(45, SimClock::new(0));
-    let back = MemBackDisk::new();
+    let back = B::fresh();
     // A batch of 64 KiB is a record of 17 units, which a segment holds
     // behind its header and one mark: 19 units, and no fewer.
     let config = |units: u64| DiskViewConfig {
@@ -98,7 +95,7 @@ fn a_segment_too_small_for_the_largest_batch_is_refused_at_open() {
         journal_segment_bytes: units * UNIT,
         ..DiskViewConfig::default()
     };
-    match DiskViewStore::open(disk.dir(DIR), config(18), &back) {
+    match B::open_store(&back, disk.dir(DIR), config(18)) {
         Err(StoreError::Invalid(text)) => {
             assert!(text.contains("journal_segment_bytes"), "{text}");
         }
@@ -110,7 +107,7 @@ fn a_segment_too_small_for_the_largest_batch_is_refused_at_open() {
     }
     // The refusal left nothing behind, and the smallest segment that is
     // allowed takes the largest batch there is.
-    let mut store = open(&disk, &back, &config(19));
+    let mut store = open::<B>(&disk, &back, &config(19));
     let mut batch = ViewBatch::new();
     batch.put("k", vec![7u8; (64 << 10) - 16 - 8 - 1]);
     store.commit(&batch, Lsn(1)).expect("the largest batch");
@@ -124,7 +121,7 @@ fn a_segment_too_small_for_the_largest_batch_is_refused_at_open() {
         .commit(&batch, Lsn(2))
         .expect("the largest batch again");
     drop(store);
-    let store = open(&disk, &back, &config(19));
+    let store = open::<B>(&disk, &back, &config(19));
     assert_eq!(store.checkpoint(), Lsn(2));
     assert_eq!(
         store.get(b"k").expect("get"),
@@ -132,11 +129,12 @@ fn a_segment_too_small_for_the_largest_batch_is_refused_at_open() {
     );
 }
 
-#[test]
-fn a_commit_that_repeats_its_checkpoint_with_changes_is_replayed_after_a_crash() {
+pub(crate) fn a_commit_that_repeats_its_checkpoint_with_changes_is_replayed_after_a_crash<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(46, SimClock::new(0));
-    let back = MemBackDisk::new();
-    let mut store = open(&disk, &back, &small());
+    let back = B::fresh();
+    let mut store = open::<B>(&disk, &back, &small());
     let mut first = ViewBatch::new();
     first.put("a", "1");
     first.put("b", "2");
@@ -161,7 +159,7 @@ fn a_commit_that_repeats_its_checkpoint_with_changes_is_replayed_after_a_crash()
     back.release();
     assert_eq!(back.position(), Lsn(5));
 
-    let store = open(&disk, &back, &small());
+    let store = open::<B>(&disk, &back, &small());
     assert_eq!(store.checkpoint(), Lsn(5));
     let found = |key: &[u8]| store.get(key).expect("get");
     assert_eq!(
@@ -171,19 +169,20 @@ fn a_commit_that_repeats_its_checkpoint_with_changes_is_replayed_after_a_crash()
     );
 }
 
-#[test]
-fn a_commit_waits_for_a_store_behind_that_does_not_finish_and_memory_and_journal_stay_bounded() {
+pub(crate) fn a_commit_waits_for_a_store_behind_that_does_not_finish_and_memory_and_journal_stay_bounded<
+    B: BackUnderTest,
+>() {
     const COMMITS: u64 = 80;
     const VALUE: usize = 3000;
     let disk = SimDisk::new(47, SimClock::new(0));
-    let back = MemBackDisk::new();
+    let back = B::fresh();
     let config = DiskViewConfig {
         table_bytes: 16 << 10,
         max_batch_bytes: 64 << 10,
         journal_segment_bytes: 19 * UNIT,
         ..DiskViewConfig::default()
     };
-    let mut store = open(&disk, &back, &config);
+    let mut store = open::<B>(&disk, &back, &config);
 
     // The store behind takes the first table and never finishes with it.
     back.hold();
@@ -254,12 +253,13 @@ fn filler(n: u64) -> ViewBatch {
     batch
 }
 
-#[test]
-fn a_table_the_store_behind_holds_is_read_from_there_before_the_next_table_is_handed_on() {
+pub(crate) fn a_table_the_store_behind_holds_is_read_from_there_before_the_next_table_is_handed_on<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(54, SimClock::new(0));
-    let back = MemBackDisk::new();
+    let back = B::fresh();
     // With these settings every commit hands its table on.
-    let mut store = open(&disk, &back, &small());
+    let mut store = open::<B>(&disk, &back, &small());
     let mut first = filler(0);
     first.put("k", "old");
     store.commit(&first, Lsn(1)).expect("commit");
@@ -335,15 +335,16 @@ fn a_table_the_store_behind_holds_is_read_from_there_before_the_next_table_is_ha
     assert_eq!(store.get(b"k").expect("get"), None);
 }
 
-#[test]
-fn a_view_whose_every_commit_the_store_behind_holds_hands_nothing_on_when_it_is_opened() {
+pub(crate) fn a_view_whose_every_commit_the_store_behind_holds_hands_nothing_on_when_it_is_opened<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(48, SimClock::new(0));
-    let back = MemBackDisk::new();
+    let back = B::fresh();
     let mut batch = ViewBatch::new();
     batch.put("a", "1");
     // With these settings one commit fills the table: it is handed on, and
     // the store behind holds it before the commit returns.
-    let mut store = open(&disk, &back, &small());
+    let mut store = open::<B>(&disk, &back, &small());
     store.commit(&batch, Lsn(1)).expect("commit");
     let stats = store.stats();
     assert_eq!((stats.waits, stats.installs), (0, 1), "{stats:?}");
@@ -353,7 +354,7 @@ fn a_view_whose_every_commit_the_store_behind_holds_hands_nothing_on_when_it_is_
     // Opened again, the journal still has that commit's record, and the
     // store behind holds the commit: there is nothing to hand on, and the
     // next commit waits for nothing.
-    let mut store = open(&disk, &back, &small());
+    let mut store = open::<B>(&disk, &back, &small());
     store.commit(&batch, Lsn(2)).expect("commit");
     let stats = store.stats();
     assert_eq!(
@@ -365,11 +366,12 @@ fn a_view_whose_every_commit_the_store_behind_holds_hands_nothing_on_when_it_is_
     assert_eq!(back.position(), Lsn(2));
 }
 
-#[test]
-fn a_scan_whose_visitor_sleeps_does_not_keep_the_table_handed_on_from_being_freed() {
+pub(crate) fn a_scan_whose_visitor_sleeps_does_not_keep_the_table_handed_on_from_being_freed<
+    B: BackUnderTest,
+>() {
     const VALUE: usize = 3000;
     let disk = SimDisk::new(49, SimClock::new(0));
-    let back = MemBackDisk::new();
+    let back = B::fresh();
     let config = DiskViewConfig {
         table_bytes: 16 << 10,
         scan_page_bytes: 256,
@@ -377,7 +379,7 @@ fn a_scan_whose_visitor_sleeps_does_not_keep_the_table_handed_on_from_being_free
         journal_segment_bytes: 19 * UNIT,
         ..DiskViewConfig::default()
     };
-    let mut store = open(&disk, &back, &config);
+    let mut store = open::<B>(&disk, &back, &config);
 
     // The store behind takes a table and does not finish with it.
     back.hold();
@@ -435,13 +437,14 @@ fn a_scan_whose_visitor_sleeps_does_not_keep_the_table_handed_on_from_being_free
     assert_eq!(seen, committed, "the scan went on to every entry");
 }
 
-#[test]
-fn steps_with_no_commit_have_the_store_behind_finish_the_table_it_owes() {
+pub(crate) fn steps_with_no_commit_have_the_store_behind_finish_the_table_it_owes<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(53, SimClock::new(0));
     // A store behind that holds a table durably at the third step after
     // the table was handed to it.
-    let back = MemBackDisk::taking(3);
-    let mut store = open(&disk, &back, &small());
+    let back = B::taking(3);
+    let mut store = open::<B>(&disk, &back, &small());
     let mut batch = ViewBatch::new();
     batch.put("a", vec![7u8; 2000]);
     // The commit fills the table and hands it on, and has the store behind
@@ -473,7 +476,7 @@ fn steps_with_no_commit_have_the_store_behind_finish_the_table_it_owes() {
     // open puts nothing back into the table.
     disk.crash();
     drop(store);
-    let store = open(&disk, &back, &small());
+    let store = open::<B>(&disk, &back, &small());
     assert_eq!(store.stats().active_bytes, 0);
     assert_eq!(store.checkpoint(), Lsn(1));
     assert_eq!(store.get(b"a").expect("get"), Some(vec![7u8; 2000]));
@@ -615,8 +618,9 @@ fn stop_beside(beside: JoinHandle<u64>, history: &History) -> u64 {
     lookups
 }
 
-#[test]
-fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
+pub(crate) fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings<
+    B: BackUnderTest,
+>() {
     const SEEDS: u64 = 60;
     const STEPS: u64 = 120;
     const PREFIXES: [&[u8]; 7] = [
@@ -648,7 +652,7 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
             _ => DiskViewConfig::default(),
         };
         let disk = SimDisk::new(1000 + seed, SimClock::new(0));
-        let back = MemBackDisk::taking(1 + (seed % 3) as u32);
+        let back = B::taking(1 + (seed % 3) as u32);
         let mut rng = Rng::new(seed ^ 0x6d6f_6465);
         let some_key = |rng: &mut Rng| {
             let table = ["user", "order", "item"][rng.below(3) as usize];
@@ -656,7 +660,7 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
         };
         let mut model = Entries::new();
         let mut checkpoint = 0;
-        let mut store = open(&disk, &back, &config);
+        let mut store = open::<B>(&disk, &back, &config);
         // A reader on a thread of its own looks keys up while the commits
         // go on.
         let history = Arc::new(History::default());
@@ -689,7 +693,7 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
                     assert_eq!(old.checkpoint(), Lsn(checkpoint), "{what}");
                     same_entries(&old, &model, b"", usize::MAX, &what);
 
-                    store = open(&disk, &back, &config);
+                    store = open::<B>(&disk, &back, &config);
                     assert_eq!(store.damage(), None, "{what}");
                     assert_eq!(store.checkpoint(), Lsn(checkpoint), "{what}");
                     same_entries(&Through::Store(&store), &model, b"", usize::MAX, &what);
@@ -757,7 +761,7 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
         lookups_beside += stop_beside(beside, &history);
         drop(store);
         disk.crash();
-        let store = open(&disk, &back, &config);
+        let store = open::<B>(&disk, &back, &config);
         assert_eq!(store.damage(), None, "{what}");
         assert_eq!(store.checkpoint(), Lsn(checkpoint), "{what}");
         let view = Through::Store(&store);
@@ -780,3 +784,86 @@ fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
         "the readers beside the commits looked up {lookups_beside} keys in all"
     );
 }
+
+/// Makes every test of this file over the store behind `$back`, in the
+/// module `$name`; the line after it makes them over the one kept in
+/// memory. A store behind on disk is tested by a test file of its own that
+/// takes this one in by its path, brings its tests into its root and makes
+/// them over that store, and no test here is changed:
+///
+/// ```text
+/// #[macro_use]
+/// #[path = "<this file>"]
+/// mod front;
+/// use front::*;
+/// dview_front_over!(on_disk, TheStoreBehind);
+/// ```
+///
+/// The tests over the one kept in memory run in that file too.
+macro_rules! dview_front_over {
+    ($name:ident, $back:ty) => {
+        mod $name {
+            #[test]
+            fn the_conformance_suite_passes_with_the_default_settings() {
+                super::the_conformance_suite_passes_with_the_default_settings::<$back>();
+            }
+
+            #[test]
+            fn the_conformance_suite_passes_with_a_crash_before_every_reopening() {
+                super::the_conformance_suite_passes_with_a_crash_before_every_reopening::<$back>();
+            }
+
+            #[test]
+            fn the_conformance_suite_passes_with_small_settings() {
+                super::the_conformance_suite_passes_with_small_settings::<$back>();
+            }
+
+            #[test]
+            fn the_conformance_suite_passes_with_small_settings_and_a_crash_before_every_reopening() {
+                super::the_conformance_suite_passes_with_small_settings_and_a_crash_before_every_reopening::<$back>();
+            }
+
+            #[test]
+            fn a_segment_too_small_for_the_largest_batch_is_refused_at_open() {
+                super::a_segment_too_small_for_the_largest_batch_is_refused_at_open::<$back>();
+            }
+
+            #[test]
+            fn a_commit_that_repeats_its_checkpoint_with_changes_is_replayed_after_a_crash() {
+                super::a_commit_that_repeats_its_checkpoint_with_changes_is_replayed_after_a_crash::<$back>();
+            }
+
+            #[test]
+            fn a_commit_waits_for_a_store_behind_that_does_not_finish_and_memory_and_journal_stay_bounded() {
+                super::a_commit_waits_for_a_store_behind_that_does_not_finish_and_memory_and_journal_stay_bounded::<$back>();
+            }
+
+            #[test]
+            fn a_table_the_store_behind_holds_is_read_from_there_before_the_next_table_is_handed_on() {
+                super::a_table_the_store_behind_holds_is_read_from_there_before_the_next_table_is_handed_on::<$back>();
+            }
+
+            #[test]
+            fn a_view_whose_every_commit_the_store_behind_holds_hands_nothing_on_when_it_is_opened() {
+                super::a_view_whose_every_commit_the_store_behind_holds_hands_nothing_on_when_it_is_opened::<$back>();
+            }
+
+            #[test]
+            fn a_scan_whose_visitor_sleeps_does_not_keep_the_table_handed_on_from_being_freed() {
+                super::a_scan_whose_visitor_sleeps_does_not_keep_the_table_handed_on_from_being_freed::<$back>();
+            }
+
+            #[test]
+            fn steps_with_no_commit_have_the_store_behind_finish_the_table_it_owes() {
+                super::steps_with_no_commit_have_the_store_behind_finish_the_table_it_owes::<$back>();
+            }
+
+            #[test]
+            fn the_store_answers_as_a_map_does_through_commits_reads_and_reopenings() {
+                super::the_store_answers_as_a_map_does_through_commits_reads_and_reopenings::<$back>();
+            }
+        }
+    };
+}
+
+dview_front_over!(mem_back, zero_rs_store::dview::MemBackDisk);

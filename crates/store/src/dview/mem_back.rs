@@ -21,6 +21,8 @@ use super::back::{
     Identity, JOURNAL_MARK_BYTES, JournalMark, LogAnchor, Owed,
 };
 use super::table::{Change, Table, entry_size};
+use super::under_test::BackUnderTest;
+use super::{DiskViewConfig, DiskViewStore};
 use crate::util::{le_u32, le_u64, read_full};
 
 /// The name of the one file a backup of a back kept in memory is.
@@ -176,84 +178,6 @@ impl MemBackDisk {
         }
     }
 
-    /// From now on no step makes anything durable, and a store that must
-    /// wait for its back waits, until [`MemBackDisk::release`].
-    pub fn hold(&self) {
-        self.lock().held = true;
-    }
-
-    /// Ends [`MemBackDisk::hold`] and wakes whoever waits.
-    pub fn release(&self) {
-        self.lock().held = false;
-        self.inner.1.notify_all();
-    }
-
-    /// Whether a store is waiting for its back now.
-    pub fn waiting(&self) -> bool {
-        self.lock().waiting > 0
-    }
-
-    /// The position up to which the changes are held durably.
-    pub fn position(&self) -> Lsn {
-        self.lock().position
-    }
-
-    /// From now on the entry of `key` reads as damaged, as a block gone bad
-    /// on a disk does: a lookup of the key, a scan that reaches it, a check
-    /// and the step that would make a set of changes durable all report
-    /// damage, across a crash and an open too.
-    pub fn spoil(&self, key: &[u8]) {
-        self.lock().spoiled = Some(key.to_vec());
-    }
-
-    /// From now on opening a store over this finds damage.
-    pub fn spoil_open(&self) {
-        self.lock().spoiled_open = true;
-    }
-
-    /// The next step that would make a set of changes durable fails, as a
-    /// sync does: the store sees an error and is told nothing more. With
-    /// `kept` the set has reached the disk all the same, which only the
-    /// next open finds; without it the set is lost.
-    pub fn fail_next_step(&self, kept: bool) {
-        self.lock().failing = Some(kept);
-    }
-
-    /// The next wait makes the set that is owed durable, as every wait
-    /// does, and then reports no room on the disk, once: a back that held
-    /// the set and then met a bound of its own. The contract allows it,
-    /// since the back can be asked again.
-    pub fn full_after_wait(&self) {
-        self.lock().full_after_wait = true;
-    }
-
-    /// The next backup writes its first `bytes` bytes and then fails, as a
-    /// write that fails part of the way through does.
-    pub fn fail_backup_after(&self, bytes: usize) {
-        self.lock().failing_backup = Some(bytes);
-    }
-
-    /// The next backup says that it stands at a record of the journal a
-    /// million past the one the back holds: a store behind that breaks its
-    /// word.
-    pub fn misplace_next_backup(&self) {
-        self.lock().misplaced_backup = true;
-    }
-
-    /// The position a whole backup in `to` stands at, or `None` where `to`
-    /// holds none: no backup, or what a backup that failed left.
-    pub fn backup_in(to: &dyn Dir) -> Option<Lsn> {
-        let file = to.open(BACKUP_NAME).ok()?;
-        let len = usize::try_from(file.len().ok()?).ok()?;
-        let mut bytes = vec![0u8; len];
-        if !read_full(&*file, 0, &mut bytes).ok()? || len < BACKUP_FIXED + 4 {
-            return None;
-        }
-        let (body, crc) = bytes.split_at(len - 4);
-        let whole = body[..4] == BACKUP_MAGIC && le_u32(crc, 0) == crc32c(body);
-        whole.then(|| Lsn(le_u64(body, 4)))
-    }
-
     fn lock(&self) -> MutexGuard<'_, Durable> {
         self.inner
             .0
@@ -273,6 +197,73 @@ impl MemBackDisk {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         durable.waiting -= 1;
+    }
+}
+
+impl BackUnderTest for MemBackDisk {
+    fn taking(steps: u32) -> MemBackDisk {
+        MemBackDisk::taking(steps)
+    }
+
+    fn open_store(
+        &self,
+        dir: Arc<dyn Dir>,
+        config: DiskViewConfig,
+    ) -> Result<DiskViewStore, StoreError> {
+        DiskViewStore::open(dir, config, self)
+    }
+
+    fn hold(&self) {
+        self.lock().held = true;
+    }
+
+    fn release(&self) {
+        self.lock().held = false;
+        self.inner.1.notify_all();
+    }
+
+    fn waiting(&self) -> bool {
+        self.lock().waiting > 0
+    }
+
+    fn position(&self) -> Lsn {
+        self.lock().position
+    }
+
+    fn spoil(&self, key: &[u8]) {
+        self.lock().spoiled = Some(key.to_vec());
+    }
+
+    fn spoil_open(&self) {
+        self.lock().spoiled_open = true;
+    }
+
+    fn fail_next_step(&self, kept: bool) {
+        self.lock().failing = Some(kept);
+    }
+
+    fn full_after_wait(&self) {
+        self.lock().full_after_wait = true;
+    }
+
+    fn fail_backup_after(&self, bytes: usize) {
+        self.lock().failing_backup = Some(bytes);
+    }
+
+    fn misplace_next_backup(&self) {
+        self.lock().misplaced_backup = true;
+    }
+
+    fn backup_in(to: &dyn Dir) -> Option<Lsn> {
+        let file = to.open(BACKUP_NAME).ok()?;
+        let len = usize::try_from(file.len().ok()?).ok()?;
+        let mut bytes = vec![0u8; len];
+        if !read_full(&*file, 0, &mut bytes).ok()? || len < BACKUP_FIXED + 4 {
+            return None;
+        }
+        let (body, crc) = bytes.split_at(len - 4);
+        let whole = body[..4] == BACKUP_MAGIC && le_u32(crc, 0) == crc32c(body);
+        whole.then(|| Lsn(le_u64(body, 4)))
     }
 }
 

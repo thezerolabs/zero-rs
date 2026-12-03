@@ -22,7 +22,9 @@
 //!   operator has repaired it.
 //!
 //! Here the store behind is one kept in memory ([`MemBackDisk`]), which a
-//! test holds across a crash as a disk holds its files.
+//! test holds across a crash as a disk holds its files. The tests of the
+//! front are written over any store behind that is [`BackUnderTest`], and
+//! the one kept in memory is one.
 
 mod back;
 mod config;
@@ -32,7 +34,9 @@ mod mem_back;
 mod reader;
 mod store;
 mod table;
+mod under_test;
 
 pub use config::DiskViewConfig;
 pub use mem_back::MemBackDisk;
 pub use store::{DiskViewStats, DiskViewStore};
+pub use under_test::BackUnderTest;

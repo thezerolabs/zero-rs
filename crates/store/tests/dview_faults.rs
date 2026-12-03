@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::{panic, thread};
 
-use zero_rs_store::dview::{DiskViewConfig, DiskViewStore, MemBackDisk};
+use zero_rs_store::dview::{BackUnderTest, DiskViewConfig, DiskViewStore};
 use zr_base::Rng;
 use zr_base::crc::crc32c_append;
 use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
@@ -38,8 +38,8 @@ const PARTS: u64 = 3;
 /// The threads the test that is run on its own splits its runs over.
 const THREADS: u64 = 6;
 
-fn open(disk: &SimDisk, back: &MemBackDisk, config: &DiskViewConfig) -> DiskViewStore {
-    DiskViewStore::open(disk.dir(DIR), config.clone(), back)
+fn open<B: BackUnderTest>(disk: &SimDisk, back: &B, config: &DiskViewConfig) -> DiskViewStore {
+    B::open_store(back, disk.dir(DIR), config.clone())
         .unwrap_or_else(|e| panic!("opening failed: {e}"))
 }
 
@@ -118,8 +118,7 @@ fn crashes() -> Vec<(&'static str, Faults)> {
     ]
 }
 
-#[test]
-fn a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it() {
+pub(crate) fn a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it<B: BackUnderTest>() {
     let config = journal_only();
     for (kind, (name, faults)) in crashes().into_iter().enumerate() {
         for seed in 0..8u64 {
@@ -127,8 +126,8 @@ fn a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it() {
             let disk = SimDisk::new(100 + seed * 16 + kind as u64, SimClock::new(0));
             disk.set_faults(faults.clone());
             disk.record_rewrites();
-            let back = MemBackDisk::new();
-            let mut store = open(&disk, &back, &config);
+            let back = B::fresh();
+            let mut store = open::<B>(&disk, &back, &config);
             let acked = 1 + seed % 4;
             for n in 1..=acked {
                 store.commit(&entry(n), Lsn(n)).expect("commit");
@@ -149,7 +148,7 @@ fn a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it() {
             disk.crash_process();
             drop(store);
 
-            let mut store = open(&disk, &back, &config);
+            let mut store = open::<B>(&disk, &back, &config);
             assert_eq!(
                 store.checkpoint(),
                 Lsn(failed),
@@ -165,7 +164,7 @@ fn a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it() {
             // Commit `failed` was shown by an open and commit `next` was
             // acknowledged on top of it: both are there, with all before.
             disk.crash();
-            let store = open(&disk, &back, &config);
+            let store = open::<B>(&disk, &back, &config);
             holds_through(&store, next, &what);
             assert_eq!(store.checkpoint(), Lsn(next), "{what}");
             assert_eq!(store.damage(), None, "{what}");
@@ -174,8 +173,9 @@ fn a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it() {
     }
 }
 
-#[test]
-fn a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_another_segment() {
+pub(crate) fn a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_another_segment<
+    B: BackUnderTest,
+>() {
     // Nine commits of one unit each fill a segment of 19 units.
     const FILLS: u64 = 9;
     let config = journal_only();
@@ -183,10 +183,10 @@ fn a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_
     // its own.
     let before = {
         let disk = SimDisk::new(7, SimClock::new(0));
-        let back = MemBackDisk::new();
+        let back = B::fresh();
         let steps = IoSteps::new();
         let mut store =
-            DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back).expect("open");
+            B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone()).expect("open");
         for n in 1..FILLS {
             store.commit(&entry(n), Lsn(n)).expect("commit");
         }
@@ -205,13 +205,13 @@ fn a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_
         let disk = SimDisk::new(7, SimClock::new(0));
         disk.set_faults(faults);
         disk.record_rewrites();
-        let back = MemBackDisk::new();
+        let back = B::fresh();
         // The process dies between the write of the ninth commit and its
         // sync.
         let dying = disk.clone();
         let steps = IoSteps::crash_at(before + 2, move || dying.crash_process());
         let mut store =
-            DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back).expect("open");
+            B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone()).expect("open");
         for n in 1..FILLS {
             store.commit(&entry(n), Lsn(n)).expect("commit");
         }
@@ -221,7 +221,7 @@ fn a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_
 
         // The machine stayed up: the record is whole in its cache, and an
         // open reads it.
-        let mut store = open(&disk, &back, &config);
+        let mut store = open::<B>(&disk, &back, &config);
         assert_eq!(store.checkpoint(), Lsn(FILLS), "{what}");
         // The segment is full. The next commit goes to the next one, and
         // its sync says nothing of the segment before.
@@ -230,7 +230,7 @@ fn a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_
             .unwrap_or_else(|e| panic!("{what}: the commit after the open failed: {e}"));
         drop(store);
         disk.crash();
-        let store = open(&disk, &back, &config);
+        let store = open::<B>(&disk, &back, &config);
         holds_through(&store, FILLS + 1, &what);
         assert_eq!(store.checkpoint(), Lsn(FILLS + 1), "{what}");
         assert_eq!(store.damage(), None, "{what}");
@@ -238,8 +238,9 @@ fn a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_
     }
 }
 
-#[test]
-fn an_open_whose_sync_fails_while_it_writes_the_last_record_again_loses_nothing() {
+pub(crate) fn an_open_whose_sync_fails_while_it_writes_the_last_record_again_loses_nothing<
+    B: BackUnderTest,
+>() {
     const ACKED: u64 = 4;
     let config = journal_only();
     // Four commits and a fifth whose sync fails; then the process dies,
@@ -248,8 +249,8 @@ fn an_open_whose_sync_fails_while_it_writes_the_last_record_again_loses_nothing(
         let disk = SimDisk::new(11, SimClock::new(0));
         disk.set_faults(faults.clone());
         disk.record_rewrites();
-        let back = MemBackDisk::new();
-        let mut store = open(&disk, &back, &config);
+        let back = B::fresh();
+        let mut store = open::<B>(&disk, &back, &config);
         for n in 1..=ACKED {
             store.commit(&entry(n), Lsn(n)).expect("commit");
         }
@@ -266,8 +267,8 @@ fn an_open_whose_sync_fails_while_it_writes_the_last_record_again_loses_nothing(
         let syncs: Vec<u64> = {
             let (disk, back) = build(&faults);
             let steps = IoSteps::new();
-            let store = DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back)
-                .expect("open");
+            let store =
+                B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone()).expect("open");
             assert_eq!(store.checkpoint(), Lsn(ACKED + 1));
             let trace = steps.trace();
             let syncs = trace.iter().enumerate();
@@ -289,7 +290,7 @@ fn an_open_whose_sync_fails_while_it_writes_the_last_record_again_loses_nothing(
                 let (disk, back) = build(&faults);
                 let failing = disk.clone();
                 let steps = IoSteps::call_at(*at, move || failing.fail_next_syncs(1));
-                match DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back) {
+                match B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone()) {
                     Err(StoreError::Io(_)) => {}
                     Err(e) => panic!("{what}: {e}"),
                     Ok(_) => panic!("{what}: the open went on after a sync of its own failed"),
@@ -301,12 +302,12 @@ fn an_open_whose_sync_fails_while_it_writes_the_last_record_again_loses_nothing(
                     // No open has shown the fifth commit: it may be there
                     // after the crash, whole, or not.
                     disk.crash();
-                    let store = open(&disk, &back, &config);
+                    let store = open::<B>(&disk, &back, &config);
                     assert_eq!(store.damage(), None, "{what}");
                     last = store.checkpoint().0;
                     assert!(last == ACKED || last == ACKED + 1, "{what}: {last}");
                 }
-                let mut store = open(&disk, &back, &config);
+                let mut store = open::<B>(&disk, &back, &config);
                 assert_eq!(store.damage(), None, "{what}");
                 assert_eq!(store.checkpoint(), Lsn(last), "{what}");
                 holds_through(&store, last, &what);
@@ -315,7 +316,7 @@ fn an_open_whose_sync_fails_while_it_writes_the_last_record_again_loses_nothing(
                     .unwrap_or_else(|e| panic!("{what}: the commit after the open failed: {e}"));
                 drop(store);
                 disk.crash();
-                let store = open(&disk, &back, &config);
+                let store = open::<B>(&disk, &back, &config);
                 assert_eq!(store.damage(), None, "{what}");
                 holds_through(&store, last + 1, &what);
                 assert_eq!(store.checkpoint(), Lsn(last + 1), "{what}");
@@ -325,8 +326,9 @@ fn an_open_whose_sync_fails_while_it_writes_the_last_record_again_loses_nothing(
     }
 }
 
-#[test]
-fn a_second_crash_at_any_step_of_the_open_after_a_crash_that_tore_the_last_record_loses_nothing() {
+pub(crate) fn a_second_crash_at_any_step_of_the_open_after_a_crash_that_tore_the_last_record_loses_nothing<
+    B: BackUnderTest,
+>() {
     let config = journal_only();
     let mut whole = 0;
     let mut gone = 0;
@@ -343,8 +345,8 @@ fn a_second_crash_at_any_step_of_the_open_after_a_crash_that_tore_the_last_recor
                 let disk = SimDisk::new(200 + seed * 16 + kind as u64, SimClock::new(0));
                 disk.set_faults(faults.clone());
                 disk.record_rewrites();
-                let back = MemBackDisk::new();
-                let mut store = open(&disk, &back, &config);
+                let back = B::fresh();
+                let mut store = open::<B>(&disk, &back, &config);
                 for n in 1..=acked {
                     store.commit(&entry(n), Lsn(n)).expect("commit");
                 }
@@ -360,8 +362,8 @@ fn a_second_crash_at_any_step_of_the_open_after_a_crash_that_tore_the_last_recor
             let total = {
                 let (disk, back) = build();
                 let steps = IoSteps::new();
-                let store = DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back)
-                    .expect("open");
+                let store =
+                    B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone()).expect("open");
                 assert_eq!(store.damage(), None);
                 if store.checkpoint() == Lsn(acked + 1) {
                     whole += 1;
@@ -381,12 +383,12 @@ fn a_second_crash_at_any_step_of_the_open_after_a_crash_that_tore_the_last_recor
                 let (disk, back) = build();
                 let crash = disk.clone();
                 let steps = IoSteps::crash_at(step, move || crash.crash());
-                let shown = DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back)
+                let shown = B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone())
                     .ok()
                     .map(|store| store.checkpoint());
                 assert!(steps.crashed(), "{what}");
 
-                let mut store = open(&disk, &back, &config);
+                let mut store = open::<B>(&disk, &back, &config);
                 assert_eq!(store.damage(), None, "{what}");
                 holds_through(&store, acked, &what);
                 // The last record is there whole, or not at all.
@@ -412,7 +414,7 @@ fn a_second_crash_at_any_step_of_the_open_after_a_crash_that_tore_the_last_recor
                     .unwrap_or_else(|e| panic!("{what}: the commit after both crashes: {e}"));
                 drop(store);
                 disk.crash();
-                let store = open(&disk, &back, &config);
+                let store = open::<B>(&disk, &back, &config);
                 assert_eq!(store.damage(), None, "{what}");
                 assert_eq!(store.checkpoint(), Lsn(last + 1), "{what}");
                 holds_through(&store, acked, &what);
@@ -462,8 +464,9 @@ enum Death {
     FailedWrite,
 }
 
-#[test]
-fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_damaged() {
+pub(crate) fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_damaged<
+    B: BackUnderTest,
+>() {
     // Nine commits of one unit each fill a segment of 19 units, and the
     // store behind holds each of them when it returns.
     const FILLS: u64 = 9;
@@ -479,10 +482,10 @@ fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_d
     // segment.
     let before = {
         let disk = SimDisk::new(7, SimClock::new(0));
-        let back = MemBackDisk::new();
+        let back = B::fresh();
         let steps = IoSteps::new();
         let mut store =
-            DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back).expect("open");
+            B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone()).expect("open");
         for n in 1..=FILLS {
             store.commit(&entry(n), Lsn(n)).expect("commit");
             if n == 5 {
@@ -511,7 +514,7 @@ fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_d
         let disk = SimDisk::new(seed, SimClock::new(0));
         disk.set_faults(faults.clone());
         disk.record_rewrites();
-        let back = MemBackDisk::new();
+        let back = B::fresh();
         let hook = disk.clone();
         let steps = match death {
             Death::BeforeTheSync => IoSteps::crash_at(before + 2, move || hook.crash_process()),
@@ -519,7 +522,7 @@ fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_d
             Death::FailedWrite => IoSteps::call_at(before + 1, move || hook.fail_next_writes(1)),
         };
         let mut store =
-            DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back).expect("open");
+            B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone()).expect("open");
         for n in 1..=FILLS {
             store.commit(&entry(n), Lsn(n)).expect("commit");
             if n == 5 {
@@ -545,9 +548,8 @@ fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_d
                     let (disk, back) = build(seed, &faults, death);
                     let left = after_header(&disk);
                     let steps = IoSteps::new();
-                    let store =
-                        DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back)
-                            .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let store = B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone())
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
                     assert_eq!(store.damage(), None, "{what}");
                     let shown = store.checkpoint().0;
                     if death == Death::FailedWrite {
@@ -579,16 +581,16 @@ fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_d
                         let crash = disk.clone();
                         let steps = IoSteps::crash_at(step, move || crash.crash());
                         let opened =
-                            DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back);
+                            B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone());
                         assert!(steps.crashed(), "{what}");
                         opened.ok().map(|store| store.checkpoint())
                     } else {
-                        let shown = open(&disk, &back, &config).checkpoint();
+                        let shown = open::<B>(&disk, &back, &config).checkpoint();
                         disk.crash();
                         Some(shown)
                     };
 
-                    let mut store = open(&disk, &back, &config);
+                    let mut store = open::<B>(&disk, &back, &config);
                     assert_eq!(store.damage(), None, "{what}");
                     // The tenth commit is there whole, or not at all.
                     let last = store.checkpoint().0;
@@ -610,7 +612,7 @@ fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_d
                         .unwrap_or_else(|e| panic!("{what}: the commit after the crash: {e}"));
                     drop(store);
                     disk.crash();
-                    let store = open(&disk, &back, &config);
+                    let store = open::<B>(&disk, &back, &config);
                     assert_eq!(store.damage(), None, "{what}");
                     assert_eq!(store.checkpoint(), Lsn(last + 1), "{what}");
                     holds_through(&store, last + 1, &what);
@@ -622,14 +624,15 @@ fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_d
     assert!(parts > 0, "no failed write left a part of its record");
 }
 
-#[test]
-fn a_store_behind_that_fails_while_it_takes_a_table_stops_the_store_and_loses_nothing() {
+pub(crate) fn a_store_behind_that_fails_while_it_takes_a_table_stops_the_store_and_loses_nothing<
+    B: BackUnderTest,
+>() {
     for kept in [false, true] {
         let what = format!("the table reached the disk all the same: {kept}");
         let disk = SimDisk::new(50 + u64::from(kept), SimClock::new(0));
-        let back = MemBackDisk::new();
+        let back = B::fresh();
         let config = orders();
-        let mut store = filled(&disk, &back, 3);
+        let mut store = filled::<B>(&disk, &back, 3);
         back.fail_next_step(kept);
         // The commit is durable in the journal before the store behind is
         // asked for anything: it is acknowledged, and the store stops.
@@ -650,7 +653,7 @@ fn a_store_behind_that_fails_while_it_takes_a_table_stops_the_store_and_loses_no
 
         disk.crash();
         drop(store);
-        let mut store = open(&disk, &back, &config);
+        let mut store = open::<B>(&disk, &back, &config);
         assert!(!store.is_failed(), "{what}");
         holds_through(&store, 4, &what);
         assert_eq!(store.checkpoint(), Lsn(4), "{what}");
@@ -660,7 +663,7 @@ fn a_store_behind_that_fails_while_it_takes_a_table_stops_the_store_and_loses_no
         assert_eq!(back.position(), Lsn(5), "{what}");
         drop(store);
         disk.crash();
-        let store = open(&disk, &back, &config);
+        let store = open::<B>(&disk, &back, &config);
         holds_through(&store, 5, &what);
         assert_eq!(store.checkpoint(), Lsn(5), "{what}");
     }
@@ -669,8 +672,8 @@ fn a_store_behind_that_fails_while_it_takes_a_table_stops_the_store_and_loses_no
 /// A store after three commits, over a store behind that holds a table
 /// durably at the second step after the table was handed to it: it holds
 /// the first two commits and owes the table of the third.
-fn owing(disk: &SimDisk, back: &MemBackDisk) -> DiskViewStore {
-    let mut store = open(disk, back, &orders());
+fn owing<B: BackUnderTest>(disk: &SimDisk, back: &B) -> DiskViewStore {
+    let mut store = open::<B>(disk, back, &orders());
     for n in 1..=3 {
         store.commit(&entry(n), Lsn(n)).expect("commit");
     }
@@ -679,14 +682,15 @@ fn owing(disk: &SimDisk, back: &MemBackDisk) -> DiskViewStore {
     store
 }
 
-#[test]
-fn a_step_with_no_commit_that_fails_stops_the_store_and_loses_nothing() {
+pub(crate) fn a_step_with_no_commit_that_fails_stops_the_store_and_loses_nothing<
+    B: BackUnderTest,
+>() {
     for kept in [false, true] {
         let what = format!("the table reached the disk all the same: {kept}");
         let disk = SimDisk::new(70 + u64::from(kept), SimClock::new(0));
-        let back = MemBackDisk::taking(2);
+        let back = B::taking(2);
         let config = orders();
-        let mut store = owing(&disk, &back);
+        let mut store = owing::<B>(&disk, &back);
         back.fail_next_step(kept);
         match store.step() {
             Err(StoreError::Io(_)) => {}
@@ -707,7 +711,7 @@ fn a_step_with_no_commit_that_fails_stops_the_store_and_loses_nothing() {
 
         disk.crash();
         drop(store);
-        let mut store = open(&disk, &back, &config);
+        let mut store = open::<B>(&disk, &back, &config);
         assert!(!store.is_failed(), "{what}");
         holds_through(&store, 3, &what);
         assert_eq!(store.checkpoint(), Lsn(3), "{what}");
@@ -718,11 +722,12 @@ fn a_step_with_no_commit_that_fails_stops_the_store_and_loses_nothing() {
     }
 }
 
-#[test]
-fn a_backup_that_fails_part_way_leaves_no_backup_and_the_store_and_the_next_backup_go_on() {
+pub(crate) fn a_backup_that_fails_part_way_leaves_no_backup_and_the_store_and_the_next_backup_go_on<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(67, SimClock::new(0));
-    let back = MemBackDisk::new();
-    let mut store = filled(&disk, &back, 6);
+    let back = B::fresh();
+    let mut store = filled::<B>(&disk, &back, 6);
     let to = disk.dir("copy");
     back.fail_backup_after(100);
     match store.backup(&*to) {
@@ -732,7 +737,7 @@ fn a_backup_that_fails_part_way_leaves_no_backup_and_the_store_and_the_next_back
     assert!(!store.is_failed(), "a backup that failed stopped the store");
     assert_eq!(store.damage(), None);
     assert_eq!(
-        MemBackDisk::backup_in(&*to),
+        B::backup_in(&*to),
         None,
         "what a backup that failed left reads as a backup"
     );
@@ -745,11 +750,12 @@ fn a_backup_that_fails_part_way_leaves_no_backup_and_the_store_and_the_next_back
         .backup(&*to)
         .unwrap_or_else(|e| panic!("a backup into the directory of one that failed: {e}"));
     assert_eq!(at, Lsn(7));
-    assert_eq!(MemBackDisk::backup_in(&*to), Some(Lsn(7)));
+    assert_eq!(B::backup_in(&*to), Some(Lsn(7)));
 }
 
-#[test]
-fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_durable() {
+pub(crate) fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_durable<
+    B: BackUnderTest,
+>() {
     // Each commit takes two units of the journal. The ninth fills the
     // first segment and brings the journal behind the table to its bound,
     // one and a half times the table: the table is handed on then, and
@@ -767,8 +773,8 @@ fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_dura
         // A write that fails leaves whole units.
         disk.set_direct_align(UNIT as usize);
         disk.record_rewrites();
-        let back = MemBackDisk::taking(2);
-        let mut store = open(&disk, &back, &config);
+        let back = B::taking(2);
+        let mut store = open::<B>(&disk, &back, &config);
         for n in 1..=9 {
             assert_eq!(store.stats().frozen_bytes, 0, "{what}: before commit {n}");
             store.commit(&entry(n), Lsn(n)).expect("commit");
@@ -797,7 +803,7 @@ fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_dura
         // the mark there it has nothing to write: the second segment holds
         // a header that is durable and a mark that may not be.
         let steps = IoSteps::new();
-        let mut store = DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back)
+        let mut store = B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone())
             .unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!(store.damage(), None, "{what}");
         assert_eq!(store.checkpoint(), Lsn(9), "{what}");
@@ -821,7 +827,7 @@ fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_dura
         // the first segment is gone for good is the crash's to say.
         disk.crash();
         alone += u32::from(quiet && disk.read_file(JOURNAL, SEGMENT_1).is_none());
-        let mut store = open(&disk, &back, &config);
+        let mut store = open::<B>(&disk, &back, &config);
         assert_eq!(store.damage(), None, "{what}");
         assert_eq!(store.checkpoint(), Lsn(9), "{what}");
         holds_through(&store, 9, &what);
@@ -830,7 +836,7 @@ fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_dura
             .unwrap_or_else(|e| panic!("{what}: the commit after the crash: {e}"));
         drop(store);
         disk.crash();
-        let store = open(&disk, &back, &config);
+        let store = open::<B>(&disk, &back, &config);
         assert_eq!(store.damage(), None, "{what}");
         holds_through(&store, 10, &what);
         assert_eq!(disk.take_rewrites(), [], "{what}");
@@ -841,16 +847,17 @@ fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_dura
     );
 }
 
-#[test]
-fn with_a_step_now_and_then_no_commit_writes_or_syncs_more_than_its_own_record() {
+pub(crate) fn with_a_step_now_and_then_no_commit_writes_or_syncs_more_than_its_own_record<
+    B: BackUnderTest,
+>() {
     // Nothing is handed to the store behind: every commit is one write of
     // a mark and its record, and one sync, nine to a segment. The owner
     // steps after every third commit, and so at least once while each
     // segment fills its second half.
     let disk = SimDisk::new(75, SimClock::new(0));
-    let back = MemBackDisk::new();
+    let back = B::fresh();
     let steps = IoSteps::new();
-    let mut store = DiskViewStore::open(steps.wrap(disk.dir(DIR)), journal_only(), &back)
+    let mut store = B::open_store(&back, steps.wrap(disk.dir(DIR)), journal_only())
         .unwrap_or_else(|e| panic!("opening failed: {e}"));
     for n in 1..=40 {
         let before = steps.count() as usize;
@@ -876,12 +883,13 @@ fn with_a_step_now_and_then_no_commit_writes_or_syncs_more_than_its_own_record()
     );
     drop(store);
     disk.crash();
-    let store = open(&disk, &back, &journal_only());
+    let store = open::<B>(&disk, &back, &journal_only());
     holds_through(&store, 40, "after a crash");
 }
 
-#[test]
-fn an_open_counts_only_the_journal_it_keeps_and_hands_no_small_table_on() {
+pub(crate) fn an_open_counts_only_the_journal_it_keeps_and_hands_no_small_table_on<
+    B: BackUnderTest,
+>() {
     // Each commit takes two units of the journal, nine to a segment. The
     // journal behind the table reaches its bound, 42 units, at the
     // twentieth commit, in the third segment.
@@ -890,8 +898,8 @@ fn an_open_counts_only_the_journal_it_keeps_and_hands_no_small_table_on() {
         ..journal_only()
     };
     let disk = SimDisk::new(74, SimClock::new(0));
-    let back = MemBackDisk::new();
-    let mut store = open(&disk, &back, &config);
+    let back = B::fresh();
+    let mut store = open::<B>(&disk, &back, &config);
     back.hold();
     let mut last = 0;
     while store.stats().frozen_bytes == 0 {
@@ -916,7 +924,7 @@ fn an_open_counts_only_the_journal_it_keeps_and_hands_no_small_table_on() {
     // The open puts the last three commits back into the table and lets go
     // of the segments the store behind holds. What it keeps is far below
     // the bound: the table of three commits is not handed on.
-    let mut store = open(&disk, &back, &config);
+    let mut store = open::<B>(&disk, &back, &config);
     let after = disk.dir(JOURNAL).list().expect("list").len();
     assert!(
         after < before,
@@ -950,8 +958,8 @@ fn orders() -> DiskViewConfig {
 
 /// A store over a view of `count` entries, each of them held by the store
 /// behind.
-fn filled(disk: &SimDisk, back: &MemBackDisk, count: u64) -> DiskViewStore {
-    let mut store = open(disk, back, &orders());
+fn filled<B: BackUnderTest>(disk: &SimDisk, back: &B, count: u64) -> DiskViewStore {
+    let mut store = open::<B>(disk, back, &orders());
     for n in 1..=count {
         store.commit(&entry(n), Lsn(n)).expect("commit");
     }
@@ -1000,9 +1008,9 @@ fn refuses_everything(store: &mut DiskViewStore, text: &str, what: &str) {
 /// What holds once `store` has told of damage with `text`: the mark is
 /// durable, every call is refused with that text, and after a crash an open
 /// gives a store that refuses with it too.
-fn marked_and_refused(
+fn marked_and_refused<B: BackUnderTest>(
     disk: &SimDisk,
-    back: &MemBackDisk,
+    back: &B,
     config: &DiskViewConfig,
     mut store: DiskViewStore,
     text: &str,
@@ -1042,7 +1050,7 @@ fn marked_and_refused(
     });
     disk.crash();
     drop(store);
-    let mut store = DiskViewStore::open(disk.dir(DIR), config.clone(), back)
+    let mut store = B::open_store(back, disk.dir(DIR), config.clone())
         .unwrap_or_else(|e| panic!("{what}: a view that is marked did not open: {e}"));
     assert_eq!(
         store.damage().as_deref(),
@@ -1055,11 +1063,12 @@ fn marked_and_refused(
     assert!(disk.dir(DIR).exists(MARK).expect("exists"), "{what}");
 }
 
-#[test]
-fn damage_a_lookup_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash() {
+pub(crate) fn damage_a_lookup_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(61, SimClock::new(0));
-    let back = MemBackDisk::new();
-    let store = filled(&disk, &back, 8);
+    let back = B::fresh();
+    let store = filled::<B>(&disk, &back, 8);
     back.spoil(&key(5));
     // What is not damaged is read as before.
     assert_eq!(store.get(&key(4)).expect("get"), Some(value(4)));
@@ -1071,14 +1080,15 @@ fn damage_a_lookup_finds_is_marked_before_it_is_told_and_refused_by_name_after_a
     ] {
         assert!(text.contains(part), "{text}");
     }
-    marked_and_refused(&disk, &back, &orders(), store, &text, "a lookup");
+    marked_and_refused::<B>(&disk, &back, &orders(), store, &text, "a lookup");
 }
 
-#[test]
-fn damage_a_scan_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash() {
+pub(crate) fn damage_a_scan_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(62, SimClock::new(0));
-    let back = MemBackDisk::new();
-    let store = filled(&disk, &back, 8);
+    let back = B::fresh();
+    let store = filled::<B>(&disk, &back, 8);
     back.spoil(&key(7));
     let mut visited = Vec::new();
     let scanned = store.scan(b"key/", &mut |key, _| {
@@ -1097,14 +1107,15 @@ fn damage_a_scan_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_c
         visited.iter().all(|found| *found < key(7)),
         "the scan went on past the damage: {visited:?}"
     );
-    marked_and_refused(&disk, &back, &orders(), store, &text, "a scan");
+    marked_and_refused::<B>(&disk, &back, &orders(), store, &text, "a scan");
 }
 
-#[test]
-fn damage_a_check_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash() {
+pub(crate) fn damage_a_check_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(63, SimClock::new(0));
-    let back = MemBackDisk::new();
-    let store = filled(&disk, &back, 8);
+    let back = B::fresh();
+    let store = filled::<B>(&disk, &back, 8);
     assert_eq!(store.check().expect("check"), Lsn(8));
     back.spoil(&key(2));
     let text = told(store.check(), "a check");
@@ -1112,17 +1123,18 @@ fn damage_a_check_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_
         text.contains("a check found it in file 1 at unit 1 "),
         "{text}"
     );
-    marked_and_refused(&disk, &back, &orders(), store, &text, "a check");
+    marked_and_refused::<B>(&disk, &back, &orders(), store, &text, "a check");
 }
 
-#[test]
-fn damage_a_backup_finds_in_the_position_of_the_store_behind_is_marked_before_it_is_told() {
+pub(crate) fn damage_a_backup_finds_in_the_position_of_the_store_behind_is_marked_before_it_is_told<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(73, SimClock::new(0));
-    let back = MemBackDisk::new();
-    let store = filled(&disk, &back, 8);
+    let back = B::fresh();
+    let store = filled::<B>(&disk, &back, 8);
     back.misplace_next_backup();
     let text = told(store.backup(&*disk.dir("copy")), "a backup");
-    marked_and_refused(&disk, &back, &orders(), store, &text, "a backup");
+    marked_and_refused::<B>(&disk, &back, &orders(), store, &text, "a backup");
     assert!(
         text.contains(
             "a backup found it in the mark of the journal the store behind keeps, which names \
@@ -1132,11 +1144,12 @@ fn damage_a_backup_finds_in_the_position_of_the_store_behind_is_marked_before_it
     );
 }
 
-#[test]
-fn damage_the_store_behind_finds_at_its_work_is_marked_and_the_durable_commit_is_acknowledged() {
+pub(crate) fn damage_the_store_behind_finds_at_its_work_is_marked_and_the_durable_commit_is_acknowledged<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(64, SimClock::new(0));
-    let back = MemBackDisk::new();
-    let mut store = filled(&disk, &back, 8);
+    let back = B::fresh();
+    let mut store = filled::<B>(&disk, &back, 8);
     back.spoil(&key(5));
     // The commit is durable in the journal before the store behind is
     // asked for anything: it is acknowledged, and every call after it is
@@ -1153,14 +1166,15 @@ fn damage_the_store_behind_finds_at_its_work_is_marked_and_the_durable_commit_is
     ] {
         assert!(text.contains(part), "{text}");
     }
-    marked_and_refused(&disk, &back, &orders(), store, &text, "the store behind");
+    marked_and_refused::<B>(&disk, &back, &orders(), store, &text, "the store behind");
 }
 
-#[test]
-fn damage_the_store_behind_finds_at_a_step_with_no_commit_is_marked_before_it_is_told() {
+pub(crate) fn damage_the_store_behind_finds_at_a_step_with_no_commit_is_marked_before_it_is_told<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(72, SimClock::new(0));
-    let back = MemBackDisk::taking(2);
-    let mut store = owing(&disk, &back);
+    let back = B::taking(2);
+    let mut store = owing::<B>(&disk, &back);
     back.spoil(&key(2));
     let text = told(store.step(), "a step");
     for part in [
@@ -1169,7 +1183,7 @@ fn damage_the_store_behind_finds_at_a_step_with_no_commit_is_marked_before_it_is
     ] {
         assert!(text.contains(part), "{text}");
     }
-    marked_and_refused(
+    marked_and_refused::<B>(
         &disk,
         &back,
         &orders(),
@@ -1179,13 +1193,14 @@ fn damage_the_store_behind_finds_at_a_step_with_no_commit_is_marked_before_it_is
     );
 }
 
-#[test]
-fn damage_an_open_finds_in_the_store_behind_is_marked_and_the_open_gives_a_store_that_refuses() {
+pub(crate) fn damage_an_open_finds_in_the_store_behind_is_marked_and_the_open_gives_a_store_that_refuses<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(65, SimClock::new(0));
-    let back = MemBackDisk::new();
-    drop(filled(&disk, &back, 8));
+    let back = B::fresh();
+    drop(filled::<B>(&disk, &back, 8));
     back.spoil_open();
-    let store = DiskViewStore::open(disk.dir(DIR), orders(), &back)
+    let store = B::open_store(&back, disk.dir(DIR), orders())
         .unwrap_or_else(|e| panic!("a view whose store behind is damaged did not open: {e}"));
     let text = store
         .damage()
@@ -1196,13 +1211,14 @@ fn damage_an_open_finds_in_the_store_behind_is_marked_and_the_open_gives_a_store
     );
     // Nothing of the view was read: its position is not known.
     assert_eq!(store.checkpoint(), Lsn(0));
-    marked_and_refused(&disk, &back, &orders(), store, &text, "an open");
+    marked_and_refused::<B>(&disk, &back, &orders(), store, &text, "an open");
 }
 
-#[test]
-fn a_journal_record_that_fails_under_a_mark_is_marked_and_the_open_gives_a_store_that_refuses() {
+pub(crate) fn a_journal_record_that_fails_under_a_mark_is_marked_and_the_open_gives_a_store_that_refuses<
+    B: BackUnderTest,
+>() {
     let disk = SimDisk::new(66, SimClock::new(0));
-    let back = MemBackDisk::new();
+    let back = B::fresh();
     // Nothing is handed to the store behind: the six commits are in the
     // journal alone, record `k` in unit `2k` behind the mark in `2k - 1`.
     let config = DiskViewConfig {
@@ -1210,7 +1226,7 @@ fn a_journal_record_that_fails_under_a_mark_is_marked_and_the_open_gives_a_store
         projection: "orders".into(),
         ..journal_only()
     };
-    let mut store = open(&disk, &back, &config);
+    let mut store = open::<B>(&disk, &back, &config);
     for n in 1..=6 {
         store.commit(&entry(n), Lsn(n)).expect("commit");
     }
@@ -1221,7 +1237,7 @@ fn a_journal_record_that_fails_under_a_mark_is_marked_and_the_open_gives_a_store
     let offset = 6 * UNIT + BATCH_HEADER as u64 + 9;
     assert!(disk.corrupt(JOURNAL, SEGMENT_1, offset, 0x10));
 
-    let store = DiskViewStore::open(disk.dir(DIR), config.clone(), &back)
+    let store = B::open_store(&back, disk.dir(DIR), config.clone())
         .unwrap_or_else(|e| panic!("a view whose journal is damaged did not open: {e}"));
     let text = store.damage().expect(
         "a record fails under a mark that vouches for it, and the store opened without a word \
@@ -1235,11 +1251,12 @@ fn a_journal_record_that_fails_under_a_mark_is_marked_and_the_open_gives_a_store
     }
     // The view stood at the last record before the damage.
     assert_eq!(store.checkpoint(), Lsn(2));
-    marked_and_refused(&disk, &back, &config, store, &text, "a journal record");
+    marked_and_refused::<B>(&disk, &back, &config, store, &text, "a journal record");
 }
 
-#[test]
-fn a_mark_that_cannot_be_written_stops_the_store_and_the_next_open_meets_the_damage_again() {
+pub(crate) fn a_mark_that_cannot_be_written_stops_the_store_and_the_next_open_meets_the_damage_again<
+    B: BackUnderTest,
+>() {
     let mut marked = 0;
     let mut met_again = 0;
     // The steps of the writing: the file made, written and synced, then
@@ -1249,8 +1266,8 @@ fn a_mark_that_cannot_be_written_stops_the_store_and_the_next_open_meets_the_dam
             let what = format!("step {step} of the writing fails, crashes {name}");
             let disk = SimDisk::new(700 + step * 16 + kind as u64, SimClock::new(0));
             disk.set_faults(faults);
-            let back = MemBackDisk::new();
-            let mut store = filled(&disk, &back, 8);
+            let back = B::fresh();
+            let mut store = filled::<B>(&disk, &back, 8);
             back.spoil(&key(5));
             match step {
                 0 => disk.fail_next_creates_in(DIR, 1),
@@ -1278,7 +1295,7 @@ fn a_mark_that_cannot_be_written_stops_the_store_and_the_next_open_meets_the_dam
 
             disk.crash();
             drop(store);
-            let mut store = DiskViewStore::open(disk.dir(DIR), orders(), &back)
+            let mut store = B::open_store(&back, disk.dir(DIR), orders())
                 .unwrap_or_else(|e| panic!("{what}: the view did not open: {e}"));
             match store.damage() {
                 // The mark reached the disk all the same, whole or cut
@@ -1314,11 +1331,10 @@ fn a_mark_that_cannot_be_written_stops_the_store_and_the_next_open_meets_the_dam
     );
 }
 
-#[test]
-fn the_mark_of_a_view_is_read_without_opening_the_view() {
+pub(crate) fn the_mark_of_a_view_is_read_without_opening_the_view<B: BackUnderTest>() {
     let disk = SimDisk::new(80, SimClock::new(0));
-    let back = MemBackDisk::new();
-    let store = filled(&disk, &back, 8);
+    let back = B::fresh();
+    let store = filled::<B>(&disk, &back, 8);
     let at = |disk: &SimDisk| DiskViewStore::damage_at(&*disk.dir(DIR), &orders()).expect("read");
     assert_eq!(at(&disk), None);
     back.spoil(&key(5));
@@ -1433,13 +1449,13 @@ fn settle(found: Model, acked: Model, in_doubt: Option<Model>, what: &str) -> (M
 }
 
 /// Opens the store of a run at a moment when nothing may have harmed it.
-fn open_sound(
+fn open_sound<B: BackUnderTest>(
     disk: &SimDisk,
-    back: &MemBackDisk,
+    back: &B,
     config: &DiskViewConfig,
     what: &str,
 ) -> DiskViewStore {
-    let store = DiskViewStore::open(disk.dir(DIR), config.clone(), back)
+    let store = B::open_store(back, disk.dir(DIR), config.clone())
         .unwrap_or_else(|e| panic!("{what}: opening failed: {e}"));
     if let Some(text) = store.damage() {
         panic!("{what}: the store opened as damaged: {text}");
@@ -1597,7 +1613,7 @@ impl Tally {
 /// round; a round without an entry runs to its end. The disk then crashes
 /// once more and the store is checked a last time. Returns the steps of the
 /// last round.
-fn crash_run(
+fn crash_run<B: BackUnderTest>(
     seed: u64,
     setup: &Setup,
     crashes: &[u64],
@@ -1608,7 +1624,7 @@ fn crash_run(
     let disk = SimDisk::new(seed, SimClock::new(0));
     disk.set_faults(setup.faults.clone());
     disk.record_rewrites();
-    let back = MemBackDisk::taking(setup.back_steps);
+    let back = B::taking(setup.back_steps);
     let mut acked = Model::default();
     let mut in_doubt: Option<Model> = None;
     let mut trace = Vec::new();
@@ -1623,7 +1639,7 @@ fn crash_run(
             }
             None => IoSteps::new(),
         };
-        match DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back) {
+        match B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone()) {
             Err(e) => {
                 assert!(
                     steps.crashed(),
@@ -1694,7 +1710,7 @@ fn crash_run(
 
     let what = format!("seed {seed}, at the end");
     disk.crash();
-    let mut store = open_sound(&disk, &back, config, &what);
+    let mut store = open_sound::<B>(&disk, &back, config, &what);
     let (mut model, _) = settle(read_back(&store, &what), acked, in_doubt, &what);
 
     // The store carries on from there.
@@ -1711,7 +1727,7 @@ fn crash_run(
     }
     drop(store);
     disk.crash();
-    let store = open_sound(&disk, &back, config, &what);
+    let store = open_sound::<B>(&disk, &back, config, &what);
     let found = read_back(&store, &what);
     assert!(
         found == model,
@@ -1725,26 +1741,26 @@ fn crash_run(
 }
 
 /// Crashes each run of `seeds` at a step picked from each of its rounds.
-fn crash_matrix(seeds: Range<u64>, setup: fn(u64) -> Setup) -> Tally {
+fn crash_matrix<B: BackUnderTest>(seeds: Range<u64>, setup: fn(u64) -> Setup) -> Tally {
     let mut tally = Tally::default();
     for seed in seeds {
         let setup = setup(seed);
         let mut pick = Rng::new(seed ^ 0x5eed_cafe);
         let mut crashes = Vec::new();
         for round in 0..ROUNDS {
-            let trace = crash_run(seed, &setup, &crashes, round + 1, None);
+            let trace = crash_run::<B>(seed, &setup, &crashes, round + 1, None);
             assert!(!trace.is_empty(), "seed {seed}: round {round} took no step");
             crashes.push(1 + pick.below(trace.len() as u64));
         }
-        crash_run(seed, &setup, &crashes, ROUNDS, Some(&mut tally));
+        crash_run::<B>(seed, &setup, &crashes, ROUNDS, Some(&mut tally));
     }
     tally
 }
 
 /// Crashes every run at a step of each of its rounds, with settings under
 /// which tables are handed on, and checks that the runs were not all alike.
-fn crashes_with_tables_handed_on(setup: fn(u64) -> Setup) {
-    let tally = crash_matrix(0..SEEDS, setup);
+fn crashes_with_tables_handed_on<B: BackUnderTest>(setup: fn(u64) -> Setup) {
+    let tally = crash_matrix::<B>(0..SEEDS, setup);
     assert_eq!(tally.crashes, SEEDS * ROUNDS as u64);
     assert!(
         tally.in_doubt_survived > 0 && tally.in_doubt_lost > 0,
@@ -1768,14 +1784,16 @@ fn crashes_with_tables_handed_on(setup: fn(u64) -> Setup) {
     assert!(tally.waits > 0, "no commit waited for the store behind");
 }
 
-#[test]
-fn a_crash_at_any_step_leaves_whole_batches_and_every_acknowledged_one() {
-    crashes_with_tables_handed_on(small_setup);
+pub(crate) fn a_crash_at_any_step_leaves_whole_batches_and_every_acknowledged_one<
+    B: BackUnderTest,
+>() {
+    crashes_with_tables_handed_on::<B>(small_setup);
 }
 
-#[test]
-fn a_crash_at_any_step_loses_nothing_acknowledged_when_a_table_takes_several_commits() {
-    crashes_with_tables_handed_on(middle_setup);
+pub(crate) fn a_crash_at_any_step_loses_nothing_acknowledged_when_a_table_takes_several_commits<
+    B: BackUnderTest,
+>() {
+    crashes_with_tables_handed_on::<B>(middle_setup);
 }
 
 /// Checks what `runs` runs came across under settings with which nothing
@@ -1801,8 +1819,9 @@ fn in_the_journal_alone(tally: &Tally, runs: u64) {
     );
 }
 
-#[test]
-fn a_crash_at_any_step_loses_nothing_acknowledged_with_the_default_table_and_small_segments() {
+pub(crate) fn a_crash_at_any_step_loses_nothing_acknowledged_with_the_default_table_and_small_segments<
+    B: BackUnderTest,
+>() {
     // The segment is the smallest that the largest batch allows.
     let smaller = DiskViewConfig {
         journal_segment_bytes: 258 * UNIT,
@@ -1811,50 +1830,51 @@ fn a_crash_at_any_step_loses_nothing_acknowledged_with_the_default_table_and_sma
     let disk = SimDisk::new(0, SimClock::new(0));
     assert!(
         matches!(
-            DiskViewStore::open(disk.dir(DIR), smaller, &MemBackDisk::new()),
+            B::open_store(&B::fresh(), disk.dir(DIR), smaller),
             Err(StoreError::Invalid(_))
         ),
         "a store opened with segments of 258 units and batches of 1 MiB"
     );
-    let tally = crash_matrix(0..SEEDS, light_setup);
+    let tally = crash_matrix::<B>(0..SEEDS, light_setup);
     in_the_journal_alone(&tally, SEEDS);
 }
 
 /// One part of the runs with the default settings that every run of the
 /// tests makes.
-fn crashes_with_the_default_settings(part: u64) {
+fn crashes_with_the_default_settings<B: BackUnderTest>(part: u64) {
     let seeds = part * DEFAULT_SEEDS / PARTS..(part + 1) * DEFAULT_SEEDS / PARTS;
     let runs = seeds.end - seeds.start;
-    let tally = crash_matrix(seeds, default_setup);
+    let tally = crash_matrix::<B>(seeds, default_setup);
     in_the_journal_alone(&tally, runs);
 }
 
-#[test]
-fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_1_of_3() {
-    crashes_with_the_default_settings(0);
+pub(crate) fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_1_of_3<
+    B: BackUnderTest,
+>() {
+    crashes_with_the_default_settings::<B>(0);
 }
 
-#[test]
-fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_2_of_3() {
-    crashes_with_the_default_settings(1);
+pub(crate) fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_2_of_3<
+    B: BackUnderTest,
+>() {
+    crashes_with_the_default_settings::<B>(1);
 }
 
-#[test]
-fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_3_of_3() {
-    crashes_with_the_default_settings(2);
+pub(crate) fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_3_of_3<
+    B: BackUnderTest,
+>() {
+    crashes_with_the_default_settings::<B>(2);
 }
 
-#[test]
-#[ignore = "300 runs of 3 crashes each with the default settings, under which every open reads \
-            a segment of 128 MiB: about 35 minutes of processor time in a debug build, so it \
-            is run on its own and with --release"]
-fn three_hundred_runs_with_the_default_settings_lose_nothing_acknowledged_to_a_crash() {
+pub(crate) fn three_hundred_runs_with_the_default_settings_lose_nothing_acknowledged_to_a_crash<
+    B: BackUnderTest,
+>() {
     let mut tally = Tally::default();
     thread::scope(|scope| {
         let parts: Vec<_> = (0..THREADS)
             .map(|part| {
                 let seeds = part * SEEDS / THREADS..(part + 1) * SEEDS / THREADS;
-                scope.spawn(move || crash_matrix(seeds, default_setup))
+                scope.spawn(move || crash_matrix::<B>(seeds, default_setup))
             })
             .collect();
         for part in parts {
@@ -1961,7 +1981,12 @@ fn stopped_and_answering(
 
 /// Commits a series of batches with `fault` injected at step `at`, or with
 /// no fault when `at` is `None`.
-fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> FaultRun {
+fn fault_run<B: BackUnderTest>(
+    seed: u64,
+    fault: Fault,
+    at: Option<u64>,
+    aftermath: Aftermath,
+) -> FaultRun {
     let what = format!("seed {seed}, {fault:?} at step {at:?}, then {aftermath:?}");
     // Half the runs hand the table on at every commit, half every few.
     let setup = if seed.is_multiple_of(2) {
@@ -1973,7 +1998,7 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
     let disk = SimDisk::new(seed, SimClock::new(0));
     disk.set_faults(setup.faults.clone());
     disk.record_rewrites();
-    let back = MemBackDisk::taking(setup.back_steps);
+    let back = B::taking(setup.back_steps);
     let mut rng = Rng::new(seed ^ 0xfa17);
     // The owner steps after one commit in four, drawn apart from the
     // batches.
@@ -1983,7 +2008,7 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
 
     // Some history first, from an instance that closes in good order.
     {
-        let mut store = open_sound(&disk, &back, config, &what);
+        let mut store = open_sound::<B>(&disk, &back, config, &what);
         for _ in 0..rng.below(6) {
             let (batch, checkpoint) = next_batch(&mut rng, &acked);
             store.commit(&batch, Lsn(checkpoint)).expect("commit");
@@ -2000,7 +2025,7 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
     let mut commit_failed = false;
     let mut doubt_differs = false;
     let mut open_steps = 0;
-    match DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back) {
+    match B::open_store(&back, steps.wrap(disk.dir(DIR)), config.clone()) {
         Err(e) => {
             assert!(
                 reached(&steps),
@@ -2090,7 +2115,7 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
     if aftermath == Aftermath::Crash {
         disk.crash();
     }
-    let mut store = open_sound(&disk, &back, config, &what);
+    let mut store = open_sound::<B>(&disk, &back, config, &what);
     let (mut model, kept) = settle(read_back(&store, &what), acked, in_doubt, &what);
     run.in_doubt_kept = kept;
     if aftermath != Aftermath::Crash {
@@ -2105,7 +2130,7 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
         }
         drop(store);
         disk.crash();
-        let store = open_sound(&disk, &back, config, &what);
+        let store = open_sound::<B>(&disk, &back, config, &what);
         let found = read_back(&store, &what);
         assert!(
             found == model,
@@ -2121,12 +2146,12 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
 /// Injects `fault` at steps picked from each seed: once followed by a
 /// crash, once by opening again without one, and once more without one at
 /// a step of a commit.
-fn faults_at_random_steps(fault: Fault) {
+fn faults_at_random_steps<B: BackUnderTest>(fault: Fault) {
     let mut failed_commits = 0;
     let mut kept = 0;
     let mut dropped = 0;
     for seed in 0..SEEDS {
-        let dry = fault_run(seed, fault, None, Aftermath::Crash);
+        let dry = fault_run::<B>(seed, fault, None, Aftermath::Crash);
         let anywhere = candidates(fault, &dry.trace, 0);
         let in_commits = candidates(fault, &dry.trace, dry.open_steps);
         assert!(
@@ -2135,11 +2160,11 @@ fn faults_at_random_steps(fault: Fault) {
         );
         let mut pick = Rng::new(seed ^ 0x0bad_5eed);
         let mut choose = |steps: &[u64]| steps[pick.below(steps.len() as u64) as usize];
-        fault_run(seed, fault, Some(choose(&anywhere)), Aftermath::Crash);
-        fault_run(seed, fault, Some(choose(&anywhere)), Aftermath::Reopen);
+        fault_run::<B>(seed, fault, Some(choose(&anywhere)), Aftermath::Crash);
+        fault_run::<B>(seed, fault, Some(choose(&anywhere)), Aftermath::Reopen);
         let at = choose(&in_commits);
-        let run = fault_run(seed, fault, Some(at), Aftermath::Reopen);
-        let at_once = fault_run(seed, fault, Some(at), Aftermath::ReopenThenCrash);
+        let run = fault_run::<B>(seed, fault, Some(at), Aftermath::Reopen);
+        let at_once = fault_run::<B>(seed, fault, Some(at), Aftermath::ReopenThenCrash);
         assert_eq!(
             at_once.in_doubt_kept, run.in_doubt_kept,
             "seed {seed}: the same fault at step {at} came out differently"
@@ -2173,17 +2198,195 @@ fn faults_at_random_steps(fault: Fault) {
     }
 }
 
-#[test]
-fn a_failed_sync_stops_the_store_and_loses_nothing_acknowledged() {
-    faults_at_random_steps(Fault::Sync);
+pub(crate) fn a_failed_sync_stops_the_store_and_loses_nothing_acknowledged<B: BackUnderTest>() {
+    faults_at_random_steps::<B>(Fault::Sync);
 }
 
-#[test]
-fn a_failed_write_stops_the_store_and_loses_nothing_acknowledged() {
-    faults_at_random_steps(Fault::Write);
+pub(crate) fn a_failed_write_stops_the_store_and_loses_nothing_acknowledged<B: BackUnderTest>() {
+    faults_at_random_steps::<B>(Fault::Write);
 }
 
-#[test]
-fn a_failed_operation_of_any_kind_loses_nothing_acknowledged() {
-    faults_at_random_steps(Fault::Step);
+pub(crate) fn a_failed_operation_of_any_kind_loses_nothing_acknowledged<B: BackUnderTest>() {
+    faults_at_random_steps::<B>(Fault::Step);
 }
+
+/// Makes every test of this file over the store behind `$back`, in the
+/// module `$name`; the line after it makes them over the one kept in
+/// memory. A store behind on disk is tested by a test file of its own that
+/// takes this one in by its path, brings its tests into its root and makes
+/// them over that store, and no test here is changed:
+///
+/// ```text
+/// #[macro_use]
+/// #[path = "<this file>"]
+/// mod faults;
+/// use faults::*;
+/// dview_faults_over!(on_disk, TheStoreBehind);
+/// ```
+///
+/// The tests over the one kept in memory run in that file too.
+macro_rules! dview_faults_over {
+    ($name:ident, $back:ty) => {
+        mod $name {
+            #[test]
+            fn a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it() {
+                super::a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it::<$back>();
+            }
+
+            #[test]
+            fn a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_another_segment() {
+                super::a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_another_segment::<$back>();
+            }
+
+            #[test]
+            fn an_open_whose_sync_fails_while_it_writes_the_last_record_again_loses_nothing() {
+                super::an_open_whose_sync_fails_while_it_writes_the_last_record_again_loses_nothing::<$back>();
+            }
+
+            #[test]
+            fn a_second_crash_at_any_step_of_the_open_after_a_crash_that_tore_the_last_record_loses_nothing() {
+                super::a_second_crash_at_any_step_of_the_open_after_a_crash_that_tore_the_last_record_loses_nothing::<$back>();
+            }
+
+            #[test]
+            fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_damaged() {
+                super::an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_damaged::<$back>();
+            }
+
+            #[test]
+            fn a_store_behind_that_fails_while_it_takes_a_table_stops_the_store_and_loses_nothing() {
+                super::a_store_behind_that_fails_while_it_takes_a_table_stops_the_store_and_loses_nothing::<$back>();
+            }
+
+            #[test]
+            fn a_step_with_no_commit_that_fails_stops_the_store_and_loses_nothing() {
+                super::a_step_with_no_commit_that_fails_stops_the_store_and_loses_nothing::<$back>();
+            }
+
+            #[test]
+            fn a_backup_that_fails_part_way_leaves_no_backup_and_the_store_and_the_next_backup_go_on() {
+                super::a_backup_that_fails_part_way_leaves_no_backup_and_the_store_and_the_next_backup_go_on::<$back>();
+            }
+
+            #[test]
+            fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_durable() {
+                super::a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_durable::<$back>();
+            }
+
+            #[test]
+            fn with_a_step_now_and_then_no_commit_writes_or_syncs_more_than_its_own_record() {
+                super::with_a_step_now_and_then_no_commit_writes_or_syncs_more_than_its_own_record::<$back>();
+            }
+
+            #[test]
+            fn an_open_counts_only_the_journal_it_keeps_and_hands_no_small_table_on() {
+                super::an_open_counts_only_the_journal_it_keeps_and_hands_no_small_table_on::<$back>();
+            }
+
+            #[test]
+            fn damage_a_lookup_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash() {
+                super::damage_a_lookup_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash::<$back>();
+            }
+
+            #[test]
+            fn damage_a_scan_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash() {
+                super::damage_a_scan_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash::<$back>();
+            }
+
+            #[test]
+            fn damage_a_check_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash() {
+                super::damage_a_check_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_crash::<$back>();
+            }
+
+            #[test]
+            fn damage_a_backup_finds_in_the_position_of_the_store_behind_is_marked_before_it_is_told() {
+                super::damage_a_backup_finds_in_the_position_of_the_store_behind_is_marked_before_it_is_told::<$back>();
+            }
+
+            #[test]
+            fn damage_the_store_behind_finds_at_its_work_is_marked_and_the_durable_commit_is_acknowledged() {
+                super::damage_the_store_behind_finds_at_its_work_is_marked_and_the_durable_commit_is_acknowledged::<$back>();
+            }
+
+            #[test]
+            fn damage_the_store_behind_finds_at_a_step_with_no_commit_is_marked_before_it_is_told() {
+                super::damage_the_store_behind_finds_at_a_step_with_no_commit_is_marked_before_it_is_told::<$back>();
+            }
+
+            #[test]
+            fn damage_an_open_finds_in_the_store_behind_is_marked_and_the_open_gives_a_store_that_refuses() {
+                super::damage_an_open_finds_in_the_store_behind_is_marked_and_the_open_gives_a_store_that_refuses::<$back>();
+            }
+
+            #[test]
+            fn a_journal_record_that_fails_under_a_mark_is_marked_and_the_open_gives_a_store_that_refuses() {
+                super::a_journal_record_that_fails_under_a_mark_is_marked_and_the_open_gives_a_store_that_refuses::<$back>();
+            }
+
+            #[test]
+            fn a_mark_that_cannot_be_written_stops_the_store_and_the_next_open_meets_the_damage_again() {
+                super::a_mark_that_cannot_be_written_stops_the_store_and_the_next_open_meets_the_damage_again::<$back>();
+            }
+
+            #[test]
+            fn the_mark_of_a_view_is_read_without_opening_the_view() {
+                super::the_mark_of_a_view_is_read_without_opening_the_view::<$back>();
+            }
+
+            #[test]
+            fn a_crash_at_any_step_leaves_whole_batches_and_every_acknowledged_one() {
+                super::a_crash_at_any_step_leaves_whole_batches_and_every_acknowledged_one::<$back>();
+            }
+
+            #[test]
+            fn a_crash_at_any_step_loses_nothing_acknowledged_when_a_table_takes_several_commits() {
+                super::a_crash_at_any_step_loses_nothing_acknowledged_when_a_table_takes_several_commits::<$back>();
+            }
+
+            #[test]
+            fn a_crash_at_any_step_loses_nothing_acknowledged_with_the_default_table_and_small_segments() {
+                super::a_crash_at_any_step_loses_nothing_acknowledged_with_the_default_table_and_small_segments::<$back>();
+            }
+
+            #[test]
+            fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_1_of_3() {
+                super::with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_1_of_3::<$back>();
+            }
+
+            #[test]
+            fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_2_of_3() {
+                super::with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_2_of_3::<$back>();
+            }
+
+            #[test]
+            fn with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_3_of_3() {
+                super::with_the_default_settings_a_crash_at_any_step_loses_nothing_acknowledged_part_3_of_3::<$back>();
+            }
+
+            #[test]
+            #[ignore = "300 runs of 3 crashes each with the default settings, under which every open reads \
+            a segment of 128 MiB: about 35 minutes of processor time in a debug build, so it \
+            is run on its own and with --release"]
+            fn three_hundred_runs_with_the_default_settings_lose_nothing_acknowledged_to_a_crash() {
+                super::three_hundred_runs_with_the_default_settings_lose_nothing_acknowledged_to_a_crash::<$back>();
+            }
+
+            #[test]
+            fn a_failed_sync_stops_the_store_and_loses_nothing_acknowledged() {
+                super::a_failed_sync_stops_the_store_and_loses_nothing_acknowledged::<$back>();
+            }
+
+            #[test]
+            fn a_failed_write_stops_the_store_and_loses_nothing_acknowledged() {
+                super::a_failed_write_stops_the_store_and_loses_nothing_acknowledged::<$back>();
+            }
+
+            #[test]
+            fn a_failed_operation_of_any_kind_loses_nothing_acknowledged() {
+                super::a_failed_operation_of_any_kind_loses_nothing_acknowledged::<$back>();
+            }
+        }
+    };
+}
+
+dview_faults_over!(mem_back, zero_rs_store::dview::MemBackDisk);
