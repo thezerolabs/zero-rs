@@ -3207,8 +3207,8 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_keeps_its_tenants_slot_in_sixteen_bytes_whatever_the_tenant() {
-        assert_eq!(std::mem::size_of::<TenantMark>(), 16);
+    fn a_mark_keeps_its_count_and_its_tenants_slot_in_eight_bytes() {
+        assert_eq!(std::mem::size_of::<TenantMark>(), 8);
     }
 
     #[test]
@@ -3363,6 +3363,75 @@ mod tests {
                 .is_ok()
         );
         assert!(!read);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn counts_are_compared_across_the_top_of_32_bits() {
+        let none = SmallBytes::new();
+        let top = 1usize << 32;
+        // Marks on both sides of 2^32.
+        let mut places = Places::new(1, 16, 1, Some(3), None);
+        places.queued(0, top - 1);
+        places.queued(0, top);
+        places.queued(0, top + 1);
+        assert_eq!(
+            [top - 2, top - 1, top, top + 1].map(|taken| places.in_queue(0, taken)),
+            [3, 2, 1, 0]
+        );
+        assert!(places.admit(0, &none, 1, 1, || top - 2).is_err());
+        assert!(places.admit(0, &none, 1, 1, || top - 1).is_ok());
+        assert_eq!(places.in_queue(0, top - 1), 2);
+
+        // A mark more than 2^32 after the oldest one kept. A queue holds far
+        // fewer than 2^31, so the partition has taken every request 2^31 or
+        // more before it; the others are counted as they were.
+        let mut places = Places::new(1, 16, 1, Some(2), None);
+        places.queued(0, 7);
+        places.queued(0, top - 3);
+        places.queued(0, top + 9);
+        assert_eq!(
+            [top - 4, top - 3, top + 8, top + 9].map(|taken| places.in_queue(0, taken)),
+            [2, 1, 1, 0]
+        );
+        assert!(places.admit(0, &none, 1, 1, || top + 8).is_ok());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_mark_the_partition_took_long_ago_is_out_however_far_behind_it_is() {
+        let none = SmallBytes::new();
+        // A port sent one request and then none while the partition took
+        // 2^31 or more from other ports: the request is out, and the port
+        // has its whole share again.
+        for behind in [
+            1usize << 31,
+            (1 << 31) + 1,
+            (1 << 32) - 1,
+            1 << 32,
+            (1 << 32) + 1,
+            3 << 32,
+        ] {
+            let mut places = Places::new(1, 16, 1, Some(1), None);
+            places.queued(0, 5);
+            assert_eq!(places.in_queue(0, 5 + behind), 0, "{behind} behind");
+            assert!(
+                places.admit(0, &none, 1, 1, || 5 + behind).is_ok(),
+                "{behind} behind"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a queue of more than 2^30 places")]
+    fn a_queue_of_more_places_than_marks_can_count_is_refused() {
+        Places::new(1, (1 << 30) + 1, 1, None, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "a queue of more than 2^30 places")]
+    fn a_blob_queue_of_more_places_than_marks_can_count_is_refused() {
+        Places::new(1, 16, 1, None, None).with_blob_queue(Some(((1 << 30) + 1, 0)));
     }
 
     #[test]
