@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use zr_base::SmallBytes;
 use zr_core::record::{get_var, put_var};
 use zr_core::{
-    Lsn, StateStore, StateVersion, StateWrite, StoreError, TableId, TableKind, TableSpec,
-    counter_add, decode_tables, encode_tables,
+    Lsn, StateStore, StateVersion, StateWrite, StoreError, TableId, TableSpec, counter_add,
+    decode_tables, encode_tables,
 };
 
 use crate::tree::Tree;
@@ -361,7 +361,7 @@ impl StateStore for MemStore {
         let (recorded, took) =
             decode_tables(&bytes[pos..]).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         pos += took;
-        let mut var = |pos: &mut usize| -> Result<usize, StoreError> {
+        let var = |pos: &mut usize| -> Result<usize, StoreError> {
             let (v, took) = get_var(bytes.get(*pos..).ok_or_else(bad)?).ok_or_else(bad)?;
             *pos += took;
             usize::try_from(v).map_err(|_| bad())
