@@ -890,3 +890,55 @@ fn a_start_that_damage_cost_nothing_goes_on_as_latest_says() {
     let found = store.latest_for(Lsn(40)).expect("latest_for");
     assert!(found == Some((Lsn(10), older)));
 }
+
+#[test]
+fn a_snapshot_that_failed_its_check_while_no_other_had_read_back_whole_stays_for_a_start_to_name() {
+    // One snapshot, read back whole by a start, and then decayed where it
+    // lies: the check before the next save finds it damaged. Nothing else
+    // the store knows to be whole stands, so its file stays, and the start
+    // after a crash is told what the disk took.
+    let disk = disk(5);
+    plant(
+        &*disk.dir(DIR),
+        &name_of(20),
+        &file_of(20, &pattern(800, 23)),
+    );
+    let mut store = FileSnapshotStore::open(disk.dir(DIR), 2).expect("open");
+    assert_eq!(
+        store.latest().expect("latest").map(|(lsn, _)| lsn),
+        Some(Lsn(20))
+    );
+    let len = disk.read_file(DIR, &name_of(20)).expect("the file").len() as u64;
+    assert!(disk.corrupt(DIR, &name_of(20), len / 2, 0x04));
+    assert!(!store.check(Lsn(20)).expect("check"));
+    assert!(disk.durable_names(DIR).contains(&name_of(20)));
+    drop(store);
+    let mut store = FileSnapshotStore::open(disk.dir(DIR), 2).expect("open");
+    let Err(StoreError::Corrupt(why)) = store.latest_for(Lsn(15)) else {
+        panic!("the start was not told of the damage");
+    };
+    assert!(why.contains("records 1 to 14"), "{why}");
+    assert!(
+        why.contains("the snapshot at 20 does not read back whole, and none does"),
+        "{why}"
+    );
+
+    // Two snapshots, of which the start read only the newer: the older one
+    // has not been read since the store was opened, so it is not known to
+    // be whole, and the newer one's file stays as well.
+    let (disk, mut store, _, _) = two_snapshots(&[]);
+    assert_eq!(
+        store.latest().expect("latest").map(|(lsn, _)| lsn),
+        Some(Lsn(20))
+    );
+    let len = disk.read_file(DIR, &name_of(20)).expect("the file").len() as u64;
+    assert!(disk.corrupt(DIR, &name_of(20), len / 2, 0x04));
+    assert!(!store.check(Lsn(20)).expect("check"));
+    drop(store);
+    let mut store = FileSnapshotStore::open(disk.dir(DIR), 2).expect("open");
+    let Err(StoreError::Corrupt(why)) = store.latest_for(Lsn(15)) else {
+        panic!("the start was not told of the damage");
+    };
+    assert!(why.contains("records 11 to 14"), "{why}");
+    assert!(why.contains("the newest that does is at 10"), "{why}");
+}
