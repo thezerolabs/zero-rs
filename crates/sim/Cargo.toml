@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Passes on `zero-rs-cluster`'s feature of the same name, for the tests of
+# groups whose replicas speak different versions of the peer protocol.
+upgrade-rehearsal = ["zr-cluster/upgrade-rehearsal"]
+
 [dependencies]
 zr-core.workspace = true
 zr-base.workspace = true
@@ -21,3 +26,7 @@ bytes.workspace = true
 
 [dev-dependencies]
 zr-blob.workspace = true
+
+[[test]]
+name = "versions"
+required-features = ["upgrade-rehearsal"]
