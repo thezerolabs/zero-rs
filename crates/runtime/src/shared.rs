@@ -11,7 +11,7 @@ use zr_core::{App, PartitionId, Refusal, RefusalCode, partition_of};
 use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
 
-use crate::blob::{BlobJob, BlobShared};
+use crate::blob::{BlobJob, BlobShared, too_large};
 use crate::catchup::CatchUpLink;
 use crate::config::RuntimeConfig;
 use crate::edge::{EdgeShared, no_blobs, share_for};
@@ -685,11 +685,10 @@ impl<A: App> Shared<A> {
         let Some(blobs) = &self.blobs else {
             return Err((job, no_blobs()));
         };
-        let waits = job.waits();
-        if waits > blobs.max_blob {
-            let refusal = Refusal::new(RefusalCode::TooLarge, "the blob is larger than the limit");
-            return Err((job, refusal));
+        if job.blob_len() > blobs.max_blob {
+            return Err((job, too_large()));
         }
+        let waits = job.waits();
         // The queue is bounded in jobs and, for the blobs to be stored, in
         // bytes: a blob that waits is in memory that nothing else counts.
         // It is counted before it is queued, so that the worker that takes

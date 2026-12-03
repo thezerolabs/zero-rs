@@ -69,6 +69,23 @@ impl BlobJob {
             BlobJob::Load { .. } => 0,
         }
     }
+
+    /// The size of the blob it stores or loads.
+    pub(crate) fn blob_len(&self) -> u64 {
+        match self {
+            BlobJob::Store { data, .. } => data.len() as u64,
+            BlobJob::Load { blob, .. } => blob.len,
+        }
+    }
+}
+
+/// The refusal of a blob larger than [`RuntimeConfig::max_blob`]: it is
+/// made before any bound is looked at, since a job that can never be done
+/// must not be told to try again.
+///
+/// [`RuntimeConfig::max_blob`]: crate::RuntimeConfig::max_blob
+pub(crate) fn too_large() -> Refusal {
+    Refusal::new(RefusalCode::TooLarge, "the blob is larger than the limit")
 }
 
 /// The most staged blobs one sweep removes. A sweep that removes this many
@@ -273,10 +290,7 @@ fn load(
     retry: u32,
 ) -> Result<Bytes, Refusal> {
     if blob.len > max {
-        return Err(Refusal::new(
-            RefusalCode::TooLarge,
-            "the blob is larger than the limit",
-        ));
+        return Err(too_large());
     }
     if !blobs
         .contains_for(tenant, blob)
