@@ -230,18 +230,10 @@ type ClientShare = (u64, u64, Histogram, BTreeMap<String, u64>);
 /// `answered` is to be told of the command when its outcome is taken. A
 /// command is timed from just before `submit` is called to just after its
 /// outcome is taken.
-fn keep_on_their_way<S>(
-    depth: usize,
-    deadline: Instant,
-    submit: impl FnMut() -> (S, Call<Outcome<Ledger>>),
-    answered: impl FnMut(S, &Outcome<Ledger>),
-) -> ClientShare {
-    keep_on_their_way_from(depth, Instant::now(), deadline, submit, answered)
-}
-
-/// As [`keep_on_their_way`], with the caller's first look at the clock
-/// taken to read `now`: a caller whose clock started at `now` sends its
-/// first commands whenever it gets to them, if `deadline` is after `now`.
+///
+/// The caller's first look at the clock is taken to read `now`: a caller
+/// whose clock started at `now` sends its first commands whenever it gets
+/// to them, if `deadline` is after `now`.
 fn keep_on_their_way_from<S>(
     depth: usize,
     mut now: Instant,
@@ -595,6 +587,13 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
 /// time is up are waited for. A command that gets no reply, because the
 /// connection failed, counts as failed, under `unanswered`, and not as
 /// answered (D267).
+///
+/// Each client's clock starts when its thread first runs, before it
+/// connects, and its first commands go out at that instant: a client that
+/// a busy machine runs late still sends for `duration`, and a run of any
+/// duration above zero sends from each client as many commands as `depth`
+/// holds, in whole batches when it sends batches. The report's time runs
+/// from the call to the last answer.
 pub fn network(
     addr: SocketAddr,
     clients: usize,
@@ -607,7 +606,6 @@ pub fn network(
     let depth = depth.max(1);
     let batch = batch.min(depth);
     let started = Instant::now();
-    let deadline = started + duration;
     let stop = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..clients.max(1))
         .map(|c| {
@@ -615,9 +613,9 @@ pub fn network(
             let first = c as u64 * 1_000_003;
             std::thread::spawn(move || {
                 if depth == 1 && batch == 0 {
-                    one_at_a_time(addr, first, load, deadline, &stop)
+                    one_at_a_time(addr, first, load, duration, &stop)
                 } else {
-                    pipelined(addr, first, load, deadline, &stop, depth, batch)
+                    pipelined(addr, first, load, duration, &stop, depth, batch)
                 }
             })
         })
@@ -655,14 +653,19 @@ pub fn network(
     report
 }
 
-/// One client of [`network`] with one command at a time on its way.
+/// One client of [`network`] with one command at a time on its way, for
+/// `duration` from when its thread first runs.
 fn one_at_a_time(
     addr: SocketAddr,
     mut next: u64,
     load: Load,
-    deadline: Instant,
+    duration: Duration,
     stop: &AtomicBool,
 ) -> ClientShare {
+    // The first look at the clock is this one, so that the first command
+    // goes out however late the thread runs or the connection is made.
+    let mut now = Instant::now();
+    let deadline = now + duration;
     let mut latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
     let mut idem = load.idem_keys();
@@ -670,7 +673,7 @@ fn one_at_a_time(
     client
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("timeout");
-    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+    while now < deadline && !stop.load(Ordering::Relaxed) {
         next += 1;
         let sent = Instant::now();
         let message = load.message(&KeyBuf::new(next, load.keys), &mut idem);
@@ -685,21 +688,28 @@ fn one_at_a_time(
                 break;
             }
         }
+        now = Instant::now();
     }
     (ops, failed, latency, BTreeMap::new())
 }
 
 /// One client of [`network`] that keeps `depth` commands on its way, in
-/// batches of `batch` unless that is 0.
+/// batches of `batch` unless that is 0, for `duration` from when its thread
+/// first runs.
 fn pipelined(
     addr: SocketAddr,
     mut next: u64,
     load: Load,
-    deadline: Instant,
+    duration: Duration,
     stop: &AtomicBool,
     depth: usize,
     batch: usize,
 ) -> ClientShare {
+    // The first look at the clock is this one, so that the first commands
+    // go out however late the thread runs or the connection is made.
+    let began = Instant::now();
+    let deadline = began + duration;
+    let mut first = Some(began);
     let mut latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
     let mut refused = BTreeMap::new();
@@ -718,7 +728,9 @@ fn pipelined(
     let mut messages = Vec::with_capacity(batch);
     let mut sending = true;
     'run: loop {
-        sending = sending && Instant::now() < deadline && !stop.load(Ordering::Relaxed);
+        sending = sending
+            && first.take().unwrap_or_else(Instant::now) < deadline
+            && !stop.load(Ordering::Relaxed);
         if sending && batch == 0 {
             while pipeline.in_flight() < depth {
                 next += 1;
@@ -778,13 +790,23 @@ fn pipelined(
 /// a POST, with its idempotency key, where it has one, in the
 /// `idempotency-key` field. The server must take the name `localhost`; its
 /// certificate is not checked.
+///
+/// Each client's clock starts when its thread first runs, before it
+/// connects, and its first request goes out at that instant: a client that
+/// a busy machine runs late still sends for `duration`, and a run of any
+/// duration above zero sends at least one request from each client. The
+/// report's time runs from the call to the last answer.
 pub fn h3(addr: SocketAddr, clients: usize, load: &Load, duration: Duration) -> Report {
     let load = *load;
     let started = Instant::now();
-    let deadline = started + duration;
     let workers: Vec<_> = (0..clients.max(1))
         .map(|c| {
             std::thread::spawn(move || {
+                // The first look at the clock is this one, so that the
+                // first request goes out however late the thread runs or
+                // the connection is made.
+                let mut now = Instant::now();
+                let deadline = now + duration;
                 let mut latency = Histogram::new();
                 let (mut ops, mut failed) = (0u64, 0u64);
                 let mut client =
@@ -792,7 +814,7 @@ pub fn h3(addr: SocketAddr, clients: usize, load: &Load, duration: Duration) -> 
                 let mut next = c as u64 * 1_000_003;
                 let mut idem = load.idem_keys();
                 let body = load.body();
-                while Instant::now() < deadline {
+                while now < deadline {
                     next += 1;
                     let path = format!(
                         "/c/{}?key={}",
@@ -811,6 +833,7 @@ pub fn h3(addr: SocketAddr, clients: usize, load: &Load, duration: Duration) -> 
                             break;
                         }
                     }
+                    now = Instant::now();
                 }
                 (ops, failed, latency)
             })
@@ -1066,9 +1089,11 @@ mod tests {
             .expect("the runtime starts");
         let handle = runtime.handle();
         for depth in [1, 3] {
-            let (ops, failed, latency, refused) = keep_on_their_way(
+            let now = Instant::now();
+            let (ops, failed, latency, refused) = keep_on_their_way_from(
                 depth,
-                Instant::now() + Duration::from_millis(60),
+                now,
+                now + Duration::from_millis(60),
                 || {
                     std::thread::sleep(SUBMIT);
                     ((), handle.command("k", Command::Deposit(1)))

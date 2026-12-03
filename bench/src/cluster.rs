@@ -31,7 +31,7 @@ use zr_runtime::{
 use zr_testkit::Ledger;
 use zr_testkit::ledger::Query;
 
-use crate::{Counted, KeyBuf, Load, Report, keep_on_their_way, micros, on_their_way_at_most};
+use crate::{Counted, KeyBuf, Load, Report, keep_on_their_way_from, micros, on_their_way_at_most};
 
 /// How many nodes the group has.
 pub const REPLICAS: usize = 3;
@@ -619,6 +619,12 @@ fn hear(routes: &[AtomicUsize], partition: usize, node: usize, outcome: &Outcome
 /// next node when it names none. Such a command may have been carried out
 /// all the same, when the primary that took it stepped down before it was
 /// answered.
+///
+/// As in a closed loop, each thread's clock starts when the thread first
+/// runs, and its first commands go out at that instant: a thread that a
+/// busy machine runs late still sends for `duration`, and a loop of any
+/// duration above zero sends at least `depth` commands from each thread.
+/// The report's time runs from the call to the last answer.
 pub fn group_loop(
     group: &LocalGroup,
     threads: usize,
@@ -629,17 +635,18 @@ pub fn group_loop(
     let load = *load;
     let before = group.before_loop();
     let started = Instant::now();
-    let deadline = started + duration;
     let workers: Vec<_> = (0..threads.max(1))
         .map(|t| {
             let handles = group.handles.clone();
             let routes = group.routes.clone();
             std::thread::spawn(move || {
+                let first = Instant::now();
                 let mut next = t as u64 * 1_000_003;
                 let mut idem = load.idem_keys();
-                keep_on_their_way(
+                keep_on_their_way_from(
                     depth,
-                    deadline,
+                    first,
+                    first + duration,
                     || {
                         next += 1;
                         let key = KeyBuf::new(next, load.keys);
