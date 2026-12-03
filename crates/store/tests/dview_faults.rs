@@ -4,10 +4,12 @@
 
 use zero_rs_store::dview::{DiskViewConfig, DiskViewStore, MemBackDisk};
 use zr_core::{Lsn, StoreError, ViewBatch, ViewStore};
-use zr_io::{SimClock, SimDisk};
+use zr_io::{Faults, SimClock, SimDisk};
+use zr_testkit::stores::{IoSteps, StepKind};
 
-/// The view's directory on the simulated disk.
+/// The view's directory on the simulated disk, and its journal's.
 const DIR: &str = "view";
+const JOURNAL: &str = "view/journal";
 const UNIT: u64 = 4096;
 
 fn open(disk: &SimDisk, back: &MemBackDisk, config: &DiskViewConfig) -> DiskViewStore {
@@ -53,6 +55,160 @@ fn holds_through(store: &DiskViewStore, last: u64, what: &str) {
             Ok(None) => panic!("{what}: commit {n} of {last} is gone"),
             Err(e) => panic!("{what}: commit {n} of {last} cannot be read: {e}"),
         }
+    }
+}
+
+/// The ways a crash treats what was not synced.
+fn crashes() -> Vec<(&'static str, Faults)> {
+    let lose = Faults {
+        crash_keep: (0, 1),
+        crash_tear: (0, 1),
+        ..Faults::default()
+    };
+    let tear = Faults {
+        crash_tear: (1, 1),
+        crash_tear_block: (1, 1),
+        crash_scramble: (1, 1),
+        ..lose.clone()
+    };
+    vec![
+        ("losing", lose),
+        ("tearing in blocks", tear),
+        (
+            "keeping",
+            Faults {
+                crash_keep: (1, 1),
+                ..Faults::default()
+            },
+        ),
+        (
+            "a mix",
+            Faults {
+                crash_tear_block: (1, 2),
+                crash_scramble: (1, 2),
+                ..Faults::default()
+            },
+        ),
+    ]
+}
+
+#[test]
+fn a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it() {
+    let config = journal_only();
+    for (kind, (name, faults)) in crashes().into_iter().enumerate() {
+        for seed in 0..8u64 {
+            let what = format!("crashes {name}, seed {seed}");
+            let disk = SimDisk::new(100 + seed * 16 + kind as u64, SimClock::new(0));
+            disk.set_faults(faults.clone());
+            disk.record_rewrites();
+            let back = MemBackDisk::new();
+            let mut store = open(&disk, &back, &config);
+            let acked = 1 + seed % 4;
+            for n in 1..=acked {
+                store.commit(&entry(n), Lsn(n)).expect("commit");
+            }
+
+            // The sync of the next commit fails. Its record is whole in
+            // the cache, and what the disk holds of it only a crash of the
+            // machine will show.
+            let failed = acked + 1;
+            disk.fail_next_syncs_in(JOURNAL, 1);
+            match store.commit(&entry(failed), Lsn(failed)) {
+                Err(StoreError::Io(_)) => {}
+                other => panic!("{what}: a commit whose sync failed returned {other:?}"),
+            }
+            assert!(store.is_failed(), "{what}");
+            assert_eq!(store.checkpoint(), Lsn(acked), "{what}");
+            // The process dies and the machine stays up, its cache with it.
+            disk.crash_process();
+            drop(store);
+
+            let mut store = open(&disk, &back, &config);
+            assert_eq!(
+                store.checkpoint(),
+                Lsn(failed),
+                "{what}: the record was whole in the cache, and the open reads it"
+            );
+            let next = failed + 1;
+            store
+                .commit(&entry(next), Lsn(next))
+                .unwrap_or_else(|e| panic!("{what}: the commit after the open failed: {e}"));
+            drop(store);
+
+            // Now the machine goes down and takes what was never synced.
+            // Commit `failed` was shown by an open and commit `next` was
+            // acknowledged on top of it: both are there, with all before.
+            disk.crash();
+            let store = open(&disk, &back, &config);
+            holds_through(&store, next, &what);
+            assert_eq!(store.checkpoint(), Lsn(next), "{what}");
+            assert_eq!(store.damage(), None, "{what}");
+            assert_eq!(disk.take_rewrites(), [], "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_another_segment() {
+    // Nine commits of one unit each fill a segment of 19 units.
+    const FILLS: u64 = 9;
+    let config = journal_only();
+    // The steps the open and the first eight commits take, from a disk of
+    // its own.
+    let before = {
+        let disk = SimDisk::new(7, SimClock::new(0));
+        let back = MemBackDisk::new();
+        let steps = IoSteps::new();
+        let mut store =
+            DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back).expect("open");
+        for n in 1..FILLS {
+            store.commit(&entry(n), Lsn(n)).expect("commit");
+        }
+        let before = steps.count();
+        store.commit(&entry(FILLS), Lsn(FILLS)).expect("commit");
+        let trace = steps.trace();
+        assert_eq!(
+            trace[before as usize..before as usize + 2],
+            [StepKind::Write, StepKind::FileSync],
+            "the ninth commit is one write and one sync"
+        );
+        before
+    };
+    for (name, faults) in crashes() {
+        let what = format!("crashes {name}");
+        let disk = SimDisk::new(7, SimClock::new(0));
+        disk.set_faults(faults);
+        disk.record_rewrites();
+        let back = MemBackDisk::new();
+        // The process dies between the write of the ninth commit and its
+        // sync.
+        let dying = disk.clone();
+        let steps = IoSteps::crash_at(before + 2, move || dying.crash_process());
+        let mut store =
+            DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back).expect("open");
+        for n in 1..FILLS {
+            store.commit(&entry(n), Lsn(n)).expect("commit");
+        }
+        assert!(store.commit(&entry(FILLS), Lsn(FILLS)).is_err(), "{what}");
+        assert!(steps.crashed(), "{what}");
+        drop(store);
+
+        // The machine stayed up: the record is whole in its cache, and an
+        // open reads it.
+        let mut store = open(&disk, &back, &config);
+        assert_eq!(store.checkpoint(), Lsn(FILLS), "{what}");
+        // The segment is full. The next commit goes to the next one, and
+        // its sync says nothing of the segment before.
+        store
+            .commit(&entry(FILLS + 1), Lsn(FILLS + 1))
+            .unwrap_or_else(|e| panic!("{what}: the commit after the open failed: {e}"));
+        drop(store);
+        disk.crash();
+        let store = open(&disk, &back, &config);
+        holds_through(&store, FILLS + 1, &what);
+        assert_eq!(store.checkpoint(), Lsn(FILLS + 1), "{what}");
+        assert_eq!(store.damage(), None, "{what}");
+        assert_eq!(disk.take_rewrites(), [], "{what}");
     }
 }
 
