@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! u8   version (1 or 2)
-//! u8   flags: bit 0 idempotency key present, bit 1 timer id present
+//! u8   flags: bit 0 idempotency key present, bit 1 timer id present;
+//!      bit 2 is the group record's, below, and bits 3 to 7 are zero
 //! u64  timestamp, nanoseconds since the Unix epoch
 //! u128 idempotency key            (if flag bit 0)
 //! var  scope length, scope bytes  (version 2 only)
@@ -30,6 +31,26 @@
 //! always has flag bit 0. Every other record is of version 1, as every
 //! record was before keys had scopes; the command of a record of version 1
 //! with an idempotency key answers a repeat from any caller.
+//!
+//! # The group record
+//!
+//! One kind of record is the system's own, and no command leaves it: a
+//! group record, which carries a change of the members of the partition's
+//! replication group. Its body is read by the replication and by nothing
+//! else.
+//!
+//! ```text
+//! u8   version (1)
+//! u8   flags: bit 2 and no other
+//! u64  timestamp, nanoseconds since the Unix epoch
+//! u16  length of the body, 1 to 6,036
+//! ...  the body, exactly that many bytes; nothing follows it
+//! ```
+//!
+//! [`put_group_record`] writes it, and [`RecordWriter`] cannot: a record it
+//! finishes has the flags it was begun with, whatever the encoders of its
+//! facts wrote. A reader refuses bit 2 beside another flag or in a record
+//! of version 2, and every flag above it, which no record has.
 
 use crate::error::CodecError;
 use crate::ids::{IdemKey, Timestamp};
@@ -40,6 +61,22 @@ const VERSION: u8 = 1;
 const SCOPED: u8 = 2;
 const HAS_IDEM: u8 = 1;
 const HAS_TIMER: u8 = 2;
+/// The flag of a group record. No other flag goes with it.
+const GROUP: u8 = 4;
+
+/// The bytes of a group record before its body: the version, the flags,
+/// the timestamp and the body's length.
+const GROUP_HEAD: usize = 12;
+
+/// The most bytes the body of a group record may have: a list of fifteen
+/// members, each with three addresses of the greatest length.
+pub const GROUP_BODY_MAX: usize = 6_036;
+
+/// The most bytes a group record may have. A log that is to take a change
+/// of its group's members takes a batch of one record this long, which is
+/// four bytes more as [`Records::framed_len`](crate::Records::framed_len)
+/// counts it.
+pub const GROUP_RECORD_MAX: usize = GROUP_HEAD + GROUP_BODY_MAX;
 
 /// Appends `v` as an unsigned LEB128 integer.
 #[inline]
@@ -96,6 +133,10 @@ fn get_var4(input: &[u8]) -> Option<u32> {
 /// then [`RecordWriter::finish`].
 pub struct RecordWriter<'a> {
     out: &'a mut Vec<u8>,
+    /// Where the record begins in `out`.
+    start: usize,
+    /// The version and the flags the record was begun with.
+    head: [u8; 2],
     count_at: usize,
     facts: usize,
 }
@@ -150,8 +191,9 @@ impl<'a> RecordWriter<'a> {
             flags |= HAS_TIMER;
         }
         let scoped = matches!(idem, Some((_, Some(_))));
-        out.push(if scoped { SCOPED } else { VERSION });
-        out.push(flags);
+        let start = out.len();
+        let head = [if scoped { SCOPED } else { VERSION }, flags];
+        out.extend_from_slice(&head);
         out.extend_from_slice(&at.0.to_le_bytes());
         if let Some((k, scope)) = idem {
             out.extend_from_slice(&k.0.to_le_bytes());
@@ -172,6 +214,8 @@ impl<'a> RecordWriter<'a> {
         out.extend_from_slice(&[0x80, 0x80, 0x80, 0x00]);
         RecordWriter {
             out,
+            start,
+            head,
             count_at,
             facts: 0,
         }
@@ -214,9 +258,44 @@ impl<'a> RecordWriter<'a> {
     /// `u32::MAX` if there are more. A count of 2^28 or more is written, as a
     /// fact length too large for its four bytes is, in a form no reader
     /// takes.
+    ///
+    /// The version and the flags are written once more, as the record was
+    /// begun with them. A `fill` is handed the whole record, and one that
+    /// wrote over its first bytes could otherwise make the record read as a
+    /// group record, the system's own, with its facts gone from every
+    /// reader. So no record this writer finishes has a flag that its
+    /// beginning did not set.
     pub fn finish(self) -> u32 {
         patch_var4(&mut self.out[self.count_at..self.count_at + 4], self.facts);
+        self.out[self.start..self.start + 2].copy_from_slice(&self.head);
         u32::try_from(self.facts).unwrap_or(u32::MAX)
+    }
+}
+
+/// Appends a group record to `out`: the time `at` and `body`, the bytes of
+/// a change of the members of the partition's replication group as the
+/// replication wrote them. It is the one writer of that kind of record.
+///
+/// Fails, with nothing written, if `body` is empty or longer than
+/// [`GROUP_BODY_MAX`].
+pub fn put_group_record(out: &mut Vec<u8>, at: Timestamp, body: &[u8]) -> Result<(), CodecError> {
+    let len = group_body_len(body.len())?;
+    out.reserve(GROUP_HEAD + body.len());
+    out.extend_from_slice(&[VERSION, GROUP]);
+    out.extend_from_slice(&at.0.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(body);
+    Ok(())
+}
+
+/// The length of a group record's body as the record holds it, or why a
+/// body of `len` bytes is none.
+fn group_body_len(len: usize) -> Result<u16, CodecError> {
+    match u16::try_from(len) {
+        Ok(short) if (1..=GROUP_BODY_MAX).contains(&len) => Ok(short),
+        _ => Err(CodecError::new(format!(
+            "a group record with a body of {len} bytes, where it has from 1 to {GROUP_BODY_MAX}"
+        ))),
     }
 }
 
@@ -235,6 +314,15 @@ fn patch_var4(slot: &mut [u8], v: usize) {
 }
 
 /// A decoded view of one record payload. It borrows from the payload.
+///
+/// A record with an empty key and no facts may be the system's own: a group
+/// record, which carries a change of the members of the partition's
+/// replication group and has [`RecordView::body`]. To everything that
+/// follows the log it is a record as any other, with its time, an empty
+/// key, an empty reply and no facts. It is at its position like every
+/// record, so whoever reads the log passes over nothing: it moves a
+/// follower's position, and a sink is given it as it is given any record
+/// that has no facts.
 #[derive(Clone, Debug)]
 pub struct RecordView<'a> {
     /// The time stamped on the record.
@@ -251,12 +339,23 @@ pub struct RecordView<'a> {
     pub key: &'a [u8],
     /// The encoded reply.
     pub reply: &'a [u8],
+    /// The body of a group record: the change of the group's members it
+    /// carries, for the replication to read. `None` in every other record;
+    /// never empty.
+    pub body: Option<&'a [u8]>,
     facts: &'a [u8],
     count: u32,
 }
 
 impl<'a> RecordView<'a> {
-    /// Parses a record payload of either version.
+    /// Parses a record payload of either version. A group record parses
+    /// with an empty key, an empty reply, no facts, and its body.
+    ///
+    /// A record with a flag this version does not know is refused, as is
+    /// the flag of a group record beside another flag or in a record of
+    /// version 2, and a group record whose body is not exactly as long as
+    /// the record says. So a record has one form, and none reads as another
+    /// kind than it was written as.
     pub fn parse(payload: &'a [u8]) -> Result<RecordView<'a>, CodecError> {
         if payload.len() < 10 {
             return Err(truncated());
@@ -269,8 +368,41 @@ impl<'a> RecordView<'a> {
             }
         };
         let flags = payload[1];
+        if flags & !(HAS_IDEM | HAS_TIMER | GROUP) != 0 {
+            return Err(CodecError::new(format!(
+                "unknown record flags {flags:#04x}"
+            )));
+        }
         let at = Timestamp(u64::from_le_bytes(payload[2..10].try_into().unwrap()));
         let mut p = &payload[10..];
+        if flags & GROUP != 0 {
+            if flags != GROUP {
+                return Err(CodecError::new("a group record with another flag"));
+            }
+            if scoped {
+                return Err(CodecError::new("a group record of version 2"));
+            }
+            let (len, body) = p.split_first_chunk::<2>().ok_or_else(truncated)?;
+            let len = usize::from(u16::from_le_bytes(*len));
+            group_body_len(len)?;
+            if body.len() < len {
+                return Err(truncated());
+            }
+            if body.len() > len {
+                return Err(CodecError::new("trailing bytes in record"));
+            }
+            return Ok(RecordView {
+                at,
+                idem: None,
+                scope: None,
+                timer: None,
+                key: &[],
+                reply: &[],
+                body: Some(body),
+                facts: &[],
+                count: 0,
+            });
+        }
         let (idem, scope) = if flags & HAS_IDEM != 0 {
             if p.len() < 16 {
                 return Err(truncated());
@@ -321,6 +453,7 @@ impl<'a> RecordView<'a> {
             timer,
             key,
             reply,
+            body: None,
             facts,
             count,
         })

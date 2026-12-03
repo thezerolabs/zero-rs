@@ -191,6 +191,7 @@ const CALLS: &[(&str, &str)] = &[
     ("subscribe", "refused"),
     ("subscribe_after", "refused"),
     ("unsubscribe", "refused"),
+    ("change", "refused"),
     ("close", "error"),
     ("reader", "error"),
     ("set_time", "nothing"),
@@ -232,6 +233,12 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     }
     assert!(e.is_stopped());
     assert_eq!(e.stop_reason(), Some(POISONED));
+    // refused, in what the call itself returns
+    let refusal = e
+        .change(b"m")
+        .expect_err("a change of the members was taken");
+    assert_eq!(refusal.code, RefusalCode::Stopped);
+    assert_eq!(refusal.detail, POISONED);
     // error
     assert!(matches!(e.close(), Err(LogError::Stopped)));
     assert!(matches!(e.reader(), Err(LogError::Stopped)));

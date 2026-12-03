@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zr_core::record::{RecordWriter, put_var};
+use zr_core::record::{RecordWriter, put_group_record, put_var};
 use zr_core::{
     App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, QueryCtx,
     Records, Refusal, RefusalCode, Timestamp,
@@ -492,6 +492,18 @@ enum Cause {
     Room,
 }
 
+/// A change of the members of the partition's replication group on its way
+/// to the log ([`Engine::change`]).
+struct Change {
+    /// The batch that was being built when the change came. It goes to the
+    /// log before the group record, and is empty once it has gone.
+    before: Records,
+    /// The group record, which goes alone in a batch of its own.
+    record: Vec<u8>,
+    /// The position of the group record.
+    at: Lsn,
+}
+
 /// One partition: its state, its log, and everything decided but not yet
 /// released.
 ///
@@ -515,6 +527,10 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     building: Records,
     /// The last position of the batch in flight.
     flying: Option<Lsn>,
+    /// The change of the group's members whose record is not durable yet.
+    /// While there is one, `building` holds what was decided after it, and
+    /// waits for it.
+    change: Option<Change>,
     /// When the next append begins, if the log asks for a wait (D419).
     gather: Gather,
     /// Outcomes that reveal nothing that is not durable: refusals that say
@@ -651,6 +667,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             durable: last,
             building: Records::new(),
             flying: None,
+            change: None,
             gather,
             ready: VecDeque::new(),
             held: VecDeque::new(),
@@ -869,6 +886,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// message or [`Engine::next_timer`].
     pub fn is_idle(&self) -> bool {
         self.flying.is_none()
+            && self.change.is_none()
             && self.building.is_empty()
             && self.ready.is_empty()
             && self.held.is_empty()
@@ -1408,6 +1426,88 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         found
     }
 
+    /// Writes a change of the members of the partition's replication group
+    /// into the log. `body` is the change as the replica handed it out; the
+    /// engine makes the group record of it, with its own time, at the next
+    /// position, and returns that position.
+    ///
+    /// The record goes to the log alone in a batch of its own
+    /// ([`Log::begin_change`]), in its place among the records. The batch
+    /// being built, which holds what was decided before the change, is set
+    /// aside and goes first, without waiting for more commands. Then the
+    /// record goes. Whatever is decided from now on is built into a batch
+    /// that waits until the record is durable, which on a replica's log is
+    /// when the group has committed the change. Until then that batch fills
+    /// and, once it is full, a command is refused `Overloaded`, as when the
+    /// log is slow. Call [`Engine::tick`] after this, as after a message.
+    ///
+    /// To the partition the record is one with no key, no reply and no
+    /// facts: it takes its position and its time, and changes nothing else.
+    ///
+    /// Refused, with nothing changed: when the engine has stopped; while an
+    /// earlier change is not durable; when the log has no position left;
+    /// when `body` is not the body of a group record, which has from 1 to
+    /// [`GROUP_BODY_MAX`](zr_core::record::GROUP_BODY_MAX) bytes; and when
+    /// the record is longer than a batch of the log may be.
+    ///
+    /// The log fails the record's append as it fails any other: when its
+    /// replica is no longer the primary the engine steps down, and after
+    /// any other failure it stops. A log that is not a replication group's
+    /// takes no such record, so on one the engine stops at the next tick.
+    pub fn change(&mut self, body: &[u8]) -> Result<Lsn, Refusal> {
+        self.check();
+        if let Some(refusal) = &self.stopped {
+            return Err(refusal.clone());
+        }
+        if self.change.is_some() {
+            return Err(Refusal {
+                detail: "an earlier change of the group's members is on its way to the log".into(),
+                ..Refusal::overloaded(self.cfg.retry_after_ms)
+            });
+        }
+        if self.assigned.0 >= u64::MAX - 1 {
+            // No record takes the last position there is (D478).
+            return Err(Refusal::new(
+                RefusalCode::Internal,
+                "the log has no position left for another record",
+            ));
+        }
+        let mut record = Vec::new();
+        put_group_record(&mut record, self.now, body)
+            .map_err(|e| Refusal::new(RefusalCode::BadMessage, e.to_string()))?;
+        let framed = record.len() + 4;
+        if framed > self.hard {
+            return Err(Refusal::new(
+                RefusalCode::TooLarge,
+                format!(
+                    "the record would be {framed} bytes and the most is {}",
+                    self.hard
+                ),
+            ));
+        }
+        // The record has its position from here on. What was being built
+        // holds the positions below it, and what is decided next gets those
+        // above it.
+        let at = self.assigned.next();
+        self.core
+            .commit(at, self.now, b"", None, None, b"", &[], false);
+        self.assigned = at;
+        self.stats.records += 1;
+        if H::AFTER_COMMIT {
+            self.commits.push_back(Commit {
+                lsn: at,
+                key: Vec::new(),
+                facts: Vec::new(),
+            });
+        }
+        self.change = Some(Change {
+            before: std::mem::take(&mut self.building),
+            record,
+            at,
+        });
+        Ok(at)
+    }
+
     // ---- progress
 
     /// Moves things along: collects the append in flight, fires due timers,
@@ -1443,6 +1543,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     self.stats.batches += 1;
                     self.gather.ended(self.now);
                     self.run_after_commit();
+                    if self.change.as_ref().is_some_and(|c| c.at == lsn) {
+                        // The group record is durable: what was built
+                        // meanwhile is the next to go.
+                        self.change = None;
+                    }
                     progress = true;
                 }
                 Some(Ok(lsn)) => {
@@ -1458,6 +1563,33 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             }
         }
         progress |= self.fire_timers();
+        if self.flying.is_none()
+            && let Some(change) = &mut self.change
+        {
+            // The batch set aside goes first and waits for no more commands;
+            // then the group record, alone. Each flies with its own last
+            // position, which is not the last one given out: what is built
+            // meanwhile comes after both.
+            let (began, last, records) = if change.before.is_empty() {
+                (self.log.begin_change(&change.record), change.at, 1)
+            } else {
+                let began = self.log.begin_append(&change.before);
+                let records = change.before.len();
+                change.before.clear();
+                (began, Lsn(change.at.0 - 1), records)
+            };
+            match began {
+                Ok(()) => {
+                    self.flying = Some(last);
+                    self.gather.began(self.now, records);
+                    progress = true;
+                }
+                Err(e) => {
+                    self.failed(e);
+                    return true;
+                }
+            }
+        }
         if self.flying.is_none() && !self.building.is_empty() && !self.hold_back() {
             match self.log.begin_append(&self.building) {
                 Ok(()) => {
@@ -2145,6 +2277,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.starting.clear();
         self.building.clear();
         self.flying = None;
+        self.change = None;
         self.gather.end();
         self.commits.clear();
         self.stopped = Some(refusal);

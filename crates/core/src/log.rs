@@ -113,6 +113,26 @@ pub trait Log: Send + 'static {
     /// [`LogError::Busy`].
     fn begin_append(&mut self, records: &Records) -> Result<(), LogError>;
 
+    /// Starts appending one group record, as
+    /// [`put_group_record`](crate::record::put_group_record) writes it, alone
+    /// in a batch of its own, at the position `last() + 1`. It is an append as
+    /// one that [`Log::begin_append`] starts: only one may be in flight, and
+    /// [`Log::poll_append`] gives its outcome.
+    ///
+    /// Only the log of a member of a replication group takes one, and that
+    /// log says when it is durable: when the group has committed the change
+    /// of its members that the record carries. The default is for every
+    /// other log, which never holds such a record: it writes nothing and
+    /// refuses with an I/O error of the kind
+    /// [`Unsupported`](std::io::ErrorKind::Unsupported). The log is not
+    /// stopped by that.
+    fn begin_change(&mut self, _record: &[u8]) -> Result<(), LogError> {
+        Err(LogError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this log takes no change of a group's members",
+        )))
+    }
+
     /// The outcome of the append in flight: `None` while it is pending, then
     /// once `Some(Ok(last))` with the new last durable position, or the error.
     fn poll_append(&mut self) -> Option<Result<Lsn, LogError>>;
