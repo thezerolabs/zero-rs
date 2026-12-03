@@ -331,3 +331,19 @@ fn an_embedding_program_at_its_share_is_told_that_the_partition_stopped() {
     drop(port);
     runtime.shutdown();
 }
+
+#[test]
+fn a_queue_of_more_than_2_to_the_30_places_is_refused_before_it_is_made() {
+    let past = (1 << 30) + 1;
+    for queues in [(past, 1_024), (16, past)] {
+        let started = Runtime::builder(Ledger)
+            .memory()
+            .configure(|cfg| (cfg.request_queue, cfg.blob_queue) = queues)
+            .start();
+        match started {
+            Err(RuntimeError::Config(why)) => assert!(why.contains("2^30"), "{why}"),
+            Err(other) => panic!("the wrong error: {other}"),
+            Ok(_) => panic!("started with {queues:?}"),
+        }
+    }
+}
