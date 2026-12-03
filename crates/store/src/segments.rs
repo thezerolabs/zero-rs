@@ -3246,6 +3246,43 @@ mod tests {
     }
 
     #[test]
+    fn a_first_segment_that_lost_its_header_and_its_first_batch_reports_that_batch_and_has_it_written_again()
+     {
+        let disk = formatted(30);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 3, b"start");
+        assert_eq!(place(&store, 1), (1, 2, 1));
+        assert_eq!(place(&store, 2), (1, 5, 1));
+        drop(store);
+        // The header of the log's first segment, the mark at the head of
+        // the first write, its frame and the mark that covers it: only the
+        // superblock still says where the log starts, after 0.
+        assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
+        for unit in 1..=3 {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, _) = boot_n(&disk, 12);
+        assert!(found.superblock.is_some());
+        assert_eq!(
+            found_as(&found),
+            vec![(1, false, false), (2, true, true), (3, true, true)],
+            "the start left out the batch at 1, which the store had answered"
+        );
+        let op = DiskOp::Replace {
+            first: 1,
+            frame: frames[0].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
