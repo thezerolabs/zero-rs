@@ -711,6 +711,36 @@ fn a_step_with_no_commit_that_fails_stops_the_store_and_loses_nothing() {
 }
 
 #[test]
+fn a_backup_that_fails_part_way_leaves_no_backup_and_the_store_and_the_next_backup_go_on() {
+    let disk = SimDisk::new(67, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let mut store = filled(&disk, &back, 6);
+    let to = disk.dir("copy");
+    back.fail_backup_after(100);
+    match store.backup(&*to) {
+        Err(StoreError::Io(_)) => {}
+        other => panic!("a backup whose write failed returned {other:?}"),
+    }
+    assert!(!store.is_failed(), "a backup that failed stopped the store");
+    assert_eq!(store.damage(), None);
+    assert_eq!(
+        MemBackDisk::backup_in(&*to),
+        None,
+        "what a backup that failed left reads as a backup"
+    );
+
+    // The store goes on, and so does the next backup, into the same
+    // directory.
+    store.commit(&entry(7), Lsn(7)).expect("commit");
+    holds_through(&store, 7, "after a backup that failed");
+    let at = store
+        .backup(&*to)
+        .unwrap_or_else(|e| panic!("a backup into the directory of one that failed: {e}"));
+    assert_eq!(at, Lsn(7));
+    assert_eq!(MemBackDisk::backup_in(&*to), Some(Lsn(7)));
+}
+
+#[test]
 fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_durable() {
     // Each commit takes two units of the journal. The ninth fills the
     // first segment and brings the journal behind the table to its bound,

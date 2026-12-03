@@ -21,10 +21,14 @@ use super::back::{
     Identity, JOURNAL_MARK_BYTES, JournalMark, LogAnchor, Owed,
 };
 use super::table::{Change, Table, entry_size};
+use crate::util::{le_u32, le_u64, read_full};
 
 /// The name of the one file a backup of a back kept in memory is.
 const BACKUP_NAME: &str = "back";
 const BACKUP_MAGIC: [u8; 4] = *b"ZRVM";
+/// The bytes of a backup before its entries: the magic, the position, the
+/// journal mark, the anchor and the number of entries.
+const BACKUP_FIXED: usize = 4 + 8 + JOURNAL_MARK_BYTES + 20 + 8;
 
 type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -70,6 +74,8 @@ struct Durable {
     /// Whether the next wait reports no room once it has made the set it
     /// owes durable.
     full_after_wait: bool,
+    /// The bytes the next backup writes before it fails, if it is to.
+    failing_backup: Option<usize>,
 }
 
 impl Durable {
@@ -157,6 +163,7 @@ impl MemBackDisk {
             spoiled_open: false,
             failing: None,
             full_after_wait: false,
+            failing_backup: None,
         };
         MemBackDisk {
             inner: Arc::new((Mutex::new(durable), Condvar::new())),
@@ -212,6 +219,26 @@ impl MemBackDisk {
     /// since the back can be asked again.
     pub fn full_after_wait(&self) {
         self.lock().full_after_wait = true;
+    }
+
+    /// The next backup writes its first `bytes` bytes and then fails, as a
+    /// write that fails part of the way through does.
+    pub fn fail_backup_after(&self, bytes: usize) {
+        self.lock().failing_backup = Some(bytes);
+    }
+
+    /// The position a whole backup in `to` stands at, or `None` where `to`
+    /// holds none: no backup, or what a backup that failed left.
+    pub fn backup_in(to: &dyn Dir) -> Option<Lsn> {
+        let file = to.open(BACKUP_NAME).ok()?;
+        let len = usize::try_from(file.len().ok()?).ok()?;
+        let mut bytes = vec![0u8; len];
+        if !read_full(&*file, 0, &mut bytes).ok()? || len < BACKUP_FIXED + 4 {
+            return None;
+        }
+        let (body, crc) = bytes.split_at(len - 4);
+        let whole = body[..4] == BACKUP_MAGIC && le_u32(crc, 0) == crc32c(body);
+        whole.then(|| Lsn(le_u64(body, 4)))
     }
 
     fn lock(&self) -> MutexGuard<'_, Durable> {
@@ -474,7 +501,7 @@ impl Back for MemBack {
 
     /// One file, `back`: the magic `ZRVM`, the position, the journal mark
     /// in its 16 bytes (the epoch and the number of the record), the anchor
-    /// (a byte that says whether there is one, then its three fields), the
+    /// (its three fields, zeros where there is none), the
     /// number of entries, each entry as the lengths of its key and value
     /// and then both, and the CRC-32C of all of it.
     fn backup(&self, to: &dyn Dir, anchor: Option<LogAnchor>) -> Result<BackupInfo, BackError> {
@@ -507,7 +534,16 @@ impl Back for MemBack {
             };
             (bytes, info)
         };
+        let failing = self.disk.lock().failing_backup.take();
         let mut file = to.create(BACKUP_NAME)?;
+        if let Some(written) = failing {
+            file.write_at(0, &bytes[..written.min(bytes.len())])?;
+            return Err(StoreError::Io(std::io::Error::other(
+                "a write of a backup of the back kept in memory was made to fail part of the way \
+                 through",
+            ))
+            .into());
+        }
         file.write_at(0, &bytes)?;
         file.sync()?;
         to.sync()?;
