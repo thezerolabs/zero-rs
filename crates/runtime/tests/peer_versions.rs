@@ -9,13 +9,15 @@
 //! each other's acknowledgements.
 
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use zero_rs_runtime::{
-    Call, DirStorage, GroupConfig, LinkConfig, Outcome, PeerLinks, ReplicaConfig, Runtime, TcpLinks,
+    Call, DirStorage, GroupConfig, Inbound, LinkConfig, LinkRefusal, Outcome, PeerLinks, Refusal,
+    ReplicaConfig, Runtime, TcpLinks,
 };
-use zr_cluster::Versions;
+use zr_cluster::{Body, Message, Versions};
 use zr_core::{IdemKey, RefusalCode};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
@@ -217,5 +219,118 @@ fn replicas_whose_versions_overlap_commit_with_each_pair_at_the_highest_version_
         let stats = tcp.stats();
         assert_eq!(stats.versions_refused, 0, "{stats:?}");
         assert!(stats.sent > 0 && stats.received > 0, "{stats:?}");
+    }
+}
+
+/// Where a node's links hand what arrives, with the version of the link
+/// each message came over.
+#[derive(Default)]
+struct Collect(Mutex<Vec<(u16, Bytes)>>);
+
+impl Collect {
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+impl Inbound for Collect {
+    fn deliver(&self, version: u16, message: Bytes) {
+        self.0.lock().unwrap().push((version, message));
+    }
+}
+
+/// A message of the cluster from replica `from`, which `view` tells apart
+/// from the others, at the first version.
+fn message(from: u16, view: u64) -> Bytes {
+    let mut out = Vec::new();
+    Message::new(CLUSTER, 0, from, view, Body::StartViewChange).encode(&mut out);
+    Bytes::from(out)
+}
+
+/// Plain links for the two nodes of a group of two on the loopback
+/// interface, node 0 speaking the versions `a` and node 1 `b`, started,
+/// and what each hands on.
+fn pair(a: Versions, b: Versions) -> (TcpLinks, Arc<Collect>, TcpLinks, Arc<Collect>) {
+    let listeners: Vec<TcpListener> = (0..2)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    let mut listeners = listeners.into_iter();
+    let links = |me: u16, versions: Versions, listener: TcpListener| {
+        let cfg = LinkConfig {
+            versions,
+            cluster_id: CLUSTER,
+            ..LinkConfig::default()
+        };
+        TcpLinks::new(me, listener, peers.clone(), cfg).unwrap()
+    };
+    let la = links(0, a, listeners.next().unwrap());
+    let lb = links(1, b, listeners.next().unwrap());
+    let (ca, cb) = (Arc::new(Collect::default()), Arc::new(Collect::default()));
+    la.start(ca.clone()).unwrap();
+    lb.start(cb.clone()).unwrap();
+    (la, ca, lb, cb)
+}
+
+/// The refusal of `links` by `peer` at the end that `dialled` says, if
+/// the links recorded one.
+fn refusal(links: &TcpLinks, peer: u16, dialled: bool) -> Option<Refusal> {
+    links
+        .refusals()
+        .into_iter()
+        .find(|r| r.peer == Some(peer) && r.dialled == dialled)
+}
+
+#[test]
+fn two_nodes_that_share_no_version_refuse_the_link_at_both_ends_and_say_why() {
+    // Node 1 speaks only a version that node 0 does not know.
+    let (la, ca, lb, cb) = pair(versions(1, 1), versions(2, 2));
+    // Each sends to the other until both ends of both links have refused.
+    let deadline = Instant::now() + PATIENCE;
+    let mut view = 0;
+    while [(&la, 1), (&lb, 0)]
+        .iter()
+        .any(|&(links, peer)| (0..2).any(|end| refusal(links, peer, end == 0).is_none()))
+    {
+        assert!(Instant::now() < deadline, "the links were not refused");
+        view += 1;
+        la.send(1, 1, message(0, view));
+        lb.send(0, 2, message(1, view));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    la.stop();
+    lb.stop();
+    // Nothing went over: no connection was set up.
+    assert_eq!((ca.count(), cb.count()), (0, 0));
+    let (a, b) = (la.stats(), lb.stats());
+    assert_eq!((a.connects, b.connects), (0, 0), "{a:?} {b:?}");
+    assert!(a.failed > 0 && a.refused > 0, "{a:?}");
+    assert!(b.failed > 0 && b.refused > 0, "{b:?}");
+
+    // Each end names why, with both ranges: the dialler from the hello the
+    // other answered with, the acceptor from the one it was sent.
+    let ours = versions(1, 1);
+    let theirs = versions(2, 2);
+    for (links, peer, ours, theirs) in [(&la, 1, ours, theirs), (&lb, 0, theirs, ours)] {
+        for dialled in [true, false] {
+            let r = refusal(links, peer, dialled).unwrap();
+            assert_eq!(
+                r.why,
+                LinkRefusal::NoSharedVersion { ours, theirs },
+                "{r:?}"
+            );
+            assert!(r.times >= 1, "{r:?}");
+            let text = r.why.to_string();
+            assert!(text.contains("no version"), "{text}");
+        }
+    }
+    // Every refusal is counted, and a refusal that comes again is counted
+    // on its entry rather than taking another: each node keeps two, one
+    // for each end of its link.
+    for links in [&la, &lb] {
+        let refusals = links.refusals();
+        assert_eq!(refusals.len(), 2, "{refusals:?}");
+        let times: u64 = refusals.iter().map(|r| r.times).sum();
+        assert_eq!(links.stats().versions_refused, times, "{refusals:?}");
     }
 }
