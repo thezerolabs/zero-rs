@@ -3746,6 +3746,34 @@ mod tests {
         assert!(found.batches.iter().all(|b| b.intact));
     }
 
+    #[test]
+    fn a_read_inside_a_run_of_batches_that_lost_their_headers_never_says_no_batch_starts_there() {
+        let disk = formatted(40);
+        let (mut store, _, _) = boot_n(&disk, 16);
+        append(&mut store, 4, b"run");
+        assert_eq!(place(&store, 2), (1, 5, 1));
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        drop(store);
+        // The frames of 2 and 3 and every mark between them, the copies of
+        // their headers included: the start holds 2 and 3 as one batch
+        // without a header, and cannot tell where 3 starts.
+        for unit in 5..=9 {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, _) = boot_n(&disk, 16);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, false, false), (4, true, true)]
+        );
+        // A batch may start there: the store must not say none does, nor
+        // fail as if the disk had.
+        let read = store.run(DiskOp::Read { first: 3 });
+        assert!(
+            matches!(read, DiskDone::Read(Some(_))),
+            "the store said no batch starts where it cannot tell: {read:?}"
+        );
+    }
+
     }
 
     #[test]
