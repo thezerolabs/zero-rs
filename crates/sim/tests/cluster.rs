@@ -1963,6 +1963,7 @@ fn a_replica_that_starts_on_a_full_disk_says_it_left_its_last_batch_uncopied() {
         .rfind(|line| line.contains(&start))
         .unwrap_or_else(|| panic!("replica {b} did not start:\n{tail}"));
     assert!(line.contains(", 1 uncopied,"), "{line}");
+    assert_eq!(world.report().uncopied_at_start, 1, "{tail}");
 }
 
 /// A group of three on segments, on disks that tear every write a crash

@@ -396,6 +396,13 @@ pub struct ClusterReport {
     pub faulty_at_start: u64,
     /// Appends that never completed, dropped at a start.
     pub dropped_at_start: u64,
+    /// Starts that found no room on the disk to copy the file of the last
+    /// batch, and left it as it was.
+    pub uncopied_at_start: u64,
+    /// Files of batches found empty at a start, and removed: emptied by a
+    /// cut whose removal of them a crash undid, or made by an append whose
+    /// first write never reached the disk.
+    pub emptied_at_start: u64,
     /// Superblocks not trusted at a start.
     pub untrusted: u64,
     /// Starts at which a replica did not trust the log beside its
@@ -1292,6 +1299,8 @@ impl ClusterWorld {
                 }
                 self.report.faulty_at_start += stats.faulty;
                 self.report.dropped_at_start += stats.dropped;
+                self.report.uncopied_at_start += stats.uncopied;
+                self.report.emptied_at_start += stats.empty;
                 self.report.untrusted += stats.untrusted;
                 self.report.leftovers += stats.leftovers;
                 let cfg = self.cfg.replica(i as u16);
@@ -1334,9 +1343,12 @@ impl ClusterWorld {
                         }
                         self.note(|| {
                             format!(
-                                "replica {i}: started with {found} batches, {} faulty, {} dropped, superblock {}",
+                                "replica {i}: started with {found} batches, {} faulty, {} dropped, {} emptied, \
+                                 {} uncopied, superblock {}",
                                 stats.faulty,
                                 stats.dropped,
+                                stats.empty,
+                                stats.uncopied,
                                 if stats.untrusted > 0 { "not trusted" } else { "trusted" }
                             )
                         });
