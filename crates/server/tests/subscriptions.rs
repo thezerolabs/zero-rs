@@ -541,14 +541,34 @@ fn a_request_id_used_twice_does_not_lose_a_slot_or_plant_a_subscription() {
         .start()
         .unwrap();
     let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
+    // Once its subscription has ended an id names nothing: a query under it
+    // reaches the engine and is answered, and takes no slot for good.
+    fn free(wired: &mut Wired, id: RequestId) {
+        let replies = wired.ask(&Message::query(id, "balance", "alice", ""));
+        assert!(
+            matches!(
+                replies[..],
+                [Outbound {
+                    request,
+                    reply: Reply::Answer { .. },
+                }] if request == id
+            ),
+            "{id}: {replies:?}"
+        );
+        assert_eq!(wired.carrier_counts(), counts(0, 0));
+        assert_eq!(wired.gateway_counts(), counts(0, 0));
+    }
 
     // The same id is subscribed twice before either is answered. The second
-    // is refused at once and counted nowhere.
+    // is refused at once and takes no slot. The refusal is under the id, so
+    // it ends the subscription the first is making, everywhere.
     wired.send(&Message::subscribe(1, "t"));
     wired.send(&Message::subscribe(1, "t"));
-    assert_eq!(wired.carrier_counts(), counts(1, 1));
-    assert_eq!(wired.gateway_counts(), counts(1, 1));
+    assert_eq!(wired.carrier_counts(), counts(1, 0));
+    assert_eq!(wired.gateway_counts(), counts(1, 0));
     assert!(refused_with(&wired.read(), 1, RefusalCode::BadMessage));
+    // The first is answered all the same, which frees its slot and plants
+    // nothing.
     wired.settle();
     assert!(matches!(
         wired.read()[..],
@@ -557,41 +577,70 @@ fn a_request_id_used_twice_does_not_lose_a_slot_or_plant_a_subscription() {
             reply: Reply::Subscribed { .. }
         }]
     ));
-    assert_eq!(wired.carrier_counts(), counts(0, 1));
-    assert_eq!(wired.gateway_counts(), counts(0, 1));
-    assert_eq!(wired.engine_subscriptions(), 1);
+    assert_eq!(wired.carrier_counts(), counts(0, 0));
+    assert_eq!(wired.gateway_counts(), counts(0, 0));
+    wired.engines_come_to_hold(0);
+    free(&mut wired, 1);
 
-    // A query borrows the id of the open subscription, twice. Neither
-    // reaches the engine, and the subscription stays counted everywhere.
-    for _ in 0..2 {
-        let replies = wired.ask(&Message::query(1, "balance", "alice", ""));
-        assert!(refused_with(&replies, 1, RefusalCode::BadMessage));
+    // A query, a command, a signal, and a blob to store and one to load,
+    // each under the id of an open subscription of its own: each is refused,
+    // reaches no engine, and ends the subscription everywhere, the engine
+    // told. The id is free afterwards.
+    let mut id = 1;
+    for kind in 0..5 {
+        id += 1;
+        let replies = wired.ask(&Message::subscribe(id, "t"));
+        assert!(matches!(
+            replies[..],
+            [Outbound {
+                reply: Reply::Subscribed { .. },
+                ..
+            }]
+        ));
         assert_eq!(wired.carrier_counts(), counts(0, 1));
         assert_eq!(wired.gateway_counts(), counts(0, 1));
+        wired.engines_come_to_hold(1);
+        match kind {
+            0 => wired.send(&Message::query(id, "balance", "alice", "")),
+            1 => wired.send(&Message::command(id, "deposit", "alice", "5")),
+            2 => wired.send(&Message::signal(id, "typing", "t", "")),
+            3 => {
+                let mut store = Vec::new();
+                frame::put_store_blob(&mut store, id, b"", b"blob", usize::MAX).unwrap();
+                wired.write(&store);
+            }
+            _ => {
+                let mut load = Vec::new();
+                let blob = BlobRef {
+                    hash: [7; 32],
+                    len: 4,
+                };
+                frame::put_load_blob(&mut load, id, b"", &blob).unwrap();
+                wired.write(&load);
+            }
+        }
+        wired.settle();
+        assert!(
+            refused_with(&wired.read(), id, RefusalCode::BadMessage),
+            "{kind}"
+        );
+        assert_eq!(wired.carrier_counts(), counts(0, 0), "{kind}");
+        assert_eq!(wired.gateway_counts(), counts(0, 0), "{kind}");
+        wired.engines_come_to_hold(0);
+        free(&mut wired, id);
     }
-    // So do a command, a signal, and a blob to store and one to load.
-    let replies = wired.ask(&Message::command(1, "deposit", "alice", "5"));
-    assert!(refused_with(&replies, 1, RefusalCode::BadMessage));
-    let replies = wired.ask(&Message::signal(1, "typing", "t", ""));
-    assert!(refused_with(&replies, 1, RefusalCode::BadMessage));
-    let mut store = Vec::new();
-    frame::put_store_blob(&mut store, 1, b"", b"blob", usize::MAX).unwrap();
-    wired.write(&store);
-    assert!(refused_with(&wired.read(), 1, RefusalCode::BadMessage));
-    let mut load = Vec::new();
-    let blob = BlobRef {
-        hash: [7; 32],
-        len: 4,
-    };
-    frame::put_load_blob(&mut load, 1, b"", &blob).unwrap();
-    wired.write(&load);
-    assert!(refused_with(&wired.read(), 1, RefusalCode::BadMessage));
-    assert_eq!(wired.carrier_counts(), counts(0, 1));
-    assert_eq!(wired.gateway_counts(), counts(0, 1));
-    assert_eq!(wired.engine_subscriptions(), 1);
 
-    // The subscription still works, and its unsubscribe is the one message
-    // that may carry its id.
+    // A subscription works, and its unsubscribe is the one message that may
+    // carry its id.
+    id += 1;
+    let replies = wired.ask(&Message::subscribe(id, "t"));
+    assert!(matches!(
+        replies[..],
+        [Outbound {
+            reply: Reply::Subscribed { .. },
+            ..
+        }]
+    ));
     let handle = runtime.handle();
     assert!(matches!(
         handle.command("t", Command::Deposit(3)).wait(),
@@ -602,16 +651,16 @@ fn a_request_id_used_twice_does_not_lose_a_slot_or_plant_a_subscription() {
     assert!(matches!(
         wired.read()[..],
         [Outbound {
-            request: 1,
-            reply: Reply::Push { .. }
+            reply: Reply::Push { .. },
+            ..
         }]
     ));
-    let replies = wired.ask(&Message::unsubscribe(1, "t"));
+    let replies = wired.ask(&Message::unsubscribe(id, "t"));
     assert!(matches!(
         replies[..],
         [Outbound {
-            request: 1,
-            reply: Reply::Unsubscribed
+            reply: Reply::Unsubscribed,
+            ..
         }]
     ));
     assert_eq!(wired.carrier_counts(), counts(0, 0));
@@ -619,16 +668,7 @@ fn a_request_id_used_twice_does_not_lose_a_slot_or_plant_a_subscription() {
     assert_eq!(wired.engine_subscriptions(), 0);
 
     // Once the subscription is over its id is free again.
-    let replies = wired.ask(&Message::query(1, "balance", "alice", ""));
-    assert!(matches!(
-        replies[..],
-        [Outbound {
-            request: 1,
-            reply: Reply::Answer { .. }
-        }]
-    ));
-    assert_eq!(wired.carrier_counts(), counts(0, 0));
-    assert_eq!(wired.gateway_counts(), counts(0, 0));
+    free(&mut wired, id);
     runtime.shutdown();
 }
 
