@@ -39,6 +39,18 @@ pub enum EngineError {
     /// cannot be trusted: a state that holds half of a record, for one.
     /// Nothing more is applied to it, saved of it or copied from it.
     Poisoned,
+    /// The log takes fewer bytes in one append than the engine needs, so a
+    /// record it must be able to write could never be written. Trying again
+    /// does not help: the log has to be opened with a larger limit.
+    LogTooSmall {
+        /// The most bytes the log takes in one append, with each record's
+        /// frame of four bytes.
+        takes: usize,
+        /// The bytes the engine needs it to take.
+        needs: usize,
+        /// The record that needs them.
+        record: &'static str,
+    },
 }
 
 impl fmt::Display for EngineError {
@@ -56,6 +68,15 @@ impl fmt::Display for EngineError {
             EngineError::Store(e) => write!(f, "{e}"),
             EngineError::Sink(why) => write!(f, "sink failed: {why}"),
             EngineError::Poisoned => f.write_str(POISONED),
+            EngineError::LogTooSmall {
+                takes,
+                needs,
+                record,
+            } => write!(
+                f,
+                "the log takes at most {takes} bytes in one append, and {record} takes {needs} \
+                 with its frame"
+            ),
         }
     }
 }
