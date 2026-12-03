@@ -70,12 +70,10 @@ impl TwoPoints {
     }
 }
 
-fn read_to(
-    p: &Points,
-    from: Lsn,
-    max: usize,
-    visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
-) -> Result<Lsn, LogError> {
+/// What a replay or a read calls with each record.
+type Visit<'a> = dyn FnMut(Lsn, &[u8]) -> Result<(), LogError> + 'a;
+
+fn read_to(p: &Points, from: Lsn, max: usize, visit: &mut Visit<'_>) -> Result<Lsn, LogError> {
     let upto = p.durable.min(p.records.len() as u64);
     let mut at = from.0.max(1);
     let mut seen = 0;
@@ -672,7 +670,10 @@ impl Alone {
     }
 }
 
-fn replayed(log: &mut dyn Log, from: Lsn) -> (Result<(), LogError>, Vec<(Lsn, Vec<u8>)>) {
+/// What a replay returned, and the records it gave.
+type Replayed = (Result<(), LogError>, Vec<(Lsn, Vec<u8>)>);
+
+fn replayed(log: &mut dyn Log, from: Lsn) -> Replayed {
     let mut seen = Vec::new();
     let result = log.replay(from, &mut |lsn, payload| {
         seen.push((lsn, payload.to_vec()));
