@@ -24,6 +24,10 @@ const MAGIC: &[u8; 8] = b"ZRSNAP\0\x03";
 /// The first bytes of a snapshot of version 2.
 const MAGIC_V2: &[u8; 8] = b"ZRSNAP\0\x02";
 
+/// The bytes in front of the application's snapshot: the first bytes, the
+/// partition, the position, the time and the length of what follows.
+const HEADER: usize = 8 + 4 + 8 + 8 + 8;
+
 /// What a snapshot of version 3 holds for a command that answers any
 /// caller, remembered from a record written before scopes.
 const LEGACY: u8 = 0;
@@ -258,19 +262,24 @@ impl<A: App> Core<A> {
         if self.poisoned {
             return false;
         }
-        let scoped = self.idem.scoped() > 0;
-        out.extend_from_slice(if scoped { MAGIC } else { MAGIC_V2 });
-        out.extend_from_slice(&self.partition.to_le_bytes());
-        out.extend_from_slice(&self.applied.0.to_le_bytes());
-        out.extend_from_slice(&self.at.0.to_le_bytes());
-        let len_at = out.len();
-        out.extend_from_slice(&[0u8; 8]);
+        // The application writes its snapshot into the empty buffer, and
+        // the header goes in front of it after: whatever the application
+        // does to the buffer it is handed, it reaches no byte of the header.
         if !self.app.snapshot(&self.state, out) {
             out.clear();
             return false;
         }
-        let len = (out.len() - len_at - 8) as u64;
-        out[len_at..len_at + 8].copy_from_slice(&len.to_le_bytes());
+        let scoped = self.idem.scoped() > 0;
+        let mut header = [0u8; HEADER];
+        header[..8].copy_from_slice(if scoped { MAGIC } else { MAGIC_V2 });
+        header[8..12].copy_from_slice(&self.partition.to_le_bytes());
+        header[12..20].copy_from_slice(&self.applied.0.to_le_bytes());
+        header[20..28].copy_from_slice(&self.at.0.to_le_bytes());
+        header[28..].copy_from_slice(&(out.len() as u64).to_le_bytes());
+        let len = out.len();
+        out.extend_from_slice(&header);
+        out.copy_within(..len, HEADER);
+        out[..HEADER].copy_from_slice(&header);
 
         put_var(out, self.idem.len() as u64);
         for (key, entry) in self.idem.entries() {
@@ -319,7 +328,7 @@ impl<A: App> Core<A> {
         bytes: &[u8],
     ) -> Result<Core<A>, EngineError> {
         let bad = |why: &str| EngineError::Snapshot(why.to_string());
-        if bytes.len() < MAGIC.len() + 4 + 8 + 8 + 8 + 4 {
+        if bytes.len() < HEADER + 4 {
             return Err(bad("too short"));
         }
         let (body, crc) = bytes.split_at(bytes.len() - 4);
@@ -343,7 +352,7 @@ impl<A: App> Core<A> {
                 "taken at the last position there is, which no record takes",
             ));
         }
-        let truncated = || bad("ends early");
+        let truncated = || bad(ENDS_EARLY);
         let at = cur.u64().ok_or_else(truncated)?;
         let app_len = cur.u64().ok_or_else(truncated)?;
         let app_bytes = usize::try_from(app_len)
@@ -355,29 +364,29 @@ impl<A: App> Core<A> {
         })?;
 
         let mut idem = IdemTable::new(idem_entries, idem_bytes);
-        for _ in 0..cur.var().ok_or_else(truncated)? {
+        for _ in 0..cur.var().map_err(bad)? {
             let key = cur.u128().ok_or_else(truncated)?;
             // Version 2 knew no scopes: what it remembers answers any caller.
             let scope = if scoped {
                 match cur.take(1).ok_or_else(truncated)? {
                     [LEGACY] => None,
-                    [SCOPED] => Some(cur.bytes().ok_or_else(truncated)?),
+                    [SCOPED] => Some(cur.bytes().map_err(bad)?),
                     _ => return Err(bad("remembers a command of an unknown kind")),
                 }
             } else {
                 None
             };
-            let routing = cur.bytes().ok_or_else(truncated)?;
+            let routing = cur.bytes().map_err(bad)?;
             let recorded = cur.u64().ok_or_else(truncated)?;
-            let reply = cur.bytes().ok_or_else(truncated)?;
+            let reply = cur.bytes().map_err(bad)?;
             idem.insert(IdemKey(key), routing, scope, Lsn(recorded), reply);
         }
         let mut timers = Timers::default();
-        for _ in 0..cur.var().ok_or_else(truncated)? {
+        for _ in 0..cur.var().map_err(bad)? {
             let id = cur.u64().ok_or_else(truncated)?;
             let due = cur.u64().ok_or_else(truncated)?;
-            let key = cur.bytes().ok_or_else(truncated)?.to_vec();
-            let payload = cur.bytes().ok_or_else(truncated)?.to_vec();
+            let key = cur.bytes().map_err(bad)?.to_vec();
+            let payload = cur.bytes().map_err(bad)?.to_vec();
             timers.set(Timer {
                 id,
                 due: Timestamp(due),
@@ -451,14 +460,35 @@ impl<'a> Cur<'a> {
         Some(u128::from_le_bytes(self.take(16)?.try_into().ok()?))
     }
 
-    fn var(&mut self) -> Option<u64> {
-        let (v, used) = get_var(self.0)?;
-        self.0 = &self.0[used..];
-        Some(v)
+    /// A count or a length, or why there is none there: the bytes end
+    /// first, or it is in a longer form than its shortest, or it is past 64
+    /// bits. They are told apart as a record's lengths are.
+    fn var(&mut self) -> Result<u64, &'static str> {
+        match get_var(self.0) {
+            Some((v, used)) => {
+                self.0 = &self.0[used..];
+                Ok(v)
+            }
+            None => Err(var_refused(self.0)),
+        }
     }
 
-    fn bytes(&mut self) -> Option<&'a [u8]> {
-        let len = usize::try_from(self.var()?).ok()?;
-        self.take(len)
+    fn bytes(&mut self) -> Result<&'a [u8], &'static str> {
+        let len = usize::try_from(self.var()?).map_err(|_| ENDS_EARLY)?;
+        self.take(len).ok_or(ENDS_EARLY)
+    }
+}
+
+/// Why a snapshot is refused when it ends before what it says it holds.
+const ENDS_EARLY: &str = "ends early";
+
+/// Why [`get_var`] refused the front of `input`.
+fn var_refused(input: &[u8]) -> &'static str {
+    match input.iter().take(10).position(|b| b & 0x80 == 0) {
+        None if input.len() < 10 => ENDS_EARLY,
+        // A last byte of zero after the first.
+        Some(i) if i < 9 || input[9] == 0 => "holds a count or a length not in its shortest form",
+        // A tenth byte above one, or ten bytes that each say more follows.
+        _ => "holds a count or a length past 64 bits",
     }
 }

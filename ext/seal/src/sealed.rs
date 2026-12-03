@@ -21,9 +21,14 @@ use crate::nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};
 /// | [`encode_reply`](App::encode_reply) | [`Kind::Reply`] | [`decode_reply`](App::decode_reply) |
 /// | [`snapshot`](App::snapshot) | [`Kind::Snapshot`] | [`restore`](App::restore) |
 ///
-/// The sealed form is laid out in the [`envelope`] module. Sealing happens
-/// where the bytes lie, in the buffer the engine passed, so it costs no
-/// allocation; opening allocates once, for the plaintext.
+/// The sealed form is laid out in the [`envelope`] module. `A` writes each
+/// item into an empty buffer, whatever buffer `Sealed` is handed, so that
+/// it reaches no byte outside its own item. The engine hands every buffer
+/// empty: `A` writes into that buffer itself, the header is put in front of
+/// the plaintext and sealing happens where the bytes lie, so it costs no
+/// allocation once the buffer has the room. Handed a buffer that holds
+/// bytes already, `A` writes into a buffer of its own, which is then sealed
+/// onto the end. Opening allocates once, for the plaintext.
 ///
 /// Every other method of the trait goes straight to `A`. In particular,
 /// what crosses the network is not sealed: commands and queries arrive as
@@ -67,9 +72,9 @@ use crate::nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};
 /// returns `false` in those cases, as if `A` had no snapshots, and leaves
 /// the buffer as it found it.
 ///
-/// All three panic if `A` does not append to the buffer it is given but
-/// clears, shortens or overwrites it. The engine itself relies on encoders
-/// appending.
+/// None of the three panics for what `A` does to the buffer it is handed:
+/// an encoder of `A` that clears, shortens or overwrites it changes only its
+/// own item, as it would in a bare `A`.
 ///
 /// Opening never panics. Bytes that are damaged, cut short, sealed with a
 /// key that is not in the ring or sealed as another kind give a
@@ -155,21 +160,39 @@ impl<A: App, N: NonceSource> Sealed<A, N> {
         envelope::open(&self.keys, kind, sealed)
     }
 
-    /// Runs `encode`, which appends a plaintext to `out` and says whether
-    /// it wrote one, and seals what it appended. Returns what `encode`
-    /// returned; when that is `false`, or on an error from the cipher, `out`
-    /// is as it was.
+    /// Runs `encode`, which writes a plaintext into the empty buffer it is
+    /// handed and says whether it wrote one, and appends to `out` what it
+    /// wrote, sealed. Returns what `encode` returned; when that is `false`,
+    /// or on an error from the cipher, `out` is as it was.
+    ///
+    /// `encode` is handed an empty buffer always, so that whatever it does
+    /// to it, it reaches no byte of `out` that was there before, nor the
+    /// header. When `out` is empty, as the engine hands every buffer, that
+    /// buffer is `out` itself: the header is put in front of the plaintext
+    /// and the plaintext sealed where it lies. Otherwise it is a buffer of
+    /// its own, whose plaintext is then sealed onto the end of `out`.
     fn sealing(
         &self,
         kind: Kind,
         out: &mut Vec<u8>,
         encode: impl FnOnce(&mut Vec<u8>) -> bool,
     ) -> Result<bool, SealError> {
+        if out.is_empty() {
+            let draft = envelope::begin_in_front(&self.keys, &self.nonces, kind)?;
+            if !encode(out) {
+                out.clear();
+                return Ok(false);
+            }
+            envelope::finish_in_front(draft, out)?;
+            return Ok(true);
+        }
         let draft = envelope::begin(&self.keys, &self.nonces, kind, out)?;
-        if !encode(out) {
+        let mut plain = Vec::new();
+        if !encode(&mut plain) {
             envelope::abandon(draft, out);
             return Ok(false);
         }
+        out.extend_from_slice(&plain);
         envelope::finish(draft, out)?;
         Ok(true)
     }
@@ -268,11 +291,10 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
     }
 
     fn snapshot(&self, state: &Self::State, out: &mut Vec<u8>) -> bool {
-        match self.sealing(Kind::Snapshot, out, |out| self.inner.snapshot(state, out)) {
-            Ok(written) => written,
-            Err(error @ SealError::NotAppended) => cannot_seal("a snapshot", error),
-            Err(SealError::NoNonce | SealError::TooLong) => false,
-        }
+        // The plaintext is written into a buffer that holds nothing else,
+        // so sealing fails only for want of a nonce or for its length.
+        self.sealing(Kind::Snapshot, out, |out| self.inner.snapshot(state, out))
+            .unwrap_or(false)
     }
 
     fn restore(&self, partition: PartitionId, bytes: &[u8]) -> Result<Self::State, CodecError> {

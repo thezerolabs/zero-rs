@@ -149,13 +149,12 @@ pub(crate) struct Draft<'k> {
     header: [u8; HEADER_LEN],
 }
 
-/// Appends the header of a new sealed item to `out`. The caller appends the
-/// plaintext and calls [`finish`].
-pub(crate) fn begin<'k, N: NonceSource + ?Sized>(
+/// A new sealed item whose header is to start at `start` in the buffer.
+fn draft<'k, N: NonceSource + ?Sized>(
     keys: &'k KeyRing,
     nonces: &N,
     kind: Kind,
-    out: &mut Vec<u8>,
+    start: usize,
 ) -> Result<Draft<'k>, SealError> {
     let nonce = nonces.next_nonce().ok_or(SealError::NoNonce)?;
     let (id, key) = keys.current_key();
@@ -163,8 +162,6 @@ pub(crate) fn begin<'k, N: NonceSource + ?Sized>(
     header[0] = VERSION;
     header[1..5].copy_from_slice(&id.to_be_bytes());
     header[5..].copy_from_slice(&nonce);
-    let start = out.len();
-    out.extend_from_slice(&header);
     Ok(Draft {
         key,
         id,
@@ -173,6 +170,44 @@ pub(crate) fn begin<'k, N: NonceSource + ?Sized>(
         start,
         header,
     })
+}
+
+/// Appends the header of a new sealed item to `out`. The caller appends the
+/// plaintext and calls [`finish`].
+pub(crate) fn begin<'k, N: NonceSource + ?Sized>(
+    keys: &'k KeyRing,
+    nonces: &N,
+    kind: Kind,
+    out: &mut Vec<u8>,
+) -> Result<Draft<'k>, SealError> {
+    let draft = draft(keys, nonces, kind, out.len())?;
+    out.extend_from_slice(&draft.header);
+    Ok(draft)
+}
+
+/// Starts a new sealed item that is to take up a buffer by itself, and
+/// writes nothing yet. The caller writes the plaintext into an empty buffer
+/// and calls [`finish_in_front`], which puts the header in front of it.
+pub(crate) fn begin_in_front<'k, N: NonceSource + ?Sized>(
+    keys: &'k KeyRing,
+    nonces: &N,
+    kind: Kind,
+) -> Result<Draft<'k>, SealError> {
+    draft(keys, nonces, kind, 0)
+}
+
+/// Puts the draft's header in front of everything in `out`, which is the
+/// plaintext, then seals the plaintext where it lies and appends the tag.
+/// On an error from the cipher `out` is emptied, so no plaintext is left in
+/// it.
+pub(crate) fn finish_in_front(draft: Draft<'_>, out: &mut Vec<u8>) -> Result<(), SealError> {
+    debug_assert_eq!(draft.start, 0);
+    let len = out.len();
+    out.reserve(HEADER_LEN + TAG_LEN);
+    out.extend_from_slice(&draft.header);
+    out.copy_within(..len, HEADER_LEN);
+    out[..HEADER_LEN].copy_from_slice(&draft.header);
+    finish(draft, out)
 }
 
 /// Seals everything in `out` after the draft's header, where it lies, and

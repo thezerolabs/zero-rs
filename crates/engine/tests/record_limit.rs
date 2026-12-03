@@ -5,13 +5,13 @@
 //! length short. The test of it holds about 512 MiB at once, the fact and the
 //! record it would go in.
 //!
-//! One whose fact the application encoded by taking away bytes the record
-//! held before the fact is refused `Internal`, whether the encoder leaves the
-//! record shorter than it found it or writes more in their place. A timer
-//! that leads to such a record, or to one too large, is recorded as fired
-//! with nothing else, under its key unless the key alone is too large. When
-//! that record does not fit beside what the batch being built holds, the
-//! timer keeps its key and fires on a later tick.
+//! Each fact is encoded into a buffer of its own, emptied first, so an
+//! encoder that cuts or clears the buffer it is handed takes away nothing of
+//! the record: its record is stored whole, and the log reads to its end. A
+//! timer that leads to a record too large is recorded as fired with nothing
+//! else, under its key unless the key alone is too large. When that record
+//! does not fit beside what the batch being built holds, the timer keeps its
+//! key and fires on a later tick.
 
 use std::sync::Arc;
 
@@ -26,10 +26,10 @@ use zr_testkit::ledger::{Balance, Command, Ledger};
 use zero_rs_engine::{Caller, Engine, EngineConfig, Outcome};
 
 /// A command whose fact [`Cutter`] encodes by cutting six bytes off the
-/// record it is written into, so that the record ends before the fact began.
+/// buffer it is handed, as many as there are, before it writes the fact.
 const CUT: u64 = 1_000_001;
-/// A command whose fact [`Cutter`] encodes by clearing the record and writing
-/// more bytes than it held.
+/// A command whose fact [`Cutter`] encodes by clearing the buffer it is
+/// handed before it writes the fact.
 const CLEARED: u64 = 1_000_002;
 /// A command that [`Cutter`] records as two facts, a good one and then one
 /// encoded as [`CUT`]'s is.
@@ -39,7 +39,7 @@ const SECOND_CUT: u64 = 1_000_003;
 /// due at 200, to a deposit of 4.
 const ARM: u64 = 1_000_004;
 /// A command whose fact [`Cutter`] applies by setting two timers under
-/// [`LONG_KEY`], due at 100 and 200, each leading to [`CUT`].
+/// [`LONG_KEY`], due at 100 and 200, each leading to [`BIG`].
 const LONG: u64 = 1_000_005;
 /// A command whose fact [`Cutter`] applies by setting two timers whose
 /// records are too large for a log that takes [`SMALL`] bytes at once: the
@@ -63,8 +63,8 @@ const HUGE_KEY: [u8; 2000] = [b'k'; 2000];
 const WIDE: [u8; 400] = [b'c'; 400];
 
 /// An application that adds up what it is sent, sets timers for some
-/// commands, and encodes some facts as an encoder must not: by taking away
-/// bytes that were in `out` before it.
+/// commands, and encodes some facts by cutting or clearing the buffer it is
+/// handed first.
 struct Cutter;
 
 impl App for Cutter {
@@ -101,7 +101,7 @@ impl App for Cutter {
         // to in `on_timer`.
         let timers: &[(u64, u64, &[u8], u8)] = match *fact {
             ARM => &[(1, 100, b"t", 1), (2, 200, b"t", 2)],
-            LONG => &[(3, 100, &LONG_KEY, 1), (4, 200, &LONG_KEY, 1)],
+            LONG => &[(3, 100, &LONG_KEY, 3), (4, 200, &LONG_KEY, 3)],
             HUGE => &[(5, 100, b"t", 3), (6, 200, &HUGE_KEY, 2)],
             _ => {
                 *state += fact;
@@ -132,11 +132,14 @@ impl App for Cutter {
 
     fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
         match *fact {
-            CUT => out.truncate(out.len() - 6),
+            CUT => {
+                out.truncate(out.len().saturating_sub(6));
+                out.extend_from_slice(&fact.to_le_bytes());
+            }
             BIG => out.resize(out.len() + 2000, 0),
             CLEARED => {
                 out.clear();
-                out.extend_from_slice(&[0xAB; 64]);
+                out.extend_from_slice(&fact.to_le_bytes());
             }
             _ => out.extend_from_slice(&fact.to_le_bytes()),
         }
@@ -195,82 +198,77 @@ fn accepted(lsn: u64, reply: u64) -> Outcome<Cutter> {
     }
 }
 
-/// Takes the outcome the engine gives at once for `token`, and checks that
-/// it is a refusal `Internal`.
-fn refused_internal(e: &mut Cut, token: u64) {
-    let (to, outcome) = e.next_outcome().expect("the command is answered at once");
-    assert_eq!(to, token);
-    let refusal = outcome.refusal().expect("the command is refused");
-    assert_eq!(refusal.code, RefusalCode::Internal, "{refusal:?}");
-}
-
-/// Sends `bad` after a good command and checks that it is refused `Internal`
-/// with nothing of it stored or applied, that its idempotency key is not used
-/// up, that a good command after it commits, and that the log then reads to
-/// its end.
-fn refused_with_nothing_stored(bad: u64) {
+/// Sends `cutting` after a good command and checks that it is accepted,
+/// that its record holds its key and each of its facts as eight bytes, that
+/// a good command after it commits, and that the log then reads to its end.
+fn stored_whole(cutting: u64) {
     let log = MemLog::new();
     let mut e = open(&log);
     e.command(1, &Caller::key(b"a"), Some(IdemKey(1)), 3);
     assert_eq!(settle(&mut e), vec![(1, accepted(1, 3))]);
-    let (payloads, appends) = (log.payloads(), log.appends());
 
-    e.command(2, &Caller::key(b"a"), Some(IdemKey(2)), bad);
-    refused_internal(&mut e, 2);
-    assert_eq!(settle(&mut e), vec![]);
+    let facts: &[u64] = if cutting == SECOND_CUT {
+        &[5, CUT]
+    } else {
+        &[cutting]
+    };
+    let sum: u64 = facts.iter().sum();
+    e.command(2, &Caller::key(b"a"), Some(IdemKey(2)), cutting);
+    assert_eq!(settle(&mut e), vec![(2, accepted(2, 3 + sum))]);
+    let payloads = log.payloads();
+    assert_eq!(payloads.len(), 2);
+    let record = RecordView::parse(&payloads[1]).expect("the record reads back");
+    assert_eq!(record.key, b"a");
+    assert_eq!(record.idem, Some(IdemKey(2)));
+    let written: Vec<[u8; 8]> = facts.iter().map(|f| f.to_le_bytes()).collect();
     assert_eq!(
-        log.payloads(),
-        payloads,
-        "nothing of the command is in the log"
+        record.facts().collect::<Vec<_>>(),
+        written.iter().map(|f| &f[..]).collect::<Vec<_>>()
     );
-    assert_eq!(log.appends(), appends);
-    assert_eq!(e.assigned(), Lsn(1), "no position was given to it");
-    assert_eq!(e.core().applied(), Lsn(1), "nothing of it was applied");
-    assert_eq!(*e.state(), 3);
 
-    e.command(3, &Caller::key(b"a"), Some(IdemKey(2)), 4);
-    assert_eq!(settle(&mut e), vec![(3, accepted(2, 7))]);
+    e.command(3, &Caller::key(b"a"), Some(IdemKey(3)), 4);
+    assert_eq!(settle(&mut e), vec![(3, accepted(3, 7 + sum))]);
 
     let again = open(&log);
-    assert_eq!(again.assigned(), Lsn(2));
-    assert_eq!(again.core().applied(), Lsn(2));
-    assert_eq!(*again.state(), 7);
+    assert_eq!(again.assigned(), Lsn(3));
+    assert_eq!(again.core().applied(), Lsn(3));
+    assert_eq!(*again.state(), 7 + sum);
 }
 
 #[test]
-fn a_fact_encoder_that_cuts_its_record_short_gets_internal_and_nothing_is_stored() {
-    refused_with_nothing_stored(CUT);
+fn a_fact_encoder_that_cuts_the_buffer_it_is_handed_is_stored_whole() {
+    stored_whole(CUT);
 }
 
 #[test]
-fn a_fact_encoder_that_clears_its_record_and_writes_more_than_it_held_gets_internal() {
-    refused_with_nothing_stored(CLEARED);
+fn a_fact_encoder_that_clears_the_buffer_it_is_handed_is_stored_whole() {
+    stored_whole(CLEARED);
 }
 
 #[test]
-fn a_record_whose_second_fact_cuts_it_short_gets_internal_and_its_first_fact_is_not_applied() {
-    refused_with_nothing_stored(SECOND_CUT);
+fn a_record_whose_second_fact_encoder_cuts_its_buffer_is_stored_whole() {
+    stored_whole(SECOND_CUT);
 }
 
 /// Each command of a batch is encoded and checked on its own, and added to
-/// the batch only once it is whole, so a command refused in the middle of a
+/// the batch only once it fits, so a command refused in the middle of a
 /// batch leaves the others as they would be without it. Its refusal waits
 /// for the record of the command before it, as an answer would, so the three
 /// outcomes come in the order of their commands.
 #[test]
 fn a_command_refused_in_the_middle_of_a_batch_leaves_the_commands_around_it_committed() {
-    let log = MemLog::new();
+    let log = MemLog::with_max_batch(SMALL);
     let mut e = open(&log);
     let appends = log.appends();
     e.command(1, &Caller::key(b"a"), None, 3);
-    e.command(2, &Caller::key(b"b"), None, CUT);
+    e.command(2, &Caller::key(b"b"), None, BIG);
     e.command(3, &Caller::key(b"a"), None, 4);
     let out = settle(&mut e);
     assert_eq!(out.len(), 3, "{out:?}");
     assert_eq!(out[0], (1, accepted(1, 3)));
     assert_eq!(out[1].0, 2);
     let refusal = out[1].1.refusal().expect("the second command is refused");
-    assert_eq!(refusal.code, RefusalCode::Internal, "{refusal:?}");
+    assert_eq!(refusal.code, RefusalCode::TooLarge, "{refusal:?}");
     assert_eq!(out[2], (3, accepted(2, 7)));
     assert_eq!(log.appends(), appends + 1, "the three were in one batch");
     assert_eq!(log.payloads().len(), 2);
@@ -280,12 +278,11 @@ fn a_command_refused_in_the_middle_of_a_batch_leaves_the_commands_around_it_comm
     assert_eq!(*again.state(), 7);
 }
 
-/// What a timer leads to is refused for good when a fact of it was encoded
-/// by taking away bytes, so the timer is recorded as fired with nothing
-/// else, as one whose record could never fit is, and the timers due after it
+/// What a timer leads to is stored whole when a fact of it is encoded by
+/// cutting the buffer the encoder is handed, and the timers due after it
 /// fire on the same tick.
 #[test]
-fn a_timer_whose_fact_cuts_its_record_fires_bare_and_the_next_fires_on_the_same_tick() {
+fn a_timer_whose_fact_encoder_cuts_its_buffer_fires_with_its_fact_and_the_next_on_the_same_tick() {
     let log = MemLog::new();
     let mut e = open(&log);
     e.set_time(Timestamp(10));
@@ -297,25 +294,25 @@ fn a_timer_whose_fact_cuts_its_record_fires_bare_and_the_next_fires_on_the_same_
     e.tick();
     let stats = e.stats();
     assert_eq!(stats.timers_fired, 2, "both timers fired on one tick");
-    assert_eq!(stats.timers_dropped, 1, "the first was dropped");
+    assert_eq!(stats.timers_dropped, 0, "neither was dropped");
     assert_eq!(e.assigned(), Lsn(3));
     assert_eq!(e.next_timer(), None);
-    assert_eq!(*e.state(), 4, "only the second timer's fact was applied");
+    assert_eq!(*e.state(), CUT + 4, "both timers' facts were applied");
     assert_eq!(settle(&mut e), vec![]);
 
     let payloads = log.payloads();
     assert_eq!(payloads.len(), 3);
-    let bare = RecordView::parse(&payloads[1]).expect("the bare record reads back");
-    assert_eq!(bare.timer, Some(1));
-    assert_eq!(bare.key, b"t");
-    assert_eq!(bare.fact_count(), 0);
+    let first = RecordView::parse(&payloads[1]).expect("the first record reads back");
+    assert_eq!(first.timer, Some(1));
+    assert_eq!(first.key, b"t");
+    assert_eq!(first.facts().collect::<Vec<_>>(), [&CUT.to_le_bytes()[..]]);
     let next = RecordView::parse(&payloads[2]).expect("the next record reads back");
     assert_eq!(next.timer, Some(2));
     assert_eq!(next.facts().collect::<Vec<_>>(), [&4u64.to_le_bytes()[..]]);
 
     let again = open(&log);
     assert_eq!(again.assigned(), Lsn(3));
-    assert_eq!(*again.state(), 4);
+    assert_eq!(*again.state(), CUT + 4);
     assert_eq!(again.next_timer(), None, "neither timer fires again");
     assert_eq!(again.core().applied(), Lsn(3));
 }
