@@ -658,6 +658,148 @@ fn a_store_behind_that_fails_while_it_takes_a_table_stops_the_store_and_loses_no
     }
 }
 
+/// A store after three commits, over a store behind that holds a table
+/// durably at the second step after the table was handed to it: it holds
+/// the first two commits and owes the table of the third.
+fn owing(disk: &SimDisk, back: &MemBackDisk) -> DiskViewStore {
+    let mut store = open(disk, back, &orders());
+    for n in 1..=3 {
+        store.commit(&entry(n), Lsn(n)).expect("commit");
+    }
+    assert_eq!(back.position(), Lsn(2));
+    assert!(store.stats().frozen_bytes > 0);
+    store
+}
+
+#[test]
+fn a_step_with_no_commit_that_fails_stops_the_store_and_loses_nothing() {
+    for kept in [false, true] {
+        let what = format!("the table reached the disk all the same: {kept}");
+        let disk = SimDisk::new(70 + u64::from(kept), SimClock::new(0));
+        let back = MemBackDisk::taking(2);
+        let config = orders();
+        let mut store = owing(&disk, &back);
+        back.fail_next_step(kept);
+        match store.step() {
+            Err(StoreError::Io(_)) => {}
+            other => panic!("{what}: a step whose sync failed returned {other:?}"),
+        }
+        assert!(store.is_failed(), "{what}");
+        assert_eq!(store.damage(), None, "{what}");
+        for refused in [store.step().map(|_| ()), store.commit(&entry(4), Lsn(4))] {
+            match refused {
+                Err(StoreError::Io(_)) => {}
+                other => panic!("{what}: a stopped store answered a call with {other:?}"),
+            }
+        }
+        // Reads go on, with everything acknowledged.
+        holds_through(&store, 3, &what);
+        assert_eq!(store.checkpoint(), Lsn(3), "{what}");
+        assert_eq!(back.position(), Lsn(if kept { 3 } else { 2 }), "{what}");
+
+        disk.crash();
+        drop(store);
+        let mut store = open(&disk, &back, &config);
+        assert!(!store.is_failed(), "{what}");
+        holds_through(&store, 3, &what);
+        assert_eq!(store.checkpoint(), Lsn(3), "{what}");
+        store
+            .commit(&entry(4), Lsn(4))
+            .unwrap_or_else(|e| panic!("{what}: the store did not go on once opened again: {e}"));
+        holds_through(&store, 4, &what);
+    }
+}
+
+#[test]
+fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_durable() {
+    // Each commit takes two units of the journal. The ninth fills the
+    // first segment and brings the journal behind the table to its bound,
+    // one and a half times the table: the table is handed on then, and
+    // the store behind holds it at its second step.
+    let config = DiskViewConfig {
+        table_bytes: 44 << 10,
+        ..journal_only()
+    };
+    // A crash takes everything that was not synced.
+    let (name, losing) = crashes().swap_remove(0);
+    assert_eq!(name, "losing");
+    let mut alone = 0;
+    for seed in 0..32u64 {
+        let what = format!("seed {seed}");
+        let disk = SimDisk::new(900 + seed, SimClock::new(0));
+        disk.set_faults(losing.clone());
+        // A write that fails leaves whole units.
+        disk.set_direct_align(UNIT as usize);
+        disk.record_rewrites();
+        let back = MemBackDisk::taking(2);
+        let mut store = open(&disk, &back, &config);
+        for n in 1..=9 {
+            assert_eq!(store.stats().frozen_bytes, 0, "{what}: before commit {n}");
+            store.commit(&entry(n), Lsn(n)).expect("commit");
+        }
+        assert!(store.stats().frozen_bytes > 0, "{what}");
+        // The tenth commit goes on to the second segment, and its write
+        // fails: nothing of it is left, or its first unit, the mark that
+        // vouches for the ninth.
+        disk.fail_next_writes(1);
+        match store.commit(&entry(10), Lsn(10)) {
+            Err(StoreError::Io(_)) => {}
+            other => panic!("{what}: a commit whose write failed returned {other:?}"),
+        }
+        disk.crash_process();
+        drop(store);
+        assert_eq!(back.position(), Lsn(0), "{what}");
+        let second = disk.read_file(JOURNAL, SEGMENT_2).expect("segment 2");
+        let mark_left = second[UNIT as usize..].iter().any(|byte| *byte != 0);
+
+        // The open puts the nine commits back and hands the table on. With
+        // the mark there it has nothing to write: the second segment holds
+        // a header that is durable and a mark that may not be.
+        let steps = IoSteps::new();
+        let mut store = DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(store.damage(), None, "{what}");
+        assert_eq!(store.checkpoint(), Lsn(9), "{what}");
+        let quiet = !steps.trace().contains(&StepKind::Write);
+        assert_eq!(quiet, mark_left, "{what}: {:?}", steps.trace());
+        assert!(store.stats().frozen_bytes > 0, "{what}");
+
+        // No commit comes. The second step has the store behind hold the
+        // table, and the first segment is let go of.
+        assert!(store.step().expect("step") > 0, "{what}");
+        assert_eq!(store.step().expect("step"), 0, "{what}");
+        assert_eq!(back.position(), Lsn(9), "{what}");
+        let files = disk.dir(JOURNAL).list().expect("list");
+        assert!(
+            files.iter().all(|file| file.as_str() != SEGMENT_1),
+            "{what}: {files:?}"
+        );
+        drop(store);
+
+        // The machine goes down, and takes what was not synced. Whether
+        // the first segment is gone for good is the crash's to say.
+        disk.crash();
+        alone += u32::from(quiet && disk.read_file(JOURNAL, SEGMENT_1).is_none());
+        let mut store = open(&disk, &back, &config);
+        assert_eq!(store.damage(), None, "{what}");
+        assert_eq!(store.checkpoint(), Lsn(9), "{what}");
+        holds_through(&store, 9, &what);
+        store
+            .commit(&entry(10), Lsn(10))
+            .unwrap_or_else(|e| panic!("{what}: the commit after the crash: {e}"));
+        drop(store);
+        disk.crash();
+        let store = open(&disk, &back, &config);
+        assert_eq!(store.damage(), None, "{what}");
+        holds_through(&store, 10, &what);
+        assert_eq!(disk.take_rewrites(), [], "{what}");
+    }
+    assert!(
+        alone > 0,
+        "no run left the second segment alone after an open that wrote nothing"
+    );
+}
+
 /// Settings of a view an error can call by its names, under which the
 /// table is handed to the store behind at every commit.
 fn orders() -> DiskViewConfig {
@@ -706,6 +848,7 @@ fn refuses_everything(store: &mut DiskViewStore, text: &str, what: &str) {
     refused(store.get(&key(1)).map(|_| ()), "a lookup");
     refused(store.scan(b"", &mut |_, _| true), "a scan");
     refused(store.check().map(|_| ()), "a check");
+    refused(store.step().map(|_| ()), "a step");
     let elsewhere = SimDisk::new(1, SimClock::new(0));
     refused(
         store.backup(&*elsewhere.dir("backup")).map(|_| ()),
@@ -858,6 +1001,29 @@ fn damage_the_store_behind_finds_at_its_work_is_marked_and_the_durable_commit_is
         assert!(text.contains(part), "{text}");
     }
     marked_and_refused(&disk, &back, &orders(), store, &text, "the store behind");
+}
+
+#[test]
+fn damage_the_store_behind_finds_at_a_step_with_no_commit_is_marked_before_it_is_told() {
+    let disk = SimDisk::new(72, SimClock::new(0));
+    let back = MemBackDisk::taking(2);
+    let mut store = owing(&disk, &back);
+    back.spoil(&key(2));
+    let text = told(store.step(), "a step");
+    for part in [
+        "the work of the store behind the journal found it in file 1 at unit 1 ",
+        "with the view at position 3;",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    marked_and_refused(
+        &disk,
+        &back,
+        &orders(),
+        store,
+        &text,
+        "a step with no commit",
+    );
 }
 
 #[test]
@@ -1619,6 +1785,7 @@ fn stopped_and_answering(
     more.put("late", "entry");
     let again = store.commit(&more, Lsn(acked.checkpoint + 1));
     assert!(matches!(again, Err(StoreError::Io(_))), "{what}");
+    assert!(matches!(store.step(), Err(StoreError::Io(_))), "{what}");
     assert_eq!(disk.stats(), before, "{what}");
     assert_eq!(steps.count(), count, "{what}");
     assert!(

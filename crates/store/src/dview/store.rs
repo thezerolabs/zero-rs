@@ -129,7 +129,8 @@ pub struct DiskViewStats {
     /// The tables the store behind has made its own since the store was
     /// opened.
     pub installs: u64,
-    /// The work the store behind owed after the last commit, in bytes.
+    /// The work the store behind owed after the last commit or the last
+    /// [`DiskViewStore::step`], in bytes.
     pub owed_bytes: u64,
     /// The times damage was found in the view, a mark found at open
     /// counting as one. Only the first is written down.
@@ -420,6 +421,25 @@ impl DiskViewStore {
         self.front()?.backup(to)
     }
 
+    /// Has the store behind the table do its share of work when no commit
+    /// comes to bring it: what a commit does once it is durable. The store
+    /// behind works for at most [`DiskViewConfig::step_cap_bytes`]; a table
+    /// it now holds durably is let go of, with the journal that covered
+    /// it. Returns the work that store still owes, in bytes: 0 when it
+    /// owes none.
+    ///
+    /// Whoever owns the store calls this from time to time while no commit
+    /// comes, and sooner while work is owed: a store behind may have work
+    /// of its own that no commit brings. Nothing that can be read changes,
+    /// and no record is written to the journal.
+    ///
+    /// A failed write or sync is returned and stops the store, as it does
+    /// after a commit. Damage the store behind finds is recorded before
+    /// the error is returned.
+    pub fn step(&mut self) -> Result<u64, StoreError> {
+        self.front_mut()?.step()
+    }
+
     /// All that takes a commit, unless the view is known to be damaged.
     fn front(&self) -> Result<&Front, StoreError> {
         self.shared.health.refuse()?;
@@ -592,6 +612,26 @@ impl Front {
         self.settle()?;
         self.journal.tend()?;
         Ok(())
+    }
+
+    /// The share of work of the store behind, with no commit. The caller
+    /// has asked whether the view is known to be damaged.
+    fn step(&mut self) -> Result<u64, StoreError> {
+        if self.failed {
+            return Err(stopped("view"));
+        }
+        let done = self.maintain();
+        self.note_peaks();
+        match done {
+            Ok(()) => Ok(self.owed_bytes),
+            Err(BackError::Store(e)) => {
+                self.failed = true;
+                Err(e)
+            }
+            Err(BackError::Damage(damage)) => {
+                Err(self.shared.health.record(damage, self.shared.checkpoint()))
+            }
+        }
     }
 
     /// Keeps the largest sizes seen.

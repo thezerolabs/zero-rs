@@ -345,6 +345,50 @@ fn a_scan_whose_visitor_sleeps_does_not_keep_the_table_handed_on_from_being_free
     assert_eq!(seen, committed, "the scan went on to every entry");
 }
 
+#[test]
+fn steps_with_no_commit_have_the_store_behind_finish_the_table_it_owes() {
+    let disk = SimDisk::new(53, SimClock::new(0));
+    // A store behind that holds a table durably at the third step after
+    // the table was handed to it.
+    let back = MemBackDisk::taking(3);
+    let mut store = open(&disk, &back, &small());
+    let mut batch = ViewBatch::new();
+    batch.put("a", vec![7u8; 2000]);
+    // The commit fills the table and hands it on, and has the store behind
+    // do the first of the three steps.
+    store.commit(&batch, Lsn(1)).expect("commit");
+    let stats = store.stats();
+    assert!(stats.owed_bytes > 0 && stats.frozen_bytes > 0, "{stats:?}");
+    assert_eq!((stats.installs, back.position()), (0, Lsn(0)), "{stats:?}");
+
+    // No commit comes. The second step leaves the table owed; at the third
+    // the store behind holds it, and the table is freed.
+    assert_eq!(store.step().expect("step"), stats.owed_bytes);
+    assert_eq!(back.position(), Lsn(0));
+    assert_eq!(store.stats().frozen_bytes, stats.frozen_bytes);
+    assert_eq!(store.step().expect("step"), 0);
+    let stats = store.stats();
+    assert_eq!(
+        (stats.owed_bytes, stats.frozen_bytes, stats.installs),
+        (0, 0, 1),
+        "{stats:?}"
+    );
+    assert_eq!(back.position(), Lsn(1));
+    assert_eq!(store.get(b"a").expect("get"), Some(vec![7u8; 2000]));
+    // With nothing owed a step has nothing to do.
+    assert_eq!(store.step().expect("step"), 0);
+    assert_eq!(store.stats(), stats);
+
+    // What the steps made durable is the store behind's after a crash: the
+    // open puts nothing back into the table.
+    disk.crash();
+    drop(store);
+    let store = open(&disk, &back, &small());
+    assert_eq!(store.stats().active_bytes, 0);
+    assert_eq!(store.checkpoint(), Lsn(1));
+    assert_eq!(store.get(b"a").expect("get"), Some(vec![7u8; 2000]));
+}
+
 type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
 
 /// A read through a store or through one of its readers.
