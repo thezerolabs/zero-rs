@@ -776,6 +776,9 @@ impl Served {
             Held::Above { after } => {
                 held.split_off(&(after + 1));
             }
+            Held::Within { first, last } => {
+                held.retain(|at, _| !(first..=last).contains(at));
+            }
             // Released behind a durable snapshot, what the batches held
             // is still durable on the replica.
             Held::Below { .. } => {}

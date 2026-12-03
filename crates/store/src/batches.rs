@@ -141,6 +141,14 @@ pub enum Held {
         /// The last position kept.
         after: u64,
     },
+    /// The batches that start at a position from `first` to `last` are
+    /// being removed.
+    Within {
+        /// The first position of the range.
+        first: u64,
+        /// The last position of the range.
+        last: u64,
+    },
     /// The batches that end at or before `upto` are being removed: the log
     /// was released up to there, behind a snapshot.
     Below {
@@ -212,7 +220,7 @@ pub struct StoreStats {
     /// Batches that were to be written over one that could not be read and
     /// did not take its place: nothing was written.
     pub unfit: u64,
-    /// Batch files removed by truncation.
+    /// Batch files removed by a truncation or a removal.
     pub removed: u64,
     /// Batch files removed as the log was released.
     pub released: u64,
@@ -255,6 +263,10 @@ enum Job {
     /// written over: nothing is written.
     Unfit,
     Truncate {
+        left: Vec<String>,
+    },
+    /// The files of the batches that start in a range, the highest first.
+    Remove {
         left: Vec<String>,
     },
     Read {
@@ -581,10 +593,22 @@ impl BatchStore {
                     left: left.into_iter().map(|(_, name)| name).collect(),
                 }
             }
-            DiskOp::Remove { .. } => {
-                return Err(refuse(
-                    "a removal of batches the store does not carry out yet",
-                ));
+            DiskOp::Remove { first, last } => {
+                self.held.push(Held::Within { first, last });
+                // By the names of the files, not by what a start reported:
+                // each batch that starts in the range goes, whether or not
+                // its header told where it starts.
+                let mut left: Vec<(u64, String)> = self
+                    .log
+                    .list()?
+                    .into_iter()
+                    .filter_map(|name| batch_of(&name).map(|at| (at, name)))
+                    .filter(|(at, _)| (first..=last).contains(at))
+                    .collect();
+                left.sort_unstable_by(|a, b| b.cmp(a));
+                Job::Remove {
+                    left: left.into_iter().map(|(_, name)| name).collect(),
+                }
             }
             DiskOp::Read { first } => Job::Read { first },
             DiskOp::Superblock(state) => Job::Superblock(state),
@@ -663,7 +687,7 @@ impl BatchStore {
                 }
                 Ok(Some(DiskDone::Done))
             }
-            Job::Truncate { left } => {
+            Job::Truncate { left } | Job::Remove { left } => {
                 let Some(name) = left.first().cloned() else {
                     return Ok(Some(DiskDone::Done));
                 };
