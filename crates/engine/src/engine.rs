@@ -727,8 +727,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let soft = cfg.max_batch_bytes.min(hard / 2).max(1);
         let gather = Gather::new(log.shares_full_flushes());
         let now = core.at;
-        // Not built yet.
-        let tables: Option<Box<Tables<A, T>>> = None;
+        let tables = (!core.app.tables().is_empty())
+            .then(|| Box::new(Tables::new(core.app.tables(), &cfg, core.applied)));
         Ok(Engine {
             tables,
             core,
