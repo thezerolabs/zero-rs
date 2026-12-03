@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Passes on `zero-rs-cluster`'s feature of the same name, for the tests of
+# links whose nodes speak different versions of the peer protocol.
+upgrade-rehearsal = ["zr-cluster/upgrade-rehearsal"]
+
 [dependencies]
 zr-core.workspace = true
 zr-base.workspace = true
@@ -31,3 +36,7 @@ loom = "0.7"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[[test]]
+name = "peer_versions"
+required-features = ["upgrade-rehearsal"]
