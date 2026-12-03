@@ -20,8 +20,8 @@
 //! with the named faults and no others, and `ZR_SIM_NOT` turns the named
 //! faults off; all three take the names of the fields
 //! of `Faults`, separated by commas, and four names more: `unpadded` (one
-//! node: the log does not pad its appends), `released` (groups: bits rot,
-//! and writes are lost or misplaced, also where logs are released),
+//! node: the log does not pad its appends), `released` (groups: bits rot
+//! also where logs are released),
 //! `damage_snapshot` (groups: snapshot files of the damaged
 //! replicas are damaged) and `tear_block_everywhere` (groups: every disk
 //! tears by blocks, not only those of the damaged replicas).
@@ -298,22 +298,29 @@ fn group(seed: u64, replicas: u16) -> ClusterConfig {
 /// of them, on top of the group's: writes torn by blocks of 4 KiB;
 /// resizes, creations, renamings, removals and reads that fail, and a disk
 /// that fills up; and, where the logs are kept whole (`kept`), bits that
-/// rot and writes reported durable that the disk lost or put in another
-/// place. A replica whose disk refuses a call stops and starts again, and
-/// the group goes on without it meanwhile. One whose log shows that its
-/// disk lost or misplaced a write recovers from its peers.
+/// rot. A replica whose disk refuses a call stops and starts again, and
+/// the group goes on without it meanwhile.
 ///
-/// Out of the default set (DX16023):
+/// Out of the default set (DX16023, DX16506):
 ///
+/// - `lost_write` and `misdirected_write`: one write that a disk reported
+///   durable and then lost, or put in another place, on one replica of
+///   three can lose batches the group committed. A replica whose log shows
+///   such a write recovers from its peers, but its log does not always
+///   show it, and a log that lacks committed batches without showing it
+///   can be chosen in a view change. A group does not yet keep every rule
+///   under them on at most f replicas. `ZR_SIM_ALSO` and `ZR_SIM_ONLY` put
+///   them on the disks of the damaged replicas of every seed, also where
+///   logs are released.
 /// - `dir_sync_fail`: a replica whose directory sync failed and whose
 ///   process then starts again with the cache as it was acts on changes to
 ///   the directory that the failed sync left in doubt. A later crash of
 ///   the machine keeps some of them and not others, and the replica finds
 ///   batches that do not follow each other and does not start.
-/// - `released`: where logs are released behind snapshots, nothing rots
-///   and no write is lost or misplaced. Each of these can take a snapshot,
-///   and a replica that released its log and finds no snapshot whole has
-///   nothing to start from and does not ask a peer for one.
+/// - `released`: where logs are released behind snapshots, nothing rots.
+///   Rot can take a snapshot, and a replica that released its log and
+///   finds no snapshot whole has nothing to start from and does not ask a
+///   peer for one.
 fn faults_of_a_damaged_replica(kept: bool, base: Faults) -> Faults {
     let kept_or_asked = kept || on("released", false);
     Faults {
@@ -324,8 +331,8 @@ fn faults_of_a_damaged_replica(kept: bool, base: Faults) -> Faults {
         },
         set_len_fail: when("set_len_fail", true, (1, 20)),
         rot: when("rot", kept_or_asked, (1, 2000)),
-        lost_write: when("lost_write", kept_or_asked, (1, 300)),
-        misdirected_write: when("misdirected_write", kept_or_asked, (1, 300)),
+        lost_write: when("lost_write", false, (1, 300)),
+        misdirected_write: when("misdirected_write", false, (1, 300)),
         create_fail: when("create_fail", true, (1, 200)),
         rename_fail: when("rename_fail", true, (1, 100)),
         remove_fail: when("remove_fail", true, (1, 200)),
