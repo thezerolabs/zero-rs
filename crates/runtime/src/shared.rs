@@ -176,8 +176,9 @@ impl<A: App> PartShared<A> {
 /// its requests in it, its drops that wait for room, and its requests
 /// refused at its share (see [`Shared::send`]).
 pub(crate) struct Embedded<A: App> {
-    /// Its requests in the queue, counted whether or not it is held to a
-    /// share, so that the count is right the moment a share holds.
+    /// Its requests in the queue that took a place, those sent while a
+    /// share holds and every request of a subscription of its own: a call
+    /// sent while no share holds goes in uncounted ([`Request::count`]).
     queued: QueuedCount,
     /// How many of its drops wait in `held`. Every sender reads it, and the
     /// partition once a turn, so that the lock is taken only when one waits.
@@ -238,10 +239,13 @@ use loom::sync::atomic::{AtomicUsize as CountCell, fence as count_fence};
 /// with one `fetch_sub`. The partition gives back the places of the
 /// embedding program's requests it takes, once a turn, after it has handed
 /// them to the engine: for the length of a turn the count may be above what
-/// is in the queue by the requests of that turn, never below. Every request is
-/// counted, whether or not a share holds, so the count is right the moment
-/// a port is made. All of them change the one count, and every change is
-/// ordered with every other, so no two senders both pass at the last place.
+/// is in the queue by the requests of that turn, never below. A call sent
+/// while no share holds, with no edge port alive, goes in uncounted and
+/// marked so ([`Request::count`]), so that a program with no port pays for
+/// no count that every sender changes; the calls it queued before the first
+/// port is made stand outside the share until the partition takes them.
+/// Every count taken changes the one count, and every change is ordered
+/// with every other, so no two senders both pass at the last place.
 /// A sender may find the count raised for a moment by one that is about to
 /// give its place back, and be refused although a place would have been
 /// free a moment later: only while senders race for the share's last
@@ -346,20 +350,18 @@ enum NoRoom {
     Queue,
 }
 
-/// Whether `request` was sent by the embedding program, through its handle
-/// or a subscription of its own, and not by an edge port: what the
+/// Whether `request` took a place in the embedding program's count when it
+/// went into the queue: one sent by the embedding program, through its
+/// handle or a subscription of its own, and not by an edge port, unless it
+/// is a call sent while no share held ([`Request::count`]). What the
 /// partition gives back in [`Shared::taken_from_queue`].
 #[inline]
 pub(crate) fn from_embedding<A: App>(request: &Request<A>) -> bool {
-    let to = match request {
-        Request::Command { to, .. }
-        | Request::Query { to, .. }
-        | Request::Signal { to, .. }
-        | Request::Subscribe { to, .. }
-        | Request::Unsubscribe { to, .. }
-        | Request::Drop { to, .. } => to,
-    };
-    !matches!(to, Token::Edge { .. })
+    match request.to() {
+        Token::Slot { counted, .. } => *counted,
+        Token::Stream(_) => true,
+        Token::Edge { .. } => false,
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -596,9 +598,9 @@ impl<A: App> Shared<A> {
     /// before the first port is made and once every port made has been
     /// dropped, there is no other source to leave room for, and nothing is
     /// held back: the queue alone bounds it. `None` too when the share is
-    /// the whole queue, which the queue bounds already. Its requests are
-    /// counted all the same, so that the share holds the moment a port is
-    /// made, the requests queued before it included.
+    /// the whole queue, which the queue bounds already. Its calls then go
+    /// in uncounted, and those queued before the share holds stand outside
+    /// it until the partition takes them ([`QueuedCount`]).
     pub(crate) fn embedded_share(&self) -> Option<usize> {
         let share = self.embedded_share.share.load(Ordering::Relaxed);
         (share != 0).then_some(share)
@@ -771,15 +773,20 @@ impl<A: App> Shared<A> {
 fn push_counted<A: App>(
     part: &PartShared<A>,
     share: usize,
-    request: Request<A>,
+    mut request: Request<A>,
 ) -> Result<(), (Request<A>, NoRoom)> {
-    if !part.embedded.queued.reserve(share) {
+    // With no share to hold it to, a call goes in uncounted, marked so, and
+    // no sender touches the count ([`QueuedCount`]).
+    let counted = request.count(share != 0);
+    if counted && !part.embedded.queued.reserve(share) {
         return Err((request, NoRoom::Share));
     }
     match part.tx.push(request) {
         Ok(()) => Ok(()),
         Err(request) => {
-            part.embedded.queued.release(1);
+            if counted {
+                part.embedded.queued.release(1);
+            }
             Err((request, NoRoom::Queue))
         }
     }
@@ -897,11 +904,11 @@ mod model {
     }
 
     #[test]
-    fn requests_sent_while_no_share_holds_are_counted_as_the_partition_takes_them() {
+    fn counted_requests_sent_while_no_share_holds_are_given_back_as_the_partition_takes_them() {
         check(|| {
-            // No share holds (zero): every request goes in, and is counted.
-            // One is in the queue; the partition takes it while two more
-            // are sent.
+            // No share holds (zero): a request that is counted, as a
+            // subscription's always is, goes in. One is in the queue; the
+            // partition takes it while two more are sent.
             let queued = Arc::new(QueuedCount::new());
             assert!(queued.reserve(0));
             let senders: Vec<_> = (0..2)
@@ -914,7 +921,8 @@ mod model {
             for sender in senders {
                 assert!(sender.join().unwrap(), "no share holds");
             }
-            // The count is what is in the queue, the moment a share holds.
+            // The count is what is counted in the queue, the moment a share
+            // holds.
             assert_eq!(queued.get(), 2);
         });
     }

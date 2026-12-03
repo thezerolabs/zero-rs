@@ -184,10 +184,10 @@
 //! queue; only a queue that has closed lets it go. While no port is alive,
 //! before the first is made and once every port made has been dropped, as
 //! when the servers on the runtime have stopped, nothing but the queue
-//! bounds it; its requests are counted all the same, so that its share
-//! holds the moment a port is made, what it queued before included. The
-//! default
-//! share counts the embedding program as one more port and keeps an eighth
+//! bounds it, and its calls go in uncounted, so that a program with no port
+//! pays for no count shared by its senders; what it queued before the first
+//! port is made stands outside its share until the partition takes it. The
+//! default share counts the embedding program as one more port and keeps an eighth
 //! of the queue back (see [`RuntimeConfig::edge_share`]), so the shares of
 //! all the sources come to less than the queue; shares set by hand may come
 //! to more.
@@ -3084,21 +3084,24 @@ mod tests {
             handle.stats_snapshot(0).unwrap().engine.waiting == 1
         });
         // The engine's count alone does not show that the partition has
-        // taken this command from the queue: its place coming back does.
-        wait_for("the first command's place to come back", || {
-            embedded.counts() == (0, 0)
+        // taken this command from the queue: the queue's length does. Sent
+        // with no port, it took no place.
+        wait_for("the partition to take the first command", || {
+            handle.queued(0) == 0
         });
         // Before any port is made the queue alone bounds the embedding
-        // program, and its requests are counted all the same.
+        // program, and its calls go in uncounted.
         calls.extend((0..2).map(|_| handle.command("k", 1)));
-        assert_eq!(embedded.counts(), (0, 2));
+        assert_eq!(embedded.counts(), (0, 0));
         let port = runtime.edge(|| {}).unwrap();
         assert_eq!(handle.share(), Some(3));
-        calls.push(handle.command("k", 1));
+        // The two queued before the port was made stand outside the share
+        // until the partition takes them.
+        calls.extend((0..3).map(|_| handle.command("k", 1)));
         let refused = handle.command("k", 1);
         assert!(
             calls.iter().all(|call| !call.is_ready()) && refused.is_ready(),
-            "the share counts the two queued before the port was made"
+            "the share counts what was sent once the port was made"
         );
         assert_eq!(embedded.counts(), (0, 3));
         assert_eq!(handle.share_refused(0), 1);
@@ -3303,6 +3306,11 @@ mod tests {
         wait_for("the places to be given back", || embedded.places() == 0);
         drop(port);
         runtime.shutdown();
+    }
+
+    #[test]
+    fn the_mark_of_a_counted_call_leaves_a_token_three_words_long() {
+        assert_eq!(std::mem::size_of::<crate::request::Token<Held>>(), 24);
     }
 
     #[test]

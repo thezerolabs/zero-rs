@@ -1034,17 +1034,17 @@ impl<A: App> Handle<A> {
     ) -> Call<Outcome<A>> {
         let (tx, call) = slot::pair();
         let call = self.spun(call);
-        if let Err((request, refusal)) = self.shared.send(partition, make(Token::Slot(tx)))
+        if let Err((request, refusal)) = self.shared.send(partition, make(Token::call(tx)))
             && let Request::Command {
-                to: Token::Slot(tx),
+                to: Token::Slot { tx, .. },
                 ..
             }
             | Request::Query {
-                to: Token::Slot(tx),
+                to: Token::Slot { tx, .. },
                 ..
             }
             | Request::Signal {
-                to: Token::Slot(tx),
+                to: Token::Slot { tx, .. },
                 ..
             } = request
         {

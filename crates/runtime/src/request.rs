@@ -15,17 +15,35 @@ use crate::stream::StreamTx;
 pub(crate) enum Token<A: App> {
     /// A call from the embedding program. The sender is held here itself,
     /// so that sending a call allocates nothing (D251).
-    Slot(SlotTx<Outcome<A>>),
+    Slot {
+        tx: SlotTx<Outcome<A>>,
+        /// Whether the call took a place in the embedding program's count
+        /// of its requests in the queue, which the partition gives back
+        /// when it takes the call: not while no share holds the embedding
+        /// program, with no edge port alive (see
+        /// [`Request::count`]).
+        counted: bool,
+    },
     /// A subscription held by the embedding program.
     Stream(Arc<StreamTx<A>>),
     /// A request that came through an edge port.
     Edge { edge: u32, conn: u64, request: u64 },
 }
 
+impl<A: App> Token<A> {
+    /// The token of a call whose answer goes to `tx`, not yet counted.
+    pub(crate) fn call(tx: SlotTx<Outcome<A>>) -> Token<A> {
+        Token::Slot { tx, counted: false }
+    }
+}
+
 impl<A: App> Clone for Token<A> {
     fn clone(&self) -> Token<A> {
         match self {
-            Token::Slot(slot) => Token::Slot(slot.clone()),
+            Token::Slot { tx, counted } => Token::Slot {
+                tx: tx.clone(),
+                counted: *counted,
+            },
             Token::Stream(stream) => Token::Stream(stream.clone()),
             Token::Edge {
                 edge,
@@ -43,7 +61,7 @@ impl<A: App> Clone for Token<A> {
 impl<A: App> PartialEq for Token<A> {
     fn eq(&self, other: &Token<A>) -> bool {
         match (self, other) {
-            (Token::Slot(a), Token::Slot(b)) => a == b,
+            (Token::Slot { tx: a, .. }, Token::Slot { tx: b, .. }) => a == b,
             (Token::Stream(a), Token::Stream(b)) => Arc::ptr_eq(a, b),
             (
                 Token::Edge {
@@ -101,6 +119,44 @@ pub(crate) enum Request<A: App> {
         to: Token<A>,
         key: SmallBytes,
     },
+}
+
+impl<A: App> Request<A> {
+    /// Where its outcome goes.
+    #[inline]
+    pub(crate) fn to(&self) -> &Token<A> {
+        match self {
+            Request::Command { to, .. }
+            | Request::Query { to, .. }
+            | Request::Signal { to, .. }
+            | Request::Subscribe { to, .. }
+            | Request::Unsubscribe { to, .. }
+            | Request::Drop { to, .. } => to,
+        }
+    }
+
+    /// Marks a request of the embedding program's as taking a place in its
+    /// count of its requests in the queue if `counted`, and says whether it
+    /// takes one. A call through the handle goes uncounted when it is not
+    /// to be counted; a request of a subscription of the embedding
+    /// program's always takes a place, being rare.
+    #[inline]
+    pub(crate) fn count(&mut self, counted: bool) -> bool {
+        match self {
+            Request::Command { to, .. }
+            | Request::Query { to, .. }
+            | Request::Signal { to, .. }
+            | Request::Subscribe { to, .. }
+            | Request::Unsubscribe { to, .. }
+            | Request::Drop { to, .. } => match to {
+                Token::Slot { counted: mark, .. } => {
+                    *mark = counted;
+                    counted
+                }
+                Token::Stream(_) | Token::Edge { .. } => true,
+            },
+        }
+    }
 }
 
 fn gone() -> Refusal {

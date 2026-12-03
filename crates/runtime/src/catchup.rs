@@ -110,7 +110,7 @@ pub(crate) fn deliver<A: App>(
     };
     match token {
         // Calls never subscribe.
-        Token::Slot(_) => Delivery::Gone,
+        Token::Slot { .. } => Delivery::Gone,
         Token::Stream(tx) => tx.stream.offer_early(outcome()),
         Token::Edge {
             edge,

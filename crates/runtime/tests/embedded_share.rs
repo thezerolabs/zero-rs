@@ -107,13 +107,15 @@ fn all_accepted(calls: Vec<Call<Outcome<Ledger>>>) {
 }
 
 #[test]
-fn requests_queued_before_a_port_is_made_count_in_the_embedding_programs_share() {
+fn calls_queued_before_a_port_is_made_stand_outside_the_embedding_programs_share() {
     let log = MemLog::new();
     let runtime = start(&log);
     let handle = runtime.handle();
     log.hold(true);
     let mut calls = fill_engine(&handle);
-    // Six in the queue while nothing but the queue bounds the program.
+    // Six in the queue while nothing but the queue bounds the program. They
+    // go in uncounted, so that no call pays for a count while no share
+    // holds.
     calls.extend((0..6).map(|_| handle.command("alice", Command::Deposit(1))));
     assert_eq!(handle.queued(0), 6);
 
@@ -123,8 +125,8 @@ fn requests_queued_before_a_port_is_made_count_in_the_embedding_programs_share()
     let more = until_refused(&handle);
     assert_eq!(
         (more.len(), handle.queued(0)),
-        (share - 6, share),
-        "the share counts the six queued before the port was made"
+        (share, share + 6),
+        "the share counts what was sent once the port was made"
     );
     calls.extend(more);
     log.hold(false);
