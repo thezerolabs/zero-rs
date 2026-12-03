@@ -3382,6 +3382,41 @@ mod tests {
     }
 
     #[test]
+    fn bits_flipped_in_the_zeros_of_a_segment_made_ahead_never_stop_a_start() {
+        for open in [false, true] {
+            let disk = formatted(19);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 4, b"ahead");
+            assert_eq!(place(&store, 4), (2, 2, 1));
+            drop(store);
+            let ahead = segment_file(3);
+            assert!(disk.dir(LOG).exists(&ahead).unwrap());
+            if open {
+                // The last frame loses its header and the mark that
+                // covers it: the log's end is open.
+                for unit in [2, 3] {
+                    assert!(disk.corrupt(LOG, &segment_file(2), unit * UNIT + 8, 0x01));
+                }
+            }
+            // Two units of the file made ahead, which holds nothing of
+            // the log, rot.
+            for unit in [3, 7] {
+                assert!(disk.corrupt(LOG, &ahead, unit * UNIT + 100, 0x01));
+            }
+            let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(12));
+            let (_, found, _) = started.unwrap_or_else(|e| panic!("open {open}: {e}"));
+            if open {
+                let whole = [(1, true, true), (2, true, true), (3, true, true)];
+                let mut want_open = whole.to_vec();
+                want_open.push((4, false, false));
+                assert_eq!(found_as(&found), want_open, "open {open}");
+            } else {
+                assert_eq!(report(&found), want(&frames), "open {open}");
+            }
+        }
+    }
+
+    #[test]
     fn a_file_that_cannot_be_made_for_a_segment_stops_the_store_and_is_not_made_again() {
         // The file of the first segment fails: the append that needs it
         // fails, the store stops, and nothing is left behind.
