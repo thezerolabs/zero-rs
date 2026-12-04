@@ -58,9 +58,9 @@
 //!   cache: they report an alignment for direct writes. The disk counts,
 //!   always, the sectors whose durable data an asynchronous write puts at
 //!   risk ([`SimStats::rewritten_sectors`]). With
-//!   [`Faults::crash_scramble`], a crash can leave a sector a torn write
-//!   covered in part neither old nor new, as a drive that writes whole
-//!   sectors can.
+//!   [`Faults::crash_scramble`], on by default, a crash can leave a sector
+//!   a torn write covered in part neither old nor new, as a drive that
+//!   writes whole sectors can.
 //! * Optionally ([`SimDisk::set_shared_full_flush`]), full flushes shared by
 //!   the asynchronous write-and-syncs of every file, as on macOS. The sync
 //!   of such a write hands it to the drive, which holds it in its cache;
@@ -116,9 +116,11 @@ pub struct Faults {
     /// in part, and did not get its new bytes, is left scrambled when the
     /// rest of it holds data: what was there before the write is lost with
     /// the rest. A drive writes whole sectors, so a write into part of one
-    /// puts what the rest of it holds at risk. None by default; with none,
-    /// no random choice is made for it, so seeds give what they gave before
-    /// it existed.
+    /// puts what the rest of it holds at risk. One in two by default, as in
+    /// the soaks that turn every fault on: a log that writes again into a
+    /// sector holding what it acknowledged is found out by the plain
+    /// defaults. With none, no random choice is made for it, so seeds give
+    /// what they gave before it existed.
     pub crash_scramble: (u64, u64),
     /// The chance that a shared full flush fails
     /// ([`SimDisk::set_shared_full_flush`]). None by default.
@@ -313,7 +315,7 @@ impl Default for Faults {
             latency: (20_000, 200_000),
             crash_keep: (1, 3),
             crash_tear: (1, 2),
-            crash_scramble: (0, 1),
+            crash_scramble: (1, 2),
             flush_fail: (0, 1),
             flush_latency: (50_000, 500_000),
             dir_sync_fail: (0, 1),
@@ -3353,6 +3355,7 @@ mod tests {
             disk.set_faults(Faults {
                 crash_keep: (0, 1),
                 crash_tear: (1, 1),
+                crash_scramble: (0, 1),
                 ..Faults::default()
             });
             let dir = disk.dir("p");
