@@ -4,8 +4,9 @@
 //! for each round and the wake-ups that took, on lines added after those
 //! it printed before.
 
+use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zero_rs_bench::{Load, LocalGroup, group_loop};
 
@@ -226,6 +227,53 @@ fn check_printed(text: &str, run: &str) {
     assert_eq!(at, lines.len(), "{run}: {text}");
 }
 
+/// The reasons a command fails while the group chooses a primary: the node
+/// it went to is not the primary, or is the new one still taking over.
+const CHOOSING: [&str; 2] = ["NotLeader ", "Overloaded "];
+
+/// Runs the benchmark with `args` until it makes a run in which no loop
+/// it reports had a command refused while the group chose a primary, for
+/// `PATIENCE` at the most, and returns what that run printed. Each loop of
+/// a run is checked for having committed, which holds while the group
+/// keeps its primaries; a slow machine need not let it, as a backup that
+/// hears nothing from its primary for an election timeout starts choosing
+/// another, and the loop's commands are then refused. The reports say so,
+/// apart from the lines checked.
+fn steady_run(bench: &str, args: &[&str], dir: Option<&Path>) -> String {
+    let deadline = Instant::now() + PATIENCE;
+    let mut refused = Vec::new();
+    loop {
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let output = Command::new(bench)
+            .args(args)
+            .output()
+            .expect("the benchmark ran");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let choosing: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.contains(" commands in ") && CHOOSING.iter().any(|why| line.contains(why))
+            })
+            .collect();
+        if choosing.is_empty() {
+            return text;
+        }
+        refused.push(choosing.join(" / "));
+        assert!(
+            Instant::now() < deadline,
+            "the group chose a primary during each of {} runs: {refused:#?}\nthe last: {text}",
+            refused.len()
+        );
+    }
+}
+
 #[test]
 fn the_benchmark_prints_the_disk_work_of_each_loop_after_the_lines_it_printed_before() {
     let bench = env!("CARGO_BIN_EXE_zr-bench");
@@ -242,32 +290,17 @@ fn the_benchmark_prints_the_disk_work_of_each_loop_after_the_lines_it_printed_be
         "--depth",
         "4",
     ];
-    let output = Command::new(bench)
-        .args(tiny)
-        .output()
-        .expect("the benchmark ran");
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "{text}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let text = steady_run(bench, &tiny, None);
     check_printed(&text, "in memory");
 
     let root = std::env::temp_dir().join(format!("zr-bench-cluster-work-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
     let path = root.to_str().expect("a path in UTF-8");
-    let output = Command::new(bench)
-        .args(tiny)
-        .args(["--dir", path, "--sync", "os"])
-        .output()
-        .expect("the benchmark ran");
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "{text}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let on_disk: Vec<&str> = tiny
+        .iter()
+        .copied()
+        .chain(["--dir", path, "--sync", "os"])
+        .collect();
+    let text = steady_run(bench, &on_disk, Some(root.as_path()));
     check_printed(&text, "on disk");
     let _ = std::fs::remove_dir_all(&root);
 }
