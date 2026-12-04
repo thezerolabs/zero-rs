@@ -688,7 +688,9 @@ Every message on a link is written and read at the link's version.
 2. Every message of every version begins with the same 15 bytes: a `u8`
    tag, the `u64` cluster id, the `u32` partition and the `u16` sender at
    bytes 13 and 14. A node reads them without knowing the version: the
-   sender is checked against the node the connection proved. What follows
+   sender is checked against the node the connection proved, or over plain
+   TCP the replica of the group its hello named, and a connection that
+   sends a message from another is closed. What follows
    the sender may differ from one version to the next.
 3. A change a node cannot do without, such as a field added to a message or
    a meaning changed, comes as a new version. A release that raises its
