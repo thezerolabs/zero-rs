@@ -85,14 +85,24 @@ enum Record {
     Zero,
     /// The header of the batch the file is for.
     Whole(BatchHeader),
+    /// The mark of a removal: the batch is gone, whatever else the file
+    /// still holds.
+    Removed,
     /// Something else: written and damaged since.
     Damaged,
 }
+
+/// What a removal writes at the start of the record, before the first
+/// position of the batch it removes. No batch's header starts so.
+const REMOVED: [u8; 4] = *b"ZRRM";
 
 fn record_of(bytes: &[u8], first: u64) -> Record {
     let sector = &bytes[..bytes.len().min(SECTOR)];
     if sector.iter().all(|b| *b == 0) {
         return Record::Zero;
+    }
+    if *sector == removed_record(first) {
+        return Record::Removed;
     }
     if sector.len() == SECTOR
         && sector[BATCH_HEADER..].iter().all(|b| *b == 0)
@@ -109,6 +119,15 @@ fn record_for(frame: &[u8]) -> [u8; SECTOR] {
     let mut sector = [0u8; SECTOR];
     let n = frame.len().min(BATCH_HEADER);
     sector[..n].copy_from_slice(&frame[..n]);
+    sector
+}
+
+/// The sector that marks the batch that starts at `first` as removed: the
+/// mark, the position, then zeros.
+fn removed_record(first: u64) -> [u8; SECTOR] {
+    let mut sector = [0u8; SECTOR];
+    sector[..4].copy_from_slice(&REMOVED);
+    sector[4..12].copy_from_slice(&first.to_le_bytes());
     sector
 }
 
@@ -197,7 +216,7 @@ pub struct BootStats {
     /// Batches found faulty.
     pub faulty: u64,
     /// Appends that never completed, and files of batches a removal
-    /// emptied, dropped.
+    /// marked, dropped.
     pub dropped: u64,
     /// Persist records written for batches that lacked a whole one.
     pub recorded: u64,
@@ -397,19 +416,21 @@ impl BatchStore {
         for (i, (first, name)) in names.iter().enumerate() {
             let mut file = log.open(name)?;
             let bytes = read_all(&*file)?;
-            if bytes.is_empty() {
-                // No append that completed left this: it writes the batch
-                // and syncs it before it answers. It is an append that
-                // never wrote, or a batch a removal emptied, whose name a
-                // crash brought back after a sync of the directory failed.
-                // The removal is finished: the replica asked for it.
+            let record = record_of(&bytes, *first);
+            if record == Record::Removed {
+                // A batch a removal marked, whose name a crash brought
+                // back after a sync of the directory failed, wherever it
+                // lies. The removal is finished: the replica asked for it.
+                // A file found empty is not one: it is an append that never
+                // completed, which goes where it is the last, and in the
+                // middle, where later appends followed on, holds the place
+                // of its batch (below).
                 drop(file);
                 log.remove(name)?;
                 stats.dropped += 1;
                 continue;
             }
             let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
-            let record = record_of(&bytes, *first);
             match check_batch(frame) {
                 Ok(h) if h.first.0 == *first => {
                     if record != Record::Whole(h) {
@@ -437,9 +458,12 @@ impl BatchStore {
                             continue;
                         }
                         Record::Whole(h) => Some(h),
-                        Record::Zero | Record::Damaged => decode_batch_header(frame)
-                            .ok()
-                            .filter(|h| h.first.0 == *first),
+                        // A marked one was taken out above.
+                        Record::Zero | Record::Damaged | Record::Removed => {
+                            decode_batch_header(frame)
+                                .ok()
+                                .filter(|h| h.first.0 == *first)
+                        }
                     };
                     stats.faulty += 1;
                     batches.push(Found {
@@ -675,17 +699,19 @@ impl BatchStore {
     }
 
     /// Removes the first file of `left`, and syncs the directory. With
-    /// `empty`, the file is first emptied and synced so: a crash that
-    /// forgets the removal, after a sync of the directory that failed,
-    /// brings back an empty file, which a start takes out, and never the
-    /// batch. Done once `left` is.
-    fn remove_next(&mut self, left: &mut Vec<String>, empty: bool) -> io::Result<Option<DiskDone>> {
+    /// `mark`, the file's record is first written over with the mark of a
+    /// removal and synced so: a crash that forgets the removal, after a
+    /// sync of the directory that failed, brings back a marked file, which
+    /// a start takes out wherever it lies, and never the batch. Done once
+    /// `left` is.
+    fn remove_next(&mut self, left: &mut Vec<String>, mark: bool) -> io::Result<Option<DiskDone>> {
         let Some(name) = left.first().cloned() else {
             return Ok(Some(DiskDone::Done));
         };
-        if empty {
+        if mark {
+            let first = batch_of(&name).ok_or_else(|| refuse("a file that holds no batch"))?;
             let mut file = self.log.open(&name)?;
-            file.set_len(0)?;
+            file.write_at(0, &removed_record(first))?;
             file.sync()?;
         }
         self.log.remove(&name)?;
