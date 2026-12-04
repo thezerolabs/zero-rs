@@ -52,6 +52,15 @@ fn final_status(status: u16) -> u16 {
 /// connection holds: where this is true, the connection is over its share
 /// by what it holds itself, and where a charge was refused and this is
 /// false, the room was short in the server's budget as a whole (DX11862).
+/// The same rule decides for output and for the bytes a client sends on a
+/// tunnel before the handler accepts it.
+///
+/// It looks at what a stream would hold, not at how fast its client takes
+/// it. A response the handler gives whole is charged whole before any of it
+/// can be sent, so one larger than the connection's share has no room
+/// however fast the client reads, and its reset counts against the client.
+/// That limit is kept: the share is the most one connection may hold, and a
+/// larger response is for a handler to stream.
 fn full_by_itself(budget: &Budget, more: usize) -> bool {
     budget
         .limit()
@@ -526,15 +535,8 @@ impl<H: HttpHandler> H2Carrier<H> {
             };
             let holds = stream.holds();
             if !stream.charge.hold(gateway.budget(), holds) {
-                // The charge is as it was. What it would have grown by is
-                // more than the budget the carrier was given has left of
-                // its own, or else a budget above that one was full.
                 let more = holds.saturating_sub(stream.charge.bytes());
-                if full_by_itself(gateway.budget(), more) {
-                    self.reset_for_client(id, error::CANCEL, gateway);
-                } else {
-                    self.reset_stream(id, error::CANCEL, gateway);
-                }
+                self.reset_for_want_of_room(id, more, gateway);
             }
         }
         if self.ping_acks > self.config.max_queued_ping_acks
@@ -547,6 +549,24 @@ impl<H: HttpHandler> H2Carrier<H> {
             );
         }
         self.out.len() != before
+    }
+
+    /// Resets a stream whose charge the budget would not grow by `more`
+    /// bytes; the charge is as it was. The reset counts against the client
+    /// where `more` is past what the budget the carrier was given has left
+    /// of its own, and not where a budget above that one was full
+    /// (DX11862).
+    pub(super) fn reset_for_want_of_room(
+        &mut self,
+        id: u32,
+        more: usize,
+        gateway: &mut dyn Dispatch,
+    ) {
+        if full_by_itself(gateway.budget(), more) {
+            self.reset_for_client(id, error::CANCEL, gateway);
+        } else {
+            self.reset_stream(id, error::CANCEL, gateway);
+        }
     }
 
     /// Makes a frame of the next thing a stream has to send, and gives the

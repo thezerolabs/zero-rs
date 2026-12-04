@@ -48,16 +48,17 @@ pub struct H2Config {
     /// reset of a stream that is open, the reset of a stream because the
     /// client broke a rule or went over a limit, and the reset of an
     /// extended CONNECT that the handler has not answered, when the client
-    /// ends it or sends bytes ahead of the answer that there is no room to
-    /// keep (DX11859). And by leaving what it asked for: the reset of a
-    /// response that it did not take in time, of streamed output that
-    /// outgrew [`H2Config::max_pending_output`], and of output that the
-    /// connection's own share of the server's budget had no room for
-    /// (DX11861, DX11862). Not counted are the resets a handler asks for or
-    /// brings on by asking for what the exchange does not allow, the reset
-    /// of output that found the server's budget full while its connection
-    /// kept to its share, and the reset that follows a complete response to
-    /// a request still arriving. This is the defence against the rapid
+    /// ends it or sends bytes ahead of the answer that the connection's own
+    /// share of the server's budget has no room to keep (DX11859). And by
+    /// leaving what it asked for: the reset of a response that it did not
+    /// take in time, of streamed output that outgrew
+    /// [`H2Config::max_pending_output`], and of output that the connection's
+    /// own share had no room for (DX11861, DX11862). Not counted are the
+    /// resets a handler asks for or brings on by asking for what the
+    /// exchange does not allow, the reset of output or early tunnel bytes
+    /// that found the server's budget full while the connection kept to its
+    /// share, and the reset that follows a complete response to a request
+    /// still arriving. This is the defence against the rapid
     /// reset attack.
     ///
     /// A client that is only slow is counted with the rest. No more

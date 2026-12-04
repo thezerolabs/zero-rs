@@ -649,8 +649,8 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// Resets a stream that is open because of something the client did
     /// that broke no rule and still leaves the carrier nothing else to do.
     /// It sent a frame: the end of a tunnel that the handler has not
-    /// answered, or bytes for such a tunnel that there is no room to keep
-    /// (DX11859). Or it left output lying that it had asked for: a response
+    /// answered, or bytes for such a tunnel that its connection's own share
+    /// of the server's budget has no room to keep (DX11859, DX11862). Or it left output lying that it had asked for: a response
     /// it did not take in time, streamed output past what may wait on a
     /// stream, or output past the connection's own share of the server's
     /// budget (DX11861, DX11862). The client had the exchange dropped, as

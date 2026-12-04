@@ -164,21 +164,27 @@
 //!   it on. By a frame it sends: the client's own reset of an open stream, a
 //!   reset that answers its mistake, and the reset of an extended `CONNECT`
 //!   that the handler has not answered, whether the client ended it or sent
-//!   bytes ahead of the answer that there was no room to keep. And by
-//!   leaving what it asked for: a response that it did not take in time,
-//!   streamed output that outgrew what may wait for it, and output that the
-//!   connection's own share of the server's budget had no room for. Resets
-//!   the carrier makes for other reasons do not count: a handler's
-//!   `HttpOut::Reset`, the reset for something a handler asks that the
-//!   exchange does not allow, output that found the server's budget full
-//!   while its connection kept to its share, and the reset after a complete
-//!   response to a request that is still arriving.
+//!   bytes ahead of the answer that the connection's own share of the
+//!   server's budget had no room to keep. And by leaving what it asked for:
+//!   a response that it did not take in time, streamed output that outgrew
+//!   what may wait for it, and output that the connection's own share had
+//!   no room for. Resets the carrier makes for other reasons do not count: a
+//!   handler's `HttpOut::Reset`, the reset for something a handler asks
+//!   that the exchange does not allow, output or early tunnel bytes that
+//!   found the server's budget full while the connection kept to its share,
+//!   and the reset after a complete response to a request that is still
+//!   arriving.
+//! * Whether output has room is judged by what a stream would hold, not by
+//!   how fast its client reads: a response a handler gives whole is charged
+//!   whole, so one larger than the connection's share is reset and counted
+//!   against the client however fast it is. A larger response is for a
+//!   handler to stream.
 //! * Which budget was full, the carrier reads from the one that
 //!   [`Dispatch`](zr_gateway::Dispatch) gives it: it takes that one for its
 //!   connection's share, as a server gives it. Where one budget is given to
 //!   the carriers of many connections with no share for each, output that
-//!   finds it full is counted against the client it was for, whoever filled
-//!   it.
+//!   finds it full, and early tunnel bytes that do, are counted against the
+//!   client they were for, whoever filled it.
 //! * Resets and SETTINGS frames are each counted over the
 //!   [`H2Config::reset_window`] that ends at the one being counted, so there
 //!   is no edge at which a count starts again. The count is kept in eight
