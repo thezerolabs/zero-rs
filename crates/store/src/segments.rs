@@ -4817,6 +4817,55 @@ mod tests {
     }
 
     #[test]
+    fn a_repaired_last_batch_has_its_frame_and_both_its_marks_whole() {
+        // Four batches in a segment of sixteen, the fourth's records at 10
+        // (the mark at the head of its write), 11 (its frame) and 12 (the
+        // mark that covers it). A start finds the fourth with one of its
+        // marks rotten as well as its frame, and the replica writes it
+        // again. After that all three of its records are whole, each in its
+        // own unit, so that losing them takes as many faults as it did once
+        // the append was answered.
+        for lost in [[10, 11], [11, 12]] {
+            let disk = formatted(56);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 4, b"repaired");
+            drop(store);
+            for unit in lost {
+                lose(&disk, 1, unit, Loss::Rot);
+            }
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(firsts(&found), [1, 2, 3, 4], "{lost:?}");
+            let op = DiskOp::Replace {
+                first: 4,
+                frame: frames[3].clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done, "{lost:?}");
+            drop(store);
+            disk.crash();
+            let shape = shape(16);
+            let layout = shape.layout();
+            let bytes = file_bytes(&disk, 1);
+            let unit =
+                |u: u32| &bytes[u as usize * UNIT as usize..(u as usize + 1) * UNIT as usize];
+            let head = Mark::decode(unit(10), layout, 1, shape.at(10));
+            let head =
+                head.unwrap_or_else(|| panic!("{lost:?}: the mark at the head is not whole"));
+            assert_eq!((head.through, head.end), (3, shape.at(12)), "{lost:?}");
+            let header = check_replica_frame(unit(11), layout).expect("the frame");
+            let covers = Mark::decode(unit(12), layout, 1, shape.at(12));
+            let covers =
+                covers.unwrap_or_else(|| panic!("{lost:?}: the covering mark is not whole"));
+            assert_eq!(
+                covers.copies,
+                vec![HeaderCopy { unit: 11, header }],
+                "{lost:?}"
+            );
+            let (_, found, _) = boot(&disk);
+            assert_eq!(report(&found), want(&frames), "{lost:?}");
+        }
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
