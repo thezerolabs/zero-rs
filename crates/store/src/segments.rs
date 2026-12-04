@@ -4583,6 +4583,36 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_frame_that_chains_on_in_the_file_after_a_lost_closing_mark_is_kept() {
+        // Three batches to a segment, the fourth in the second file. The
+        // mark that closes the first file is lost, rotten or gone, and so
+        // are both marks of the fourth. Its frame and the second file's
+        // header are whole, and it chains on the third, whose records are
+        // all whole.
+        for loss in [Loss::Rot, Loss::Gone] {
+            let disk = formatted(53);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 4, b"answered");
+            assert_eq!(place(&store, 4), (2, 2, 1));
+            drop(store);
+            lose(&disk, 1, 10, loss);
+            lose(&disk, 2, 1, Loss::Rot);
+            lose(&disk, 2, 3, loss);
+            for start in 0..2 {
+                let (store, found, _) = boot_n(&disk, 12);
+                assert_eq!(
+                    report(&found),
+                    want(&frames),
+                    "{loss:?}, start {start}: the fourth batch, answered, was dropped"
+                );
+                assert!(found.superblock.is_some());
+                drop(store);
+                disk.crash();
+            }
+        }
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
