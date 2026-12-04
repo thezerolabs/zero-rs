@@ -2571,4 +2571,47 @@ mod tests {
         la.stop();
         lb.stop();
     }
+
+    /// Fields of a hello, of a kind no node knows, that take exactly `n`
+    /// bytes; `n` is not 1.
+    fn fields(mut n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while n > 0 {
+            let mut len = (n - 2).min(200);
+            if n - 2 - len == 1 {
+                len -= 1;
+            }
+            out.extend_from_slice(&[0xf0, len as u8]);
+            out.extend(std::iter::repeat_n(0xaa, len));
+            n -= 2 + len;
+        }
+        out
+    }
+
+    /// `said` on the wire with `fields` after its fixed part.
+    fn hello_with(said: Hello, fields: &[u8]) -> Vec<u8> {
+        let mut out = said.bytes().to_vec();
+        out.extend_from_slice(fields);
+        let len = (out.len() - 4) as u32 | NODE_FRAME;
+        out[..4].copy_from_slice(&len.to_le_bytes());
+        let crc = zr_base::crc32c(&out[4 + NODE_HEAD..]).to_le_bytes();
+        out[6..10].copy_from_slice(&crc);
+        out
+    }
+
+    #[test]
+    fn a_hello_whose_frame_takes_up_to_a_kibibyte_is_answered_and_a_longer_one_is_none() {
+        let (links, _got, _held) = alone(2);
+        let bare = HELLO_BYTES - 4;
+        let longest = hello_with(hello(7, 1), &fields(1024 - bare));
+        assert_eq!(longest.len(), 4 + 1024);
+        assert_eq!(Hello::read(&longest[4..]), Some(hello(7, 1)));
+        let (raw, answer) = opened(&links, &longest);
+        assert!(answer.is_some());
+        drop(raw);
+        let (_, answer) = opened(&links, &hello_with(hello(7, 1), &fields(1025 - bare)));
+        assert_eq!(answer, None);
+        wait_for(|| links.stats().refused == 1);
+        links.stop();
+    }
 }
