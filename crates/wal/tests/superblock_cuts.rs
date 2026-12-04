@@ -5,6 +5,7 @@ mod cut;
 
 use std::sync::atomic::Ordering;
 
+use zr_base::crc::{crc32c, crc32c_append};
 use zr_core::{LogError, Lsn};
 use zr_io::{SimClock, SimDisk};
 
@@ -61,6 +62,22 @@ fn open_calls(disk: &SimDisk) -> (u64, SuperblockState, Vec<String>) {
     let cut = Cut::new(disk);
     let sb = Superblock::open(cut.dir(DIR)).unwrap();
     (sb.generation(), *sb.state(), cut.calls())
+}
+
+/// Writes `bytes` over the file `name`, durably.
+fn put(disk: &SimDisk, name: &str, bytes: &[u8]) {
+    let mut f = disk.dir(DIR).open(name).unwrap();
+    f.write_at(0, bytes).unwrap();
+    f.sync().unwrap();
+}
+
+/// `copy` as the copy of `generation`, sealed again.
+fn relabelled(copy: &[u8], generation: u64) -> Vec<u8> {
+    let mut b = copy.to_vec();
+    b[8..16].copy_from_slice(&generation.to_le_bytes());
+    let crc = crc32c_append(crc32c(&b[..4092]), &b[4096..]);
+    b[4092..4096].copy_from_slice(&crc.to_le_bytes());
+    b
 }
 
 #[test]
@@ -144,6 +161,83 @@ fn a_write_of_the_views_goes_to_both_copies_in_turn_each_synced_before_it_return
 }
 
 #[test]
+fn an_open_syncs_the_directory_before_its_first_write_and_writes_nothing_at_generation_0_or_at_the_last()
+ {
+    let dir = || "sync the directory".to_string();
+    let first = SUPERBLOCK_NAME;
+    // The twin holds the copy taken, `last()` at 5; the first file holds
+    // `state(3)` at 4, or no copy.
+    let rows = [
+        // The other whole: the copy taken written again in place, then the
+        // next generation into the other.
+        (
+            Other::Whole,
+            6,
+            vec![dir(), write(TWIN), sync(TWIN), write(first), sync(first)],
+        ),
+        // The other damaged: two generations, the other's first.
+        (
+            Other::Damaged,
+            7,
+            vec![dir(), write(first), sync(first), write(TWIN), sync(TWIN)],
+        ),
+        // The other missing: made, and its name synced, before the copy
+        // taken is written over.
+        (
+            Other::Lost,
+            7,
+            vec![
+                dir(),
+                format!("create {first}"),
+                write(first),
+                sync(first),
+                dir(),
+                write(TWIN),
+                sync(TWIN),
+            ],
+        ),
+        // The other of another length: removed and made again.
+        (
+            Other::Short,
+            7,
+            vec![
+                dir(),
+                format!("remove {first}"),
+                format!("create {first}"),
+                write(first),
+                sync(first),
+                dir(),
+                write(TWIN),
+                sync(TWIN),
+            ],
+        ),
+    ];
+    for (other, generation, calls) in rows {
+        assert_eq!(
+            open_calls(&before_open(3, other)),
+            (generation, last(), calls),
+            "the first file {other:?}"
+        );
+    }
+    // Generation 0: a superblock made again holds nothing to write again.
+    let disk = sim(3);
+    drop(open(&disk).unwrap());
+    assert_eq!(
+        open_calls(&disk),
+        (0, SuperblockState::default(), Vec::new())
+    );
+    // Whole copies at the last two generations, and the one below the last
+    // beside a damaged twin: the next generation would pass the last.
+    let disk = before_open(3, Other::Whole);
+    let copies = [first, TWIN].map(|name| disk.read_file(DIR, name).unwrap());
+    put(&disk, first, &relabelled(&copies[0], u64::MAX - 1));
+    put(&disk, TWIN, &relabelled(&copies[1], u64::MAX));
+    assert_eq!(open_calls(&disk), (u64::MAX, last(), Vec::new()));
+    assert!(disk.corrupt(DIR, TWIN, 100, 0x01));
+    assert_eq!(open_calls(&disk), (u64::MAX - 1, state(3), Vec::new()));
+}
+
+#[test]
 fn the_name_of_the_copy_an_open_takes_is_durable_before_the_other_is_written_over() {
     let disk = sim(9);
     let mut sb = open(&disk).unwrap();
@@ -181,6 +275,8 @@ enum Other {
     Whole,
     Damaged,
     Lost,
+    /// Of another length than a copy.
+    Short,
 }
 
 /// The state the twin holds at generation 5: a commit point alone, written
@@ -203,6 +299,11 @@ fn before_open(seed: u64, other: Other) -> SimDisk {
             let dir = disk.dir(DIR);
             dir.remove(SUPERBLOCK_NAME).unwrap();
             dir.sync().unwrap();
+        }
+        Other::Short => {
+            let mut f = disk.dir(DIR).open(SUPERBLOCK_NAME).unwrap();
+            f.set_len(4096).unwrap();
+            f.sync().unwrap();
         }
     }
     disk
