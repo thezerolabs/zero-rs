@@ -148,6 +148,34 @@ pub enum DiskDone {
 }
 
 /// One batch the store found when it started.
+///
+/// What a store that can start a replica ([`Boot::repairs`]) finds keeps
+/// three rules. A replica whose log is not whole offers it in a view change
+/// as one that ends no earlier than the first position of the last batch it
+/// acknowledged, and that holds only on these rules: a store that breaks
+/// them can lose a batch that a quorum committed.
+///
+/// 1. Every batch whose Append, Replace or Overwrite the store reported
+///    [`DiskDone::Done`], that no Truncate, Remove or Release has taken out
+///    since, and that ends after the base of the superblock reported, is
+///    found at every start, intact or faulty. The store drops a batch only
+///    when its write was never reported done, and tells that from what it
+///    wrote before it reported it, never from damage: a batch that cannot
+///    be read is found faulty, not dropped.
+/// 2. The last batch is found by itself, at its own first position, whether
+///    or not its header can be read. It is never merged into the batch
+///    before it, as it would be if a run without headers at the end of the
+///    log were found as one batch: that would put the end of the log the
+///    replica offers below a batch it acknowledged. Batches before the last
+///    may be found as runs.
+/// 3. A start that cannot keep 1 and 2 reports no superblock, or fails. A
+///    replica that does not trust its start takes no part in a view change
+///    until it has followed a primary.
+///
+/// What a store cannot see is beyond these rules: a write the disk lost or
+/// put in another place, read back as zeros where the store keeps what
+/// tells it that a write completed, makes a batch reported done look like an
+/// append that never completed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     /// The batch's first position.
@@ -176,6 +204,11 @@ pub struct Boot {
     /// the batches over a range of positions, write a batch before batches
     /// that follow it, and tell a position where no batch starts from one
     /// it cannot tell of. A replica does not start on a store that cannot.
+    ///
+    /// A store that can finds its batches by the rules on [`Found`]: every
+    /// batch it reported written is found, faulty if it cannot be read, and
+    /// the last batch is found by itself, at its own first position, never
+    /// merged into a run without headers before it.
     pub repairs: bool,
 }
 
