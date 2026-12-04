@@ -27,6 +27,7 @@ zr-core = { package = "zero-rs-core", path = "../crates/core" }
 zr-io = { package = "zero-rs-io", path = "../crates/io" }
 zr-wal = { package = "zero-rs-wal", path = "../crates/wal", features = ["fuzzing"] }
 zr-store = { package = "zero-rs-store", path = "../crates/store" }
+zr-state = { package = "zero-rs-state", path = "../crates/state" }
 zr-blob = { package = "zero-rs-blob", path = "../crates/blob" }
 zr-engine = { package = "zero-rs-engine", path = "../crates/engine" }
 zr-gateway = { package = "zero-rs-gateway", path = "../crates/gateway" }
@@ -136,6 +137,48 @@ bench = false
 [[bin]]
 name = "fuzz_replica_segment"
 path = "fuzz_targets/fuzz_replica_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_block"
+path = "fuzz_targets/fuzz_state_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_ranges"
+path = "fuzz_targets/fuzz_state_ranges.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_filter"
+path = "fuzz_targets/fuzz_state_filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_index"
+path = "fuzz_targets/fuzz_state_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_footer"
+path = "fuzz_targets/fuzz_state_footer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_id"
+path = "fuzz_targets/fuzz_state_id.rs"
 test = false
 doc = false
 bench = false

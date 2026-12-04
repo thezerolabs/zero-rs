@@ -1324,6 +1324,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero-rs-state"
+version = "0.2.0"
+dependencies = [
+ "sha2",
+ "zero-rs-base",
+]
+
+[[package]]
 name = "zero-rs-store"
 version = "0.2.0"
 dependencies = [

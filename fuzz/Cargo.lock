@@ -351,6 +351,7 @@ dependencies = [
  "zero-rs-jmap",
  "zero-rs-mqtt",
  "zero-rs-smtp",
+ "zero-rs-state",
  "zero-rs-store",
  "zero-rs-testkit",
  "zero-rs-wal",
@@ -456,6 +457,14 @@ dependencies = [
  "bytes",
  "zero-rs-core",
  "zero-rs-gateway",
+]
+
+[[package]]
+name = "zero-rs-state"
+version = "0.2.0"
+dependencies = [
+ "sha2",
+ "zero-rs-base",
 ]
 
 [[package]]
