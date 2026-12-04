@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use zr_core::record::RecordView;
 use zr_core::{
-    App, DecideCtx, Hooks, KeyRange, Log, LogReader, Lsn, NotLoaded, StateStore, StateVersion,
-    StoreError, TableId, Timestamp,
+    App, DecideCtx, Hooks, KeyRange, Log, Lsn, NotLoaded, StateStore, StateVersion, StoreError,
+    TableId, Timestamp,
 };
 use zr_state::MemStore;
 use zr_testkit::MemLog;
@@ -197,7 +197,7 @@ fn hook_and_decide_see_the_records_position() {
     let first = rig.send(b"c", count);
     let held = rig.quiet();
     assert!(!held.is_empty(), "the count missed and waits for its load");
-    assert!(rig.out.get(&first).is_none(), "{:?}", rig.out.get(&first));
+    assert!(!rig.out.contains_key(&first), "{:?}", rig.out.get(&first));
 
     rig.at(200);
     let put = Command::Put {
@@ -276,7 +276,7 @@ fn a_miss_in_the_hook_is_a_miss_of_the_run() {
     let t = rig.send(b"p", put);
     let held = rig.quiet();
     assert!(!held.is_empty(), "the hook's read is loaded");
-    assert!(rig.out.get(&t).is_none(), "{:?}", rig.out.get(&t));
+    assert!(!rig.out.contains_key(&t), "{:?}", rig.out.get(&t));
     let s = rig.e.stats();
     assert_eq!((s.rejected, s.parked), (0, 1), "{s:?}");
     assert!(s.misses >= 1, "{s:?}");

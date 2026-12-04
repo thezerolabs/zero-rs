@@ -675,11 +675,23 @@ impl Driver {
         {
             self.stats.copies += 1;
         }
+    }
+
+    /// After the engine's turn, which took any version handed over: empties
+    /// its table as the seed chooses, which the engine does only when the
+    /// version it holds has every position it gave out. That is seldom so
+    /// while commands keep coming, so a step that settles the world empties
+    /// it more often.
+    pub(crate) fn after_turn<A: App, H: Hooks<A>>(
+        &mut self,
+        engine: &mut Engine<A, u64, H>,
+        rng: &mut Rng,
+        all: bool,
+    ) {
         if self.forget
-            && !all
             && self.given
             && self.jobs.is_empty()
-            && rng.chance(1, 16)
+            && rng.chance(1, if all { 4 } else { 16 })
             && engine.forget()
         {
             self.stats.forgotten += 1;

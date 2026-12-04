@@ -791,6 +791,10 @@ where
         }
         engine.set_time(self.clock.wall());
         engine.tick();
+        if self.oracle.is_some() {
+            self.driver
+                .after_turn(engine, &mut self.rng, follow == Follow::All);
+        }
         let durable = reader.last();
         self.history.seen_durable(durable);
         let stopped = engine.is_stopped();
