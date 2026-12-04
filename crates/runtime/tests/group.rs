@@ -1369,12 +1369,13 @@ fn a_committed_round_of_a_group_of_three_counts_the_same_hand_offs_and_wake_ups_
 /// A hello as a node sends it first on each connection to another: a frame
 /// of the node, not of a partition, as bit 31 of its length says, of kind
 /// 1 and of the first version of that kind, with the CRC-32C of what
-/// follows it, then the cluster, the node, and the lowest and highest
-/// versions of the peer protocol it speaks.
-fn hello(cluster: u64, node: u16, lowest: u16, highest: u16) -> Vec<u8> {
+/// follows it, then the cluster, the node, the node `to` it is meant for,
+/// and the lowest and highest versions of the peer protocol it speaks.
+fn hello(cluster: u64, node: u16, to: u16, lowest: u16, highest: u16) -> Vec<u8> {
     let mut rest = Vec::new();
     rest.extend_from_slice(&cluster.to_le_bytes());
     rest.extend_from_slice(&node.to_le_bytes());
+    rest.extend_from_slice(&to.to_le_bytes());
     rest.extend_from_slice(&lowest.to_le_bytes());
     rest.extend_from_slice(&highest.to_le_bytes());
     let len = (2 + 4 + rest.len()) as u32;
@@ -1436,11 +1437,11 @@ fn a_message_of_a_tag_this_node_does_not_know_is_dropped_counted_and_recorded_an
     // A peer that says it is node 1, and speaks the first version only.
     let mut conn = TcpStream::connect(peers[0]).unwrap();
     conn.set_read_timeout(Some(PATIENCE)).unwrap();
-    conn.write_all(&hello(7, 1, 1, 1)).unwrap();
+    conn.write_all(&hello(7, 1, 0, 1, 1)).unwrap();
     // The node answers with its own hello.
-    let mut answer = [0u8; 24];
+    let mut answer = [0u8; 26];
     conn.read_exact(&mut answer).unwrap();
-    assert_eq!(answer[..], hello(7, 0, 1, 1)[..]);
+    assert_eq!(answer[..], hello(7, 0, 1, 1, 1)[..]);
 
     // A message that begins as every message does, with its tag, cluster,
     // partition, sender and view, but of a tag the first version does not

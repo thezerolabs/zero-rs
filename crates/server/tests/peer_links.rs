@@ -272,13 +272,15 @@ type Intruder = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 /// The hello a node of cluster 0, as the links here are, says after the
 /// replica numbers: a frame of the node, as bit 31 of its length says, of
 /// kind 1 and of the first version of that kind, with the CRC-32C of what
-/// follows it, then the cluster, the node `from`, and the lowest and
-/// highest versions of the peer protocol it speaks, here those a node
-/// speaks unless told otherwise.
+/// follows it, then the cluster, the node `from`, the node it is meant for,
+/// replica 1, which every hello here is said to, and the lowest and highest
+/// versions of the peer protocol it speaks, here those a node speaks unless
+/// told otherwise.
 fn hello(from: u16) -> Vec<u8> {
     let versions = zr_cluster::Versions::RELEASED;
     let mut rest = 0u64.to_le_bytes().to_vec();
     rest.extend_from_slice(&from.to_le_bytes());
+    rest.extend_from_slice(&1u16.to_le_bytes());
     rest.extend_from_slice(&versions.lowest().to_le_bytes());
     rest.extend_from_slice(&versions.highest().to_le_bytes());
     let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
@@ -320,7 +322,7 @@ fn intrude(
     if said.is_some() {
         // The node's hello, which it answers a hello with, once it has
         // taken the replica the certificate proved.
-        let mut answer = [0u8; 24];
+        let mut answer = [0u8; 26];
         let _ = stream.read_exact(&mut answer);
     }
     (said, stream)
