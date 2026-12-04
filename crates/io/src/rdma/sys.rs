@@ -66,6 +66,13 @@ pub(crate) struct IbvContextOps {
 impl IbvContextOps {
     /// A table whose every entry is null: for a context a test or a
     /// stand-in builds, with the entries it needs filled in.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used only by the tests' fakes until the stand-in uses it"
+        )
+    )]
     pub(crate) const NULL: Self = Self {
         _first: [ptr::null_mut(); 11],
         poll_cq: None,
@@ -588,22 +595,30 @@ impl IbvWc {
 }
 
 /// Declares constants of the header and a table of them for the layout test.
+/// One marked `#[cfg(test)]` is read by that test alone: the binding does not
+/// use it, and it is kept so that the test checks the enumeration around the
+/// values the binding does use.
 macro_rules! constants {
-    ($($name:ident: $ty:ty = $value:expr;)*) => {
-        $(pub(crate) const $name: $ty = $value;)*
+    ($($(#[$attr:meta])* $name:ident: $ty:ty = $value:expr;)*) => {
+        $($(#[$attr])* pub(crate) const $name: $ty = $value;)*
         #[cfg(test)]
         pub(crate) const CONSTANTS: &[(&str, i64)] = &[$((stringify!($name), $name as i64)),*];
     };
 }
 
 constants! {
+    #[cfg(test)]
     IBV_NODE_CA: c_int = 1;
+    #[cfg(test)]
     IBV_TRANSPORT_IB: c_int = 0;
     IBV_TRANSPORT_IWARP: c_int = 1;
+    #[cfg(test)]
     IBV_FORK_DISABLED: c_uint = 0;
+    #[cfg(test)]
     IBV_FORK_ENABLED: c_uint = 1;
     IBV_FORK_UNNEEDED: c_uint = 2;
     IBV_PORT_ACTIVE: u32 = 4;
+    #[cfg(test)]
     IBV_LINK_LAYER_UNSPECIFIED: u8 = 0;
     IBV_LINK_LAYER_INFINIBAND: u8 = 1;
     IBV_LINK_LAYER_ETHERNET: u8 = 2;
@@ -611,12 +626,16 @@ constants! {
     IBV_GID_TYPE_ROCE_V1: u32 = 1;
     IBV_GID_TYPE_ROCE_V2: u32 = 2;
     IBV_MTU_256: u32 = 1;
+    #[cfg(test)]
     IBV_MTU_512: u32 = 2;
+    #[cfg(test)]
     IBV_MTU_1024: u32 = 3;
+    #[cfg(test)]
     IBV_MTU_2048: u32 = 4;
     IBV_MTU_4096: u32 = 5;
     IBV_ACCESS_LOCAL_WRITE: c_int = 1;
     IBV_QPT_RC: u32 = 2;
+    #[cfg(test)]
     IBV_QPS_RESET: u32 = 0;
     IBV_QPS_INIT: u32 = 1;
     IBV_QPS_RTR: u32 = 2;
@@ -643,10 +662,14 @@ constants! {
     IBV_SEND_SIGNALED: c_uint = 1 << 1;
     IBV_SEND_INLINE: c_uint = 1 << 3;
     IBV_WC_SUCCESS: u32 = 0;
+    #[cfg(test)]
     IBV_WC_LOC_LEN_ERR: u32 = 1;
     IBV_WC_WR_FLUSH_ERR: u32 = 5;
+    #[cfg(test)]
     IBV_WC_RETRY_EXC_ERR: u32 = 12;
+    #[cfg(test)]
     IBV_WC_RNR_RETRY_EXC_ERR: u32 = 13;
+    #[cfg(test)]
     IBV_WC_SEND: u32 = 0;
     IBV_WC_RECV: u32 = 1 << 7;
     IBV_WC_WITH_IMM: c_uint = 1 << 1;
@@ -658,17 +681,21 @@ constants! {
     IBV_EVENT_SQ_DRAINED: u32 = 5;
     IBV_EVENT_PATH_MIG: u32 = 6;
     IBV_EVENT_PATH_MIG_ERR: u32 = 7;
+    #[cfg(test)]
     IBV_EVENT_DEVICE_FATAL: u32 = 8;
     IBV_EVENT_PORT_ACTIVE: u32 = 9;
     IBV_EVENT_PORT_ERR: u32 = 10;
     IBV_EVENT_LID_CHANGE: u32 = 11;
     IBV_EVENT_PKEY_CHANGE: u32 = 12;
     IBV_EVENT_SM_CHANGE: u32 = 13;
+    #[cfg(test)]
     IBV_EVENT_SRQ_ERR: u32 = 14;
+    #[cfg(test)]
     IBV_EVENT_SRQ_LIMIT_REACHED: u32 = 15;
     IBV_EVENT_QP_LAST_WQE_REACHED: u32 = 16;
     IBV_EVENT_CLIENT_REREGISTER: u32 = 17;
     IBV_EVENT_GID_CHANGE: u32 = 18;
+    #[cfg(test)]
     IBV_EVENT_WQ_FATAL: u32 = 19;
 }
 
