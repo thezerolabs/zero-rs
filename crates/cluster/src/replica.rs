@@ -4476,4 +4476,72 @@ mod tests {
         assert!(r.asking.is_none(), "the round under way is dropped");
         assert_eq!(r.role(), Role::Backup);
     }
+
+    /// The header of a batch of one record at `first`, after `parent`.
+    fn header(first: u64, parent: u64) -> BatchHeader {
+        BatchHeader {
+            first: Lsn(first),
+            count: 1,
+            view: 1,
+            parent,
+            body_len: 8,
+            body_crc: first as u32,
+        }
+    }
+
+    /// A snapshot is installed over a log that does not know its chain hash
+    /// at the snapshot's base, where the batch that ends there has no
+    /// header. The batch after it gained its header after the start, and
+    /// that header names a parent other than the snapshot's chain hash at
+    /// the base: it shows the batches after the base to differ from the
+    /// committed log, so they go.
+    #[test]
+    fn an_install_cuts_the_batches_after_its_base_where_the_next_header_names_another_parent() {
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        let h1 = header(1, 0);
+        let h2 = header(2, h1.hash());
+        let h4 = header(4, 0xdead);
+        let h5 = header(5, h4.hash());
+        let found = |first, header: Option<BatchHeader>| Found {
+            first,
+            header,
+            intact: header.is_some(),
+        };
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                ..SuperblockState::default()
+            }),
+            batches: vec![
+                found(1, Some(h1)),
+                found(2, Some(h2)),
+                found(3, None),
+                found(4, None),
+                found(5, Some(h5)),
+            ],
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        assert_eq!(r.log.hash_at(3), None, "nothing tells the chain hash at 3");
+        // Batch 4 gains its header, as a catch-up that shows the same batch
+        // gives it.
+        let i = r.log.index_holding(4).expect("the log holds 4");
+        r.log.learn(i, h4.hash(), Some(h4));
+        assert_eq!(r.log.hash_at(3), None);
+        out.clear();
+        let id = SnapId {
+            lsn: 3,
+            total: 0,
+            base: 3,
+            base_hash: 0xbeef,
+        };
+        r.installed(id, &mut out);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { after: 3 }))),
+            "the batches after the base are cut: {out:?}"
+        );
+        assert_eq!(r.log.head(), 3);
+    }
 }
