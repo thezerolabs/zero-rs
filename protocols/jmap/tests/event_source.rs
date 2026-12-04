@@ -52,7 +52,7 @@ impl Fixture {
         let mut request = HttpRequest::new(Version::H2, method, target);
         request.headers.push("authorization", "Bearer t0ken");
         for &(name, value) in fields {
-            request.headers.push(name, value);
+            request.headers.push(name.to_string(), value.to_string());
         }
         let mut out = Vec::new();
         self.handler
