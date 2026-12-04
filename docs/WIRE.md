@@ -658,7 +658,9 @@ id 1 is kept for the address a node says it listens at.
    who it is. So do a hello of another kind, one of version 0 of the kind,
    one whose CRC does not match, one whose fields do not fill it, one whose
    range holds no version (a lowest of 0, or a lowest above the highest),
-   and a hello that has not come whole within the setup time, 2 seconds.
+   and a hello that has not come whole within the setup time, 2 seconds
+   from the connection, over TLS as over plain TCP, however its bytes are
+   spaced.
 3. The node that accepts checks the cluster, that the hello is meant for
    it, and the node. A hello meant for another node is refused before the
    connection counts as that peer's, so a node with a wrong list of peers

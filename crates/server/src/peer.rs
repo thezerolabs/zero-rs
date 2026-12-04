@@ -592,12 +592,19 @@ fn write_out(tls: &mut rustls::Connection, io: &mut dyn Write) -> io::Result<()>
 }
 
 /// Reads into `buf` what the peer sent over `tls`, taking records from
-/// `io` as they are needed.
+/// `io` when none are waiting. It reads `io` at most once: if that makes no
+/// bytes whole, it says so as a read that timed out does, with
+/// [`io::ErrorKind::WouldBlock`], so that its caller looks at its deadline
+/// and at a stop of the links between reads of the socket. Otherwise a
+/// peer that sent a record of up to 16 KiB a byte at a time, each in time
+/// for the next read, would keep its caller in one read for as long as the
+/// record took to come, past the two seconds a hello may take.
 fn read_through<S: Read + Write>(
     tls: &mut rustls::Connection,
     io: &mut S,
     buf: &mut [u8],
 ) -> io::Result<usize> {
+    let mut read = false;
     loop {
         match tls.reader().read(buf) {
             // Nothing is waiting: more records are needed.
@@ -606,6 +613,10 @@ fn read_through<S: Read + Write>(
             // close_notify, an error after a bare end of the socket.
             done => return done,
         }
+        if read {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        read = true;
         tls.read_tls(io)?;
         if let Err(e) = tls.process_new_packets() {
             // Tell the peer why, if the socket takes it.
