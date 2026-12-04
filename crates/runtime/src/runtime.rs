@@ -937,8 +937,10 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
     }
 }
 
-/// How a runtime is doing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// How a runtime is doing. A later release may tell more, so it is made
+/// outside this crate from [`Health::default`], a runtime of no partitions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Health {
     /// The number of partitions.
     pub partitions: u32,

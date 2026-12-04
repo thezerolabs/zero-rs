@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_runtime::{
-    Inbound, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLinks, Refusal, TcpLinks,
+    Inbound, LinkConfig, LinkRefused, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks,
 };
 use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -306,7 +306,7 @@ impl TlsLinks {
     }
 
     /// The links refused at their hello, as [`TcpLinks::refusals`] says.
-    pub fn refusals(&self) -> Vec<Refusal> {
+    pub fn refusals(&self) -> Vec<LinkRefused> {
         self.links.refusals()
     }
 }

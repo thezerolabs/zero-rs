@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_runtime::{
-    Call, DirStorage, GroupConfig, Inbound, LinkConfig, LinkRefusal, Outcome, PeerLinks, Refusal,
-    ReplicaConfig, Runtime, TcpLinks,
+    Call, DirStorage, GroupConfig, Inbound, LinkConfig, LinkRefusal, LinkRefused, Outcome,
+    PeerLinks, ReplicaConfig, Runtime, TcpLinks,
 };
 use zr_cluster::{Body, Message, Versions};
 use zr_core::{IdemKey, RefusalCode};
@@ -423,7 +423,7 @@ fn pair(a: Versions, b: Versions) -> (TcpLinks, Arc<Collect>, TcpLinks, Arc<Coll
 
 /// The refusal of `links` by `peer` at the end that `dialled` says, if
 /// the links recorded one.
-fn refusal(links: &TcpLinks, peer: u16, dialled: bool) -> Option<Refusal> {
+fn refusal(links: &TcpLinks, peer: u16, dialled: bool) -> Option<LinkRefused> {
     links
         .refusals()
         .into_iter()
@@ -480,7 +480,7 @@ fn two_nodes_that_share_no_version_refuse_the_link_at_both_ends_and_say_why() {
     // is on its way leaves that hello without an answer, which the other
     // records too, as such.
     for links in [&la, &lb] {
-        let (refusals, unanswered): (Vec<Refusal>, Vec<Refusal>) = links
+        let (refusals, unanswered): (Vec<LinkRefused>, Vec<LinkRefused>) = links
             .refusals()
             .into_iter()
             .partition(|r| matches!(r.why, LinkRefusal::NoSharedVersion { .. }));

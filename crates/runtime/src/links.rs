@@ -373,8 +373,10 @@ impl LinkConfig {
 }
 
 /// What a node's links did, counted from their start, and the connections
-/// from peers they read now.
+/// from peers they read now. A later release may count more, so it is made
+/// outside this crate from [`LinkStats::default`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LinkStats {
     /// Messages written to a peer's connection.
     pub sent: u64,
@@ -454,7 +456,7 @@ pub struct LinkStats {
     pub skipped: u64,
 }
 
-/// Why a link was refused at its hello: a [`Refusal`] says it, with which
+/// Why a link was refused at its hello: a [`LinkRefused`] says it, with which
 /// peer and at which end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -538,10 +540,11 @@ impl fmt::Display for LinkRefusal {
     }
 }
 
-/// A link refused at its hello, as [`TcpLinks::refusals`] records it.
+/// A link refused at its hello, as [`TcpLinks::refusals`] records it. Not
+/// to be taken for [`zr_core::Refusal`], a request's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Refusal {
+pub struct LinkRefused {
     /// The replica the peer is: the one dialled, the one it proved, or the
     /// one its hello said. None for a connection taken over plain TCP that
     /// brought no hello.
@@ -681,7 +684,7 @@ struct State {
     /// The version the link to each replica speaks, by its number.
     versions: Box<[AtomicU16]>,
     /// The newest refusals, oldest first, at most [`REFUSALS_KEPT`].
-    refusals: Mutex<VecDeque<Refusal>>,
+    refusals: Mutex<VecDeque<LinkRefused>>,
 }
 
 impl State {
@@ -696,14 +699,15 @@ impl State {
         if matches!(why, LinkRefusal::NoSharedVersion { .. }) {
             self.versions_refused.fetch_add(1, Ordering::Relaxed);
         }
-        let same =
-            |r: &Refusal| (r.peer, r.address, r.dialled, r.why) == (peer, address, dialled, why);
+        let same = |r: &LinkRefused| {
+            (r.peer, r.address, r.dialled, r.why) == (peer, address, dialled, why)
+        };
         let refusal = match kept.iter().position(same).and_then(|at| kept.remove(at)) {
-            Some(again) => Refusal {
+            Some(again) => LinkRefused {
                 times: again.times + 1,
                 ..again
             },
-            None => Refusal {
+            None => LinkRefused {
                 peer,
                 address,
                 dialled,
@@ -1178,7 +1182,7 @@ impl TcpLinks {
     /// it was refused for the same reason, at the same end. A link refused
     /// is counted in [`LinkStats`] too; this says why. Nothing is logged
     /// here: an embedding program logs from it.
-    pub fn refusals(&self) -> Vec<Refusal> {
+    pub fn refusals(&self) -> Vec<LinkRefused> {
         lock(&self.state.refusals).iter().copied().collect()
     }
 
@@ -2437,14 +2441,14 @@ mod tests {
         assert_eq!(
             links.refusals(),
             [
-                Refusal {
+                LinkRefused {
                     peer: Some(1),
                     address: at,
                     dialled: false,
                     why: LinkRefusal::OtherCluster { ours: 7, theirs: 8 },
                     times: 1,
                 },
-                Refusal {
+                LinkRefused {
                     peer: None,
                     address: at,
                     dialled: false,
@@ -2777,7 +2781,7 @@ mod tests {
                 }
             }
         });
-        let of = |peer: u16| -> Vec<Refusal> {
+        let of = |peer: u16| -> Vec<LinkRefused> {
             links
                 .refusals()
                 .into_iter()
