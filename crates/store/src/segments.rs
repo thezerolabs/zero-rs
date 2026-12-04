@@ -3712,6 +3712,74 @@ mod tests {
     }
 
     #[test]
+    fn a_last_write_past_the_commit_point_that_lost_every_unit_ends_the_log_open_and_the_start_writes_nothing()
+     {
+        let disk = formatted(43);
+        let (mut store, _, _) = boot(&disk);
+        let mut frames = append(&mut store, 3, b"committed");
+        let last = check_batch(&frames[2]).unwrap();
+        let state = SuperblockState {
+            cluster_id: 9,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: last.last(),
+            commit_chain_hash: last.hash(),
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        extend(&mut store, &mut frames, 1, b"answered");
+        assert_eq!(place(&store, 4), (1, 11, 1));
+        drop(store);
+        // Every mark and the header of the first frame, as in the test
+        // before, and the frame of 4: the units of the last write hold
+        // nothing whole.
+        for unit in [1, 2, 3, 4, 6, 7, 9, 10, 11, 12] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let bytes = || {
+            let file = disk.dir(LOG).open(&segment_file(1)).unwrap();
+            let mut bytes = vec![0; file.len().unwrap() as usize];
+            assert!(read_full(&*file, 0, &mut bytes).unwrap());
+            bytes
+        };
+        let before = bytes();
+        let open = vec![
+            (1, false, false),
+            (2, true, true),
+            (3, true, true),
+            (4, false, false),
+        ];
+        let (store, found, _) = boot(&disk);
+        assert_eq!(
+            found_as(&found),
+            open,
+            "the start dropped the last write, which lies past its superblock's commit point"
+        );
+        assert!(store.open);
+        assert_eq!(store.counters().start_steps, 0);
+        assert!(bytes() == before, "the start wrote at an open end");
+        drop(store);
+        disk.crash();
+        let (mut store, found, _) = boot(&disk);
+        assert_eq!(found_as(&found), open);
+        assert!(bytes() == before, "the second start wrote at an open end");
+        // Written again, the batches close the log.
+        for k in [3, 0] {
+            let op = DiskOp::Replace {
+                first: k as u64 + 1,
+                frame: frames[k].clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+        }
+        assert!(!store.open);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
