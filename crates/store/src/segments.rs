@@ -4757,6 +4757,41 @@ mod tests {
     }
 
     #[test]
+    fn a_torn_next_append_whose_frame_landed_whole_and_whose_head_mark_did_not_is_cleared_and_the_superblock_reported()
+     {
+        // A torn write leaves some of its sectors new and some old, so the
+        // first write of an append never answered can leave its frame whole
+        // and the unit of its head mark as it was. That frame is the next
+        // append: it starts after the last batch and chains on it. With no
+        // damage, every start reports the superblock and every batch
+        // answered: in a segment the append went on in, and in one it began.
+        for (n, seq, head, covers) in [(16, 1, 10, 12), (12, 2, 1, 3)] {
+            let disk = formatted(54);
+            let (mut store, _, _) = boot_n(&disk, n);
+            let frames = append(&mut store, 4, b"next");
+            assert_eq!(place(&store, 4).0, seq);
+            drop(store);
+            lose(&disk, seq, head, Loss::Gone);
+            lose(&disk, seq, covers, Loss::Gone);
+            for start in 0..2 {
+                let (store, found, _) = boot_n(&disk, n);
+                let got = report(&found);
+                assert!(
+                    got == want(&frames[..3]) || got == want(&frames),
+                    "segments of {n}, start {start}: {:?}",
+                    found_as(&found)
+                );
+                assert!(
+                    found.superblock.is_some(),
+                    "segments of {n}, start {start}: no superblock after a crash and no damage"
+                );
+                drop(store);
+                disk.crash();
+            }
+        }
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
