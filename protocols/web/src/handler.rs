@@ -515,7 +515,8 @@ impl GatewayHandler {
     }
 
     /// Carries out a step of an exchange, and the steps that follow it for
-    /// as long as the gateway refuses at once.
+    /// as long as each is over at once: the gateway refuses it, or judges
+    /// it.
     fn advance(
         &mut self,
         stream: u64,
@@ -554,6 +555,16 @@ impl GatewayHandler {
                         }
                     });
                     (state, asked)
+                }
+                Step::Judge { mut message, state } => {
+                    // Judged at once: no request id, nothing kept.
+                    message.early |= origin.early;
+                    let reply = match gateway.judge(message) {
+                        Ok(()) => Reply::Signalled,
+                        Err(refusal) => Reply::Refused(refusal),
+                    };
+                    step = binding.resume(state, reply);
+                    continue;
                 }
                 Step::StoreBlob {
                     data,

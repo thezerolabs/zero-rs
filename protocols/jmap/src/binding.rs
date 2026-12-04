@@ -45,6 +45,13 @@ pub const EVENT_SOURCE_PATH: &str = "/jmap/eventsource/";
 /// when [`JmapConfig::session_per_caller`] is set.
 pub const SESSION_QUERY: &str = "jmap.session";
 
+/// The name of the message the gateway's checks judge for each request to
+/// the API endpoint before its body is read: a query with the request's
+/// bearer token as its credential, no key and no payload, which is never
+/// sent on. A check that judges by name sees one of these per request, as
+/// well as one message per method call.
+pub const REQUEST_NAME: &str = "zr.jmap.request";
+
 /// The header field that carries the id a client gives a request.
 const REQUEST_ID: &str = "idempotency-key";
 
@@ -116,6 +123,10 @@ struct Exchange {
     /// What the result references of the request may still read, in bytes.
     budget: usize,
 }
+
+/// A request to the API endpoint whose caller the gateway's checks are
+/// judging; its body is read once they let it through.
+struct Judging(HttpRequest);
 
 /// What a request other than one to the API endpoint waits for.
 enum Ask {
@@ -326,7 +337,10 @@ impl JmapBinding {
         }
     }
 
-    /// Starts on a request to the API endpoint.
+    /// Starts on a request to the API endpoint: unless it came as early
+    /// data, its caller is judged by the gateway's checks, with its bearer
+    /// token, before anything in its body is looked at, so that a caller
+    /// they refuse learns nothing about how its body would have been read.
     fn api(&self, http: HttpRequest) -> Step {
         if http.early {
             // A request may hold commands, and which of them could be sent
@@ -335,6 +349,18 @@ impl JmapBinding {
                           handshake is complete.";
             return Step::Respond(error::problem(425, error::PLAIN, detail));
         }
+        let mut message = Message::new(Kind::Query, 0);
+        message.name = Bytes::from_static(REQUEST_NAME.as_bytes());
+        message.credential = bearer_token(&http.headers);
+        Step::Judge {
+            message,
+            state: Box::new(Judging(http)),
+        }
+    }
+
+    /// Reads a request to the API endpoint whose caller the checks let
+    /// through, and makes its calls.
+    fn read(&self, http: HttpRequest) -> Step {
         let body = &http.body;
         if body.len() > self.max_size_request {
             let detail = "The request is larger than the server is willing to process.";
@@ -532,6 +558,16 @@ impl HttpBinding for JmapBinding {
                 };
                 exchange.responses.push(method_response(name, id, reply));
                 return self.run(exchange);
+            }
+            Err(state) => state,
+        };
+        let state = match state.downcast::<Judging>() {
+            Ok(judging) => {
+                return match reply {
+                    Reply::Signalled => self.read(judging.0),
+                    Reply::Refused(refusal) => Step::Respond(refused(&refusal)),
+                    _ => Step::Respond(lost()),
+                };
             }
             Err(state) => state,
         };

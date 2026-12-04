@@ -75,13 +75,15 @@ pub fn calls(calls: &str) -> HttpRequest {
     post(format!(r#"{{"using":["{CORE}"],"methodCalls":{calls}}}"#))
 }
 
-/// How an exchange ended: the response, and the messages the gateway was
-/// handed on the way, in order.
+/// How an exchange ended: the response, the messages the gateway was
+/// handed on the way, in order, and those its checks were given to judge.
 pub struct Outcome {
     /// The response.
     pub response: HttpResponse,
     /// What the gateway was handed.
     pub messages: Vec<Message>,
+    /// What the gateway's checks judged, which went no further.
+    pub judged: Vec<Message>,
 }
 
 impl Outcome {
@@ -122,24 +124,13 @@ impl Outcome {
 
 /// Runs an exchange to its end. `answer` plays the gateway and the
 /// application behind it: it is shown each message and gives the reply.
+/// The gateway's checks let through every message they are given to judge.
 pub fn exchange(
     binding: &JmapBinding,
     request: HttpRequest,
-    mut answer: impl FnMut(&Message) -> Reply,
+    answer: impl FnMut(&Message) -> Reply,
 ) -> Outcome {
-    let mut messages = Vec::new();
-    let mut step = binding.start(request, &ConnInfo::memory(1));
-    loop {
-        match step {
-            Step::Respond(response) => return Outcome { response, messages },
-            Step::Submit { message, state } => {
-                let reply = answer(&message);
-                messages.push(message);
-                step = binding.resume(state, reply);
-            }
-            _ => panic!("a JMAP exchange only responds and submits"),
-        }
-    }
+    exchange_judged(binding, request, |_| Ok(()), answer)
 }
 
 /// Runs an exchange to its end as [`exchange`] does, with `judge` playing
@@ -149,12 +140,48 @@ pub fn exchange(
 pub fn exchange_judged(
     binding: &JmapBinding,
     request: HttpRequest,
-    judge: impl FnMut(&Message) -> Result<(), Refusal>,
-    answer: impl FnMut(&Message) -> Reply,
+    mut judge: impl FnMut(&Message) -> Result<(), Refusal>,
+    mut answer: impl FnMut(&Message) -> Reply,
 ) -> Outcome {
-    // Nothing asks for a judgement yet.
-    let _ = judge;
-    exchange(binding, request, answer)
+    let mut messages = Vec::new();
+    let mut judged = Vec::new();
+    let mut step = binding.start(request, &ConnInfo::memory(1));
+    loop {
+        match step {
+            Step::Respond(response) => {
+                return Outcome {
+                    response,
+                    messages,
+                    judged,
+                };
+            }
+            Step::Submit { message, state } => {
+                let reply = answer(&message);
+                messages.push(message);
+                step = binding.resume(state, reply);
+            }
+            Step::Judge { message, state } => {
+                let reply = match judge(&message) {
+                    Ok(()) => Reply::Signalled,
+                    Err(refusal) => Reply::Refused(refusal),
+                };
+                judged.push(message);
+                step = binding.resume(state, reply);
+            }
+            _ => panic!("a JMAP exchange only responds, submits and judges"),
+        }
+    }
+}
+
+/// Starts an exchange the way a handler does, with the gateway's checks
+/// letting through what they are given to judge: the first step that is
+/// not a judgement.
+pub fn start(binding: &JmapBinding, request: HttpRequest, conn: &ConnInfo) -> Step {
+    let mut step = binding.start(request, conn);
+    while let Step::Judge { state, .. } = step {
+        step = binding.resume(state, Reply::Signalled);
+    }
+    step
 }
 
 /// Runs an exchange that must end without a message to the gateway.

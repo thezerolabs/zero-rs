@@ -691,7 +691,7 @@ fn three_calls_are_made_one_at_a_time_and_in_order() {
     }"##;
 
     // The first call goes out, and nothing else is known of the others.
-    let step = binding.start(post(body), &ConnInfo::memory(7));
+    let step = start(&binding, post(body), &ConnInfo::memory(7));
     let Step::Submit { message, state } = step else {
         panic!("the first call should go to the gateway");
     };
@@ -758,10 +758,10 @@ fn exchanges_do_not_touch_each_other() {
     let conn = ConnInfo::memory(1);
     let first = calls(r#"[["A/get",{"accountId":"1"},"a1"],["A/set",{"accountId":"1"},"a2"]]"#);
     let second = calls(r#"[["B/get",{"accountId":"2"},"b1"],["B/set",{"accountId":"2"},"b2"]]"#);
-    let Step::Submit { state: one, .. } = binding.start(first, &conn) else {
+    let Step::Submit { state: one, .. } = start(&binding, first, &conn) else {
         panic!("a call should go out");
     };
-    let Step::Submit { state: two, .. } = binding.start(second, &conn) else {
+    let Step::Submit { state: two, .. } = start(&binding, second, &conn) else {
         panic!("a call should go out");
     };
     let Step::Submit {

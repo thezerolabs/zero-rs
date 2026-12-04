@@ -13,7 +13,7 @@
 //! | Request | What it gets |
 //! |---|---|
 //! | `GET /.well-known/jmap`, `GET /jmap/session` | the Session object, made from [`JmapConfig`], and with [`JmapConfig::session_per_caller`] from the application's answer to the query [`SESSION_QUERY`] |
-//! | `POST /jmap/api` with a Request object | a Response object: one gateway message per method call, in order |
+//! | `POST /jmap/api` with a Request object | a Response object: one gateway message per method call, in order, once the checks have judged the caller by its bearer token as the message [`REQUEST_NAME`]; a caller they refuse gets what the refusal calls for, 401 with a challenge for one unknown, before the body is read |
 //! | `POST /jmap/upload/{accountId}/` | the body stored as a blob; 201 with `accountId`, `blobId`, `type` and `size` |
 //! | `GET /jmap/download/{accountId}/{blobId}/{name}?accept={type}` | the blob, as an attachment of the type asked for |
 //! | `/jmap/eventsource/` | 501: the binding has no event source |
@@ -87,6 +87,12 @@
 //! * A request that arrives as TLS early data is answered 425 as a whole,
 //!   before any of it is read: which of its calls could be repeated safely
 //!   is not known until it is.
+//! * Every other request to the API endpoint is judged by the gateway's
+//!   checks before its body is looked at, as the query [`REQUEST_NAME`]
+//!   with the bearer token and nothing else, which is not sent on: a caller
+//!   they refuse is answered with the refusal, never with what is wrong with
+//!   its body. Each method call is judged again as its own message, so a
+//!   check that counts messages counts one more per request.
 //! * A client that may send a request again, after a lost connection, gives
 //!   it an id in the `idempotency-key` header field. Each command of the
 //!   request then gets an idempotency key made from the id and the call's
@@ -156,7 +162,7 @@ mod request;
 mod session;
 
 pub use binding::{
-    API_PATH, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, SESSION_PATH, SESSION_QUERY,
-    UPLOAD_PATH, WELL_KNOWN_PATH,
+    API_PATH, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, REQUEST_NAME, SESSION_PATH,
+    SESSION_QUERY, UPLOAD_PATH, WELL_KNOWN_PATH,
 };
 pub use config::{Account, CORE_CAPABILITY, JmapConfig, JsonObject, MethodKind};
