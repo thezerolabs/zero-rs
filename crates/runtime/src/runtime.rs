@@ -910,18 +910,10 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
                 .clone()
         })
         .collect();
-    // The counts first: a message they count is in the list by the time
-    // the list is read.
-    let drops = &shared.peer_drops;
-    let unknown_messages = drops.unknown.load(Ordering::Acquire);
-    let unreadable_messages = drops.unreadable.load(Ordering::Acquire);
-    let last_dropped = drops
-        .last
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .copied()
-        .collect();
+    // The counts first: a drop they count is its sender's newest, or a
+    // newer one is, by the time the newest are read.
+    let (unknown_messages, unreadable_messages) = shared.peer_drops.counts();
+    let last_dropped = shared.peer_drops.newest();
     Health {
         partitions: shared.parts.len() as u32,
         stopped,
@@ -1000,9 +992,13 @@ pub struct Health {
     /// It does not make the runtime unhealthy: the protocol sends again
     /// what matters, and a node cannot stop its peers from sending.
     pub unreadable_messages: u64,
-    /// The newest of both, oldest first, up to 16: from whom, at which
-    /// version, and why. A message from the same sender for the same reason
-    /// as the one before it is counted and not listed again.
+    /// The newest of both from each sender: from whom, at which version,
+    /// and why. One for each replica of a group that sent one, by replica,
+    /// then one for the messages that named no replica a group can have or
+    /// were too short to name one: up to 16. Of the reasons that are
+    /// neither of a tag nor of a version, the first 32 the runtime sees are
+    /// shown, more than a build of this source has; a drop is counted
+    /// whatever its reason.
     pub last_dropped: Vec<DroppedMessage>,
 }
 
