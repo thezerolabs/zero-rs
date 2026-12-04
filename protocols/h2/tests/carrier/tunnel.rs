@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use zero_rs_h2::H2Config;
-use zr_gateway::Budget;
+use zr_gateway::{Budget, Charge};
 use zr_http::{HttpOut, HttpResponse};
 
 use crate::script::{Answer, Script};
@@ -391,4 +391,86 @@ fn tunnels_whose_early_bytes_find_no_room_count_against_the_limit_on_resets() {
     assert_eq!(s.script().requests.len(), 11);
     assert_eq!(s.script().closed.len(), 11);
     assert!(s.script().held().is_empty());
+}
+
+#[test]
+fn early_bytes_past_the_connections_own_share_of_the_budget_count_against_the_limit_on_resets() {
+    // The server has room to spare. The connection's share of it has room
+    // for the early bytes of one tunnel and not for those of two.
+    let server = Budget::new(1 << 20);
+    let mut s = Session::open_with(
+        H2Config {
+            max_resets: 10,
+            ..H2Config::default()
+        },
+        Script::new(Answer::Hold),
+        &[],
+    );
+    s.gateway.budget = server.share(3_000);
+    // The first tunnel's bytes, sent ahead of the answer, fill the share.
+    s.request(1, &connect_fields("/"), false);
+    s.send(&wire::data(1, &[b'.'; 2_000], false));
+    assert_eq!(s.gateway.budget.used(), 2_000);
+    // Every one after it is reset for want of room that the client itself
+    // has taken up, and no other connection.
+    let mut taken = 0;
+    for n in 1..=50 {
+        let stream = 1 + 2 * n;
+        s.request(stream, &connect_fields("/"), false);
+        s.send(&wire::data(stream, &[b'.'; 2_000], false));
+        if s.is_done() {
+            break;
+        }
+        s.expect_reset(stream, code::CANCEL);
+        taken += 1;
+    }
+    assert_eq!(
+        taken, 10,
+        "tunnels reset for early bytes past the connection's share that were taken with \
+         max_resets at 10"
+    );
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many streams reset");
+    // The server's budget as a whole never refused anything.
+    assert_eq!(server.refused().full, 0);
+}
+
+#[test]
+fn early_bytes_that_find_the_whole_budget_full_and_not_their_own_share_do_not_count() {
+    // Another connection holds all but a little of the server's budget.
+    let server = Budget::new(100_000);
+    let mut other = Charge::new();
+    assert!(other.hold(&server.share(100_000), 99_000));
+    // This one has a share its early bytes never come near.
+    let mut s = Session::open_with(
+        H2Config {
+            max_resets: 2,
+            ..H2Config::default()
+        },
+        Script::new(Answer::Hold),
+        &[],
+    );
+    s.gateway.budget = server.share(50_000);
+    // Its tunnels' early bytes find no room, through no doing of its
+    // client's: each is reset, and none counts.
+    for n in 0..5 {
+        let stream = 1 + 2 * n;
+        s.request(stream, &connect_fields("/"), false);
+        s.send(&wire::data(stream, &[b'.'; 2_000], false));
+        s.expect_reset(stream, code::CANCEL);
+    }
+    assert_eq!((s.gateway.budget.used(), server.used()), (0, 99_000));
+    assert_eq!(s.script().closed.len(), 5);
+    s.expect_alive();
+    // What is left to the client is what the limit says.
+    for n in 5..7 {
+        s.get(1 + 2 * n, "/");
+        s.send(&wire::rst_stream(1 + 2 * n, code::CANCEL));
+    }
+    s.expect_alive();
+    s.get(15, "/");
+    s.send(&wire::rst_stream(15, code::CANCEL));
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many streams reset");
+    assert_eq!(other.bytes(), 99_000);
 }
