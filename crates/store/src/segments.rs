@@ -4024,6 +4024,194 @@ mod tests {
     }
 
     #[test]
+    fn the_last_batch_a_start_reports_is_one_batch_at_its_own_first_position_or_the_start_reports_no_superblock()
+     {
+        // Four batches of one unit fill a segment of sixteen: the marks at
+        // the head of their writes at 1, 4, 7 and 10, their frames at 2, 5, 8
+        // and 11, the marks that cover them at 3, 6, 9 and 12. The fourth
+        // append is cut short by a crash after each of its steps, or runs
+        // whole; then units at the tail rot. Every start, and every start
+        // after a crash at each step of the one before it, must keep the
+        // store's contract with the replica: every batch answered is
+        // reported, the last batch reported is one batch at its own first
+        // position, and a start that cannot show both reports no superblock.
+
+        /// The log after a crash of `kind` once `stop` steps of the fourth
+        /// append were taken, with the units `rot` names for the number of
+        /// batches answered rotten; the batches answered, and the fourth.
+        fn layout(
+            seed: u64,
+            stop: usize,
+            kind: usize,
+            rot: &dyn Fn(usize) -> Vec<u64>,
+        ) -> (SimDisk, Vec<Bytes>, Bytes) {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            let mut answered = append(&mut store, 3, b"answered");
+            assert_eq!(place(&store, 3), (1, 8, 1));
+            let parent = check_batch(&answered[2]).unwrap().hash();
+            let (fourth, _) = frame(4, parent, b"last");
+            let op = DiskOp::Append {
+                first: 4,
+                frame: fourth.clone(),
+            };
+            let mut pending = store.begin(op);
+            for _ in 0..stop {
+                match store.step(&mut pending) {
+                    Some(done) => {
+                        assert_eq!(done, DiskDone::Done);
+                        answered.push(fourth.clone());
+                        break;
+                    }
+                    None if pending.waiting() => store.disk.wait(),
+                    None => {}
+                }
+            }
+            drop(store);
+            disk.set_faults(faults(kind));
+            if kind == PROCESS {
+                disk.crash_process();
+            } else {
+                disk.crash();
+            }
+            disk.set_faults(Faults::default());
+            for unit in rot(answered.len()) {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            (disk, answered, fourth)
+        }
+
+        /// What a start did against the contract, or `None` if it kept to
+        /// it. With `alone` the start can show that its last batch is one
+        /// batch, and must report its superblock.
+        fn judge(
+            disk: &SimDisk,
+            answered: &[Bytes],
+            fourth: &Bytes,
+            alone: bool,
+        ) -> Option<String> {
+            let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(16));
+            let found = match started {
+                Ok((_, found, _)) => found,
+                Err(e) => return Some(format!("the start was refused: {e}")),
+            };
+            let headers: Vec<BatchHeader> = answered
+                .iter()
+                .chain([fourth])
+                .map(|f| check_batch(f).unwrap())
+                .collect();
+            let want: Vec<u64> = headers[..answered.len()]
+                .iter()
+                .map(|h| h.first.0)
+                .collect();
+            let got = firsts(&found);
+            // The fourth write, never answered, may be kept whole.
+            let kept = answered.len() == 3 && got == [1, 2, 3, 4];
+            let own = |b: &Found| b.header.is_none_or(|h| headers.contains(&h));
+            let keeps = (got == want || kept) && found.batches.iter().all(own);
+            let ok = match found.superblock {
+                None => !alone,
+                Some(_) => keeps,
+            };
+            let superblock = match found.superblock {
+                Some(_) => "reported",
+                None => "not reported",
+            };
+            (!ok).then(|| format!("{:?}, the superblock {superblock}", found_as(&found)))
+        }
+
+        /// One case, then a crash after each step of its start and a start
+        /// after that. Whether the fourth batch was answered.
+        fn case(
+            failures: &mut Vec<String>,
+            told: &str,
+            seed: u64,
+            stop: usize,
+            kind: usize,
+            rot: &dyn Fn(usize) -> Vec<u64>,
+            alone: bool,
+        ) -> bool {
+            let (disk, answered, fourth) = layout(seed, stop, kind, rot);
+            if let Some(what) = judge(&disk, &answered, &fourth, alone) {
+                failures.push(format!("{told}: {what}"));
+            }
+            for at in 1.. {
+                let (disk, answered, fourth) = layout(seed, stop, kind, rot);
+                let log = disk.dir(LOG);
+                match SegmentStore::start(log, disk.dir(META), shape(16), Some(at)) {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {}
+                    Err(e) => {
+                        failures.push(format!("{told}, a start cut after step {at}: refused: {e}"));
+                        break;
+                    }
+                }
+                disk.crash();
+                if let Some(what) = judge(&disk, &answered, &fourth, alone) {
+                    failures.push(format!(
+                        "{told}, after a crash at step {at} of a start: {what}"
+                    ));
+                }
+            }
+            answered.len() == 4
+        }
+
+        let mut failures = Vec::new();
+        // First the case the contract is about. The frame of the third
+        // batch, the mark that covers it and the whole write of the fourth
+        // rot: only the mark at the head of the third write says where a
+        // batch starts, and nothing says that the fourth is not part of the
+        // third. The start cannot show that its last batch is one batch.
+        let merged = |_: usize| -> Vec<u64> { vec![8, 9, 10, 11, 12] };
+        let told = "the third and the fourth as one run";
+        case(&mut failures, told, 0x1a57, usize::MAX, 0, &merged, false);
+        let mut cases = 1;
+        // Then the headers of the last one, two or three batches answered:
+        // the frames' alone, the copies in the marks that cover them whole;
+        // or the frames' and those marks', the marks at the head of each
+        // write whole. Each batch keeps a record of where it starts, so the
+        // start can show that its last batch is one batch.
+        for covers in [false, true] {
+            let lost = if covers {
+                "the headers and their copies"
+            } else {
+                "the headers"
+            };
+            for depth in 1..=3 {
+                let rot = move |n: usize| {
+                    let mut units = Vec::new();
+                    for b in n + 1 - depth..=n {
+                        let at = 2 + 3 * (b as u64 - 1);
+                        units.push(at);
+                        if covers {
+                            units.push(at + 1);
+                        }
+                    }
+                    units
+                };
+                for (kind, crash) in KINDS.iter().enumerate() {
+                    for stop in 0.. {
+                        cases += 1;
+                        let seed = 0x1a57_0000 + cases;
+                        let told = format!(
+                            "{lost} of the last {depth}, {crash} after {stop} steps of the fourth append"
+                        );
+                        if case(&mut failures, &told, seed, stop, kind, &rot, true) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {cases} cases broke the contract:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
