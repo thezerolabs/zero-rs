@@ -88,6 +88,10 @@ enum Record {
     /// The mark of a removal or a truncation: the batch is gone, whatever
     /// else the file still holds.
     Removed,
+    /// The mark a start writes over the record of zeros of a file it keeps
+    /// as a faulty batch: the file holds the place of a batch, wherever it
+    /// lies.
+    Kept,
     /// Something else: written and damaged since.
     Damaged,
 }
@@ -96,6 +100,11 @@ enum Record {
 /// the first position of the batch it takes out. No batch's header starts so.
 const REMOVED: [u8; 4] = *b"ZRRM";
 
+/// What a start writes at the start of the record of zeros of a file it
+/// keeps as a faulty batch, before the first position of that batch. No
+/// batch's header starts so.
+const KEPT: [u8; 4] = *b"ZRKP";
+
 fn record_of(bytes: &[u8], first: u64) -> Record {
     let sector = &bytes[..bytes.len().min(SECTOR)];
     if sector.iter().all(|b| *b == 0) {
@@ -103,6 +112,9 @@ fn record_of(bytes: &[u8], first: u64) -> Record {
     }
     if *sector == removed_record(first) {
         return Record::Removed;
+    }
+    if *sector == kept_record(first) {
+        return Record::Kept;
     }
     if sector.len() == SECTOR
         && sector[BATCH_HEADER..].iter().all(|b| *b == 0)
@@ -127,6 +139,15 @@ fn record_for(frame: &[u8]) -> [u8; SECTOR] {
 fn removed_record(first: u64) -> [u8; SECTOR] {
     let mut sector = [0u8; SECTOR];
     sector[..4].copy_from_slice(&REMOVED);
+    sector[4..12].copy_from_slice(&first.to_le_bytes());
+    sector
+}
+
+/// The sector that marks the file of the batch that starts at `first` as
+/// kept by a start: the mark, the position, then zeros.
+fn kept_record(first: u64) -> [u8; SECTOR] {
+    let mut sector = [0u8; SECTOR];
+    sector[..4].copy_from_slice(&KEPT);
     sector[4..12].copy_from_slice(&first.to_le_bytes());
     sector
 }
@@ -230,7 +251,9 @@ pub struct BootStats {
     /// Appends that never completed, and files of batches a removal or a
     /// truncation marked, dropped.
     pub dropped: u64,
-    /// Persist records written for batches that lacked a whole one.
+    /// Persist records written for batches that lacked a whole one: the
+    /// header of a batch found whole, or the mark of a file kept as a
+    /// faulty batch.
     pub recorded: u64,
     /// Superblocks whose two copies were both damaged, made again.
     pub remade: u64,
@@ -384,8 +407,10 @@ impl BatchStore {
     /// in a row find the same log, or the first fails. A file it takes out
     /// as marked by a removal or a truncation it marks again and syncs
     /// before the name goes, and the directory is synced once after every
-    /// name that goes. If any of its calls fails, the start fails and
-    /// reports nothing. A replica that started after its process died, with
+    /// name that goes. A file whose record is zeros that it keeps as a
+    /// faulty batch it marks as kept and syncs, and every later start keeps
+    /// such a file wherever it lies. If any of its calls fails, the start
+    /// fails and reports nothing. A replica that started after its process died, with
     /// the machine still up, may find writes that were never synced, and
     /// acts on them.
     pub fn boot(
@@ -489,8 +514,18 @@ impl BatchStore {
                             continue;
                         }
                         Record::Whole(h) => Some(h),
+                        Record::Zero => {
+                            // Kept, below the last file not marked: marked
+                            // so, and synced below, so that every later start
+                            // keeps it too, wherever it then lies.
+                            file.write_at(0, &kept_record(*first))?;
+                            stats.recorded += 1;
+                            decode_batch_header(frame)
+                                .ok()
+                                .filter(|h| h.first.0 == *first)
+                        }
                         // A marked one was taken out above.
-                        Record::Zero | Record::Damaged | Record::Removed => {
+                        Record::Kept | Record::Damaged | Record::Removed => {
                             decode_batch_header(frame)
                                 .ok()
                                 .filter(|h| h.first.0 == *first)
