@@ -427,8 +427,9 @@ struct Dvc {
     commit: u64,
     head: u64,
     head_hash: u64,
-    /// Whether the log may be chosen; where it may not, `head` is a lower
-    /// bound of where it ends (D315).
+    /// Whether the log may be chosen; where it may not, `head` is at least
+    /// the first position of its last batch: exact unless that batch lost
+    /// its header (D315).
     whole: bool,
 }
 
@@ -3367,8 +3368,8 @@ impl Replica {
                 // store has answered that write the header is not taken:
                 // the log's batch is what the disk holds, the catch-up
                 // stands before it, and the log, with a faulty batch above
-                // its commit point, is offered to no view change (D315,
-                // D316).
+                // its commit point, is offered to a view change only as not
+                // whole, and never chosen (D315, D316).
                 self.ask_over(now, first, h.hash(), source, out);
                 return false;
             }
