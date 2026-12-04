@@ -194,6 +194,30 @@ pub struct RuntimeConfig {
     pub follower_threads: usize,
     /// How long a follower thread sleeps when it has caught up.
     pub follower_idle: Duration,
+    /// For an application with tables: how many threads run the loads the
+    /// partitions' engines ask for, and the hints the edges send ahead of
+    /// a command for keys an engine does not hold. Each partition is served
+    /// by one; there are never more than there are partitions. At least
+    /// one.
+    pub loaders: usize,
+    /// For an application with tables: the longest a partition's standby
+    /// goes, while it has changes, before it publishes a version of its
+    /// tables for the engine and the loaders.
+    pub publish_gap: Duration,
+    /// For an application with tables: the least time between two versions
+    /// published because a reader waits for a position or the engine has
+    /// requests set aside. At most `publish_gap`.
+    pub publish_floor: Duration,
+    /// For an application with tables: the rate, in bytes a second, at
+    /// which the device that holds the snapshots writes, for the check that
+    /// the store's checkpoints keep up with the records. Unset, 1 GB/s is
+    /// taken, and the warning says so. The check warns in
+    /// [`Health::followers`](crate::Health::followers); it refuses nothing.
+    pub device_rate: Option<u64>,
+    /// For an application with tables: the records a second a partition is
+    /// expected to take, for the same check at start. The rate each
+    /// partition is measured at is checked again at each of its snapshots.
+    pub records_rate: Option<u64>,
     /// How many blob jobs may wait for the blob workers.
     pub blob_queue: usize,
     /// How many threads do blob work. Each takes the next job when it is
@@ -270,6 +294,11 @@ impl Default for RuntimeConfig {
             snapshot_on_shutdown: true,
             follower_threads: 0,
             follower_idle: Duration::from_millis(1),
+            loaders: 8,
+            publish_gap: Duration::from_millis(2),
+            publish_floor: Duration::from_micros(100),
+            device_rate: None,
+            records_rate: None,
             blob_queue: 1024,
             blob_workers: 4,
             max_blob: 64 << 20,
@@ -313,6 +342,40 @@ impl RuntimeConfig {
         self.prefault = latency;
         self.huge_pages = latency;
         self.local_memory = latency;
+    }
+
+    /// Checks the settings an application with tables needs, before
+    /// anything is opened: snapshots, since its standby saves the store
+    /// with them and a new engine starts from a copy of the standby at the
+    /// head; at least one loader; a floor no longer than the gap. A replica
+    /// of a group cannot run one yet: the group's partitions do not hand
+    /// their engines versions and loads.
+    pub(crate) fn check_tables(&self, tables: bool, grouped: bool) -> Result<(), RuntimeError> {
+        if !tables {
+            return Ok(());
+        }
+        let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
+        if grouped {
+            return bad(
+                "a replica of a group cannot run an application with tables yet: its partitions \
+                 do not hand their engines the versions and the loads of the tables",
+            );
+        }
+        if self.snapshot_every == 0 {
+            return bad(
+                "an application with tables needs snapshots, which save its store: \
+                 snapshot_every is 0",
+            );
+        }
+        if self.loaders == 0 {
+            return bad("an application with tables needs at least one loader: loaders is 0");
+        }
+        if self.publish_gap.is_zero() || self.publish_floor > self.publish_gap {
+            return bad(
+                "publish_gap must be more than zero, and publish_floor at most publish_gap",
+            );
+        }
+        Ok(())
     }
 
     /// Checks that the profile can work here, before anything is opened.

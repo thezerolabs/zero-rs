@@ -116,7 +116,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
-use zr_core::{App, BlobRef, IdemKey, Lsn, PartitionId, Refusal, RefusalCode};
+use zr_core::{App, BlobRef, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode};
 use zr_engine::Outcome;
 
 use crate::blob::{BlobJob, LoadTo, StoreTo};
@@ -322,6 +322,9 @@ pub struct EdgePort<A: App> {
     in_touched: Box<[bool]>,
     /// The requests waiting for their answer, by partition and by tenant.
     places: Places,
+    /// What `prefetch` names for a command, for the hints sent ahead of it
+    /// to a partition whose application has tables.
+    hints: ReadSet,
 }
 
 impl<A: App> EdgePort<A> {
@@ -367,6 +370,7 @@ impl<A: App> EdgePort<A> {
                 touched: Vec::with_capacity(parts),
                 in_touched: vec![false; parts].into_boxed_slice(),
                 places,
+                hints: ReadSet::new(),
             },
             me,
         )
@@ -564,6 +568,9 @@ impl<A: App> EdgePort<A> {
             tenant,
         } = from;
         let partition = self.shared.partition_of(&key);
+        if let Some(tables) = self.shared.parts[partition as usize].tables.get() {
+            tables.hint(&*self.shared.app, &command, &key, &mut self.hints);
+        }
         let counted = self.counted(&tenant);
         let message = Request::Command {
             to,

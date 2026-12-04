@@ -239,6 +239,12 @@ const CALLS: &[(&str, &str)] = &[
     ("rebuild", "error"),
     ("window_breaches", "reads"),
     ("stuck_timers", "reads"),
+    ("retired", "nothing"),
+    ("forget", "nothing"),
+    ("table_get", "reads"),
+    ("table_count", "reads"),
+    ("spent", "nothing"),
+    ("tables_version", "reads"),
 ];
 
 /// Makes every call a driver can make on `e`, in which the application has
@@ -303,6 +309,14 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     assert!(e.wants_state().is_none());
     assert!(e.window_breaches().is_empty());
     assert!(e.stuck_timers().is_empty());
+    // Nor any version to let go of or seed loaders with, hint to give back,
+    // or table to empty or look in.
+    assert!(e.retired().is_none());
+    assert!(e.spent().is_none());
+    assert!(e.tables_version().is_none());
+    assert!(!e.forget());
+    assert!(e.table_get(TableId(1), b"a").is_none());
+    assert!(e.table_count(TableId(1), b"a", &mut [0; 1]).is_none());
     // No call that returned made the engine whole again.
     assert!(e.is_poisoned());
     assert_eq!(e.stop_reason(), Some(POISONED));

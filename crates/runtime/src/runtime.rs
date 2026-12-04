@@ -25,6 +25,7 @@ use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
 use crate::group::GroupConfig;
 use crate::links::PeerLinks;
+use crate::load::{self, TablesConfig};
 use crate::partition::Partition;
 use crate::request::{Request, Token};
 use crate::shared::{PartShared, Shared, Sleeps, shutting_down};
@@ -247,6 +248,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             return bad("intake_burst, max_edges and blob_workers must be at least one");
         }
         cfg.check_profile(zr_io::thread::can_pin(), group.is_some())?;
+        cfg.check_tables(!app.tables().is_empty(), group.is_some())?;
         // Before anything is opened: a partition pinned where its thread
         // cannot run refuses the start. Where nothing can be pinned, the
         // partitions run unpinned and health says so.
@@ -365,6 +367,19 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut followers = Vec::new();
         let mut senders = Vec::new();
         let mut queues = Vec::new();
+        // For an application with tables, what each partition's threads
+        // share and the ends each is given.
+        let link_cfg = TablesConfig {
+            loads_max: cfg.engine.loads_max,
+            publish_gap: cfg.publish_gap,
+            publish_floor: cfg.publish_floor,
+            snapshot_every: cfg.snapshot_every,
+            device_rate: cfg.device_rate,
+            records_rate: cfg.records_rate,
+        };
+        let mut tables_shared = Vec::new();
+        let mut part_tables = Vec::new();
+        let mut loader_parts = Vec::new();
         let mut view_stores: Vec<(String, Vec<SharedView>)> =
             views.iter().map(|_| (String::new(), Vec::new())).collect();
         for partition in 0..cfg.partitions {
@@ -444,6 +459,27 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 part.replica = Some(Replica::new(core, reader()?, store, cfg.snapshot_every));
             }
             drop(snapshot);
+            match load::link(&engine, partition, &link_cfg) {
+                Some(Err(why)) => return bad(why),
+                Some(Ok(link)) => {
+                    // The standby writes the store and publishes its
+                    // versions, and saves it with the snapshots.
+                    if part.replica.is_none() {
+                        return bad(
+                            "an application with tables needs a snapshot store: its standby \
+                             saves the store of its tables with the snapshots",
+                        );
+                    }
+                    part.tables = Some(link.follower);
+                    tables_shared.push(Some(link.shared));
+                    part_tables.push(Some(link.partition));
+                    loader_parts.push(link.loader);
+                }
+                None => {
+                    tables_shared.push(None);
+                    part_tables.push(None);
+                }
+            }
             for (at, make) in views.iter_mut().enumerate() {
                 let (projection, store) = make(partition)?;
                 reaches(
@@ -528,6 +564,11 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             follower_threads: threads.min(cfg.partitions as usize),
             cfg,
         });
+        for (part, tables) in shared.parts.iter().zip(tables_shared) {
+            if let Some(tables) = tables {
+                let _ = part.tables.set(tables);
+            }
+        }
 
         let mut runtime = Runtime {
             shared: shared.clone(),
@@ -538,9 +579,12 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         };
         note_refused(&runtime, &notes);
         let thread = RuntimeError::Thread;
-        for (partition, (engine, rx)) in engines.into_iter().zip(queues).enumerate() {
+        for (partition, ((engine, rx), tables)) in
+            engines.into_iter().zip(queues).zip(part_tables).enumerate()
+        {
             let core = shared.cfg.pin_from.map(|first| first + partition);
-            let part = Partition::new(partition as PartitionId, shared.clone(), engine, rx);
+            let part = Partition::new(partition as PartitionId, shared.clone(), engine, rx)
+                .with_tables(tables);
             let handle =
                 zr_io::thread::spawn(&format!("zr-part-{partition}"), core, move || part.run())
                     .map_err(|e| RuntimeError::starting(partition as PartitionId, e))?;
@@ -563,6 +607,24 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             })
             .map_err(thread)?;
             runtime.workers.push(handle);
+        }
+        // The loaders of an application with tables: each serves the
+        // partitions whose number leaves its own when divided by how many
+        // there are.
+        if !loader_parts.is_empty() {
+            let count = shared.cfg.loaders.clamp(1, loader_parts.len());
+            let mut groups: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
+            for (at, part) in loader_parts.into_iter().enumerate() {
+                groups[at % count].push(part);
+            }
+            for (at, group) in groups.into_iter().enumerate() {
+                let shared = shared.clone();
+                let handle = zr_io::thread::spawn(&format!("zr-load-{at}"), None, move || {
+                    load::run(shared, group)
+                })
+                .map_err(thread)?;
+                runtime.workers.push(handle);
+            }
         }
         for (index, blobs) in blob_stores.into_iter().enumerate() {
             let shared = shared.clone();
@@ -909,6 +971,24 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
                 .clone()
         })
         .collect();
+    let mut windows = Vec::new();
+    let mut stuck_timers = Vec::new();
+    for (partition, part) in shared.parts.iter().enumerate() {
+        let Some(tables) = part.tables.get() else {
+            continue;
+        };
+        let partition = partition as PartitionId;
+        let health = load::lock(&tables.health);
+        let nanos = part.stats.load().window_nanos;
+        if nanos > 0 || !health.breaches.is_empty() {
+            windows.push(BreachWindow {
+                partition,
+                nanos,
+                breaches: health.breaches.clone(),
+            });
+        }
+        stuck_timers.extend(health.stuck.iter().map(|id| (partition, *id)));
+    }
     Health {
         partitions: shared.parts.len() as u32,
         stopped,
@@ -918,7 +998,24 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         sweep_error,
         blob_workers,
         refused,
+        windows,
+        stuck_timers,
     }
+}
+
+/// The time a partition of an application with tables has spent within a
+/// minute of a breach of a record's limits, while every record's `apply`
+/// writes aside until it returns, and the breaches that opened or held
+/// that minute open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BreachWindow {
+    /// The partition.
+    pub partition: PartitionId,
+    /// The nanoseconds it has spent within a minute of a breach, in all.
+    pub nanos: u64,
+    /// The breaches, by tenant: the first 64 tenants by name, the others
+    /// together under `(others)`.
+    pub breaches: Vec<(Vec<u8>, u64)>,
 }
 
 /// How a runtime is doing.
@@ -967,17 +1064,27 @@ pub struct Health {
     /// way of running faster, and a setting the runtime cannot run without
     /// refuses the start instead.
     pub refused: Vec<(&'static str, String)>,
+    /// For an application with tables: each partition that has spent time
+    /// within a minute of a breach of a record's limits, with the breaches
+    /// by tenant. It does not make the runtime unhealthy: a breach is
+    /// refused, and the partition goes on.
+    pub windows: Vec<BreachWindow>,
+    /// For an application with tables: the timers whose commands were
+    /// dropped 100 times in a row, by partition and id. They are tried
+    /// again, and leave the list when one runs.
+    pub stuck_timers: Vec<(PartitionId, u64)>,
 }
 
 impl Health {
     /// Whether every partition is running, no follower is failing, the last
-    /// sweep of staged blobs did not fail and no blob worker has lost its
-    /// store.
+    /// sweep of staged blobs did not fail, no blob worker has lost its
+    /// store and no timer is stuck.
     pub fn is_ok(&self) -> bool {
         self.stopped.is_empty()
             && self.followers.is_empty()
             && self.sweep_error.is_none()
             && self.blob_workers.is_empty()
+            && self.stuck_timers.is_empty()
     }
 }
 

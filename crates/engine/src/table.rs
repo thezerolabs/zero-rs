@@ -2341,4 +2341,94 @@ mod tests {
         t.advance(Lsn(2));
         assert!(next_command(&mut t, 256).is_some(), "{:?}", t.short());
     }
+
+    /// A store call through the trait object `decide` is given, against the
+    /// same call on the type itself, for a key the table holds: what the
+    /// object adds. Reported by the timing turn (T: at most 2 ns); here it
+    /// is only printed.
+    #[test]
+    fn a_store_call_through_the_trait_object() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let sizes = Sizes {
+            bytes: 16 << 20,
+            pin_bytes: 4 << 20,
+            range_slots: 1024,
+        };
+        let mut t = Table::new(&specs(), sizes);
+        let keys: Vec<[u8; 8]> = (0..1024u64).map(u64::to_be_bytes).collect();
+        for k in &keys {
+            t.put(T2, k, b"value", Lsn(1));
+        }
+        let (misses, named) = (RefCell::new(Misses::new()), RefCell::new(ReadSet::new()));
+        let reads = Reads {
+            table: &t,
+            misses: &misses,
+            named: &named,
+        };
+        // The two arms alternate in short blocks on one pinned thread, so a
+        // change of clock or of neighbour weighs on both alike.
+        let pinned = zr_io::thread::pin_to_core(1);
+        let (block, blocks): (usize, usize) = if cfg!(debug_assertions) {
+            (10_000, 10)
+        } else {
+            (50_000, 400)
+        };
+        let direct = |reads: &Reads<'_>| {
+            let start = Instant::now();
+            let mut found = 0usize;
+            for i in 0..block {
+                let got = StateRead::get(black_box(reads), T2, black_box(&keys[i & 1023]));
+                found += usize::from(matches!(got, Ok(Some(_))));
+            }
+            assert_eq!(found, block, "every key is held");
+            start.elapsed()
+        };
+        let through = |reads: &dyn StateRead| {
+            let start = Instant::now();
+            let mut found = 0usize;
+            for i in 0..block {
+                let got = black_box(reads).get(T2, black_box(&keys[i & 1023]));
+                found += usize::from(matches!(got, Ok(Some(_))));
+            }
+            assert_eq!(found, block, "every key is held");
+            start.elapsed()
+        };
+        let per_call = |d: Duration| d.as_nanos() as f64 / block as f64;
+        // The median block of each arm: a block a preemption or a clock
+        // change slowed weighs on neither.
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0
+        };
+        let mut added = Vec::new();
+        for round in 0..8 {
+            let (mut on_type, mut on_object) = (Vec::new(), Vec::new());
+            for b in 0..blocks {
+                if (b + round) % 2 == 0 {
+                    on_type.push(per_call(direct(&reads)));
+                    on_object.push(per_call(through(black_box(&reads))));
+                } else {
+                    on_object.push(per_call(through(black_box(&reads))));
+                    on_type.push(per_call(direct(&reads)));
+                }
+            }
+            let (on_type, on_object) = (median(on_type), median(on_object));
+            println!(
+                "timing: store call, round {round}: {on_type:.2} ns on the type, \
+                 {on_object:.2} ns through the object, at the median of {blocks} blocks of \
+                 {block}, pinned {pinned}"
+            );
+            added.push(on_object - on_type);
+        }
+        added.sort_by(f64::total_cmp);
+        println!(
+            "timing: a store call through the trait object adds {:.2} ns at the median of 8 \
+             rounds ({:.2} to {:.2})",
+            median(added.clone()),
+            added[0],
+            added[7]
+        );
+    }
 }

@@ -15,6 +15,7 @@ zr-engine.workspace = true
 zr-wal.workspace = true
 zr-store.workspace = true
 zr-cluster.workspace = true
+zr-state.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]

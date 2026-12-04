@@ -9,7 +9,9 @@
 //! every read beyond that as a read of the disk, by the thread that made
 //! it.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -83,6 +85,8 @@ enum Cmd {
     /// `facts` facts, each naming `each` records of R for `apply` to read,
     /// none named twice.
     Names { facts: u8, each: u8 },
+    /// Records these facts, as they are.
+    Facts(Vec<Fact>),
 }
 
 impl Cmd {
@@ -104,6 +108,7 @@ impl Cmd {
             Cmd::SetTimer { .. } => "set timer",
             Cmd::Cancel(..) => "cancel",
             Cmd::Names { .. } => "names",
+            Cmd::Facts(..) => "facts",
         }
     }
 }
@@ -167,9 +172,21 @@ struct Shelf {
     tables: Vec<TableSpec>,
     /// Runs of `decide`, by the kind of command.
     runs: Mutex<HashMap<&'static str, u64>>,
+    /// Whether a copy names the record its `apply` reads. One that does
+    /// not is at fault, and its `apply` panics.
+    names_copies: bool,
 }
 
 impl Shelf {
+    /// The application at fault: a copy reads through `named` a record
+    /// its fact did not name.
+    fn unnamed() -> Shelf {
+        Shelf {
+            names_copies: false,
+            ..Shelf::new()
+        }
+    }
+
     fn new() -> Shelf {
         Shelf {
             tables: vec![
@@ -178,6 +195,7 @@ impl Shelf {
                 TableSpec::counters(C, "counts", 1),
             ],
             runs: Mutex::new(HashMap::new()),
+            names_copies: true,
         }
     }
 
@@ -363,6 +381,7 @@ impl App for Shelf {
                     });
                 }
             }
+            Cmd::Facts(list) => facts.extend(list.iter().cloned()),
         }
         Ok(())
     }
@@ -486,7 +505,11 @@ impl App for Shelf {
 
     fn apply_reads(&self, fact: &Fact, reads: &mut ReadSet) {
         match fact {
-            Fact::Copy(from, _) => reads.key(R, from),
+            Fact::Copy(from, _) => {
+                if self.names_copies {
+                    reads.key(R, from);
+                }
+            }
             Fact::Mix(tag) => reads.key(R, &mixed(*tag, 1)),
             Fact::Names { from, n } => {
                 for i in *from..*from + u32::from(*n) {
@@ -818,7 +841,11 @@ impl Rig {
     }
 
     fn open(log: MemLog, cfg: EngineConfig, mode: Mode) -> Rig {
-        let app = Arc::new(Shelf::new());
+        Rig::open_with(Shelf::new(), log, cfg, mode)
+    }
+
+    fn open_with(app: Shelf, log: MemLog, cfg: EngineConfig, mode: Mode) -> Rig {
+        let app = Arc::new(app);
         let e = E::open(
             Arc::clone(&app),
             (),
@@ -2132,6 +2159,287 @@ fn each_limit_of_a_record_is_refused() {
         assert_eq!(rig.value(R, b"a"), Some(vec![b'1', 2]), "case {i}");
         rig.same_state();
     }
+}
+
+/// Each limit of one record alone, on an empty table with nothing in
+/// memory: a record at the limit is decided by the engine and applied the
+/// same by the standby; one past it is refused, naming the limit, and
+/// nothing of it is logged. Adds are entries like any other, with no limit
+/// of their own, and the keys a record names are counted once each
+/// (DX28222).
+#[test]
+fn every_limit_on_an_empty_table() {
+    let big = |n: usize| vec![1u8; n];
+    let entries = limits::RECORD_ENTRIES as u32;
+    let ranges = limits::RECORD_RANGE_DELETIONS as u8;
+    let each = limits::FACT_NAMED as u8;
+    let facts = (limits::RECORD_NAMED / limits::FACT_NAMED) as u32;
+    // Every key a record may name, each named twice.
+    let twice = (0..2 * facts)
+        .map(|i| Fact::Names {
+            from: (i % facts) * u32::from(each),
+            n: each,
+        })
+        .collect();
+    let value = limits::VALUE_BYTES as u32;
+    // The limit, a command at it and a record it wrote, if any, and a
+    // command past it with the count its refusal names.
+    let cases: Vec<(&str, Cmd, Option<(TableId, Vec<u8>)>, Cmd, usize)> = vec![
+        (
+            "key bytes",
+            Cmd::Put(big(limits::KEY_BYTES), b"v".to_vec()),
+            Some((R, big(limits::KEY_BYTES))),
+            Cmd::Put(big(limits::KEY_BYTES + 1), b"v".to_vec()),
+            limits::KEY_BYTES + 1,
+        ),
+        (
+            "value bytes",
+            Cmd::Fill {
+                from: 0,
+                n: 1,
+                len: value,
+            },
+            Some((P, point(0))),
+            Cmd::Fill {
+                from: 0,
+                n: 1,
+                len: value + 1,
+            },
+            limits::VALUE_BYTES + 1,
+        ),
+        (
+            "bytes",
+            // Eight records of five bytes of key and the rest of a MiB.
+            Cmd::Fill {
+                from: 0,
+                n: 8,
+                len: value - 5,
+            },
+            Some((P, point(7))),
+            Cmd::Fill {
+                from: 0,
+                n: 8,
+                len: value - 4,
+            },
+            8 * (limits::VALUE_BYTES + 1),
+        ),
+        (
+            "entries",
+            Cmd::Fill {
+                from: 0,
+                n: entries,
+                len: 1,
+            },
+            Some((P, point(entries - 1))),
+            Cmd::Fill {
+                from: 0,
+                n: entries + 1,
+                len: 1,
+            },
+            limits::RECORD_ENTRIES + 1,
+        ),
+        (
+            "entries",
+            Cmd::Adds {
+                keys: entries,
+                n: entries,
+            },
+            Some((C, counter(entries - 1))),
+            Cmd::Adds {
+                keys: entries,
+                n: entries + 1,
+            },
+            limits::RECORD_ENTRIES + 1,
+        ),
+        (
+            "range deletions",
+            Cmd::Clear { tag: 1, n: ranges },
+            None,
+            Cmd::Clear {
+                tag: 1,
+                n: ranges + 1,
+            },
+            limits::RECORD_RANGE_DELETIONS + 1,
+        ),
+        (
+            "keys named by a fact",
+            Cmd::Names { facts: 1, each },
+            None,
+            Cmd::Names {
+                facts: 1,
+                each: each + 1,
+            },
+            limits::FACT_NAMED + 1,
+        ),
+        (
+            "keys named by a record",
+            Cmd::Facts(twice),
+            None,
+            Cmd::Names {
+                facts: facts as u8 + 1,
+                each,
+            },
+            limits::RECORD_NAMED + 1,
+        ),
+    ];
+    for (i, (limit, at, wrote, past, count)) in cases.into_iter().enumerate() {
+        let mut rig = Rig::new(small(), Mode::Cold);
+        let t = rig.send(b"a", at);
+        rig.settle();
+        assert!(rig.accepted(t), "case {i}, {limit}: {:?}", rig.out.get(&t));
+        let s = rig.e.stats();
+        assert_eq!((s.records, s.limit_breaches), (1, 0), "case {i}: {s:?}");
+        if let Some((table, key)) = wrote {
+            let seen = rig.value(table, &key);
+            assert!(seen.is_some(), "case {i}: nothing under the key written");
+            assert_eq!(seen.as_deref(), rig.model.get(table, &key), "case {i}");
+        }
+        rig.same_state();
+
+        let t = rig.send(b"b", past);
+        rig.settle();
+        too_large(&mut rig, t, limit, count);
+        let s = rig.e.stats();
+        assert_eq!((s.records, s.limit_breaches), (1, 1), "case {i}: {s:?}");
+        rig.same_state();
+    }
+}
+
+/// A record at every limit of one record at once, on an engine whose table
+/// and lists are the smallest and hold nothing: 4,096 entries, puts and
+/// adds, of exactly 8 MiB of keys and values, among them a key and a value
+/// at their longest, beside 16 range deletions and 64 keys named. The room
+/// the engine keeps for a record before `decide` holds it: it is decided
+/// and applied, nothing is refused, and the standby applies it the same.
+#[test]
+fn largest_legal_record_fits_the_reserve() {
+    let key = vec![1u8; limits::KEY_BYTES];
+    // Counters added to, each five bytes of key and sixteen of its lane.
+    let adds = 96usize;
+    let fixed = (limits::KEY_BYTES + 1) + (5 + limits::VALUE_BYTES) + adds * (5 + 16);
+    // The other entries: points of five bytes of key, their values sharing
+    // what is left of the bytes, one byte longer for the first `longer`.
+    let n = limits::RECORD_ENTRIES - 2 - adds;
+    let left = limits::RECORD_BYTES - fixed - 5 * n;
+    let (len, longer) = (left / n, left % n);
+    let entries = 2 + longer + (n - longer) + adds;
+    let bytes = fixed + longer * (5 + len + 1) + (n - longer) * (5 + len);
+    assert_eq!(
+        (entries, bytes),
+        (limits::RECORD_ENTRIES, limits::RECORD_BYTES)
+    );
+    let mut facts = vec![
+        Fact::Put(key.clone(), b"k".to_vec()),
+        Fact::Fill {
+            from: 0,
+            n: 1,
+            len: limits::VALUE_BYTES as u32,
+        },
+        Fact::Fill {
+            from: 1,
+            n: longer as u32,
+            len: len as u32 + 1,
+        },
+        Fact::Fill {
+            from: 1 + longer as u32,
+            n: (n - longer) as u32,
+            len: len as u32,
+        },
+        Fact::Adds {
+            keys: adds as u32,
+            n: adds as u32,
+        },
+        Fact::Clear {
+            tag: 1,
+            n: limits::RECORD_RANGE_DELETIONS as u8,
+        },
+    ];
+    let each = limits::FACT_NAMED as u32;
+    facts.extend(
+        (0..(limits::RECORD_NAMED as u32 / each)).map(|i| Fact::Names {
+            from: i * each,
+            n: each as u8,
+        }),
+    );
+
+    let cfg = EngineConfig {
+        range_slots: 0,
+        ..small()
+    };
+    let mut rig = Rig::new(cfg, Mode::Cold);
+    let t = rig.send(b"most", Cmd::Facts(facts));
+    rig.settle();
+    assert!(rig.accepted(t), "{:?}", rig.out.get(&t));
+    let s = rig.e.stats();
+    assert_eq!(
+        (s.records, s.limit_breaches, s.table_refusals),
+        (1, 0, 0),
+        "{s:?}"
+    );
+    assert_eq!(rig.value(R, &key), Some(b"k".to_vec()));
+    let longest = rig.value(P, &point(0)).map(|v| v.len());
+    assert_eq!(longest, Some(limits::VALUE_BYTES));
+    let last = rig.value(P, &point(n as u32)).map(|v| v.len());
+    assert_eq!(last, Some(len));
+    assert_eq!(rig.count(&counter(adds as u32 - 1)), 1);
+    rig.same_state();
+}
+
+/// What a panic said.
+fn said(payload: Box<dyn Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(text) => *text,
+        Err(payload) => payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// `named` answers only for a key the record's facts named, the same on
+/// the engine and on a standby, whatever either holds: an `apply` that
+/// reads another key panics on both, though the key is in the engine's
+/// table and in the standby's store (DX28360).
+#[test]
+fn named_only_what_was_named() {
+    // The engine: the key is its own write, in its table; the copy's fact
+    // does not name it.
+    let mut rig = Rig::open_with(Shelf::unnamed(), MemLog::new(), small(), Mode::Warm);
+    let t = rig.send(b"a", Cmd::Put(b"a".to_vec(), b"1".to_vec()));
+    rig.settle();
+    assert!(rig.accepted(t));
+    let on_engine = catch_unwind(AssertUnwindSafe(|| {
+        rig.send(b"a", Cmd::Copy(b"a".to_vec(), b"to".to_vec()));
+        rig.settle();
+    }))
+    .expect_err("the engine's apply read a key its fact did not name");
+    let on_engine = said(on_engine);
+    assert!(on_engine.contains("did not name"), "{on_engine}");
+
+    // A standby: the record is logged by an engine whose application names
+    // the key, and applied by a copy whose application does not.
+    let mut rig = Rig::new(small(), Mode::Warm);
+    let copy = Cmd::Copy(b"a".to_vec(), b"to".to_vec());
+    for command in [Cmd::Put(b"a".to_vec(), b"1".to_vec()), copy] {
+        let t = rig.send(b"a", command);
+        rig.settle();
+        assert!(rig.accepted(t), "{:?}", rig.out.get(&t));
+    }
+    rig.same_state();
+    let mut standby = Core::new(Arc::new(Shelf::unnamed()), 0, 1024, 1 << 20);
+    let mut store = MemStore::new(rig.app.tables());
+    let mut reader = rig.log.reader().expect("a reader of the log");
+    let on_standby = catch_unwind(AssertUnwindSafe(|| {
+        reader.read(Lsn(1), usize::MAX, &mut |lsn, payload| {
+            let writer = store.record(lsn).expect("a record not applied yet");
+            standby
+                .apply_record_to(lsn, payload, writer)
+                .expect("the standby applies it");
+            Ok(())
+        })
+    }))
+    .expect_err("the standby's apply read a key its fact did not name");
+    assert_eq!(said(on_standby), on_engine);
 }
 
 /// A command refused for a limit, sent again: refused at once from the

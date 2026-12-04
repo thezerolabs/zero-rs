@@ -239,6 +239,8 @@ mod tests {
             sweep_error: None,
             blob_workers: Vec::new(),
             refused: Vec::new(),
+            windows: Vec::new(),
+            stuck_timers: Vec::new(),
         }
     }
 

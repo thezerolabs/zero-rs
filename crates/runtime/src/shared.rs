@@ -14,6 +14,7 @@ use crate::catchup::CatchUpLink;
 use crate::config::RuntimeConfig;
 use crate::edge::{EdgeShared, no_blobs};
 use crate::group::GroupInbox;
+use crate::load::TablesShared;
 use crate::request::Request;
 use crate::stats::{AtomicEngineStats, PartitionStats};
 
@@ -49,6 +50,9 @@ pub(crate) struct PartShared<A: App> {
     /// What reaches the partition from its peers, its disk and its
     /// follower, when it is a replica of a group.
     pub(crate) group: OnceLock<Arc<GroupInbox<A>>>,
+    /// What the partition's engine, its standby, its loader and the edges
+    /// share, for an application with tables.
+    pub(crate) tables: OnceLock<Arc<TablesShared<A>>>,
     /// The settings the system refused, each with why, for health. Written
     /// at start; read by health only.
     pub(crate) refused: Mutex<Vec<(&'static str, String)>>,
@@ -68,6 +72,7 @@ impl<A: App> PartShared<A> {
             queue_refused: CachePadded::default(),
             catch_up: CatchUpLink::new(),
             group: OnceLock::new(),
+            tables: OnceLock::new(),
             refused: Mutex::new(Vec::new()),
         }
     }

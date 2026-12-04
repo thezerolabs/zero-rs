@@ -4,7 +4,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use zr_base::Rng;
-use zr_core::{App, IdemKey, Log, LogError, LogReader, Lsn, Nanos, StoreError};
+use zr_core::{App, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Nanos, StoreError};
 use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica, SharedView};
 use zr_io::{Clock, SimClock, SimDisk, SimStats};
 use zr_wal::{LogSecret, Wal, WalConfig};
@@ -12,6 +12,7 @@ use zr_wal::{LogSecret, Wal, WalConfig};
 use crate::follow::{Followers, Held, Slot};
 use crate::history::{Checked, History, Kind, Rule, Violation, name};
 use crate::snapshots::SnapshotFiles;
+use crate::state::{Driver, DriverStats, Oracle, OracleStats};
 use crate::tap::{Tap, lock};
 use crate::{SimConfig, SimError};
 
@@ -35,6 +36,9 @@ const DOWN: &str = "the world is down: its last recovery failed";
 const LOG_SECRET_SEED: u64 = 0x6c6f_6773_6563_7265;
 
 type Wrap = Box<dyn FnMut(Box<dyn Log>, &SimClock) -> Box<dyn Log>>;
+
+/// Makes the hooks of each new engine, and the oracle's own.
+type MakeHooks<H> = Box<dyn FnMut() -> H>;
 
 /// A remembered command for a check to send again: its idempotency key,
 /// its routing key, the position and the reply bytes of the first time, and
@@ -114,7 +118,18 @@ pub struct WorldStats {
 ///
 /// Everything is decided by [`SimConfig::seed`] and the calls made: the same
 /// seed and the same calls give the same transcript and the same state.
-pub struct World<A: App> {
+///
+/// For an application that declares tables, the replica is the partition's
+/// standby: the world hands the engine the versions it publishes, runs the
+/// loads the engine asks for and answers its want of a copy after a broken
+/// limit, each when the seed says, and at moments the seed chooses empties
+/// the engine's table so that its keys miss again. An oracle beside it runs
+/// every command sent with an idempotency key again on a reference built
+/// from the log, the engine's hooks too (see [`World::with_hooks`]), and
+/// compares the engine's table with that reference whenever it is quiet;
+/// what it finds is a violation of [`Rule::Diverged`]. Such a world keeps
+/// its log: [`SimConfig::release`] is not used.
+pub struct World<A: App, H: Hooks<A> = ()> {
     app: Arc<A>,
     cfg: SimConfig,
     clock: SimClock,
@@ -124,7 +139,8 @@ pub struct World<A: App> {
     rng: Rng,
     snapshots: SnapshotFiles,
     wrap: Option<Wrap>,
-    engine: Option<Engine<A, u64>>,
+    engine: Option<Engine<A, u64, H>>,
+    hooks: MakeHooks<H>,
     replica: Option<Replica<A>>,
     /// A reader of the log itself, below anything that wraps it.
     reader: Option<Box<dyn LogReader>>,
@@ -144,6 +160,10 @@ pub struct World<A: App> {
     released: Lsn,
     /// What the disk's faults had struck when the transcript last said.
     struck: Vec<u64>,
+    /// The reference of an application with tables.
+    oracle: Option<Oracle<A, H>>,
+    /// What hands its engine versions, loads and copies.
+    driver: Driver,
 }
 
 /// Which followers take a step after an advance.
@@ -231,7 +251,7 @@ where
     /// Fails only if the log cannot be created, which takes a fault setting
     /// that makes syncs fail by chance.
     pub fn new(app: impl Into<Arc<A>>, cfg: SimConfig) -> Result<World<A>, SimError> {
-        World::build(app.into(), cfg, None, Followers::new())
+        World::build(app.into(), cfg, None, Followers::new(), Box::new(|| ()))
     }
 
     /// A world whose engine writes to the log through `wrap`.
@@ -246,7 +266,13 @@ where
         cfg: SimConfig,
         wrap: impl FnMut(Box<dyn Log>, &SimClock) -> Box<dyn Log> + 'static,
     ) -> Result<World<A>, SimError> {
-        World::build(app.into(), cfg, Some(Box::new(wrap)), Followers::new())
+        World::build(
+            app.into(),
+            cfg,
+            Some(Box::new(wrap)),
+            Followers::new(),
+            Box::new(|| ()),
+        )
     }
 
     /// A world in which views and sinks follow the log besides the replica.
@@ -264,7 +290,7 @@ where
         cfg: SimConfig,
         followers: Followers<A>,
     ) -> Result<World<A>, SimError> {
-        World::build(app.into(), cfg, None, followers)
+        World::build(app.into(), cfg, None, followers, Box::new(|| ()))
     }
 
     /// A world on a disk that it shares with other worlds: its partition
@@ -292,7 +318,40 @@ where
         // the rest of its choices are the ones such a world would make.
         rng.next_u64();
         let followers = Followers::new();
-        World::assemble(app.into(), cfg, None, followers, rng, disk.clone(), root)
+        let parts = Parts {
+            wrap: None,
+            followers,
+            hooks: Box::new(|| ()),
+        };
+        World::assemble(app.into(), cfg, parts, rng, disk.clone(), root)
+    }
+}
+
+/// What a world is made of besides its application and settings.
+struct Parts<A: App, H> {
+    wrap: Option<Wrap>,
+    followers: Followers<A>,
+    hooks: MakeHooks<H>,
+}
+
+impl<A: App, H: Hooks<A>> World<A, H>
+where
+    A::Command: Clone + Debug,
+    A::Query: Debug,
+    A::Reply: Debug,
+    A::Rejection: Debug,
+    A::Answer: Debug,
+{
+    /// A world whose engine runs with hooks: `make` makes the hooks of each
+    /// engine the world starts, at the first start and at every recovery,
+    /// and, for an application with tables, the oracle's own, which it runs
+    /// twice for every command it runs again (DX28226).
+    pub fn with_hooks(
+        app: impl Into<Arc<A>>,
+        cfg: SimConfig,
+        make: impl FnMut() -> H + 'static,
+    ) -> Result<World<A, H>, SimError> {
+        World::build(app.into(), cfg, None, Followers::new(), Box::new(make))
     }
 
     fn build(
@@ -300,7 +359,8 @@ where
         cfg: SimConfig,
         wrap: Option<Wrap>,
         followers: Followers<A>,
-    ) -> Result<World<A>, SimError> {
+        hooks: MakeHooks<H>,
+    ) -> Result<World<A, H>, SimError> {
         let clock = SimClock::new(cfg.wall_base);
         let mut rng = Rng::new(cfg.seed);
         let disk = SimDisk::new(rng.next_u64(), clock);
@@ -308,18 +368,27 @@ where
         if cfg.direct_align > 1 {
             disk.set_direct_align(cfg.direct_align);
         }
-        World::assemble(app, cfg, wrap, followers, rng, disk, "")
+        let parts = Parts {
+            wrap,
+            followers,
+            hooks,
+        };
+        World::assemble(app, cfg, parts, rng, disk, "")
     }
 
     fn assemble(
         app: Arc<A>,
         cfg: SimConfig,
-        wrap: Option<Wrap>,
-        followers: Followers<A>,
+        parts: Parts<A, H>,
         rng: Rng,
         disk: SimDisk,
         root: &str,
-    ) -> Result<World<A>, SimError> {
+    ) -> Result<World<A, H>, SimError> {
+        let Parts {
+            wrap,
+            followers,
+            mut hooks,
+        } = parts;
         let within = |dir: &str| match root {
             "" => dir.to_string(),
             root => format!("{root}/{dir}"),
@@ -331,6 +400,10 @@ where
         for slot in &mut slots {
             slot.dir = within(&slot.dir);
         }
+        let oracle = false.then(|| {
+            let idem = (cfg.engine.idem_entries, cfg.engine.idem_bytes);
+            Oracle::new(app.clone(), cfg.engine.partition, idem, hooks())
+        });
         let mut world = World {
             app,
             cfg,
@@ -341,6 +414,7 @@ where
             snapshots,
             wrap,
             engine: None,
+            hooks,
             replica: None,
             reader: None,
             history,
@@ -353,6 +427,8 @@ where
             slots,
             released: Lsn::ZERO,
             struck: Vec::new(),
+            oracle,
+            driver: Driver::new(),
         };
         world.struck = struck(&world.disk.stats()).iter().map(|s| s.1).collect();
         world.note(format!("world with seed {}", world.cfg.seed));
@@ -372,7 +448,7 @@ where
     /// # Panics
     ///
     /// Panics if the world is down.
-    pub fn engine(&self) -> &Engine<A, u64> {
+    pub fn engine(&self) -> &Engine<A, u64, H> {
         self.engine.as_ref().expect(DOWN)
     }
 
@@ -383,8 +459,27 @@ where
     /// # Panics
     ///
     /// Panics if the world is down.
-    pub fn engine_mut(&mut self) -> &mut Engine<A, u64> {
+    pub fn engine_mut(&mut self) -> &mut Engine<A, u64, H> {
         self.engine.as_mut().expect(DOWN)
+    }
+
+    /// What the oracle has checked, for an application with tables.
+    pub fn oracle_stats(&self) -> Option<OracleStats> {
+        self.oracle.as_ref().map(Oracle::stats)
+    }
+
+    /// What was handed to the engine of an application with tables:
+    /// versions, loads, copies, and the times its table was emptied.
+    pub fn driver_stats(&self) -> DriverStats {
+        self.driver.stats()
+    }
+
+    /// Whether the seed may empty the engine's table of an application with
+    /// tables, so that its keys miss again; it may unless told otherwise.
+    /// Keys still miss when they were never read, when a range is read and
+    /// when the table makes room.
+    pub fn make_misses(&mut self, on: bool) {
+        self.driver.set_forget(on);
     }
 
     /// The replica that takes the snapshots, if the world is up.
@@ -556,6 +651,9 @@ where
         let token = self
             .history
             .asked(kind, engine.assigned(), engine.is_stopped());
+        if let (Some(oracle), Some(idem)) = (self.oracle.as_mut(), idem) {
+            oracle.asked(token, key, idem, &command, engine.assigned());
+        }
         self.transcript.push(format!(
             "{:>12} -> {token} command {} {command:?}{}",
             self.clock.now(),
@@ -685,18 +783,32 @@ where
         let (Some(engine), Some(reader)) = (self.engine.as_mut(), self.reader.as_ref()) else {
             return released;
         };
+        if self.oracle.is_some() {
+            let all = follow == Follow::All;
+            let replica = self.replica.as_ref();
+            self.driver.step(engine, replica, &mut self.rng, all);
+        }
         engine.set_time(self.clock.wall());
         engine.tick();
         let durable = reader.last();
         self.history.seen_durable(durable);
         let stopped = engine.is_stopped();
         while let Some((token, outcome)) = engine.next_outcome() {
+            if let Some(oracle) = self.oracle.as_mut() {
+                oracle.released(token, &outcome, engine.assigned());
+            }
             self.history.released(token, &outcome, durable, stopped);
             self.transcript
                 .push(format!("{now:>12} <- {token} {outcome:?}"));
             released.push((token, outcome));
         }
         self.stats.outcomes += released.len() as u64;
+        if let Some(oracle) = self.oracle.as_mut() {
+            oracle.advance(durable.min(engine.durable()));
+            for (rule, detail) in oracle.take_found() {
+                self.history.violate(rule, detail);
+            }
+        }
         if engine.held() == 0 {
             self.history.nothing_held(stopped);
         }
@@ -751,6 +863,9 @@ where
                     .push(format!("{now:>12} the replica failed: {e}"));
             }
         }
+        if self.oracle.is_some() {
+            self.driver.followed(replica);
+        }
         let newest = replica.newest();
         let saved = newest != before;
         if saved {
@@ -778,7 +893,7 @@ where
         let Some(replica) = self.replica.as_mut() else {
             return;
         };
-        if !self.cfg.release {
+        if !self.cfg.release || self.oracle.is_some() {
             return;
         }
         let others = self
@@ -842,7 +957,8 @@ where
         } else {
             engine.is_idle()
         };
-        quiet && !self.replica_busy && self.slots.iter().all(|slot| !slot.busy)
+        let handed = self.oracle.is_none() || self.driver.is_quiet(engine);
+        quiet && handed && !self.replica_busy && self.slots.iter().all(|slot| !slot.busy)
     }
 
     // ---- faults
@@ -945,6 +1061,10 @@ where
         self.replica_busy = false;
         self.frozen = None;
         self.history.went_down();
+        if let Some(oracle) = self.oracle.as_mut() {
+            oracle.closed();
+        }
+        self.driver.reset();
     }
 
     fn recover(&mut self) -> Result<Recovery, SimError> {
@@ -979,7 +1099,7 @@ where
 
     /// Opens every view and sink, each with a reader of its own of the log
     /// of `engine`.
-    fn open_followers(&mut self, engine: &Engine<A, u64>) -> Result<(), SimError> {
+    fn open_followers(&mut self, engine: &Engine<A, u64, H>) -> Result<(), SimError> {
         let partition = self.cfg.engine.partition;
         for slot in &mut self.slots {
             let reader = engine.reader().map_err(SimError::Log)?;
@@ -1003,6 +1123,10 @@ where
         // removal was not durable.
         self.first = first;
         let reader = wal.reader().map_err(SimError::Log)?;
+        let oracle_reader = match self.oracle {
+            Some(_) => Some(wal.reader().map_err(SimError::Log)?),
+            None => None,
+        };
         let (lost, kept) = self.history.recovered(last);
 
         let mut log: Box<dyn Log> = Box::new(wal);
@@ -1017,7 +1141,7 @@ where
         let cfg = self.cfg.engine.clone();
         let mut engine = Engine::open(
             self.app.clone(),
-            (),
+            (self.hooks)(),
             log,
             snapshot
                 .as_ref()
@@ -1056,6 +1180,10 @@ where
             }
             return Err(e);
         }
+        if let (Some(oracle), Some(reader)) = (self.oracle.as_mut(), oracle_reader) {
+            oracle.opened(reader);
+        }
+        self.driver.reset();
         self.replica = Some(replica);
         self.engine = Some(engine);
         self.reader = Some(reader);
@@ -1206,6 +1334,13 @@ where
         for (rule, detail) in bad {
             self.history.violate(rule, detail);
         }
+        if let (true, Some(oracle)) = (quiet, self.oracle.as_mut()) {
+            oracle.advance(engine.durable());
+            oracle.look(engine, &mut self.rng);
+            for (rule, detail) in oracle.take_found() {
+                self.history.violate(rule, detail);
+            }
+        }
 
         if quiet && engine.held() == 0 && !self.history.forgetful() {
             let known: Vec<Probe<A::Command>> = {
@@ -1227,7 +1362,7 @@ where
                     .collect()
             };
             let mut before = Vec::new();
-            engine.core().snapshot(&mut before);
+            engine.core().snapshot_kernel(&mut before);
             for (idem, key, lsn, reply, command) in known {
                 let token = self.history.token();
                 engine.command(token, &Caller::key(&key), Some(idem), command);
@@ -1277,7 +1412,7 @@ where
                 checked.duplicates += 1;
             }
             let mut after = Vec::new();
-            engine.core().snapshot(&mut after);
+            engine.core().snapshot_kernel(&mut after);
             if before != after {
                 self.history.violate(
                     Rule::Duplicate,

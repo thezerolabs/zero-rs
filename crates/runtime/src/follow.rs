@@ -25,6 +25,7 @@ use zr_engine::{CatchUpFollower, EngineError, Follower, Replica};
 
 use crate::catchup::deliver;
 use crate::group::{self, StandbyStart};
+use crate::load::{CHECKPOINTS, FollowerTables};
 use crate::partition::panic_text;
 use crate::request::Token;
 use crate::shared::Shared;
@@ -126,6 +127,9 @@ pub(crate) struct PartFollowers<A: App> {
     /// application panicked in it. Its replica leaves the group, and nobody
     /// is handed a copy of it.
     left: bool,
+    /// For an application with tables: the ends of the queues to the
+    /// partition, and when its standby last published a version.
+    pub(crate) tables: Option<FollowerTables<A>>,
 }
 
 impl<A: App> PartFollowers<A> {
@@ -147,6 +151,7 @@ impl<A: App> PartFollowers<A> {
             waits: Vec::new(),
             broken: Backoff::default(),
             left: false,
+            tables: None,
         }
     }
 
@@ -353,6 +358,15 @@ impl<A: App> PartFollowers<A> {
         let (moved, erred) = self.step_replica(shared, now);
         progress |= moved;
         failed |= erred;
+        if let (Some(tables), Some(replica)) = (&mut self.tables, &self.replica) {
+            // The versions the standby publishes, and the copy the engine
+            // asks for after a breach.
+            let (moved, note) = tables.step(shared, replica, now);
+            progress |= moved;
+            if let Some(note) = note {
+                self.set_note(shared, CHECKPOINTS, note);
+            }
+        }
         if let (Some(replica), Some(inbox)) = (
             &self.replica,
             shared.parts[self.partition as usize].group.get(),
@@ -513,8 +527,16 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             let looking = parts
                 .iter()
                 .any(|part| part.has_followers() || !part.catch_up.is_empty());
-            if looking {
-                std::thread::park_timeout(shared.cfg.follower_idle);
+            // A version of the tables due before the idle sleep ends, at the
+            // floor while a reader waits, shortens it.
+            let due = parts
+                .iter()
+                .filter_map(|part| part.tables.as_ref()?.due())
+                .min()
+                .map(|due| due.saturating_duration_since(now));
+            if looking || due.is_some() {
+                let idle = shared.cfg.follower_idle;
+                std::thread::park_timeout(due.map_or(idle, |due| due.min(idle)));
             } else {
                 // Nothing reads the log until a partition hands over a part
                 // of a catch-up, and it wakes this thread when it does.
