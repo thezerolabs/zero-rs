@@ -265,7 +265,9 @@ impl App for Inbox {
     fn decode_query(&self, name: &str, _payload: &[u8]) -> Result<Query, CodecError> {
         match name {
             "count" => Ok(Query::Count),
-            other => Err(CodecError::new(format!("no query named {other}"))),
+            // A protocol may ask for a query the application does not have,
+            // such as the JMAP Session for a caller: it is told so.
+            _ => Err(CodecError::unsupported()),
         }
     }
 

@@ -192,16 +192,19 @@ pub fn respond(binding: &JmapBinding, request: HttpRequest) -> HttpResponse {
     outcome.response
 }
 
-/// Runs a request for the Session resource on a server whose application
-/// does not describe its callers' accounts: each caller the gateway lets
-/// through is served the Session that is the same for everyone. The
-/// gateway must be asked once.
+/// Runs a request for the Session resource that is served the Session that
+/// is the same for everyone: on a server that does not ask the application,
+/// as by default, each caller the gateway's checks let through is; on one
+/// that asks, each caller of an application that does not describe its
+/// callers' accounts is. The gateway must be asked once, to judge or to
+/// send on the query for the Session.
 pub fn shared_session(binding: &JmapBinding, request: HttpRequest) -> HttpResponse {
     let outcome = exchange(binding, request, |_| {
         refused(RefusalCode::Unsupported, "no such query")
     });
-    assert_eq!(outcome.messages.len(), 1);
-    assert_eq!(outcome.messages[0].name_str(), SESSION_QUERY);
+    let asked: Vec<&Message> = outcome.judged.iter().chain(&outcome.messages).collect();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].name_str(), SESSION_QUERY);
     outcome.response
 }
 
