@@ -128,17 +128,25 @@
 //! snapshots kept from then on. One that fails is no longer held: it does
 //! not count among the snapshots kept, so the next save does not remove the
 //! snapshot before it to make room for it. Its file is removed while
-//! another snapshot that counts stands, as the files of damaged snapshots
-//! that `latest` passes over are removed once it finds an intact one, so
-//! that a store opened later does not list it either. While none counts,
-//! the file stays: the log may be released up to it already, and a start
-//! that finds no whole snapshot reaching its log is then told which one the
-//! disk damaged (`latest_for`). It goes as soon as a snapshot counts again,
-//! by a save, a check or `latest`, so the files kept so do not pile up
-//! while the store runs: none outlasts the next save. That removal is best
-//! effort: a file that could not be removed, that a crash brings back, or
-//! that stayed, is listed when the store is next opened and fails again
-//! when it is next read.
+//! another snapshot that counts reaches the log's start (holds the record
+//! before it), as the files of damaged snapshots that `latest` passes over
+//! are removed once it finds an intact one, so that a store opened later
+//! does not list it either. While none does, the file stays: the log may be
+//! released up to it already, and a start that finds no whole snapshot
+//! reaching its log is then told which one the disk damaged (`latest_for`),
+//! and not only of a gap. It goes as soon as a snapshot that counts reaches
+//! the log's start, by a save, a check or `latest`, so the files kept so do
+//! not pile up while the store runs: none outlasts the next save of a
+//! replica that reads the log, whose snapshots are all at or past the
+//! record before its start. That removal is best effort: a file that could
+//! not be removed, that a crash brings back, or that stayed, is listed when
+//! the store is next opened and fails again when it is next read.
+//!
+//! The log's start, as far as the store knows it, is where `latest_for`
+//! was last told the log begins, moved just past each snapshot that `check`
+//! has said is whole since: whoever asked may then let the log go up to it.
+//! A store that `latest_for` has not told takes any snapshot that counts to
+//! reach the log.
 //!
 //! # Failures
 //!
@@ -346,9 +354,15 @@ pub struct FileSnapshotStore {
     /// says whether the disk has their names.
     in_doubt: BTreeSet<u64>,
     /// The positions of the files that failed a check and stayed, for a
-    /// start to name, because no other snapshot counted. None is held. They
-    /// go once one counts again.
+    /// start to name, because no snapshot that counts reached the log's
+    /// start. None is held. They go once one does.
     kept: BTreeSet<u64>,
+    /// The furthest the log may begin, once a start has said where it
+    /// begins (`latest_for`): there, or just past the newest snapshot that
+    /// a check has said is whole since, whichever is further, since whoever
+    /// asked may let the log go up to that one. `None` while no start has
+    /// said: any snapshot that counts is then taken to reach the log.
+    log_start: Option<Lsn>,
     failed: bool,
 }
 
@@ -408,6 +422,7 @@ impl FileSnapshotStore {
             counted: BTreeSet::new(),
             in_doubt,
             kept: BTreeSet::new(),
+            log_start: None,
             failed: false,
         })
     }
@@ -518,9 +533,10 @@ impl FileSnapshotStore {
     /// Reads the snapshot held at `lsn` back, a piece at a time, and says
     /// whether it is whole. One that is whole counts toward the number kept
     /// from then on. One that is not is no longer held, and its file is
-    /// removed as far as that succeeds, if another snapshot counts; if none
-    /// does, it is kept until one does. A save has just counted the one it
-    /// wrote, so `prune` always removes it.
+    /// removed as far as that succeeds, if another snapshot that counts
+    /// reaches the log's start; if none does, it is kept until one does. A
+    /// save has just counted the one it wrote, at or past the record before
+    /// the log's start, so `prune` always removes it.
     fn read_back(&mut self, lsn: u64) -> Result<bool, StoreError> {
         let whole = match open_at(&*self.dir, lsn, self.max_bytes)? {
             Some(opened) => check_file(&*opened.file, lsn, opened.len)?,
@@ -533,14 +549,14 @@ impl FileSnapshotStore {
         }
         self.held.remove(&lsn);
         self.counted.remove(&lsn);
-        // With no other snapshot known to be whole, this file may be all
-        // that shows what the log was released behind: it stays, as the
-        // damaged files `latest` passes over stay until it finds an intact
-        // one, and goes when one counts again. Otherwise it goes, best
-        // effort, as those do. A file that is not removed, or that a crash
-        // brings back, is listed when the store is next opened and fails
-        // again when it is next read.
-        if !self.one_counts() {
+        // With no other snapshot known to be whole that reaches the log's
+        // start, this file may be all that shows what the log was released
+        // behind: it stays, as the damaged files `latest` passes over stay
+        // until it finds an intact one, and goes when one reaches it.
+        // Otherwise it goes, best effort, as those do. A file that is not
+        // removed, or that a crash brings back, is listed when the store is
+        // next opened and fails again when it is next read.
+        if !self.one_reaches() {
             self.kept.insert(lsn);
         } else if remove_if_present(&*self.dir, &snapshot_name(lsn)).is_ok() {
             let _ = self.dir.sync();
@@ -548,20 +564,24 @@ impl FileSnapshotStore {
         Ok(false)
     }
 
-    /// Whether a snapshot that counts stands, so that a file that failed its
-    /// check shows nothing a start would need.
-    fn one_counts(&self) -> bool {
-        !self.counted.is_empty()
+    /// Whether a snapshot that counts reaches the log's start, as far as the
+    /// store knows it, so that a file that failed its check shows nothing a
+    /// start would need: a start finds that one, or one newer, whole, or
+    /// is told of it as damage.
+    fn one_reaches(&self) -> bool {
+        let first = self.log_start.unwrap_or(Lsn(1));
+        self.counted.last().is_some_and(|&lsn| reaches(lsn, first))
     }
 
-    /// Removes the files kept after failed checks, once a snapshot counts
-    /// again: they show nothing a start would need from then on. Best
-    /// effort, and without a sync of its own: one that stays is tried again
-    /// the next time, a crash that brings one back costs a file that is
-    /// listed when the store is next opened and fails again when it is next
-    /// read, and the next save syncs the directory anyway.
+    /// Removes the files kept after failed checks, once a snapshot that
+    /// counts reaches the log's start: they show nothing a start would need
+    /// from then on. Best effort, and without a sync of its own: one that
+    /// stays is tried again the next time, a crash that brings one back
+    /// costs a file that is listed when the store is next opened and fails
+    /// again when it is next read, and the next save syncs the directory
+    /// anyway.
     fn let_kept_go(&mut self) {
-        if self.kept.is_empty() || !self.one_counts() {
+        if self.kept.is_empty() || !self.one_reaches() {
             return;
         }
         let dir = &*self.dir;
@@ -701,6 +721,10 @@ impl SnapshotStore for FileSnapshotStore {
     /// `first` in no whole snapshot (see [`SnapshotStore::latest_for`]).
     /// Then nothing is changed: the damaged files stay where they are, so
     /// that the next start finds the same damage and says the same.
+    ///
+    /// The store takes `first` for where the log begins from then on, for
+    /// what it does with the file of a snapshot that fails a check (see
+    /// "Checking" in the module documentation).
     fn latest_for(&mut self, first: Lsn) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
         self.latest_reaching(Some(first))
     }
@@ -708,18 +732,20 @@ impl SnapshotStore for FileSnapshotStore {
     /// Reads the snapshot held at `lsn` back, a piece at a time, and says
     /// whether it is whole.
     ///
-    /// One that is whole counts toward the number kept from then on.
+    /// One that is whole counts toward the number kept from then on, and
+    /// once a start has said where the log begins, the log may begin just
+    /// past it from then on, as far as the store knows.
     ///
     /// One that is damaged or gone is no longer held from then on: it does
     /// not count among the snapshots kept, so the next save does not remove
     /// the one before it to make room, and `latest` does not try it. Its
     /// file is removed, as far as that succeeds, while another snapshot
-    /// that counts stands, so that a store opened later does not list it
-    /// either; while none counts, the file stays, for a start whose log no
-    /// longer holds what it covered to name, until one counts again (see
-    /// "Checking" in the module documentation). A position at which no
-    /// snapshot is held, one whose name is in doubt among them, gets
-    /// `Ok(false)`, and nothing is read or removed.
+    /// that counts reaches the log's start, so that a store opened later
+    /// does not list it either; while none does, the file stays, for a
+    /// start whose log no longer holds what it covered to name, until one
+    /// does (see "Checking" in the module documentation). A position at
+    /// which no snapshot is held, one whose name is in doubt among them,
+    /// gets `Ok(false)`, and nothing is read or removed.
     ///
     /// The two things `latest` reports and does not take for damage, a
     /// version this code does not know and a payload over the size limit,
@@ -741,9 +767,25 @@ impl SnapshotStore for FileSnapshotStore {
                 self.failed = true;
                 Err(e)
             }
-            whole => whole,
+            Ok(true) => {
+                // Whoever asked may let the log go up to it now.
+                if let Some(start) = &mut self.log_start {
+                    *start = (*start).max(Lsn(lsn.0.saturating_add(1)));
+                }
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
         }
     }
+}
+
+/// Whether a snapshot taken at `lsn` reaches a log that begins at `first`:
+/// whether it holds the record before `first`, and with it every record the
+/// log no longer holds. The one rule by which a start finds what it lacks
+/// (`lacking`) and by which a file that failed its check stays for a start
+/// to name.
+fn reaches(lsn: u64, first: Lsn) -> bool {
+    lsn >= first.0.saturating_sub(1)
 }
 
 /// What records a start lacks when the snapshots that reached them were
@@ -753,7 +795,7 @@ impl SnapshotStore for FileSnapshotStore {
 fn lacking(first: Lsn, found: Option<Lsn>, damaged: &[u64]) -> Option<String> {
     let reached = found.map_or(0, |lsn| lsn.0);
     let needed = first.0.saturating_sub(1);
-    if reached >= needed || !damaged.iter().any(|&lsn| lsn >= needed) {
+    if reaches(reached, first) || !damaged.iter().any(|&lsn| reaches(lsn, first)) {
         return None;
     }
     let named: Vec<String> = damaged
@@ -782,6 +824,9 @@ impl FileSnapshotStore {
     ) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
         if self.failed {
             return Err(stopped("snapshot"));
+        }
+        if let Some(first) = first {
+            self.log_start = Some(self.log_start.map_or(first, |start| start.max(first)));
         }
         let mut damaged = Vec::new();
         let mut found = None;
