@@ -21,6 +21,10 @@ const RANGE_LOAD_BYTES: usize = 4 << 20;
 /// The value of a span that holds no record.
 const ABSENT: u32 = u32::MAX;
 
+/// The slot of a hint: a load asked ahead of a command, which no request
+/// waits on.
+pub(crate) const HINT: u32 = u32::MAX;
+
 /// The entry at one end of a range load: its key and its record, if it has
 /// one; `None` for the table's start or end.
 pub(crate) type EndEntry<'a> = Option<(&'a [u8], Option<&'a [u8]>)>;
@@ -109,6 +113,35 @@ pub(crate) fn edge(b: Bound<&[u8]>, out: &mut Vec<u8>) -> Edge {
 }
 
 impl LoadJob {
+    /// A load of the record under `key`, asked ahead of a command for a key
+    /// the engine's table does not hold. Handed to [`Engine::loaded`] once
+    /// run, it is installed by the rule of the table at the start of the
+    /// next turn, like any load, and then handed back by
+    /// [`Engine::spent`] to be asked again. No request waits on it.
+    ///
+    /// [`Engine::loaded`]: crate::Engine::loaded
+    /// [`Engine::spent`]: crate::Engine::spent
+    #[doc(hidden)]
+    pub fn hint(table: TableId, key: &[u8]) -> LoadJob {
+        let mut job = LoadJob::new(HINT);
+        job.ask_key(table, key);
+        job
+    }
+
+    /// Asks a hint handed back by [`Engine::spent`] for another key.
+    ///
+    /// [`Engine::spent`]: crate::Engine::spent
+    #[doc(hidden)]
+    pub fn rehint(&mut self, table: TableId, key: &[u8]) {
+        self.ask_key(table, key);
+    }
+
+    /// The position of the version it was last run against.
+    #[doc(hidden)]
+    pub fn read_at(&self) -> Lsn {
+        self.x
+    }
+
     pub(crate) fn new(slot: u32) -> LoadJob {
         LoadJob {
             slot,

@@ -17,6 +17,7 @@ use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
 use crate::config::Profile;
 use crate::edge::EdgeEvent;
+use crate::load::PartitionTables;
 use crate::request::{Request, Token};
 use crate::shared::{AWAKE, IN_RING, PARKED, Shared, from_embedding, later, shutting_down};
 use crate::stream::Offer;
@@ -56,6 +57,9 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     stamped: u64,
     /// What the rings of the log entered again, as last published.
     resubmits: zr_io::Resubmits,
+    /// For an application with tables: the ends of the queues to the
+    /// standby and the loader.
+    tables: Option<PartitionTables<A>>,
 }
 
 /// What a panic said, for whoever is told of it.
@@ -95,7 +99,15 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             published: EngineStats::default(),
             stamped: 0,
             resubmits: zr_io::Resubmits::default(),
+            tables: None,
         }
+    }
+
+    /// Gives the partition the ends of its queues to the standby and the
+    /// loader, for an application with tables.
+    pub(crate) fn with_tables(mut self, tables: Option<PartitionTables<A>>) -> Partition<A, H> {
+        self.tables = tables;
+        self
     }
 
     /// Publishes the engine's counters for other threads, if they have
@@ -105,6 +117,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let stats = self.engine.stats();
         let me = &self.shared.parts[self.id as usize];
         if stats != self.published {
+            if let Some(tables) = &mut self.tables {
+                tables.note_health(&self.engine, &stats, &self.published);
+            }
             me.stats.store(&stats);
             self.published = stats;
         }
@@ -205,7 +220,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             // Pairs with the fence in `PartShared::wake`: either this thread
             // sees the request, or the sender sees that it sleeps, and how.
             fence(Ordering::SeqCst);
-            let waiting = (can_take && !self.rx.is_empty()) || me.catch_up.has_reports();
+            let waiting = (can_take && !self.rx.is_empty())
+                || me.catch_up.has_reports()
+                || self.tables.as_ref().is_some_and(PartitionTables::has_news);
             if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
                 if in_ring {
                     me.sleeps.in_ring.fetch_add(1, Ordering::Relaxed);
@@ -249,6 +266,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             }
             worked = true;
         }
+        if let Some(tables) = &mut self.tables {
+            // The versions and the loads that came in, before the turn.
+            worked |= tables.before(&mut self.engine);
+        }
         if let Some(pins) = &self.shared.pins {
             // Every record decided from here on gets this position or a
             // later one, and is stamped at this time or later.
@@ -280,6 +301,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             // Before anything is handed out, so that whoever has an answer
             // reads counters that count its request.
             self.publish();
+        }
+        if let Some(tables) = &mut self.tables {
+            // The loads the turn asked for, and what it let go of.
+            tables.after(&mut self.engine, self.published.parked > 0);
         }
         if self.release() {
             // Handing out can end subscriptions.

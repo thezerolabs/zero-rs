@@ -150,6 +150,7 @@ mod follow;
 mod group;
 mod held;
 mod links;
+mod load;
 mod partition;
 mod request;
 mod runtime;
@@ -168,7 +169,7 @@ pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
 pub use error::RuntimeError;
 pub use group::GroupConfig;
 pub use links::{Inbound, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks};
-pub use runtime::{Builder, Handle, Health, Runtime, View};
+pub use runtime::{BreachWindow, Builder, Handle, Health, Runtime, View};
 pub use shared::Sleeps;
 pub use slot::Call;
 pub use stats::{

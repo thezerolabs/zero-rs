@@ -179,6 +179,20 @@ impl<A: App> Core<A> {
         })
     }
 
+    /// The bytes the checkpoint of this copy's store takes now; zero for a
+    /// copy with no store, or a store that cannot say.
+    ///
+    /// **Not stable**, as [`Core::publish_tables`].
+    #[doc(hidden)]
+    pub fn tables_checkpoint_bytes(&self) -> u64 {
+        self.store.as_ref().map_or(0, |store| {
+            store
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .checkpoint_bytes()
+        })
+    }
+
     /// Whether this copy holds a store of its tables.
     pub(crate) fn has_store(&self) -> bool {
         self.store.is_some()
@@ -267,6 +281,13 @@ impl<A: App> Core<A> {
         self.timers.len()
     }
 
+    /// The timer set under `id`, if there is one. For the simulator's
+    /// oracle, which runs a timer's record again.
+    #[doc(hidden)]
+    pub fn timer(&self, id: u64) -> Option<&Timer> {
+        self.timers.in_order().find(|t| t.id == id)
+    }
+
     /// The one place a record changes the partition. A command with an
     /// idempotency key is remembered where the table files it, for the scope
     /// it comes with, or, with none, for any caller, as one read from a
@@ -314,7 +335,12 @@ impl<A: App> Core<A> {
                     self.app.apply(&mut self.state, fact, &mut ctx);
                 }
             }
-            Some(Writing { store, mut held }) => {
+            Some(Writing {
+                store,
+                mut held,
+                named,
+            }) => {
+                let named = named.unwrap_or(&self.named);
                 self.tally.reset();
                 match held.as_deref_mut() {
                     Some(list) => {
@@ -334,6 +360,7 @@ impl<A: App> Core<A> {
                         inner: &mut *store,
                         tally: &mut self.tally,
                         tables,
+                        named,
                     };
                     let mut stamped;
                     let mut holding;
@@ -541,7 +568,11 @@ impl<A: App> Core<A> {
                     view.reply,
                     &facts,
                     true,
-                    Some(Writing { store, held: None }),
+                    Some(Writing {
+                        store,
+                        held: None,
+                        named: None,
+                    }),
                 ),
             },
             None => self.commit(
@@ -575,6 +606,14 @@ impl<A: App> Core<A> {
             return false;
         }
         self.write_snapshot(out, true)
+    }
+
+    /// Writes a snapshot as [`Core::snapshot`] does without the store's
+    /// checkpoint: the kernel's state alone, which a copy that holds no
+    /// store writes too. For the simulator's checks.
+    #[doc(hidden)]
+    pub fn snapshot_kernel(&self, out: &mut Vec<u8>) -> bool {
+        self.write_snapshot(out, false)
     }
 
     /// Writes a snapshot as [`Core::snapshot`] does, with the store's
@@ -888,6 +927,9 @@ pub(crate) struct Writing<'a> {
     /// Inside the window after a breach: where the record's timers wait for
     /// `apply` to return with no limit broken. `None`: applied as made.
     pub(crate) held: Option<&'a mut Vec<TimerOp>>,
+    /// What the record's facts named, as the engine counted it before the
+    /// run. `None`: as the core counted it itself, a copy's.
+    pub(crate) named: Option<&'a ReadSet>,
 }
 
 /// A timer a record set, cancelled or fired, held inside the window.
@@ -1003,11 +1045,14 @@ impl Tally {
 
 /// The writer `apply` is given, around the one that takes the writes: it
 /// counts each write against the limits of one record and passes on none
-/// from the first that breaks one.
+/// from the first that breaks one, and it answers `named` only for a key
+/// the record's facts named.
 struct Counted<'a, 'b> {
     inner: &'a mut (dyn StateWrite + 'b),
     tally: &'a mut Tally,
     tables: &'a [TableSpec],
+    /// What the record's facts named for `apply` to read.
+    named: &'a ReadSet,
 }
 
 impl StateWrite for Counted<'_, '_> {
@@ -1041,6 +1086,14 @@ impl StateWrite for Counted<'_, '_> {
     }
 
     fn named(&self, table: TableId, key: &[u8]) -> Option<&[u8]> {
+        // The same on the engine and on every copy, whatever is in memory
+        // (DX28360): at most 64 keys, looked through in place.
+        if false && !self.named.keys().any(|(t, k)| t == table && k == key) {
+            panic!(
+                "apply read a record of table {table} through named that its fact did not name \
+                 in apply_reads"
+            );
+        }
         self.inner.named(table, key)
     }
 

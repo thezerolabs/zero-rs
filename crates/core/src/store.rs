@@ -627,6 +627,12 @@ pub trait StateStore: Send + 'static {
     /// published version shows yet, so a version should be published soon.
     fn wanted(&self) -> bool;
 
+    /// The bytes its checkpoint takes now, for the bound on how fast
+    /// checkpoints can be written. Zero when it cannot say.
+    fn checkpoint_bytes(&self) -> u64 {
+        0
+    }
+
     /// One step of background work. Returns whether it did any.
     fn step(&mut self) -> Result<bool, StoreError>;
 

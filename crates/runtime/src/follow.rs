@@ -25,6 +25,7 @@ use zr_engine::{CatchUpFollower, EngineError, Follower, Replica};
 
 use crate::catchup::deliver;
 use crate::group::{self, StandbyStart};
+use crate::load::{CHECKPOINTS, FollowerTables};
 use crate::partition::panic_text;
 use crate::request::Token;
 use crate::scrub::Paced;
@@ -132,6 +133,9 @@ pub(crate) struct PartFollowers<A: App> {
     left: bool,
     /// The scrub of the partition's log, if it has one and the scrub is on.
     pub(crate) scrub: Option<Paced>,
+    /// For an application with tables: the ends of the queues to the
+    /// partition, and when its standby last published a version.
+    pub(crate) tables: Option<FollowerTables<A>>,
 }
 
 impl<A: App> PartFollowers<A> {
@@ -154,6 +158,7 @@ impl<A: App> PartFollowers<A> {
             broken: Backoff::default(),
             left: false,
             scrub: None,
+            tables: None,
         }
     }
 
@@ -360,6 +365,15 @@ impl<A: App> PartFollowers<A> {
         let (moved, erred) = self.step_replica(shared, now);
         progress |= moved;
         failed |= erred;
+        if let (Some(tables), Some(replica)) = (&mut self.tables, &self.replica) {
+            // The versions the standby publishes, and the copy the engine
+            // asks for after a breach.
+            let (moved, note) = tables.step(shared, replica, now);
+            progress |= moved;
+            if let Some(note) = note {
+                self.set_note(shared, CHECKPOINTS, note);
+            }
+        }
         if let (Some(replica), Some(inbox)) = (
             &self.replica,
             shared.parts[self.partition as usize].group.get(),
@@ -558,17 +572,23 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
                 .iter()
                 .any(|part| part.has_followers() || !part.catch_up.is_empty());
             // The sleep ends when a scrub's next step is due, if not before.
+            // A version of the tables due before the idle sleep ends, at the
+            // floor while a reader waits, shortens it too.
+            let now = Instant::now();
             let scrub = parts
                 .iter()
                 .filter_map(PartFollowers::scrub_due)
                 .min()
-                .map(|due| due.saturating_duration_since(Instant::now()));
-            match (looking, scrub) {
-                (true, scrub) => {
-                    std::thread::park_timeout(scrub.map_or(shared.cfg.follower_idle, |due| {
-                        due.min(shared.cfg.follower_idle)
-                    }))
-                }
+                .map(|due| due.saturating_duration_since(now));
+            let tables = parts
+                .iter()
+                .filter_map(|part| part.tables.as_ref()?.due())
+                .min()
+                .map(|due| due.saturating_duration_since(now));
+            let idle = shared.cfg.follower_idle;
+            let due = scrub.into_iter().chain(tables).min();
+            match (looking || tables.is_some(), due) {
+                (true, due) => std::thread::park_timeout(due.map_or(idle, |due| due.min(idle))),
                 (false, Some(due)) => std::thread::park_timeout(due),
                 // Nothing reads the log until a partition hands over a part
                 // of a catch-up, and it wakes this thread when it does.

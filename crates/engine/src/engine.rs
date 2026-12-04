@@ -11,19 +11,21 @@ use bytes::Bytes;
 use zr_core::record::{GROUP_RECORD_MAX, RecordWriter, put_group_record, put_var};
 use zr_core::{
     App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, Promise,
-    QueryCtx, ReadSet, Records, Refusal, RefusalCode, Release, StateVersion, TableSpec, Timer,
-    Timestamp, limits,
+    QueryCtx, ReadSet, Records, Refusal, RefusalCode, Release, StateVersion, TableId, TableSpec,
+    Timer, Timestamp, limits,
 };
 
 use crate::catchup::{CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
 use crate::error::EngineError;
 use crate::gather::Gather;
 use crate::idem::Place;
-use crate::load::{LoadJob, Residency, Shape};
+use crate::load::{HINT, LoadJob, Residency, Shape};
 use crate::park::{NONE, Park, Request};
 use crate::part::{Breach, Breaches, Core, Stamps, TimerOp, Writing};
 use crate::subs::Subs;
-use crate::table::{Holding, MISSES_MAX, Misses, Overlay, Reads, Sizes, Table, Writes, reserved};
+use crate::table::{
+    Holding, Look, MISSES_MAX, Misses, Overlay, Reads, Sizes, Table, Writes, reserved,
+};
 
 /// The largest record the record format can frame: a fact's length and a
 /// record's fact count are written in four bytes of seven bits each.
@@ -2152,9 +2154,14 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     }
 
     /// How many outcomes the engine holds, waiting or ready to come out:
-    /// answers, items for subscribers and notices.
+    /// answers, items for subscribers and notices. A request set aside for
+    /// its loads counts as one, its answer still to come; so does a timer's
+    /// command set aside, which is answered to no one, until it is decided.
     pub fn held(&self) -> usize {
-        self.ready.len() + self.at_settled.len() + self.at_durable.len()
+        self.ready.len()
+            + self.at_settled.len()
+            + self.at_durable.len()
+            + self.tables.as_ref().map_or(0, |t| t.park.len())
     }
 
     /// Ends every subscription, telling each subscriber once with
@@ -2638,8 +2645,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             table,
             overlay,
             held_timers,
+            named,
             ..
         } = t;
+        // What the facts named, counted when the run was checked for
+        // misses, just before this.
+        let named = named.borrow();
         let core = &mut self.core;
         let (reply, facts_of) = (&self.reply, &self.facts);
         core.tally.reset();
@@ -2653,6 +2664,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 let writing = Writing {
                     store: &mut holding,
                     held: Some(&mut *held_timers),
+                    named: Some(&named),
                 };
                 core.commit(
                     lsn,
@@ -2674,6 +2686,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 let writing = Writing {
                     store: &mut writes,
                     held: None,
+                    named: Some(&named),
                 };
                 let breach = core.commit(
                     lsn,
@@ -2690,6 +2703,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 breach
             }
         }));
+        drop(named);
         let breach = match ran {
             Ok(breach) => breach,
             // A panic of the application after a limit was broken is part
@@ -3271,6 +3285,10 @@ const RUNS_MAX: u8 = 8;
 /// Requests set aside that run again in one turn, oldest first.
 const RERUNS_A_TURN: usize = 64;
 
+/// The most hints held to be installed at the next turn. One more is
+/// handed back at once, uninstalled.
+const HINTS_HELD: usize = 256;
+
 const TABLES: &str = "the application has tables";
 const IN_SLOT: &str = "a load the engine holds is in its slot";
 
@@ -3350,6 +3368,12 @@ struct Tables<A: App, T> {
     asked: VecDeque<u32>,
     /// Loads handed back, installed at the start of the next turn.
     back: VecDeque<u32>,
+    /// Hints handed back, installed at the start of the next turn after
+    /// the loads.
+    hints: VecDeque<LoadJob>,
+    /// Hints installed or let go of, for the driver to take back, so that
+    /// the partition thread frees none.
+    spent: VecDeque<LoadJob>,
     /// Requests that could not ask every load they need, with their turn,
     /// in the order they found the pool empty.
     starved: VecDeque<(u32, u32)>,
@@ -3357,6 +3381,9 @@ struct Tables<A: App, T> {
     newest: Option<Arc<dyn StateVersion>>,
     /// The version taken: R is its position.
     version: Option<Arc<dyn StateVersion>>,
+    /// The version the last take let go of, for the driver to drop off the
+    /// partition thread.
+    retired: Option<Arc<dyn StateVersion>>,
     residency: Arc<Residency>,
     /// What `prefetch` names for a request being set aside.
     hinted: ReadSet,
@@ -3419,9 +3446,12 @@ impl<A: App, T> Tables<A, T> {
             free: (0..loads).rev().collect(),
             asked: VecDeque::with_capacity(loads as usize),
             back: VecDeque::with_capacity(loads as usize),
+            hints: VecDeque::with_capacity(HINTS_HELD),
+            spent: VecDeque::with_capacity(HINTS_HELD),
             starved: VecDeque::with_capacity(parked),
             newest: None,
             version: None,
+            retired: None,
             residency,
             hinted: reserved(MISSES_MAX),
             parked_timers: HashMap::with_capacity(parked),
@@ -3460,6 +3490,7 @@ impl<A: App, T> Tables<A, T> {
         !self.park.has_ready()
             && self.asked.is_empty()
             && self.back.is_empty()
+            && self.hints.is_empty()
             && self.newest.is_none()
     }
 
@@ -3477,9 +3508,13 @@ impl<A: App, T> Tables<A, T> {
         let Some(version) = self.newest.take() else {
             return false;
         };
+        // What is let go of waits for the driver; one it has not taken yet
+        // is dropped here.
         if version.position() >= self.table.r() {
             self.table.advance(version.position());
-            self.version = Some(version);
+            self.retired = self.version.replace(version);
+        } else {
+            self.retired = Some(version);
         }
         true
     }
@@ -3786,11 +3821,67 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
     /// Gives the engine a version of the partition's tables its standby
     /// published, taken at the start of the next turn: R moves up to its
-    /// position. For an application with no tables it does nothing.
+    /// position. Returns the version given before that was not taken yet,
+    /// if any, for the driver to drop off the partition thread. For an
+    /// application with no tables it does nothing.
     #[doc(hidden)]
-    pub fn take_version(&mut self, version: Arc<dyn StateVersion>) {
-        if let Some(t) = self.tables.as_deref_mut() {
-            t.newest = Some(version);
+    pub fn take_version(
+        &mut self,
+        version: Arc<dyn StateVersion>,
+    ) -> Option<Arc<dyn StateVersion>> {
+        let t = self.tables.as_deref_mut()?;
+        t.newest.replace(version)
+    }
+
+    /// The version a turn let go of when it took a newer one, for the
+    /// driver to drop off the partition thread. The engine keeps one: one
+    /// not taken by the next take is dropped there.
+    #[doc(hidden)]
+    pub fn retired(&mut self) -> Option<Arc<dyn StateVersion>> {
+        self.tables.as_deref_mut()?.retired.take()
+    }
+
+    /// Empties the engine's table, if everything in it is in the version it
+    /// holds and nothing waits on it: R at the last position given out,
+    /// nothing set aside, no breach being dealt with. Every key then misses
+    /// again. A stopped engine keeps its table. The simulator makes misses
+    /// so; nothing else needs it.
+    #[doc(hidden)]
+    pub fn forget(&mut self) -> bool {
+        let assigned = self.assigned;
+        if self.stopped.is_some() {
+            return false;
+        }
+        let Some(t) = self.tables.as_deref_mut() else {
+            return false;
+        };
+        if t.table.r() != assigned || t.wait.is_some() || !t.park.is_empty() {
+            return false;
+        }
+        t.table.clear(assigned);
+        t.last_writes = 0;
+        true
+    }
+
+    /// The record under `key` as the engine's table holds it: `None` if the
+    /// table does not know it, `Some(None)` if it knows it absent. For the
+    /// simulator's oracle, at a quiet moment.
+    #[doc(hidden)]
+    pub fn table_get(&self, table: TableId, key: &[u8]) -> Option<Option<&[u8]>> {
+        match self.tables.as_ref()?.table.get(table, key) {
+            Look::Known(value) => Some(value),
+            Look::Unknown => None,
+        }
+    }
+
+    /// The counter under `key` as the engine's table holds it, its lanes
+    /// written into `lanes`: `None` if the table does not know it whole,
+    /// `Some(present)` otherwise.
+    #[doc(hidden)]
+    pub fn table_count(&self, table: TableId, key: &[u8], lanes: &mut [i128]) -> Option<bool> {
+        match self.tables.as_ref()?.table.count(table, key, lanes) {
+            Look::Known(present) => Some(present),
+            Look::Unknown => None,
         }
     }
 
@@ -3819,6 +3910,14 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let Some(t) = self.tables.as_deref_mut() else {
             return;
         };
+        if job.slot == HINT {
+            if stopped || t.hints.len() >= HINTS_HELD {
+                t.spent.push_back(job);
+            } else {
+                t.hints.push_back(job);
+            }
+            return;
+        }
         let slot = job.slot;
         assert!(
             t.jobs[slot as usize].is_none(),
@@ -3830,6 +3929,22 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         } else {
             t.back.push_back(slot);
         }
+    }
+
+    /// A hint the engine is done with, installed or not, for the driver to
+    /// ask again ([`LoadJob::rehint`]) or drop off the partition thread.
+    #[doc(hidden)]
+    pub fn spent(&mut self) -> Option<LoadJob> {
+        self.tables.as_deref_mut()?.spent.pop_front()
+    }
+
+    /// The newest version of the tables the engine holds or was given: at
+    /// start, the version at the head it was built with. For the driver to
+    /// seed what its loaders read from.
+    #[doc(hidden)]
+    pub fn tables_version(&self) -> Option<Arc<dyn StateVersion>> {
+        let t = self.tables.as_deref()?;
+        t.newest.clone().or_else(|| t.version.clone())
     }
 
     /// The tags that tell which keys the engine's table holds, for the edge
@@ -4183,18 +4298,21 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return true;
         }
         // What the application names ahead is asked with what the run
-        // missed, once.
+        // missed, once. A hint costs time, never correctness: one that
+        // panics names nothing.
         t.hinted.clear();
-        match &t.park.slot(at).request {
+        let app = &self.core.app;
+        let named = catch_unwind(AssertUnwindSafe(|| match &t.park.slot(at).request {
             Some(Request::Command { command, .. } | Request::Timer { command, .. }) => {
-                self.core.app.prefetch(command, caller.key, &mut t.hinted);
+                app.prefetch(command, caller.key, &mut t.hinted);
             }
             Some(Request::Query { query, .. }) => {
-                self.core
-                    .app
-                    .prefetch_query(query, caller.key, &mut t.hinted);
+                app.prefetch_query(query, caller.key, &mut t.hinted);
             }
             _ => {}
+        }));
+        if named.is_err() {
+            t.hinted.clear();
         }
         self.stats.loads += t.ask(at, self.now);
         true
@@ -4369,6 +4487,15 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let mut progress = false;
         while let Some(slot) = t.back.pop_front() {
             t.install_back(slot);
+            progress = true;
+        }
+        // Then the hints, by the same rule: one read below R, or for a key
+        // already resident, or with no room free, is let go of.
+        while let Some(job) = t.hints.pop_front() {
+            if job.ran && !job.failed && job.shape == Shape::Key {
+                install_job(&mut t.table, &job);
+            }
+            t.spent.push_back(job);
             progress = true;
         }
         progress |= t.take_version();

@@ -216,12 +216,17 @@ pub(crate) struct History<A: App> {
     next: u64,
     /// Whether the subscribers have been looked at since the engine stopped.
     told: bool,
+    /// Whether the application has tables: then a command whose data is not
+    /// in memory is set aside and decided once it is loaded, at a later
+    /// position than the one it was asked at.
+    set_aside: bool,
     violations: Vec<Violation>,
 }
 
 impl<A: App> History<A> {
     pub(crate) fn new(app: Arc<A>, cfg: EngineConfig) -> History<A> {
         History {
+            set_aside: !app.tables().is_empty(),
             app,
             cfg,
             written: Written::default(),
@@ -454,7 +459,13 @@ impl<A: App> History<A> {
         reply: &A::Reply,
         duplicate: bool,
     ) {
-        if !duplicate && lsn != gate.next() {
+        // A command set aside is decided later than it was asked, at any
+        // later position; one with no idempotency key may then have needed
+        // no record, and is accepted at the position it was decided at. Its
+        // reply is the oracle's to check.
+        let later = self.set_aside && lsn > gate.next();
+        let maybe_none = self.set_aside && idem.is_none() && lsn > gate;
+        if !duplicate && lsn != gate.next() && !later {
             // A command that needed no record is accepted at the position
             // it was decided at. That it was durable is checked by the
             // caller.
@@ -493,6 +504,7 @@ impl<A: App> History<A> {
             Rule::Lost
         };
         match found {
+            None | Some((_, false)) if maybe_none && !duplicate => {}
             None => self.violate(
                 rule,
                 format!("command {token} was acknowledged at position {lsn}, where no record was written"),
@@ -853,9 +865,19 @@ impl<A: App> History<A> {
         if whole && fresh.snapshot(&mut want) {
             let mut got = Vec::new();
             if let Some(core) = engine {
-                core.snapshot(&mut got);
+                // The engine of an application with tables holds them in its
+                // table and in its standby's store, not in its core: only
+                // its kernel is compared with the log's then.
+                let same = if core.snapshot(&mut got) {
+                    got == want
+                } else {
+                    let mut kernel = Vec::new();
+                    core.snapshot_kernel(&mut got);
+                    fresh.snapshot_kernel(&mut kernel);
+                    got == kernel
+                };
                 checked.replays += 1;
-                if got != want {
+                if !same {
                     bad.push((
                         Rule::Diverged,
                         format!(

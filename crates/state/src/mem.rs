@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use zr_base::SmallBytes;
 use zr_core::record::{get_var, put_var};
 use zr_core::{
     Lsn, StateStore, StateVersion, StateWrite, StoreError, TableId, TableSpec, counter_add,
@@ -243,7 +242,7 @@ impl StateWrite for MemStore {
             self.lanes[at] == 0,
             "table {table} holds counters: it takes add, not put"
         );
-        self.trees[at].put(key, SmallBytes::copy_from_slice(value));
+        self.trees[at].put(key, value);
     }
 
     fn delete(&mut self, table: TableId, key: &[u8]) {
@@ -268,7 +267,7 @@ impl StateWrite for MemStore {
             self.scratch.extend_from_slice(old);
         }
         counter_add(&mut self.scratch, width, lanes);
-        self.trees[at].put(key, SmallBytes::copy_from_slice(&self.scratch));
+        self.trees[at].put(key, &self.scratch);
     }
 
     fn named(&self, table: TableId, key: &[u8]) -> Option<&[u8]> {
@@ -321,6 +320,10 @@ impl StateStore for MemStore {
     fn wanted(&self) -> bool {
         self.slot.wanted.load(Ordering::Acquire) > self.newest.at.0
             && self.position > self.newest.at
+    }
+
+    fn checkpoint_bytes(&self) -> u64 {
+        self.bytes() as u64
     }
 
     fn step(&mut self) -> Result<bool, StoreError> {
@@ -378,7 +381,7 @@ impl StateStore for MemStore {
                 let value = bytes.get(pos..pos + vlen).ok_or_else(bad)?;
                 pos += vlen;
                 if let Some(slot) = slot {
-                    trees[slot].put(key, SmallBytes::copy_from_slice(value));
+                    trees[slot].put(key, value);
                 }
             }
         }
@@ -553,44 +556,167 @@ mod tests {
         store.record(Lsn(1)).unwrap().put(C, b"k", b"v");
     }
 
-    /// The standby's cost of one write through the trait object, with a
-    /// version published every thousand writes as the standby publishes
-    /// every 2 ms at 500,000 a second. Reported by the timing turn (T:
-    /// at most 400 ns); here it is only printed.
-    #[test]
-    fn store_write_cost() {
+    /// One pass of [`store_write_cost`]: `n` writes through the trait
+    /// object, each a value of `value` bytes, into a table warmed with
+    /// `warm` records of 32 bytes, a version published every `every` writes
+    /// (never if 0). The writes put new keys, or with `over` the warm
+    /// records' own keys again, in their order. Returns the nanoseconds of
+    /// a write, all told; of those the nanoseconds spent publishing, which
+    /// drops the versions no one holds; and the nanoseconds of a read of
+    /// each key written, afterwards.
+    fn write_pass(warm: u64, n: u64, value: usize, every: u64, over: bool) -> (f64, f64, f64) {
         let mut store = MemStore::new(&tables());
         let mut rng = zr_base::Rng::new(7);
-        let n: u64 = if cfg!(debug_assertions) {
-            50_000
-        } else {
-            1_000_000
-        };
-        let keys: Vec<[u8; 16]> = (0..n)
+        let keys: Vec<[u8; 16]> = (0..warm.max(n))
             .map(|_| {
                 let mut k = [0u8; 16];
                 rng.fill(&mut k);
                 k
             })
             .collect();
-        let value = [7u8; 32];
-        // Warm: the table holds a million records before the count.
-        for (i, k) in keys.iter().enumerate() {
+        let warm_value = [7u8; 32];
+        for (i, k) in keys.iter().take(warm as usize).enumerate() {
             let w = store.record(Lsn(i as u64 + 1)).unwrap();
-            w.put(A, k, &value);
+            w.put(A, k, &warm_value);
         }
         store.publish();
+        // A new key is the first half of a warm one, which no warm key is.
+        let width = if over { 16 } else { 8 };
+        let value = vec![9u8; value];
+        let mut publishing = Duration::ZERO;
         let start = Instant::now();
-        for (i, k) in keys.iter().enumerate() {
-            let lsn = Lsn(n + i as u64 + 1);
+        for (i, k) in keys.iter().take(n as usize).enumerate() {
+            let lsn = Lsn(warm + i as u64 + 1);
             let w: &mut dyn StateWrite = store.record(lsn).unwrap();
-            w.put(A, &k[..8], &value);
-            if i % 1000 == 999 {
+            w.put(A, &k[..width], &value);
+            if every > 0 && i as u64 % every == every - 1 {
+                let at = Instant::now();
                 store.publish();
+                publishing += at.elapsed();
             }
         }
-        let each = start.elapsed().as_nanos() as f64 / n as f64;
-        println!("store_write_cost: {each:.0} ns a write over {n} writes");
-        assert!(each < 1_000_000.0);
+        let took = start.elapsed().as_nanos() as f64;
+        let start = Instant::now();
+        let mut found = 0;
+        for k in keys.iter().take(n as usize) {
+            found += usize::from(store.named(A, &k[..width]).is_some());
+        }
+        let read = start.elapsed().as_nanos() as f64;
+        assert_eq!(found, n as usize);
+        (
+            took / n as f64,
+            publishing.as_nanos() as f64 / n as f64,
+            read / n as f64,
+        )
+    }
+
+    /// The standby's cost of one write through the trait object, with a
+    /// version published every thousand writes as the standby publishes
+    /// every 2 ms at 500,000 a second: a million writes into a table of a
+    /// million records, of new keys and of the records' own keys again.
+    /// Reported by the timing turn in `ZR_TABLES_ROUNDS` rounds (T: at most
+    /// 400 ns); here it is only printed, once, with what it is made of: a
+    /// read of each key, the same writes never published, into an empty
+    /// table, with values of 16 bytes, and into a table small enough for
+    /// the caches.
+    #[test]
+    fn store_write_cost() {
+        let long = std::env::var_os("ZR_TABLES_TIMING").is_some() && !cfg!(debug_assertions);
+        let n: u64 = if cfg!(debug_assertions) {
+            50_000
+        } else {
+            1_000_000
+        };
+        let rounds: usize = if long {
+            std::env::var("ZR_TABLES_ROUNDS")
+                .ok()
+                .and_then(|r| r.parse().ok())
+                .unwrap_or(8)
+                .max(1)
+        } else {
+            1
+        };
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            let m = (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0;
+            (m, v[0], v[v.len() - 1])
+        };
+        let (mut inserts, mut overwrites, mut reads) = (Vec::new(), Vec::new(), Vec::new());
+        for round in 0..rounds {
+            // The two kinds of write take turns going first.
+            let mut kinds = [false, true];
+            kinds.rotate_left(round % 2);
+            for over in kinds {
+                let (each, publishing, read) = write_pass(n, n, 32, 1000, over);
+                let kind = if over { "overwrites" } else { "new keys" };
+                println!(
+                    "store_write_cost, round {round}, {kind}: {each:.0} ns a write over {n} \
+                     writes, {publishing:.0} ns of it publishing; then {read:.0} ns a read"
+                );
+                if over {
+                    overwrites.push(each);
+                } else {
+                    inserts.push(each);
+                    reads.push(read);
+                }
+            }
+        }
+        let (each, low, high) = median(inserts);
+        let (over, over_low, over_high) = median(overwrites);
+        let (read, _, _) = median(reads);
+        println!(
+            "store_write_cost: {each:.0} ns a write of a new key ({low:.0} to {high:.0}), \
+             {over:.0} ns an overwrite ({over_low:.0} to {over_high:.0}), at the median of \
+             {rounds} rounds of {n} writes into {n} records; a read of each key written \
+             {read:.0} ns"
+        );
+        let (bare, _, _) = write_pass(n, n, 32, 0, false);
+        let (fresh, _, _) = write_pass(0, n, 32, 0, false);
+        let (short, short_publishing, _) = write_pass(n, n, 16, 1000, false);
+        let small = n / 16;
+        let (cached, cached_publishing, _) = write_pass(small, small, 32, 1000, false);
+        println!(
+            "store_write_cost, its parts (new keys, one pass each): never published {bare:.0} \
+             ns; into an empty table, never published {fresh:.0} ns; values of 16 bytes \
+             {short:.0} ns ({short_publishing:.0} publishing); a table of {small} records \
+             {cached:.0} ns ({cached_publishing:.0} publishing)"
+        );
+        assert!(each < 1_000_000.0 && over < 1_000_000.0);
+    }
+
+    /// The checkpoint of the store in memory, whole, into the buffer a
+    /// snapshot takes it in. Reported by the timing turn at 1 GiB, in a
+    /// release build with `ZR_TABLES_TIMING` set; else at 16 MiB, and only
+    /// printed.
+    #[test]
+    fn a_checkpoint_of_the_store_in_memory() {
+        let gib = std::env::var_os("ZR_TABLES_TIMING").is_some() && !cfg!(debug_assertions);
+        let target: usize = if gib { 1 << 30 } else { 16 << 20 };
+        let mut store = MemStore::new(&tables());
+        let mut rng = zr_base::Rng::new(9);
+        let value = [7u8; 1000];
+        let mut lsn = 0;
+        while store.bytes() < target {
+            lsn += 1;
+            let w = store.record(Lsn(lsn)).unwrap();
+            for _ in 0..64 {
+                let mut k = [0u8; 16];
+                rng.fill(&mut k);
+                w.put(A, &k, &value);
+            }
+        }
+        store.publish();
+        let mut out = Vec::new();
+        let start = Instant::now();
+        store.checkpoint(&mut out).unwrap();
+        let took = start.elapsed().as_secs_f64();
+        println!(
+            "timing: a checkpoint of the store in memory, {} MiB held: {took:.3} s, {} MiB \
+             written, {:.0} MiB/s",
+            store.bytes() >> 20,
+            out.len() >> 20,
+            out.len() as f64 / f64::from(1 << 20) / took
+        );
+        assert!(out.len() >= target / 2);
     }
 }

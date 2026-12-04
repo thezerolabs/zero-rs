@@ -93,6 +93,7 @@ pub mod linear;
 mod net;
 mod run;
 mod snapshots;
+mod state;
 mod tap;
 mod world;
 
@@ -113,6 +114,7 @@ pub use history::{Checked, Rule, Violation};
 pub use net::{NetFaults, NetStats, SimNet};
 pub use run::{Failure, Plan, Report, Workload, drive, run};
 pub use snapshots::SnapshotFiles;
+pub use state::{DriverStats, OracleStats};
 pub use world::{LOG_DIR, Recovery, SNAP_DIR, World, WorldStats};
 
 /// How a [`World`] is set up.
