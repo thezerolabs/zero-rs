@@ -322,6 +322,13 @@ impl Versions {
     /// The versions this process can encode and read: [`Versions::KNOWN`],
     /// and the version made up for the tests of upgrades past it once a
     /// test has asked for it.
+    ///
+    /// Hidden from the documentation, as [`Versions::rehearse`] is, since
+    /// what it says hangs on whether a test has called that: in a process
+    /// that runs a group it is always [`Versions::KNOWN`], which is what to
+    /// read. The runtime and the simulator ask it, so that the tests of
+    /// upgrades reach them.
+    #[doc(hidden)]
     pub fn known() -> Versions {
         let highest = if REHEARSING.load(Ordering::Relaxed) {
             REHEARSED
@@ -479,8 +486,9 @@ impl Message {
     /// Appends the encoding of the message at `version` of the peer
     /// protocol to `out`: the version of the link it goes over. There is no
     /// version by default: a message means what its version says. A
-    /// version this process does not know ([`Versions::known`]) is refused,
-    /// and nothing is appended.
+    /// version this process does not know, one outside
+    /// [`Versions::KNOWN`] unless it is the version of the tests of
+    /// upgrades, is refused, and nothing is appended.
     pub fn encode_at(&self, version: u16, out: &mut Vec<u8>) -> Result<(), UnknownVersion> {
         if !knows(version) {
             return Err(UnknownVersion(version));
@@ -656,7 +664,8 @@ impl Message {
     /// 15 bytes, which every message of every version begins with, are
     /// whole, however long what follows them is: a message added in a later
     /// version, which the caller drops and counts. A version this process
-    /// does not know ([`Versions::known`]) is refused.
+    /// does not know, one outside [`Versions::KNOWN`] unless it is the
+    /// version of the tests of upgrades, is refused.
     pub fn decode_at(version: u16, bytes: &Bytes) -> Result<Message, DecodeError> {
         if !knows(version) {
             return Err(DecodeError::UnknownVersion(version));
