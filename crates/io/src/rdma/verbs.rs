@@ -378,7 +378,16 @@ impl<'m> RecvRequest<'m> {
             _region: PhantomData,
         }
     }
+}
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read only by the tests' fakes until the stand-in reads them"
+    )
+)]
+impl RecvRequest<'_> {
     /// The request's identity, as its completion will carry it.
     pub(crate) fn wr_id(&self) -> u64 {
         self.wr_id
@@ -460,7 +469,16 @@ impl<'m> SendRequest<'m> {
             _region: PhantomData,
         }
     }
+}
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read only by the tests' fakes until the stand-in reads them"
+    )
+)]
+impl SendRequest<'_> {
     /// The request's identity, as its completion will carry it.
     pub(crate) fn wr_id(&self) -> u64 {
         self.wr_id

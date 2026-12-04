@@ -8,6 +8,9 @@
 //! - [`verbs`]: the seam of the verbs ([`verbs::Verbs`]) and the binding
 //!   behind it ([`verbs::LibVerbs`]), with the checks of what the library
 //!   returns.
+//! - [`buffers`]: registered buffers and their postings, the one value that
+//!   owns every verbs object of the node ([`buffers::Owner`]), and the
+//!   loopback self-test ([`buffers::self_test`]).
 //! - [`net`]: what is read of the system around a device: whether it is a
 //!   software device, and the GID of a network interface's address.
 //!
@@ -100,6 +103,11 @@
 //! 62. `socket_address`: an IPv4 address.
 //! 63. `socket_address`: an IPv6 address.
 //!
+//! `buffers.rs`, the only slices of registered memory:
+//! 64. `Filled::bytes`: the bytes of a receive buffer, lent on its
+//!     completion.
+//! 65. `Writing::bytes_mut`: the bytes of a free send buffer, to write.
+//!
 //! `unsafe` implementations:
 //! - the trait `Resolve` has one implementation outside tests, `Opened`,
 //!   whose `SAFETY:` comment says why its addresses have the types of
@@ -118,13 +126,7 @@
 //! `gen.sh` compiled with `-Werror` against the same headers. What the library
 //! returns is checked again at run time (`verbs.rs`).
 
-// The requests, the markers and the memory from the heap are made by the
-// buffers, which come next.
-#![expect(
-    dead_code,
-    reason = "the requests are made by buffers.rs, which comes next"
-)]
-
+pub mod buffers;
 mod loader;
 pub mod net;
 mod sys;
