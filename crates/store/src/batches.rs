@@ -1452,6 +1452,78 @@ mod tests {
         assert_eq!(again.batches, found.batches, "the next start");
     }
 
+    /// Leaves the file of batch `first` empty, durably, as an append that
+    /// failed at the sync of its file leaves it once a crash shows that
+    /// sync's writes lost.
+    fn empty(disk: &SimDisk, first: u64) {
+        let mut file = disk.dir(LOG).open(&batch_file(first)).unwrap();
+        file.set_len(0).unwrap();
+        file.sync().unwrap();
+    }
+
+    #[test]
+    fn an_empty_file_a_start_keeps_is_kept_by_the_next_start_where_it_is_the_last() {
+        // Files 4 and 5 found empty: 4 holds the place of a batch, and 5,
+        // the last, is an append that never completed. The next start finds
+        // 4 the last; it keeps it all the same.
+        let disk = formatted(45);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 5, b"kept");
+        drop(store);
+        empty(&disk, 4);
+        empty(&disk, 5);
+        let (store, found, _) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 3, 4]);
+        assert!(!found.batches[3].intact && found.batches[3].header.is_none());
+        drop(store);
+        disk.crash();
+        let (_, again, _) = boot(&disk);
+        assert_eq!(again.batches, found.batches, "the next start");
+    }
+
+    #[test]
+    fn a_torn_file_without_a_record_a_start_keeps_is_kept_by_the_next_start_where_it_is_the_last() {
+        // As above, with file 4's record zeros and its frame torn, its
+        // header whole: a batch whose header the start reads from its frame.
+        let disk = formatted(46);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 5, b"kept");
+        drop(store);
+        let len = disk.read_file(LOG, &batch_file(4)).unwrap().len() as u64;
+        let mut file = disk.dir(LOG).open(&batch_file(4)).unwrap();
+        file.write_at(0, &[0u8; SECTOR]).unwrap();
+        file.set_len(len - 4).unwrap();
+        file.sync().unwrap();
+        drop(file);
+        empty(&disk, 5);
+        let (store, found, _) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 3, 4]);
+        let fourth = &found.batches[3];
+        assert!(!fourth.intact && fourth.header.is_some(), "{fourth:?}");
+        drop(store);
+        disk.crash();
+        let (_, again, _) = boot(&disk);
+        assert_eq!(again.batches, found.batches, "the next start");
+    }
+
+    #[test]
+    fn an_empty_file_a_start_keeps_stays_once_a_truncation_after_it_completes() {
+        // File 3 found empty with whole batches after it, then a truncation
+        // after 3 that completes: 3 is the last, and stays.
+        let disk = formatted(47);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 5, b"kept");
+        drop(store);
+        empty(&disk, 3);
+        let (mut store, found, _) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 3, 4, 5]);
+        assert_eq!(store.run(DiskOp::Truncate { after: 3 }), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, again, _) = boot(&disk);
+        assert_eq!(again.batches, found.batches[..3].to_vec(), "the next start");
+    }
+
     #[test]
     fn what_a_store_ran_whole_survives_a_crash_and_reads_back() {
         let disk = formatted(1);
