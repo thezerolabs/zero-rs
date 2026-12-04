@@ -67,6 +67,13 @@
 //! What one request can take is bounded: its body by `maxSizeRequest`, its
 //! calls by `maxCallsInRequest`, and what all its result references together
 //! may read and copy out of earlier responses by `maxSizeRequest` once more.
+//! While a call waits on the engine, the binding tells the HTTP layer what
+//! the request's responses hold so far: each reply kept whole, since the
+//! response is a part of it. The HTTP layer charges that, with the body, to
+//! the connection's share of the server's memory budget. A call the budget
+//! has no room for is not made but answered `serverUnavailable`, and the
+//! response still says what every other call came to, so a client knows
+//! which of its commands were carried out.
 //!
 //! # Choices worth knowing
 //!

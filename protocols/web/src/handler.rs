@@ -27,6 +27,16 @@
 //!
 //! Both tables are bounded by [`WebLimits`]. A reply for an id or an exchange
 //! the handler has forgotten is dropped without a word.
+//!
+//! An exchange that waits on the gateway holds memory: the request's body,
+//! and what the binding keeps for the response still to come, which it
+//! states through [`HttpBinding::held`]. The handler charges both to the
+//! connection's share of the memory budget from the first step that waits
+//! until the response is queued, the exchange is abandoned or the client
+//! goes away, and asks again before each step that waits, since what is
+//! kept grows with each reply. A step the budget has no room for is not
+//! carried out: the binding is told it was refused as overloaded, and
+//! answers as it does when the gateway turns a step down.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -54,8 +64,8 @@ const SECOND: Nanos = 1_000_000_000;
 /// up on a binding or session that keeps asking.
 const MAX_REFUSALS: usize = 1024;
 
-/// The reason a WebSocket is closed with when the server's memory budget
-/// has no room for what it holds.
+/// The reason a WebSocket is closed with, and what a step is told, when the
+/// server's memory budget has no room for what it holds.
 const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
 /// The reason a WebSocket is closed with when its client has sent nothing
@@ -139,6 +149,11 @@ struct Origin {
     early: bool,
     /// The fields of a WebSocket opening handshake, if it asked for one.
     handshake: Option<Handshake>,
+    /// The length of its body.
+    body: usize,
+    /// What the exchange has charged to the memory budget: the body and
+    /// what the binding holds, while a step waits on the gateway.
+    charge: Charge,
 }
 
 /// The fields of a WebSocket opening handshake.
@@ -184,6 +199,8 @@ impl Origin {
             version: request.version,
             early: request.early,
             handshake,
+            body: request.body.len(),
+            charge: Charge::new(),
         }
     }
 }
@@ -331,6 +348,29 @@ enum Exchange {
     Call(Call),
     Events(Events),
     Socket(Box<Socket>),
+}
+
+/// Charges the memory budget for what an exchange holds while the step
+/// whose state is `state` waits on the gateway: the request's body and what
+/// the binding says the state keeps. When that does not fit, the charge is
+/// left as it was and the step is refused as overloaded.
+fn charge(
+    binding: &dyn HttpBinding,
+    state: &State,
+    origin: &mut Origin,
+    gateway: &dyn Dispatch,
+) -> Result<(), Refusal> {
+    let held = origin.body.saturating_add(binding.held(state));
+    if origin.charge.hold(gateway.budget(), held) {
+        Ok(())
+    } else {
+        Err(Refusal {
+            code: RefusalCode::Overloaded,
+            retry_after_ms: 1000,
+            detail: SHORT_OF_MEMORY.to_string(),
+            leader: None,
+        })
+    }
 }
 
 /// The refusal for a full table.
@@ -524,7 +564,7 @@ impl GatewayHandler {
         stream: u64,
         binding: Arc<dyn HttpBinding>,
         mut step: Step,
-        origin: Origin,
+        mut origin: Origin,
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
@@ -543,7 +583,9 @@ impl GatewayHandler {
                     return;
                 }
                 Step::Submit { mut message, state } => {
-                    let asked = self.reserve(stream).and_then(|request| {
+                    let reserved = charge(&*binding, &state, &mut origin, gateway)
+                        .and_then(|()| self.reserve(stream));
+                    let asked = reserved.and_then(|request| {
                         message.request = request;
                         message.early |= origin.early;
                         let subscription =
@@ -573,7 +615,9 @@ impl GatewayHandler {
                     credential,
                     state,
                 } => {
-                    let asked = self.reserve(stream).and_then(|request| {
+                    let reserved = charge(&*binding, &state, &mut origin, gateway)
+                        .and_then(|()| self.reserve(stream));
+                    let asked = reserved.and_then(|request| {
                         let mut ask = Message::store_blob(request).with_credential(credential);
                         ask.early = origin.early;
                         match gateway.store_blob(ask, data) {
@@ -591,7 +635,9 @@ impl GatewayHandler {
                     credential,
                     state,
                 } => {
-                    let asked = self.reserve(stream).and_then(|request| {
+                    let reserved = charge(&*binding, &state, &mut origin, gateway)
+                        .and_then(|()| self.reserve(stream));
+                    let asked = reserved.and_then(|request| {
                         let mut ask = Message::load_blob(request).with_credential(credential);
                         ask.early = origin.early;
                         match gateway.load_blob(ask, blob) {

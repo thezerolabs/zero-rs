@@ -123,6 +123,12 @@ struct Exchange {
     request_id: Option<Bytes>,
     /// What the result references of the request may still read, in bytes.
     budget: usize,
+    /// The bytes the responses hold: of each, its name and its id, and the
+    /// whole of the reply its arguments are a part of, which stays in memory
+    /// as long as a part does, or else the arguments' own bytes. The request
+    /// body, which the calls and arguments that are not resolved anew are
+    /// parts of, is for the HTTP layer to count.
+    held: usize,
 }
 
 /// A request to the API endpoint whose caller the gateway's checks are
@@ -152,8 +158,24 @@ enum Ask {
 impl Exchange {
     /// Records that the call with the id `id` failed.
     fn fail(&mut self, id: String, error: &MethodError) {
-        self.responses.push(failure(id, error));
+        let response = failure(id, error);
+        let arguments = response.arguments.len();
+        self.keep(response, arguments);
     }
+
+    /// Keeps a response whose arguments hold `arguments` bytes, and counts
+    /// what it holds.
+    fn keep(&mut self, response: Response, arguments: usize) {
+        self.held += arguments + response.name.len() + response.id.len();
+        self.responses.push(response);
+    }
+}
+
+/// Whether `part` is a part of the memory of `whole`, and so keeps it.
+fn part_of(whole: &Bytes, part: &Bytes) -> bool {
+    let start = whole.as_ptr() as usize;
+    let at = part.as_ptr() as usize;
+    !part.is_empty() && at >= start && at + part.len() <= start + whole.len()
 }
 
 /// The response to a method call that failed.
@@ -415,6 +437,7 @@ impl JmapBinding {
             credential: bearer_token(&http.headers),
             request_id: request_id(&http.headers),
             budget: self.max_size_request,
+            held: 0,
         };
         self.run(Box::new(exchange))
     }
@@ -434,11 +457,18 @@ impl JmapBinding {
                 }
             };
             if call.name == ECHO {
-                exchange.responses.push(Response {
+                // Arguments that are the call's own are a part of the body.
+                let own = if part_of(&call.arguments, &arguments) {
+                    0
+                } else {
+                    arguments.len()
+                };
+                let response = Response {
                     name: call.name,
                     arguments,
                     id: call.id,
-                });
+                };
+                exchange.keep(response, own);
                 continue;
             }
             let Some(account) = account_id(&arguments) else {
@@ -561,7 +591,19 @@ impl HttpBinding for JmapBinding {
                 let Some((name, id)) = exchange.waiting.take() else {
                     return Step::Respond(lost());
                 };
-                exchange.responses.push(method_response(name, id, reply));
+                let body = match &reply {
+                    Reply::Accepted { body, .. }
+                    | Reply::Answer { body, .. }
+                    | Reply::Rejected { body } => body.clone(),
+                    _ => Bytes::new(),
+                };
+                let response = method_response(name, id, reply);
+                let arguments = if part_of(&body, &response.arguments) {
+                    body.len()
+                } else {
+                    response.arguments.len()
+                };
+                exchange.keep(response, arguments);
                 return self.run(exchange);
             }
             Err(state) => state,
@@ -580,6 +622,15 @@ impl HttpBinding for JmapBinding {
             Ok(ask) => Step::Respond(self.finish(*ask, reply)),
             Err(_) => Step::Respond(lost()),
         }
+    }
+
+    /// What the responses of a request to the API endpoint hold while a
+    /// call waits on the engine. Nothing else the binding waits with keeps
+    /// more than a few names.
+    fn held(&self, state: &State) -> usize {
+        state
+            .downcast_ref::<Exchange>()
+            .map_or(0, |exchange| exchange.held)
     }
 }
 
