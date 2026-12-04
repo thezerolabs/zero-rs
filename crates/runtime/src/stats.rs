@@ -862,6 +862,11 @@ pub(crate) struct AtomicEngineStats {
     loads_dropped: AtomicU64,
     table_refusals: AtomicU64,
     evicted: AtomicU64,
+    limit_breaches: AtomicU64,
+    limit_rebuilds: AtomicU64,
+    window_nanos: AtomicU64,
+    timer_retries: AtomicU64,
+    timers_stuck: AtomicU64,
     parked: AtomicUsize,
     waiting: AtomicUsize,
     subscriptions: AtomicUsize,
@@ -903,6 +908,11 @@ impl AtomicEngineStats {
             loads_dropped,
             table_refusals,
             evicted,
+            limit_breaches,
+            limit_rebuilds,
+            window_nanos,
+            timer_retries,
+            timers_stuck,
             parked,
             waiting,
             subscriptions,
@@ -934,6 +944,11 @@ impl AtomicEngineStats {
         self.loads_dropped.store(*loads_dropped, relaxed);
         self.table_refusals.store(*table_refusals, relaxed);
         self.evicted.store(*evicted, relaxed);
+        self.limit_breaches.store(*limit_breaches, relaxed);
+        self.limit_rebuilds.store(*limit_rebuilds, relaxed);
+        self.window_nanos.store(*window_nanos, relaxed);
+        self.timer_retries.store(*timer_retries, relaxed);
+        self.timers_stuck.store(*timers_stuck, relaxed);
         self.parked.store(*parked, relaxed);
         self.waiting.store(*waiting, relaxed);
         self.subscriptions.store(*subscriptions, relaxed);
@@ -969,6 +984,11 @@ impl AtomicEngineStats {
             loads_dropped: self.loads_dropped.load(relaxed),
             table_refusals: self.table_refusals.load(relaxed),
             evicted: self.evicted.load(relaxed),
+            limit_breaches: self.limit_breaches.load(relaxed),
+            limit_rebuilds: self.limit_rebuilds.load(relaxed),
+            window_nanos: self.window_nanos.load(relaxed),
+            timer_retries: self.timer_retries.load(relaxed),
+            timers_stuck: self.timers_stuck.load(relaxed),
             parked: self.parked.load(relaxed),
             waiting: self.waiting.load(relaxed),
             subscriptions: self.subscriptions.load(relaxed),
@@ -1009,6 +1029,11 @@ mod tests {
             loads_dropped: 25,
             table_refusals: 26,
             evicted: 27,
+            limit_breaches: 29,
+            limit_rebuilds: 30,
+            window_nanos: 31,
+            timer_retries: 32,
+            timers_stuck: 33,
             parked: 28,
             waiting: 14,
             subscriptions: 15,

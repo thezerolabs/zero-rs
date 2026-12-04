@@ -125,6 +125,24 @@ impl<A: App> Core<A> {
         self.poisoned
     }
 
+    /// Not built yet.
+    #[doc(hidden)]
+    pub fn publish_tables(&self) -> Option<Arc<dyn zr_core::StateVersion>> {
+        None
+    }
+
+    /// Not built yet.
+    #[doc(hidden)]
+    pub fn tables_version(&self) -> Option<Arc<dyn zr_core::StateVersion>> {
+        None
+    }
+
+    /// Not built yet.
+    #[doc(hidden)]
+    pub fn tables_wanted(&self) -> bool {
+        false
+    }
+
     /// The application.
     pub fn app(&self) -> &Arc<A> {
         &self.app
