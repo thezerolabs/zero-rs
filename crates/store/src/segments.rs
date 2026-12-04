@@ -3658,6 +3658,60 @@ mod tests {
     }
 
     #[test]
+    fn a_log_that_lost_every_mark_keeps_the_whole_frames_that_chain_on_past_its_commit_point() {
+        let disk = formatted(42);
+        let (mut store, _, _) = boot(&disk);
+        let mut frames = append(&mut store, 3, b"committed");
+        let last = check_batch(&frames[2]).unwrap();
+        let state = SuperblockState {
+            cluster_id: 9,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: last.last(),
+            commit_chain_hash: last.hash(),
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        // 4 and 5 are answered after the superblock is written: it says the
+        // log reached 3, and the log reaches 5.
+        extend(&mut store, &mut frames, 2, b"answered");
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        assert_eq!(place(&store, 4), (1, 11, 1));
+        assert_eq!(place(&store, 5), (2, 2, 1));
+        drop(store);
+        // Every mark, the one that ends the first segment among them, and
+        // the header of the first frame: the frames of 2 to 5 are whole.
+        for unit in [1, 2, 3, 4, 6, 7, 9, 10, 12, 13] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        for unit in [1, 3] {
+            assert!(disk.corrupt(LOG, &segment_file(2), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, _) = boot(&disk);
+        assert_eq!(
+            found_as(&found),
+            vec![
+                (1, false, false),
+                (2, true, true),
+                (3, true, true),
+                (4, true, true),
+                (5, true, true)
+            ],
+            "the start dropped whole frames that chain on past its superblock's commit point"
+        );
+        let op = DiskOp::Replace {
+            first: 1,
+            frame: frames[0].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
