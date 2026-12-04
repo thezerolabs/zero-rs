@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use zr_base::crc::{crc32c, crc32c_append};
 use zr_core::{LogError, Lsn};
-use zr_io::{SimClock, SimDisk};
+use zr_io::{Faults, SimClock, SimDisk};
 
 use cut::{Cut, ways};
 use zero_rs_wal::{SUPERBLOCK_NAME, Superblock, SuperblockState};
@@ -388,6 +388,63 @@ fn an_open_whose_last_sync_failed_and_whose_next_open_is_cut_anywhere_keeps_the_
                     drop(opened);
                     takes_last(&disk, false, &what);
                 }
+            }
+        }
+    }
+}
+
+/// A superblock whose first write made the twin and failed the sync of its
+/// first half, so that it stopped before the directory was synced, under
+/// `faults`. The process starts again with the cache kept: the twin, at
+/// generation 1, reads back from it, and its name can still be forgotten.
+fn stopped(seed: u64, faults: &Faults) -> SimDisk {
+    let disk = sim(seed);
+    let mut sb = open(&disk).unwrap();
+    disk.set_faults(faults.clone());
+    disk.fail_next_syncs(1);
+    assert!(sb.write(&state(2)).is_err());
+    disk
+}
+
+#[test]
+fn a_power_cut_at_any_point_of_an_open_after_a_write_that_stopped_before_the_directory_sync_leaves_a_copy_to_take()
+ {
+    for (way, faults) in ways() {
+        for seed in 0..SEEDS {
+            for k in 1.. {
+                let what = format!("{way}, seed {seed}, cut {k}");
+                let disk = stopped(seed, &faults);
+                let cut = Cut::new(&disk);
+                cut.left.store(k, Ordering::SeqCst);
+                let opened = Superblock::open(cut.dir(DIR));
+                if !cut.happened.load(Ordering::SeqCst) {
+                    let sb = opened.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    // The twin taken, written again, and the first file
+                    // written over: no way passes by an open that wrote
+                    // nothing.
+                    assert_eq!(cut.calls().len(), 5, "{what}");
+                    assert_eq!((sb.generation(), *sb.state()), (2, state(2)), "{what}");
+                    drop(sb);
+                    // The state an open gave out survives a crash.
+                    disk.crash();
+                    assert_eq!(open(&disk).unwrap().state(), &state(2), "{what}");
+                    break;
+                }
+                drop(opened);
+                // No write was reported done, so the state may be the one
+                // made at generation 0 or the one the write tried; but the
+                // next open finds a whole copy, and what it gives out
+                // survives a crash.
+                let given = match open(&disk) {
+                    Ok(sb) => *sb.state(),
+                    Err(e) => panic!("{what}: {e}"),
+                };
+                assert!(
+                    given == SuperblockState::default() || given == state(2),
+                    "{what}: {given:?}"
+                );
+                disk.crash();
+                assert_eq!(open(&disk).unwrap().state(), &given, "{what}");
             }
         }
     }
