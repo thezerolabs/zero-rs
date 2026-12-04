@@ -517,7 +517,23 @@ impl<A: App> FollowerTables<A> {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 replica.core().duplicate()
             })) {
-                Ok(Ok(Some(core))) => Ok(core),
+                Ok(Ok(Some(core))) => {
+                    // Taking the copy published the standby's store at its
+                    // position, and the store does not publish that version
+                    // again: it goes to the loader's slot here, or the
+                    // engine built from the copy would read below R until
+                    // the standby next wrote.
+                    if let Some(version) = core.tables_version()
+                        && version.position() > self.slotted
+                        && self
+                            .unslotted
+                            .as_ref()
+                            .is_none_or(|held| held.position() < version.position())
+                    {
+                        self.unslotted = Some(version);
+                    }
+                    Ok(core)
+                }
                 Ok(Ok(None)) => Err("the standby holds no version at its position".to_string()),
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(payload) => Err(format!(
