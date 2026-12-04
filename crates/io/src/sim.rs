@@ -3605,6 +3605,7 @@ mod tests {
             sync_fail: (1, 30),
             write_fail: (1, 40),
             flush_fail: (1, 8),
+            crash_scramble: (1, 2),
             ..Faults::default()
         });
         disk.set_shared_full_flush(true);
