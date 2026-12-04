@@ -1363,6 +1363,95 @@ mod tests {
         }
     }
 
+    /// Appends batches 1 to 6, and truncates the last: the write of its
+    /// mark reaches the cache, and the sync of its file fails, which leaves
+    /// the mark kept, lost or torn, as only a crash of the machine shows.
+    fn truncated_with_a_failed_sync(seed: u64) -> SimDisk {
+        let disk = formatted(seed);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 6, b"truncated");
+        disk.fail_next_syncs_in(LOG, 1);
+        assert_eq!(store.run(DiskOp::Truncate { after: 5 }), DiskDone::Failed);
+        disk.fail_next_syncs_in(LOG, 0);
+        disk
+    }
+
+    #[test]
+    fn a_start_takes_out_a_marked_file_only_once_its_mark_is_durable() {
+        let (mut lost, mut doubted, mut both) = (0, 0, 0);
+        for seed in 0..64 {
+            // Whether the failed sync lost the mark: the same run, with the
+            // machine crashed right after it.
+            let probe = truncated_with_a_failed_sync(1100 + seed);
+            probe.crash();
+            let record = probe
+                .read_file(LOG, &batch_file(6))
+                .expect("never unlinked");
+            let was_lost = record.get(..SECTOR) != Some(&removal_mark(6)[..]);
+            // The process starts again on the machine's cache, which shows
+            // the mark. That start takes the file out, and the sync of the
+            // directory after it fails: the start fails and reports nothing.
+            let disk = truncated_with_a_failed_sync(1100 + seed);
+            disk.crash_process();
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            assert!(
+                BatchStore::boot(disk.dir(LOG), disk.dir(META)).is_err(),
+                "seed {seed}: a start whose sync of the directory fails reports nothing"
+            );
+            disk.fail_next_dir_syncs_in(LOG, 0);
+            let forgot = in_doubt(&disk);
+            // The next start, on the cache, does not find the batch, and the
+            // replica acts on that. Then the machine crashes.
+            disk.crash_process();
+            let (store, found, _) = boot(&disk);
+            let shown = firsts(&found);
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            let again = firsts(&found);
+            assert!(
+                again.iter().all(|first| shown.contains(first)),
+                "seed {seed}: a start found {shown:?}, and the next {again:?}"
+            );
+            assert!(found.batches.iter().all(|b| b.intact), "seed {seed}");
+            lost += u32::from(was_lost);
+            doubted += u32::from(forgot);
+            both += u32::from(was_lost && forgot);
+        }
+        assert!(
+            both > 0,
+            "no seed both lost the mark and left the start's removal in doubt \
+             (lost {lost}, in doubt {doubted})"
+        );
+    }
+
+    #[test]
+    fn an_empty_file_with_only_marked_files_after_it_is_an_append_that_never_completed() {
+        let disk = formatted(44);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 5, b"kept");
+        drop(store);
+        // File 4 found empty, and file 5 marked by a truncation whose name a
+        // crash brought back. The start classifies every file before it
+        // tells which is the last: the last one not marked is 4, empty, an
+        // append that never completed, and both go. Two starts in a row
+        // report the same.
+        let mut file = disk.dir(LOG).open(&batch_file(4)).unwrap();
+        file.set_len(0).unwrap();
+        file.sync().unwrap();
+        let mut file = disk.dir(LOG).open(&batch_file(5)).unwrap();
+        file.write_at(0, &removal_mark(5)).unwrap();
+        file.sync().unwrap();
+        drop(file);
+        let (store, found, stats) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 3]);
+        assert_eq!(stats.dropped, 2);
+        drop(store);
+        disk.crash();
+        let (_, again, _) = boot(&disk);
+        assert_eq!(again.batches, found.batches, "the next start");
+    }
+
     #[test]
     fn what_a_store_ran_whole_survives_a_crash_and_reads_back() {
         let disk = formatted(1);
