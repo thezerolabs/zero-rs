@@ -1212,6 +1212,7 @@ dependencies = [
  "zero-rs-core",
  "zero-rs-gateway",
  "zero-rs-http",
+ "zero-rs-web",
 ]
 
 [[package]]
