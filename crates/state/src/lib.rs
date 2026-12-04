@@ -10,6 +10,7 @@
 #![warn(missing_docs)]
 
 pub mod block;
+pub mod cache;
 pub mod filter;
 pub mod footer;
 pub mod format;
