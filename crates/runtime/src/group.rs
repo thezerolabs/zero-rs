@@ -548,6 +548,10 @@ impl Dir for CountedDir {
         names
     }
 
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+
     fn exists(&self, name: &str) -> io::Result<bool> {
         self.inner.exists(name)
     }
@@ -627,6 +631,10 @@ impl Dir for ListedDir {
         self.inner.list()
     }
 
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+
     fn exists(&self, name: &str) -> io::Result<bool> {
         self.inner.exists(name)
     }
@@ -690,6 +698,10 @@ struct CountedFile {
 impl File for CountedFile {
     fn len(&self) -> io::Result<u64> {
         self.inner.len()
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {

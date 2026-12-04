@@ -35,6 +35,7 @@ mod sim;
 mod std_fs;
 pub mod system;
 pub mod thread;
+mod unit;
 #[cfg(target_os = "linux")]
 mod uring;
 
@@ -45,4 +46,8 @@ pub use fs::{Dir, DirLock, File, IoBuf, Pending, Ready, check_name};
 pub use sim::{Faults, SimDisk, SimStats};
 pub use std_fs::{
     Resubmits, RingSetup, StdDir, StdOptions, StdStats, SyncMode, keep_ring_workers_on, resubmits,
+};
+pub use unit::{
+    MAX_WRITE_UNIT, MIN_WRITE_UNIT, UnsupportedWriteUnit, check_write_unit, checked_write_unit,
+    page_size,
 };

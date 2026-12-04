@@ -1725,6 +1725,10 @@ impl Dir for StepDir {
         self.inner.list()
     }
 
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+
     fn exists(&self, name: &str) -> io::Result<bool> {
         self.steps.read()?;
         self.inner.exists(name)
@@ -1782,6 +1786,10 @@ impl File for StepFile {
     fn len(&self) -> io::Result<u64> {
         self.steps.read()?;
         self.inner.len()
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {

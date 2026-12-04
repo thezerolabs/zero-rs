@@ -348,6 +348,9 @@ pub struct StdDir {
     /// The thread that does its files' asynchronous write-and-syncs where
     /// io_uring is not used.
     syncer: Arc<Syncer>,
+    /// The write unit of its files but for their direct writes: 4 KiB, the
+    /// page size and the device's physical block, the largest (D498).
+    unit: usize,
 }
 
 /// The thread that prepares a directory's files, one after another.
@@ -501,12 +504,14 @@ impl StdDir {
             true => Some(DeviceFlush::of(&path)?),
             false => None,
         };
+        let unit = crate::unit::unit_of_dir(&path);
         Ok(Arc::new(StdDir::new(
             path,
             opts,
             uring,
             Arc::default(),
             flush,
+            unit,
         )))
     }
 
@@ -516,6 +521,7 @@ impl StdDir {
         uring: bool,
         counters: Arc<Counters>,
         flush: Option<Arc<DeviceFlush>>,
+        unit: usize,
     ) -> StdDir {
         StdDir {
             path,
@@ -525,6 +531,7 @@ impl StdDir {
             flush,
             preparer: Mutex::new(None),
             syncer: Arc::default(),
+            unit,
         }
     }
 
@@ -539,12 +546,15 @@ impl StdDir {
             Some(_) => Some(DeviceFlush::of(&path)?),
             None => None,
         };
+        // Another file system may be mounted on it.
+        let unit = crate::unit::unit_of_dir(&path);
         Ok(StdDir::new(
             path,
             self.opts,
             self.uring,
             self.counters.clone(),
             flush,
+            unit,
         ))
     }
 
@@ -607,8 +617,13 @@ impl StdDir {
         #[cfg(target_os = "linux")]
         if self.uring {
             let direct = self.opts.direct_io.then_some(path);
-            let mut uring =
-                crate::uring::UringFile::new(file, self.opts.ring, direct, self.counters.clone());
+            let mut uring = crate::uring::UringFile::new(
+                file,
+                self.opts.ring,
+                direct,
+                self.counters.clone(),
+                self.unit,
+            );
             uring.read_direct_with(reader);
             return Ok(Box::new(uring));
         }
@@ -619,6 +634,7 @@ impl StdDir {
             self.counters.clone(),
             self.flush.clone(),
             self.syncer.clone(),
+            self.unit,
         );
         plain.direct_read = Some(reader);
         Ok(Box::new(plain))
@@ -724,6 +740,14 @@ fn refuses_full_flush(error: &io::Error) -> bool {
 }
 
 impl Dir for StdDir {
+    /// 4 KiB, the page size and the physical block of its device, the
+    /// largest, found when the directory was opened. A file that writes
+    /// past the page cache reports the same: one whose file system asks for
+    /// direct writes aligned to more writes through the page cache instead.
+    fn write_unit(&self) -> usize {
+        self.unit
+    }
+
     fn list(&self) -> io::Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.path)? {
@@ -831,7 +855,7 @@ impl Dir for StdDir {
         // cache already: each falls back on its own where its file system
         // says nothing of how, and only the try says why.
         #[cfg(target_os = "linux")]
-        crate::uring::try_direct(&self.path)?;
+        crate::uring::try_direct(&self.path, self.unit)?;
         let opts = StdOptions {
             direct_io: true,
             ..self.opts
@@ -842,6 +866,7 @@ impl Dir for StdDir {
             self.uring,
             self.counters.clone(),
             self.flush.clone(),
+            self.unit,
         )))
     }
 
@@ -1115,6 +1140,8 @@ pub(crate) struct StdFile {
     syncer: Arc<Syncer>,
     /// Its reads past the page cache, where it was given its path.
     direct_read: Option<DirectReader>,
+    /// Its write unit, its directory's.
+    unit: usize,
 }
 
 impl StdFile {
@@ -1124,6 +1151,7 @@ impl StdFile {
         counters: Arc<Counters>,
         flush: Option<Arc<DeviceFlush>>,
         syncer: Arc<Syncer>,
+        unit: usize,
     ) -> StdFile {
         StdFile {
             file: Arc::new(file),
@@ -1134,6 +1162,7 @@ impl StdFile {
             flush,
             syncer,
             direct_read: None,
+            unit,
         }
     }
 
@@ -1194,6 +1223,10 @@ fn write_and_share(
 impl File for StdFile {
     fn len(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    fn write_unit(&self) -> usize {
+        self.unit
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
