@@ -592,6 +592,105 @@ mod tests {
         );
     }
 
+    /// The cost of a release step and of a truncation where the two sets
+    /// hold the most they can: every batch faulty and of unknown chain hash,
+    /// but the one the release stops at. At sizes from two release steps to
+    /// the default bound, 200,000 being the longest the log grows at the
+    /// runtime's default snapshot interval with one record a batch. Each log
+    /// is filled before the clock starts; the times are printed and not
+    /// judged. Run it in release mode with `--nocapture` to read them.
+    #[test]
+    fn steps_on_logs_whose_batches_are_all_faulty_print_how_long_they_took() {
+        let cfg = crate::Config::new(1, 0, 0, 3, 0);
+        let (step, pipeline) = (cfg.release_step, cfg.pipeline);
+        for size in [2 * step, 8 * step, 200_000, cfg.max_batches] {
+            let mut log = Log::default();
+            for first in 1..=size as u64 {
+                log.push(Entry {
+                    first,
+                    last: first,
+                    hash: (first == step as u64).then_some(first),
+                    header: None,
+                    intact: false,
+                    written: first,
+                });
+            }
+            let mut cut = log.clone();
+            let started = std::time::Instant::now();
+            let gone = std::hint::black_box(&mut log).release_to(step as u64);
+            let release = started.elapsed();
+            assert_eq!(std::hint::black_box(gone), Some(step));
+            assert_eq!(
+                (log.faulty().len(), log.unknown().len()),
+                (size - step, size - step)
+            );
+            let started = std::time::Instant::now();
+            let removed = std::hint::black_box(&mut cut).truncate_after((size - pipeline) as u64);
+            let truncation = started.elapsed();
+            assert_eq!(std::hint::black_box(removed), pipeline);
+            assert_eq!(
+                (cut.faulty().len(), cut.unknown().len()),
+                (size - pipeline, size - pipeline - 1)
+            );
+            println!(
+                "dense log of {size}: release of {step}: {} ns, truncation of the last {pipeline}: {} ns",
+                release.as_nanos(),
+                truncation.as_nanos(),
+            );
+        }
+    }
+
+    /// A release takes its batches from the front of the ring: each batch it
+    /// keeps stays where it was in memory, whether or not the ring runs
+    /// round its end.
+    #[test]
+    fn a_release_leaves_every_batch_it_keeps_where_it_was() {
+        let mut log = Log::default();
+        let mut next = 1;
+        let mut add = |log: &mut Log| {
+            log.push(entry(next, next, Some(next), true));
+            next += 1;
+        };
+        for _ in 0..64 {
+            add(&mut log);
+        }
+        for wrapped in [false, true] {
+            if wrapped {
+                // Added to after the release, until the ring runs round its end.
+                while log.entries.as_slices().1.is_empty() {
+                    add(&mut log);
+                }
+            }
+            assert_eq!(log.entries.as_slices().1.is_empty(), !wrapped);
+            let kept: Vec<*const Entry> =
+                log.entries.range(16..).map(|e| e as *const Entry).collect();
+            assert_eq!(log.release_to(log.get(15).last), Some(16));
+            assert_eq!(log.len(), kept.len());
+            assert!(
+                log.entries
+                    .iter()
+                    .zip(&kept)
+                    .all(|(e, &at)| std::ptr::eq(e, at))
+            );
+        }
+    }
+
+    /// A rebase that empties the log keeps the ring's room, as a release
+    /// does, so that the log that follows does not grow it again.
+    #[test]
+    fn a_rebase_that_empties_the_log_keeps_its_room() {
+        let mut log = Log::default();
+        for first in 1..=100 {
+            log.push(entry(first, first, Some(first), first % 3 != 0));
+        }
+        let room = log.entries.capacity();
+        assert!(room >= 100);
+        assert_eq!(log.rebase(500, 7), 100);
+        assert_eq!((log.len(), log.base(), log.base_hash()), (0, 500, Some(7)));
+        assert!(log.faulty().is_empty() && log.unknown().is_empty());
+        assert_eq!(log.entries.capacity(), room);
+    }
+
     /// The log as it was kept before its batches became a ring: a plain
     /// vector, drained from the front at a release. Its methods are the
     /// ones the log had, unchanged, so that the ring can be checked
