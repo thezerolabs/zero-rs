@@ -17,5 +17,6 @@ pub mod format;
 pub mod index;
 pub mod listing;
 pub mod parity;
+pub mod run;
 
 pub use format::{FORMAT_VERSION, FileId, FormatError, Parity, Settings, TableSettings};
