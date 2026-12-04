@@ -292,8 +292,8 @@ impl Log {
         let gone = self.index_after(upto);
         // From the front of the ring: none of the batches that stay moves.
         self.entries.drain(..gone);
-        forget_to(&mut self.faulty, upto);
-        forget_to(&mut self.unknown, upto);
+        self.faulty = self.faulty.split_off(&(upto + 1));
+        self.unknown = self.unknown.split_off(&(upto + 1));
         self.base = upto;
         self.base_hash = Some(hash);
         Some(gone)
@@ -324,8 +324,8 @@ impl Log {
         let keep = self.index_after(after);
         let removed = self.entries.len() - keep;
         self.entries.truncate(keep);
-        forget_after(&mut self.faulty, after);
-        forget_after(&mut self.unknown, after);
+        let _ = self.faulty.split_off(&(after + 1));
+        let _ = self.unknown.split_off(&(after + 1));
         removed
     }
 
@@ -339,24 +339,6 @@ impl Log {
                 self.learn(i - 1, h.parent, None);
             }
         }
-    }
-}
-
-/// Takes from `set` its members up to `upto`, from the front, one at a
-/// time: the cost is in the members that go, never in those that stay.
-/// (`split_off` would count the members of one of its two halves, and that
-/// half can be the one that stays.)
-fn forget_to(set: &mut BTreeSet<u64>, upto: u64) {
-    while set.first().is_some_and(|&first| first <= upto) {
-        set.pop_first();
-    }
-}
-
-/// Takes from `set` its members after `after`, from the back, one at a
-/// time, as [`forget_to`] does from the front.
-fn forget_after(set: &mut BTreeSet<u64>, after: u64) {
-    while set.last().is_some_and(|&last| last > after) {
-        set.pop_last();
     }
 }
 
