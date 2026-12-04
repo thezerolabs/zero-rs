@@ -121,6 +121,65 @@ fn a_group_upgraded_one_replica_at_a_time_commits_throughout() {
                 "seed {seed}: {:?}",
                 report.sent_at
             );
+            // Each link speaks what its hello settled until one of its ends
+            // starts again. A replica started again writes at its highest
+            // version until a link's hello says otherwise, and its peers at
+            // what the link spoke before: the messages written so, in the
+            // round each end was in, are dropped as stale, and no more.
+            let starts = 2 * u64::from(replicas);
+            let links = 2 * u64::from(replicas - 1);
+            assert!(
+                report.stale_versions > 0,
+                "seed {seed}: no message went stale: {report:?}"
+            );
+            assert!(
+                report.stale_versions <= starts * links * ROUND,
+                "seed {seed}: {report:?}"
+            );
         }
+    }
+}
+
+/// Far more messages than a replica sends one peer in one round here.
+const ROUND: u64 = 64;
+
+#[test]
+fn a_replica_started_again_with_versions_no_peer_speaks_is_refused_once_on_each_link_until_an_end_starts_again()
+ {
+    for seed in 1..=4u64 {
+        let mut world = started(seed, 3);
+        commit(&mut world, 5);
+        // Replica 2 comes back speaking only a version its peers do not.
+        world.kill(2);
+        world.set_versions(2, versions(2, 2));
+        world.restart(2);
+        commit(&mut world, 5);
+        world.advance(1_000 * MS);
+        commit(&mut world, 5);
+        // Each link between it and a peer was refused at its hello, once:
+        // neither end tries another range until it starts again.
+        let refused = world.report().versions_refused;
+        assert!(
+            (1..=4).contains(&refused),
+            "seed {seed}: {refused} refusals\n{}",
+            world.tail(40)
+        );
+        // Taken back to a range its peers share, it is heard again, and
+        // nothing more is refused.
+        world.kill(2);
+        world.set_versions(2, versions(1, 2));
+        world.restart(2);
+        commit(&mut world, 5);
+        if let Err(v) = world.settle(SETTLE) {
+            panic!(
+                "seed {seed}: the group did not settle: {v}\n{}",
+                world.tail(80)
+            );
+        }
+        let report = match world.check() {
+            Ok(report) => report,
+            Err(failure) => panic!("{failure}"),
+        };
+        assert_eq!(report.versions_refused, refused, "seed {seed}: {report:?}");
     }
 }
