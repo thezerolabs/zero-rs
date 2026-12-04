@@ -2,13 +2,17 @@
 //! before the log is released up to it, for snapshots of several sizes.
 //!
 //! `snapshot_check <dir> [rounds]` saves a snapshot of each size in a store
-//! in `dir` (on the files of `StdDir`), and then checks it `rounds` times
-//! (10 unless given). It prints one line per size, with the time a check
-//! took on average and the rate at which it read, and removes what it made.
-//! The file was just written, so the page cache holds it: what this shows
-//! is what the check costs the processor, the system calls, the copies and
-//! the checksum, and not what a read from the medium would add to it.
+//! (on the files of `StdDir`), and then checks it `rounds` times (10 unless
+//! given). It prints one line per size, with the time a check took on
+//! average and the rate at which it read. The store is in a directory it
+//! makes in `dir`, named `snapshot-check`, which must not be there yet; at
+//! the end it removes that directory and the files in it, and nothing else
+//! in `dir` is touched. The file was just written, so the page cache holds
+//! it: what this shows is what the check costs the processor, the system
+//! calls, the copies and the checksum, and not what a read from the medium
+//! would add to it.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,6 +21,9 @@ use zr_core::{Lsn, SnapshotStore};
 use zr_io::{Dir, StdDir, StdOptions};
 
 const SIZES: [usize; 4] = [64 << 10, 1 << 20, 16 << 20, 64 << 20];
+
+/// The directory the store is in, made in the one given.
+const SUBDIR: &str = "snapshot-check";
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -30,8 +37,15 @@ fn main() {
             std::process::exit(2)
         })
     });
+    // A directory of its own, new, so that what it removes at the end is
+    // only what it made.
+    let made = Path::new(&path).join(SUBDIR);
+    if let Err(e) = std::fs::create_dir(&made) {
+        eprintln!("{} cannot be made: {e}", made.display());
+        std::process::exit(2);
+    }
     let dir: Arc<dyn Dir> =
-        StdDir::open(&path, StdOptions::default()).expect("the directory opens");
+        StdDir::open(&made, StdOptions::default()).expect("the directory opens");
     let mut store = FileSnapshotStore::open(dir.clone(), 2).expect("the store opens");
     for (i, size) in SIZES.into_iter().enumerate() {
         let lsn = Lsn(i as u64 + 1);
@@ -57,4 +71,6 @@ fn main() {
     for name in dir.list().expect("the directory lists") {
         dir.remove(&name).expect("a file goes");
     }
+    drop(dir);
+    std::fs::remove_dir(&made).expect("the directory it made goes");
 }
