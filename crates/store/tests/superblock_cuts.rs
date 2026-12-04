@@ -360,15 +360,47 @@ fn found(boot: &Boot, stats: &BootStats) -> String {
     }
 }
 
-/// Fails with what was lost, if anything was.
-fn none_lost(lost: &[String], cuts: u64, what: &str) {
+/// What a start that lost the state found, as [`found`] words it: 0 for a
+/// superblock trusted, 1 for no whole copy, 2 for a superblock not trusted.
+fn cause(boot: &Boot, stats: &BootStats) -> usize {
+    match boot.superblock {
+        Some(_) => 0,
+        None if stats.remade > 0 => 1,
+        None => 2,
+    }
+}
+
+/// A power cut that lost the state: the way the disk treated what was not
+/// synced, the [`cause`], and a report.
+type Loss = (&'static str, usize, String);
+
+/// Fails with what was lost, if anything was: the losses counted by way and
+/// by cause, then the first of them. A start that found no whole copy fails
+/// first and alone, as the two copies must always leave one.
+fn none_lost(lost: &[Loss], cuts: u64, what: &str) {
+    let counts = ways()
+        .map(|(way, _)| {
+            let n = |c| lost.iter().filter(|(w, k, _)| *w == way && *k == c).count();
+            format!(
+                "{way}: {} trusted another state, {} no whole copy, {} not trusted",
+                n(0),
+                n(1),
+                n(2)
+            )
+        })
+        .join("; ");
+    let remade = lost.iter().filter(|(_, k, _)| *k == 1).count();
+    assert!(
+        remade == 0,
+        "{remade} of {cuts} power cuts {what}, with no whole copy of the superblock left ({counts})"
+    );
     assert!(
         lost.is_empty(),
-        "{} of {cuts} power cuts {what}; the first of them:\n  {}",
+        "{} of {cuts} power cuts {what} ({counts}); the first of them:\n  {}",
         lost.len(),
         lost.iter()
             .take(12)
-            .map(String::as_str)
+            .map(|(_, _, report)| report.as_str())
             .collect::<Vec<_>>()
             .join("\n  ")
     );
@@ -411,11 +443,15 @@ fn a_power_cut_at_any_point_of_a_superblock_write_leaves_the_state_relied_on_or_
                         } else {
                             "not reported done"
                         };
-                        lost.push(format!(
-                            "writes {way}, disk {seed}: the state relied on lay at {held}; the \
-                             write of {what}, cut after its call {call} and {reported}, had \
-                             written {written}; the next start {}",
-                            found(&boot, &stats)
+                        lost.push((
+                            way,
+                            cause(&boot, &stats),
+                            format!(
+                                "writes {way}, disk {seed}: the state relied on lay at {held}; \
+                                 the write of {what}, cut after its call {call} and {reported}, \
+                                 had written {written}; the next start {}",
+                                found(&boot, &stats)
+                            ),
                         ));
                     }
                 }
@@ -454,11 +490,15 @@ fn a_power_cut_at_any_point_of_a_start_leaves_the_state_relied_on_before_it() {
                 // A start changes nothing the replica relied on, so the
                 // state is there whether the start ended or not.
                 if boot.superblock != Some(relied()) {
-                    lost.push(format!(
-                        "writes {way}, disk {seed}: the state relied on lay at {held}; the \
-                         start, cut after its call {call}, had written {written}; the next \
-                         start {}",
-                        found(&boot, &stats)
+                    lost.push((
+                        way,
+                        cause(&boot, &stats),
+                        format!(
+                            "writes {way}, disk {seed}: the state relied on lay at {held}; the \
+                             start, cut after its call {call}, had written {written}; the next \
+                             start {}",
+                            found(&boot, &stats)
+                        ),
                     ));
                 }
             }
