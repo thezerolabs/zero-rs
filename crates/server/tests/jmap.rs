@@ -363,8 +363,12 @@ fn jmap_over_https_does_not_give_an_anonymous_call_the_tenant_of_its_server_name
     let mut reader = BufReader::new(tls);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+    // The caller is judged before its body is read, and refused as one
+    // with no credential: the request as a whole, so no call is made under
+    // the server name's tenant.
+    assert!(line.starts_with("HTTP/1.1 401 "), "{line}");
     let mut length = 0;
+    let mut challenge = None;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
@@ -376,15 +380,16 @@ fn jmap_over_https_does_not_give_an_anonymous_call_the_tenant_of_its_server_name
         if name.trim().eq_ignore_ascii_case("content-length") {
             length = value.trim().parse().unwrap();
         }
+        if name.trim().eq_ignore_ascii_case("www-authenticate") {
+            challenge = Some(value.trim().to_string());
+        }
     }
+    assert_eq!(challenge.as_deref(), Some("Bearer"));
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     let response: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        response["methodResponses"],
-        json!([["error", { "type": "forbidden", "description": "credential required" }, "c0"]]),
-        "{response}"
-    );
+    assert_eq!(response["detail"], "credential required", "{response}");
+    assert!(response.get("methodResponses").is_none(), "{response}");
     drop(reader);
     server.shutdown();
     runtime.shutdown();
