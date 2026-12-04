@@ -82,8 +82,9 @@ pub enum Body {
         head_hash: u64,
         /// Whether the sender's log may be the one the view starts from:
         /// the chain hash of every batch known, and every batch above the
-        /// commit point intact. A log that is not whole is never chosen,
-        /// and its head is a lower bound (D315).
+        /// commit point intact. A log that is not whole is never chosen.
+        /// Its head is at least the first position of its last batch: exact
+        /// unless that batch lost its header (D315).
         whole: bool,
     },
     /// From the new primary: the view has started, with this log.
