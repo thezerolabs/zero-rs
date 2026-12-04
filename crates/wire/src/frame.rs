@@ -120,8 +120,28 @@ pub const CAP_BATCHES: u32 = 1;
 /// cannot read it (D360).
 pub const CAP_NOT_LEADER: u32 = 2;
 
+/// A capability: a client that names it reads which promise an answer
+/// reached. Where both sides name it, the client may send message flag bits
+/// 4 and 5 and the kinds 6 and 7, and it is sent every reply that names a
+/// position wrapped with the incarnation of the partition's log and its
+/// durable point, the replies `Durable` and `Boundaries`, and the refusal
+/// codes `PositionLost` and `NotCaughtUp`. A client names it only where its
+/// caller asks ([`ClientCodec::asking`](crate::ClientCodec::asking)). It is
+/// not among [`CAPABILITIES`]: a server of this version does not name it.
+pub const CAP_PROMISE: u32 = 8;
+
 /// The capabilities this crate has.
 pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER;
+
+/// Every capability this crate knows: [`CAPABILITIES`] and
+/// [`CAP_PROMISE`].
+pub(crate) const KNOWN_CAPABILITIES: u32 = CAPABILITIES | CAP_PROMISE;
+
+/// The most the wrapper of a reply that names a position adds to it where
+/// [`CAP_PROMISE`] is in use: an incarnation of at most 5 bytes, a durable
+/// point of at most 10 and the inner tag. Each side takes `OUTBOUND` frames
+/// this much longer there.
+pub(crate) const PROMISED_EXTRA: usize = 16;
 
 /// The longest `OUTBOUND_BATCH` a client that names [`CAP_BATCHES`] is sent,
 /// as the value of its length field.
@@ -955,13 +975,25 @@ pub(crate) enum Received {
 }
 
 /// Reads a frame from a client as the server takes it: see [`Received`].
-pub(crate) fn receive(frame: Frame, limits: &FrameLimits) -> Result<Received, FrameError> {
+/// `promised` says whether [`CAP_PROMISE`] is in use, so that a message's
+/// promise, the incarnation of its "after" and the kinds 6 and 7 are read.
+pub(crate) fn receive(
+    frame: Frame,
+    limits: &FrameLimits,
+    promised: bool,
+) -> Result<Received, FrameError> {
+    let decode = |body: &Bytes| match promised {
+        true => codec::decode_message_promised(body),
+        false => codec::decode_message(body),
+    };
+    let refusable = |body: &Bytes| match promised {
+        true => codec::refusable_request_promised(body),
+        false => codec::refusable_request(body),
+    };
     // `entry` names the entry of a batch, as the error of `parse_with` does.
-    let take = |name: &'static str, entry: Option<usize>, body: &Bytes| match codec::decode_message(
-        body,
-    ) {
+    let take = |name: &'static str, entry: Option<usize>, body: &Bytes| match decode(body) {
         Ok(message) => Ok(Ok(message)),
-        Err(error) => match codec::refusable_request(body) {
+        Err(error) => match refusable(body) {
             Some(request) => Ok(Err(request)),
             None => Err(FrameError::bad_body(
                 name,
@@ -1206,9 +1238,30 @@ fn check_len(kind: u8, len: usize, max: usize) -> Result<(), FrameError> {
 /// `max` is the largest frame length the receiver accepts. If the frame
 /// would be longer, `out` is left as it was.
 pub fn put_message(out: &mut Vec<u8>, message: &Message, max: usize) -> Result<(), FrameError> {
+    put_message_as(out, message, max, false)
+}
+
+/// Appends a `MESSAGE` frame to `out` as [`put_message`] does, and, where
+/// `promised` says [`CAP_PROMISE`] is in use, with the message's promise and
+/// the incarnation of its "after".
+pub(crate) fn put_message_as(
+    out: &mut Vec<u8>,
+    message: &Message,
+    max: usize,
+    promised: bool,
+) -> Result<(), FrameError> {
     let start = begin(out, MESSAGE);
-    codec::encode_message(message, out);
+    encode_message_as(message, promised, out);
     end(out, start, max)
+}
+
+/// Appends the encoding of a message to `out`: with its promise and the
+/// incarnation of its "after" if `promised`, without them if not.
+fn encode_message_as(message: &Message, promised: bool, out: &mut Vec<u8>) {
+    match promised {
+        true => codec::encode_message_promised(message, out),
+        false => codec::encode_message(message, out),
+    }
 }
 
 /// Appends a `MESSAGE_BATCH` frame to `out`: `messages` in order, with
@@ -1224,6 +1277,19 @@ pub fn put_message_batch(
     credential: &[u8],
     messages: &[Message],
     limits: &FrameLimits,
+) -> Result<(), FrameError> {
+    put_message_batch_as(out, credential, messages, limits, false)
+}
+
+/// Appends a `MESSAGE_BATCH` frame to `out` as [`put_message_batch`] does,
+/// and, where `promised` says [`CAP_PROMISE`] is in use, with each message's
+/// promise and the incarnation of its "after".
+pub(crate) fn put_message_batch_as(
+    out: &mut Vec<u8>,
+    credential: &[u8],
+    messages: &[Message],
+    limits: &FrameLimits,
+    promised: bool,
 ) -> Result<(), FrameError> {
     const NAME: &str = "MESSAGE_BATCH";
     batch_count(NAME, messages.len(), limits)?;
@@ -1241,7 +1307,7 @@ pub fn put_message_batch(
     out.extend_from_slice(&(credential.len() as u16).to_le_bytes());
     out.extend_from_slice(credential);
     for message in messages {
-        let len = put_entry(out, |out| codec::encode_message(message, out));
+        let len = put_entry(out, |out| encode_message_as(message, promised, out));
         if let Err(error) = check_len(MESSAGE, len + 1, limits.max_frame) {
             out.truncate(start);
             return Err(error);
@@ -1321,8 +1387,23 @@ pub fn put_ping(out: &mut Vec<u8>, body: &[u8]) -> Result<(), FrameError> {
 /// `max` is the largest frame length the receiver accepts. If the frame
 /// would be longer, `out` is left as it was.
 pub fn put_outbound(out: &mut Vec<u8>, outbound: &Outbound, max: usize) -> Result<(), FrameError> {
+    put_outbound_as(out, outbound, max, false)
+}
+
+/// Appends an `OUTBOUND` frame to `out` as [`put_outbound`] does, and, where
+/// `promised` says [`CAP_PROMISE`] is in use, with a reply that names a
+/// position wrapped with where its partition stood.
+pub(crate) fn put_outbound_as(
+    out: &mut Vec<u8>,
+    outbound: &Outbound,
+    max: usize,
+    promised: bool,
+) -> Result<(), FrameError> {
     let start = begin(out, OUTBOUND);
-    codec::encode_outbound(outbound, out);
+    match promised {
+        true => codec::encode_promised(outbound, out),
+        false => codec::encode_outbound(outbound, out),
+    }
     end(out, start, max)
 }
 

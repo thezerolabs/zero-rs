@@ -184,6 +184,13 @@ pub struct WireCarrier {
     batching: bool,
     /// The client reads the refusal code `NotLeader` (D360).
     reads_not_leader: bool,
+    /// Both sides named [`CAP_PROMISE`](frame::CAP_PROMISE): a message's
+    /// promise is read from it, and a reply that names a position is sent
+    /// wrapped with where its partition stood.
+    promises: bool,
+    /// How many replies were not sent as they were because the client
+    /// cannot read them: see [`WireCarrier::withheld`].
+    withheld: u64,
     /// The version the connection speaks.
     version: u8,
     /// The client sent a hello.
@@ -251,6 +258,8 @@ impl WireCarrier {
             batch_entries: BATCH_ENTRIES.min(limits.max_batch),
             batching: false,
             reads_not_leader: false,
+            promises: false,
+            withheld: 0,
             version: 1,
             hello: false,
             first_frame: true,
@@ -295,6 +304,16 @@ impl WireCarrier {
     /// How many subscriptions the connection has open or is asking for.
     pub fn subscriptions(&self) -> usize {
         self.subs.len()
+    }
+
+    /// How many replies the connection was handed that its client cannot
+    /// read, each sent as a refusal with the code `Internal` in its place:
+    /// a reply of a tag, or a refusal of a code, that only a client naming
+    /// [`CAP_PROMISE`](frame::CAP_PROMISE) is sent. A server sends none to
+    /// a client that did not name it, so any counted here is a fault of the
+    /// server's.
+    pub fn withheld(&self) -> u64 {
+        self.withheld
     }
 
     /// Whether the carrier takes requests and replies: the preface has
@@ -684,7 +703,7 @@ impl WireCarrier {
         // that breaks the protocol is not taken in part (D257). Only a
         // message of a kind or with a flag this version does not know is
         // refused alone.
-        let frame = match frame::receive(frame, &self.limits) {
+        let frame = match frame::receive(frame, &self.limits, self.promises) {
             Ok(Received::Frame(frame)) => frame,
             Ok(Received::Message(message)) => {
                 self.take(message, early, None, gateway);
@@ -763,15 +782,24 @@ impl WireCarrier {
 
     /// Takes a client's hello and answers it with the server's.
     fn on_hello(&mut self, hello: ClientHello) {
-        let both = hello.capabilities & frame::CAPABILITIES;
+        // The server names what it is set to, of what this crate knows.
+        let named = self.config.capabilities & frame::KNOWN_CAPABILITIES;
+        let both = hello.capabilities & named;
         self.hello = true;
         self.version = hello.version.min(crate::VERSION);
         self.batching = both & frame::CAP_BATCHES != 0;
         self.reads_not_leader = both & frame::CAP_NOT_LEADER != 0;
+        self.promises = both & frame::CAP_PROMISE != 0;
         // The client takes no longer frame than it said, and every frame
-        // limit is at least the floor, which a refusal always fits.
+        // limit is at least the floor, which a refusal always fits. Where
+        // replies are wrapped, each may be longer by the wrapper.
         let takes = (hello.max_frame as usize).max(crate::config::MIN_FRAME_LIMIT);
-        self.max_out = self.limits.max_outbound().min(takes);
+        let extra = if self.promises {
+            frame::PROMISED_EXTRA
+        } else {
+            0
+        };
+        self.max_out = (self.limits.max_outbound() + extra).min(takes);
         let limit = |n: usize| Some(n as u64);
         let ours = ServerHello {
             max_frame: limit(self.limits.max_frame),
@@ -780,6 +808,7 @@ impl WireCarrier {
             max_batch: limit(self.limits.max_batch),
             max_in_flight: limit(self.max_in_flight),
             max_subscriptions: limit(self.config.max_subscriptions),
+            capabilities: named,
             ..ServerHello::new()
         };
         // Six fields of at most 12 bytes each fit the largest hello.
@@ -866,6 +895,15 @@ impl WireCarrier {
         let kind = message.kind;
         let new_id = self.sent(request);
         if kind != Kind::Unsubscribe && self.refuse_id_in_use(request, gateway) {
+            return;
+        }
+        if self.promises
+            && let Err(error) = codec::check_promised(&message)
+        {
+            // It was read whole, so it is refused alone. A refusal of an
+            // unsubscribe ends its subscription.
+            let refusal = Refusal::new(RefusalCode::BadMessage, error.0);
+            self.refuse_ending(request, refusal, gateway);
             return;
         }
         if kind == Kind::Subscribe && !new_id {
@@ -979,6 +1017,13 @@ impl WireCarrier {
     /// one that was, so that a client does not take it to be safe to send
     /// again.
     fn queue(&mut self, outbound: &Outbound) {
+        // A client that did not name the promise capability is never sent
+        // a tag or a refusal code that only such a client reads.
+        let withheld = match self.promises {
+            true => None,
+            false => self.withhold(outbound),
+        };
+        let outbound = withheld.as_ref().unwrap_or(outbound);
         // A client that has not said it reads every refusal code this
         // version sends is sent what a client from before reads (D360).
         let older = match self.reads_not_leader {
@@ -988,7 +1033,7 @@ impl WireCarrier {
         let outbound = older.as_ref().unwrap_or(outbound);
         let max = self.max_out;
         let at = self.out.len();
-        if let Err(error) = frame::put_outbound(&mut self.out, outbound, max) {
+        if let Err(error) = frame::put_outbound_as(&mut self.out, outbound, max, self.promises) {
             let refusal = match outbound.reply {
                 Reply::Accepted { .. } => Refusal::new(
                     RefusalCode::Internal,
@@ -1012,6 +1057,30 @@ impl WireCarrier {
             let _ = frame::put_outbound(&mut self.out, &refused, max);
         }
         self.join(at);
+    }
+
+    /// The refusal sent in place of a reply that only a client naming
+    /// [`CAP_PROMISE`](frame::CAP_PROMISE) reads, counted, or `None` for
+    /// any other reply. Its outcome is given as not known: the request may
+    /// have been carried out.
+    fn withhold(&mut self, outbound: &Outbound) -> Option<Outbound> {
+        let unreadable = match &outbound.reply {
+            Reply::Durable { .. } | Reply::Boundaries { .. } => true,
+            Reply::Refused(refusal) => matches!(
+                refusal.code,
+                RefusalCode::PositionLost | RefusalCode::NotCaughtUp
+            ),
+            _ => false,
+        };
+        if !unreadable {
+            return None;
+        }
+        self.withheld += 1;
+        let refusal = Refusal::new(
+            RefusalCode::Internal,
+            "the server answered in a form this client did not say it reads",
+        );
+        Some(Outbound::new(outbound.request, Reply::Refused(refusal)))
     }
 
     /// For a client that reads batches: gathers the `OUTBOUND` frame just
@@ -1331,7 +1400,7 @@ impl Carrier for WireCarrier {
         if push {
             let max = self.max_out;
             let at = self.out.len();
-            match frame::put_outbound(&mut self.out, &out, max) {
+            match frame::put_outbound_as(&mut self.out, &out, max, self.promises) {
                 Ok(()) => self.join(at),
                 Err(error) => {
                     // A push that cannot be sent leaves a gap in a
