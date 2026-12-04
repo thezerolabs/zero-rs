@@ -785,6 +785,10 @@ impl Dir for PathDir {
         Ok(names)
     }
 
+    fn write_unit(&self) -> usize {
+        self.0.write_unit()
+    }
+
     fn exists(&self, name: &str) -> io::Result<bool> {
         check_name(name)?;
         match fs::symlink_metadata(self.0.path().join(name)) {

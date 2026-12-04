@@ -122,11 +122,13 @@ struct Direct {
 /// Opens the file at `path`, which `file` is open on, for writes past the
 /// page cache, if its file system says what they must be aligned to
 /// (`STATX_DIOALIGN`, Linux 6.1). `None` if it does not, or says they
-/// cannot be made, or `path` no longer names the same file (D404).
+/// cannot be made, or `path` no longer names the same file (D404), or asks
+/// for an alignment larger than `unit`, the write unit of the file's
+/// directory, which every file of it reports whichever way it writes
+/// (D498).
 ///
-/// The alignment is at least 512, a sector: what the padding of the log
-/// protects is the sector, whatever less the file system would take.
-fn probe_direct(file: &fs::File, path: &Path) -> Option<Direct> {
+/// The alignment is at least 512, a sector.
+fn probe_direct(file: &fs::File, path: &Path, unit: usize) -> Option<Direct> {
     let mut stx = MaybeUninit::<libc::statx>::zeroed();
     // SAFETY: `statx` fills the struct it is given, which lives across the
     // call; the path is an empty string, so the descriptor, open for as long
@@ -161,6 +163,7 @@ fn probe_direct(file: &fs::File, path: &Path) -> Option<Direct> {
         || !mem_align.is_power_of_two()
         || align > MAX_ALIGN
         || mem_align > MAX_ALIGN
+        || align > unit
     {
         return None;
     }
@@ -191,7 +194,7 @@ const _: () = assert!(8 * std::mem::size_of::<libc::cpu_set_t>() >= crate::threa
 /// written past the page cache: makes a file there, opens it as
 /// [`probe_direct`] does, writes one aligned block to it that way, and
 /// removes it. The error says why not.
-pub(crate) fn try_direct(dir: &Path) -> io::Result<()> {
+pub(crate) fn try_direct(dir: &Path, unit: usize) -> io::Result<()> {
     let path = dir.join(PROBE);
     let file = fs::OpenOptions::new()
         .read(true)
@@ -199,20 +202,23 @@ pub(crate) fn try_direct(dir: &Path) -> io::Result<()> {
         .create(true)
         .truncate(true)
         .open(&path)?;
-    let tried = write_direct_block(&file, &path);
+    let tried = write_direct_block(&file, &path, unit);
     drop(file);
     let removed = fs::remove_file(&path);
     tried.and(removed)
 }
 
 /// Writes one block, of zeros, to the start of `file`, open at `path`,
-/// past the page cache.
-fn write_direct_block(file: &fs::File, path: &Path) -> io::Result<()> {
-    let Some(direct) = probe_direct(file, path) else {
+/// past the page cache, if the alignment it takes is no more than `unit`.
+fn write_direct_block(file: &fs::File, path: &Path, unit: usize) -> io::Result<()> {
+    let Some(direct) = probe_direct(file, path, unit) else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "its file system does not say what a write past the page cache must be aligned to \
-             (statx, STATX_DIOALIGN), or says such a write cannot be made",
+            format!(
+                "its file system does not say what a write past the page cache must be aligned \
+                 to (statx, STATX_DIOALIGN), or says such a write cannot be made, or asks for \
+                 more than the directory's write unit of {unit} bytes"
+            ),
         ));
     };
     let mut block = AlignedBuf::new(direct.align, direct.align.max(direct.mem_align));
@@ -318,6 +324,8 @@ pub(crate) struct UringFile {
     /// if it cannot be.
     direct: OnceCell<Option<Direct>>,
     counters: Arc<Counters>,
+    /// Its write unit, its directory's (D498).
+    unit: usize,
     in_flight: Option<InFlight>,
     /// The submission queue may hold entries the kernel never took. They
     /// must never run, so the ring takes nothing more.
@@ -350,6 +358,7 @@ impl UringFile {
         setup: RingSetup,
         direct_path: Option<PathBuf>,
         counters: Arc<Counters>,
+        unit: usize,
     ) -> UringFile {
         UringFile {
             file,
@@ -366,6 +375,7 @@ impl UringFile {
             direct_path,
             direct: OnceCell::new(),
             counters,
+            unit,
             in_flight: None,
             spoiled: false,
             #[cfg(test)]
@@ -385,7 +395,7 @@ impl UringFile {
         let path = self.direct_path.as_deref()?;
         self.direct
             .get_or_init(|| {
-                let direct = probe_direct(&self.file, path);
+                let direct = probe_direct(&self.file, path, self.unit);
                 if direct.is_none() {
                     self.counters.direct_refused.fetch_add(1, Relaxed);
                 }
@@ -984,6 +994,14 @@ impl File for UringFile {
         self.direct().map_or(1, |direct| direct.align)
     }
 
+    /// The directory's unit, whichever way the file writes: its direct
+    /// writes are made only where their alignment is no more than that. A
+    /// device that takes writes of 512 bytes past the cache may still write
+    /// a physical block of 4 KiB whole, which the unit covers.
+    fn write_unit(&self) -> usize {
+        self.unit
+    }
+
     fn direct_mem_align(&self) -> usize {
         self.direct().map_or(1, mem_align)
     }
@@ -1165,7 +1183,13 @@ mod tests {
         let direct = direct.then_some(path);
         Some((
             dir,
-            UringFile::new(f, RingSetup::default(), direct, Arc::default()),
+            UringFile::new(
+                f,
+                RingSetup::default(),
+                direct,
+                Arc::default(),
+                crate::unit::unit_of_dir(&dir),
+            ),
         ))
     }
 
@@ -1428,6 +1452,32 @@ mod tests {
         }
     }
 
+    /// The build server's ext4 says 512 for direct writes; the unit stays
+    /// at least 4 KiB and the page size, and covers the device's physical
+    /// block, whatever the alignment says.
+    #[test]
+    fn a_direct_alignment_of_512_does_not_make_a_unit_of_512() {
+        for (tag, asked) in [("unit-direct", true), ("unit-cached", false)] {
+            let Some((dir, f)) = file_under(&std::env::temp_dir(), tag, asked) else {
+                return;
+            };
+            let unit = f.write_unit();
+            println!("{tag}: direct {}, unit {unit}", f.direct_align());
+            assert!(unit.is_power_of_two());
+            assert!(unit >= crate::MIN_WRITE_UNIT.max(crate::page_size()));
+            assert!(unit >= f.direct_align());
+            assert_eq!(unit, crate::unit::unit_of_dir(&dir));
+            // A unit below the alignment its file system asks for, which no
+            // directory has, keeps the file off the direct path.
+            let path = dir.join("log");
+            if probe_direct(&f.file, &path, unit).is_some() {
+                assert!(probe_direct(&f.file, &path, 256).is_none());
+            }
+            drop(f);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn a_file_not_asked_to_write_past_the_page_cache_does_not_look_into_it() {
         let Some((dir, f)) = file("not-asked") else {
@@ -1447,7 +1497,7 @@ mod tests {
         };
         let other = dir.join("other");
         fs::write(&other, b"").unwrap();
-        assert!(probe_direct(&f.file, &other).is_none());
+        assert!(probe_direct(&f.file, &other, f.unit).is_none());
         drop(f);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1679,7 +1729,7 @@ mod tests {
         assert!(size > 0);
         let size = size as usize;
         write.write_all(&vec![0u8; size]).unwrap();
-        let file = UringFile::new(write, setup, None, Arc::default());
+        let file = UringFile::new(write, setup, None, Arc::default(), crate::MIN_WRITE_UNIT);
         (file, read, size)
     }
 

@@ -1337,6 +1337,10 @@ impl Dir for SlowDir {
     fn list(&self) -> io::Result<Vec<String>> {
         self.inner.list()
     }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
     fn exists(&self, name: &str) -> io::Result<bool> {
         self.inner.exists(name)
     }

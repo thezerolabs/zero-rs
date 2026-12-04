@@ -30,6 +30,10 @@ impl Dir for Counting {
         self.inner.list()
     }
 
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+
     fn exists(&self, name: &str) -> io::Result<bool> {
         self.inner.exists(name)
     }
@@ -74,6 +78,10 @@ struct CountingFile {
 impl File for CountingFile {
     fn len(&self) -> io::Result<u64> {
         self.inner.len()
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {

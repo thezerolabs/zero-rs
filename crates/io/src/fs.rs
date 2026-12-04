@@ -83,6 +83,17 @@ pub trait Dir: Send + Sync + 'static {
             "this directory's files cannot be written past the page cache",
         ))
     }
+
+    /// The write unit of this directory's files ([`File::write_unit`]),
+    /// known before any of them is opened, so that a store can lay out its
+    /// files on it when it starts (D498). Every file of the directory, open
+    /// now or later, reports this same unit, whether it writes through the
+    /// page cache or past it: where the two ways could differ, this is the
+    /// larger, and a file whose direct writes would need a larger one writes
+    /// through the page cache instead. A power of two.
+    ///
+    /// No default: a directory that wraps another reports the other's.
+    fn write_unit(&self) -> usize;
 }
 
 /// Work in progress on another thread.
@@ -193,13 +204,29 @@ pub trait File: Send {
     /// The alignment, in bytes, that an asynchronous write's offset and
     /// length must both have for the write to go to the device directly,
     /// past the page cache; 1 for a file that never writes so. A write that
-    /// is not aligned still works, through the cache.
-    ///
-    /// A log pads its batches to it, so that each starts on it and no write
-    /// touches a block that holds data written before (D401).
+    /// is not aligned still works, through the cache. It is part of the
+    /// file's [`File::write_unit`], which is what writers pad to.
     fn direct_align(&self) -> usize {
         1
     }
+
+    /// The file's write unit, in bytes: the largest span of the file that a
+    /// write may rewrite on its way to the medium, around the bytes it was
+    /// given (D498). The page cache writes whole pages, a direct write whole
+    /// blocks of [`File::direct_align`], and a drive its physical block, so
+    /// the unit is the largest of those that the file's way has, and never
+    /// less than [`MIN_WRITE_UNIT`](crate::MIN_WRITE_UNIT) for a file on a
+    /// real disk. A power of two, and the same as its directory's
+    /// ([`Dir::write_unit`]).
+    ///
+    /// The log, the view store's journal and the sinks never append into a
+    /// unit that holds bytes they have acknowledged: each pads what it
+    /// writes so that the next append starts on a unit (D401, D498). They
+    /// take it through [`checked_write_unit`](crate::checked_write_unit),
+    /// which refuses a unit their formats cannot pad to.
+    ///
+    /// No default: a file that wraps another reports the other's.
+    fn write_unit(&self) -> usize;
 
     /// The alignment, in bytes, of the memory a write past the page cache
     /// is made from in place: a buffer given to

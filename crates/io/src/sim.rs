@@ -54,6 +54,10 @@
 //! * A write-and-sync can hang ([`Faults::hang`]): its write is in the
 //!   cache and it never completes, until a crash ends it.
 //! * After a crash every handle from before it is dead.
+//! * Every file reports a write unit ([`File::write_unit`]): 4 KiB by
+//!   default, what a file written through the page cache on a disk of 4 KiB
+//!   blocks reports, whatever the machine the simulator runs on; another
+//!   with [`SimDisk::set_write_unit`].
 //! * Optionally ([`SimDisk::set_direct_align`]), files that write past the
 //!   cache: they report an alignment for direct writes. The disk counts,
 //!   always, the sectors whose durable data an asynchronous write puts at
@@ -668,6 +672,9 @@ struct Disk {
     spare: Vec<Vec<u8>>,
     /// What files report from [`File::direct_align`].
     direct_align: usize,
+    /// What files report from [`File::write_unit`], unless their
+    /// `direct_align` is more.
+    write_unit: usize,
     flush: SharedFlush,
     /// The bytes held by the files that have a name.
     used: u64,
@@ -749,6 +756,13 @@ fn injected(what: &str) -> io::Error {
 }
 
 impl Disk {
+    /// What files and directories report from [`File::write_unit`] and
+    /// [`Dir::write_unit`]: the unit set, or the alignment of direct writes
+    /// where that is more.
+    fn write_unit(&self) -> usize {
+        self.write_unit.max(self.direct_align)
+    }
+
     /// Settles a change whose fate is unknown: kept, lost or torn.
     fn gamble(&mut self, durable: &mut Vec<u8>, pend: &Pend) {
         let (kn, kd) = self.faults.crash_keep;
@@ -1799,6 +1813,7 @@ impl SimDisk {
                 stats: SimStats::default(),
                 spare: Vec::with_capacity(SPARE_BUFFERS),
                 direct_align: 1,
+                write_unit: crate::MIN_WRITE_UNIT,
                 flush: SharedFlush::default(),
                 used: 0,
                 capacity: None,
@@ -1846,6 +1861,19 @@ impl SimDisk {
             "alignment {align} is not a power of two"
         );
         self.lock().direct_align = align;
+    }
+
+    /// Makes every file report `unit` as its write unit
+    /// ([`File::write_unit`]), or its direct alignment where that is more.
+    /// 4 KiB by default: what a file written through the page cache on a
+    /// disk of 4 KiB blocks reports. A power of two; 1 says that a write
+    /// rewrites nothing around it, which a test uses to write as writers did
+    /// before they kept to the unit. The unit is what files report, not what
+    /// the disk does: its torn writes still tear sectors of 512 bytes, or
+    /// blocks of 4 KiB with [`Faults::crash_tear_block`], whatever the unit.
+    pub fn set_write_unit(&self, unit: usize) {
+        assert!(unit.is_power_of_two(), "unit {unit} is not a power of two");
+        self.lock().write_unit = unit;
     }
 
     /// Makes the asynchronous write-and-syncs of every file share full
@@ -2179,6 +2207,10 @@ impl Dir for SimDir {
     fn list(&self) -> io::Result<Vec<String>> {
         let mut d = self.disk.lock();
         Ok(d.dir_at(&self.path)?.current.keys().cloned().collect())
+    }
+
+    fn write_unit(&self) -> usize {
+        self.disk.lock().write_unit()
     }
 
     fn exists(&self, name: &str) -> io::Result<bool> {
@@ -2543,6 +2575,10 @@ impl File for SimFile {
 
     fn direct_align(&self) -> usize {
         self.disk.lock().direct_align
+    }
+
+    fn write_unit(&self) -> usize {
+        self.disk.lock().write_unit()
     }
 
     fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
@@ -3105,6 +3141,25 @@ mod tests {
         disk.set_direct_align(512);
         assert_eq!(f.direct_align(), 512);
         assert_eq!(dir.create("b").unwrap().direct_align(), 512);
+    }
+
+    #[test]
+    fn every_file_reports_a_write_unit_of_4_kib_or_the_one_set_or_its_direct_alignment() {
+        let (disk, _) = disk(3);
+        let dir = disk.dir("p");
+        let f = dir.create("a").unwrap();
+        assert_eq!((f.write_unit(), dir.write_unit()), (4096, 4096));
+        disk.set_write_unit(512);
+        assert_eq!((f.write_unit(), dir.write_unit()), (512, 512));
+        assert_eq!(dir.create("b").unwrap().write_unit(), 512);
+        assert_eq!(disk.dir("q").write_unit(), 512);
+        disk.set_direct_align(8192);
+        assert_eq!((f.write_unit(), dir.write_unit()), (8192, 8192));
+        disk.set_direct_align(1);
+        disk.set_write_unit(1);
+        assert_eq!((f.write_unit(), dir.write_unit()), (1, 1));
+        disk.set_write_unit(1 << 17);
+        assert!(crate::checked_write_unit(&*f).is_err());
     }
 
     /// Writes `len` bytes of `byte` at `offset` and syncs them, as a log

@@ -2704,6 +2704,10 @@ mod tests {
             self.inner.list()
         }
 
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+
         fn exists(&self, name: &str) -> io::Result<bool> {
             self.inner.exists(name)
         }
@@ -2752,6 +2756,10 @@ mod tests {
     impl File for CountingFile {
         fn len(&self) -> io::Result<u64> {
             self.inner.len()
+        }
+
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -2835,6 +2843,10 @@ mod tests {
             self.inner.list()
         }
 
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+
         fn exists(&self, name: &str) -> io::Result<bool> {
             self.inner.exists(name)
         }
@@ -2885,6 +2897,10 @@ mod tests {
     impl File for Draft {
         fn len(&self) -> io::Result<u64> {
             self.inner.len()
+        }
+
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -3436,6 +3452,10 @@ mod tests {
             self.inner.len()
         }
 
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
             self.reads.fetch_add(1, Ordering::SeqCst);
             self.inner.read_at(offset, buf)
@@ -3466,6 +3486,10 @@ mod tests {
         fn list(&self) -> io::Result<Vec<String>> {
             self.lists.fetch_add(1, Ordering::SeqCst);
             self.inner.list()
+        }
+
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
         }
 
         fn exists(&self, name: &str) -> io::Result<bool> {
@@ -4993,6 +5017,10 @@ mod tests {
             self.inner.list()
         }
 
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+
         fn exists(&self, name: &str) -> io::Result<bool> {
             self.look();
             self.inner.exists(name)
@@ -5194,6 +5222,10 @@ mod tests {
     impl File for DiesInSync {
         fn len(&self) -> io::Result<u64> {
             Ok(0)
+        }
+
+        fn write_unit(&self) -> usize {
+            zr_io::MIN_WRITE_UNIT
         }
 
         fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<usize> {

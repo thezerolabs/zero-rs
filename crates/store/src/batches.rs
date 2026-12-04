@@ -1408,6 +1408,10 @@ mod tests {
             self.dir.list()
         }
 
+        fn write_unit(&self) -> usize {
+            self.dir.write_unit()
+        }
+
         fn exists(&self, name: &str) -> io::Result<bool> {
             self.dir.exists(name)
         }
@@ -1444,6 +1448,10 @@ mod tests {
     impl File for LyingFile {
         fn len(&self) -> io::Result<u64> {
             self.file.len()
+        }
+
+        fn write_unit(&self) -> usize {
+            self.file.write_unit()
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -1843,6 +1851,10 @@ mod tests {
             self.0.list()
         }
 
+        fn write_unit(&self) -> usize {
+            self.0.write_unit()
+        }
+
         fn exists(&self, name: &str) -> io::Result<bool> {
             self.0.exists(name)
         }
@@ -1881,6 +1893,10 @@ mod tests {
     impl File for QuotaFile {
         fn len(&self) -> io::Result<u64> {
             self.0.len()
+        }
+
+        fn write_unit(&self) -> usize {
+            self.0.write_unit()
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
