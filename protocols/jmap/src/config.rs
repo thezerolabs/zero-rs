@@ -98,29 +98,34 @@ pub struct JmapConfig {
     /// How deep the arrays and objects of a request may nest. Taken as at
     /// least 4, which the smallest method call needs, and at most 127.
     pub max_depth: usize,
-    /// Whether each request for the Session resource is judged, and served
-    /// with the accounts the application gives the caller. When set, as it
-    /// is by default, the request becomes a query named `jmap.session`
-    /// with the bearer token, if there is one, as its credential and `{}`
-    /// as its payload, and the gateway's checks judge it as they judge
-    /// every message: a caller they refuse as unauthorized is answered 401
-    /// with `www-authenticate: Bearer`, as RFC 8620 has it. The answer is
-    /// a JSON object whose `accounts`, `primaryAccounts` and `username`,
-    /// those it has, take the place of the ones above; anything else in it
-    /// is not used, and the `state` stays the server's. An application
-    /// that refuses the query as unsupported has the caller served the
-    /// Session object that is the same for everyone. So does a server
-    /// with no check that judges credentials, which has nothing to refuse,
-    /// and so does a check that refuses the caller as unsupported. The
-    /// application must answer the query, or return
+    /// Whether the application is asked for each caller's accounts. Either
+    /// way each request for the Session resource is judged by the gateway's
+    /// checks, as a query named `jmap.session` with the bearer token, if
+    /// there is one, as its credential and `{}` as its payload: a caller
+    /// they refuse as unauthorized is answered 401 with
+    /// `www-authenticate: Bearer`, as RFC 8620 has it, and one refused
+    /// otherwise as the refusal calls for.
+    ///
+    /// Off, as it is by default, the query is only judged and never sent
+    /// on: each caller the checks let through is served the Session object
+    /// made from the settings above, which is the same for everyone, and
+    /// the application is not asked. A server with no check that judges
+    /// credentials lets everyone through.
+    ///
+    /// On, the query is sent to the application, which the checks judge on
+    /// the way, and its answer is a JSON object whose `accounts`,
+    /// `primaryAccounts` and `username`, those it has, take the place of
+    /// the ones above; anything else in it is not used, and the `state`
+    /// stays the server's. An application that refuses the query as
+    /// unsupported has the caller served the Session object that is the
+    /// same for everyone. The application must answer the query, or return
     /// `CodecError::unsupported()` for a query name it does not know: one
     /// that answers a name it does not know with another error has the
     /// Session refused with 400 until it does so, or until this is turned
     /// off. Every such query goes to one partition.
     ///
-    /// Off, the Session object is the same for everyone and is served
-    /// without asking the gateway, to any request: only for a server with
-    /// no authentication, which would answer the same.
+    /// Either way, a check that refuses the caller as unsupported lets it
+    /// see the Session that is the same for everyone.
     pub session_per_caller: bool,
 }
 
@@ -129,8 +134,9 @@ impl Default for JmapConfig {
     /// state made from the rest, the limits RFC 8620 suggests as minimums
     /// (50 MB uploads, 4 at once; 10 MB requests, 4 at once, 16 calls each;
     /// 500 objects in a get or a set), no collations, no methods out of the
-    /// ordinary, nesting up to 64 deep, and the Session judged for each
-    /// caller.
+    /// ordinary, nesting up to 64 deep, and the Session served to each
+    /// caller the gateway's checks let through, without asking the
+    /// application.
     fn default() -> JmapConfig {
         JmapConfig {
             capabilities: BTreeMap::new(),
@@ -153,7 +159,7 @@ impl Default for JmapConfig {
             collation_algorithms: Vec::new(),
             methods: BTreeMap::new(),
             max_depth: 64,
-            session_per_caller: true,
+            session_per_caller: false,
         }
     }
 }

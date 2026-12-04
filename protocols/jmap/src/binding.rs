@@ -41,8 +41,9 @@ pub const DOWNLOAD_PATH: &str = "/jmap/download/";
 /// answered 501.
 pub const EVENT_SOURCE_PATH: &str = "/jmap/eventsource/";
 
-/// The name of the query that asks the application for a caller's accounts,
-/// when [`JmapConfig::session_per_caller`] is set.
+/// The name of the query by which the gateway's checks judge each request for
+/// the Session resource, and which asks the application for the caller's
+/// accounts when [`JmapConfig::session_per_caller`] is set.
 pub const SESSION_QUERY: &str = "jmap.session";
 
 /// The name of the message the gateway's checks judge for each request to
@@ -189,28 +190,26 @@ impl JmapBinding {
         }
     }
 
-    /// Starts on a request for the Session resource. Unless the application
-    /// is asked for each caller's accounts, it is answered at once.
-    /// Otherwise it is asked, with the bearer token if there is one: the
-    /// gateway's checks judge the caller, with or without a token, since
-    /// they may know it by its connection.
+    /// Starts on a request for the Session resource. The gateway's checks
+    /// judge the caller, with the bearer token if there is one, or without,
+    /// since they may know it by its connection: by the query alone, or,
+    /// when the application is asked for each caller's accounts, on the way
+    /// to the application.
     fn session(&self, request: &HttpRequest) -> Step {
         let method = request.method_str();
         if method != "GET" && method != "HEAD" {
             return Step::Respond(not_allowed("GET, HEAD"));
-        }
-        if self.per_caller.is_none() {
-            return Step::Respond(session_response(self.session.clone()));
         }
         let mut message = Message::new(Kind::Query, 0);
         message.name = Bytes::from_static(SESSION_QUERY.as_bytes());
         message.payload = Bytes::from_static(b"{}");
         message.credential = bearer_token(&request.headers);
         message.early = request.early;
-        Step::Submit {
-            message,
-            state: Box::new(Ask::Session),
+        let state = Box::new(Ask::Session);
+        if self.per_caller.is_none() {
+            return Step::Judge { message, state };
         }
+        Step::Submit { message, state }
     }
 
     /// The Session object for a caller, from the application's answer to
@@ -296,13 +295,19 @@ impl JmapBinding {
         if let Reply::Refused(refusal) = &reply {
             // An application that does not describe its callers' accounts
             // has every caller the checks let through served the Session
-            // that is the same for everyone.
+            // that is the same for everyone; so does a check that refuses
+            // the caller as unsupported.
             if matches!(ask, Ask::Session) && refusal.code == RefusalCode::Unsupported {
                 return session_response(self.session.clone());
             }
             return refused(refusal);
         }
         match (ask, reply) {
+            // A caller the checks let through, where the application is not
+            // asked.
+            (Ask::Session, Reply::Signalled) if self.per_caller.is_none() => {
+                session_response(self.session.clone())
+            }
             (Ask::Session, reply) => self.caller_session(reply),
             (
                 Ask::Upload {

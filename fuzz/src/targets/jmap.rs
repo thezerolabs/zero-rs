@@ -22,11 +22,13 @@
 //! judged by the gateway's checks, by its token alone, before its body is
 //! read, and one they refuse gets what the refusal calls for, with no call
 //! made. The gateway must be handed only commands and queries that the
-//! request asked for, in order, each for the account its arguments name. A GET of the Session asks the application once, so
-//! that the gateway's checks judge the caller, and is answered as the reply
-//! says; an upload stores its body as one blob and a download loads the
-//! blob its URL names, each answered as the reply says; the event source is
-//! answered 501; and nothing else asks the gateway for anything.
+//! request asked for, in order, each for the account its arguments name. A
+//! GET of the Session has the gateway's checks judge the caller once, by
+//! the query for the Session alone or, where the server asks the
+//! application, on the query's way there, and is answered as they or the
+//! reply say; an upload stores its body as one blob and a download loads
+//! the blob its URL names, each answered as the reply says; the event
+//! source is answered 501; and nothing else asks the gateway for anything.
 //! The response can be no larger than what the request and the answers
 //! hold and what the request's budget lets its references copy (D470),
 //! and the allocations stay within a bound that grows with all of these.
@@ -1027,16 +1029,20 @@ fn check(
     }
 }
 
-/// Checks the outcome of a GET or HEAD of the Session: the application is
-/// asked once, with the request's credential, so that the gateway's checks
-/// judge the caller; the response is the caller's Session, the Session that
-/// is the same for everyone when the application does not describe its
-/// callers, or what a refusal or a rejection calls for.
+/// Checks the outcome of a GET or HEAD of the Session: the gateway's checks
+/// judge the caller once, with the request's credential, by the query for
+/// the Session alone or, where the server asks the application, on the
+/// query's way there; the response is the Session that is the same for
+/// everyone for a caller let through where the application is not asked,
+/// the caller's Session, that same Session when the application does not
+/// describe its callers, or what a refusal or a rejection calls for.
 fn check_session(request: &HttpRequest, outcome: &Outcome) {
     let response = &outcome.response;
     assert!(outcome.stored.is_empty() && outcome.loaded.is_empty());
-    assert_eq!(outcome.messages.len(), 1, "the caller is judged once");
-    let message = &outcome.messages[0];
+    let message = match (&outcome.judged, outcome.messages.as_slice()) {
+        (Some((message, _)), []) | (None, [message]) => message,
+        _ => panic!("the caller is judged once"),
+    };
     assert_eq!(message.kind, Kind::Query);
     assert_eq!(message.name_str(), SESSION_QUERY);
     assert_eq!(message.early, request.early);
@@ -1047,6 +1053,15 @@ fn check_session(request: &HttpRequest, outcome: &Outcome) {
         assert_eq!(response.status, 200, "{response:?}");
         assert!(json(response)["apiUrl"].is_string());
     };
+    if let Some((_, verdict)) = &outcome.judged {
+        // The application is not asked: the checks alone decide.
+        match verdict {
+            Ok(()) => session(),
+            Err(refusal) if refusal.code == RefusalCode::Unsupported => session(),
+            Err(refusal) => check_refused(response, refusal),
+        }
+        return;
+    }
     match outcome.last.as_ref().expect("the application answered") {
         Reply::Refused(refusal) if refusal.code == RefusalCode::Unsupported => session(),
         Reply::Refused(refusal) => check_refused(response, refusal),

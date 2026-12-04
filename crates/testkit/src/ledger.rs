@@ -458,7 +458,9 @@ impl App for Ledger {
             "balance" => Query::Balance,
             "total" => Query::Total,
             "reminded" => Query::Reminded,
-            other => return Err(CodecError::new(format!("no query named {other}"))),
+            // A protocol may ask for a query the application does not have,
+            // such as the JMAP Session for a caller: it is told so.
+            _ => return Err(CodecError::unsupported()),
         })
     }
 

@@ -12,7 +12,7 @@
 //!
 //! | Request | What it gets |
 //! |---|---|
-//! | `GET /.well-known/jmap`, `GET /jmap/session` | the Session object, made from [`JmapConfig`], and with [`JmapConfig::session_per_caller`] from the application's answer to the query [`SESSION_QUERY`] |
+//! | `GET /.well-known/jmap`, `GET /jmap/session` | for a caller the gateway's checks let through, judged as the query [`SESSION_QUERY`], the Session object made from [`JmapConfig`], and with [`JmapConfig::session_per_caller`] from the application's answer to that query; for a caller they refuse, what the refusal calls for, 401 with a challenge for one unknown |
 //! | `POST /jmap/api` with a Request object | a Response object: one gateway message per method call, in order, once the checks have judged the caller by its bearer token as the message [`REQUEST_NAME`]; a caller they refuse gets what the refusal calls for, 401 with a challenge for one unknown, before the body is read |
 //! | `POST /jmap/upload/{accountId}/` | the body stored as a blob; 201 with `accountId`, `blobId`, `type` and `size` |
 //! | `GET /jmap/download/{accountId}/{blobId}/{name}?accept={type}` | the blob, as an attachment of the type asked for |
@@ -70,20 +70,22 @@
 //!
 //! # Choices worth knowing
 //!
-//! * By default each request for the Session object is judged: it is handed
-//!   to the gateway as the query [`SESSION_QUERY`], with its bearer token if
-//!   it has one, so that the checks judge the caller, and the application,
-//!   which sees the caller's principal, says which accounts it shows. Every
-//!   such query goes to one partition. The application must answer the
-//!   query, or return `CodecError::unsupported()` for a query name it does
-//!   not know, in which case every caller the checks let through is served
-//!   the Session made from [`JmapConfig`], which holds only the settings.
-//!   One that answers a name it does not know with another error has the
-//!   Session refused with 400 until it does so, or until
-//!   [`JmapConfig::session_per_caller`] is turned off, which serves that
-//!   Session to anyone without asking. A check that refuses a caller as
-//!   unsupported lets that caller see it too. Its `state` is the server's
-//!   either way.
+//! * Each request for the Session object is judged by the gateway's
+//!   checks as the query [`SESSION_QUERY`], with its bearer token if it has
+//!   one. By default the checks alone decide: a caller they let through is
+//!   served the Session made from [`JmapConfig`], which holds only the
+//!   settings, and the application is not asked. With
+//!   [`JmapConfig::session_per_caller`] the query goes on to the
+//!   application, which sees the caller's principal and says which
+//!   accounts it shows; every such query goes to one partition. The
+//!   application must then answer the query, or return
+//!   `CodecError::unsupported()` for a query name it does not know, in
+//!   which case every caller the checks let through is served the Session
+//!   made from [`JmapConfig`]; one that answers a name it does not know
+//!   with another error has the Session refused with 400 until it does so,
+//!   or until the setting is turned off. A check that refuses a caller as
+//!   unsupported lets that caller see the Session made from [`JmapConfig`]
+//!   too. Its `state` is the server's either way.
 //! * A request that arrives as TLS early data is answered 425 as a whole,
 //!   before any of it is read: which of its calls could be repeated safely
 //!   is not known until it is.
