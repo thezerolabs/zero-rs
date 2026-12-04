@@ -671,7 +671,15 @@ id 1 is kept for the address a node says it listens at.
    11.3).
 5. From then on, frames go one way, from the node that dialled. A frame of
    the node of a kind the reader does not know, a second hello among them,
-   is skipped by its length and counted.
+   is skipped by its length and counted, as is a frame of length 0.
+
+Over plain TCP nothing a hello says is proved, which is why plain links are
+for a network the group trusts. Two things follow there. The answer tells
+whoever dials the cluster id, before it has proved anything. And a node
+keeps the reasons for the newest 16 refused links, each with a count of
+how often it came again: hellos made up to differ from each other can push
+the true reasons out of that record, though the counts of refused links
+stay right.
 
 ### 11.3 The version of a link
 
