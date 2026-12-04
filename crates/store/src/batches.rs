@@ -317,12 +317,13 @@ enum Job {
     /// A batch that does not take the place of the one it was to be
     /// written over: nothing is written.
     Unfit,
+    /// The files of the batches after a position, the highest first.
     Truncate {
-        left: Vec<String>,
+        names: Vec<String>,
     },
     /// The files of the batches that start in a range, the highest first.
     Remove {
-        left: Vec<String>,
+        names: Vec<String>,
     },
     Read {
         first: u64,
@@ -684,20 +685,18 @@ impl BatchStore {
             }
             DiskOp::Truncate { after } => {
                 self.held.push(Held::Above { after });
-                let mut left: Vec<(u64, String)> = self
+                let mut names: Vec<(u64, String)> = self
                     .log
                     .list()?
                     .into_iter()
                     .filter_map(|name| batch_of(&name).map(|first| (first, name)))
                     .filter(|(first, _)| *first > after)
                     .collect();
-                // Removed from the highest down, so that whatever a crash
-                // keeps, the log has no gap; each marked first, as a
-                // removal does, so that one a failed sync of the directory
-                // left in doubt never comes back.
-                left.sort_unstable_by(|a, b| b.cmp(a));
+                // Marked from the highest down, so that whatever a crash
+                // keeps, the log has no gap (`remove_phase`).
+                names.sort_unstable_by(|a, b| b.cmp(a));
                 Job::Truncate {
-                    left: left.into_iter().map(|(_, name)| name).collect(),
+                    names: names.into_iter().map(|(_, name)| name).collect(),
                 }
             }
             DiskOp::Remove { first, last } => {
@@ -705,16 +704,16 @@ impl BatchStore {
                 // By the names of the files, not by what a start reported:
                 // each batch that starts in the range goes, whether or not
                 // its header told where it starts.
-                let mut left: Vec<(u64, String)> = self
+                let mut names: Vec<(u64, String)> = self
                     .log
                     .list()?
                     .into_iter()
                     .filter_map(|name| batch_of(&name).map(|at| (at, name)))
                     .filter(|(at, _)| (first..=last).contains(at))
                     .collect();
-                left.sort_unstable_by(|a, b| b.cmp(a));
+                names.sort_unstable_by(|a, b| b.cmp(a));
                 Job::Remove {
-                    left: left.into_iter().map(|(_, name)| name).collect(),
+                    names: names.into_iter().map(|(_, name)| name).collect(),
                 }
             }
             DiskOp::Read { first } => Job::Read { first },
@@ -769,30 +768,38 @@ impl BatchStore {
         Ok(next.is_none_or(|n| n == header.last().0 + 1))
     }
 
-    /// Removes the first file of `left`, and syncs the directory. The
-    /// file's record is first written over with the mark of a removal, and
-    /// the header of its frame with zeros, in one write, and synced so: a
-    /// crash that forgets the removal, after a sync of the directory that
-    /// failed, brings back a marked file, which a start takes out wherever
-    /// it lies, and never the batch. Done once `left` is.
-    fn remove_next(&mut self, left: &mut Vec<String>) -> io::Result<Option<DiskDone>> {
-        let Some(name) = left.first().cloned() else {
-            return Ok(Some(DiskDone::Done));
-        };
-        let first = batch_of(&name).ok_or_else(|| refuse("a file that holds no batch"))?;
-        let mut file = self.log.open(&name)?;
-        file.write_at(0, &removal_bytes(first))?;
-        file.sync()?;
-        drop(file);
-        self.log.remove(&name)?;
-        self.log.sync()?;
-        left.remove(0);
-        self.stats.removed += 1;
-        Ok(if left.is_empty() {
-            Some(DiskDone::Done)
-        } else {
-            None
-        })
+    /// One phase of a removal or a truncation of the files of `names`, the
+    /// highest first. Each of the first phases marks one file: its record
+    /// is written over with the mark of a removal, and the header of its
+    /// frame with zeros, in one write, and the file is synced. The phase
+    /// after the last mark removes every name and syncs the directory once:
+    /// a file and one sync each, and one sync of the directory.
+    ///
+    /// A file is marked only once the mark of every file above it is
+    /// durable, and no name goes before every mark is: whatever a crash
+    /// keeps, the files durably marked are the highest of `names`, and
+    /// those a start takes out, wherever their names were left. A crash
+    /// that forgets a removal, after a sync of the directory that failed,
+    /// brings back a marked file, never the batch. So a truncation cut
+    /// short at any point leaves the log as it was or shorter by the
+    /// highest of its batches, without a gap, and a removal leaves each of
+    /// its batches as it was or not at all.
+    fn remove_phase(&mut self, names: &[String], phase: u32) -> io::Result<Option<DiskDone>> {
+        if let Some(name) = names.get(phase as usize - 1) {
+            let first = batch_of(name).ok_or_else(|| refuse("a file that holds no batch"))?;
+            let mut file = self.log.open(name)?;
+            file.write_at(0, &removal_bytes(first))?;
+            file.sync()?;
+            return Ok(None);
+        }
+        if !names.is_empty() {
+            for name in names {
+                self.log.remove(name)?;
+                self.stats.removed += 1;
+            }
+            self.log.sync()?;
+        }
+        Ok(Some(DiskDone::Done))
     }
 
     /// One phase of the work under way. Returns the report once it is done.
@@ -820,7 +827,7 @@ impl BatchStore {
                 }
                 Ok(Some(DiskDone::Done))
             }
-            Job::Truncate { left } | Job::Remove { left } => self.remove_next(left),
+            Job::Truncate { names } | Job::Remove { names } => self.remove_phase(names, phase),
             Job::Read { first } => {
                 self.stats.read += 1;
                 let bytes = match self.log.open(&batch_file(*first)) {
