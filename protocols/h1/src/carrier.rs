@@ -627,6 +627,9 @@ impl<H: HttpHandler> H1Carrier<H> {
     ) {
         request.body = body;
         request.early = conn.in_early_data();
+        // The body goes to the handler now, which charges it for as long as
+        // the request is in hand, so the connection holds it no more.
+        self.charge.shrink(self.pending);
         self.deadline = None;
         self.phase = Phase::Handling;
         let mut outs = std::mem::take(&mut self.scratch);

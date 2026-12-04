@@ -93,6 +93,24 @@ pub trait HttpBinding: Send + Sync + 'static {
 
     /// Continues an exchange with the reply to what its last step asked for.
     fn resume(&self, state: State, reply: Reply) -> Step;
+
+    /// The bytes `state` holds beyond the request's body, such as replies
+    /// kept for a response still to come, while the exchange waits on the
+    /// gateway.
+    ///
+    /// The HTTP layer asks before each step that waits, and charges the
+    /// body and these bytes together to the connection's share of the
+    /// memory budget until the response is queued or the client goes away.
+    /// A step whose charge does not fit is not carried out: `resume` is
+    /// called with a refusal as overloaded in its place, as for a step the
+    /// gateway turns down. The body is counted whether or not the state
+    /// keeps it, so it is left out here.
+    ///
+    /// The default, nothing, is for a state that keeps nothing that grows
+    /// with what the client sent or the application answered.
+    fn held(&self, _state: &State) -> usize {
+        0
+    }
 }
 
 /// What a WebSocket session asks for.
