@@ -41,28 +41,40 @@ pub struct IndexBlockBuilder {
 impl IndexBlockBuilder {
     /// A builder of blocks of `block_size` bytes.
     pub fn new(block_size: usize) -> IndexBlockBuilder {
-        todo!()
+        IndexBlockBuilder {
+            packer: Packer::new(block_size),
+        }
     }
 
     /// The entries added since the last block was finished.
     pub fn len(&self) -> usize {
-        todo!()
+        self.packer.count
     }
 
     /// Whether no entry has been added since the last block was finished.
     pub fn is_empty(&self) -> bool {
-        todo!()
+        self.packer.count == 0
     }
 
     /// Adds an entry to `block`; false, changing nothing, if it does not fit.
     pub fn add(&mut self, block: &mut [u8], entry: BlockEntry<'_>) -> bool {
-        todo!()
+        let len = ENTRY_HEADER + entry.last_key.len();
+        let Some(at) = self.packer.room(len) else {
+            return false;
+        };
+        put32(block, at, entry.slot);
+        put32(block, at + 4, entry.crc);
+        block[at + 8] = entry.kind as u8;
+        put16(block, at + 9, entry.last_key.len() as u16);
+        block[at + ENTRY_HEADER..at + len].copy_from_slice(entry.last_key);
+        self.packer.push(block, len);
+        true
     }
 
     /// Writes the frame of `block` as block `slot` of `run`, returns its checksum, and starts
     /// a new block.
     pub fn finish(&mut self, block: &mut [u8], run: FileId, slot: u32) -> u32 {
-        todo!()
+        self.packer.finish(block, run, slot, BlockKind::Index)
     }
 }
 
@@ -98,22 +110,70 @@ impl<'a> IndexBlock<'a> {
     /// Reads `block`, read from place `slot` of run `run`: its frame, then every entry, which
     /// must name consecutive places with keys in order.
     pub fn parse(block: &'a [u8], run: FileId, slot: u32) -> Result<IndexBlock<'a>, FormatError> {
-        todo!()
+        let what = "an index block";
+        let header = block::check(block, run, slot)?;
+        if header.kind != BlockKind::Index {
+            return Err(FormatError::Damaged {
+                what,
+                why: "its block is of another kind",
+            });
+        }
+        let mut u = Unpacker::new(block, header.count, what)?;
+        let mut prev: Option<BlockEntry<'a>> = None;
+        while let Some(rest) = u.next()? {
+            if rest.len() < ENTRY_HEADER {
+                return Err(u.damaged("an entry runs into the offsets"));
+            }
+            let kind = BlockKind::from_byte(rest[8])
+                .filter(|k| matches!(k, BlockKind::Data | BlockKind::Large | BlockKind::LargeNext))
+                .ok_or_else(|| u.damaged("an entry names a block that holds no data"))?;
+            let klen = usize::from(get16(rest, 9));
+            if !(2..=KEY_MAX).contains(&klen) {
+                return Err(u.damaged("a key's length is outside the format's"));
+            }
+            let last_key = rest
+                .get(ENTRY_HEADER..ENTRY_HEADER + klen)
+                .ok_or_else(|| u.damaged("an entry runs into the offsets"))?;
+            let entry = BlockEntry {
+                slot: get32(rest, 0),
+                crc: get32(rest, 4),
+                kind,
+                last_key,
+            };
+            if let Some(p) = &prev {
+                may_follow(p, &entry).map_err(|why| u.damaged(why))?;
+            }
+            prev = Some(entry);
+            u.took(ENTRY_HEADER + klen);
+        }
+        u.end()?;
+        Ok(IndexBlock {
+            block,
+            count: usize::from(header.count),
+        })
     }
 
     /// The number of entries.
     pub fn len(&self) -> usize {
-        todo!()
+        self.count
     }
 
     /// Whether it has no entries; a block read back always has one.
     pub fn is_empty(&self) -> bool {
-        todo!()
+        self.count == 0
     }
 
     /// Entry `i`.
     pub fn entry(&self, i: usize) -> BlockEntry<'a> {
-        todo!()
+        let b = self.block;
+        let at = usize::from(get16(b, offset_at(b.len(), i)));
+        let klen = usize::from(get16(b, at + 9));
+        BlockEntry {
+            slot: get32(b, at),
+            crc: get32(b, at + 4),
+            kind: BlockKind::from_byte(b[at + 8]).expect("checked when the block was read"),
+            last_key: &b[at + ENTRY_HEADER..at + ENTRY_HEADER + klen],
+        }
     }
 
     fn key_at(&self, i: usize) -> &'a [u8] {
@@ -126,7 +186,16 @@ impl<'a> IndexBlock<'a> {
     /// The first entry whose last key is not less than `key`: the block that holds `key` if
     /// any does.
     pub fn find(&self, key: &[u8]) -> Option<BlockEntry<'a>> {
-        todo!()
+        let (mut lo, mut hi) = (0, self.count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.key_at(mid) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo < self.count).then(|| self.entry(lo))
     }
 
     /// The entries in order.
@@ -152,7 +221,10 @@ impl DirEntry {
     /// Appends its bytes: place, checksum, entries (32 bits each), the key's length (16 bits)
     /// and the key.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        todo!()
+        out.extend_from_slice(&self.slot.to_le_bytes());
+        out.extend_from_slice(&self.crc.to_le_bytes());
+        out.extend_from_slice(&self.entries.to_le_bytes());
+        put_key(out, &self.last_key);
     }
 
     pub(crate) fn decode(r: &mut Reader<'_>) -> Result<DirEntry, FormatError> {
@@ -193,7 +265,20 @@ impl PartEntry {
     /// place, checksum (32 bits each), then the first and last key, each with its length (16
     /// bits).
     pub fn encode(&self, out: &mut Vec<u8>) {
-        todo!()
+        out.extend_from_slice(&self.table.to_le_bytes());
+        out.push(self.bits);
+        out.push(0);
+        for v in [
+            self.keys,
+            self.first_block,
+            self.last_block,
+            self.slot,
+            self.crc,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        put_key(out, &self.first_key);
+        put_key(out, &self.last_key);
     }
 
     pub(crate) fn decode(r: &mut Reader<'_>) -> Result<PartEntry, FormatError> {
