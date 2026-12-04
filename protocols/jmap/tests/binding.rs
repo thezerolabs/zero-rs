@@ -815,6 +815,41 @@ fn a_state_that_is_not_the_bindings_is_answered_500() {
 // Request-level errors.
 
 #[test]
+fn a_caller_the_checks_refuse_is_answered_401_before_its_body_is_read() {
+    let binding = binding();
+    let mut request = request("POST", API_PATH);
+    request.headers.push("authorization", "Bearer n0t-ours");
+    request.headers.push("content-type", "text/plain");
+    request.body = Bytes::from_static(b"not json");
+    let mut judged = Vec::new();
+    let outcome = exchange_judged(
+        &binding,
+        request,
+        |message| {
+            judged.push(message.clone());
+            Err(zr_core::Refusal::new(
+                RefusalCode::Unauthorized,
+                "unknown token",
+            ))
+        },
+        |message| panic!("no call is made for a caller refused: {message:?}"),
+    );
+    let response = &outcome.response;
+    assert_eq!(response.status, 401, "{response:?}");
+    assert_eq!(response.headers.get_str("www-authenticate"), Some("Bearer"));
+    assert_eq!(problem(response)["detail"], "unknown token");
+    // The gateway judged the token alone: a query with no key and no
+    // payload, which goes nowhere.
+    assert_eq!(judged.len(), 1);
+    assert_eq!(judged[0].kind, Kind::Query);
+    assert_eq!(judged[0].name_str(), "zr.jmap.request");
+    assert_eq!(&judged[0].credential[..], b"n0t-ours");
+    assert!(judged[0].key.is_empty());
+    assert!(judged[0].payload.is_empty());
+    assert!(outcome.messages.is_empty());
+}
+
+#[test]
 fn a_request_that_is_not_json() {
     let binding = binding();
     let deep = format!(

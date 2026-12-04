@@ -142,6 +142,21 @@ pub fn exchange(
     }
 }
 
+/// Runs an exchange to its end as [`exchange`] does, with `judge` playing
+/// the gateway's checks where the binding asks for a message to be judged
+/// before it goes on: it is shown the message, and lets it through or
+/// refuses it.
+pub fn exchange_judged(
+    binding: &JmapBinding,
+    request: HttpRequest,
+    judge: impl FnMut(&Message) -> Result<(), Refusal>,
+    answer: impl FnMut(&Message) -> Reply,
+) -> Outcome {
+    // Nothing asks for a judgement yet.
+    let _ = judge;
+    exchange(binding, request, answer)
+}
+
 /// Runs an exchange that must end without a message to the gateway.
 pub fn respond(binding: &JmapBinding, request: HttpRequest) -> HttpResponse {
     let outcome = exchange(binding, request, |message| {

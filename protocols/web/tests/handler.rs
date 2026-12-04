@@ -61,6 +61,10 @@ impl Batch {
                 message: Message::command(0, "c", "k", "do"),
                 state,
             },
+            "judge" => Step::Judge {
+                message: Message::query(0, "zr.judge", "", "").with_credential("t0ken"),
+                state,
+            },
             "store" => Step::StoreBlob {
                 data: Bytes::from_static(b"blob content"),
                 credential: Bytes::new(),
@@ -747,6 +751,47 @@ fn early_data_marks_every_message_of_the_exchange() {
     early.early = true;
     assert!(f.request(1, early).is_empty());
     assert!(f.gateway.take()[0].early);
+}
+
+#[test]
+fn a_message_judged_takes_no_request_id_and_the_exchange_goes_on_at_once() {
+    // Let through: the binding is told at once and goes on to its query,
+    // which takes the first request id.
+    let mut f = batch();
+    assert!(f.request(1, get("/batch/judge,query")).is_empty());
+    let judged = std::mem::take(&mut f.gateway.judged);
+    assert_eq!(judged.len(), 1);
+    assert_eq!(judged[0].name_str(), "zr.judge");
+    assert_eq!(&judged[0].credential[..], b"t0ken");
+    assert!(!judged[0].early);
+    assert_eq!(f.gateway.take(), vec![Message::query(1, "q", "k", "ask")]);
+    assert_eq!(f.handler.open_requests(), 1);
+    let answer = Reply::Answer {
+        position: at(0, 0),
+        body: Bytes::new(),
+    };
+    let response = only_response(f.reply(1, answer), 1);
+    assert_eq!(text(&response), "Signalled,answer");
+
+    // Refused: the binding is told at once, and nothing is kept.
+    f.gateway
+        .refuse
+        .push_back(Refusal::new(RefusalCode::Unauthorized, "who?"));
+    let response = only_response(f.request(3, get("/batch/judge")), 3);
+    assert_eq!(text(&response), "refused:Unauthorized");
+    assert!(f.gateway.judged.is_empty());
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (0, 0)
+    );
+
+    // A request that came as early data is judged with the mark on, for a
+    // check to see; judging it is not refusing it.
+    let mut early = get("/batch/judge");
+    early.early = true;
+    let response = only_response(f.request(5, early), 5);
+    assert_eq!(text(&response), "Signalled");
+    assert!(f.gateway.judged[0].early);
 }
 
 #[test]
