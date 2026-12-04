@@ -2199,6 +2199,44 @@ pub(crate) fn a_failed_operation_of_any_kind_loses_nothing_acknowledged<B: BackU
     faults_at_random_steps::<B>(Fault::Step);
 }
 
+/// The journal's unit is the write unit of its directory's files, where
+/// that is more than 4096 bytes: on files that report 16 KiB, every write
+/// of a commit starts on a multiple of 16 KiB, and nothing lies between the
+/// header and the first of them, where units of 4096 bytes would put the
+/// first commit (D498).
+pub(crate) fn a_journal_takes_the_write_unit_of_its_files_as_its_unit<B: BackUnderTest>() {
+    let unit = 4 * UNIT;
+    let disk = SimDisk::new(17, SimClock::new(0));
+    disk.set_write_unit(unit as usize);
+    disk.record_rewrites();
+    let back = B::taking(2);
+    let config = DiskViewConfig {
+        max_batch_bytes: 64 << 10,
+        journal_segment_bytes: 19 * unit,
+        ..DiskViewConfig::default()
+    };
+    let mut store = open::<B>(&disk, &back, &config);
+    for n in 1..=3 {
+        store.commit(&entry(n), Lsn(n)).expect("commit");
+    }
+    drop(store);
+    let segment = disk.read_file(JOURNAL, SEGMENT_1).expect("segment 1");
+    let unit = unit as usize;
+    assert!(
+        segment[UNIT as usize..unit].iter().all(|byte| *byte == 0),
+        "something lies between the header and the second unit of 16 KiB"
+    );
+    assert!(
+        segment[unit..unit + UNIT as usize]
+            .iter()
+            .any(|byte| *byte != 0),
+        "the first commit does not start on the second unit of 16 KiB"
+    );
+    assert_eq!(disk.take_rewrites(), [], "nothing written over");
+    let store = open::<B>(&disk, &back, &config);
+    holds_through(&store, 3, "after reopening");
+}
+
 /// Makes every test of this file over the store behind `$back`, in the
 /// module `$name`; the line after it makes them over the one kept in
 /// memory. A store behind on disk is tested by a test file of its own that
@@ -2217,6 +2255,11 @@ pub(crate) fn a_failed_operation_of_any_kind_loses_nothing_acknowledged<B: BackU
 macro_rules! dview_faults_over {
     ($name:ident, $back:ty) => {
         mod $name {
+            #[test]
+            fn a_journal_takes_the_write_unit_of_its_files_as_its_unit() {
+                super::a_journal_takes_the_write_unit_of_its_files_as_its_unit::<$back>();
+            }
+
             #[test]
             fn a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it() {
                 super::a_commit_whose_sync_failed_is_durable_once_an_open_has_shown_it::<$back>();
