@@ -121,12 +121,15 @@ fn with_checksum(plain: &str) -> String {
 
 /// A line that carries a checksum, with or without its line feed, as the
 /// line without it, after checking that the checksum is the CRC-32C of the
-/// bytes before it, written as this test expects.
+/// bytes before it, written as this test expects. Spaces after the closing
+/// brace, which pad the last line of a batch to the write unit, are dropped
+/// first, as any reader of JSON drops them.
 pub fn unchecked(line: &str) -> String {
     let (body, feed) = match line.strip_suffix('\n') {
         Some(body) => (body, "\n"),
         None => (line, ""),
     };
+    let body = body.trim_end_matches(' ');
     let at = body
         .rfind(CHECKSUM)
         .unwrap_or_else(|| panic!("no checksum in {line}"));
