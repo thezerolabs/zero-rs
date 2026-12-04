@@ -1014,46 +1014,67 @@ mod tests {
         ]
     }
 
+    /// Every version a build of this source can encode and read: those of
+    /// [`Versions::KNOWN`], which no test widens, as one may widen
+    /// [`Versions::known`] while another runs.
+    fn every_version() -> std::ops::RangeInclusive<u16> {
+        Versions::KNOWN.lowest()..=Versions::KNOWN.highest()
+    }
+
     #[test]
     fn every_message_reads_back_as_it_was_written() {
-        for body in every_body() {
-            let m = Message {
-                cluster_id: 7,
-                partition: 3,
-                from: 2,
-                view: 9,
-                body,
-            };
-            let mut out = Vec::new();
-            m.encode_at(NEWEST, &mut out).unwrap();
-            let bytes = Bytes::from(out);
-            assert_eq!(Message::decode_at(NEWEST, &bytes).unwrap(), m);
+        for version in every_version() {
+            for body in every_body() {
+                let m = Message {
+                    cluster_id: 7,
+                    partition: 3,
+                    from: 2,
+                    view: 9,
+                    body,
+                };
+                let mut out = Vec::new();
+                m.encode_at(version, &mut out).unwrap();
+                let bytes = Bytes::from(out);
+                assert_eq!(
+                    Message::decode_at(version, &bytes).unwrap(),
+                    m,
+                    "at version {version}"
+                );
+            }
         }
     }
 
     #[test]
     fn a_message_cut_short_or_followed_by_more_bytes_is_refused() {
-        for body in every_body() {
-            let m = Message {
-                cluster_id: 7,
-                partition: 3,
-                from: 2,
-                view: 9,
-                body,
-            };
-            let mut out = Vec::new();
-            m.encode_at(NEWEST, &mut out).unwrap();
-            for cut in 0..out.len() {
-                let bytes = Bytes::copy_from_slice(&out[..cut]);
+        for version in every_version() {
+            for body in every_body() {
+                let m = Message {
+                    cluster_id: 7,
+                    partition: 3,
+                    from: 2,
+                    view: 9,
+                    body,
+                };
+                let mut out = Vec::new();
+                m.encode_at(version, &mut out).unwrap();
+                for cut in 0..out.len() {
+                    let bytes = Bytes::copy_from_slice(&out[..cut]);
+                    assert!(
+                        Message::decode_at(version, &bytes).is_err(),
+                        "{m:?} cut at {cut} at version {version}"
+                    );
+                }
+                out.push(0);
                 assert!(
-                    Message::decode_at(NEWEST, &bytes).is_err(),
-                    "{m:?} cut at {cut}"
+                    Message::decode_at(version, &Bytes::from(out)).is_err(),
+                    "{m:?} with a byte more at version {version}"
                 );
             }
-            out.push(0);
-            assert!(Message::decode_at(NEWEST, &Bytes::from(out)).is_err());
+            assert!(
+                Message::decode_at(version, &Bytes::from_static(&[0; 40])).is_err(),
+                "at version {version}"
+            );
         }
-        assert!(Message::decode_at(NEWEST, &Bytes::from_static(&[0; 40])).is_err());
     }
 
     #[test]
