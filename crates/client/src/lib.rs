@@ -1041,7 +1041,11 @@ impl Client {
     ///
     /// A client that connects again ([`set_reconnect`](Client::set_reconnect))
     /// makes a connection it has lost again here, and waits while it does.
-    pub fn keep_alive(&mut self) -> io::Result<()> {
+    ///
+    /// Returns whether a ping went out in this call. None does while
+    /// something has been sent within the keepalive interval, while
+    /// keepalive is off, or once this side of the connection has been ended.
+    pub fn keep_alive(&mut self) -> io::Result<bool> {
         if let Some(failure) = &self.failed {
             return Err(failure.to_error());
         }
@@ -1055,15 +1059,15 @@ impl Client {
                 }
             }
             match self.look_after() {
-                Ok(()) => return Ok(()),
+                Ok(pinged) => return Ok(pinged),
                 Err(error) => self.recover(error)?,
             }
         }
     }
 
     /// What [`keep_alive`](Client::keep_alive) does on a connection that
-    /// is up.
-    fn look_after(&mut self) -> io::Result<()> {
+    /// is up. Returns whether a ping went out.
+    fn look_after(&mut self) -> io::Result<bool> {
         let overdue = self.pong_overdue();
         let room = self.read_ahead()?;
         self.take_arrived()?;
@@ -1079,9 +1083,13 @@ impl Client {
         let quiet = |every: Duration| self.last_sent.elapsed() >= every;
         if self.write_end.is_none() && self.keepalive.is_some_and(quiet) {
             self.queue_ping()?;
-            self.send_queued(None)?;
+            // A ping queued earlier, behind a request, goes out here too.
+            // When the queue had no room for one, none goes out.
+            let pinging = self.ping_queued;
+            let sent = self.send_queued(None)?;
+            return Ok(pinging && sent);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Sets how many bytes the client may read ahead of the caller. A client
