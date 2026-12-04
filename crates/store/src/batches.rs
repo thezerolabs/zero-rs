@@ -2333,4 +2333,43 @@ mod tests {
             assert_eq!(before, after, "seed {seed}: a neighbour changed");
         }
     }
+
+    #[test]
+    fn a_start_reports_each_of_the_last_batches_that_lost_their_headers_by_itself_at_its_own_first_position()
+     {
+        // Batches of two records at 1, 3, 5, 7 and 9; nothing on the disk
+        // says what the last one, two or three of them are. None is
+        // dropped, and none is taken into the batch before it.
+        let all = [1u64, 3, 5, 7, 9];
+        for lost in 1..=3 {
+            let disk = formatted(400 + lost as u64);
+            let (mut store, _, _) = boot(&disk);
+            let frames = pairs(&mut store, 5, 300);
+            drop(store);
+            for &first in &all[5 - lost..] {
+                lose_header(&disk, first);
+            }
+            for start in 0..2 {
+                // And again: a start changes nothing that the next one
+                // reports otherwise.
+                let (_, found, stats) = boot(&disk);
+                assert_eq!(
+                    firsts(&found),
+                    all,
+                    "{lost} lost, start {start}: a batch is missing or merged into another"
+                );
+                for (k, b) in found.batches.iter().enumerate() {
+                    if k < 5 - lost {
+                        assert!(b.intact, "{lost} lost: the batch at {}", b.first);
+                        assert_eq!(b.header, check_batch(&frames[k]).ok());
+                    } else {
+                        let what = (b.header, b.intact);
+                        assert_eq!(what, (None, false), "{lost} lost: the batch at {}", b.first);
+                    }
+                }
+                assert_eq!(stats.faulty, lost as u64, "{lost} lost, start {start}");
+                assert_eq!(stats.dropped, 0, "{lost} lost, start {start}");
+            }
+        }
+    }
 }
