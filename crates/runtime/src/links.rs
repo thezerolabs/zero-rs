@@ -246,6 +246,14 @@ impl<T: Read + Write + Send> LinkStream for T {}
 /// counted; a node that was dialling tries again after a pause that
 /// doubles.
 ///
+/// The stream a setup gives must likewise return from a read that has
+/// read the socket once and made no bytes whole, as a read that timed out
+/// does, with [`io::ErrorKind::WouldBlock`] or
+/// [`io::ErrorKind::TimedOut`]: the links look at the two seconds a hello
+/// may take, and at a stop, between reads, so a stream that read on for as
+/// long as bytes came would let a peer that sent them one at a time keep
+/// a connection that has proved nothing.
+///
 /// The kind of an error of [`accept`](Self::accept) says who ended the
 /// setup. [`io::ErrorKind::UnexpectedEof`],
 /// [`ConnectionReset`](io::ErrorKind::ConnectionReset),
