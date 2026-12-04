@@ -3,8 +3,8 @@
 use zr_core::Nanos;
 
 use crate::frame::{
-    DEFAULT_MAX_BATCH, DEFAULT_MAX_BATCH_FRAME, DEFAULT_MAX_BLOB_FRAME, DEFAULT_MAX_FRAME,
-    FrameLimits, MAX_BATCH,
+    CAPABILITIES, DEFAULT_MAX_BATCH, DEFAULT_MAX_BATCH_FRAME, DEFAULT_MAX_BLOB_FRAME,
+    DEFAULT_MAX_FRAME, FrameLimits, MAX_BATCH,
 };
 
 const SECOND: Nanos = 1_000_000_000;
@@ -106,6 +106,15 @@ pub struct WireConfig {
     /// `write_timeout` again, and a frame has no time of its own (DX11801,
     /// DX11803).
     pub min_rate: u32,
+    /// The capabilities the server names in its hello, of those this crate
+    /// knows: [`CAPABILITIES`] and [`CAP_PROMISE`](crate::frame::CAP_PROMISE).
+    /// A bit it does not know is not named. A capability is in use where the
+    /// client names it too.
+    ///
+    /// Hidden until `CAP_PROMISE` is among [`CAPABILITIES`]: until then it
+    /// lets a test name it.
+    #[doc(hidden)]
+    pub capabilities: u32,
 }
 
 impl Default for WireConfig {
@@ -129,6 +138,7 @@ impl Default for WireConfig {
             preface_timeout: 5 * SECOND,
             write_timeout: 30 * SECOND,
             min_rate: 1024,
+            capabilities: CAPABILITIES,
         }
     }
 }
@@ -163,6 +173,7 @@ mod tests {
         assert_eq!(config.preface_timeout, 5_000_000_000);
         assert_eq!(config.write_timeout, 30_000_000_000);
         assert_eq!(config.min_rate, 1024);
+        assert_eq!(config.capabilities, CAPABILITIES);
         assert_eq!(config.limits(), FrameLimits::default());
     }
 

@@ -269,6 +269,13 @@ impl std::error::Error for ClientError {}
 pub struct ClientCodec {
     /// The limits of the configuration: what this side takes.
     config_limits: FrameLimits,
+    /// What this side takes from the server: the limits of the
+    /// configuration, and room for the wrapper of a reply where this side
+    /// asks for [`CAP_PROMISE`](frame::CAP_PROMISE).
+    takes: FrameLimits,
+    /// The capabilities the caller asked for, of those this side names
+    /// only when asked: [`CAP_PROMISE`](frame::CAP_PROMISE).
+    asked: u32,
     /// The limits requests are held to: those of the configuration, and
     /// the server's once it has announced them.
     limits: FrameLimits,
@@ -307,11 +314,46 @@ impl ClientCodec {
     /// The client side of a new connection. The preface is already in the
     /// output buffer, ahead of anything else.
     pub fn new(config: ClientConfig) -> ClientCodec {
+        ClientCodec::asking(config, 0)
+    }
+
+    /// The client side of a new connection, as [`new`](Self::new) makes
+    /// it, that also names in its hello those of `capabilities` that a
+    /// client names only when asked: [`CAP_PROMISE`](frame::CAP_PROMISE).
+    /// Other bits are ignored.
+    ///
+    /// Where the server names it too, a message is sent with its promise
+    /// and the incarnation of its "after", and a reply that names a
+    /// position arrives with the incarnation of its partition's log and
+    /// its durable point ([`Outbound::promise`] says which promise it
+    /// reached). A message queued before the server has answered the hello
+    /// goes without them, as one to a server that may not read them. Where
+    /// the server names the capability, such a command takes its
+    /// partition's own promise, which its reply names, and such a read
+    /// reads at the durable point in the current incarnation.
+    pub fn asking(config: ClientConfig, capabilities: u32) -> ClientCodec {
+        let asked = capabilities & frame::CAP_PROMISE;
+        let takes = match asked {
+            0 => config.limits,
+            _ => FrameLimits {
+                max_frame: config
+                    .limits
+                    .max_frame
+                    .saturating_add(frame::PROMISED_EXTRA),
+                max_blob_frame: config
+                    .limits
+                    .max_blob_frame
+                    .saturating_add(frame::PROMISED_EXTRA),
+                ..config.limits
+            },
+        };
         ClientCodec {
             config_limits: config.limits,
+            takes,
+            asked,
             limits: config.limits,
             max_output: config.max_output.max(1),
-            decoder: FrameDecoder::new(Direction::ToClient, config.limits),
+            decoder: FrameDecoder::new(Direction::ToClient, takes),
             out: PREFACE.to_vec(),
             sent: 0,
             fresh: true,
@@ -371,13 +413,20 @@ impl ClientCodec {
         }
     }
 
-    /// The capabilities this side names: it reads `NotLeader`, and takes
-    /// the batches a server gathers if its limits allow them.
+    /// The capabilities this side names: it reads `NotLeader`, takes the
+    /// batches a server gathers if its limits allow them, and names what
+    /// its caller asked for.
     fn own_capabilities(&self) -> u32 {
         let limits = &self.config_limits;
         let batches = limits.max_batch_frame >= frame::CAP_BATCHES_BYTES
             && limits.max_batch.min(frame::MAX_BATCH) >= frame::CAP_BATCHES_ENTRIES;
-        frame::CAP_NOT_LEADER | if batches { frame::CAP_BATCHES } else { 0 }
+        frame::CAP_NOT_LEADER | self.asked | if batches { frame::CAP_BATCHES } else { 0 }
+    }
+
+    /// Whether [`CAP_PROMISE`](frame::CAP_PROMISE) is in use, so that a
+    /// message is sent with its promise and the incarnation of its "after".
+    fn promises(&self) -> bool {
+        self.capabilities & frame::CAP_PROMISE != 0
     }
 
     /// Takes the server's answer to the hello: its own, or `None` for the
@@ -424,7 +473,8 @@ impl ClientCodec {
         if message.credential.is_empty() {
             message.credential = self.credential.clone();
         }
-        frame::put_message(&mut self.out, &message, self.limits.max_frame)
+        let promises = self.promises();
+        frame::put_message_as(&mut self.out, &message, self.limits.max_frame, promises)
             .map_err(ClientError::Request)?;
         self.fresh = false;
         if !named {
@@ -446,7 +496,8 @@ impl ClientCodec {
         if message.credential.is_empty() {
             message.credential = self.credential.clone();
         }
-        frame::put_message(&mut self.out, &message, self.limits.max_frame)
+        let promises = self.promises();
+        frame::put_message_as(&mut self.out, &message, self.limits.max_frame, promises)
             .map_err(ClientError::Request)?;
         self.fresh = false;
         Ok(message.request)
@@ -495,9 +546,16 @@ impl ClientCodec {
                 next = next.wrapping_add(1);
             }
         }
+        let promises = self.promises();
         if self.sends_batches() {
-            frame::put_message_batch(&mut self.out, &self.credential, messages, &self.limits)
-                .map_err(ClientError::Request)?;
+            frame::put_message_batch_as(
+                &mut self.out,
+                &self.credential,
+                messages,
+                &self.limits,
+                promises,
+            )
+            .map_err(ClientError::Request)?;
         } else {
             frame::batch_count("MESSAGE_BATCH", messages.len(), &self.limits)
                 .map_err(ClientError::Request)?;
@@ -511,7 +569,7 @@ impl ClientCodec {
                     message
                 };
                 if let Err(error) =
-                    frame::put_message(&mut self.out, message, self.limits.max_frame)
+                    frame::put_message_as(&mut self.out, message, self.limits.max_frame, promises)
                 {
                     self.out.truncate(start);
                     return Err(ClientError::Request(error));
@@ -581,7 +639,7 @@ impl ClientCodec {
                 "a hello goes first, right after the preface",
             )));
         }
-        let max_frame = self.config_limits.max_outbound().min(u32::MAX as usize) as u32;
+        let max_frame = self.takes.max_outbound().min(u32::MAX as usize) as u32;
         let body = ClientHello {
             version: crate::VERSION,
             capabilities: self.own_capabilities(),
@@ -657,7 +715,7 @@ impl ClientCodec {
             }
             match self.decoder.decode(input) {
                 Ok(Some(frame)) if frame.kind == frame::OUTBOUND_BATCH => {
-                    match OutboundBatch::parse(frame, &self.config_limits) {
+                    match OutboundBatch::parse(frame, &self.takes) {
                         Ok(batch) => {
                             self.pending = Some(batch);
                             break self.next_pending().unwrap_or_else(|| {
