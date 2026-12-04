@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use zero_rs_server::{Check, CheckCtx, Checks, Protocol, Server, Slot, TlsSettings, Verdict};
-use zr_gateway::{CloseReason, ConnEvent, Connection, Read, StreamId, StreamKind};
-use zr_h3::error::{H3_EXCESSIVE_LOAD, H3_NO_ERROR};
+use zr_gateway::{CloseReason, ConnEvent, ConnInfo, Connection, Read, Reply, StreamId, StreamKind};
+use zr_h3::error::{H3_EXCESSIVE_LOAD, H3_NO_ERROR, H3_REQUEST_CANCELLED};
 use zr_h3::{frame, qpack, varint};
+use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
 use zr_transport::rustls::ClientConfig;
@@ -71,6 +72,14 @@ struct H3 {
     raw: HashMap<u64, Vec<u8>>,
     /// The streams the server finished.
     ended: HashSet<u64>,
+    /// Whether the test expects the server to reset streams. Where it does
+    /// not, a reset fails the test.
+    resets_expected: bool,
+    /// The streams the server reset, with the codes it gave.
+    resets: HashMap<u64, u64>,
+    /// The streams whose data is left unread, so that the server is given
+    /// no more room on them than it had.
+    unread: HashSet<u64>,
     buf: Vec<u8>,
 }
 
@@ -105,6 +114,9 @@ impl H3 {
             closed: None,
             raw: HashMap::new(),
             ended: HashSet::new(),
+            resets_expected: false,
+            resets: HashMap::new(),
+            unread: HashSet::new(),
             buf: vec![0; 65_536],
         }
     }
@@ -185,6 +197,7 @@ impl H3 {
         while let Some(event) = conn.poll_event() {
             match event {
                 ConnEvent::Connected => self.connected = true,
+                ConnEvent::Readable { stream } if self.unread.contains(&stream.0) => {}
                 ConnEvent::Readable { stream } => loop {
                     match conn.read(stream, &mut chunk) {
                         Ok(Read::Data(n)) => self
@@ -200,7 +213,12 @@ impl H3 {
                     }
                 },
                 ConnEvent::Reset { stream, code } => {
-                    panic!("the server reset stream {} with {code:#x}", stream.0)
+                    assert!(
+                        self.resets_expected,
+                        "the server reset stream {} with {code:#x}",
+                        stream.0
+                    );
+                    self.resets.insert(stream.0, code);
                 }
                 ConnEvent::Closed { reason } => self.closed = Some(reason),
                 _ => {}
@@ -281,6 +299,25 @@ impl H3 {
     /// Ends the body of a request begun with `start`.
     fn end(&mut self, stream: u64) {
         self.conn().finish(StreamId(stream)).unwrap();
+    }
+
+    /// Opens a request stream and sends a header section of `fields`, then
+    /// `body` in one DATA frame unless it is empty, and ends the stream if
+    /// `end` says so. Returns the stream.
+    fn open_with(&mut self, fields: &[(&[u8], &[u8])], body: &[u8], end: bool) -> u64 {
+        let stream = self.conn().open(StreamKind::Bi).unwrap();
+        let mut section = Vec::new();
+        qpack::encode_field_section(fields.iter().copied(), &mut section);
+        let mut out = Vec::new();
+        frame::encode_frame(frame::HEADERS, &section, &mut out);
+        if !body.is_empty() {
+            frame::encode_frame(frame::DATA, body, &mut out);
+        }
+        self.write_all(stream, &out);
+        if end {
+            self.conn().finish(stream).unwrap();
+        }
+        stream.0
     }
 
     /// Waits for the whole response on `stream`.
@@ -1012,6 +1049,160 @@ fn http3_does_not_give_an_anonymous_request_the_tenant_of_its_server_name() {
     let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
     let response = h3.request("POST", "/c/deposit?key=ivy", "5");
     assert_eq!(response.status, 401, "{response:?}");
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// A deposit of one into `key`'s account, addressed to `authority`, with
+/// the origin given if there is one. Returns the stream.
+fn deposit_from(h3: &mut H3, authority: &str, origin: Option<&str>, key: &str) -> u64 {
+    let path = format!("/c/deposit?key={key}");
+    let mut fields: Vec<(&[u8], &[u8])> = vec![
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", authority.as_bytes()),
+        (b":path", path.as_bytes()),
+    ];
+    if let Some(origin) = origin {
+        fields.push((b"origin", origin.as_bytes()));
+    }
+    h3.open_with(&fields, b"1", true)
+}
+
+#[test]
+fn http3_refuses_a_command_from_another_origin_and_takes_one_from_its_own() {
+    let runtime = runtime(1);
+    let server = h3_server(&runtime);
+    let addr = server.addr(Protocol::Http3).unwrap();
+    let authority = addr.to_string();
+    let mut h3 = H3::connect(addr);
+    let mut status = |origin: Option<&str>| {
+        let stream = deposit_from(&mut h3, &authority, origin, "olga");
+        let response = h3.response(stream);
+        (response.status, response.text().to_string())
+    };
+    assert_eq!(status(Some("https://other.example")).0, 403);
+    assert_eq!(status(Some(&format!("https://{addr}"))), (200, "1".into()));
+    // HTTP/3 is always https: an http page on the same host and port is
+    // another origin.
+    assert_eq!(status(Some(&format!("http://{addr}"))).0, 403);
+    assert_eq!(status(None), (200, "2".into()));
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// Starts a `POST` to `/c/x` that declares 4 KiB of content and sends one
+/// byte of it every half second, until the server has answered or `wait`
+/// has passed. Returns the stream, how many bytes of content were sent,
+/// and how long it went on.
+fn trickle(h3: &mut H3, wait: Duration) -> (u64, usize, Duration) {
+    let started = Instant::now();
+    let stream = h3.open_with(
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", b"/c/x"),
+            (b"content-length", b"4096"),
+        ],
+        b"",
+        false,
+    );
+    let mut sent = 0;
+    let mut next = started + Duration::from_millis(500);
+    while !h3.ended.contains(&stream) && started.elapsed() < wait {
+        assert!(h3.closed.is_none(), "closed: {:?}", h3.closed);
+        h3.step();
+        if Instant::now() >= next && !h3.ended.contains(&stream) {
+            let mut out = Vec::new();
+            frame::encode_frame(frame::DATA, b"x", &mut out);
+            // The server may have stopped reading by now, and said so.
+            if h3.conn().write(StreamId(stream), &out) == Ok(out.len()) {
+                sent += 1;
+            }
+            next += Duration::from_millis(500);
+        }
+    }
+    (stream, sent, started.elapsed())
+}
+
+/// An HTTP/3 server whose requests and output may wait a second at most.
+fn h3_server_waiting_a_second(
+    runtime: &Runtime<Ledger>,
+    change: impl FnOnce(&mut zero_rs_server::ServerConfig),
+) -> Server {
+    Server::builder(runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .configure(|config| {
+            config.h3.request_idle_timeout = 1_000_000_000;
+            change(config);
+        })
+        .binding(Arc::new(Big))
+        .start()
+        .unwrap()
+}
+
+#[test]
+fn an_http3_request_that_comes_a_byte_every_half_second_is_answered_408_within_two_seconds() {
+    let runtime = runtime(1);
+    let server = h3_server_waiting_a_second(&runtime, |_| {});
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    let (stream, sent, took) = trickle(&mut h3, Duration::from_secs(5));
+    let response = h3.response(stream);
+    assert_eq!(response.status, 408, "{response:?}");
+    assert!(
+        took < Duration::from_secs(2),
+        "answered after {took:?}, {sent} bytes sent"
+    );
+    // The connection goes on.
+    assert_eq!(h3.request("GET", "/healthz", "").status, 200);
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// The size of the response of [`Big`]: four times what a client's stream
+/// window lets the server send ahead of the client's reading.
+const BIG: usize = 4 * 256 * 1024;
+
+/// A binding that answers `/big` with [`BIG`] bytes.
+struct Big;
+
+impl HttpBinding for Big {
+    fn matches(&self, head: &HttpRequest) -> bool {
+        head.path_str() == "/big"
+    }
+
+    fn start(&self, _: HttpRequest, _: &ConnInfo) -> Step {
+        Step::Respond(HttpResponse::new(200).body(vec![b'x'; BIG]))
+    }
+
+    fn resume(&self, _: State, _: Reply) -> Step {
+        Step::Respond(HttpResponse::new(500))
+    }
+}
+
+#[test]
+fn http3_output_that_a_client_gives_no_room_is_given_up_within_two_seconds() {
+    assert_eq!(QuicConfig::default().stream_receive_window, 256 * 1024);
+    let runtime = runtime(1);
+    let server = h3_server_waiting_a_second(&runtime, |_| {});
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    h3.resets_expected = true;
+    let started = Instant::now();
+    let stream = h3.send("GET", "/big", b"");
+    h3.unread.insert(stream);
+    h3.until("the reset", |h3| h3.resets.contains_key(&stream));
+    let took = started.elapsed();
+    assert_eq!(h3.resets[&stream], H3_REQUEST_CANCELLED);
+    // Not given up for want of room in the budget, which would be at
+    // once, but for running out of time.
+    assert!(took >= Duration::from_millis(500), "reset after {took:?}");
+    assert!(took < Duration::from_secs(2), "reset after {took:?}");
+    assert_eq!(h3.request("GET", "/healthz", "").status, 200);
     h3.close();
     server.shutdown();
     runtime.shutdown();
