@@ -1331,6 +1331,39 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_damaged_in_any_bit_never_lets_a_start_report_the_batch_it_marked() {
+        for bit in 0..SECTOR as u64 * 8 {
+            let disk = formatted(1000 + bit);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 2, b"marked");
+            // A truncation marks the file of batch 2 and syncs the mark, and
+            // the removal of its name fails: the store stops, and the marked
+            // file stays. Then one bit of the mark rots.
+            disk.fail_next_removes_in(LOG, 1);
+            assert_eq!(store.run(DiskOp::Truncate { after: 1 }), DiskDone::Failed);
+            drop(store);
+            disk.fail_next_removes_in(LOG, 0);
+            assert!(disk.corrupt(LOG, &batch_file(2), bit / 8, 1 << (bit % 8)));
+            // No start finds the batch whole, or a header that says what it
+            // was: a mark damaged is a damaged record over a frame without a
+            // header.
+            for _ in 0..2 {
+                disk.crash();
+                let (store, found, _) = boot(&disk);
+                assert!(
+                    found
+                        .batches
+                        .iter()
+                        .all(|b| b.first != 2 || (!b.intact && b.header.is_none())),
+                    "bit {bit}: a start found {:?}",
+                    found.batches
+                );
+                drop(store);
+            }
+        }
+    }
+
+    #[test]
     fn what_a_store_ran_whole_survives_a_crash_and_reads_back() {
         let disk = formatted(1);
         assert!(BatchStore::formatted(&*disk.dir(META)).unwrap());
