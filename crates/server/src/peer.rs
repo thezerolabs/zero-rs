@@ -636,3 +636,62 @@ impl Write for TlsStream {
         self.tcp.flush()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A socket that gives the bytes of a record one at a time, each in
+    /// time for the next read, and then times out, and counts the reads that
+    /// gave a byte. What is written to it is taken and dropped.
+    struct Trickle {
+        bytes: Vec<u8>,
+        reads: usize,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.bytes.is_empty() || buf.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            buf[0] = self.bytes.remove(0);
+            self.reads += 1;
+            Ok(1)
+        }
+    }
+
+    impl Write for Trickle {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_read_over_tls_that_makes_no_bytes_whole_reads_the_socket_once_and_says_it_would_block() {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let name = ServerName::try_from("peer").unwrap();
+        let client = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let mut tls = rustls::Connection::Client(client);
+        // The head of a handshake record of 1000 bytes, then 59 of them: a
+        // record that comes a byte at a time and is not whole when they end.
+        let mut bytes = vec![0x16, 0x03, 0x03, 0x03, 0xe8];
+        bytes.resize(64, 0);
+        let mut io = Trickle { bytes, reads: 0 };
+        let mut buf = [0u8; 4];
+        let read = read_through(&mut tls, &mut io, &mut buf);
+        // One read of the socket, and back to the caller, which looks at its
+        // deadline before it reads again; not a read for each byte until the
+        // socket has no more.
+        assert_eq!(read.map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock));
+        assert_eq!(io.reads, 1, "the socket is read once");
+    }
+}
