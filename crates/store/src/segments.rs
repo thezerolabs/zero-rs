@@ -3952,6 +3952,78 @@ mod tests {
     }
 
     #[test]
+    fn an_open_mark_at_or_below_a_trusted_base_with_a_loose_unit_after_it_starts_the_same_at_every_stop()
+     {
+        let twelve = shape(12);
+        // The layout of the test before, on a replica that released through
+        // 3, the first position the open mark names: the superblock says
+        // so, and the store has not yet removed anything.
+        let layout = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 3, b"released");
+            assert_eq!(place(&store, 3), (1, 8, 1));
+            let base = check_batch(&frames[2]).unwrap();
+            assert_eq!(
+                store.run(DiskOp::Superblock(released(&base))),
+                DiskDone::Done
+            );
+            drop(store);
+            let mut marks = Vec::new();
+            for at in [10, 11] {
+                mark(twelve, 1, at, at + 1, 3, 0, true).encode(twelve.layout, &mut marks);
+            }
+            let mut file = disk.dir(LOG).open(&segment_file(1)).unwrap();
+            file.write_at(10 * UNIT, &marks).unwrap();
+            file.sync().unwrap();
+            drop(file);
+            assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
+            for unit in (1..=9).chain([11]) {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            (disk, base)
+        };
+        // Nothing lies above the base, and the log goes on after it.
+        let goes_on = |disk: &SimDisk, base: &BatchHeader, why: &str| {
+            let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), twelve);
+            let (mut store, found, _) =
+                started.unwrap_or_else(|e| panic!("{why}: the start was refused: {e}"));
+            assert_eq!(firsts(&found), Vec::<u64>::new(), "{why}");
+            assert!(!store.open, "{why}");
+            let (next, _) = frame(4, base.hash(), b"next");
+            let op = DiskOp::Append {
+                first: 4,
+                frame: next.clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done, "{why}");
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot_n(disk, 12);
+            assert_eq!(report(&found), want(&[next]), "{why}");
+        };
+        let (disk, base) = layout(49);
+        goes_on(&disk, &base, "a start");
+        // A write of that start fails, then the machine stops.
+        let (disk, base) = layout(50);
+        disk.fail_next_writes_in(LOG, 1);
+        drop(SegmentStore::boot(disk.dir(LOG), disk.dir(META), twelve));
+        disk.fail_next_writes_in(LOG, 0);
+        disk.crash();
+        goes_on(&disk, &base, "after a failed write");
+        // The machine stops right after each step the start issues.
+        for stop in 1.. {
+            let (disk, base) = layout(52);
+            let first = SegmentStore::start(disk.dir(LOG), disk.dir(META), twelve, Some(stop));
+            let first = first.unwrap_or_else(|e| panic!("stop {stop}: the start was refused: {e}"));
+            if first.is_some() {
+                break;
+            }
+            disk.crash();
+            goes_on(&disk, &base, &format!("stop {stop}"));
+        }
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
