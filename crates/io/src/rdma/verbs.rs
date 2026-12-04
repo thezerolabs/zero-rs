@@ -146,8 +146,9 @@ impl fmt::Display for Kept {
 }
 
 /// Memory for registration: one anonymous mapping, or, for the stand-in and
-/// for Miri, one allocation of the heap. It is freed when dropped, so a
-/// region that holds it keeps it for as long as the device may reach it.
+/// for Miri, one allocation of the heap, zeroed either way. It is freed when
+/// dropped, so a region that holds it keeps it for as long as the device may
+/// reach it.
 pub struct Memory {
     base: NonNull<u8>,
     len: usize,
@@ -370,7 +371,6 @@ impl<'m> RecvRequest<'m> {
     }
 
     /// A receive with no scatter entry: it takes no bytes.
-    #[expect(dead_code, reason = "posted by the drain, which comes next")]
     pub(crate) fn marker(wr_id: u64) -> RecvRequest<'static> {
         RecvRequest {
             wr_id,
@@ -458,7 +458,6 @@ impl<'m> SendRequest<'m> {
     }
 
     /// A signalled SEND of no bytes: the drain's marker.
-    #[expect(dead_code, reason = "posted by the drain, which comes next")]
     pub(crate) fn marker(wr_id: u64) -> SendRequest<'static> {
         SendRequest {
             wr_id,
@@ -816,8 +815,10 @@ pub trait Verbs: sealed::Sealed {
     type Channel;
     /// A completion queue.
     type Cq;
-    /// A reliable-connected queue pair.
-    type Qp;
+    /// A reliable-connected queue pair. One that cannot be destroyed is
+    /// held for the life of the process, so it is `Send` and borrows
+    /// nothing.
+    type Qp: Send + 'static;
 
     /// The names of the devices, without opening any.
     fn device_names(&self) -> Result<Vec<String>, Refused>;

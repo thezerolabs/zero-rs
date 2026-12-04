@@ -9,8 +9,9 @@
 //!   behind it ([`verbs::LibVerbs`]), with the checks of what the library
 //!   returns.
 //! - [`buffers`]: registered buffers and their postings, the one value that
-//!   owns every verbs object of the node ([`buffers::Owner`]), and the
-//!   loopback self-test ([`buffers::self_test`]).
+//!   owns every verbs object of the node ([`buffers::Owner`]), the drain of a
+//!   pair before its destroy, and the loopback self-test
+//!   ([`buffers::self_test`]).
 //! - [`net`]: what is read of the system around a device: whether it is a
 //!   software device, and the GID of a network interface's address.
 //!
@@ -107,6 +108,7 @@
 //! 64. `Filled::bytes`: the bytes of a receive buffer, lent on its
 //!     completion.
 //! 65. `Writing::bytes_mut`: the bytes of a free send buffer, to write.
+//! 66. `Owner::free_receive`: the bytes of a free receive buffer, to read.
 //!
 //! `unsafe` implementations:
 //! - the trait `Resolve` has one implementation outside tests, `Opened`,
