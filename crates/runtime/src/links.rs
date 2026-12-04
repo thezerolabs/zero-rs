@@ -122,6 +122,16 @@ pub trait PeerLinks: Send + Sync + 'static {
     /// Starts carrying messages, and hands what arrives to `inbound`.
     fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()>;
 
+    /// Gives the links the cluster of the group they carry, before
+    /// [`start`](Self::start): the cluster their hello says. Returns, as
+    /// the error, the cluster the links' own settings name instead, if they
+    /// name another; the runtime then does not start. Links that say no
+    /// hello, as in tests, need no cluster, as this default says.
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+        let _ = cluster_id;
+        Ok(())
+    }
+
     /// Queues one message for replica `to`, encoded at `version` of the
     /// peer protocol, the version [`versions`](Self::versions) gave for
     /// that replica. It never blocks. Returns false if the message was
@@ -273,10 +283,13 @@ pub struct LinkConfig {
     /// version before theirs too. Versions this build cannot encode are
     /// refused by [`TcpLinks::new`], with an error that names both.
     pub versions: Versions,
-    /// The cluster this node is of, as its group's
-    /// [`GroupConfig::cluster_id`](crate::GroupConfig::cluster_id) says,
-    /// which its hello says: a link to a node of another cluster is refused
-    /// at both ends. 0 by default.
+    /// The cluster this node is of, which its hello says: a link to a node
+    /// of another cluster is refused at both ends. 0 by default, which
+    /// leaves it to the group: a runtime gives its links its group's
+    /// [`GroupConfig::cluster_id`](crate::GroupConfig::cluster_id) before
+    /// they start ([`PeerLinks::cluster`]). A cluster other than 0 must be
+    /// the group's, or the runtime does not start; links used without a
+    /// runtime say the cluster given here.
     pub cluster_id: u64,
 }
 
@@ -1057,6 +1070,9 @@ pub struct TcpLinks {
     me: u16,
     peers: Vec<SocketAddr>,
     cfg: LinkConfig,
+    /// The cluster the hello says: the settings' own, or the group's that
+    /// [`PeerLinks::cluster`] gave in place of a 0.
+    cluster: AtomicU64,
     admission: Arc<Admission>,
     local: SocketAddr,
     listener: Mutex<Option<TcpListener>>,
@@ -1125,6 +1141,7 @@ impl TcpLinks {
             me,
             peers,
             cfg,
+            cluster: AtomicU64::new(cfg.cluster_id),
             admission,
             local,
             listener: Mutex::new(Some(listener)),
@@ -1206,7 +1223,10 @@ impl PeerLinks for TcpLinks {
         let node = Node {
             me,
             replicas: self.peers.len(),
-            cfg: self.cfg,
+            cfg: LinkConfig {
+                cluster_id: self.cluster.load(Ordering::Relaxed),
+                ..self.cfg
+            },
             admission: self.admission.clone(),
             security: self.security.clone(),
         };
@@ -1226,6 +1246,17 @@ impl PeerLinks for TcpLinks {
             })?);
         }
         Ok(())
+    }
+
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+        match self.cfg.cluster_id {
+            0 => {
+                self.cluster.store(cluster_id, Ordering::Relaxed);
+                Ok(())
+            }
+            ours if ours == cluster_id => Ok(()),
+            ours => Err(ours),
+        }
     }
 
     fn send(&self, to: u16, version: u16, message: Bytes) -> bool {

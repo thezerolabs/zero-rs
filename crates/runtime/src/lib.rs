@@ -91,12 +91,9 @@
 //!     "10.0.0.3:7071".parse()?,
 //! ];
 //! let me = 0; // 1 and 2 on the other machines.
-//! // The hello each connection opens with says the group's identity.
-//! let cfg = LinkConfig {
-//!     cluster_id: 7,
-//!     ..LinkConfig::default()
-//! };
-//! let links = TcpLinks::bind(me, peers, cfg)?;
+//! // The hello each connection opens with says the group's identity, which
+//! // the runtime gives the links as it starts.
+//! let links = TcpLinks::bind(me, peers, LinkConfig::default())?;
 //! let mut group = GroupConfig::new(7, me, 3);
 //! // On the first start of a new group only, and then on every node.
 //! group.new_group = true;
@@ -110,8 +107,9 @@
 //! ```
 //!
 //! Every node must have the same number of partitions and the same group
-//! identity, 7 here, in its links as in its group. A node restarted later is started the same way but
-//! without `new_group`, and catches up from the others. A node whose disk
+//! identity, 7 here; links whose settings name another are refused at
+//! start. A node restarted later is started the same way but without
+//! `new_group`, and catches up from the others. A node whose disk
 //! was lost is too: it learns the group's state from the others, and must
 //! never start a group afresh (D354). A group of one, for trying things
 //! out, is started with a list of one address and `GroupConfig::new(7, 0,

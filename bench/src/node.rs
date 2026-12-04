@@ -254,6 +254,8 @@ impl NodeLinks {
             )
         };
         // The hello each connection opens with says the group's cluster.
+        // The runtime gives it the links as it starts; naming it here too
+        // is allowed, as it is the group's.
         let cfg = LinkConfig {
             cluster_id: options.cluster_id,
             ..LinkConfig::default()

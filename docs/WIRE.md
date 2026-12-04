@@ -640,6 +640,9 @@ u16  highest version of the peer protocol the node speaks
 ...  fields to the end of the frame: u8 id, u8 length, that many bytes
 ```
 
+The cluster id is the group's: a node's links take it from the group they
+carry, and a node whose links are set to name another does not start.
+
 The bytes from the cluster id to the highest version are the fixed part,
 which no later version of the kind changes: a later version only adds
 fields, and a reader reads the fixed part whatever the version of the kind.

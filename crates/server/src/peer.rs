@@ -316,6 +316,10 @@ impl PeerLinks for TlsLinks {
         self.links.start(inbound)
     }
 
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+        self.links.cluster(cluster_id)
+    }
+
     fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         self.links.send(to, version, message)
     }
