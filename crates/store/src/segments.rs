@@ -3780,6 +3780,57 @@ mod tests {
     }
 
     #[test]
+    fn a_run_of_frames_whose_headers_are_lost_across_a_trusted_base_is_kept_from_the_position_after_the_base()
+     {
+        let disk = formatted(44);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 5, b"run");
+        assert_eq!(place(&store, 2), (1, 5, 1));
+        assert_eq!(place(&store, 4), (1, 11, 1));
+        assert_eq!(place(&store, 5), (2, 2, 1));
+        drop(store);
+        // The frames of 2, 3 and 4 and the marks among them. The mark that
+        // ends the first segment says the run ends at 4.
+        for unit in 5..=12 {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, _) = boot(&disk);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, false, false), (5, true, true)]
+        );
+        // The replica releases through 2, inside the run: the superblock
+        // first, then the log.
+        release(&mut store, &frames, 2);
+        let fifth = check_batch(&frames[4]).unwrap().hash();
+        assert_eq!(
+            held(&store),
+            vec![(3, 0), (5, fifth)],
+            "the release dropped the positions after it that the run holds"
+        );
+        drop(store);
+        disk.crash();
+        let (mut store, found, _) = boot(&disk);
+        assert_eq!(
+            found_as(&found),
+            vec![(3, false, false), (5, true, true)],
+            "the start dropped the positions after its base that the run holds"
+        );
+        for k in [2, 3] {
+            let op = DiskOp::Replace {
+                first: k as u64 + 1,
+                frame: frames[k].clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+        }
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert_eq!(report(&found), want(&frames[2..]));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
