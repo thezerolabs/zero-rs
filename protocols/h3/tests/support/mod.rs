@@ -723,6 +723,7 @@ impl Harness {
         let out = Outbound {
             request: 1,
             reply: Reply::Signalled,
+            promised: None,
         };
         match &mut self.pool {
             Some(pool) => {

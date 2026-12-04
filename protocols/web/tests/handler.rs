@@ -402,6 +402,8 @@ fn every_refusal_that_arrives_as_a_reply_has_its_response() {
             retry_after_ms: 2500,
             detail: "say \"why\"\n".to_string(),
             leader: None,
+            incarnation: None,
+            boundary: None,
         };
         let response = only_response(f.reply(1, Reply::Refused(refusal)), 1);
         assert_eq!(response.status, status, "{code:?}");

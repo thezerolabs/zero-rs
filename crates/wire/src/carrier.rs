@@ -968,6 +968,7 @@ impl WireCarrier {
         self.queue(&Outbound {
             request,
             reply: Reply::Refused(refusal),
+            promised: None,
         });
     }
 
@@ -1004,6 +1005,7 @@ impl WireCarrier {
             let refused = Outbound {
                 request: outbound.request,
                 reply: Reply::Refused(refusal),
+                promised: None,
             };
             // This always fits: a frame limit is never below what a refusal
             // of this size needs.
@@ -1102,7 +1104,9 @@ impl WireCarrier {
             | Reply::Answer { .. }
             | Reply::Signalled
             | Reply::BlobStored { .. }
-            | Reply::Blob { .. } => self.release(),
+            | Reply::Blob { .. }
+            | Reply::Durable { .. }
+            | Reply::Boundaries { .. } => self.release(),
         }
     }
 
@@ -1434,6 +1438,7 @@ mod tests {
                 },
                 body: Bytes::from(vec![b'a'; len]),
             },
+            promised: None,
         }
     }
 

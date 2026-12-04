@@ -28,10 +28,16 @@
 //!   8 lagged       var+bytes topic, u32 partition, u64 position
 //!   9 refused      u8 code, u32 retry-after ms, var+bytes detail, then
 //!                  for code 13 (not leader) a var leader hint: 0 for none,
-//!                  n + 1 for replica n; after a code this version does not
-//!                  know, whatever that code defines, which is skipped
+//!                  n + 1 for replica n; for code 14 (position lost) a var
+//!                  incarnation and a u64 boundary; for code 15 (not caught
+//!                  up) a var incarnation; after a code this version does
+//!                  not know, whatever that code defines, which is skipped
 //!   10 blob stored 32 bytes hash, u64 length
 //!   11 blob        32 bytes hash, u64 length, var+bytes body
+//!   14 promised    var incarnation, var durable_through, u8 inner tag, then
+//!                  the inner tag's fields, without a request id
+//!   15 durable     var incarnation, u32 partition, u64 position
+//!   16 boundaries  var count, then for each: var incarnation, u64 boundary
 //! ```
 //!
 //! Integers are little-endian; `var` is an unsigned LEB128 integer. The
@@ -49,15 +55,38 @@
 //! 7 may be skipped: the fields they bring come after the payload, and a
 //! decoder that does not know them skips everything there. Bytes after the
 //! payload are allowed only when one of those bits is set.
+//!
+//! # Promises
+//!
+//! Where both sides read promises (the native protocol's `CAP_PROMISE`),
+//! a message's flag bit 4 asks for the memory point ([`Promise::Replicated`])
+//! and its bit 5 brings the incarnation of "after", a `var` of at most 32
+//! bits after the payload; the kinds 6 and 7 may be sent; and every reply
+//! that names a position (tags 1, 3, 5, 7 and 8) comes wrapped in tag 14,
+//! with the incarnation and the durable point it was sent with.
+//! [`decode_message_promised`], [`refusable_request_promised`],
+//! [`encode_message_promised`] and [`encode_promised`] read and write those
+//! forms. [`decode_message`] reads neither bit, as a version that does not
+//! know them, and refuses the kinds 6 and 7 as kinds it does not know, so a
+//! message it reads is always [`Promise::Durable`]; [`encode_message`]
+//! never sets them, and [`encode_outbound`] never wraps. [`decode_outbound`]
+//! reads every form: a client is sent the wrapped one only if it asked.
 
 use bytes::Bytes;
 use zr_core::record::{get_var, put_var};
-use zr_core::{BlobRef, CodecError, IdemKey, Lsn, Position, Refusal, RefusalCode};
+use zr_core::{BlobRef, CodecError, IdemKey, Lsn, Position, Promise, Refusal, RefusalCode};
 
-use crate::message::{Kind, Message, Outbound, Reply};
+use crate::message::{Kind, Message, Outbound, Promised, Reply};
 
 const HAS_IDEM: u8 = 1;
 const HAS_AFTER: u8 = 2;
+
+/// Flag bit 4, where promises are read: the memory point.
+const MEMORY_POINT: u8 = 0x10;
+
+/// Flag bit 5, where promises are read: the incarnation of "after" follows
+/// the payload.
+const HAS_INCARNATION: u8 = 0x20;
 
 /// The flag bits that must be understood.
 const CRITICAL_FLAGS: u8 = 0x0f;
@@ -65,8 +94,30 @@ const CRITICAL_FLAGS: u8 = 0x0f;
 /// The flag bits that may be skipped, with what they bring.
 const SKIPPABLE_FLAGS: u8 = 0xf0;
 
-/// The highest outbound tag this version reads.
-const LAST_TAG: u8 = 11;
+/// The tag of a reply wrapped with where the partition stood.
+const PROMISED: u8 = 14;
+
+/// The tag of the answer to a wait durable.
+const DURABLE: u8 = 15;
+
+/// The tag of the answer to a boundaries request.
+const BOUNDARIES: u8 = 16;
+
+/// Whether this version reads an outbound of tag `tag`.
+fn known_tag(tag: u8) -> bool {
+    matches!(tag, 1..=11 | PROMISED..=BOUNDARIES)
+}
+
+/// Whether a reply of tag `tag` names a position, so that it comes wrapped
+/// where promises are read.
+fn names_position(tag: u8) -> bool {
+    matches!(tag, 1 | 3 | 5 | 7 | 8)
+}
+
+/// Whether a kind is sent only where promises are read.
+fn needs_promises(kind: Kind) -> bool {
+    matches!(kind, Kind::WaitDurable | Kind::Boundaries)
+}
 
 /// How many bytes `n` takes as an unsigned LEB128 integer.
 fn var_len(n: usize) -> usize {
@@ -76,16 +127,17 @@ fn var_len(n: usize) -> usize {
 
 /// The length of the longest encoding of a message whose name, key,
 /// credential and payload are no longer than these: its kind and flags,
-/// the longest request id, an idempotency key and an "after" position, and
-/// each of the four with its length. It is what a frame that carries any
-/// message within such limits must hold.
+/// the longest request id, an idempotency key, an "after" position and its
+/// incarnation, and each of the four with its length. It is what a frame
+/// that carries any message within such limits must hold.
 pub fn max_message_len(name: usize, key: usize, credential: usize, payload: usize) -> usize {
     let fields = [name, key, credential, payload]
         .into_iter()
         .map(|n| var_len(n).saturating_add(n))
         .fold(0usize, usize::saturating_add);
-    // Kind and flags, a request id of ten bytes, a key, a position.
-    (2 + 10 + 16 + 12usize).saturating_add(fields)
+    // Kind and flags, a request id of ten bytes, a key, a position, and an
+    // incarnation of five.
+    (2 + 10 + 16 + 12 + 5usize).saturating_add(fields)
 }
 
 /// The request id of a message that is not decoded because its kind, or a
@@ -94,12 +146,28 @@ pub fn max_message_len(name: usize, key: usize, credential: usize, payload: usiz
 /// connection. `None` if the message is of a kind and flags this version
 /// knows, whatever else is wrong with it, or if its request id cannot be
 /// read.
+///
+/// The kinds 6 and 7 are of those kinds here: they are read only where
+/// promises are read ([`refusable_request_promised`]).
 pub fn refusable_request(src: &[u8]) -> Option<u64> {
+    refusable(src, false)
+}
+
+/// The request id of a message that [`decode_message_promised`] does not
+/// decode because its kind, or a flag bit of the class that must be
+/// understood, is one this version does not know, as [`refusable_request`]
+/// gives it for [`decode_message`].
+pub fn refusable_request_promised(src: &[u8]) -> Option<u64> {
+    refusable(src, true)
+}
+
+fn refusable(src: &[u8], promised: bool) -> Option<u64> {
     let [kind, flags, rest @ ..] = src else {
         return None;
     };
     let known_flags = flags & CRITICAL_FLAGS & !(HAS_IDEM | HAS_AFTER) == 0;
-    if Kind::from_u8(*kind).is_some() && known_flags {
+    let known_kind = Kind::from_u8(*kind).is_some_and(|kind| promised || !needs_promises(kind));
+    if known_kind && known_flags {
         return None;
     }
     get_var(rest).map(|(request, _)| request)
@@ -107,14 +175,23 @@ pub fn refusable_request(src: &[u8]) -> Option<u64> {
 
 /// The tag and the request id of an outbound whose tag this version does
 /// not know, or `None` if it knows the tag or cannot read the request id.
+/// A reply wrapped in tag 14 around a tag this version does not know is one
+/// of that tag.
 pub fn unknown_outbound(src: &[u8]) -> Option<(u8, u64)> {
     let [tag, rest @ ..] = src else {
         return None;
     };
-    if (1..=LAST_TAG).contains(tag) {
-        return None;
-    }
-    get_var(rest).map(|(request, _)| (*tag, request))
+    let (request, used) = get_var(rest)?;
+    let tag = if *tag == PROMISED {
+        let rest = &rest[used..];
+        let (_, incarnation) = get_var(rest)?;
+        let rest = &rest[incarnation..];
+        let (_, durable_through) = get_var(rest)?;
+        *rest.get(durable_through)?
+    } else {
+        *tag
+    };
+    (!known_tag(tag)).then_some((tag, request))
 }
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
@@ -127,14 +204,33 @@ fn put_position(out: &mut Vec<u8>, p: Position) {
     out.extend_from_slice(&p.lsn.0.to_le_bytes());
 }
 
-/// Appends the encoding of a message to `out`.
+/// Appends the encoding of a message to `out`, as a peer that does not read
+/// promises takes it: without its promise or the incarnation of "after".
 pub fn encode_message(m: &Message, out: &mut Vec<u8>) {
+    put_message(m, false, out);
+}
+
+/// Appends the encoding of a message to `out` where promises are read: flag
+/// bit 4 if it asks for [`Promise::Replicated`], and flag bit 5 with the
+/// incarnation of "after" if it has one.
+pub fn encode_message_promised(m: &Message, out: &mut Vec<u8>) {
+    put_message(m, true, out);
+}
+
+fn put_message(m: &Message, promised: bool, out: &mut Vec<u8>) {
     let mut flags = 0u8;
     if m.idem.is_some() {
         flags |= HAS_IDEM;
     }
     if m.after.is_some() {
         flags |= HAS_AFTER;
+    }
+    let incarnation = m.after_incarnation.filter(|_| promised);
+    if promised && m.promise == Some(Promise::Replicated) {
+        flags |= MEMORY_POINT;
+    }
+    if incarnation.is_some() {
+        flags |= HAS_INCARNATION;
     }
     out.push(m.kind as u8);
     out.push(flags);
@@ -149,6 +245,9 @@ pub fn encode_message(m: &Message, out: &mut Vec<u8>) {
     put_bytes(out, &m.key);
     put_bytes(out, &m.credential);
     put_bytes(out, &m.payload);
+    if let Some(incarnation) = incarnation {
+        put_var(out, u64::from(incarnation));
+    }
 }
 
 /// What a client that reads only the refusal codes of zero-rs 0.2 is sent
@@ -161,18 +260,18 @@ pub fn encode_message(m: &Message, out: &mut Vec<u8>) {
 /// read (D360). Every other outbound is sent as it is: `None`.
 pub fn for_older_client(outbound: &Outbound) -> Option<Outbound> {
     match &outbound.reply {
-        Reply::Refused(refusal) if refusal.code == RefusalCode::NotLeader => Some(Outbound {
-            request: outbound.request,
-            reply: Reply::Refused(Refusal::new(RefusalCode::Stopped, refusal.to_string())),
-        }),
+        Reply::Refused(refusal) if refusal.code == RefusalCode::NotLeader => Some(Outbound::new(
+            outbound.request,
+            Reply::Refused(Refusal::new(RefusalCode::Stopped, refusal.to_string())),
+        )),
         _ => None,
     }
 }
 
-/// Appends the encoding of an outbound to `out`.
-pub fn encode_outbound(o: &Outbound, out: &mut Vec<u8>) {
-    let tag = match &o.reply {
-        Reply::Accepted { .. } => 1u8,
+/// The tag of a reply.
+fn tag_of(reply: &Reply) -> u8 {
+    match reply {
+        Reply::Accepted { .. } => 1,
         Reply::Rejected { .. } => 2,
         Reply::Answer { .. } => 3,
         Reply::Signalled => 4,
@@ -183,10 +282,43 @@ pub fn encode_outbound(o: &Outbound, out: &mut Vec<u8>) {
         Reply::Refused(_) => 9,
         Reply::BlobStored { .. } => 10,
         Reply::Blob { .. } => 11,
-    };
-    out.push(tag);
+        Reply::Durable { .. } => DURABLE,
+        Reply::Boundaries { .. } => BOUNDARIES,
+    }
+}
+
+/// Appends the encoding of an outbound to `out`, as a peer that does not
+/// read promises takes it: never wrapped. `promised` is not written.
+pub fn encode_outbound(o: &Outbound, out: &mut Vec<u8>) {
+    out.push(tag_of(&o.reply));
     put_var(out, o.request);
-    match &o.reply {
+    put_reply(&o.reply, out);
+}
+
+/// Appends the encoding of an outbound to `out` where promises are read: a
+/// reply that names a position is wrapped in tag 14 with `promised`, or, if
+/// that is `None`, with incarnation 0 and the reply's own position as the
+/// durable point. Any other reply is written as [`encode_outbound`] writes
+/// it.
+pub fn encode_promised(o: &Outbound, out: &mut Vec<u8>) {
+    let Some(position) = o.reply.position() else {
+        return encode_outbound(o, out);
+    };
+    let promised = o.promised.unwrap_or(Promised {
+        incarnation: 0,
+        durable_through: position.lsn,
+    });
+    out.push(PROMISED);
+    put_var(out, o.request);
+    put_var(out, u64::from(promised.incarnation));
+    put_var(out, promised.durable_through.0);
+    out.push(tag_of(&o.reply));
+    put_reply(&o.reply, out);
+}
+
+/// Appends the fields of a reply that follow its request id.
+fn put_reply(reply: &Reply, out: &mut Vec<u8>) {
+    match reply {
         Reply::Accepted { position, body } | Reply::Answer { position, body } => {
             put_position(out, *position);
             put_bytes(out, body);
@@ -211,10 +343,16 @@ pub fn encode_outbound(o: &Outbound, out: &mut Vec<u8>) {
             out.push(r.code as u8);
             out.extend_from_slice(&r.retry_after_ms.to_le_bytes());
             put_bytes(out, r.detail.as_bytes());
-            // Only the code that came after zero-rs 0.2 has a field more, so
-            // the other codes keep the bytes they had (D302).
-            if r.code == RefusalCode::NotLeader {
-                put_var(out, r.leader.map_or(0, |n| u64::from(n) + 1));
+            // Only the codes that came after zero-rs 0.2 have fields more,
+            // so the other codes keep the bytes they had (D302).
+            match r.code {
+                RefusalCode::NotLeader => put_var(out, r.leader.map_or(0, |n| u64::from(n) + 1)),
+                RefusalCode::PositionLost => {
+                    put_var(out, u64::from(r.incarnation.unwrap_or(0)));
+                    out.extend_from_slice(&r.boundary.unwrap_or(Lsn::ZERO).0.to_le_bytes());
+                }
+                RefusalCode::NotCaughtUp => put_var(out, u64::from(r.incarnation.unwrap_or(0))),
+                _ => {}
             }
         }
         Reply::BlobStored { blob } => {
@@ -225,6 +363,20 @@ pub fn encode_outbound(o: &Outbound, out: &mut Vec<u8>) {
             out.extend_from_slice(&blob.hash);
             out.extend_from_slice(&blob.len.to_le_bytes());
             put_bytes(out, body);
+        }
+        Reply::Durable {
+            incarnation,
+            position,
+        } => {
+            put_var(out, u64::from(*incarnation));
+            put_position(out, *position);
+        }
+        Reply::Boundaries { boundaries } => {
+            put_var(out, boundaries.len() as u64);
+            for (incarnation, boundary) in boundaries {
+                put_var(out, u64::from(*incarnation));
+                out.extend_from_slice(&boundary.0.to_le_bytes());
+            }
         }
     }
 }
@@ -272,6 +424,15 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
+    /// An incarnation: a `var` of at most 32 bits.
+    fn incarnation(&mut self) -> Result<u32, CodecError> {
+        u32::try_from(self.var()?).map_err(|_| CodecError::new("incarnation over 32 bits"))
+    }
+
+    fn left(&self) -> usize {
+        self.src.len() - self.at
+    }
+
     fn bytes(&mut self) -> Result<Bytes, CodecError> {
         let len = usize::try_from(self.var()?).map_err(|_| Self::short())?;
         let end = self.at.checked_add(len).ok_or_else(Self::short)?;
@@ -304,10 +465,55 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decodes a message. The fields of the result share `src`'s memory.
+/// Decodes a message, as a peer that does not read promises reads it. The
+/// fields of the result share `src`'s memory.
+///
+/// Flag bits 4 and 5 are not read: they are skipped, with what they bring,
+/// as flags of a later version are, and the message's promise is
+/// [`Promise::Durable`]. The kinds 6 and 7 are kinds this version does not
+/// know here.
 pub fn decode_message(src: &Bytes) -> Result<Message, CodecError> {
+    decode(src, false)
+}
+
+/// Decodes a message where promises are read. The fields of the result
+/// share `src`'s memory.
+///
+/// Flag bit 4 gives the promise [`Promise::Replicated`], and without it the
+/// promise is `None`: the client could have asked and did not. Flag bit 5
+/// gives the incarnation of "after". The kinds 6 and 7 are read. Whether
+/// their fields are the ones each needs is for the receiver to check.
+pub fn decode_message_promised(src: &Bytes) -> Result<Message, CodecError> {
+    decode(src, true)
+}
+
+/// Whether a message read by [`decode_message_promised`] has what its kind
+/// needs: an incarnation of "after" only with an "after"; for a wait
+/// durable, both; for a boundaries request, an "after" at position 0, which
+/// names the partition. The error says what is missing. A receiver refuses
+/// such a message alone, as a bad message.
+pub fn check_promised(m: &Message) -> Result<(), CodecError> {
+    if m.after_incarnation.is_some() && m.after.is_none() {
+        return Err(CodecError::new(
+            "an incarnation of \"after\" with no \"after\"",
+        ));
+    }
+    match m.kind {
+        Kind::WaitDurable if m.after.is_none() || m.after_incarnation.is_none() => Err(
+            CodecError::new("a wait durable names no position or no incarnation"),
+        ),
+        Kind::Boundaries if m.after.is_none_or(|after| after.lsn != Lsn::ZERO) => Err(
+            CodecError::new("a boundaries request names its partition at position 0"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn decode(src: &Bytes, promised: bool) -> Result<Message, CodecError> {
     let mut r = Reader { src, at: 0 };
-    let kind = Kind::from_u8(r.u8()?).ok_or_else(|| CodecError::new("unknown message kind"))?;
+    let kind = Kind::from_u8(r.u8()?)
+        .filter(|kind| promised || !needs_promises(*kind))
+        .ok_or_else(|| CodecError::new("unknown message kind"))?;
     let flags = r.u8()?;
     if flags & CRITICAL_FLAGS & !(HAS_IDEM | HAS_AFTER) != 0 {
         return Err(CodecError::new("unknown message flags"));
@@ -330,9 +536,17 @@ pub fn decode_message(src: &Bytes) -> Result<Message, CodecError> {
     let key = r.bytes()?;
     let credential = r.bytes()?;
     let payload = r.bytes()?;
-    // What a flag of a later version brings follows the payload, and is
-    // skipped with it.
-    if flags & SKIPPABLE_FLAGS == 0 {
+    let (mut promise, mut after_incarnation) = (Some(Promise::Durable), None);
+    let mut later = SKIPPABLE_FLAGS;
+    if promised {
+        promise = (flags & MEMORY_POINT != 0).then_some(Promise::Replicated);
+        if flags & HAS_INCARNATION != 0 {
+            after_incarnation = Some(r.incarnation()?);
+        }
+        later &= !(MEMORY_POINT | HAS_INCARNATION);
+    }
+    // What a flag of a later version brings follows, and is skipped with it.
+    if flags & later == 0 {
         r.end()?;
     }
     Ok(Message {
@@ -343,6 +557,8 @@ pub fn decode_message(src: &Bytes) -> Result<Message, CodecError> {
         payload,
         idem,
         after,
+        after_incarnation,
+        promise,
         credential,
         principal: Bytes::new(),
         tenant: Bytes::new(),
@@ -350,11 +566,32 @@ pub fn decode_message(src: &Bytes) -> Result<Message, CodecError> {
     })
 }
 
-/// Decodes an outbound. The fields of the result share `src`'s memory.
+/// Decodes an outbound, in any of its forms. The fields of the result share
+/// `src`'s memory. A reply wrapped in tag 14 is decoded with `promised`
+/// set; any other with `promised` `None`.
 pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
     let mut r = Reader { src, at: 0 };
     let tag = r.u8()?;
     let request = r.var()?;
+    let (tag, promised) = if tag == PROMISED {
+        let incarnation = r.incarnation()?;
+        let durable_through = Lsn(r.var()?);
+        let inner = r.u8()?;
+        if !names_position(inner) {
+            return Err(CodecError::new(if known_tag(inner) {
+                "a promised reply wraps a reply that names no position"
+            } else {
+                "unknown outbound tag"
+            }));
+        }
+        let promised = Promised {
+            incarnation,
+            durable_through,
+        };
+        (inner, Some(promised))
+    } else {
+        (tag, None)
+    };
     let reply = match tag {
         1 => {
             let position = r.position()?;
@@ -397,27 +634,36 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
                 RefusalCode::from_wire(r.u8()?).ok_or_else(|| CodecError::new("refusal code 0"))?;
             let retry_after_ms = r.u32()?;
             let detail = String::from_utf8_lossy(&r.bytes()?).into_owned();
-            let leader = match code {
-                RefusalCode::NotLeader => match r.var()? {
-                    0 => None,
-                    n => Some(
-                        u16::try_from(n - 1)
-                            .map_err(|_| CodecError::new("leader hint out of range"))?,
-                    ),
-                },
+            let (mut leader, mut incarnation, mut boundary) = (None, None, None);
+            match code {
+                RefusalCode::NotLeader => {
+                    leader = match r.var()? {
+                        0 => None,
+                        n => Some(
+                            u16::try_from(n - 1)
+                                .map_err(|_| CodecError::new("leader hint out of range"))?,
+                        ),
+                    }
+                }
+                RefusalCode::PositionLost => {
+                    incarnation = Some(r.incarnation()?);
+                    boundary = Some(Lsn(r.u64()?));
+                }
+                RefusalCode::NotCaughtUp => incarnation = Some(r.incarnation()?),
                 RefusalCode::Unknown => {
                     // A code from a newer peer may carry fields this version
                     // cannot read. The refusal is still a refusal (D303).
                     r.at = r.src.len();
-                    None
                 }
-                _ => None,
-            };
+                _ => {}
+            }
             Reply::Refused(Refusal {
                 code,
                 retry_after_ms,
                 detail,
                 leader,
+                incarnation,
+                boundary,
             })
         }
         10 => Reply::BlobStored { blob: r.blob()? },
@@ -428,10 +674,37 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
                 body: r.bytes()?,
             }
         }
+        DURABLE => {
+            let incarnation = r.incarnation()?;
+            Reply::Durable {
+                incarnation,
+                position: r.position()?,
+            }
+        }
+        BOUNDARIES => {
+            let count = r.var()?;
+            // Each takes at least nine bytes: nothing is set aside for more
+            // than the body holds.
+            if count > (r.left() / 9) as u64 {
+                return Err(CodecError::new(
+                    "more boundaries than the reply's bytes can hold",
+                ));
+            }
+            let mut boundaries = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let incarnation = r.incarnation()?;
+                boundaries.push((incarnation, Lsn(r.u64()?)));
+            }
+            Reply::Boundaries { boundaries }
+        }
         _ => return Err(CodecError::new("unknown outbound tag")),
     };
     r.end()?;
-    Ok(Outbound { request, reply })
+    Ok(Outbound {
+        request,
+        reply,
+        promised,
+    })
 }
 
 #[cfg(test)]
@@ -497,6 +770,8 @@ mod tests {
                 retry_after_ms: 25,
                 detail: "full".into(),
                 leader: None,
+                incarnation: None,
+                boundary: None,
             }),
             Reply::BlobStored { blob },
             Reply::Blob {
@@ -507,10 +782,7 @@ mod tests {
         replies
             .into_iter()
             .enumerate()
-            .map(|(i, reply)| Outbound {
-                request: i as u64 * 1000,
-                reply,
-            })
+            .map(|(i, reply)| Outbound::new(i as u64 * 1000, reply))
             .collect()
     }
 
@@ -587,15 +859,14 @@ mod tests {
             }
             let b = Bytes::from(buf);
             let _ = decode_message(&b);
+            let _ = decode_message_promised(&b);
             let _ = decode_outbound(&b);
+            let _ = unknown_outbound(&b);
         }
     }
 
     fn refused(refusal: Refusal) -> Outbound {
-        Outbound {
-            request: 3,
-            reply: Reply::Refused(refusal),
-        }
+        Outbound::new(3, Reply::Refused(refusal))
     }
 
     #[test]
@@ -607,11 +878,14 @@ mod tests {
                 retry_after_ms: 0x0102_0304,
                 detail: "ab".into(),
                 leader: None,
+                incarnation: None,
+                boundary: None,
             }),
             &mut buf,
         );
         assert_eq!(buf, [9, 3, 2, 4, 3, 2, 1, 2, b'a', b'b']);
-        // A hint on any other code does not reach the wire.
+        // A hint, an incarnation or a boundary on any other code does not
+        // reach the wire.
         let mut other = Vec::new();
         encode_outbound(
             &refused(Refusal {
@@ -619,6 +893,8 @@ mod tests {
                 retry_after_ms: 0x0102_0304,
                 detail: "ab".into(),
                 leader: Some(1),
+                incarnation: Some(2),
+                boundary: Some(Lsn(3)),
             }),
             &mut other,
         );
@@ -656,6 +932,8 @@ mod tests {
                 retry_after_ms: 7,
                 detail: "hi".into(),
                 leader: None,
+                incarnation: None,
+                boundary: None,
             })
         );
         // Code 0 is never a code.
@@ -754,13 +1032,19 @@ mod tests {
             .with_idem(IdemKey(u128::MAX))
             .with_credential(vec![b'c'; credential]);
             message.after = Some(pos(u32::MAX, u64::MAX));
+            message.after_incarnation = Some(u32::MAX);
+            message.promise = Some(Promise::Replicated);
             let mut buf = Vec::new();
-            encode_message(&message, &mut buf);
+            encode_message_promised(&message, &mut buf);
             assert_eq!(
                 buf.len(),
                 max_message_len(name, key, credential, payload),
                 "{name} {key} {credential} {payload}"
             );
+            // Without promises, five bytes fewer.
+            let mut plain = Vec::new();
+            encode_message(&message, &mut plain);
+            assert_eq!(plain.len() + 5, buf.len());
         }
         assert_eq!(
             max_message_len(usize::MAX, 1, 1, 1),

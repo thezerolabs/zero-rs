@@ -107,7 +107,7 @@ impl Server {
 
     /// The gateway answers.
     fn reply(&mut self, request: RequestId, reply: Reply) {
-        let out = Outbound { request, reply };
+        let out = Outbound::new(request, reply);
         self.carrier
             .deliver(&mut self.server, &mut self.gateway, out, self.now);
     }
@@ -143,7 +143,7 @@ fn switching_protocols() -> String {
 /// A reply as the server puts it on a WebSocket.
 fn reply_frame(request: RequestId, reply: Reply) -> Vec<u8> {
     let mut encoded = Vec::new();
-    codec::encode_outbound(&Outbound { request, reply }, &mut encoded);
+    codec::encode_outbound(&Outbound::new(request, reply), &mut encoded);
     let mut frame = Vec::new();
     ws::encode_message(&mut frame, &encoded, true, None);
     frame
@@ -313,6 +313,8 @@ fn a_refusal() {
         retry_after_ms: 2500,
         detail: "busy".into(),
         leader: None,
+        incarnation: None,
+        boundary: None,
     };
     s.reply(1, Reply::Refused(refusal));
     let body = "{\"error\":\"overloaded\",\"detail\":\"busy\"}";
@@ -520,10 +522,7 @@ fn a_websocket_with_a_command_and_its_reply() {
     let [WsEvent::Message { data, binary: true }] = &server_events(&bytes)[..] else {
         panic!("expected one binary message");
     };
-    assert_eq!(
-        codec::decode_outbound(data),
-        Ok(Outbound { request: 7, reply })
-    );
+    assert_eq!(codec::decode_outbound(data), Ok(Outbound::new(7, reply)));
 
     // A subscription and a push.
     s.send(message_frame(&Message::subscribe(8, "room")));
@@ -1115,6 +1114,7 @@ fn serve(s: &mut Server) -> (Vec<u8>, Tail) {
                     s.reply(request, Reply::Lagged { topic, position });
                 }
                 Kind::Unsubscribe => s.reply(request, Reply::Unsubscribed),
+                Kind::WaitDurable | Kind::Boundaries => unreachable!("not sent over HTTP"),
             }
         }
         for (request, data) in stored {

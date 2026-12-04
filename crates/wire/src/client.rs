@@ -804,7 +804,7 @@ mod tests {
     }
 
     fn outbound(request: RequestId, reply: Reply) -> Outbound {
-        Outbound { request, reply }
+        Outbound::new(request, reply)
     }
 
     fn accepted(body: &'static [u8]) -> Reply {

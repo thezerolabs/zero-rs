@@ -104,7 +104,7 @@ fn connected(reconnect: bool) -> (Client, Script) {
         let max = FrameLimits::default().max_outbound();
         for request in ANSWERED {
             let reply = Reply::Signalled;
-            frame::put_outbound(&mut out, &Outbound { request, reply }, max).unwrap();
+            frame::put_outbound(&mut out, &Outbound::new(request, reply), max).unwrap();
         }
         frame::put_goaway(
             &mut out,
@@ -183,7 +183,7 @@ fn kept_then_error(mut next: impl FnMut() -> io::Result<Outbound>) {
             panic!("the reply to request {request} was kept, and the error came first: {error}")
         });
         let reply = Reply::Signalled;
-        assert_eq!(got, Outbound { request, reply });
+        assert_eq!(got, Outbound::new(request, reply));
     }
     for _ in 0..2 {
         let error = next().expect_err("nothing more was kept");

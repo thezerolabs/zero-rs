@@ -133,7 +133,7 @@ impl Rig {
     }
 
     fn deliver(&mut self, reply: Reply) {
-        let out = Outbound { request: 1, reply };
+        let out = Outbound::new(1, reply);
         self.carrier
             .deliver(&mut self.conn, &mut self.gateway, out, self.now);
     }

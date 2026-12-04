@@ -272,6 +272,7 @@ impl Waiting {
                             }
                         }
                         Kind::Unsubscribe => Reply::Unsubscribed,
+                        Kind::WaitDurable | Kind::Boundaries => Reply::Refused(refusal(input)),
                     }
                 };
                 if kind == Kind::Unsubscribe {
@@ -305,7 +306,7 @@ impl Waiting {
                 (request, reply)
             }
         };
-        Some(Outbound { request, reply })
+        Some(Outbound::new(request, reply))
     }
 
     /// Something for one of the subscriptions, as the input says: a push,
@@ -330,7 +331,7 @@ impl Waiting {
                 body: body(input),
             }
         };
-        Some(Outbound { request, reply })
+        Some(Outbound::new(request, reply))
     }
 
     /// Ends one of the subscriptions from the server's side, as a partition
@@ -1174,6 +1175,7 @@ pub fn write_answer(script: &mut Script, kind: Option<Kind>, body: &[u8]) {
             script.u16(7);
         }
         Some(Kind::Signal | Kind::Unsubscribe) => {}
+        Some(Kind::WaitDurable | Kind::Boundaries) => unreachable!("never sent here"),
         None if body.is_empty() => {
             script.u64(0x1111);
         }

@@ -79,7 +79,9 @@ pub(crate) fn refused(refusal: &Refusal) -> String {
         RefusalCode::RateLimited => ("451 4.3.2 ", "Rate limited, try again later"),
         RefusalCode::Stopped => ("451 4.3.2 ", "Not accepting messages, try again later"),
         RefusalCode::ShuttingDown => ("451 4.3.2 ", "Shutting down, try again later"),
-        RefusalCode::Internal => ("451 4.3.2 ", "Local error in processing"),
+        RefusalCode::Internal | RefusalCode::PositionLost | RefusalCode::NotCaughtUp => {
+            ("451 4.3.2 ", "Local error in processing")
+        }
         RefusalCode::TooEarly => ("451 4.3.2 ", "Sent too early, try again"),
         RefusalCode::TooLarge => ("552 5.3.4 ", "Message too big for system"),
         RefusalCode::Unauthorized => ("554 5.7.1 ", "Not authorized"),

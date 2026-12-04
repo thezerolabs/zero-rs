@@ -118,7 +118,7 @@ impl Node {
                         let reply = answer(&message);
                         saw.send(message).unwrap();
                         let max = FrameLimits::default().max_outbound();
-                        frame::put_outbound(&mut out, &Outbound { request, reply }, max).unwrap();
+                        frame::put_outbound(&mut out, &Outbound::new(request, reply), max).unwrap();
                     }
                     ClientFrame::Ping(body) => frame::put_pong(&mut out, &body).unwrap(),
                     other => panic!("the client sent {other:?}"),

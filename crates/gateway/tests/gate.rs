@@ -122,6 +122,7 @@ fn push(request: RequestId, n: u64) -> Outbound {
             },
             body: Bytes::new(),
         },
+        promised: None,
     }
 }
 
@@ -129,6 +130,7 @@ fn answer(request: RequestId) -> Outbound {
     Outbound {
         request,
         reply: Reply::Signalled,
+        promised: None,
     }
 }
 
@@ -141,6 +143,7 @@ fn subscribed(request: RequestId) -> Outbound {
                 lsn: Lsn(1),
             },
         },
+        promised: None,
     }
 }
 
@@ -148,6 +151,7 @@ fn unsubscribed(request: RequestId) -> Outbound {
     Outbound {
         request,
         reply: Reply::Unsubscribed,
+        promised: None,
     }
 }
 
@@ -314,6 +318,7 @@ fn a_subscription_is_tracked_until_something_ends_it() {
                 lsn: Lsn(1),
             },
         },
+        promised: None,
     };
     assert!(g.outgoing(&mut c, &mut subscribed));
     assert!(g.outgoing(&mut c, &mut push(10, 2)));
@@ -326,6 +331,7 @@ fn a_subscription_is_tracked_until_something_ends_it() {
                 lsn: Lsn(3),
             },
         },
+        promised: None,
     };
     assert!(g.outgoing(&mut c, &mut lagged));
     assert_eq!(c.subscriptions(), 0);
@@ -486,7 +492,8 @@ fn a_subscription_ended_by_the_server_is_told_once_as_a_refusal() {
         g.ended(&mut c, 1, stop.clone()),
         Some(Outbound {
             request: 1,
-            reply: Reply::Refused(stop.clone())
+            reply: Reply::Refused(stop.clone()),
+            promised: None,
         })
     );
     assert_eq!(g.ended(&mut c, 1, stop), None, "a second notice is dropped");
@@ -594,6 +601,7 @@ fn a_subscribe_and_its_unsubscribe_are_each_counted_until_answered() {
                 lsn: Lsn(2),
             },
         },
+        promised: None,
     };
     assert!(g.outgoing(&mut c, &mut lagged));
     assert_eq!((c.subscriptions(), c.in_flight()), (0, 2));
@@ -647,6 +655,7 @@ fn a_subscription_whose_key_a_check_rewrote_is_ended_and_pushed_under_the_key_th
             },
             body: Bytes::from_static(b"hi"),
         },
+        promised: None,
     };
     assert!(g.outgoing(&mut c, &mut out));
     let Reply::Push { topic, .. } = &out.reply else {
@@ -678,6 +687,7 @@ fn a_subscription_whose_key_a_check_rewrote_is_ended_and_pushed_under_the_key_th
                 lsn: Lsn(3),
             },
         },
+        promised: None,
     };
     assert!(g.outgoing(&mut c, &mut subscribed(2)));
     g.conn(&mut c)
@@ -1169,6 +1179,7 @@ fn refused(request: RequestId, code: RefusalCode) -> Outbound {
     Outbound {
         request,
         reply: Reply::Refused(Refusal::new(code, "")),
+        promised: None,
     }
 }
 
@@ -1260,6 +1271,7 @@ fn only_a_reply_that_ends_a_subscription_removes_it() {
             position,
             body: Bytes::new(),
         },
+        promised: None,
     };
     assert!(g.outgoing(&mut c, &mut query_answered));
     assert_eq!((c.subscriptions(), c.in_flight()), (1, 1));
@@ -1286,7 +1298,7 @@ fn only_a_reply_that_ends_a_subscription_removes_it() {
         Reply::Subscribed { position },
         Reply::Unsubscribed,
     ] {
-        let mut out = Outbound { request: 1, reply };
+        let mut out = Outbound::new(1, reply);
         assert!(g.outgoing(&mut c, &mut out), "{out:?}");
         assert_eq!(c.subscriptions(), 1, "{out:?}");
     }
@@ -1384,6 +1396,7 @@ fn lagged(request: RequestId) -> Outbound {
                 lsn: Lsn(9),
             },
         },
+        promised: None,
     }
 }
 
@@ -1514,6 +1527,7 @@ fn a_subscription_keeps_its_keys_in_buffers_of_their_own_and_is_charged_for_both
             },
             body: Bytes::new(),
         },
+        promised: None,
     };
     assert!(g.outgoing(&mut c, &mut out));
     let Reply::Push { topic, .. } = &out.reply else {
@@ -1745,6 +1759,7 @@ fn a_subscription_that_lags_while_its_unsubscribe_waits_does_not_free_its_id_for
                 lsn: Lsn(2),
             },
         },
+        promised: None,
     };
     assert!(g.outgoing(&mut c, &mut lagged));
     // The subscription is over and the answer to its unsubscribe is still

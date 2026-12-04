@@ -57,6 +57,7 @@ fn a_reply_of_a_kind_the_client_does_not_know_is_a_refusal_for_its_request() {
     let ClientEvent::Outbound(Outbound {
         request: 5,
         reply: Reply::Refused(refusal),
+        ..
     }) = &got[0]
     else {
         panic!("{got:?}");

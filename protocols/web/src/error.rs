@@ -30,6 +30,7 @@ pub fn refusal_status(code: RefusalCode) -> u16 {
         RefusalCode::Unsupported => 501,
         RefusalCode::ShuttingDown => 503,
         RefusalCode::Internal => 500,
+        RefusalCode::PositionLost | RefusalCode::NotCaughtUp => 500,
         RefusalCode::NotLeader => 503,
         RefusalCode::Unknown => 503,
     }
@@ -51,6 +52,8 @@ pub fn refusal_name(code: RefusalCode) -> &'static str {
         RefusalCode::Unsupported => "unsupported",
         RefusalCode::ShuttingDown => "shuttingdown",
         RefusalCode::Internal => "internal",
+        RefusalCode::PositionLost => "positionlost",
+        RefusalCode::NotCaughtUp => "notcaughtup",
         RefusalCode::NotLeader => "notleader",
         RefusalCode::Unknown => "unknown",
     }
@@ -155,7 +158,7 @@ pub fn json_string(out: &mut String, text: &str) {
 mod tests {
     use super::*;
 
-    const CODES: [(RefusalCode, u16, &str); 14] = [
+    const CODES: [(RefusalCode, u16, &str); 16] = [
         (RefusalCode::Overloaded, 503, "overloaded"),
         (RefusalCode::Stopped, 503, "stopped"),
         (RefusalCode::Unauthorized, 401, "unauthorized"),
@@ -169,6 +172,8 @@ mod tests {
         (RefusalCode::ShuttingDown, 503, "shuttingdown"),
         (RefusalCode::Internal, 500, "internal"),
         (RefusalCode::NotLeader, 503, "notleader"),
+        (RefusalCode::PositionLost, 500, "positionlost"),
+        (RefusalCode::NotCaughtUp, 500, "notcaughtup"),
         (RefusalCode::Unknown, 503, "unknown"),
     ];
 
@@ -191,12 +196,12 @@ mod tests {
             );
         }
         // Every code there is has been covered.
-        assert!((1..=13).chain([255]).all(|b| {
+        assert!((1..=15).chain([255]).all(|b| {
             CODES
                 .iter()
                 .any(|(code, ..)| RefusalCode::from_u8(b) == Some(*code))
         }));
-        assert_eq!(RefusalCode::from_u8(14), None);
+        assert_eq!(RefusalCode::from_u8(16), None);
     }
 
     #[test]

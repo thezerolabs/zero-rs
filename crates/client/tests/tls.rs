@@ -1165,7 +1165,7 @@ impl Peer {
 fn outbound_bytes(request: RequestId, reply: Reply) -> Vec<u8> {
     let mut out = Vec::new();
     let max = FrameLimits::default().max_outbound();
-    frame::put_outbound(&mut out, &Outbound { request, reply }, max).unwrap();
+    frame::put_outbound(&mut out, &Outbound::new(request, reply), max).unwrap();
     out
 }
 

@@ -82,6 +82,7 @@ impl Backend for Port {
                 None => self.0.subscribe(conn, request, key),
             },
             Kind::Unsubscribe => self.0.unsubscribe(conn, request, key),
+            Kind::WaitDurable | Kind::Boundaries => Err(bad(CodecError::unsupported())),
         }
     }
 
@@ -170,7 +171,7 @@ fn delivery(event: EdgeEvent<Ledger>) -> Delivery {
             Err(refusal) => Reply::Refused(refusal),
         },
     };
-    Delivery::Out(Outbound { request, reply })
+    Delivery::Out(Outbound::new(request, reply))
 }
 
 /// Requests in flight and subscriptions, as one part counts them.
@@ -489,7 +490,7 @@ fn stop(handle: &Handle<Ledger>, log: &MemLog, key: &str) {
 fn refused_with(replies: &[Outbound], request: RequestId, code: RefusalCode) -> bool {
     matches!(
         replies,
-        [Outbound { request: r, reply: Reply::Refused(refusal) }]
+        [Outbound { request: r, reply: Reply::Refused(refusal), .. }]
             if *r == request && refusal.code == code
     )
 }
@@ -551,6 +552,7 @@ fn a_request_id_used_twice_does_not_lose_a_slot_or_plant_a_subscription() {
                 [Outbound {
                     request,
                     reply: Reply::Answer { .. },
+                    ..
                 }] if request == id
             ),
             "{id}: {replies:?}"
@@ -574,7 +576,8 @@ fn a_request_id_used_twice_does_not_lose_a_slot_or_plant_a_subscription() {
         wired.read()[..],
         [Outbound {
             request: 1,
-            reply: Reply::Subscribed { .. }
+            reply: Reply::Subscribed { .. },
+            ..
         }]
     ));
     assert_eq!(wired.carrier_counts(), counts(0, 0));

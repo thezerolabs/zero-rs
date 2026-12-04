@@ -86,6 +86,7 @@ fn wire(reply: &Reply) -> Vec<u8> {
         &Outbound {
             request: 0,
             reply: reply.clone(),
+            promised: None,
         },
         &mut out,
     );

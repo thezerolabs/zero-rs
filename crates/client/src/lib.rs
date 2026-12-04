@@ -1328,7 +1328,7 @@ impl Client {
                     for (at, reply) in replies.into_iter().enumerate() {
                         if let Some(reply) = reply {
                             let request = first.wrapping_add(at as RequestId);
-                            self.inbox.push(Outbound { request, reply });
+                            self.inbox.push(Outbound::new(request, reply));
                         }
                     }
                     return Err(error);
@@ -1818,7 +1818,7 @@ impl Client {
                 again.forget(request);
                 let reply = Reply::Unsubscribed;
                 self.replay
-                    .push_event(ClientEvent::Outbound(Outbound { request, reply }));
+                    .push_event(ClientEvent::Outbound(Outbound::new(request, reply)));
             }
             again.backlog.clear();
             if again.since.is_none() {
