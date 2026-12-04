@@ -977,3 +977,33 @@ impl Superblock {
             .ok_or_else(|| io::Error::other(format!("the file {} is not open", NAMES[copy])))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flip_of_any_bit_of_a_copy_fails_its_checksum() {
+        let state = SuperblockState {
+            cluster_id: 0x0c1a_57e4,
+            partition: 7,
+            view: 12,
+            voted_view: 13,
+            commit_lsn: Lsn(1001),
+            commit_chain_hash: 0xfeed_f00d_dead_beef,
+            base: Lsn(900),
+            base_chain_hash: 0x0dd_ba11,
+            recovering: true,
+        };
+        // The carried area set, and a group area of the greatest length.
+        let carried: Vec<u8> = (0..CARRIED_LEN).map(|i| i as u8 ^ 0x5a).collect();
+        let area: Vec<u8> = (0..GROUP_AREA_MAX).map(|i| (i * 7) as u8).collect();
+        let mut b = encode(5, &state, StoreKind::Segments, &carried, &area);
+        assert_eq!(checksum(&b), u32_at(&b, CRC_AT));
+        for bit in 0..COPY * 8 {
+            b[bit / 8] ^= 1 << (bit % 8);
+            assert_ne!(checksum(&b), u32_at(&b, CRC_AT), "bit {bit}");
+            b[bit / 8] ^= 1 << (bit % 8);
+        }
+    }
+}

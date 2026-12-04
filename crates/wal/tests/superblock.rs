@@ -789,6 +789,21 @@ fn a_read_that_fails_at_open_fails_it_and_nothing_is_made_or_written() {
     }
 }
 
+#[test]
+fn a_whole_copy_in_the_file_of_the_other_parity_is_no_copy_and_the_open_takes_the_older_one() {
+    // A newer copy of odd generation in `superblock`, and one of even
+    // generation in the twin, each beside a whole older copy in its place.
+    for (misplaced, newer, older) in [(0, 7, 5), (1, 8, 6)] {
+        let what = format!("generation {newer} in {}", name(misplaced));
+        let disk = sim(21);
+        put(&disk, name(misplaced), &v4(newer, &state(9)));
+        put(&disk, name(1 - misplaced), &v4(older, &state(5)));
+        let sb = open(&disk).unwrap();
+        assert_eq!(held(&sb), (older + 2, state(5)), "{what}");
+        assert!(sb.damaged_copy(), "{what}");
+    }
+}
+
 /// A copy of format `version`, 1 to 3, as the 512-byte copies of the old
 /// file were laid out.
 fn old_copy(version: u8, generation: u64, s: &SuperblockState) -> Vec<u8> {
