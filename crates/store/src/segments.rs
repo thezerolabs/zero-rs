@@ -4373,6 +4373,61 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_frame_that_cannot_be_the_next_append_after_a_closed_end_withholds_the_superblock_at_every_start_and_stop()
+     {
+        // Four batches in a segment of sixteen. The third lost all three of
+        // its records; the fourth lost both its marks, and its frame is
+        // whole. The second, whole, ends what a start can show, and the
+        // fourth cannot be the next append after it: it starts at 4, not at
+        // 3. An append starts only once the one before it is answered, so
+        // the units show that a batch answered is missing.
+        let layout = || {
+            let disk = formatted(52);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 4, b"answered");
+            assert_eq!(place(&store, 4), (1, 11, 1));
+            drop(store);
+            for unit in [7, 8, 9, 10, 12] {
+                lose(&disk, 1, unit, Loss::Rot);
+            }
+            disk
+        };
+        let disk = layout();
+        let before = file_bytes(&disk, 1);
+        for start in 0..2 {
+            let (store, found, _) = boot(&disk);
+            assert!(
+                found.superblock.is_none(),
+                "start {start} reported the superblock: {:?}",
+                found_as(&found)
+            );
+            assert!(
+                file_bytes(&disk, 1) == before,
+                "start {start} wrote past the end it could show"
+            );
+            drop(store);
+            disk.crash();
+        }
+        for at in 1.. {
+            let disk = layout();
+            let log = disk.dir(LOG);
+            if SegmentStore::start(log, disk.dir(META), shape(16), Some(at))
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            assert!(
+                found.superblock.is_none(),
+                "after a stop at step {at} of a start, the next reported the superblock: {:?}",
+                found_as(&found)
+            );
+        }
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
