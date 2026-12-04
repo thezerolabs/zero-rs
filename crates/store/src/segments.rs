@@ -4792,6 +4792,31 @@ mod tests {
     }
 
     #[test]
+    fn a_first_file_that_lost_only_its_header_beside_an_untrusted_superblock_reports_from_the_mark_at_its_head()
+     {
+        // Three batches to a segment, the first segment released. The
+        // second file, now the first, loses its header, and the superblock
+        // cannot be trusted. The mark at the head of its first write says
+        // where the log there starts, as a start takes it today.
+        let disk = formatted(55);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 6, b"released");
+        release(&mut store, &frames, 3);
+        drop(store);
+        lose(&disk, 2, 0, Loss::Rot);
+        let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+        sb.write_at(100, &[0xa5; 8]).unwrap();
+        sb.sync().unwrap();
+        for start in 0..2 {
+            let (store, found, _) = boot_n(&disk, 12);
+            assert!(found.superblock.is_none(), "the superblock was trusted");
+            assert_eq!(report(&found), want(&frames[3..]), "start {start}");
+            drop(store);
+            disk.crash();
+        }
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
