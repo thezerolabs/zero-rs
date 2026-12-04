@@ -327,6 +327,7 @@ dependencies = [
  "zero-rs-base",
  "zero-rs-cluster",
  "zero-rs-core",
+ "zero-rs-state",
 ]
 
 [[package]]
@@ -456,6 +457,14 @@ dependencies = [
  "bytes",
  "zero-rs-core",
  "zero-rs-gateway",
+]
+
+[[package]]
+name = "zero-rs-state"
+version = "0.2.0"
+dependencies = [
+ "zero-rs-base",
+ "zero-rs-core",
 ]
 
 [[package]]
