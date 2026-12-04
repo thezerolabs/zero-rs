@@ -222,6 +222,136 @@ fn replicas_whose_versions_overlap_commit_with_each_pair_at_the_highest_version_
     }
 }
 
+/// What each link here may hold for its peer.
+const QUEUE: usize = 64;
+
+/// Node `me` of a group whose nodes listen at `peers`, over plain links
+/// at `listener` speaking `range`, on `disk`, running two partitions; a
+/// node of a new group if `new_group`, else one started again. Returns the
+/// node and its links.
+fn started(
+    me: u16,
+    listener: TcpListener,
+    peers: &[SocketAddr],
+    range: Versions,
+    disk: &SimDisk,
+    new_group: bool,
+) -> (Runtime<Ledger>, Arc<TcpLinks>) {
+    let cfg = LinkConfig {
+        versions: range,
+        cluster_id: CLUSTER,
+        queue: QUEUE,
+        ..LinkConfig::default()
+    };
+    let tcp = Arc::new(TcpLinks::new(me, listener, peers.to_vec(), cfg).unwrap());
+    let mut group = GroupConfig::new(CLUSTER, me, peers.len() as u16);
+    group.new_group = new_group;
+    group.tune = quick;
+    let node = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(DirStorage::new(disk.dir("node")))
+        .group(group, tcp.clone())
+        .start()
+        .unwrap();
+    (node, tcp)
+}
+
+/// Binds `at` again once the node that listened there has let it go.
+fn bind_again(at: SocketAddr) -> TcpListener {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match TcpListener::bind(at) {
+            Ok(listener) => return listener,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "{at}: {e}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[test]
+fn links_speak_their_highest_version_until_a_hello_says_otherwise_and_a_peer_started_again_with_another_range_costs_a_bounded_few()
+ {
+    let listeners: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let (mut nodes, mut links) = (Vec::new(), Vec::new());
+    for (me, listener) in listeners.into_iter().enumerate() {
+        let (node, tcp) = started(
+            me as u16,
+            listener,
+            &peers,
+            versions(1, 2),
+            &disks[me],
+            true,
+        );
+        nodes.push(Some(node));
+        links.push(tcp);
+    }
+    let (mut sum, mut next) = (0, 1u64);
+    let mut more = |nodes: &[Option<Runtime<Ledger>>], sum: &mut u64| {
+        for _ in 0..10 {
+            *sum += next;
+            assert_eq!(deposit(nodes, "alice", u128::from(next), next), *sum);
+            next += 1;
+        }
+    };
+    more(&nodes, &mut sum);
+    more(&nodes, &mut sum);
+    // Every node speaks versions 1 to 2, so every link comes to speak 2;
+    // a node that encodes at 2 before a link's first hello loses nothing.
+    for tcp in &links {
+        let stats = tcp.stats();
+        assert_eq!(stats.stale, 0, "{stats:?}");
+    }
+    for (i, tcp) in links.iter().enumerate() {
+        wait_for(|| spoken(tcp, i, 3).iter().all(|&v| v == 0 || v == 2));
+    }
+
+    // Node 2 is started again on its disk and at its address, first with
+    // only version 1, then with versions 1 to 2 again.
+    for range in [versions(1, 1), versions(1, 2)] {
+        nodes[2].take().unwrap().shutdown();
+        links[2].stop();
+        let before: Vec<u64> = links.iter().map(|l| l.stats().stale).collect();
+        let (node, tcp) = started(2, bind_again(peers[2]), &peers, range, &disks[2], false);
+        nodes[2] = Some(node);
+        links[2] = tcp;
+        more(&nodes, &mut sum);
+        // A link to it is set up again at the version both now share.
+        let to = range.highest();
+        wait_for(|| (0..2).any(|i| spoken(&links[i], i, 3)[2] == to));
+        more(&nodes, &mut sum);
+        // What a link to it drops as stale is what sat in its queue when
+        // it was set up again, and what the two partitions encoded for it
+        // in the round each was in: a round here sends a peer a few.
+        for (tcp, before) in links.iter().zip(&before).take(2) {
+            let stats = tcp.stats();
+            assert!(
+                stats.stale - before <= (QUEUE + 2 * 32) as u64,
+                "{range}: {stats:?}"
+            );
+        }
+        // Node 2's own links speak its highest version from the start, as
+        // its peers do.
+        let stats = links[2].stats();
+        assert_eq!(stats.stale, 0, "{range}: {stats:?}");
+    }
+    assert_eq!(balance(&nodes, "alice"), sum);
+    for node in nodes.iter().flatten() {
+        let health = node.health();
+        assert_eq!(
+            (health.unreadable_messages, health.unknown_messages),
+            (0, 0),
+            "{:?}",
+            health.last_dropped
+        );
+    }
+}
+
 /// Where a node's links hand what arrives, with the version of the link
 /// each message came over.
 #[derive(Default)]
