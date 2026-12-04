@@ -542,31 +542,6 @@ fn the_copy_an_open_takes_is_durable_before_the_other_is_written_over() {
     assert_eq!(open(&disk).unwrap().state(), &state(3));
 }
 
-#[test]
-fn the_name_of_the_copy_an_open_takes_is_durable_before_the_other_is_written_over() {
-    let disk = sim(9);
-    let mut sb = open(&disk).unwrap();
-    // The first write makes the twin, and the sync of its first half fails:
-    // the write stops before the directory is synced.
-    disk.fail_next_syncs(1);
-    assert!(sb.write(&state(2)).is_err());
-    drop(sb);
-    assert!(
-        !disk.durable_names(DIR).iter().any(|n| n == TWIN),
-        "the twin is in its directory for good before any open"
-    );
-    // The process starts again and the machine did not stop: the twin, at
-    // generation 1, reads back from the cache, and the open writes the first
-    // file over. A crash that then forgot the twin and tore the first file
-    // would leave no whole copy.
-    let sb = open(&disk).unwrap();
-    assert_eq!(held(&sb), (2, state(2)));
-    assert!(
-        disk.durable_names(DIR).iter().any(|n| n == TWIN),
-        "the open wrote over the first file while the twin it took could still be forgotten"
-    );
-}
-
 /// What one seed of the soak saw happen.
 #[derive(Default)]
 struct Soaked {

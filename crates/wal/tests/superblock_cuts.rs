@@ -56,6 +56,13 @@ fn sync(name: &str) -> String {
     format!("sync {name}")
 }
 
+/// The generation and the state an open took, and the calls it made.
+fn open_calls(disk: &SimDisk) -> (u64, SuperblockState, Vec<String>) {
+    let cut = Cut::new(disk);
+    let sb = Superblock::open(cut.dir(DIR)).unwrap();
+    (sb.generation(), *sb.state(), cut.calls())
+}
+
 #[test]
 fn a_write_of_the_views_goes_to_both_copies_in_turn_each_synced_before_it_returns_and_one_of_the_commit_point_alone_to_one()
  {
@@ -134,6 +141,38 @@ fn a_write_of_the_views_goes_to_both_copies_in_turn_each_synced_before_it_return
             "generation {g}"
         );
     }
+}
+
+#[test]
+fn the_name_of_the_copy_an_open_takes_is_durable_before_the_other_is_written_over() {
+    let disk = sim(9);
+    let mut sb = open(&disk).unwrap();
+    // The first write makes the twin, and the sync of its first half fails:
+    // the write stops before the directory is synced.
+    disk.fail_next_syncs(1);
+    assert!(sb.write(&state(2)).is_err());
+    drop(sb);
+    assert!(
+        !disk.durable_names(DIR).iter().any(|n| n == TWIN),
+        "the twin is in its directory for good before any open"
+    );
+    // The process starts again and the machine did not stop: the twin, at
+    // generation 1, reads back from the cache, and the open writes the first
+    // file over. A crash that then forgot the twin and tore the first file
+    // would leave no whole copy.
+    let (generation, s, calls) = open_calls(&disk);
+    assert_eq!((generation, s), (2, state(2)));
+    let synced = calls.iter().position(|c| c == "sync the directory");
+    let over = calls.iter().position(|c| *c == write(SUPERBLOCK_NAME));
+    assert!(
+        matches!((synced, over), (Some(s), Some(o)) if s < o),
+        "the open wrote over the first file while the twin it took could still be forgotten: \
+         {calls:?}"
+    );
+    assert!(
+        disk.durable_names(DIR).iter().any(|n| n == TWIN),
+        "the twin's name is not durable after the open"
+    );
 }
 
 /// What the first file holds when an open begins.
