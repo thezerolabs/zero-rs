@@ -8,7 +8,11 @@
 //! * a message, or a blob to store or load, goes to the gateway, and the
 //!   binding is asked again when the reply arrives, or at once if the
 //!   gateway refuses;
-//! * a subscription is streamed as server-sent events;
+//! * a subscription is streamed as server-sent events, as the binding's
+//!   [`EventStream`] says: each push under the event name it gives, or as
+//!   its filter makes it, or not at all, with its pings when nothing else
+//!   has been sent for a while, and to the end of the response after the
+//!   first event if it asks for that;
 //! * a WebSocket is accepted and its session run.
 //!
 //! Some requests never reach a binding: one for a path no binding handles
@@ -47,8 +51,8 @@ use bytes::Bytes;
 use zr_core::{Nanos, Refusal, RefusalCode};
 use zr_gateway::{Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
 use zr_http::{
-    HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, State, Step, Version, WsAction,
-    WsSession,
+    EventStream, HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, State, Step,
+    Version, WsAction, WsSession,
 };
 
 use crate::error::{error_body, error_response, refusal_name, refusal_response};
@@ -94,7 +98,8 @@ pub struct WebLimits {
     /// so that an idle one is not taken for a dead one and a dead one is
     /// noticed. A WebSocket whose client sends nothing, not even a pong, for
     /// twice this long after a ping is closed with code 1001 and its
-    /// subscriptions are ended. Zero turns both off.
+    /// subscriptions are ended. Zero turns both off. The pings a binding
+    /// asks an event stream to send are sent either way.
     pub keep_alive: Nanos,
 }
 
@@ -324,6 +329,19 @@ struct Events {
     subscription: Subscription,
     /// Whether the response has begun.
     started: bool,
+    /// What the binding asked the stream to send.
+    stream: EventStream,
+    /// When the next ping is due, for a stream that pings. `None` until
+    /// `tick` has told the time since the response began or since the last
+    /// event that was not a ping went out.
+    ping_at: Option<Nanos>,
+}
+
+impl Events {
+    /// Whether the stream pings once it has begun.
+    fn pings(&self) -> bool {
+        self.started && self.stream.ping.is_some()
+    }
 }
 
 /// An open WebSocket.
@@ -454,6 +472,11 @@ pub struct GatewayHandler {
     /// When the next keep-alive is due. `None` until `tick` has been told
     /// the time since the first long-lived exchange opened.
     keep_alive_at: Option<Nanos>,
+    /// No later than when the next ping of an event stream is due: zero
+    /// when `tick` must learn the time for a stream, `None` when no stream
+    /// pings. A stream that goes away can leave it early, which costs a
+    /// call of `tick` and nothing else; it is never late.
+    ping_at: Option<Nanos>,
     /// Where its WebSockets are counted, if anywhere.
     tally: Option<Arc<WebTally>>,
     /// The listener's origin policy. `None` for the default.
@@ -479,6 +502,7 @@ impl GatewayHandler {
             exchanges: BTreeMap::new(),
             long_lived: 0,
             keep_alive_at: None,
+            ping_at: None,
             tally: None,
             policy: None,
         }
@@ -553,6 +577,7 @@ impl GatewayHandler {
         self.long_lived = self.long_lived.saturating_sub(1);
         if self.long_lived == 0 {
             self.keep_alive_at = None;
+            self.ping_at = None;
         }
     }
 
@@ -574,8 +599,11 @@ impl GatewayHandler {
                     out.push(HttpOut::Response { stream, response });
                     return;
                 }
-                Step::Events { message } => {
-                    self.open_events(stream, message, &origin, gateway, out);
+                Step::Events {
+                    message,
+                    stream: events,
+                } => {
+                    self.open_events(stream, message, events, &origin, gateway, out);
                     return;
                 }
                 Step::WebSocket { session } => {
@@ -679,6 +707,7 @@ impl GatewayHandler {
         &mut self,
         stream: u64,
         mut message: Message,
+        events: EventStream,
         origin: &Origin,
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
@@ -706,6 +735,8 @@ impl GatewayHandler {
                     request,
                     subscription,
                     started: false,
+                    stream: events,
+                    ping_at: None,
                 };
                 self.exchanges.insert(stream, Exchange::Events(events));
                 self.long_lived_opened();
@@ -793,14 +824,29 @@ impl GatewayHandler {
         stream: u64,
         mut events: Events,
         reply: Reply,
+        gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
         let mut data = Vec::new();
+        // Whether an event other than a ping goes out, after which the
+        // stream's next ping is counted from now.
+        let mut fresh = !events.started;
+        // Whether the stream ends the subscription itself, rather than the
+        // gateway.
+        let mut end = false;
         let (over, failure) = match reply {
             Reply::Subscribed { .. } => (false, None),
             Reply::Push { position, body, .. } => {
-                sse::push(&mut data, position, &body);
-                (false, None)
+                let sent = match &events.stream.filter {
+                    Some(filter) => filter.data(&body),
+                    None => Some(body),
+                };
+                if let Some(sent) = sent {
+                    sse::push_as(&mut data, position, &events.stream.name, &sent);
+                    fresh = true;
+                    end = events.stream.once;
+                }
+                (end, None)
             }
             Reply::Lagged { position, .. } => {
                 sse::lagged(&mut data, position);
@@ -840,8 +886,15 @@ impl GatewayHandler {
         }
         if over {
             self.requests.remove(&events.request);
+            if end {
+                end_subscription(gateway, &events.subscription, events.request);
+            }
             self.long_lived_closed();
         } else {
+            if fresh && events.pings() {
+                events.ping_at = None;
+                self.ping_at = Some(0);
+            }
             self.exchanges.insert(stream, Exchange::Events(events));
         }
     }
@@ -1012,6 +1065,40 @@ impl GatewayHandler {
         }
     }
 
+    /// Sends the pings of the event streams that are due, counts the next
+    /// ping of each stream that has just begun or sent an event from now,
+    /// and notes when the first of them is due.
+    fn ping(&mut self, now: Nanos, out: &mut Vec<HttpOut>) {
+        let mut next: Option<Nanos> = None;
+        for (&stream, exchange) in self.exchanges.iter_mut() {
+            let Exchange::Events(events) = exchange else {
+                continue;
+            };
+            let Some(ping) = events.stream.ping.as_ref().filter(|_| events.started) else {
+                continue;
+            };
+            // A shorter interval than a second is taken as a second, so
+            // that a stream cannot keep the connection busy with pings.
+            let every = ping.every.max(SECOND);
+            let at = match events.ping_at {
+                Some(at) if now < at => at,
+                Some(_) => {
+                    let mut data = Vec::new();
+                    sse::event(&mut data, None, &ping.name, &ping.data);
+                    out.push(HttpOut::Data {
+                        stream,
+                        data: data.into(),
+                    });
+                    now.saturating_add(every)
+                }
+                None => now.saturating_add(every),
+            };
+            events.ping_at = Some(at);
+            next = Some(next.map_or(at, |next| next.min(at)));
+        }
+        self.ping_at = next;
+    }
+
     /// Forgets a WebSocket's open requests and ends its subscriptions.
     fn release_socket(&mut self, socket: &Socket, gateway: &mut dyn Dispatch) {
         let mut ended = 0;
@@ -1158,7 +1245,9 @@ impl HttpHandler for GatewayHandler {
             Some(Exchange::Call(call)) => {
                 self.call_reply(stream, call, request, reply, gateway, out);
             }
-            Some(Exchange::Events(events)) => self.events_reply(stream, events, reply, out),
+            Some(Exchange::Events(events)) => {
+                self.events_reply(stream, events, reply, gateway, out);
+            }
             Some(Exchange::Socket(socket)) => {
                 self.socket_reply(stream, socket, request, route.local, reply, gateway, out);
             }
@@ -1166,7 +1255,15 @@ impl HttpHandler for GatewayHandler {
     }
 
     fn tick(&mut self, now: Nanos, gateway: &mut dyn Dispatch, out: &mut Vec<HttpOut>) {
-        if self.long_lived == 0 || self.limits.keep_alive == 0 {
+        if self.long_lived == 0 {
+            self.keep_alive_at = None;
+            self.ping_at = None;
+            return;
+        }
+        if self.ping_at.is_some_and(|at| now >= at) {
+            self.ping(now, out);
+        }
+        if self.limits.keep_alive == 0 {
             self.keep_alive_at = None;
             return;
         }
@@ -1225,11 +1322,15 @@ impl HttpHandler for GatewayHandler {
     }
 
     fn next_timeout(&self) -> Option<Nanos> {
-        if self.long_lived == 0 || self.limits.keep_alive == 0 {
+        if self.long_lived == 0 {
             return None;
         }
         // Zero asks for a call as soon as possible, to learn the time.
-        Some(self.keep_alive_at.unwrap_or(0))
+        let keep_alive = (self.limits.keep_alive != 0).then(|| self.keep_alive_at.unwrap_or(0));
+        match (keep_alive, self.ping_at) {
+            (Some(keep_alive), Some(ping)) => Some(keep_alive.min(ping)),
+            (keep_alive, ping) => keep_alive.or(ping),
+        }
     }
 }
 

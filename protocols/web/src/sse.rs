@@ -11,9 +11,10 @@
 //! ```
 //!
 //! A pushed item whose body is UTF-8 text without carriage returns is sent
-//! as it is, one `data:` line for each of its lines. Any other body is sent
-//! as base64 in an event named `push-base64`. The id of an event is the
-//! position of the item, `<partition>:<lsn>`.
+//! as it is, one `data:` line for each of its lines, in an event named
+//! `push` or the name the binding gives. Any other body is sent as base64
+//! in an event named `push-base64`, or that name with `-base64` after it.
+//! The id of an event is the position of the item, `<partition>:<lsn>`.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -66,16 +67,19 @@ pub fn event(out: &mut Vec<u8>, id: Option<&str>, name: &str, data: &[u8]) {
 /// Appends the event for one pushed item: `push` with the body as text, or
 /// `push-base64` with the body in base64 if it is not text.
 pub fn push(out: &mut Vec<u8>, position: Position, body: &[u8]) {
+    push_as(out, position, "push", body);
+}
+
+/// Appends the event for one pushed item under the name `name`: with
+/// `data` as text, or in base64 in an event called `<name>-base64` if it is
+/// not text.
+pub fn push_as(out: &mut Vec<u8>, position: Position, name: &str, data: &[u8]) {
     let id = position_text(position);
-    if is_text(body) {
-        event(out, Some(&id), "push", body);
+    if is_text(data) {
+        event(out, Some(&id), name, data);
     } else {
-        event(
-            out,
-            Some(&id),
-            "push-base64",
-            STANDARD.encode(body).as_bytes(),
-        );
+        let name = format!("{name}-base64");
+        event(out, Some(&id), &name, STANDARD.encode(data).as_bytes());
     }
 }
 

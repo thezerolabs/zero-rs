@@ -27,8 +27,10 @@
 //! the query for the Session alone or, where the server asks the
 //! application, on the query's way there, and is answered as they or the
 //! reply say; an upload stores its body as one blob and a download loads
-//! the blob its URL names, each answered as the reply says; the event
-//! source is answered 501; and nothing else asks the gateway for anything.
+//! the blob its URL names, each answered as the reply says; a GET of the
+//! event source it can read subscribes once to the state topic with the
+//! request's credential, one it cannot read is answered 400 and any other
+//! method 405; and nothing else asks the gateway for anything.
 //! The response can be no larger than what the request and the answers
 //! hold and what the request's budget lets its references copy (D470),
 //! and the allocations stay within a bound that grows with all of these.
@@ -815,9 +817,19 @@ fn exchange(
                 outcome.loaded.push((blob, credential));
                 (blob_reply(input, false), state)
             }
+            Step::Events { message, .. } => {
+                assert!(
+                    outcome.asked_nothing(),
+                    "an event source subscribes before anything else"
+                );
+                // The stream has no response of its own: the handler sends
+                // its head once the subscription is in place.
+                outcome.messages.push(message);
+                return outcome;
+            }
             _ => panic!(
-                "a JMAP exchange only responds, submits, has messages judged, and stores and \
-                 loads blobs"
+                "a JMAP exchange only responds, submits, has messages judged, stores and loads \
+                 blobs, and opens event streams"
             ),
         };
         outcome.replied += reply_len(&reply);
@@ -1014,9 +1026,58 @@ fn check(
             assert_eq!(response.status, 405);
             problem(response);
         }
+        EVENT_SOURCE_PATH if method == "GET" => {
+            // What the request asks for, read here apart from the binding:
+            // `types` is `*` or names, `closeafter` is `state` or `no`,
+            // `ping` is digits, and `last-event-id` is an event's id; each
+            // may be left out.
+            let fits = |name: &str, fits: fn(&[u8]) -> bool| {
+                request.query_param(name).is_none_or(|value| fits(&value))
+            };
+            let types = fits("types", |value| {
+                value == b"*"
+                    || (std::str::from_utf8(value).is_ok()
+                        && value.split(|&b| b == b',').all(|name| !name.is_empty()))
+            });
+            let close_after = fits("closeafter", |value| value == b"state" || value == b"no");
+            let ping = fits("ping", |value| {
+                !value.is_empty() && value.iter().all(u8::is_ascii_digit)
+            });
+            let id = request.headers.get("last-event-id").is_none_or(|id| {
+                std::str::from_utf8(id.trim_ascii())
+                    .ok()
+                    .and_then(|id| id.split_once(':'))
+                    .is_some_and(|(partition, lsn)| {
+                        let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+                        digits(partition)
+                            && digits(lsn)
+                            && partition.parse::<u32>().is_ok()
+                            && lsn.parse::<u64>().is_ok()
+                    })
+            });
+            if types && close_after && ping && id {
+                assert_eq!(response.status, 0, "an event stream, not a response");
+                let [subscribe] = outcome.messages.as_slice() else {
+                    panic!("an event source subscribes once, and asks nothing else");
+                };
+                assert_eq!(subscribe.kind, Kind::Subscribe);
+                assert_eq!(
+                    &subscribe.key[..],
+                    b"jmap.state",
+                    "the topic of the default"
+                );
+                if no_credential(request) {
+                    assert!(subscribe.credential.is_empty(), "a credential nobody sent");
+                }
+            } else {
+                nothing_asked();
+                assert_eq!(response.status, 400);
+                problem(response);
+            }
+        }
         EVENT_SOURCE_PATH => {
             nothing_asked();
-            assert_eq!(response.status, 501);
+            assert_eq!(response.status, 405);
             problem(response);
         }
         _ if path.starts_with(UPLOAD_PATH) => check_upload(request, outcome, max_upload),
