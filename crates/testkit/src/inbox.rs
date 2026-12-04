@@ -323,9 +323,7 @@ mod tests {
                 "{name}"
             );
         }
-        for name in ["count"] {
-            assert!(Inbox.decode_query(name, b"").is_ok(), "{name}");
-        }
+        assert!(Inbox.decode_query("count", b"").is_ok());
     }
 
     #[test]
