@@ -162,6 +162,31 @@ fn flood_until(
     }
 }
 
+/// Stores blobs for `tenant` through `port` until one is refused, after at
+/// most `most` are queued, and returns how many were queued and the refusal.
+fn fill(
+    port: &mut EdgePort<Ledger>,
+    tenant: &'static [u8],
+    next: &mut u64,
+    most: usize,
+) -> (usize, zr_core::Refusal) {
+    let mut queued = 0;
+    loop {
+        assert!(queued <= most, "the port was never turned away");
+        *next += 1;
+        let stored = port.store_blob_for(
+            1,
+            *next,
+            Bytes::from_static(tenant),
+            Bytes::from(next.to_le_bytes().to_vec()),
+        );
+        match stored {
+            Ok(()) => queued += 1,
+            Err(refusal) => return (queued, refusal),
+        }
+    }
+}
+
 /// Holds the one worker at the gate with a job of `port`'s for tenant x,
 /// so that the jobs that follow stay in the queue.
 fn hold_worker(port: &mut EdgePort<Ledger>, gate: &Gate, next: &mut u64) {
@@ -296,6 +321,60 @@ fn an_edge_port_is_held_to_its_share_of_the_blob_queue() {
         assert!(stored_own.is_ok(), "round {round}: {stored_own:?}");
     }
     drop(port);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_lone_port_that_carries_no_tenants_is_held_by_the_blob_queue_alone() {
+    let gate = Arc::new(Gate::default());
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(Gated {
+            inner: Box::new(zr_blob::MemBlobStore::new()),
+            gate: gate.clone(),
+        })
+        .configure(|cfg| cfg.blob_workers = 1)
+        .start()
+        .unwrap();
+    // The default blob queue, which held a lone port's jobs alone in 0.2.0.
+    assert_eq!(runtime.config().blob_queue, 1_024);
+    let mut port = runtime.edge(|| {}).unwrap();
+    let _open = OpenAtEnd(gate.clone());
+    let mut next = 0;
+
+    // One port, and no tenant seen: its jobs are held by the queue alone,
+    // and the one past the 1,024 is refused by the full queue, with no
+    // share or part named.
+    hold_worker_for(&mut port, &gate, &mut next, b"");
+    let (queued, refusal) = fill(&mut port, b"", &mut next, 1_024);
+    assert_eq!(queued, 1_024, "refused with {refusal:?}");
+    assert_eq!(
+        (refusal.code, refusal.detail.as_str()),
+        (RefusalCode::Overloaded, "")
+    );
+    assert_eq!((port.share_refused(), port.tenant_refused()), (0, 0));
+
+    // A second port made while they wait: the queue is full, so its job is
+    // refused with no detail; and the first port, now past its share for
+    // two ports, (1,024 - 1,024 / 8) / 3 = 298, is refused at its share.
+    let mut second = runtime.edge(|| {}).unwrap();
+    let (queued, refusal) = fill(&mut second, b"", &mut next, 0);
+    assert_eq!((queued, refusal.detail.as_str()), (0, ""));
+    let (queued, refusal) = fill(&mut port, b"", &mut next, 0);
+    assert_eq!((queued, refusal.detail.as_str()), (0, SHARE));
+    gate.open();
+    stored(&mut port, 1 + 1_024);
+
+    // Once they are taken, each of the two ports has its share.
+    hold_worker_for(&mut port, &gate, &mut next, b"");
+    for (at, port) in [&mut port, &mut second].into_iter().enumerate() {
+        let (queued, refusal) = fill(port, b"", &mut next, 298);
+        assert_eq!((queued, refusal.detail.as_str()), (298, SHARE), "port {at}");
+    }
+    gate.open();
+    stored(&mut port, 1 + 298);
+    stored(&mut second, 298);
+    drop((port, second));
     runtime.shutdown();
 }
 
