@@ -196,12 +196,13 @@ pub trait PeerLinks: Send + Sync + 'static {
 
     /// Writes into `into[i]`, for each replica `i` it has room for, the
     /// version of the peer protocol the link to that replica speaks: the
-    /// version its last connection agreed, or the lowest this node speaks
-    /// before any. What it writes for this node says nothing. Links that do
-    /// not agree a version, as in tests, speak the first, as this default
-    /// says.
+    /// version its last connection agreed, or the highest this node speaks
+    /// before any, the version most peers speak while a group is upgraded
+    /// one node at a time. What it writes for this node says nothing. Links
+    /// that do not agree a version, as in tests, speak the highest of the
+    /// newest release, as this default says.
     fn versions(&self, into: &mut [u16]) {
-        into.fill(Versions::RELEASED.lowest());
+        into.fill(Versions::RELEASED.highest());
     }
 
     /// Stops carrying messages. The link threads end soon after.
@@ -436,7 +437,11 @@ pub struct LinkStats {
     /// Of [`dropped`](Self::dropped), the messages whose link no longer
     /// spoke the version they were encoded at when they were to be written:
     /// it was set up again after they were queued, with a peer that now
-    /// speaks other versions.
+    /// speaks other versions, or set up for the first time with a peer that
+    /// does not speak this node's highest. Each time a link's version
+    /// changes, at most what its queue holds ([`LinkConfig::queue`]) and
+    /// what each partition encodes for that peer in the round it is in go
+    /// stale: the runtime reads the versions once a round.
     pub stale: u64,
     /// Connections made to peers, set up, and whose hello the peer
     /// answered.
@@ -1230,7 +1235,7 @@ impl TcpLinks {
             security: None,
             state: Arc::new(State {
                 versions: (0..peers_len)
-                    .map(|_| AtomicU16::new(cfg.versions.lowest()))
+                    .map(|_| AtomicU16::new(cfg.versions.highest()))
                     .collect(),
                 ..State::default()
             }),
@@ -1345,7 +1350,7 @@ impl PeerLinks for TcpLinks {
         for (at, version) in into.iter_mut().enumerate() {
             *version = versions
                 .get(at)
-                .map_or(self.cfg.versions.lowest(), |v| v.load(Ordering::Relaxed));
+                .map_or(self.cfg.versions.highest(), |v| v.load(Ordering::Relaxed));
         }
     }
 

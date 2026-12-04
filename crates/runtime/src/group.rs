@@ -1436,7 +1436,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     let version = versions
                         .get(usize::from(to))
                         .copied()
-                        .unwrap_or(Versions::RELEASED.lowest());
+                        .unwrap_or(Versions::RELEASED.highest());
                     let mut bytes = Vec::new();
                     // A message the links drop is lost as on a network: the
                     // protocol sends again what matters. So is one for a

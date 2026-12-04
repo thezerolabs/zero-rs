@@ -784,7 +784,15 @@ another cluster, or a link that reached a node other than the one dialled,
 is refused the same way, with a reason of its own; both ends of such a link
 record the same reason, the node meant and the node reached.
 
-Every message on a link is written and read at the link's version.
+Every message on a link is written and read at the link's version. Before
+a link's first hello, a node encodes what it sends over it at the highest
+version it speaks, the one most peers speak while a group is upgraded one
+node at a time. A message encoded at another version than its link speaks
+when it is to be written is dropped there, not sent, and counted as stale:
+each time a link's version changes, as when a peer starts again with
+another range, that is at most what waited in the link's queue and what
+each partition encoded for that peer in the round it was in. The protocol
+sends again what matters.
 
 ### 11.4 The rule
 
