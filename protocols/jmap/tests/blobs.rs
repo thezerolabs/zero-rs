@@ -6,7 +6,7 @@ mod support;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use support::*;
-use zero_rs_jmap::JmapBinding;
+use zero_rs_jmap::{JmapBinding, JmapConfig};
 use zr_core::{BlobRef, RefusalCode};
 use zr_gateway::{ConnInfo, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, Step};
@@ -232,8 +232,13 @@ fn each_route_takes_its_own_methods() {
 
 #[test]
 fn the_event_source_is_answered_as_not_served() {
+    // Without a topic to subscribe to, the binding has no event source.
+    let binding = JmapBinding::new(JmapConfig {
+        state_topic: String::new(),
+        ..config()
+    });
     let (response, _) = run(
-        &binding(),
+        &binding,
         request("GET", "/jmap/eventsource/"),
         |_| unreachable!(),
     );
