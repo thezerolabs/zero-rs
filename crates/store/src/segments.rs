@@ -3831,6 +3831,59 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_that_lost_its_header_and_holds_batches_on_both_sides_of_a_trusted_base_reports_what_follows_the_base()
+     {
+        // Nine batches, four to a segment; the superblock says the replica
+        // released through 6, in the second segment. With `leftover` the
+        // release stopped before it removed the first segment, wholly
+        // released, and that segment lost its header too.
+        let layout = |seed: u64, leftover: bool| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 9, b"floor");
+            assert_eq!(place(&store, 5), (2, 2, 1));
+            assert_eq!(place(&store, 6), (2, 5, 1));
+            assert_eq!(place(&store, 9), (3, 2, 1));
+            let base = check_batch(&frames[5]).unwrap();
+            assert_eq!(
+                store.run(DiskOp::Superblock(released(&base))),
+                DiskDone::Done
+            );
+            if !leftover {
+                let op = DiskOp::Release {
+                    upto: base.last().0,
+                };
+                assert_eq!(store.run(op), DiskDone::Done);
+            }
+            drop(store);
+            // The second segment's header and its units up to the frame of
+            // 6: the first whole item there is that frame, at the base.
+            assert!(disk.corrupt(LOG, &segment_file(2), 2000, 0x01));
+            for unit in 1..=4 {
+                assert!(disk.corrupt(LOG, &segment_file(2), unit * UNIT + 8, 0x01));
+            }
+            if leftover {
+                assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
+            }
+            (disk, frames)
+        };
+        for (seed, leftover) in [(45, false), (46, true)] {
+            let (disk, frames) = layout(seed, leftover);
+            for start in 0..2 {
+                let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(16));
+                let (_, found, _) = started.unwrap_or_else(|e| {
+                    panic!("leftover {leftover}, start {start}: the start was refused: {e}")
+                });
+                assert_eq!(
+                    report(&found),
+                    want(&frames[6..]),
+                    "leftover {leftover}, start {start}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
