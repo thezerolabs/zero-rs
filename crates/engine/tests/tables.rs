@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use zr_base::Rng;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, KeyRange, Log, LogReader, Lsn, NotLoaded, PartitionId,
-    QueryCtx, ReadSet, Refusal, RefusalCode, StateStore, StateVersion, StateWrite, StoreError,
-    TableId, TableSpec, counter_add, counter_lanes, hash64, limits,
+    App, ApplyCtx, CodecError, DecideCtx, IdemKey, KeyRange, Log, LogReader, Lsn, NotLoaded,
+    PartitionId, QueryCtx, ReadSet, Refusal, RefusalCode, StateStore, StateVersion, StateWrite,
+    StoreError, TableId, TableSpec, Timer, Timestamp, counter_add, counter_lanes, hash64, limits,
 };
 use zr_state::MemStore;
 use zr_testkit::MemLog;
@@ -72,6 +72,17 @@ enum Cmd {
     /// Reads every one of the records of R, then puts the sum of their
     /// lengths into P.
     Sum(Vec<Vec<u8>>),
+    /// Puts, deletes, deletes a range, adds and sets a timer, under `tag`,
+    /// then reads its own put through `named`; with `over`, then writes
+    /// one entry more than a record may.
+    Mix { tag: u8, over: bool },
+    /// Sets timer `id` for `due`, under the routing key `key`.
+    SetTimer { id: u64, due: u64, key: Vec<u8> },
+    /// Cancels timer `id`.
+    Cancel(u64),
+    /// `facts` facts, each naming `each` records of R for `apply` to read,
+    /// none named twice.
+    Names { facts: u8, each: u8 },
 }
 
 impl Cmd {
@@ -89,6 +100,10 @@ impl Cmd {
             Cmd::Pad(..) => "pad",
             Cmd::ReadPad(..) => "read pad",
             Cmd::Sum(..) => "sum",
+            Cmd::Mix { .. } => "mix",
+            Cmd::SetTimer { .. } => "set timer",
+            Cmd::Cancel(..) => "cancel",
+            Cmd::Names { .. } => "names",
         }
     }
 }
@@ -98,12 +113,34 @@ enum Fact {
     Put(Vec<u8>, Vec<u8>),
     Del(Vec<u8>),
     Add(Vec<u8>, i128),
-    Adds { keys: u32, n: u32 },
-    Fill { from: u32, n: u32, len: u32 },
+    Adds {
+        keys: u32,
+        n: u32,
+    },
+    Fill {
+        from: u32,
+        n: u32,
+        len: u32,
+    },
     Copy(Vec<u8>, Vec<u8>),
-    Clear { tag: u8, n: u8 },
+    Clear {
+        tag: u8,
+        n: u8,
+    },
     Pad(Vec<u8>),
     PutP(Vec<u8>, Vec<u8>),
+    Mix(u8),
+    SetTimer {
+        id: u64,
+        due: u64,
+        key: Vec<u8>,
+    },
+    Cancel(u64),
+    /// Names records of R from `from` on, `n` of them, for `apply`.
+    Names {
+        from: u32,
+        n: u8,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +213,12 @@ fn record(i: u32) -> Vec<u8> {
 /// The keys of R that the ranges of [`Cmd::Clear`] cover: `i` from 0 to 31.
 fn cleared(i: u8) -> Vec<u8> {
     vec![b'r', i % 4, i / 4, 5]
+}
+
+/// The keys of R a [`Cmd::Mix`] writes: `mixed(tag, 3)` lies in the range
+/// it deletes.
+fn mixed(tag: u8, i: u8) -> Vec<u8> {
+    vec![b'm', tag, i, 5]
 }
 
 fn filled(i: u32, len: u32) -> Vec<u8> {
@@ -296,6 +339,30 @@ impl App for Shelf {
                 }
                 facts.push(Fact::PutP(b"sum".to_vec(), sum.to_le_bytes().to_vec()));
             }
+            Cmd::Mix { tag, over } => {
+                facts.push(Fact::Mix(*tag));
+                if *over {
+                    facts.push(Fact::Fill {
+                        from: 2_000_000 + u32::from(*tag) * 5_000,
+                        n: limits::RECORD_ENTRIES as u32,
+                        len: 1,
+                    });
+                }
+            }
+            Cmd::SetTimer { id, due, key } => facts.push(Fact::SetTimer {
+                id: *id,
+                due: *due,
+                key: key.clone(),
+            }),
+            Cmd::Cancel(id) => facts.push(Fact::Cancel(*id)),
+            Cmd::Names { facts: n, each } => {
+                for i in 0..u32::from(*n) {
+                    facts.push(Fact::Names {
+                        from: i * u32::from(*each),
+                        n: *each,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -327,9 +394,65 @@ impl App for Shelf {
                     store.delete_range(R, &[b'r', *tag, i, 0], &[b'r', *tag, i, 9]);
                 }
             }
-            Fact::Pad(_) => {}
+            Fact::Pad(_) | Fact::Names { .. } => {}
             Fact::PutP(key, value) => store.put(P, key, value),
+            Fact::Mix(tag) => {
+                store.put(R, &mixed(*tag, 1), b"new");
+                store.delete(R, &mixed(*tag, 2));
+                store.delete_range(R, &[b'm', *tag, 3, 0], &[b'm', *tag, 3, 9]);
+                store.add(C, &mixed(*tag, 4), &[5]);
+                ctx.timers.set(Timer {
+                    id: 1_000 + u64::from(*tag),
+                    due: Timestamp(u64::MAX / 2),
+                    key: mixed(*tag, 1),
+                    payload: Vec::new(),
+                });
+                let seen = store.named(R, &mixed(*tag, 1)).map(<[u8]>::to_vec);
+                state.push((lsn, seen));
+            }
+            Fact::SetTimer { id, due, key } => ctx.timers.set(Timer {
+                id: *id,
+                due: Timestamp(*due),
+                key: key.clone(),
+                payload: Vec::new(),
+            }),
+            Fact::Cancel(id) => {
+                ctx.timers.cancel(*id);
+            }
         }
+    }
+
+    fn snapshot(&self, state: &Seen, out: &mut Vec<u8>) -> bool {
+        out.extend_from_slice(&(state.len() as u32).to_le_bytes());
+        for (n, value) in state {
+            out.extend_from_slice(&n.to_le_bytes());
+            match value {
+                Some(value) => {
+                    out.push(1);
+                    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                    out.extend_from_slice(value);
+                }
+                None => out.push(0),
+            }
+        }
+        true
+    }
+
+    fn restore(&self, _partition: PartitionId, bytes: &[u8]) -> Result<Seen, CodecError> {
+        let mut r = Cursor(bytes);
+        let mut seen = Vec::new();
+        for _ in 0..r.word()? {
+            let n = u64::from_le_bytes(r.array()?);
+            let value = match r.take(1)?[0] {
+                0 => None,
+                _ => Some(r.bytes()?),
+            };
+            seen.push((n, value));
+        }
+        if !r.0.is_empty() {
+            return Err(CodecError::new("a state with bytes left over"));
+        }
+        Ok(seen)
     }
 
     fn query(&self, _state: &Seen, query: &Q, ctx: &QueryCtx<'_>) -> Answer {
@@ -362,9 +485,26 @@ impl App for Shelf {
     }
 
     fn apply_reads(&self, fact: &Fact, reads: &mut ReadSet) {
-        if let Fact::Copy(from, _) = fact {
-            reads.key(R, from);
+        match fact {
+            Fact::Copy(from, _) => reads.key(R, from),
+            Fact::Mix(tag) => reads.key(R, &mixed(*tag, 1)),
+            Fact::Names { from, n } => {
+                for i in *from..*from + u32::from(*n) {
+                    reads.key(R, &record(i));
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// A timer's command appends 9 to the record of R under the timer's
+    /// key; for a key of P's shape it puts 9 there, blind.
+    fn on_timer(&self, _state: &Seen, timer: &Timer) -> Option<Cmd> {
+        Some(if timer.key.first() == Some(&b'p') {
+            Cmd::Put(timer.key.clone(), vec![9])
+        } else {
+            Cmd::Append(timer.key.clone(), 9)
+        })
     }
 
     fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
@@ -409,6 +549,22 @@ impl App for Shelf {
                 put_bytes(out, key);
                 put_bytes(out, value);
             }
+            Fact::Mix(tag) => out.extend_from_slice(&[10, *tag]),
+            Fact::SetTimer { id, due, key } => {
+                out.push(11);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&due.to_le_bytes());
+                put_bytes(out, key);
+            }
+            Fact::Cancel(id) => {
+                out.push(12);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            Fact::Names { from, n } => {
+                out.push(13);
+                put_word(out, *from);
+                out.push(*n);
+            }
         }
     }
 
@@ -434,6 +590,17 @@ impl App for Shelf {
             },
             8 => Fact::Pad(c.bytes()?),
             9 => Fact::PutP(c.bytes()?, c.bytes()?),
+            10 => Fact::Mix(c.byte()?),
+            11 => Fact::SetTimer {
+                id: u64::from_le_bytes(c.array()?),
+                due: u64::from_le_bytes(c.array()?),
+                key: c.bytes()?,
+            },
+            12 => Fact::Cancel(u64::from_le_bytes(c.array()?)),
+            13 => Fact::Names {
+                from: c.word()?,
+                n: c.byte()?,
+            },
             _ => return Err(CodecError::new("an unknown fact")),
         };
         if !c.0.is_empty() {
@@ -640,6 +807,9 @@ struct Rig {
     /// The answer to each request, by its token.
     out: HashMap<u64, Outcome<Shelf>>,
     token: u64,
+    cfg: EngineConfig,
+    /// Loads the engine asked for, taken and not run yet.
+    kept: Vec<LoadJob>,
 }
 
 impl Rig {
@@ -649,8 +819,14 @@ impl Rig {
 
     fn open(log: MemLog, cfg: EngineConfig, mode: Mode) -> Rig {
         let app = Arc::new(Shelf::new());
-        let e = E::open(Arc::clone(&app), (), Box::new(log.reopen()), None, cfg)
-            .expect("the engine opens");
+        let e = E::open(
+            Arc::clone(&app),
+            (),
+            Box::new(log.reopen()),
+            None,
+            cfg.clone(),
+        )
+        .expect("the engine opens");
         let store = MemStore::new(app.tables());
         let disk = Arc::new(Disk::default());
         let newest: Arc<dyn StateVersion> = Arc::new(Paged {
@@ -675,9 +851,70 @@ impl Rig {
             newest,
             out: HashMap::new(),
             token: 0,
+            cfg,
+            kept: Vec::new(),
         };
         rig.e.take_version(Arc::clone(&rig.newest));
         rig
+    }
+
+    /// Moves the engine's clock to `secs` seconds.
+    fn at(&mut self, secs: u64) {
+        self.e.set_time(Timestamp(secs * SECOND));
+    }
+
+    fn send_idem(&mut self, key: &[u8], idem: u128, command: Cmd) -> u64 {
+        self.token += 1;
+        self.e
+            .command(self.token, &Caller::key(key), Some(IdemKey(idem)), command);
+        self.token
+    }
+
+    /// A copy of the partition at `at`, as its standby holds it: the log
+    /// applied again from its start.
+    fn copy_at(&self, at: Lsn) -> Core<Shelf> {
+        let mut core = Core::new(Arc::clone(&self.app), 0, 1024, 1 << 20);
+        let mut model = Model::default();
+        if at > Lsn::ZERO {
+            let mut reader = self.log.reader().expect("a reader of the log");
+            reader
+                .read(Lsn(1), at.0 as usize, &mut |lsn, payload| {
+                    core.apply_record_to(lsn, payload, &mut model)
+                        .expect("the copy applies it");
+                    Ok(())
+                })
+                .expect("the log reads");
+        }
+        assert_eq!(core.applied(), at);
+        core
+    }
+
+    /// Gives the engine, when it asks after a breach, a copy of the standby
+    /// at the position it names, once the standby has applied it.
+    fn give_state(&mut self) -> bool {
+        let Some(at) = self.e.wants_state() else {
+            return false;
+        };
+        if self.from <= at {
+            return false;
+        }
+        let core = self.copy_at(at);
+        self.e.rebuild(core).expect("the engine takes the copy");
+        true
+    }
+
+    /// A new engine in place of the one that stepped down, as a new
+    /// primary's: built from a copy of the standby at the head of the log,
+    /// and given the newest version.
+    fn reopen(&mut self) {
+        if self.follow() > 0 {
+            self.publish();
+        }
+        let core = self.copy_at(self.log.last());
+        self.e = E::from_core(core, (), Box::new(self.log.reopen()), self.cfg.clone())
+            .expect("the engine opens");
+        self.e.take_version(Arc::clone(&self.newest));
+        self.kept.clear();
     }
 
     fn send(&mut self, key: &[u8], command: Cmd) -> u64 {
@@ -759,9 +996,15 @@ impl Rig {
         true
     }
 
-    /// Runs every load asked, on this thread, against the newest version.
+    /// Runs every load asked, on this thread, against the newest version,
+    /// those kept back first.
     fn pump(&mut self) -> usize {
         let mut n = 0;
+        for mut job in std::mem::take(&mut self.kept) {
+            job.run(&*self.newest);
+            self.e.loaded(job);
+            n += 1;
+        }
         while let Some(mut job) = self.e.next_load() {
             job.run(&*self.newest);
             self.e.loaded(job);
@@ -776,6 +1019,7 @@ impl Rig {
         if self.follow() > 0 {
             self.publish();
         }
+        self.give_state();
         self.pump();
     }
 
@@ -792,13 +1036,55 @@ impl Rig {
         panic!("the engine never became idle: {:?}", self.e.stats());
     }
 
+    /// Ticks the engine alone until it is idle, as [`Rig::flush`] does,
+    /// the loads it asks for taken and kept back, not run.
+    fn quiet(&mut self) {
+        for _ in 0..1_000 {
+            self.e.tick();
+            self.drain();
+            while let Some(job) = self.e.next_load() {
+                self.kept.push(job);
+            }
+            if self.e.is_idle() {
+                return;
+            }
+        }
+        panic!("the engine never became idle: {:?}", self.e.stats());
+    }
+
+    /// Ticks the engine, the standby following and publishing, until the
+    /// engine has taken back its state after a breach and is idle; no load
+    /// is run.
+    fn flush_breach(&mut self) {
+        for _ in 0..1_000 {
+            self.e.tick();
+            self.drain();
+            while let Some(job) = self.e.next_load() {
+                self.kept.push(job);
+            }
+            if self.follow() > 0 {
+                self.publish();
+            }
+            self.give_state();
+            if self.e.is_idle() && self.e.wants_state().is_none() {
+                return;
+            }
+        }
+        panic!("the engine never took back its state: {:?}", self.e.stats());
+    }
+
     /// Turns until nothing is left to do: no request set aside, every
-    /// record durable, and applied and published if the standby follows.
+    /// record durable, and applied and published if the standby follows,
+    /// and no copy of the state wanted.
     fn settle(&mut self) {
         for _ in 0..100_000 {
             self.turn();
             let caught_up = !self.follows || self.from == self.e.durable().next();
-            if self.e.is_idle() && self.e.stats().parked == 0 && caught_up {
+            if self.e.is_idle()
+                && self.e.stats().parked == 0
+                && caught_up
+                && self.e.wants_state().is_none()
+            {
                 return;
             }
         }
@@ -1725,4 +2011,886 @@ fn every_limit_refuses() {
     refused_at(&mut rig, t, "parked_commands_max");
     rig.settle();
     assert!(parked.iter().all(|&t| rig.accepted(t)));
+}
+
+// ---- the limits of one record
+
+const SECOND: u64 = 1_000_000_000;
+
+/// A command whose record writes one entry more than a record may, distinct
+/// for each `i`.
+fn breaking(i: u32) -> Cmd {
+    Cmd::Fill {
+        from: 1_000_000 + i * 10_000,
+        n: limits::RECORD_ENTRIES as u32 + 1,
+        len: 1,
+    }
+}
+
+/// The request was refused `TooLarge`, naming `limit` and `count`.
+#[track_caller]
+fn too_large(rig: &mut Rig, token: u64, limit: &str, count: usize) {
+    rig.drain();
+    let refusal = rig
+        .refusal(token)
+        .unwrap_or_else(|| panic!("request {token} was not refused: {:?}", rig.out.get(&token)));
+    assert_eq!(refusal.code, RefusalCode::TooLarge, "{refusal:?}");
+    let count = format!(": {count} ");
+    assert!(
+        refusal.detail.contains(limit) && refusal.detail.contains(&count),
+        "{refusal:?}"
+    );
+}
+
+/// Each limit of a record, broken by one command: each is refused
+/// `TooLarge`, naming the limit and the count, and nothing of it is
+/// logged. A record whose `apply` broke a limit builds the engine again
+/// from a copy of its standby; one whose facts name too much is refused
+/// before anything is touched. The engine and the standby agree with the
+/// reference after.
+#[test]
+fn each_limit_of_a_record_is_refused() {
+    let big = |n: usize| vec![1u8; n];
+    let cases: Vec<(Cmd, &str, usize, u64)> = vec![
+        (
+            Cmd::Put(big(limits::KEY_BYTES + 1), b"v".to_vec()),
+            "key bytes",
+            limits::KEY_BYTES + 1,
+            1,
+        ),
+        (
+            Cmd::Put(b"k".to_vec(), big(limits::VALUE_BYTES + 1)),
+            "value bytes",
+            limits::VALUE_BYTES + 1,
+            1,
+        ),
+        (
+            Cmd::Fill {
+                from: 0,
+                n: 8,
+                len: limits::VALUE_BYTES as u32,
+            },
+            "of bytes",
+            8 * (limits::VALUE_BYTES + 5),
+            1,
+        ),
+        (breaking(0), "entries", limits::RECORD_ENTRIES + 1, 1),
+        (
+            Cmd::Clear {
+                tag: 1,
+                n: limits::RECORD_RANGE_DELETIONS as u8 + 1,
+            },
+            "range deletions",
+            limits::RECORD_RANGE_DELETIONS + 1,
+            1,
+        ),
+        (
+            Cmd::Names {
+                facts: 1,
+                each: limits::FACT_NAMED as u8 + 1,
+            },
+            "keys named by a fact",
+            limits::FACT_NAMED + 1,
+            0,
+        ),
+        (
+            Cmd::Names {
+                facts: (limits::RECORD_NAMED / limits::FACT_NAMED) as u8 + 1,
+                each: limits::FACT_NAMED as u8,
+            },
+            "keys named by a record",
+            limits::RECORD_NAMED + 1,
+            0,
+        ),
+    ];
+    for (i, (command, limit, count, rebuilds)) in cases.into_iter().enumerate() {
+        let mut rig = Rig::new(small(), Mode::Warm);
+        let good = rig.send(b"a", Cmd::Put(b"a".to_vec(), b"1".to_vec()));
+        rig.settle();
+        assert!(rig.accepted(good));
+        let records = rig.e.stats().records;
+        let t = rig.send(b"b", command);
+        rig.settle();
+        too_large(&mut rig, t, limit, count);
+        let s = rig.e.stats();
+        assert_eq!(s.records, records, "case {i}: a record was logged");
+        assert_eq!(
+            (s.limit_breaches, s.limit_rebuilds),
+            (1, rebuilds),
+            "case {i}: {s:?}"
+        );
+        let t = rig.send(b"a", Cmd::Append(b"a".to_vec(), 2));
+        rig.settle();
+        assert!(rig.accepted(t), "case {i}: {:?}", rig.out.get(&t));
+        assert_eq!(rig.value(R, b"a"), Some(vec![b'1', 2]), "case {i}");
+        rig.same_state();
+    }
+}
+
+/// A command refused for a limit, sent again: refused at once from the
+/// partition's ring, by its idempotency key before `decide`, or by its
+/// facts before `apply`, with no second breach, no rebuild and no wait for
+/// the standby. A minute later the ring has forgotten it.
+#[test]
+fn a_repeat_of_a_broken_command_does_not_rebuild_the_engine() {
+    let mut rig = Rig::new(small(), Mode::Warm);
+    rig.at(1);
+    let t = rig.send(b"b", breaking(0));
+    rig.settle();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    let s = rig.e.stats();
+    assert_eq!((s.limit_breaches, s.limit_rebuilds), (1, 1), "{s:?}");
+
+    // Without a key: decided again, refused before `apply`.
+    let t = rig.send(b"b", breaking(0));
+    rig.flush();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    let s = rig.e.stats();
+    assert_eq!((s.limit_breaches, s.limit_rebuilds), (1, 1), "{s:?}");
+    assert!(rig.e.wants_state().is_none());
+
+    // With a key: refused before `decide`.
+    let t = rig.send_idem(b"c", 7, breaking(1));
+    rig.settle();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    let runs = rig.app.runs("fill");
+    let breaches = rig.e.stats().limit_breaches;
+    let t = rig.send_idem(b"c", 7, breaking(1));
+    rig.flush();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    assert_eq!(rig.app.runs("fill"), runs, "decide ran for the repeat");
+    let s = rig.e.stats();
+    assert_eq!((s.limit_breaches, s.limit_rebuilds), (breaches, 1), "{s:?}");
+
+    // After a minute the ring has forgotten it.
+    rig.at(200);
+    let t = rig.send(b"b", breaking(0));
+    rig.settle();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    assert_eq!(rig.e.stats().limit_breaches, breaches + 1);
+    rig.same_state();
+}
+
+/// Distinct breaking commands within a minute of each other: the first
+/// builds the engine again, its table cold; each later one takes back the
+/// state alone, so the table stays warm. A breach a minute after the last
+/// builds it again.
+#[test]
+fn many_breaking_commands_cost_one_rebuild() {
+    let mut rig = Rig::new(small(), Mode::Cold);
+    rig.at(1);
+    let t = rig.send(b"a", Cmd::Put(b"a".to_vec(), b"1".to_vec()));
+    rig.settle();
+    assert!(rig.accepted(t));
+    let t = rig.send(b"b", breaking(0));
+    rig.settle();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    assert_eq!(rig.e.stats().limit_rebuilds, 1);
+    // The table was made again: `a` is loaded.
+    let loads = rig.e.stats().loads;
+    assert_eq!(rig.value(R, b"a"), Some(b"1".to_vec()));
+    assert!(rig.e.stats().loads > loads);
+
+    for i in 1..5u32 {
+        rig.at(1 + 30 * u64::from(i));
+        let t = rig.send(b"b", breaking(i));
+        rig.settle();
+        too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+        let s = rig.e.stats();
+        assert_eq!(
+            (s.limit_breaches, s.limit_rebuilds),
+            (u64::from(i) + 1, 1),
+            "{s:?}"
+        );
+        // Warm: no load for `a`.
+        let loads = rig.e.stats().loads;
+        assert_eq!(rig.value(R, b"a"), Some(b"1".to_vec()));
+        assert_eq!(rig.e.stats().loads, loads, "the table went cold");
+        rig.same_state();
+    }
+
+    rig.at(1 + 30 * 4 + 61);
+    let t = rig.send(b"b", breaking(9));
+    rig.settle();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    assert_eq!(rig.e.stats().limit_rebuilds, 2);
+    rig.same_state();
+}
+
+/// A breach outside the window refuses what is set aside `Overloaded`; one
+/// inside it keeps it set aside, and it is decided once its load comes in.
+#[test]
+fn a_breach_inside_the_window_keeps_parked_commands() {
+    let mut rig = Rig::new(small(), Mode::Cold);
+    rig.at(1);
+    let parked = cold(&mut rig, 1, b"", b"");
+    rig.quiet();
+    assert_eq!(rig.e.stats().parked, 1);
+    let t = rig.send(b"b", breaking(0));
+    rig.flush_breach();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    let refusal = rig.refusal(parked).expect("the parked command is refused");
+    assert_eq!(refusal.code, RefusalCode::Overloaded, "{refusal:?}");
+    rig.settle();
+
+    rig.at(10);
+    let parked = cold(&mut rig, 2, b"", b"");
+    rig.quiet();
+    assert_eq!(
+        rig.e.stats().parked,
+        1,
+        "the command was not set aside: {:?}, {:?}",
+        rig.out.get(&parked),
+        rig.e.stats()
+    );
+    let t = rig.send(b"b", breaking(1));
+    rig.flush_breach();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    assert!(rig.out.get(&parked).is_none(), "{:?}", rig.out.get(&parked));
+    assert_eq!(rig.e.stats().parked, 1);
+    rig.settle();
+    assert!(rig.accepted(parked), "{:?}", rig.out.get(&parked));
+    assert_eq!(rig.e.stats().limit_rebuilds, 1);
+    rig.same_state();
+}
+
+/// Inside the window a record's writes are held aside until its `apply`
+/// returns: a breaking record's put, deletion, range deletion, add and
+/// timer are seen nowhere after; the same record under the limits is seen
+/// whole, and its read of its own put saw it.
+#[test]
+fn the_overlay_shows_nothing_until_apply_returns() {
+    let mut rig = Rig::new(small(), Mode::Warm);
+    rig.at(1);
+    let seed = [
+        Cmd::Put(mixed(1, 1), b"old1".to_vec()),
+        Cmd::Put(mixed(1, 2), b"old2".to_vec()),
+        Cmd::Put(mixed(1, 3), b"old3".to_vec()),
+        Cmd::Add(mixed(1, 4), 1),
+    ];
+    for command in seed {
+        let t = rig.send(b"m", command);
+        rig.settle();
+        assert!(rig.accepted(t));
+    }
+    // A breach opens the window.
+    let t = rig.send(b"b", breaking(0));
+    rig.settle();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+
+    rig.at(5);
+    let timers = rig.e.stats().timers;
+    let seen = rig.e.state().len();
+    let t = rig.send(b"m", Cmd::Mix { tag: 1, over: true });
+    rig.settle();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    assert_eq!(rig.value(R, &mixed(1, 1)), Some(b"old1".to_vec()));
+    assert_eq!(rig.value(R, &mixed(1, 2)), Some(b"old2".to_vec()));
+    assert_eq!(
+        rig.rows(&[b'm', 1, 3, 0], &[b'm', 1, 3, 9]),
+        vec![(mixed(1, 3), b"old3".to_vec())]
+    );
+    assert_eq!(rig.count(&mixed(1, 4)), 1);
+    assert_eq!(rig.e.stats().timers, timers);
+    assert_eq!(rig.e.state().len(), seen);
+    assert_eq!(rig.e.stats().limit_rebuilds, 1);
+    rig.same_state();
+
+    let t = rig.send(
+        b"m",
+        Cmd::Mix {
+            tag: 1,
+            over: false,
+        },
+    );
+    rig.settle();
+    assert!(rig.accepted(t), "{:?}", rig.out.get(&t));
+    assert_eq!(rig.value(R, &mixed(1, 1)), Some(b"new".to_vec()));
+    assert_eq!(rig.value(R, &mixed(1, 2)), None);
+    assert!(rig.rows(&[b'm', 1, 3, 0], &[b'm', 1, 3, 9]).is_empty());
+    assert_eq!(rig.count(&mixed(1, 4)), 6);
+    assert_eq!(rig.e.stats().timers, timers + 1);
+    assert_eq!(
+        rig.e.state().last().map(|(_, seen)| seen.clone()),
+        Some(Some(b"new".to_vec())),
+        "the record's read did not see its own put"
+    );
+    rig.same_state();
+}
+
+/// Two tenants' breaking commands 50 s apart keep the window open for
+/// 110 s: the engine counts the time in the window and each breach under
+/// its tenant.
+#[test]
+fn the_overlay_window_is_counted_by_tenant() {
+    let mut rig = Rig::new(small(), Mode::Warm);
+    rig.at(100);
+    let one = Caller {
+        key: b"b",
+        principal: b"p",
+        tenant: b"one",
+    };
+    let t = rig.send_as(&one, breaking(0));
+    rig.settle();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    rig.at(150);
+    let two = Caller {
+        key: b"b",
+        principal: b"p",
+        tenant: b"two",
+    };
+    let t = rig.send_as(&two, breaking(1));
+    rig.settle();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    rig.at(200);
+    rig.settle();
+    assert_eq!(rig.e.stats().window_nanos, 100 * SECOND);
+    rig.at(300);
+    rig.settle();
+    assert_eq!(
+        rig.e.stats().window_nanos,
+        110 * SECOND,
+        "the window closes a minute after the last breach"
+    );
+    let mut by_tenant = rig.e.window_breaches();
+    by_tenant.sort();
+    assert_eq!(by_tenant, vec![(b"one".to_vec(), 1), (b"two".to_vec(), 1)]);
+    assert_eq!(rig.e.stats().limit_rebuilds, 1);
+}
+
+// ---- idempotency at a chain
+
+/// A chain on routing key `key`: a command that misses at its head, `depth`
+/// commands behind it. No load runs, so the chain stays.
+fn chain(rig: &mut Rig, key: &[u8], depth: usize) -> Vec<u64> {
+    let mut tokens = vec![rig.send(key, Cmd::Append(record(77), 1))];
+    for i in 0..depth {
+        tokens.push(rig.send(key, Cmd::Put(point(i as u32), b"x".to_vec())));
+    }
+    rig.quiet();
+    assert_eq!(rig.e.stats().parked, depth + 1);
+    tokens
+}
+
+fn duplicate_at(rig: &Rig, token: u64) -> Option<Lsn> {
+    match rig.out.get(&token) {
+        Some(Outcome::Accepted {
+            position,
+            duplicate: true,
+            ..
+        }) => Some(position.lsn),
+        _ => None,
+    }
+}
+
+#[track_caller]
+fn first_at(rig: &Rig, token: u64) -> Lsn {
+    match rig.out.get(&token) {
+        Some(Outcome::Accepted {
+            position,
+            duplicate: false,
+            ..
+        }) => position.lsn,
+        other => panic!("request {token}: {other:?}"),
+    }
+}
+
+/// A command decided and durable, then a chain 64 deep on its key: its
+/// repeat is answered in the call that brings it, ahead of the chain.
+#[test]
+fn a_repeat_of_a_durable_command_is_answered_at_once_past_a_chain() {
+    let mut rig = Rig::new(small(), Mode::Cold);
+    let first = rig.send_idem(b"k", 1, Cmd::Put(b"k".to_vec(), b"1".to_vec()));
+    rig.settle();
+    let lsn = first_at(&rig, first);
+    let parked = chain(&mut rig, b"k", 63);
+    let repeat = rig.send_idem(b"k", 1, Cmd::Put(b"k".to_vec(), b"1".to_vec()));
+    rig.drain();
+    assert_eq!(
+        duplicate_at(&rig, repeat),
+        Some(lsn),
+        "{:?}",
+        rig.out.get(&repeat)
+    );
+    assert!(parked.iter().all(|t| !rig.out.contains_key(t)));
+    rig.settle();
+    assert!(parked.iter().all(|&t| rig.accepted(t)));
+}
+
+/// A command decided but not durable, then a chain on its key: its repeat
+/// does not wait behind the chain, and its reply comes out only once the
+/// first record is durable.
+#[test]
+fn a_repeat_of_an_undurable_command_past_a_chain_waits_for_durability() {
+    let mut rig = Rig::new(small(), Mode::Cold);
+    rig.log.hold(true);
+    let first = rig.send_idem(b"k", 1, Cmd::Put(b"k".to_vec(), b"1".to_vec()));
+    rig.e.tick();
+    rig.drain();
+    assert!(!rig.out.contains_key(&first));
+    let head = rig.send(b"k", Cmd::Append(record(77), 1));
+    for _ in 0..4 {
+        rig.e.tick();
+    }
+    let repeat = rig.send_idem(b"k", 1, Cmd::Put(b"k".to_vec(), b"1".to_vec()));
+    for _ in 0..4 {
+        rig.e.tick();
+    }
+    rig.drain();
+    assert_eq!(rig.e.stats().parked, 1, "the repeat joined the chain");
+    assert!(
+        !rig.out.contains_key(&repeat),
+        "the stored reply came out before its record was durable"
+    );
+    rig.log.hold(false);
+    rig.quiet();
+    let lsn = first_at(&rig, first);
+    assert_eq!(
+        duplicate_at(&rig, repeat),
+        Some(lsn),
+        "{:?}",
+        rig.out.get(&repeat)
+    );
+    assert!(!rig.out.contains_key(&head), "the chain is still waiting");
+    rig.settle();
+    assert!(rig.accepted(head));
+}
+
+/// A retry of a command that is still set aside finds no entry, waits
+/// behind it, and gets its reply: the log holds one record of it.
+#[test]
+fn a_retry_of_a_parked_command_waits_for_it() {
+    let mut rig = Rig::new(small(), Mode::Cold);
+    let first = rig.send_idem(b"k", 1, Cmd::Append(record(5), 1));
+    rig.quiet();
+    assert_eq!(rig.e.stats().parked, 1);
+    let retry = rig.send_idem(b"k", 1, Cmd::Append(record(5), 1));
+    rig.quiet();
+    assert_eq!(
+        rig.e.stats().parked,
+        2,
+        "the retry waits behind its command"
+    );
+    assert!(!rig.out.contains_key(&retry));
+    let records = rig.e.stats().records;
+    rig.settle();
+    let lsn = first_at(&rig, first);
+    assert_eq!(
+        duplicate_at(&rig, retry),
+        Some(lsn),
+        "{:?}",
+        rig.out.get(&retry)
+    );
+    assert_eq!(rig.e.stats().records, records + 1);
+    assert_eq!(rig.value(R, &record(5)), Some(vec![1]));
+}
+
+/// A repeat of a command that waits in the middle of a chain: it waits
+/// behind it, gets its reply, and is not decided again.
+#[test]
+fn a_repeat_waits_behind_a_chain() {
+    let mut rig = Rig::new(small(), Mode::Cold);
+    let head = rig.send(b"k", Cmd::Append(record(77), 1));
+    let first = rig.send_idem(b"k", 1, Cmd::Append(record(5), 1));
+    let behind = rig.send(b"k", Cmd::Put(b"z".to_vec(), b"1".to_vec()));
+    let repeat = rig.send_idem(b"k", 1, Cmd::Append(record(5), 1));
+    rig.quiet();
+    assert_eq!(rig.e.stats().parked, 4);
+    rig.settle();
+    for t in [head, behind] {
+        assert!(rig.accepted(t), "{:?}", rig.out.get(&t));
+    }
+    let lsn = first_at(&rig, first);
+    assert_eq!(
+        duplicate_at(&rig, repeat),
+        Some(lsn),
+        "{:?}",
+        rig.out.get(&repeat)
+    );
+    assert_eq!(rig.value(R, &record(5)), Some(vec![1]), "decided twice");
+}
+
+/// Retries sent while the first copy may be set aside, on a stream where
+/// loads come in at random: each gets the first copy's position, and the
+/// log holds one record for each key.
+#[test]
+fn retry_waits_behind_first_copy() {
+    let mut rig = Rig::new(small(), Mode::Mixed(5));
+    let mut rng = Rng::new(17);
+    let mut firsts = Vec::new();
+    let mut retries = Vec::new();
+    let records = rig.e.stats().records;
+    for i in 0..64u32 {
+        let idem = 100 + u128::from(i);
+        let key = record(i);
+        firsts.push(rig.send_idem(&key, idem, Cmd::Append(key.clone(), 3)));
+        for _ in 0..rng.below(3) + 1 {
+            retries.push((i, rig.send_idem(&key, idem, Cmd::Append(key.clone(), 3))));
+        }
+        if rng.below(4) == 0 {
+            rig.turn();
+        }
+    }
+    rig.settle();
+    for (i, &first) in firsts.iter().enumerate() {
+        let lsn = first_at(&rig, first);
+        for &(j, retry) in &retries {
+            if j == i as u32 {
+                assert_eq!(duplicate_at(&rig, retry), Some(lsn), "key {i}");
+            }
+        }
+        assert_eq!(rig.value(R, &record(i as u32)), Some(vec![3]), "key {i}");
+    }
+    assert_eq!(rig.e.stats().records, records + 64);
+}
+
+// ---- leaving
+
+/// Requests set aside when the engine steps down or stops: each is
+/// answered once, as an inbox request is. A shutdown in order waits for
+/// them.
+#[test]
+fn parked_answered_once_on_leaving() {
+    let ends: [(&str, fn(&mut Rig), RefusalCode); 2] = [
+        (
+            "step-down",
+            |rig| rig.e.step_down(Some(2)),
+            RefusalCode::NotLeader,
+        ),
+        (
+            "stop",
+            |rig| rig.e.halt("the test stops it"),
+            RefusalCode::Stopped,
+        ),
+    ];
+    for (name, end, code) in ends {
+        let mut rig = Rig::new(small(), Mode::Cold);
+        let mut parked: Vec<u64> = (0..8).map(|i| cold(&mut rig, i, b"", b"")).collect();
+        parked.push(rig.ask(&record(30), Q::Get(R, record(30))));
+        rig.quiet();
+        assert_eq!(rig.e.stats().parked, 9, "{name}");
+        end(&mut rig);
+        rig.drain();
+        for t in &parked {
+            let refusal = rig
+                .refusal(*t)
+                .unwrap_or_else(|| panic!("{name}: {t} {:?}", rig.out.get(t)));
+            assert_eq!(refusal.code, code, "{name}");
+        }
+        assert_eq!(rig.e.stats().parked, 0, "{name}");
+        // Loads handed back after the end answer nothing again: `drain`
+        // fails on a second answer.
+        for _ in 0..4 {
+            rig.e.tick();
+            rig.pump();
+            rig.drain();
+        }
+    }
+
+    let mut rig = Rig::new(small(), Mode::Cold);
+    let parked: Vec<u64> = (0..8).map(|i| cold(&mut rig, i, b"", b"")).collect();
+    rig.quiet();
+    assert!(rig.e.close().is_err(), "closed with requests set aside");
+    rig.settle();
+    assert!(parked.iter().all(|&t| rig.accepted(t)));
+    rig.e.close().expect("closes once idle");
+}
+
+// ---- timers set aside
+
+fn set_timer(rig: &mut Rig, id: u64, due_secs: u64, key: Vec<u8>) {
+    let t = rig.send(
+        b"timers",
+        Cmd::SetTimer {
+            id,
+            due: due_secs * SECOND,
+            key,
+        },
+    );
+    rig.settle();
+    assert!(rig.accepted(t), "{:?}", rig.out.get(&t));
+}
+
+/// Commands set aside for their loads wait a minute before they are
+/// refused, so that a test may move the clock.
+fn patient() -> EngineConfig {
+    EngineConfig {
+        load_wait_ms: 60_000,
+        ..small()
+    }
+}
+
+/// A timer's command set aside for a load; the timer is cancelled; the load
+/// comes in: no record of the timer's command is written.
+#[test]
+fn timer_cancelled_while_parked_does_not_fire() {
+    let mut rig = Rig::new(patient(), Mode::Cold);
+    rig.at(1);
+    set_timer(&mut rig, 1, 2, record(1));
+    rig.at(3);
+    rig.quiet();
+    assert_eq!(rig.e.stats().parked, 1);
+    let t = rig.send(b"timers", Cmd::Cancel(1));
+    rig.quiet();
+    assert!(rig.accepted(t), "{:?}", rig.out.get(&t));
+    rig.settle();
+    assert_eq!(rig.value(R, &record(1)), None);
+    assert_eq!(rig.e.stats().timers, 0);
+    rig.same_state();
+}
+
+/// The same, with the timer set again under its id for later: the old
+/// command is dropped, and the new timer fires at its own time.
+#[test]
+fn timer_set_again_while_parked_is_kept() {
+    let mut rig = Rig::new(patient(), Mode::Cold);
+    rig.at(1);
+    set_timer(&mut rig, 1, 2, record(1));
+    rig.at(3);
+    rig.quiet();
+    assert_eq!(rig.e.stats().parked, 1);
+    let again = Cmd::SetTimer {
+        id: 1,
+        due: 10 * SECOND,
+        key: record(1),
+    };
+    let t = rig.send(b"timers", again);
+    rig.quiet();
+    assert!(rig.accepted(t), "{:?}", rig.out.get(&t));
+    rig.settle();
+    assert_eq!(
+        rig.value(R, &record(1)),
+        None,
+        "the old command was decided"
+    );
+    assert_eq!(rig.e.stats().timers, 1, "the new timer was lost");
+    rig.at(11);
+    rig.settle();
+    assert_eq!(rig.value(R, &record(1)), Some(vec![9]));
+    assert_eq!(rig.e.stats().timers, 0);
+    rig.same_state();
+}
+
+/// The same, with the timer set again for a time already past: it fires
+/// once its new command is decided, and the old one never is.
+#[test]
+fn a_timer_set_again_while_parked_fires_when_due() {
+    let mut rig = Rig::new(patient(), Mode::Cold);
+    rig.at(1);
+    set_timer(&mut rig, 1, 2, record(1));
+    rig.at(3);
+    rig.quiet();
+    assert_eq!(rig.e.stats().parked, 1);
+    let again = Cmd::SetTimer {
+        id: 1,
+        due: 2 * SECOND,
+        key: record(1),
+    };
+    let t = rig.send(b"timers", again);
+    rig.quiet();
+    assert!(rig.accepted(t), "{:?}", rig.out.get(&t));
+    rig.settle();
+    assert_eq!(
+        rig.value(R, &record(1)),
+        Some(vec![9]),
+        "fired once, and once only"
+    );
+    assert_eq!(rig.e.stats().timers, 0);
+    rig.same_state();
+}
+
+/// A timer's command set aside and 100 timers due after it: all 100 fire
+/// while it waits.
+#[test]
+fn a_parked_timer_does_not_hide_later_timers() {
+    let mut rig = Rig::new(patient(), Mode::Cold);
+    rig.at(1);
+    set_timer(&mut rig, 1, 2, record(1));
+    for i in 0..100u32 {
+        // A blind timer: its command puts without reading.
+        set_timer(&mut rig, 10 + u64::from(i), 3, point(i));
+    }
+    rig.at(4);
+    rig.quiet();
+    assert_eq!(rig.e.stats().parked, 1);
+    assert_eq!(rig.e.stats().timers_fired, 100);
+    rig.settle();
+    assert_eq!(rig.e.stats().timers_fired, 101);
+    assert_eq!(rig.value(R, &record(1)), Some(vec![9]));
+    assert_eq!(rig.value(R, &point(99)), Some(vec![9]));
+    rig.same_state();
+}
+
+/// A timer's command that cannot be set aside at a bound is dropped and
+/// its timer tried again after `timer_retry_ms`, counted; and one set aside
+/// when the engine steps down fires on the next engine.
+#[test]
+fn timer_set_aside_is_not_lost() {
+    let mut rig = Rig::new(
+        EngineConfig {
+            parked_commands_max: 1,
+            ..patient()
+        },
+        Mode::Cold,
+    );
+    rig.at(1);
+    set_timer(&mut rig, 1, 2, record(1));
+    let parked = cold(&mut rig, 9, b"", b"");
+    rig.quiet();
+    rig.at(3);
+    rig.quiet();
+    assert!(rig.e.stats().timer_retries >= 1, "{:?}", rig.e.stats());
+    assert_eq!(rig.e.stats().timers, 1);
+    rig.settle();
+    assert!(rig.accepted(parked));
+    rig.at(4);
+    rig.settle();
+    assert_eq!(rig.value(R, &record(1)), Some(vec![9]));
+    assert_eq!(rig.e.stats().timers, 0);
+    rig.same_state();
+
+    // Across a change of view.
+    let mut rig = Rig::new(patient(), Mode::Cold);
+    rig.at(1);
+    set_timer(&mut rig, 2, 2, record(2));
+    rig.at(3);
+    rig.quiet();
+    assert_eq!(rig.e.stats().parked, 1);
+    rig.e.step_down(None);
+    rig.drain();
+    rig.reopen();
+    rig.at(4);
+    rig.settle();
+    assert_eq!(rig.value(R, &record(2)), Some(vec![9]));
+    rig.same_state();
+}
+
+/// A timer whose command is dropped at a bound 100 times in a row is named
+/// by its id, and no longer once it fires.
+#[test]
+fn a_timer_retried_100_times_in_a_row_is_named() {
+    let mut rig = Rig::new(
+        EngineConfig {
+            parked_commands_max: 1,
+            ..patient()
+        },
+        Mode::Cold,
+    );
+    rig.at(1);
+    set_timer(&mut rig, 4, 2, record(4));
+    let parked = cold(&mut rig, 9, b"", b"");
+    rig.quiet();
+    for ms in 0..2_000 {
+        rig.e.set_time(Timestamp(3 * SECOND + ms * 1_000_000));
+        rig.e.tick();
+        rig.drain();
+    }
+    let s = rig.e.stats();
+    assert!(s.timer_retries >= 100, "{s:?}");
+    assert_eq!(s.timers_stuck, 1, "{s:?}");
+    assert_eq!(rig.e.stuck_timers(), vec![4]);
+    rig.settle();
+    assert!(rig.accepted(parked));
+    rig.at(6);
+    rig.settle();
+    assert_eq!(rig.value(R, &record(4)), Some(vec![9]));
+    assert!(rig.e.stuck_timers().is_empty());
+}
+
+// ---- the standby that waits
+
+/// The standby stops applying, so R stays where it is: the engine refuses
+/// at `pin_bytes`, each refusal in the call that brings the command, with
+/// no run of `decide`; once the standby goes on, commands flow again.
+#[test]
+fn refuses_when_the_standby_waits() {
+    let mut rig = Rig::new(small(), Mode::Cold);
+    rig.follows = false;
+    let fill = |i: u32| {
+        let command = Cmd::Fill {
+            from: i * 2_000,
+            n: 2_000,
+            len: 4_000,
+        };
+        (b"fill".to_vec(), command)
+    };
+    assert_eq!(until_refused(&mut rig, "pin_bytes", fill), 2);
+    for i in 0..16 {
+        let (key, command) = fill(100 + i);
+        let runs = rig.app.runs("");
+        let t = rig.send(&key, command);
+        refused_at(&mut rig, t, "pin_bytes");
+        assert_eq!(rig.app.runs(""), runs);
+    }
+    flows_again(&mut rig, fill);
+}
+
+// ---- the standby's store and a start at the head
+
+/// The standby writes through the store it holds, and its snapshot carries
+/// the store's checkpoint. An engine opened from that snapshot below the
+/// head is brought to the head through the store before it decides, with
+/// an empty table and the tables at the head: a single node starts at the
+/// head of its log, as a promotion would (DX28066). A copy made for an
+/// engine holds the tables at its position, and is not saved.
+#[test]
+fn a_single_node_starts_at_the_head_through_its_store() {
+    let mut rig = Rig::new(small(), Mode::Cold);
+    for i in 0..40u32 {
+        let key = record(i);
+        let t = rig.send(&key, Cmd::Put(key.clone(), vec![i as u8; 3]));
+        rig.settle();
+        assert!(rig.accepted(t));
+    }
+    let last = rig.log.last();
+    let mid = Lsn(last.0 / 2);
+    let mut standby = Core::new(Arc::clone(&rig.app), 0, 1024, 1 << 20);
+    let mut reader = rig.log.reader().expect("a reader of the log");
+    reader
+        .read(Lsn(1), mid.0 as usize, &mut |lsn, payload| {
+            standby
+                .apply_record(lsn, payload)
+                .expect("the standby applies it");
+            Ok(())
+        })
+        .expect("the log reads");
+    let mut bytes = Vec::new();
+    assert!(standby.snapshot(&mut bytes));
+    let restored = Core::restore(Arc::clone(&rig.app), 0, 1024, 1 << 20, mid, &bytes)
+        .expect("the snapshot restores with its tables");
+    let copy = restored
+        .duplicate()
+        .expect("copied")
+        .expect("the copy holds the tables at its position");
+    let version = copy.tables_version().expect("a version");
+    assert_eq!(version.position(), mid);
+    assert_eq!(
+        version.get_in_memory(R, &record(0)).expect("in memory"),
+        Some(&[0u8; 3][..])
+    );
+    assert!(
+        !copy.snapshot(&mut Vec::new()),
+        "a copy that holds no store is not saved"
+    );
+
+    rig.e = E::open(
+        Arc::clone(&rig.app),
+        (),
+        Box::new(rig.log.reopen()),
+        Some((mid, &bytes[..])),
+        rig.cfg.clone(),
+    )
+    .expect("the engine opens at the head");
+    assert_eq!(rig.e.assigned(), last);
+    rig.e.take_version(Arc::clone(&rig.newest));
+    rig.kept.clear();
+    // Keys written below the snapshot and above it read as written.
+    for i in [0, 39] {
+        assert_eq!(rig.value(R, &record(i)), Some(vec![i as u8; 3]));
+    }
+    let key = record(39);
+    let t = rig.send(&key, Cmd::Append(key.clone(), 1));
+    rig.settle();
+    assert!(rig.accepted(t));
+    rig.same_state();
 }

@@ -14,7 +14,7 @@ use zr_core::{
 };
 use zr_testkit::MemLog;
 
-use zero_rs_engine::{Caller, CaughtUp, Engine, EngineConfig, Outcome, POISONED};
+use zero_rs_engine::{Caller, CaughtUp, Core, Engine, EngineConfig, Outcome, POISONED};
 
 /// The command [`Moody`] cannot decide.
 const UNDECIDED: u64 = 13;
@@ -241,6 +241,10 @@ const CALLS: &[(&str, &str)] = &[
     ("next_load", "nothing"),
     ("loaded", "nothing"),
     ("residency", "reads"),
+    ("wants_state", "reads"),
+    ("rebuild", "error"),
+    ("window_breaches", "reads"),
+    ("stuck_timers", "reads"),
 ];
 
 /// Makes every call a driver can make on `e`, in which the application has
@@ -283,6 +287,8 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     // error
     assert!(matches!(e.close(), Err(LogError::Stopped)));
     assert!(matches!(e.reader(), Err(LogError::Stopped)));
+    let copy = Core::new(Arc::new(Moody), 0, 1024, 1 << 20);
+    assert!(e.rebuild(copy).is_err());
     // nothing
     let now = e.now();
     e.set_time(now);
@@ -303,6 +309,11 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.take_version(Arc::new(EmptyVersion));
     assert!(e.next_load().is_none());
     assert!(e.residency().is_none());
+    // Nor does it wait for a copy of its state, or keep breaches or timers
+    // tried again.
+    assert!(e.wants_state().is_none());
+    assert!(e.window_breaches().is_empty());
+    assert!(e.stuck_timers().is_empty());
     // No call that returned made the engine whole again.
     assert!(e.is_poisoned());
     assert_eq!(e.stop_reason(), Some(POISONED));

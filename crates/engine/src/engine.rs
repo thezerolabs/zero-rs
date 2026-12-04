@@ -160,6 +160,10 @@ pub struct EngineConfig {
     /// How long a request set aside waits for its loads, in milliseconds,
     /// before it is refused as overloaded.
     pub load_wait_ms: u32,
+    /// For an application with tables: how long a timer waits, in
+    /// milliseconds, before it fires again after its command was dropped at
+    /// a bound or after its runs missed.
+    pub timer_retry_ms: u32,
 }
 
 impl Default for EngineConfig {
@@ -189,6 +193,7 @@ impl Default for EngineConfig {
             parked_commands_bytes: 64 << 20,
             loads_max: 1024,
             load_wait_ms: 2000,
+            timer_retry_ms: 10,
         }
     }
 }
@@ -495,6 +500,17 @@ pub struct EngineStats {
     pub table_refusals: u64,
     /// Entries the engine's table evicted.
     pub evicted: u64,
+    /// Records refused because their facts named, or their `apply` wrote,
+    /// more than one record may.
+    pub limit_breaches: u64,
+    /// Of those, the ones after which the engine was built again.
+    pub limit_rebuilds: u64,
+    /// Nanoseconds the partition has spent within a minute of a breach.
+    pub window_nanos: u64,
+    /// Commands of timers dropped and tried again.
+    pub timer_retries: u64,
+    /// Timers whose commands were dropped 100 times in a row.
+    pub timers_stuck: u64,
     /// Requests set aside, now.
     pub parked: usize,
     /// Outcomes of requests waiting for the disk, now.
@@ -3516,6 +3532,30 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     #[doc(hidden)]
     pub fn residency(&self) -> Option<Arc<Residency>> {
         self.tables.as_ref().map(|t| Arc::clone(&t.residency))
+    }
+
+    /// Not built yet.
+    #[doc(hidden)]
+    pub fn wants_state(&self) -> Option<Lsn> {
+        None
+    }
+
+    /// Not built yet.
+    #[doc(hidden)]
+    pub fn rebuild(&mut self, _core: Core<A>) -> Result<(), EngineError> {
+        Err(EngineError::Snapshot("not built yet".into()))
+    }
+
+    /// Not built yet.
+    #[doc(hidden)]
+    pub fn window_breaches(&self) -> Vec<(Vec<u8>, u64)> {
+        Vec::new()
+    }
+
+    /// Not built yet.
+    #[doc(hidden)]
+    pub fn stuck_timers(&self) -> Vec<u64> {
+        Vec::new()
     }
 
     // ---- inside
