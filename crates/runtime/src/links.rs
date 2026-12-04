@@ -2491,4 +2491,84 @@ mod tests {
         assert_eq!((stats.received, stats.refused), (1, 1), "{stats:?}");
         links.stop();
     }
+
+    #[test]
+    fn a_hello_that_reaches_another_replica_than_the_one_dialled_is_refused_at_both_ends_and_the_live_link_stays()
+     {
+        // Node 0's list of peers is wrong: it has replica 2 at replica 1's
+        // address.
+        let listeners: Vec<TcpListener> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let wrong = vec![peers[0], peers[1], peers[1]];
+        let mut listeners = listeners.into_iter();
+        let cfg = LinkConfig {
+            cluster_id: 7,
+            queue: 1024,
+            max_backoff: Duration::from_millis(20),
+            ..LinkConfig::default()
+        };
+        let la = TcpLinks::new(0, listeners.next().unwrap(), wrong, cfg).unwrap();
+        let lb = TcpLinks::new(1, listeners.next().unwrap(), peers, cfg).unwrap();
+        let _held = listeners.next().unwrap();
+        let ca = Arc::new(Collect(Mutex::new(Vec::new())));
+        let cb = Arc::new(Collect(Mutex::new(Vec::new())));
+        la.start(ca).unwrap();
+        lb.start(cb.clone()).unwrap();
+        // Message `n` from replica 0.
+        let numbered = |n: u64| {
+            let mut out = Vec::new();
+            zr_cluster::Message::new(7, 3, 0, n, zr_cluster::Body::StartViewChange)
+                .encode(&mut out);
+            Bytes::from(out)
+        };
+        let mut sent = 0u64;
+        let send = |sent: &mut u64| {
+            if la.send(1, AT, numbered(*sent)) {
+                *sent += 1;
+            }
+        };
+        send(&mut sent);
+        wait_for(|| !lock(&cb.0).is_empty());
+        assert_eq!(la.stats().connects, 1);
+
+        // While the link to replica 1 carries messages, node 0 dials replica
+        // 2, and reaches replica 1.
+        let wrong = LinkRefusal::OtherNode {
+            expected: 2,
+            said: 1,
+        };
+        let refused = |links: &TcpLinks, peer: u16, dialled: bool| {
+            links
+                .refusals()
+                .iter()
+                .any(|r| (r.peer, r.dialled, r.why) == (Some(peer), dialled, wrong))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(refused(&la, 2, true) && refused(&lb, 0, false)) {
+            assert!(
+                Instant::now() < deadline,
+                "{:?} {:?}",
+                la.refusals(),
+                lb.refusals()
+            );
+            la.send(2, AT, numbered(u64::MAX));
+            send(&mut sent);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for _ in 0..5 {
+            send(&mut sent);
+        }
+        wait_for(|| lock(&cb.0).len() as u64 == sent);
+        // Every message to replica 1 came, in order, over the one connection
+        // node 0 made.
+        assert_eq!(*lock(&cb.0), (0..sent).map(numbered).collect::<Vec<_>>());
+        let (a, b) = (la.stats(), lb.stats());
+        assert_eq!((a.connects, a.sent), (1, sent), "{a:?}");
+        assert_eq!(b.received, sent, "{b:?}");
+        assert!(b.refused >= 1, "{b:?}");
+        la.stop();
+        lb.stop();
+    }
 }
