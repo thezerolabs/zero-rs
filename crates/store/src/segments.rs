@@ -2679,6 +2679,11 @@ mod tests {
         }
     }
 
+    /// The bytes of segment `seq`.
+    fn file_bytes(disk: &SimDisk, seq: u64) -> Vec<u8> {
+        disk.read_file(LOG, &segment_file(seq)).unwrap()
+    }
+
     #[test]
     fn a_segment_whose_removal_a_failed_directory_sync_left_in_doubt_never_stops_a_start() {
         let mut back = 0;
@@ -4323,6 +4328,48 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn a_whole_frame_in_a_later_file_after_an_open_end_withholds_the_superblock_and_the_start_writes_nothing()
+     {
+        // Three batches to a segment: the fourth goes to the second file,
+        // after the mark that closes the first. The header of the third and
+        // its copy rot, so the log ends open at 3; the mark that closes the
+        // first file and both marks of the fourth rot too, and the fourth's
+        // frame stays whole. The fourth was answered, and nothing shows that
+        // it follows the third.
+        let disk = formatted(51);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        append(&mut store, 4, b"answered");
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        assert_eq!(place(&store, 4), (2, 2, 1));
+        drop(store);
+        for unit in [8, 9, 10] {
+            lose(&disk, 1, unit, Loss::Rot);
+        }
+        for unit in [1, 3] {
+            lose(&disk, 2, unit, Loss::Rot);
+        }
+        let before = (file_bytes(&disk, 1), file_bytes(&disk, 2));
+        for start in 0..2 {
+            let (store, found, _) = boot_n(&disk, 12);
+            assert!(
+                found.superblock.is_none() || firsts(&found) == [1, 2, 3, 4],
+                "start {start}: the superblock reported, and the fourth batch, answered, not: {:?}",
+                found_as(&found)
+            );
+            assert!(
+                file_bytes(&disk, 1) == before.0,
+                "start {start} wrote in the first file"
+            );
+            assert!(
+                disk.read_file(LOG, &segment_file(2)).as_ref() == Some(&before.1),
+                "start {start} changed or removed the file that holds the fourth frame"
+            );
+            drop(store);
+            disk.crash();
+        }
     }
 
     #[test]
