@@ -2474,10 +2474,12 @@ mod tests {
         raw.write_all(&bytes).unwrap();
         wait_for(|| lock(&got.0).len() == 1);
         assert_eq!(lock(&got.0)[0], message_from(1));
+        // Each frame skipped is counted: the empty one, the one of an
+        // unknown kind and the second hello.
         let stats = links.stats();
         assert_eq!(
             (stats.skipped, stats.refused, stats.received),
-            (2, 0, 1),
+            (3, 0, 1),
             "{stats:?}"
         );
         // A frame of the node longer than a message may be cuts it off.
