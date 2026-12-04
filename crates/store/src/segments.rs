@@ -2654,6 +2654,31 @@ mod tests {
         found.batches.iter().map(|b| b.first).collect()
     }
 
+    /// How a unit holding a record is lost.
+    #[derive(Clone, Copy, Debug)]
+    enum Loss {
+        /// It rots: a bit of it flips, and it is neither what was written
+        /// nor zero.
+        Rot,
+        /// It is gone: zero, as a write the drive reported durable and
+        /// dropped leaves a unit that held nothing before.
+        Gone,
+    }
+
+    /// Loses unit `unit` of segment `seq` as `loss` says.
+    fn lose(disk: &SimDisk, seq: u64, unit: u64, loss: Loss) {
+        match loss {
+            Loss::Rot => {
+                assert!(disk.corrupt(LOG, &segment_file(seq), unit * UNIT + 8, 0x01));
+            }
+            Loss::Gone => {
+                let mut file = disk.dir(LOG).open(&segment_file(seq)).unwrap();
+                file.write_at(unit * UNIT, &[0; UNIT as usize]).unwrap();
+                file.sync().unwrap();
+            }
+        }
+    }
+
     #[test]
     fn a_segment_whose_removal_a_failed_directory_sync_left_in_doubt_never_stops_a_start() {
         let mut back = 0;
@@ -4047,13 +4072,14 @@ mod tests {
         // position, and a start that cannot show both reports no superblock.
 
         /// The log after a crash of `kind` once `stop` steps of the fourth
-        /// append were taken, with the units `rot` names for the number of
-        /// batches answered rotten; the batches answered, and the fourth.
+        /// append were taken, with the units `damage` names for the number
+        /// of batches answered lost as it says; the batches answered, and
+        /// the fourth.
         fn layout(
             seed: u64,
             stop: usize,
             kind: usize,
-            rot: &dyn Fn(usize) -> Vec<u64>,
+            damage: &dyn Fn(usize) -> Vec<(u64, Loss)>,
         ) -> (SimDisk, Vec<Bytes>, Bytes) {
             let disk = formatted(seed);
             let (mut store, _, _) = boot(&disk);
@@ -4085,8 +4111,8 @@ mod tests {
                 disk.crash();
             }
             disk.set_faults(Faults::default());
-            for unit in rot(answered.len()) {
-                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            for (unit, loss) in damage(answered.len()) {
+                lose(&disk, 1, unit, loss);
             }
             (disk, answered, fourth)
         }
@@ -4138,15 +4164,15 @@ mod tests {
             seed: u64,
             stop: usize,
             kind: usize,
-            rot: &dyn Fn(usize) -> Vec<u64>,
+            damage: &dyn Fn(usize) -> Vec<(u64, Loss)>,
             alone: bool,
         ) -> bool {
-            let (disk, answered, fourth) = layout(seed, stop, kind, rot);
+            let (disk, answered, fourth) = layout(seed, stop, kind, damage);
             if let Some(what) = judge(&disk, &answered, &fourth, alone) {
                 failures.push(format!("{told}: {what}"));
             }
             for at in 1.. {
-                let (disk, answered, fourth) = layout(seed, stop, kind, rot);
+                let (disk, answered, fourth) = layout(seed, stop, kind, damage);
                 let log = disk.dir(LOG);
                 match SegmentStore::start(log, disk.dir(META), shape(16), Some(at)) {
                     Ok(Some(_)) => break,
@@ -4172,7 +4198,9 @@ mod tests {
         // rot: only the mark at the head of the third write says where a
         // batch starts, and nothing says that the fourth is not part of the
         // third. The start cannot show that its last batch is one batch.
-        let merged = |_: usize| -> Vec<u64> { vec![8, 9, 10, 11, 12] };
+        let merged = |_: usize| -> Vec<(u64, Loss)> {
+            [8, 9, 10, 11, 12].map(|unit| (unit, Loss::Rot)).to_vec()
+        };
         let told = "the third and the fourth as one run";
         case(&mut failures, told, 0x1a57, usize::MAX, 0, &merged, false);
         let mut cases = 1;
@@ -4192,9 +4220,9 @@ mod tests {
                     let mut units = Vec::new();
                     for b in n + 1 - depth..=n {
                         let at = 2 + 3 * (b as u64 - 1);
-                        units.push(at);
+                        units.push((at, Loss::Rot));
                         if covers {
-                            units.push(at + 1);
+                            units.push((at + 1, Loss::Rot));
                         }
                     }
                     units
@@ -4213,6 +4241,82 @@ mod tests {
                 }
             }
         }
+        // Then any other loss of records of the last one, two or three
+        // batches answered that leaves each its header, the copy of it, or
+        // the mark at the head of its write, and no loss at all. A batch's
+        // records lie at these units past 3 for each batch before it: the
+        // mark at the head of its write, its frame, the mark that covers it.
+        const HEAD: u64 = 1;
+        const FRAME: u64 = 2;
+        const COVERS: u64 = 3;
+        use Loss::{Gone, Rot};
+        // What is lost, the records lost of each batch, and how many of the
+        // last batches lose them.
+        type Set<'a> = (&'a str, &'a [(u64, Loss)], usize);
+        let sets: [Set<'_>; 8] = [
+            ("nothing", &[], 1),
+            ("the marks at the head", &[(HEAD, Rot)], 3),
+            ("the copies", &[(COVERS, Rot)], 3),
+            (
+                "the marks at the head and the headers",
+                &[(HEAD, Rot), (FRAME, Rot)],
+                3,
+            ),
+            (
+                "the marks at the head and the copies",
+                &[(HEAD, Rot), (COVERS, Rot)],
+                3,
+            ),
+            ("the first writes, lost", &[(HEAD, Gone), (FRAME, Gone)], 3),
+            ("the covering marks, lost", &[(COVERS, Gone)], 3),
+            (
+                "the covering marks, lost, and the marks at the head",
+                &[(COVERS, Gone), (HEAD, Rot)],
+                3,
+            ),
+        ];
+        for (lost, set, depths) in sets {
+            for depth in 1..=depths {
+                let damage = move |n: usize| {
+                    let mut units = Vec::new();
+                    for b in n + 1 - depth..=n {
+                        for (at, loss) in set {
+                            units.push((at + 3 * (b as u64 - 1), *loss));
+                        }
+                    }
+                    units
+                };
+                for (kind, crash) in KINDS.iter().enumerate() {
+                    for stop in 0.. {
+                        cases += 1;
+                        let seed = 0x1a57_0000 + cases;
+                        let told = format!(
+                            "{lost} of the last {depth}, {crash} after {stop} steps of the fourth append"
+                        );
+                        if case(&mut failures, &told, seed, stop, kind, &damage, true) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Last, a whole frame the start cannot take: the header of the
+        // third batch and its copy rot, and both marks of the fourth, whose
+        // frame stays whole. The third is open, so nothing shows that the
+        // fourth follows it, and the fourth was answered.
+        let after_open =
+            |_: usize| -> Vec<(u64, Loss)> { [8, 9, 10, 12].map(|unit| (unit, Rot)).to_vec() };
+        let told = "a whole fourth frame after the third, open";
+        case(
+            &mut failures,
+            told,
+            0x1a58,
+            usize::MAX,
+            0,
+            &after_open,
+            false,
+        );
+        cases += 1;
         assert!(
             failures.is_empty(),
             "{} of {cases} cases broke the contract:\n{}",
