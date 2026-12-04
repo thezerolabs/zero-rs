@@ -900,6 +900,13 @@ impl Rig {
         }
         let core = self.copy_at(at);
         self.e.rebuild(core).expect("the engine takes the copy");
+        // A copy at the start of the log holds a store of its own, whole in
+        // memory, and the engine takes its version. The rig's engine reads
+        // the standby's version in the rig's mode instead, as it would
+        // from a store that pages.
+        if self.newest.position() >= at {
+            self.e.take_version(Arc::clone(&self.newest));
+        }
         true
     }
 
@@ -2246,7 +2253,7 @@ fn a_breach_inside_the_window_keeps_parked_commands() {
     let t = rig.send(b"b", breaking(1));
     rig.flush_breach();
     too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
-    assert!(rig.out.get(&parked).is_none(), "{:?}", rig.out.get(&parked));
+    assert!(!rig.out.contains_key(&parked), "{:?}", rig.out.get(&parked));
     assert_eq!(rig.e.stats().parked, 1);
     rig.settle();
     assert!(rig.accepted(parked), "{:?}", rig.out.get(&parked));
@@ -2546,12 +2553,16 @@ fn retry_waits_behind_first_copy() {
 
 // ---- leaving
 
+/// How the engine leaves, how that is done to it, and the code its
+/// requests set aside are refused with.
+type Leaving = (&'static str, fn(&mut Rig), RefusalCode);
+
 /// Requests set aside when the engine steps down or stops: each is
 /// answered once, as an inbox request is. A shutdown in order waits for
 /// them.
 #[test]
 fn parked_answered_once_on_leaving() {
-    let ends: [(&str, fn(&mut Rig), RefusalCode); 2] = [
+    let ends: [Leaving; 2] = [
         (
             "step-down",
             |rig| rig.e.step_down(Some(2)),
