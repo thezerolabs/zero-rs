@@ -2184,7 +2184,8 @@ fn every_limit_on_an_empty_table() {
     let value = limits::VALUE_BYTES as u32;
     // The limit, a command at it and a record it wrote, if any, and a
     // command past it with the count its refusal names.
-    let cases: Vec<(&str, Cmd, Option<(TableId, Vec<u8>)>, Cmd, usize)> = vec![
+    type Case = (&'static str, Cmd, Option<(TableId, Vec<u8>)>, Cmd, usize);
+    let cases: Vec<Case> = vec![
         (
             "key bytes",
             Cmd::Put(big(limits::KEY_BYTES), b"v".to_vec()),

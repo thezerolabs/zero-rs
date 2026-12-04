@@ -365,6 +365,9 @@ fn path_1_within_a_minute_of_a_breach() {
         let mut arms = [false, true];
         arms.rotate_left(round % 2);
         let (mut outside, mut within, mut rebuild, mut refused) = (0.0, 0.0, 0.0, 0);
+        // When the breaking command was answered, and the first refusal
+        // after it: when, and why.
+        let (mut broke, mut first) = (0.0, None);
         for breach in arms {
             let runtime = shelf();
             let handle = runtime.handle();
@@ -384,11 +387,18 @@ fn path_1_within_a_minute_of_a_breach() {
                     Outcome::Refused(r) => assert_eq!(r.code, RefusalCode::TooLarge, "{r:?}"),
                     _ => panic!("the breaking record is refused"),
                 }
+                broke = start.elapsed().as_secs_f64() * 1e3;
                 loop {
                     let (key, command) = five(0);
                     match handle.command(key, command).wait() {
                         Outcome::Accepted { .. } => break,
-                        Outcome::Refused(_) => refused += 1,
+                        Outcome::Refused(r) => {
+                            refused += 1;
+                            if first.is_none() {
+                                let ms = start.elapsed().as_secs_f64() * 1e3;
+                                first = Some(format!("{ms:.2} ms, {:?}: {}", r.code, r.detail));
+                            }
+                        }
                         _ => panic!("neither accepted nor refused"),
                     }
                 }
@@ -412,8 +422,10 @@ fn path_1_within_a_minute_of_a_breach() {
         println!(
             "timing: path 1 and a breach, round {round}: {outside:.0} decided a second with no \
              breach, {within:.0} within the minute after one ({:.1}%); {rebuild:.2} ms from the \
-             breaking command to the first decided after it, {refused} refused meanwhile",
-            ratio * 100.0
+             breaking command to the first decided after it, {refused} refused meanwhile; the \
+             breaking command answered at {broke:.2} ms, the first refusal at {}",
+            ratio * 100.0,
+            first.as_deref().unwrap_or("none")
         );
         figures[0].push(ratio);
         figures[1].push(rebuild);

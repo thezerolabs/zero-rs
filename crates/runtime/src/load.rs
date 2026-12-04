@@ -1067,6 +1067,86 @@ mod tests {
         runtime.shutdown();
     }
 
+    /// The engine built again after a breach reads from the version of the
+    /// copy it was built from: with the standby publishing one version of
+    /// its own, after the first of eight records, and none after, the first
+    /// command after the rebuild is decided, none set aside is refused for
+    /// loads that did not come, and the keys written before the breach read
+    /// back.
+    #[test]
+    fn the_engine_built_again_reads_from_its_copys_version() {
+        let runtime = start(1, |cfg| {
+            cfg.publish_gap = LONG;
+            cfg.publish_floor = LONG;
+        });
+        let handle = runtime.handle();
+        let tables = Arc::clone(
+            runtime.shared.parts[0]
+                .tables
+                .get()
+                .expect("the shelf has tables"),
+        );
+        let start = tables.newest().position();
+        let deadline = Instant::now() + LONG;
+        let mut first = start;
+        for n in 0..8 {
+            let bump = Command::Bump { item: item(n) };
+            match handle.command(item(n), bump).wait() {
+                Outcome::Accepted { reply, .. } => assert_eq!(reply, 0, "item {n}"),
+                other => panic!("a bump is accepted: {other:?}"),
+            }
+            if n == 0 {
+                // A reader waits, so the standby publishes its first
+                // version, which holds the first record alone.
+                while tables
+                    .wait(start.next(), Duration::from_millis(5))
+                    .position()
+                    <= start
+                {
+                    assert!(Instant::now() < deadline, "the standby never published");
+                }
+                first = tables.newest().position();
+            }
+        }
+        // The standby published nothing after its first version: the
+        // loaders' slot is below the head.
+        assert!(first > start, "{first:?}");
+        assert_eq!(tables.newest().position(), first);
+        let put = Command::Put {
+            item: b"big".to_vec(),
+            value: vec![7; zr_core::limits::VALUE_BYTES + 1],
+        };
+        match handle.command(b"big".to_vec(), put).wait() {
+            Outcome::Refused(r) => assert_eq!(r.code, RefusalCode::TooLarge, "{r:?}"),
+            other => panic!("the record that breaks its limits is refused: {other:?}"),
+        }
+        let mut n = 0;
+        while n < 8 {
+            let bump = Command::Bump { item: item(n) };
+            match handle.command(item(n), bump).wait() {
+                // Each item was bumped once before.
+                Outcome::Accepted { reply, .. } => {
+                    assert_eq!(reply, 1, "item {n}");
+                    n += 1;
+                }
+                Outcome::Refused(r) => {
+                    assert_eq!(r.code, RefusalCode::Overloaded, "{r:?}");
+                    assert!(!r.detail.contains("load_wait_ms"), "{r:?}");
+                    assert!(
+                        Instant::now() < deadline,
+                        "the engine was never built again"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                other => panic!("a bump is accepted or refused: {other:?}"),
+            }
+        }
+        let s = stats(&runtime, 0);
+        assert_eq!((s.limit_breaches, s.limit_rebuilds), (1, 1), "{s:?}");
+        assert_eq!(s.table_refusals, 0, "{s:?}");
+        runtime.shutdown();
+    }
+
     /// Bumps `n` through `port` as request `request`, and waits for it to be
     /// accepted.
     fn bump(port: &mut EdgePort<Shelf>, request: u64, n: u64) {
