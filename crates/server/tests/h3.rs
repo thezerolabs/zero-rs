@@ -1022,6 +1022,44 @@ fn the_streams_of_one_http3_connection_add_up_against_its_share() {
     runtime.shutdown();
 }
 
+#[test]
+fn an_http3_body_larger_than_the_connections_share_is_answered_413_with_no_retry() {
+    // The budget has room for the body many times over; a connection's
+    // share of it has not.
+    const SHARE: usize = 40_000;
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .configure(|c| {
+            c.memory_budget = 1 << 20;
+            c.connection_share = Some(SHARE);
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http3).unwrap();
+
+    // A byte more than a share: it could never be held, so it is refused
+    // as too large, with nothing that says to try again.
+    let mut h3 = H3::connect(addr);
+    let upload = h3.start("/blobs", &[b'x'; SHARE + 1]);
+    let refused = h3.response(upload);
+    assert_eq!(refused.status, 413, "{refused:?}");
+    assert_eq!(refused.header("retry-after"), None, "{refused:?}");
+    assert_eq!(refused.header("zr-retry-after-ms"), None, "{refused:?}");
+    let counted = server.memory_refused();
+    assert!(counted.share >= 1, "{counted:?}");
+    assert_eq!(counted.full, 0, "{counted:?}");
+    h3.until("the budget to come back", |_| server.memory_held() == 0);
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// An authentication check that lets every message through and names
 /// nobody, without saying that it means to let anonymous messages in.
 struct Unnamed;

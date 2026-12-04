@@ -1800,12 +1800,16 @@ fn one_connection_cannot_hold_more_than_its_share_while_another_still_gets_memor
     wait_for("both parts held", || server.memory_held() == 170_000);
     assert_eq!(server.memory_refused(), Refused::default());
 
-    // 40,000 bytes more would take the first past its share. It is
-    // refused, though the budget has room for them many times over, and
-    // the refusal is counted as its share's.
+    // 40,000 bytes more would take the first past its share. Its body is
+    // larger than a whole share and could never be held, so it is refused
+    // as too large, with nothing that says to try again, though the budget
+    // has room for it many times over; the refusal is counted as its
+    // share's.
     first.write_all(&[b'x'; 40_000]).unwrap();
     let refused = read_response(&mut BufReader::new(&first));
-    assert_eq!(refused.status, 503, "{refused:?}");
+    assert_eq!(refused.status, 413, "{refused:?}");
+    assert_eq!(refused.header("retry-after"), None, "{refused:?}");
+    assert_eq!(refused.header("zr-retry-after-ms"), None, "{refused:?}");
     let counted = server.memory_refused();
     assert!(counted.share >= 1, "{counted:?}");
     assert_eq!((counted.full, counted.replies), (0, 0), "{counted:?}");
@@ -1823,7 +1827,7 @@ fn one_connection_cannot_hold_more_than_its_share_while_another_still_gets_memor
 
     // A share can be used to its last byte: a body of a whole share is
     // held, by the carrier until its last byte and then while its blob is
-    // stored. A body one byte longer could not be held while it is stored.
+    // stored.
     let mut third = start(SHARE, SHARE - 1);
     wait_for("all of a share but a byte held", || {
         server.memory_held() == SHARE - 1
@@ -1833,7 +1837,21 @@ fn one_connection_cannot_hold_more_than_its_share_while_another_still_gets_memor
     assert_eq!(stored.status, 201, "{stored:?}");
     let after = server.memory_refused();
     assert_eq!((after.share, after.full), (counted.share, 0), "{after:?}");
-    drop((first, second, third));
+    wait_for("the third connection's bytes to come back", || {
+        server.memory_held() == 0
+    });
+
+    // A body one byte longer: the carrier holds a whole share of it, and
+    // with its last byte it could never be held while its blob is stored.
+    // It is refused as too large, with nothing that says to try again.
+    let mut fourth = start(SHARE + 1, SHARE);
+    wait_for("a whole share held", || server.memory_held() == SHARE);
+    fourth.write_all(b"x").unwrap();
+    let refused = read_response(&mut BufReader::new(&fourth));
+    assert_eq!(refused.status, 413, "{refused:?}");
+    assert_eq!(refused.header("retry-after"), None, "{refused:?}");
+    assert_eq!(refused.header("zr-retry-after-ms"), None, "{refused:?}");
+    drop((first, second, third, fourth));
     wait_for("the budget to come back", || server.memory_held() == 0);
     server.shutdown();
     runtime.shutdown();
