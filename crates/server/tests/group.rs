@@ -151,19 +151,83 @@ fn a_backup_names_the_primary_to_a_client_that_reads_it_and_tells_an_older_one_i
     }
 }
 
+/// Sends a message that is safe to send again until no node refuses it for
+/// want of a primary, for `PATIENCE` at the most: a slow machine can have
+/// the group choose a new primary at any time. Returns the reply, and the
+/// node each such refusal named as the primary, if it named one.
+fn until_taken(
+    group: &mut GroupClient,
+    mut send: impl FnMut(&mut GroupClient) -> std::io::Result<Reply>,
+) -> (Reply, Vec<Option<u16>>) {
+    let deadline = Instant::now() + PATIENCE;
+    let mut refusals = Vec::new();
+    loop {
+        match send(group).unwrap() {
+            Reply::Refused(refusal) if refusal.code == RefusalCode::NotLeader => {
+                refusals.push(refusal.leader);
+                assert!(
+                    Instant::now() < deadline,
+                    "the group found no primary: {refusals:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            reply => return (reply, refusals),
+        }
+    }
+}
+
 #[test]
 fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
     let (mut nodes, addrs) = group();
-    let primary = primary_of(&addrs, "bob");
-    let mut group = GroupClient::new(addrs.clone());
-    group.set_read_timeout(Some(PATIENCE)).unwrap();
-    group.set_node((primary + 1) % 3);
+    // Sent first to a backup, the client follows the backup's hint to the
+    // primary in one hop, and from then on sends straight there. That is
+    // so while every node knows the primary and keeps it, which a slow
+    // machine need not let them: a backup may not yet have heard from the
+    // primary the group chose first, or, left unrun for an election
+    // timeout, may start choosing another. A try in which that happened
+    // shows it without asking the client under test: a refusal for want of
+    // a primary reaches the caller, or the node that answers queries for
+    // the key after the try is not the one that did before it. Such a try
+    // proves nothing about the hops, and is made again with a new client.
+    // Every deposit is checked in every try, each sent again with its key
+    // until a node takes it, which carries it out once.
+    let deadline = Instant::now() + PATIENCE;
     let mut sum = 0;
-    for i in 1..=10u64 {
-        sum += i;
-        let reply = group.command("deposit", "bob", i.to_string()).unwrap();
-        assert_eq!(balance(&reply), Some(sum), "{reply:?}");
-    }
+    let mut last = String::new();
+    let (mut group, primary) = loop {
+        assert!(
+            Instant::now() < deadline,
+            "the group changed its primary in every try; the last: {last}"
+        );
+        let primary = primary_of(&addrs, "bob");
+        let mut group = GroupClient::new(addrs.clone());
+        group.set_read_timeout(Some(PATIENCE)).unwrap();
+        group.set_node((primary + 1) % 3);
+        let mut refused = Vec::new();
+        for i in 1..=10u64 {
+            sum += i;
+            let key = group.new_key();
+            let (reply, refusals) = until_taken(&mut group, |group| {
+                group.command_idem("deposit", "bob", i.to_string(), key)
+            });
+            assert_eq!(balance(&reply), Some(sum), "{reply:?}");
+            refused.extend(refusals);
+        }
+        let after = primary_of(&addrs, "bob");
+        // A refusal that names the primary the group kept is one the
+        // client should have sent on to it, not handed back.
+        assert!(
+            after != primary || !refused.contains(&u16::try_from(primary).ok()),
+            "the client handed back a refusal naming the primary {primary}: {refused:?}"
+        );
+        if refused.is_empty() && after == primary {
+            break (group, primary);
+        }
+        last = format!(
+            "primary {primary} then {after}, refusals naming {refused:?}, {} hops",
+            group.hops()
+        );
+    };
     assert_eq!(group.hops(), 1, "one hop, then straight to the primary");
     assert_eq!(group.node(), primary);
 
@@ -194,9 +258,12 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
     };
     assert_eq!(balance(&reply), Some(sum + 100));
     assert_ne!(group.node(), primary);
-    let again = group.command_idem("deposit", "bob", "100", key).unwrap();
+    // The two nodes left may choose a primary again meanwhile.
+    let (again, _) = until_taken(&mut group, |group| {
+        group.command_idem("deposit", "bob", "100", key)
+    });
     assert_eq!(balance(&again), Some(sum + 100), "decided once");
-    let answer = group.query("balance", "bob", "").unwrap();
+    let (answer, _) = until_taken(&mut group, |group| group.query("balance", "bob", ""));
     assert_eq!(balance(&answer), Some(sum + 100));
     for node in nodes.into_iter().flatten() {
         node.stop();
