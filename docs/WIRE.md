@@ -740,9 +740,10 @@ sends again what matters.
 6. The protocol identifier `zr-peer` names the framing below the hello. It
    does not change with the version.
 7. Version 1 is the messages as release 0.2 sends them, with no hello, so a
-   group of 0.2 is upgraded to 0.3 all at once. Version 2 gathers every
-   field 0.3 adds to a message, and is frozen when 0.3 is released. Unless
-   told otherwise, a node of 0.3 speaks version 2 alone, since no node
-   before it says a hello; a release after it that adds a version speaks
-   that version and the one before it (rule 3), so from 0.3 on a group is
-   upgraded one node at a time.
+   group of 0.2 is upgraded to 0.3 all at once. Version 2 is the first
+   version that changes a message: it gathers every field 0.3 adds to one,
+   and is frozen when 0.3 is released. Until it is added, a node speaks
+   version 1 behind its hello. The release that adds it speaks it alone
+   unless told otherwise, since no node before it says a hello; a release
+   after it that adds a version speaks that version and the one before it
+   (rule 3), so from then on a group is upgraded one node at a time.
