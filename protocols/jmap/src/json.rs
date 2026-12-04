@@ -283,6 +283,24 @@ mod tests {
     }
 
     #[test]
+    fn the_length_of_a_quoted_string_is_known_before_it_is_written() {
+        let every: String = (0u8..=0x7f).map(char::from).collect();
+        for text in [
+            "",
+            "plain",
+            "a\"b\\c",
+            "\n\r\t",
+            "\u{0}\u{1f}",
+            "é→😀",
+            every.as_str(),
+        ] {
+            let mut out = Vec::new();
+            quote(&mut out, text);
+            assert_eq!(quoted_len(text), out.len(), "{text:?}");
+        }
+    }
+
+    #[test]
     fn one_json_value_passes() {
         for text in [
             "null",
