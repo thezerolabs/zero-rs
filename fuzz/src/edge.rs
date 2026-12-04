@@ -730,6 +730,10 @@ pub struct Edge {
     /// The nanoseconds the run allows itself for each drive
     /// ([`Edge::allow_time_per_drive`]).
     time_per_drive: u64,
+    /// The client's turns so far.
+    turns: u64,
+    /// The streams the client visited in its turns, once for each turn.
+    visits: u64,
 }
 
 impl Edge {
@@ -784,6 +788,8 @@ impl Edge {
             tally: None,
             kept: None,
             time_per_drive: 0,
+            turns: 0,
+            visits: 0,
         }
     }
 
@@ -862,6 +868,12 @@ impl Edge {
     /// The time now.
     pub fn now(&self) -> Nanos {
         self.now
+    }
+
+    /// The client's own work so far: the streams the connection has had,
+    /// the client's turns, and the streams it visited in them.
+    pub fn client_work(&self) -> (u64, u64, u64) {
+        (self.streams.len() as u64, self.turns, self.visits)
     }
 
     /// Drives the connection until it comes to rest.
@@ -1096,7 +1108,9 @@ impl Edge {
             }
         }
         let mut buf = [0u8; 4096];
+        self.turns += 1;
         for (&id, s) in &mut self.streams {
+            self.visits += 1;
             let stream = StreamId(id);
             if !s.unsent.is_empty() && !s.done {
                 match self.client.write(stream, s.unsent.front()) {

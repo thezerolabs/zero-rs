@@ -47,7 +47,7 @@ const STREAMS: usize = 64;
 
 /// Runs one input.
 pub fn run(data: &[u8]) {
-    let ((), allocations) = counted(|| connection(&mut Input::new(data), data.len() as u64));
+    let (_, allocations) = counted(|| connection(&mut Input::new(data), data.len() as u64));
     ALLOCATIONS.check("h3 allocations", allocations, data.len() as u64);
 }
 
@@ -213,7 +213,9 @@ fn request(edge: &mut Edge, client: &mut Client, input: &mut Input<'_>) {
     }
 }
 
-fn connection(input: &mut Input<'_>, units: u64) {
+/// One connection, as the input says. Returns the client's own work
+/// ([`Edge::client_work`]) once the input is used up.
+fn connection(input: &mut Input<'_>, units: u64) -> (u64, u64, u64) {
     let setup = Setup::read(input);
     let small = input.bool();
     let config = config(input, small);
@@ -307,8 +309,10 @@ fn connection(input: &mut Input<'_>, units: u64) {
             }
         }
     }
+    let work = edge.client_work();
     edge.finish();
     web::check_tally(&tally);
+    work
 }
 
 /// The request streams of a conversation, after those of the carrier's own
@@ -445,5 +449,68 @@ pub fn seeds() -> Vec<Vec<u8>> {
         script.byte(15).byte(ty).piece(b"\x00\x04\x00");
     }
     seeds.push(script.build());
+    seeds.push(ended_streams());
     seeds
+}
+
+/// The requests [`ended_streams`] sends.
+const ENDED: usize = 300;
+
+/// The steps after them.
+const STEPS: usize = 2000;
+
+/// The shape of two slow inputs of a run of a million: through a window
+/// of one byte, many requests, each sent whole and ended and answered and
+/// ended by the server, and then many steps that each bring the
+/// connection to rest and change nothing. The requests are health checks,
+/// which the server answers itself, and the steps are TLS handshakes on a
+/// connection that has none to finish.
+fn ended_streams() -> Vec<u8> {
+    let health = frame_of(
+        frame::HEADERS,
+        &section(&web::owned(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/healthz"),
+        ])),
+    );
+    let mut script = Script::new();
+    script.byte(0x04).byte(0).byte(0).byte(0);
+    for _ in 0..ENDED {
+        script.byte(10).byte(0x43).piece(&health);
+    }
+    for _ in 0..STEPS {
+        script.byte(7);
+    }
+    script.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ENDED, STEPS, connection, ended_streams};
+    use crate::input::Input;
+
+    /// Each of the client's turns visits the streams it has something to
+    /// do on, a few here, and not every stream the connection has had.
+    /// Visiting them all made the client's work grow with the square of
+    /// the input: in a run of a million, two inputs of 28,596 and 30,410
+    /// bytes of this shape took 10.8 and 11.4 s on the processor clock, the
+    /// second over its limit of 12.1 s, where their first halves took 2.4
+    /// and 2.8 s.
+    #[test]
+    fn the_clients_turns_leave_out_the_streams_it_is_done_with() {
+        let data = ended_streams();
+        let (streams, turns, visits) = connection(&mut Input::new(&data), data.len() as u64);
+        assert!(streams >= ENDED as u64, "the connection had {streams} streams");
+        assert!(
+            turns >= STEPS as u64,
+            "each step brings the connection to rest: {turns} turns"
+        );
+        assert!(
+            visits <= 8 * turns,
+            "{ENDED} streams ended, then {STEPS} steps: the client visited {visits} streams \
+             in {turns} turns"
+        );
+    }
 }
