@@ -108,10 +108,20 @@ pub struct ClusterConfig {
     pub runs_as_one: bool,
     /// The versions of the peer protocol each replica speaks when the group
     /// is made, by replica number; each must be within
-    /// [`Versions::known`]. Two replicas speak the highest version both
-    /// hold, and send each other nothing if they hold none, as a link whose
-    /// hello was refused. [`ClusterWorld::set_versions`] changes a
+    /// [`Versions::known`]. [`ClusterWorld::set_versions`] changes a
     /// replica's at its next start.
+    ///
+    /// Each replica keeps a link to each peer, as a node's links do. A link
+    /// writes at the replica's highest version from its start. Its first
+    /// message sets up a connection, whose hello settles the version both
+    /// ends speak, the highest both hold, and the link writes at that until
+    /// one of its ends starts again and a new connection settles it anew. A
+    /// message written at another version than its connection speaks is
+    /// dropped as stale ([`ClusterReport::stale_versions`]), and the
+    /// receiver reads every message at its connection's version. A
+    /// connection whose ends hold no version in common is refused at its
+    /// hello, counted once ([`ClusterReport::versions_refused`]), and sends
+    /// nothing until one of them starts again.
     pub versions: fn(u16) -> Versions,
 }
 
@@ -439,13 +449,16 @@ pub struct ClusterReport {
     /// checked against what its sender's store had answered
     /// ([`ClusterRule::OwnWrite`]).
     pub acks: u64,
-    /// Messages not sent because their sender and their receiver spoke no
-    /// version of the peer protocol in common: a link between them would
-    /// have been refused at its hello.
+    /// Connections refused at their hello because their ends spoke no
+    /// version of the peer protocol in common, each counted once: a link
+    /// whose connection was refused sends nothing until one of its ends
+    /// starts again.
     pub versions_refused: u64,
-    /// Messages that arrived at a replica that no longer spoke the version
-    /// they were written at, since it had started again with other
-    /// versions, and were dropped: the link they came over was gone.
+    /// Messages dropped because they were written at another version than
+    /// their connection speaks, written by a link before a new connection
+    /// settled another version; and messages on their way to a replica
+    /// that has since started again with versions that do not hold their
+    /// connection's.
     pub stale_versions: u64,
     /// Messages sent, by the version of the peer protocol they were written
     /// at.
@@ -499,6 +512,42 @@ impl fmt::Display for ClusterFailure {
 
 impl std::error::Error for ClusterFailure {}
 
+/// A replica's link to a peer, as the links of a node keep one: the
+/// version it writes at, and the connection under it.
+#[derive(Clone, Copy, Debug)]
+struct Link {
+    /// The version the replica writes what it sends over the link at: its
+    /// highest from its start, then what the hello of the link's
+    /// connection settled, until the next connection's hello.
+    spoken: u16,
+    /// The connection under the link.
+    conn: Conn,
+}
+
+impl Link {
+    /// The link of a replica that has just started and speaks `highest` at
+    /// most.
+    fn new(highest: u16) -> Link {
+        Link {
+            spoken: highest,
+            conn: Conn::None,
+        }
+    }
+}
+
+/// The connection under a [`Link`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Conn {
+    /// None since one of the link's ends started: the next message sets one
+    /// up, and its hello settles the version.
+    None,
+    /// Set up, speaking this version.
+    At(u16),
+    /// Refused at its hello: the two ends speak no version in common. It
+    /// stays so, sending nothing, until one of them starts again.
+    Refused,
+}
+
 struct Node {
     disk: SimDisk,
     replica: Option<Replica>,
@@ -509,12 +558,14 @@ struct Node {
     crash_first: bool,
     stalled_until: Option<Nanos>,
     /// The messages that wait for it while it is stalled: the sender, the
-    /// version they were written at and the bytes.
+    /// version of the connection they came over and the bytes.
     inbox: VecDeque<(u16, u16, Bytes)>,
     /// The versions of the peer protocol it speaks.
     versions: Versions,
     /// The versions it speaks from its next start on, if they change then.
     next_versions: Option<Versions>,
+    /// Its link to each replica, by replica number.
+    links: Vec<Link>,
     /// The replica's clock read `.1` at time `.0`, and runs fast or slow
     /// from there by `drift_ppm` millionths.
     clock_base: (Nanos, i128),
@@ -619,6 +670,7 @@ impl ClusterWorld {
                     inbox: VecDeque::new(),
                     versions,
                     next_versions: None,
+                    links: vec![Link::new(versions.highest()); n],
                     clock_base: (0, i128::from(rng.below(cfg.max_offset + 1))),
                     drift_ppm: rng.range(0, 2 * drift as u64) as i64 - drift,
                     damaged: false,
@@ -918,14 +970,45 @@ impl ClusterWorld {
         self.receive(i, t, from, version, &bytes);
     }
 
-    /// Replica `i` reads a message from `from`, written at `version` of the
-    /// peer protocol, at time `t`.
+    /// The version of the connection under replica `i`'s link to `to`, set
+    /// up first if there is none: each end works it out alone from the two
+    /// ranges, as from their hellos, so the link then writes at it. `None`
+    /// if the connection was refused at its hello, which is counted when it
+    /// happens, once, and not for each message the link then does not send.
+    fn connect(&mut self, i: usize, to: usize) -> Option<u16> {
+        match self.nodes[i].links[to].conn {
+            Conn::At(version) => Some(version),
+            Conn::Refused => None,
+            Conn::None => {
+                let (ours, theirs) = (self.nodes[i].versions, self.nodes[to].versions);
+                let link = &mut self.nodes[i].links[to];
+                if let Some(version) = ours.shared(theirs) {
+                    link.conn = Conn::At(version);
+                    link.spoken = version;
+                    return Some(version);
+                }
+                link.conn = Conn::Refused;
+                self.report.versions_refused += 1;
+                self.note(|| {
+                    format!(
+                        "replica {i}: its link to {to} was refused at its hello: \
+                         it speaks {ours}, and {to} {theirs}"
+                    )
+                });
+                None
+            }
+        }
+    }
+
+    /// Replica `i` reads a message from `from` at time `t`, at `version` of
+    /// the peer protocol, the version of the connection it came over.
     fn receive(&mut self, i: usize, t: Nanos, from: u16, version: u16, bytes: &Bytes) {
         self.mix((u64::from(from) << 32) | i as u64);
         self.mix(u64::from(crc32c(bytes)));
         if !self.nodes[i].versions.contains(version) {
             // It started again with other versions since the message was
-            // sent: the link the message came over closed with the process.
+            // sent: the connection the message came over closed with the
+            // process.
             self.report.stale_versions += 1;
             return;
         }
@@ -1055,23 +1138,39 @@ impl ClusterWorld {
                             .and_then(|r| r.first_faulty());
                         self.history.held_to(i, *head, faulty.map(|l| l.0), false);
                     }
-                    // The two speak the highest version both hold, as the
-                    // hellos of a link between them settle it.
-                    let theirs = self.nodes[usize::from(to)].versions;
-                    let Some(version) = self.nodes[i].versions.shared(theirs) else {
-                        self.report.versions_refused += 1;
+                    // A link refused at its hello sends nothing until one
+                    // of its ends starts again.
+                    let link = self.nodes[i].links[usize::from(to)];
+                    if link.conn == Conn::Refused {
                         continue;
-                    };
+                    }
+                    // The replica writes at the version it speaks on the
+                    // link now, as a partition encodes at what its links
+                    // say; then the message goes out over the link's
+                    // connection, set up first if there is none.
+                    let written = link.spoken;
                     self.encoded.clear();
-                    if let Err(e) = message.encode_at(version, &mut self.encoded) {
+                    if let Err(e) = message.encode_at(written, &mut self.encoded) {
                         self.history.broke(
                             ClusterRule::Anomaly,
                             format!("replica {i} could not write a message to {to}: {e}"),
                         );
                         continue;
                     }
+                    let Some(version) = self.connect(i, usize::from(to)) else {
+                        continue;
+                    };
+                    // Written at another version than its connection speaks:
+                    // dropped there, not sent.
+                    if written != version {
+                        self.report.stale_versions += 1;
+                        continue;
+                    }
                     *self.report.sent_at.entry(version).or_default() += 1;
                     let bytes = Bytes::copy_from_slice(&self.encoded);
+                    // The receiver reads it at the version of the connection
+                    // it came over, which the hello settled, and not at one
+                    // the sender chose.
                     self.net.send(t, i as u16, to, version, bytes);
                 }
                 Output::Disk(op) => {
@@ -1219,13 +1318,23 @@ impl ClusterWorld {
     /// write or a sync restarts the machine and is tried again later.
     fn start(&mut self, i: usize) {
         self.take_down(i);
-        let node = &mut self.nodes[i];
-        node.restart_at = None;
         // Every start passes here, those after a fault included: a process
         // started again is the build it was upgraded to.
-        if let Some(versions) = node.next_versions.take() {
-            node.versions = versions;
+        if let Some(versions) = self.nodes[i].next_versions.take() {
+            self.nodes[i].versions = versions;
         }
+        // Its connections closed with the process before it: its links
+        // start again, each writing at its highest version until a hello
+        // says otherwise, and its peers' links to it are set up again by
+        // their next message, at the version they wrote at before until
+        // then.
+        let highest = self.nodes[i].versions.highest();
+        self.nodes[i].links.fill(Link::new(highest));
+        for node in &mut self.nodes {
+            node.links[i].conn = Conn::None;
+        }
+        let node = &mut self.nodes[i];
+        node.restart_at = None;
         if node.crash_first {
             node.crash_first = false;
             node.disk.crash();
@@ -1394,9 +1503,10 @@ impl ClusterWorld {
 
     /// Has replica `i` speak `versions` of the peer protocol from its next
     /// start on, however it comes about: as a node is upgraded, or taken
-    /// back, while it is down. A message on its way to it at a version it
-    /// no longer speaks is dropped when it arrives
-    /// ([`ClusterReport::stale_versions`]).
+    /// back, while it is down. Its links and its peers' links to it then
+    /// settle their versions anew, as [`ClusterConfig::versions`] tells,
+    /// and a message on its way to it at a version it no longer speaks is
+    /// dropped when it arrives ([`ClusterReport::stale_versions`]).
     ///
     /// # Panics
     ///

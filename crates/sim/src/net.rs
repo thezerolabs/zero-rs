@@ -81,8 +81,8 @@ struct InFlight {
     seq: u64,
     from: u16,
     to: u16,
-    /// The version of the peer protocol the bytes were written at, which a
-    /// link carries beside them.
+    /// The version of the peer protocol of the connection the bytes went
+    /// over, as its hello settled it: what its receiver reads them at.
     version: u16,
     bytes: Bytes,
 }
@@ -165,8 +165,8 @@ impl SimNet {
         self.cut.contains(&true)
     }
 
-    /// Sends `bytes`, written at `version` of the peer protocol, from `from`
-    /// to `to` at time `now`.
+    /// Sends `bytes` from `from` to `to` at time `now`, over a connection
+    /// that speaks `version` of the peer protocol.
     pub fn send(&mut self, now: Nanos, from: u16, to: u16, version: u16, bytes: Bytes) {
         self.stats.sent += 1;
         if self.is_cut(from, to) {
@@ -215,9 +215,9 @@ impl SimNet {
         self.queue.peek().map(|m| m.due)
     }
 
-    /// The next message due at or before `now`: from, to, the version it was
-    /// written at and the bytes. A message whose link was cut while it was
-    /// on the way is lost.
+    /// The next message due at or before `now`: from, to, the version of
+    /// the connection it went over and the bytes. A message whose link was
+    /// cut while it was on the way is lost.
     pub fn take_due(&mut self, now: Nanos) -> Option<(u16, u16, u16, Bytes)> {
         loop {
             if self.queue.peek()?.due > now {
