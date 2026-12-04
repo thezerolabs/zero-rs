@@ -828,6 +828,41 @@ mod tests {
     }
 
     #[test]
+    fn a_do_view_change_without_its_last_byte_is_refused_as_cut_short() {
+        // A DoViewChange without the flag that says whether the log is
+        // whole is the form a peer sends that has no such flag. With no
+        // version to tell it by, it is refused, not taken as either: a head
+        // taken as exact when it is not could start a view from a log that
+        // cannot serve it.
+        for whole in [false, true] {
+            let m = Message {
+                cluster_id: 7,
+                partition: 3,
+                from: 2,
+                view: 9,
+                body: Body::DoViewChange {
+                    log_view: 1,
+                    commit: 2,
+                    head: 6,
+                    head_hash: 5,
+                    whole,
+                },
+            };
+            let mut out = Vec::new();
+            m.encode(&mut out);
+            assert_eq!(
+                out.pop(),
+                Some(u8::from(whole)),
+                "the flag is the last byte"
+            );
+            assert_eq!(
+                Message::decode(&Bytes::from(out)),
+                Err(DecodeError("message cut short"))
+            );
+        }
+    }
+
+    #[test]
     fn a_count_of_headers_larger_than_the_message_allocates_nothing() {
         let m = Message {
             cluster_id: 1,
