@@ -182,3 +182,38 @@ path = "fuzz_targets/fuzz_state_id.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_state_intent"
+path = "fuzz_targets/fuzz_state_intent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_seal"
+path = "fuzz_targets/fuzz_state_seal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_device"
+path = "fuzz_targets/fuzz_state_device.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_damage"
+path = "fuzz_targets/fuzz_state_damage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_trailer"
+path = "fuzz_targets/fuzz_state_trailer.rs"
+test = false
+doc = false
+bench = false

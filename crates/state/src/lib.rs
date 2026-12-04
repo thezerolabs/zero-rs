@@ -14,5 +14,7 @@ pub mod filter;
 pub mod footer;
 pub mod format;
 pub mod index;
+pub mod listing;
+pub mod parity;
 
 pub use format::{FORMAT_VERSION, FileId, FormatError, Parity, Settings, TableSettings};

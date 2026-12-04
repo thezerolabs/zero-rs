@@ -1,0 +1,472 @@
+//! The parity of a run file, one block in sixteen or two (14+2), and its trailer.
+//!
+//! A file of N content blocks has G = ceil(N / 15) parity groups (ceil(N / 14) for 14+2).
+//! Block `s` belongs to group `s mod G`, parity blocks included, so the blocks of a group lie G
+//! apart: a run of up to G damaged blocks in a row, wherever it falls, has at most one block in
+//! each group. The parity blocks follow the content, G of them (2G for 14+2), and hold each
+//! group's highest place (its highest two). Every block before them, the footer and the index
+//! among them, is content, and lies in a group like any other.
+//!
+//! With one parity block a group, it is the XOR of the group's content blocks (P). With two,
+//! the lower is P and the higher Q, the sum over the group's content blocks of `2^i D_i` in
+//! GF(2^8) with the polynomial 0x11D, `i` the block's index in its group, as RAID 6 computes it.
+//!
+//! **The trailer** ([`Trailer`]) is the file's last blocks, after the parity and outside every
+//! group, framed as any block (kind 8). It names the footer's first place and count of blocks,
+//! the index's first place and count, the CRC-32C of each footer block and the CRC-32C of every
+//! parity block, so that every block of the file is listed with its checksum: data blocks by
+//! the index, the blocks of ranges, the filter parts and the index blocks by the footer, the
+//! footer's blocks and the parity blocks by the trailer. It has room for one checksum for every
+//! block before it ([`trailer_blocks`]), since a footer may be nearly as long as the content;
+//! what it does not use is zero.
+//!
+//! The layout is a function of the file's length, its block size and its parity alone: a
+//! reader that knows them finds the content's last block, the footer's, the parity and the
+//! trailer, and can rebuild a damaged block, the footer's included, without reading the footer
+//! or the trailer first.
+
+use zr_base::crc32c;
+
+use crate::block::{self, BlockKind, HEADER, TRAILER, get32};
+use crate::format::{FileId, FormatError, PARITY_GROUP as GROUP, Parity, check_block_size};
+
+/// The bytes of a trailer's body before its checksums: the footer's first place and count,
+/// the index's first place and count, and the count of parity blocks.
+pub const TRAILER_FIXED: usize = 20;
+
+/// The blocks of a trailer that lists `listed` blocks, the content and the parity before it,
+/// in blocks of `block_size`: room for its fixed fields and one CRC-32C for each of them.
+pub fn trailer_blocks(listed: u64, block_size: usize) -> u64 {
+    todo!()
+}
+
+/// Where the blocks of a file are, from its content's blocks or its length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    block_size: usize,
+    parity: Parity,
+    content: u32,
+    groups: u32,
+    trailer: u32,
+}
+
+/// The groups, the trailer's blocks and the file's blocks of `content` blocks of content, or
+/// none when they pass a file's places, the trailer passes the count its frames carry, or the
+/// block size is not one a file may have.
+fn shape(content: u32, block_size: usize, parity: Parity) -> Option<(u32, u32, u64)> {
+    check_block_size(u32::try_from(block_size).ok()?).ok()?;
+    if content == 0 || content > parity.content_max() {
+        return None;
+    }
+    let groups = content.div_ceil(GROUP - parity.parity_blocks());
+    let listed = u64::from(content) + u64::from(groups) * u64::from(parity.parity_blocks());
+    let trailer = trailer_blocks(listed, block_size);
+    let blocks = listed + trailer;
+    (trailer <= u64::from(u16::MAX) && blocks <= u64::from(u32::MAX)).then_some((
+        groups,
+        trailer as u32,
+        blocks,
+    ))
+}
+
+impl Layout {
+    /// The layout of a file of `content` blocks of content.
+    pub fn for_content(
+        content: u32,
+        block_size: usize,
+        parity: Parity,
+    ) -> Result<Layout, FormatError> {
+        todo!()
+    }
+
+    /// The most blocks of content a file in blocks of `block_size` may have: its blocks, its
+    /// parity's and its trailer's, within 2^32 places, and its trailer within the 65,535
+    /// blocks its frames count. Zero for a block size no file may have.
+    pub fn most_content(block_size: usize, parity: Parity) -> u32 {
+        todo!()
+    }
+
+    /// The layout of a file of `len` bytes, or why no file written has that length. The
+    /// file's blocks rise strictly with its content's, so at most one content has them.
+    pub fn for_file(len: u64, block_size: usize, parity: Parity) -> Result<Layout, FormatError> {
+        todo!()
+    }
+
+    /// The block size.
+    pub fn block_size(&self) -> usize {
+        todo!()
+    }
+
+    /// The parity.
+    pub fn parity(&self) -> Parity {
+        todo!()
+    }
+
+    /// The blocks of content: every block before the parity, the footer's last.
+    pub fn content(&self) -> u32 {
+        todo!()
+    }
+
+    /// The groups.
+    pub fn groups(&self) -> u32 {
+        todo!()
+    }
+
+    /// The parity blocks: G, or 2G for 14+2.
+    pub fn parity_blocks(&self) -> u32 {
+        todo!()
+    }
+
+    /// The place of the trailer's first block, after the parity.
+    pub fn trailer_first(&self) -> u32 {
+        todo!()
+    }
+
+    /// The trailer's blocks.
+    pub fn trailer(&self) -> u32 {
+        todo!()
+    }
+
+    /// The blocks of the file.
+    pub fn blocks(&self) -> u32 {
+        todo!()
+    }
+
+    /// The file's length in bytes.
+    pub fn file_len(&self) -> u64 {
+        todo!()
+    }
+
+    /// The group of block `slot`, content or parity; a trailer's block is in none.
+    pub fn group_of(&self, slot: u32) -> u32 {
+        todo!()
+    }
+
+    /// Whether block `slot` is a parity block.
+    pub fn is_parity(&self, slot: u32) -> bool {
+        todo!()
+    }
+
+    /// Whether block `slot` is a block of the trailer.
+    pub fn is_trailer(&self, slot: u32) -> bool {
+        todo!()
+    }
+
+    /// The content blocks of group `group`, in order: the index of each is its `i` in Q.
+    pub fn content_of(&self, group: u32) -> impl Iterator<Item = u32> + '_ {
+        (group..self.content).step_by(self.groups as usize)
+    }
+
+    /// The parity blocks of group `group`: P, and Q for 14+2.
+    pub fn parity_of(&self, group: u32) -> (u32, Option<u32>) {
+        todo!()
+    }
+}
+
+/// The place, counted from `start`, of the first of the G places from `start` whose residue
+/// is `group`.
+fn group_slot(start: u32, group: u32, groups: u32) -> u32 {
+    (group + groups - start % groups) % groups
+}
+
+/// A file's trailer: where its footer and its index are, and the checksums of the footer's
+/// blocks and of every parity block, the blocks no other list names.
+///
+/// Its body, the bodies of its blocks one after another: the footer's first place, its count
+/// of blocks, the index's first place, its count of blocks and the count of parity blocks, each
+/// a `u32`; then the CRC-32C of each footer block, as its frame carries it, and of each parity
+/// block, over the whole block, each a `u32` in place order; then zero to the end. Each block's
+/// frame counts the trailer's blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trailer {
+    /// The footer's first place.
+    pub footer_first: u32,
+    /// The footer's blocks.
+    pub footer_count: u32,
+    /// The index's first place.
+    pub index_first: u32,
+    /// The index's blocks.
+    pub index_count: u32,
+    /// The CRC-32C of each footer block, in place order.
+    pub footer_crcs: Vec<u32>,
+    /// The CRC-32C of each parity block, in place order.
+    pub parity_crcs: Vec<u32>,
+}
+
+/// The CRC-32C a trailer lists for a parity block: over the whole block, which has no frame.
+pub fn parity_crc(block: &[u8]) -> u32 {
+    todo!()
+}
+
+impl Trailer {
+    /// The trailer of `image`, the whole file of run `run`, from its blocks' frames alone: the
+    /// content's last block is the footer's last and counts the footer's blocks, the index is
+    /// the blocks of the index just before the footer, and the parity blocks are as computed.
+    pub fn of_image(image: &[u8], layout: &Layout, run: FileId) -> Result<Trailer, FormatError> {
+        todo!()
+    }
+
+    /// Writes the trailer into `out`, the trailer's blocks of a file of `layout` of run `run`.
+    /// Refuses when `out` is not those blocks or its lists are not the counts it names.
+    pub fn write(&self, out: &mut [u8], layout: &Layout, run: FileId) -> Result<(), FormatError> {
+        todo!()
+    }
+
+    /// Reads the trailer from `blocks`, the trailer's blocks of a file of `layout` of run
+    /// `run`: each block's frame, its fields against the layout, and zero past its lists.
+    pub fn read(blocks: &[u8], layout: &Layout, run: FileId) -> Result<Trailer, FormatError> {
+        todo!()
+    }
+
+    /// Whether the trailer agrees with the blocks of `image` that are not `damaged`: each
+    /// footer block and parity block it lists has the checksum it names, the footer's last
+    /// block counts the footer's blocks it names, and the blocks it names as the index are the
+    /// index's, the block before them not.
+    fn agrees(&self, image: &[u8], layout: &Layout, run: FileId, damaged: &[u32]) -> bool {
+        let bs = layout.block_size;
+        let sound = |s: u32| damaged.binary_search(&s).is_err();
+        let header = |s: u32| block::check(block_at(image, bs, s), run, s).ok();
+        let footer_ok = (self.footer_first..layout.content)
+            .zip(&self.footer_crcs)
+            .all(|(s, &crc)| {
+                !sound(s)
+                    || header(s).is_some_and(|h| {
+                        h.kind == BlockKind::Footer
+                            && u32::from(h.count) == self.footer_count
+                            && block::trailer_crc(block_at(image, bs, s)) == crc
+                    })
+            });
+        let parity_ok = (layout.content..layout.trailer_first())
+            .zip(&self.parity_crcs)
+            .all(|(s, &crc)| !sound(s) || parity_crc(block_at(image, bs, s)) == crc);
+        let is_index = |s: u32| header(s).is_some_and(|h| h.kind == BlockKind::Index);
+        let before = self.index_first.checked_sub(1);
+        let index_ok = (self.index_first..self.footer_first).all(|s| !sound(s) || is_index(s))
+            && before.is_none_or(|s| !sound(s) || !is_index(s));
+        footer_ok && parity_ok && index_ok
+    }
+}
+
+/// Writes the trailer of `image`, the whole file of run `run` with its content and its parity
+/// written ([`compute`]), from its blocks' frames ([`Trailer::of_image`]).
+pub fn write_trailer(image: &mut [u8], layout: &Layout, run: FileId) -> Result<(), FormatError> {
+    todo!()
+}
+
+fn block_at(image: &[u8], bs: usize, slot: u32) -> &[u8] {
+    let at = slot as usize * bs;
+    &image[at..at + bs]
+}
+
+/// XORs `src` into `dst`.
+pub fn xor_into(dst: &mut [u8], src: &[u8]) {
+    todo!()
+}
+
+/// Multiplies every byte of `buf` by 2 in GF(2^8), polynomial 0x11D.
+fn times_two(buf: &mut [u8]) {
+    let (chunks, rest) = buf.as_chunks_mut::<8>();
+    for c in chunks {
+        let v = u64::from_ne_bytes(*c);
+        let high = v & 0x8080_8080_8080_8080;
+        *c = (((v & 0x7f7f_7f7f_7f7f_7f7f) << 1) ^ ((high >> 7) * 0x1d)).to_ne_bytes();
+    }
+    for b in rest {
+        *b = gf_mul(*b, 2);
+    }
+}
+
+const fn gf_tables() -> ([u8; 512], [u8; 256]) {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut x: u16 = 1;
+    let mut i = 0;
+    while i < 255 {
+        exp[i] = x as u8;
+        exp[i + 255] = x as u8;
+        log[x as usize] = i as u8;
+        x <<= 1;
+        if x & 0x100 != 0 {
+            x ^= 0x11d;
+        }
+        i += 1;
+    }
+    exp[510] = exp[0];
+    exp[511] = exp[1];
+    (exp, log)
+}
+
+const TABLES: ([u8; 512], [u8; 256]) = gf_tables();
+
+fn gf_mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let (exp, log) = &TABLES;
+    exp[usize::from(log[usize::from(a)]) + usize::from(log[usize::from(b)])]
+}
+
+/// 2^n in GF(2^8).
+fn gf_pow2(n: u32) -> u8 {
+    TABLES.0[(n % 255) as usize]
+}
+
+fn gf_inv(a: u8) -> u8 {
+    let (exp, log) = &TABLES;
+    exp[(255 - usize::from(log[usize::from(a)])) % 255]
+}
+
+/// Multiplies every byte of `buf` by `c`, through a table of 256.
+fn scale(buf: &mut [u8], c: u8) {
+    let table: [u8; 256] = std::array::from_fn(|x| gf_mul(x as u8, c));
+    for b in buf {
+        *b = table[usize::from(*b)];
+    }
+}
+
+/// P, and Q when the file has it, of group `group`, from the content blocks of `image`.
+fn group_parity(image: &[u8], layout: &Layout, group: u32) -> (Vec<u8>, Option<Vec<u8>>) {
+    let bs = layout.block_size;
+    let members: Vec<u32> = layout.content_of(group).collect();
+    let mut p = vec![0u8; bs];
+    for &s in &members {
+        xor_into(&mut p, block_at(image, bs, s));
+    }
+    let q = (layout.parity == Parity::FourteenPlusTwo).then(|| {
+        let mut q = vec![0u8; bs];
+        for &s in members.iter().rev() {
+            times_two(&mut q);
+            xor_into(&mut q, block_at(image, bs, s));
+        }
+        q
+    });
+    (p, q)
+}
+
+/// Writes the parity blocks of `image`, a whole file whose content blocks are written; its
+/// trailer, which lists them, is written after ([`write_trailer`]).
+pub fn compute(image: &mut [u8], layout: &Layout) {
+    todo!()
+}
+
+/// The groups whose parity blocks are not what the content gives: what the scrub finds of
+/// damage the frames of the blocks do not show, a parity block's own.
+pub fn mismatched(image: &[u8], layout: &Layout) -> Vec<u32> {
+    todo!()
+}
+
+/// The damaged blocks of `image`, the whole file of run `run`: each content block whose frame
+/// fails its check ([`block::check`]: checksum, version, kind, id and number), then each
+/// parity block that its group, its content whole, does not give, or, in a group whose content
+/// is not whole, whose CRC-32C is not the one a trailer sound in its frames and fields lists;
+/// then the trailer's blocks, all of them, when the trailer fails its own check or names a
+/// checksum or a place that a sound block does not have. Found from the file alone, its footer
+/// unread.
+pub fn find_damage(image: &[u8], layout: &Layout, run: FileId) -> Vec<u32> {
+    todo!()
+}
+
+/// The read-back's check of `image`, a file of run `run` written and read back whole before it
+/// is renamed in: every content block's frame, every parity block against the parity its
+/// content gives, and the trailer against the footer blocks read and that parity, so that a
+/// file whose trailer lists a place or a checksum wrongly is refused, however sound its frame.
+pub fn check_written(image: &[u8], layout: &Layout, run: FileId) -> Result<(), FormatError> {
+    todo!()
+}
+
+/// Rebuilds the blocks `damaged` of `image`, the whole file `file`, from its parity, and its
+/// trailer, when one of its blocks is among them, in place from the content: its places from
+/// the length, the footer blocks' checksums from their frames and the parity blocks' from the
+/// parity computed again.
+/// Refuses, changing nothing, when a group has more damaged blocks than its parity rebuilds,
+/// naming the file and the group. A trailer is written again only from a content whose footer
+/// frames are sound; when they are not, that is refused after the groups are rebuilt.
+pub fn rebuild(
+    image: &mut [u8],
+    layout: &Layout,
+    file: FileId,
+    damaged: &[u32],
+) -> Result<(), FormatError> {
+    todo!()
+}
+
+fn rebuild_group(image: &mut [u8], layout: &Layout, group: u32, lost: &[u32]) {
+    let bs = layout.block_size;
+    let members: Vec<u32> = layout.content_of(group).collect();
+    let (ps, qs) = layout.parity_of(group);
+    let lost_content: Vec<usize> = members
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| lost.contains(s))
+        .map(|(i, _)| i)
+        .collect();
+    let p_lost = lost.contains(&ps);
+    let q_lost = qs.is_some_and(|q| lost.contains(&q));
+    let put = |image: &mut [u8], slot: u32, bytes: &[u8]| {
+        image[slot as usize * bs..(slot as usize + 1) * bs].copy_from_slice(bytes);
+    };
+    // The XOR, and the Q sum, of the content blocks that are sound.
+    let sums = |image: &[u8]| {
+        let mut p = vec![0u8; bs];
+        let mut q = vec![0u8; bs];
+        for (i, &s) in members.iter().enumerate().rev() {
+            if qs.is_some() {
+                times_two(&mut q);
+            }
+            if !lost_content.contains(&i) {
+                xor_into(&mut p, block_at(image, bs, s));
+                if qs.is_some() {
+                    xor_into(&mut q, block_at(image, bs, s));
+                }
+            }
+        }
+        (p, q)
+    };
+    match lost_content.as_slice() {
+        [] => {}
+        [x] if !p_lost => {
+            let (mut d, _) = sums(image);
+            xor_into(&mut d, block_at(image, bs, ps));
+            put(image, members[*x], &d);
+        }
+        [x] => {
+            // P is lost too: the block comes from Q alone.
+            let (_, mut d) = sums(image);
+            xor_into(&mut d, block_at(image, bs, qs.expect("two parity blocks")));
+            scale(&mut d, gf_inv(gf_pow2(*x as u32)));
+            put(image, members[*x], &d);
+        }
+        [x, y] => {
+            let (mut pxy, mut qxy) = sums(image);
+            xor_into(&mut pxy, block_at(image, bs, ps));
+            xor_into(
+                &mut qxy,
+                block_at(image, bs, qs.expect("two parity blocks")),
+            );
+            // Dx = A Pxy + B Qxy, with A = 2^(y-x) / (2^(y-x) + 1), B = 2^-x / (2^(y-x) + 1).
+            let (x, y) = (*x as u32, *y as u32);
+            let g = gf_pow2(y - x);
+            let denom = gf_inv(g ^ 1);
+            let a = gf_mul(g, denom);
+            let b = gf_mul(gf_inv(gf_pow2(x)), denom);
+            let mut dx = pxy.clone();
+            scale(&mut dx, a);
+            scale(&mut qxy, b);
+            xor_into(&mut dx, &qxy);
+            let mut dy = pxy;
+            xor_into(&mut dy, &dx);
+            put(image, members[x as usize], &dx);
+            put(image, members[y as usize], &dy);
+        }
+        _ => unreachable!("more lost than the parity rebuilds was refused"),
+    }
+    if p_lost || q_lost {
+        let (p, q) = group_parity(image, layout, group);
+        if p_lost {
+            put(image, ps, &p);
+        }
+        if let (true, Some(qs), Some(q)) = (q_lost, qs, q) {
+            put(image, qs, &q);
+        }
+    }
+}
