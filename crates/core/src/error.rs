@@ -60,6 +60,46 @@ pub enum RefusalCode {
 }
 
 impl RefusalCode {
+    /// The registry of refusal codes: every byte from 1 to 255, in order, as
+    /// the code it is or as bytes that are not a code, each with its name and
+    /// the version of zero-rs that brought it.
+    ///
+    /// A code is given here and nowhere else, in the order the changes that
+    /// need codes are merged: a design says what it needs, and takes its byte
+    /// from this table when it is built. A new code takes the first byte of
+    /// the row of free bytes below 255, and that row then starts one byte
+    /// higher.
+    ///
+    /// A retired code keeps its row, with `code` set to `None` and `retired`
+    /// naming the version that stopped sending it. Its byte is never given
+    /// again: a peer that still knows the old code would read the new one as
+    /// the old.
+    ///
+    /// The rows cover each byte from 1 to 255 once, so the codes are
+    /// contiguous: bytes left out on purpose are a row of their own, never a
+    /// hole between two rows. 0 is never a code (D303). `Unknown` is 255, at
+    /// the top of the byte, so that new codes never reach it.
+    /// [`RefusalCode::from_u8`] reads exactly the codes of this table.
+    pub const REGISTRY: &'static [RefusalRow] = &[
+        RefusalRow::code(1, RefusalCode::Overloaded, "Overloaded", "0.2.0"),
+        RefusalRow::code(2, RefusalCode::Stopped, "Stopped", "0.2.0"),
+        RefusalRow::code(3, RefusalCode::Unauthorized, "Unauthorized", "0.2.0"),
+        RefusalRow::code(4, RefusalCode::Forbidden, "Forbidden", "0.2.0"),
+        RefusalRow::code(5, RefusalCode::TooLarge, "TooLarge", "0.2.0"),
+        RefusalRow::code(6, RefusalCode::BadMessage, "BadMessage", "0.2.0"),
+        RefusalRow::code(7, RefusalCode::TooEarly, "TooEarly", "0.2.0"),
+        RefusalRow::code(8, RefusalCode::RateLimited, "RateLimited", "0.2.0"),
+        RefusalRow::code(9, RefusalCode::NotFound, "NotFound", "0.2.0"),
+        RefusalRow::code(10, RefusalCode::Unsupported, "Unsupported", "0.2.0"),
+        RefusalRow::code(11, RefusalCode::ShuttingDown, "ShuttingDown", "0.2.0"),
+        RefusalRow::code(12, RefusalCode::Internal, "Internal", "0.2.0"),
+        RefusalRow::code(13, RefusalCode::NotLeader, "NotLeader", "0.3.0"),
+        RefusalRow::code(14, RefusalCode::PositionLost, "PositionLost", "0.3.0"),
+        RefusalRow::code(15, RefusalCode::NotCaughtUp, "NotCaughtUp", "0.3.0"),
+        RefusalRow::free(16, 254, "free: the next codes, lowest first", "0.3.0"),
+        RefusalRow::code(255, RefusalCode::Unknown, "Unknown", "0.3.0"),
+    ];
+
     /// The code for a wire byte, if it is one.
     pub fn from_u8(b: u8) -> Option<RefusalCode> {
         use RefusalCode::*;
@@ -91,6 +131,49 @@ impl RefusalCode {
         match b {
             0 => None,
             b => Some(RefusalCode::from_u8(b).unwrap_or(RefusalCode::Unknown)),
+        }
+    }
+}
+
+/// One row of [`RefusalCode::REGISTRY`]: one code, or a run of bytes that
+/// are not a code of this version.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RefusalRow {
+    /// The row's first byte.
+    pub byte: u8,
+    /// The row's last byte: `byte` itself but for a run of free bytes.
+    pub last: u8,
+    /// The code, or `None` for bytes that are not a code of this version:
+    /// free ones, or a retired code.
+    pub code: Option<RefusalCode>,
+    /// The code's name, as [`RefusalCode`] names it, or what the bytes are.
+    pub name: &'static str,
+    /// The version of zero-rs that brought the code, or set the bytes aside.
+    pub since: &'static str,
+    /// For a retired code, the version that stopped sending it.
+    pub retired: Option<&'static str>,
+}
+
+impl RefusalRow {
+    const fn code(byte: u8, code: RefusalCode, name: &'static str, since: &'static str) -> Self {
+        RefusalRow {
+            byte,
+            last: byte,
+            code: Some(code),
+            name,
+            since,
+            retired: None,
+        }
+    }
+
+    const fn free(byte: u8, last: u8, name: &'static str, since: &'static str) -> Self {
+        RefusalRow {
+            byte,
+            last,
+            code: None,
+            name,
+            since,
+            retired: None,
         }
     }
 }
@@ -364,6 +447,78 @@ mod tests {
         assert_eq!(RefusalCode::from_u8(15), Some(RefusalCode::NotCaughtUp));
         assert_eq!(RefusalCode::from_u8(16), None);
         assert_eq!(RefusalCode::from_u8(0), None);
+    }
+
+    #[test]
+    fn no_two_rows_of_the_refusal_code_registry_share_a_byte_or_a_name() {
+        let mut owner: [Option<&str>; 256] = [None; 256];
+        for row in RefusalCode::REGISTRY {
+            for b in row.byte..=row.last {
+                if let Some(other) = owner[b as usize] {
+                    panic!("byte {b} is in two rows: {other} and {}", row.name);
+                }
+                owner[b as usize] = Some(row.name);
+            }
+        }
+        for (i, row) in RefusalCode::REGISTRY.iter().enumerate() {
+            for other in &RefusalCode::REGISTRY[..i] {
+                assert_ne!(row.name, other.name, "two rows have the same name");
+            }
+        }
+    }
+
+    #[test]
+    fn the_refusal_code_registry_covers_each_byte_from_1_to_255_once_in_order() {
+        let rows = RefusalCode::REGISTRY;
+        assert_eq!(rows[0].byte, 1, "0 is never a code");
+        for pair in rows.windows(2) {
+            assert_eq!(
+                u16::from(pair[1].byte),
+                u16::from(pair[0].last) + 1,
+                "a hole or an overlap between {} and {}: bytes left out are a row of their own",
+                pair[0].name,
+                pair[1].name
+            );
+        }
+        assert_eq!(rows[rows.len() - 1].last, 255);
+        for row in rows {
+            assert!(row.byte <= row.last, "{}", row.name);
+            assert!(!row.name.is_empty() && !row.since.is_empty());
+            let free = row.code.is_none() && row.retired.is_none();
+            // Only a run of free bytes spans more than one byte.
+            assert!(free || row.byte == row.last, "{}", row.name);
+            // A code in use is not retired.
+            assert!(row.code.is_none() || row.retired.is_none(), "{}", row.name);
+        }
+        let unknown = rows[rows.len() - 1];
+        assert_eq!(
+            (unknown.byte, unknown.code),
+            (255, Some(RefusalCode::Unknown))
+        );
+    }
+
+    #[test]
+    fn the_refusal_code_registry_and_the_codes_read_from_the_wire_agree() {
+        let mut row_of: [Option<RefusalRow>; 256] = [None; 256];
+        for row in RefusalCode::REGISTRY {
+            for b in row.byte..=row.last {
+                row_of[b as usize] = Some(*row);
+            }
+        }
+        for b in 0..=u8::MAX {
+            let row = row_of[b as usize];
+            match RefusalCode::from_u8(b) {
+                Some(code) => {
+                    let row = row.unwrap_or_else(|| panic!("code {code:?} has no row"));
+                    assert_eq!(row.code, Some(code));
+                    assert_eq!(code as u8, b);
+                    assert_eq!(row.name, format!("{code:?}"));
+                }
+                // A byte that is no code is free or retired, never a code in
+                // the table.
+                None => assert_eq!(row.and_then(|row| row.code), None, "byte {b}"),
+            }
+        }
     }
 
     #[test]
