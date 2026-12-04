@@ -582,3 +582,45 @@ fn a_superblock_made_again_by_rename_is_untrusted_at_generation_0_and_a_whole_tw
     assert!(sb.trusted());
     assert_eq!(sb.state(), &state(2));
 }
+
+#[test]
+fn the_area_carried_for_later_fields_is_kept_through_a_remake_of_a_whole_copy_and_a_write_given_a_group_area()
+ {
+    let carried: Vec<u8> = (0..2044u32).map(|i| (i % 251) as u8 + 1).collect();
+    let kept = |disk: &SimDisk, what: &str| {
+        for copy in 0..2 {
+            assert_eq!(
+                &bytes(disk, copy)[2048..4092],
+                &carried[..],
+                "{what}, {}",
+                name(copy)
+            );
+        }
+    };
+    let disk = sim(27);
+    let mut sb = open(&disk).unwrap();
+    sb.write(&state(2)).unwrap();
+    drop(sb);
+    for copy in 0..2 {
+        let mut b = bytes(&disk, copy);
+        b[2048..4092].copy_from_slice(&carried);
+        let c = crc(&b);
+        b[4092..4096].copy_from_slice(&c.to_le_bytes());
+        put(&disk, name(copy), &b);
+    }
+    // A remake takes a whole copy and makes nothing over it.
+    let mut sb = Superblock::remake(disk.dir(DIR)).unwrap();
+    assert!(sb.trusted());
+    assert_eq!(sb.state(), &state(2));
+    kept(&disk, "the remake");
+    // A write given a group area, which only an open that reads one takes.
+    let area = vec![0xa5; 300];
+    sb.begin_write(&state(3), Some(&area)).unwrap();
+    finish(&mut sb);
+    drop(sb);
+    disk.crash();
+    let sb = Superblock::open_with_area(disk.dir(DIR)).unwrap();
+    assert_eq!((sb.state(), sb.area()), (&state(3), &area[..]));
+    drop(sb);
+    kept(&disk, "the write given a group area");
+}
