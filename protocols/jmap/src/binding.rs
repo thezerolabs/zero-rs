@@ -105,6 +105,15 @@ pub struct JmapBinding {
     max_size_upload: usize,
 }
 
+/// How a Response object begins.
+const METHOD_RESPONSES: &[u8] = b"{\"methodResponses\":[";
+
+/// What comes before the `createdIds` of a Response object.
+const CREATED_IDS: &[u8] = b",\"createdIds\":";
+
+/// What comes before the `sessionState` of a Response object.
+const SESSION_STATE: &[u8] = b",\"sessionState\":";
+
 /// What an exchange remembers from one method call to the next.
 struct Exchange {
     /// The calls still to make, in order.
@@ -515,15 +524,16 @@ impl JmapBinding {
     /// The Response object (RFC 8620 section 3.4) of an exchange whose calls
     /// have all been made.
     fn respond(&self, exchange: &Exchange) -> HttpResponse {
-        let responses = &exchange.responses;
-        let size = responses
-            .iter()
-            .fold(96 + self.state.len(), |size, response| {
-                size + response.name.len() + response.arguments.len() + response.id.len() + 16
-            });
-        let mut body = Vec::with_capacity(size);
-        body.extend_from_slice(b"{\"methodResponses\":[");
-        for (index, response) in responses.iter().enumerate() {
+        HttpResponse::json(200, self.response_body(exchange))
+    }
+
+    /// The text of the Response object of `exchange`, written into a buffer
+    /// made with the room it needs, so that it never grows and each reply
+    /// is copied into it once.
+    fn response_body(&self, exchange: &Exchange) -> Vec<u8> {
+        let mut body = Vec::with_capacity(self.response_len(exchange));
+        body.extend_from_slice(METHOD_RESPONSES);
+        for (index, response) in exchange.responses.iter().enumerate() {
             if index > 0 {
                 body.push(b',');
             }
@@ -537,13 +547,38 @@ impl JmapBinding {
         }
         body.push(b']');
         if let Some(ids) = &exchange.created_ids {
-            body.extend_from_slice(b",\"createdIds\":");
+            body.extend_from_slice(CREATED_IDS);
             body.extend_from_slice(ids);
         }
-        body.extend_from_slice(b",\"sessionState\":");
+        body.extend_from_slice(SESSION_STATE);
         json::quote(&mut body, &self.state);
         body.push(b'}');
-        HttpResponse::json(200, body)
+        body
+    }
+
+    /// The length of what `response_body` writes, to the byte.
+    fn response_len(&self, exchange: &Exchange) -> usize {
+        let responses = &exchange.responses;
+        // Each response is `[name,arguments,id]`, with a comma before all
+        // but the first.
+        let each = responses.iter().fold(0, |len, response| {
+            len + 4
+                + json::quoted_len(&response.name)
+                + response.arguments.len()
+                + json::quoted_len(&response.id)
+        });
+        let ids = exchange
+            .created_ids
+            .as_ref()
+            .map_or(0, |ids| CREATED_IDS.len() + ids.len());
+        METHOD_RESPONSES.len()
+            + each
+            + responses.len().saturating_sub(1)
+            + 1
+            + ids
+            + SESSION_STATE.len()
+            + json::quoted_len(&self.state)
+            + 1
     }
 }
 

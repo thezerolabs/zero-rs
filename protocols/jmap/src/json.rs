@@ -251,6 +251,17 @@ pub(crate) fn quote(out: &mut Vec<u8>, text: &str) {
     out.push(b'"');
 }
 
+/// The length of `text` as [`quote`] writes it.
+pub(crate) fn quoted_len(text: &str) -> usize {
+    text.bytes().fold(2, |len, byte| {
+        len + match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        }
+    })
+}
+
 /// `part` as bytes that share the memory of `whole` when `part` lies inside
 /// it, and as a copy when it does not.
 pub(crate) fn share(whole: &Bytes, part: &str) -> Bytes {
