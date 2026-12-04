@@ -7,14 +7,16 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use zero_rs_server::{Protocol, Server, ServerBuilder, TlsSettings};
+use zero_rs_server::{Protocol, Server, ServerBuilder, ServerError, TlsSettings};
 use zr_h2::hpack::{Decoder, Encoder};
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
 use zr_transport::pki_types::ServerName;
 use zr_transport::rustls::{ClientConnection, StreamOwned};
+use zr_web::OriginPolicy;
 
 const OTHER: &str = "https://other.example";
+const APP: &str = "https://app.example";
 
 fn runtime() -> Runtime<Ledger> {
     Runtime::builder(Ledger)
@@ -319,6 +321,169 @@ fn a_websocket_handshake_from_another_origin_is_refused() {
     // sends it, opens the WebSocket.
     let (status, body) = h1(connect(http), handshake, &http.to_string(), None, "");
     assert_eq!(status, 101, "{body}");
+
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn an_origin_the_server_is_told_to_let_in_is_taken_and_another_is_still_refused() {
+    let runtime = runtime();
+    let policy = OriginPolicy::same_origin().allow_origin(APP).unwrap();
+    let server = server(&runtime, &[Protocol::Http, Protocol::Https], |b| {
+        b.origin_policy(policy)
+    });
+    let http = server.addr(Protocol::Http).unwrap();
+    let https = server.addr(Protocol::Https).unwrap();
+    let (h, s) = (http.to_string(), https.to_string());
+
+    assert_eq!(h1_deposit(http, &h, Some(APP), "c"), (200, "1".to_string()));
+    assert_eq!(h1_deposit(http, &h, Some(OTHER), "c").0, 403);
+    assert_eq!(
+        H2::new(tls(https, b"h2")).deposit("https", &s, Some(APP), "c"),
+        200
+    );
+    assert_eq!(
+        H2::new(tls(https, b"h2")).deposit("https", &s, Some(OTHER), "c"),
+        403
+    );
+    // The listener's own origin is still let in beside the one added.
+    let own = format!("http://{h}");
+    assert_eq!(
+        h1_deposit(http, &h, Some(&own), "c"),
+        (200, "3".to_string())
+    );
+
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_listener_given_a_policy_of_its_own_lets_in_what_the_others_refuse() {
+    let runtime = runtime();
+    let server = server(&runtime, &[Protocol::Http, Protocol::Http], |b| {
+        b.listener_origin_policy(1, OriginPolicy::any_origin())
+    });
+    let strict = server.addrs()[0].1;
+    let open = server.addrs()[1].1;
+    let (st, op) = (strict.to_string(), open.to_string());
+
+    assert_eq!(h1_deposit(strict, &st, Some(OTHER), "d").0, 403);
+    assert_eq!(
+        h1_deposit(open, &op, Some(OTHER), "d"),
+        (200, "1".to_string())
+    );
+    assert_eq!(
+        H2::new(connect(strict)).deposit("http", &st, Some(OTHER), "d"),
+        403
+    );
+    assert_eq!(
+        H2::new(connect(open)).deposit("http", &op, Some(OTHER), "d"),
+        200
+    );
+    assert_eq!(h1_deposit(strict, &st, None, "d"), (200, "3".to_string()));
+
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_request_for_a_host_the_listener_does_not_answer_for_is_answered_421() {
+    let runtime = runtime();
+    let policy = OriginPolicy::same_origin()
+        .allow_host("api.example")
+        .unwrap();
+    let server = server(&runtime, &[Protocol::Http, Protocol::Https], |b| {
+        b.origin_policy(policy)
+    });
+    let http = server.addr(Protocol::Http).unwrap();
+    let https = server.addr(Protocol::Https).unwrap();
+
+    assert_eq!(h1_deposit(http, "other.example", None, "e").0, 421);
+    // Once hosts are named, the listener's own address is not one of them.
+    assert_eq!(h1_deposit(http, &http.to_string(), None, "e").0, 421);
+    assert_eq!(
+        H2::new(tls(https, b"h2")).deposit("https", "other.example", None, "e"),
+        421
+    );
+    assert_eq!(
+        h1_deposit(http, "api.example", None, "e"),
+        (200, "1".to_string())
+    );
+    assert_eq!(
+        H2::new(tls(https, b"h2")).deposit("https", "api.example", None, "e"),
+        200
+    );
+    assert_eq!(
+        h1s_deposit(https, "api.example", None, "e"),
+        (200, "3".to_string())
+    );
+
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// Why `start` refused, which must be the configuration.
+fn refused(result: Result<Server, ServerError>) -> String {
+    match result {
+        Err(ServerError::Config(why)) => why,
+        Err(e) => panic!("refused for another reason: {e}"),
+        Ok(_) => panic!("the server started"),
+    }
+}
+
+#[test]
+fn a_server_given_an_origin_policy_it_cannot_apply_does_not_start() {
+    let runtime = runtime();
+    let tls = || TlsSettings::self_signed(&["localhost"]).unwrap();
+
+    // A listener that is not there.
+    let why = refused(
+        Server::builder(&runtime)
+            .listen(Protocol::Http, local())
+            .listener_origin_policy(1, OriginPolicy::any_origin())
+            .start(),
+    );
+    assert!(why.contains("listener 1"), "{why}");
+
+    // A listener that does not speak HTTP.
+    let why = refused(
+        Server::builder(&runtime)
+            .tls(tls())
+            .listen(Protocol::Http, local())
+            .listen(Protocol::Mqtt, local())
+            .listener_origin_policy(1, OriginPolicy::any_origin())
+            .start(),
+    );
+    assert!(why.contains("listener 1"), "{why}");
+
+    // One listener named twice, which only a list edited by hand can do:
+    // the builder method replaces.
+    let why = refused(
+        Server::builder(&runtime)
+            .listen(Protocol::Http, local())
+            .configure(|c| {
+                c.listener_origin_policies
+                    .push((0, OriginPolicy::any_origin()));
+                c.listener_origin_policies
+                    .push((0, OriginPolicy::same_origin()));
+            })
+            .start(),
+    );
+    assert!(why.contains("twice"), "{why}");
+
+    // The builder method given the same place twice keeps the last.
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .listener_origin_policy(0, OriginPolicy::same_origin())
+        .listener_origin_policy(0, OriginPolicy::any_origin())
+        .start()
+        .unwrap();
+    let http = server.addr(Protocol::Http).unwrap();
+    assert_eq!(
+        h1_deposit(http, &http.to_string(), Some(OTHER), "f"),
+        (200, "1".to_string())
+    );
 
     server.shutdown();
     runtime.shutdown();
