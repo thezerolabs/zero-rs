@@ -836,12 +836,16 @@ fn stopping_tls_links_ends_their_threads_even_in_the_middle_of_a_setup() {
     std::thread::sleep(Duration::from_millis(300));
     la.stop();
     lc.stop();
-    // The setup on replica 2 ended with the stop, long before it would
-    // have timed out.
+    // The setup on replica 2 ended with the stop. The time only guards
+    // against a hang: on a loaded machine a stop may take longer than the
+    // two seconds a setup has, so what proves that the stop ended both
+    // setups, and not their deadline, are the counts below. A setup that
+    // runs out of time is counted as refused at the end that took it and
+    // as failed at the end that dialled.
     quiet.set_read_timeout(Some(PATIENCE)).unwrap();
     assert!(!matches!(quiet.read(&mut [0u8; 1]), Ok(n) if n > 0));
     let closed = connected.elapsed();
-    assert!(closed < Duration::from_millis(1500), "{closed:?}");
+    assert!(closed < Duration::from_secs(10), "{closed:?}");
     // A setup cut short by a stop is not counted against the peer.
     let (a, c) = (la.stats(), lc.stats());
     assert_eq!((a.connects, a.failed, a.sent), (0, 0, 0), "{a:?}");
