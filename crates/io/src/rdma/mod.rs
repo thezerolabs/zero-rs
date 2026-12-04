@@ -5,11 +5,17 @@
 //! needed; a machine without the library runs as before, and says why
 //! ([`Unavailable`]).
 //!
+//! - [`verbs`]: the seam of the verbs ([`verbs::Verbs`]) and the binding
+//!   behind it ([`verbs::LibVerbs`]), with the checks of what the library
+//!   returns.
+//! - [`net`]: what is read of the system around a device: whether it is a
+//!   software device, and the GID of a network interface's address.
+//!
 //! # The rule for `unsafe`
 //!
-//! All `unsafe` code of RDMA is in this module: `loader.rs` and `sys.rs`.
-//! Every block carries a `SAFETY:` comment naming what it relies on, and every
-//! block is listed here, so that a reviewer can check the count.
+//! All `unsafe` code of RDMA is in this module. Every block carries a
+//! `SAFETY:` comment naming what it relies on, and every block outside the
+//! tests is listed here, so that a reviewer can check the count.
 //!
 //! `sys.rs`:
 //! 1. `Symbols::resolve`, a required symbol: the address `Resolve` gave, as a
@@ -26,13 +32,81 @@
 //! 8. `DeviceList::iter`: an entry of the list.
 //! 9. `Listed::name`: `ibv_get_device_name`.
 //! 10. `Listed::name`: the string it returned.
-//! 11. `DeviceList::drop`: `ibv_free_device_list`.
-//! 12. `settle_fork`: `ibv_is_fork_initialized`.
-//! 13. `settle_fork`: `ibv_fork_init`.
+//! 11. `Listed::open`: the device's transport.
+//! 12. `Listed::open`: `ibv_open_device`.
+//! 13. `DeviceList::drop`: `ibv_free_device_list`.
+//! 14. `settle_fork`: `ibv_is_fork_initialized`.
+//! 15. `settle_fork`: `ibv_fork_init`.
 //!
-//! The `unsafe` trait `Resolve` has one implementation outside tests,
-//! `Opened`, whose `SAFETY:` comment says why its addresses have the types of
-//! `layout/calls.txt`.
+//! `verbs.rs`, memory:
+//! 16. `Memory::map`: `mmap`.
+//! 17. `Memory::map`: `madvise(MADV_DONTFORK)`.
+//! 18. `Memory::heap`: `alloc_zeroed`.
+//! 19. `Memory::drop`: `munmap`.
+//! 20. `Memory::drop`: `dealloc`.
+//!
+//! `verbs.rs`, descriptors:
+//! 21. `fd_is_open`: `fcntl(F_GETFD)`.
+//! 22. `set_nonblocking`: `fcntl(F_GETFL)`.
+//! 23. `set_nonblocking`: `fcntl(F_SETFL)`.
+//!
+//! `verbs.rs`, objects made and destroyed:
+//! 24. `close_device`: `ibv_close_device`.
+//! 25. `PdInner::release`: `ibv_dealloc_pd`.
+//! 26. `Region::release`: `ibv_dereg_mr`.
+//! 27. `ChannelInner::release`: `ibv_destroy_comp_channel`.
+//! 28. `CqInner::acknowledge`: `ibv_ack_cq_events`.
+//! 29. `CqInner::release`: `ibv_destroy_cq`.
+//! 30. `Qp::release`: `ibv_destroy_qp`.
+//! 31. `LibVerbs::open`: the copy of the context for `check_context`.
+//! 32. `LibVerbs::alloc_pd`: `ibv_alloc_pd`.
+//! 33. `LibVerbs::register`: `ibv_reg_mr`.
+//! 34. `LibVerbs::register`: the region's key.
+//! 35. `LibVerbs::create_channel`: `ibv_create_comp_channel`.
+//! 36. `LibVerbs::create_channel`: the channel's descriptor.
+//! 37. `LibVerbs::create_cq`: `ibv_create_cq`.
+//! 38. `LibVerbs::create_cq`: the copy of the queue for `check_cq`.
+//! 39. `LibVerbs::create_qp`: `ibv_create_qp`.
+//! 40. `LibVerbs::create_qp`: the copy of the pair for `check_qp`.
+//!
+//! `verbs.rs`, queries and changes:
+//! 41. `LibVerbs::query_device`: `ibv_query_device`.
+//! 42. `LibVerbs::query_port`: `ibv_query_port`.
+//! 43. `LibVerbs::gids`: `_ibv_query_gid_table`.
+//! 44. `LibVerbs::gids`: `ibv_query_gid`.
+//! 45. `LibVerbs::modify`: `ibv_modify_qp`.
+//! 46. `LibVerbs::query_qp`: `ibv_query_qp`.
+//!
+//! `verbs.rs`, events:
+//! 47. `LibVerbs::take_async_event`: `ibv_get_async_event`.
+//! 48. `LibVerbs::take_async_event`: the pair's number of a pair's event.
+//! 49. `LibVerbs::take_async_event`: the port's number of a port's event.
+//! 50. `LibVerbs::take_async_event`: `ibv_ack_async_event`.
+//! 51. `LibVerbs::take_cq_event`: `ibv_get_cq_event`.
+//!
+//! `verbs.rs`, the data path, through the context's table:
+//! 52. `LibVerbs::post_recv`: `post_recv`.
+//! 53. `LibVerbs::post_send`: `post_send`.
+//! 54. `LibVerbs::poll`: `poll_cq`.
+//! 55. `LibVerbs::arm`: `req_notify_cq`.
+//!
+//! `net.rs`:
+//! 56. `Addresses::get`: `getifaddrs`.
+//! 57. `Addresses::find`: an entry of the list.
+//! 58. `Addresses::find`: the interface's name.
+//! 59. `Addresses::find`: `if_nametoindex`.
+//! 60. `Addresses::drop`: `freeifaddrs`.
+//! 61. `socket_address`: the address's family.
+//! 62. `socket_address`: an IPv4 address.
+//! 63. `socket_address`: an IPv6 address.
+//!
+//! `unsafe` implementations:
+//! - the trait `Resolve` has one implementation outside tests, `Opened`,
+//!   whose `SAFETY:` comment says why its addresses have the types of
+//!   `layout/calls.txt`;
+//! - `Send` and `Sync` for `Memory`, and, through one macro with one
+//!   `SAFETY:` comment, for the six handles of `LibVerbs` (`ContextInner`,
+//!   `PdInner`, `Region`, `ChannelInner`, `CqInner`, `Qp`).
 //!
 //! # What is kept by hand, and how it is checked
 //!
@@ -41,15 +115,19 @@
 //! `layout/v50.txt`, which `layout/gen.sh` made by compiling `layout/gen.c`
 //! against the headers of rdma-core v50.0; `signatures_match_the_call_list`
 //! compares the type of every call with `layout/calls.txt`, whose C side
-//! `gen.sh` compiled with `-Werror` against the same headers.
-// The calls declared in sys.rs are made from verbs.rs, which comes with the
-// checks that guard them.
+//! `gen.sh` compiled with `-Werror` against the same headers. What the library
+//! returns is checked again at run time (`verbs.rs`).
+
+// The requests, the markers and the memory from the heap are made by the
+// buffers, which come next.
 #![expect(
     dead_code,
-    reason = "the calls are made from verbs.rs, which comes next"
+    reason = "the requests are made by buffers.rs, which comes next"
 )]
 
 mod loader;
+pub mod net;
 mod sys;
+pub mod verbs;
 
 pub use loader::Unavailable;

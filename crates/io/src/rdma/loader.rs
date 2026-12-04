@@ -16,10 +16,10 @@
 
 use core::ffi::{CStr, c_int, c_void};
 use core::fmt;
-use core::ptr::NonNull;
+use core::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
-use super::sys::{IBV_FORK_UNNEEDED, IbvDevice, Symbols};
+use super::sys::{IBV_FORK_UNNEEDED, IBV_TRANSPORT_IWARP, IbvContext, IbvDevice, Symbols};
 
 /// The file the library is loaded from: its name since its first release.
 const LIBRARY: &CStr = c"libibverbs.so.1";
@@ -40,6 +40,9 @@ pub enum Unavailable {
     ForkSupportRefused(i32),
     /// The library could not list its devices; the system's error number.
     NoDeviceList(i32),
+    /// A structure the library returned did not say what the layouts kept
+    /// by hand expect, so no call through it is safe; which check failed.
+    LayoutCheck(&'static str),
 }
 
 impl fmt::Display for Unavailable {
@@ -58,6 +61,7 @@ impl fmt::Display for Unavailable {
                     "the verbs library could not list its devices: error {errno}"
                 )
             }
+            Self::LayoutCheck(which) => write!(f, "layout check failed: {which}"),
         }
     }
 }
@@ -145,6 +149,9 @@ pub(crate) enum Fork {
 pub(crate) struct Library {
     symbols: Symbols,
     fork: Fork,
+    /// The first check at run time that failed, after which nothing more is
+    /// called through the library.
+    refused: OnceLock<&'static str>,
 }
 
 impl Library {
@@ -154,7 +161,36 @@ impl Library {
         let symbols = Symbols::resolve(resolver)
             .map_err(|(name, version)| Unavailable::MissingSymbol { name, version })?;
         let fork = settle_fork(&symbols)?;
-        Ok(Self { symbols, fork })
+        Ok(Self {
+            symbols,
+            fork,
+            refused: OnceLock::new(),
+        })
+    }
+
+    /// `Ok` until a check at run time has failed; then, for the rest of the
+    /// process, the reason of the first that did.
+    pub(crate) fn usable(&self) -> Result<(), Unavailable> {
+        match self.refused.get() {
+            Some(which) => Err(Unavailable::LayoutCheck(which)),
+            None => Ok(()),
+        }
+    }
+
+    /// Makes the library unusable for the rest of the process because the
+    /// check `which` failed, and returns the reason kept: the first one given.
+    pub(crate) fn refuse(&self, which: &'static str) -> Unavailable {
+        Unavailable::LayoutCheck(self.refused.get_or_init(|| which))
+    }
+
+    /// Opens the device named `name`, found in a fresh list of devices.
+    pub(crate) fn open_device(&self, name: &str) -> Result<OpenedDevice, OpenError> {
+        let list = DeviceList::get(&self.symbols).map_err(OpenError::Unavailable)?;
+        let device = list
+            .iter()
+            .find(|device| device.name() == name)
+            .ok_or(OpenError::NoSuchDevice)?;
+        device.open().map_err(OpenError::Failed)
     }
 
     /// The symbols, each a function of its line's type.
@@ -173,6 +209,27 @@ impl Library {
         let list = DeviceList::get(&self.symbols)?;
         Ok(list.iter().map(|device| device.name()).collect())
     }
+}
+
+/// A device opened from the library's list, its context not yet checked.
+pub(crate) struct OpenedDevice {
+    /// What `ibv_open_device` returned.
+    pub(crate) context: NonNull<IbvContext>,
+    /// The device it was opened on: compared with the context's, never read.
+    pub(crate) device: *mut IbvDevice,
+    /// Whether the device's transport is iWARP.
+    pub(crate) iwarp: bool,
+}
+
+/// Why a device could not be opened.
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    /// The library could not list its devices.
+    Unavailable(Unavailable),
+    /// No device of the list has the name.
+    NoSuchDevice,
+    /// `ibv_open_device` failed, with the system's error number.
+    Failed(i32),
 }
 
 /// The library's list of devices, freed when dropped.
@@ -242,6 +299,25 @@ impl Listed<'_> {
             .to_string_lossy()
             .into_owned()
     }
+
+    /// Opens the device. Its context stays valid after the list is freed
+    /// (ibv_free_device_list(3)); its device is only compared after that.
+    pub(crate) fn open(&self) -> Result<OpenedDevice, i32> {
+        // SAFETY: `device` is an entry of a list this value borrows, so the
+        // list has not been freed; the device's fields up to its name were
+        // set when the list was made, and this one is copied out.
+        let transport = unsafe { ptr::read(&raw const (*self.device.as_ptr()).transport_type) };
+        // SAFETY: as above, the device is an entry of a live list.
+        let context = unsafe { (self.symbols.open_device)(self.device.as_ptr()) };
+        match NonNull::new(context) {
+            Some(context) => Ok(OpenedDevice {
+                context,
+                device: self.device.as_ptr(),
+                iwarp: transport == IBV_TRANSPORT_IWARP,
+            }),
+            None => Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+        }
+    }
 }
 
 impl Drop for DeviceList<'_> {
@@ -281,7 +357,7 @@ pub(crate) fn library() -> Result<&'static Library, Unavailable> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use core::cell::RefCell;
     use core::ffi::{CStr, c_int, c_uint, c_void};
     use core::ptr::{self, NonNull};
@@ -295,13 +371,13 @@ mod tests {
     /// A resolver the test controls: every symbol is a trap of its type that
     /// stops the process if called, unless the test names a function of its
     /// own for it, or names it missing.
-    struct Fake {
-        missing: Vec<&'static str>,
-        given: Vec<(&'static str, NonNull<c_void>)>,
+    pub(crate) struct Fake {
+        pub(crate) missing: Vec<&'static str>,
+        pub(crate) given: Vec<(&'static str, NonNull<c_void>)>,
     }
 
     impl Fake {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 missing: Vec::new(),
                 given: Vec::new(),
@@ -330,11 +406,13 @@ mod tests {
     macro_rules! give {
         ($fake:expr, $name:literal, $alias:ty, $function:expr) => {{
             let function: $alias = $function;
-            $fake
-                .given
-                .push(($name, NonNull::new(function as *mut c_void).unwrap()));
+            $fake.given.push((
+                $name,
+                core::ptr::NonNull::new(function as *mut core::ffi::c_void).unwrap(),
+            ));
         }};
     }
+    pub(crate) use give;
 
     thread_local! {
         static CALLS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
@@ -482,6 +560,26 @@ mod tests {
         assert_eq!(refused, Some(Unavailable::ForkSupportRefused(22)));
         assert!(refused.is_some_and(|why| why.to_string().starts_with("fork support refused")));
         assert_eq!(calls(), ["ibv_is_fork_initialized", "ibv_fork_init"]);
+    }
+
+    #[test]
+    fn a_failed_check_makes_the_library_unusable_for_good() {
+        let fake = fake_library(IBV_FORK_UNNEEDED, 0);
+        let loaded = Library::load(&fake).expect("loads");
+        assert_eq!(loaded.usable(), Ok(()));
+        let first = "the context's poll_cq is null";
+        assert_eq!(loaded.refuse(first), Unavailable::LayoutCheck(first));
+        assert_eq!(loaded.usable(), Err(Unavailable::LayoutCheck(first)));
+        assert_eq!(
+            loaded.refuse("another"),
+            Unavailable::LayoutCheck(first),
+            "the first reason is kept"
+        );
+        assert_eq!(
+            Unavailable::LayoutCheck(first).to_string(),
+            "layout check failed: the context's poll_cq is null"
+        );
+        let _ = calls();
     }
 
     /// The one test that loads the real library. It passes whatever it finds,
