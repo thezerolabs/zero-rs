@@ -63,6 +63,20 @@ pub(crate) struct IbvContextOps {
     _last: [*mut c_void; 5],
 }
 
+impl IbvContextOps {
+    /// A table whose every entry is null: for a context a test or a
+    /// stand-in builds, with the entries it needs filled in.
+    pub(crate) const NULL: Self = Self {
+        _first: [ptr::null_mut(); 11],
+        poll_cq: None,
+        req_notify_cq: None,
+        _middle: [ptr::null_mut(); 12],
+        post_send: None,
+        post_recv: None,
+        _last: [ptr::null_mut(); 5],
+    };
+}
+
 /// `struct ibv_context`, up to its mutex. Owned by the library.
 #[repr(C)]
 pub(crate) struct IbvContext {
