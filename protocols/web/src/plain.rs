@@ -708,6 +708,7 @@ mod tests {
         match step {
             Step::Respond(response) => format!("a {} response", response.status),
             Step::Submit { message, .. } => format!("{:?}", message.kind),
+            Step::Judge { .. } => "a message to judge".to_string(),
             Step::StoreBlob { .. } => "a blob to store".to_string(),
             Step::LoadBlob { .. } => "a blob to load".to_string(),
             Step::Events { .. } => "an event stream".to_string(),

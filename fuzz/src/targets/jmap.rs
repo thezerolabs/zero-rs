@@ -18,9 +18,11 @@
 //! with its id, an echo answered with its own arguments, and the
 //! `createdIds` sent; or one of JMAP's request-level problems, with no call
 //! made: `notJSON` for a request that does not say it is JSON, and 425 for
-//! one that arrived as early data. The gateway must be handed only commands
-//! and queries that the request asked for, in order, each for the account
-//! its arguments name. A GET of the Session asks the application once, so
+//! one that arrived as early data. Every other request has its caller
+//! judged by the gateway's checks, by its token alone, before its body is
+//! read, and one they refuse gets what the refusal calls for, with no call
+//! made. The gateway must be handed only commands and queries that the
+//! request asked for, in order, each for the account its arguments name. A GET of the Session asks the application once, so
 //! that the gateway's checks judge the caller, and is answered as the reply
 //! says; an upload stores its body as one blob and a download loads the
 //! blob its URL names, each answered as the reply says; the event source is
@@ -37,8 +39,8 @@ use zr_core::{BlobRef, Lsn, Position, Refusal, RefusalCode};
 use zr_gateway::{ConnInfo, Kind, Message, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, Step, Version};
 use zr_jmap::{
-    API_PATH, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, JmapConfig, SESSION_PATH,
-    SESSION_QUERY, UPLOAD_PATH, WELL_KNOWN_PATH,
+    API_PATH, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, JmapConfig, REQUEST_NAME,
+    SESSION_PATH, SESSION_QUERY, UPLOAD_PATH, WELL_KNOWN_PATH,
 };
 
 use crate::input::{Input, Script};
@@ -725,21 +727,25 @@ fn path(input: &mut Input<'_>) -> Vec<u8> {
 
 /// How an exchange ended: the response, the messages the gateway was
 /// handed, in order, the blobs it was asked to store and to load, each with
-/// the credential presented, the last reply it gave, and the bytes of the
-/// answers it gave.
+/// the credential presented, the message its checks judged with what they
+/// said, the last reply it gave, and the bytes of the answers it gave.
 struct Outcome {
     response: HttpResponse,
     messages: Vec<Message>,
     stored: Vec<(Bytes, Bytes)>,
     loaded: Vec<(BlobRef, Bytes)>,
+    judged: Option<(Message, Result<(), Refusal>)>,
     last: Option<Reply>,
     replied: usize,
 }
 
 impl Outcome {
-    /// Whether the gateway was asked for nothing.
+    /// Whether the gateway was asked for nothing, not even a judgement.
     fn asked_nothing(&self) -> bool {
-        self.messages.is_empty() && self.stored.is_empty() && self.loaded.is_empty()
+        self.messages.is_empty()
+            && self.stored.is_empty()
+            && self.loaded.is_empty()
+            && self.judged.is_none()
     }
 }
 
@@ -756,6 +762,7 @@ fn exchange(
         messages: Vec::new(),
         stored: Vec::new(),
         loaded: Vec::new(),
+        judged: None,
         last: None,
         replied: 0,
     };
@@ -773,6 +780,19 @@ fn exchange(
                 );
                 let reply = reply(input, &message);
                 outcome.messages.push(message);
+                (reply, state)
+            }
+            Step::Judge { message, state } => {
+                assert!(
+                    outcome.asked_nothing(),
+                    "a request is judged once, before anything else is asked"
+                );
+                let verdict = judge(input, &message);
+                let reply = match &verdict {
+                    Ok(()) => Reply::Signalled,
+                    Err(refusal) => Reply::Refused(refusal.clone()),
+                };
+                outcome.judged = Some((message, verdict));
                 (reply, state)
             }
             Step::StoreBlob {
@@ -793,11 +813,25 @@ fn exchange(
                 outcome.loaded.push((blob, credential));
                 (blob_reply(input, false), state)
             }
-            _ => panic!("a JMAP exchange only responds, submits, and stores and loads blobs"),
+            _ => panic!(
+                "a JMAP exchange only responds, submits, has messages judged, and stores and \
+                 loads blobs"
+            ),
         };
         outcome.replied += reply_len(&reply);
         outcome.last = Some(reply.clone());
         step = binding.resume(state, reply);
+    }
+}
+
+/// What the gateway's checks say to a message they judge: they let it
+/// through unless its credential begins with an odd byte, and then refuse
+/// it as the input says. Deciding by the credential, which the input wrote,
+/// leaves the rest of the input of every other request as it was.
+fn judge(input: &mut Input<'_>, message: &Message) -> Result<(), Refusal> {
+    match message.credential.first() {
+        Some(byte) if byte & 1 == 1 => Err(values::refusal(input)),
+        _ => Ok(()),
     }
 }
 
@@ -1116,9 +1150,25 @@ fn check_api(request: &HttpRequest, outcome: &Outcome, max_calls: usize, budget:
     if request.early {
         // Which of the calls could safely be made twice is not known
         // before the request is read: none is made.
-        assert!(outcome.messages.is_empty(), "a call made from early data");
+        assert!(outcome.asked_nothing(), "a call made from early data");
         assert_eq!(response.status, 425, "{response:?}");
         problem(response);
+        return;
+    }
+    // The caller is judged by its token alone, before the body is read.
+    let (judged, verdict) = outcome
+        .judged
+        .as_ref()
+        .expect("a request to the API is judged");
+    assert_eq!(judged.kind, Kind::Query);
+    assert_eq!(judged.name_str(), REQUEST_NAME);
+    assert!(judged.key.is_empty() && judged.payload.is_empty());
+    if no_credential(request) {
+        assert!(judged.credential.is_empty(), "a credential nobody sent");
+    }
+    if let Err(refusal) = verdict {
+        assert!(outcome.messages.is_empty(), "a call of a refused caller");
+        check_refused(response, refusal);
         return;
     }
     match response.status {

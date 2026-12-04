@@ -31,6 +31,19 @@ pub enum Step {
         /// Handed back to `resume`.
         state: State,
     },
+    /// Have the gateway's checks judge a message that is not sent on, then
+    /// call `resume` with [`Reply::Signalled`] if they let it through or a
+    /// refusal if not. Nothing is queued, no reply is waited for and no
+    /// request id is taken: the step is over before the handler goes on.
+    /// The size limits and every check run as for a message sent; the
+    /// early-data rule does not, though the message is marked early if the
+    /// request was, so that a check may see it.
+    Judge {
+        /// The message: a check sees its name, its credential and its mark.
+        message: Message,
+        /// Handed back to `resume`.
+        state: State,
+    },
     /// Store a blob, then call `resume` with [`Reply::BlobStored`] or a
     /// refusal.
     StoreBlob {
