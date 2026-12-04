@@ -1399,6 +1399,50 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_appended_where_a_truncation_left_a_name_in_doubt_is_the_one_every_later_start_reports()
+     {
+        let mut doubted = 0;
+        for seed in 0..32 {
+            let disk = formatted(1200 + seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 6, b"truncated");
+            // A change of view truncates the last batch, and the sync of the
+            // directory after its file goes fails: the store stops.
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            assert_eq!(store.run(DiskOp::Truncate { after: 5 }), DiskDone::Failed);
+            disk.fail_next_dir_syncs_in(LOG, 0);
+            drop(store);
+            doubted += u32::from(in_doubt(&disk));
+            // The process starts again on the machine's cache, and the
+            // replica appends the batch the new view committed at 6, whose
+            // sync of the directory succeeds. Then the machine crashes.
+            disk.crash_process();
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(firsts(&found), [1, 2, 3, 4, 5], "seed {seed}");
+            let parent = check_batch(&frames[4]).unwrap().hash();
+            let (again, hash) = frame(6, parent, b"of the new view");
+            let op = DiskOp::Append {
+                first: 6,
+                frame: again,
+            };
+            assert_eq!(store.run(op), DiskDone::Done, "seed {seed}");
+            drop(store);
+            for _ in 0..2 {
+                disk.crash();
+                let (store, found, _) = boot(&disk);
+                assert_eq!(firsts(&found), [1, 2, 3, 4, 5, 6], "seed {seed}");
+                let sixth = &found.batches[5];
+                assert!(
+                    sixth.intact && sixth.header.is_some_and(|h| h.hash() == hash),
+                    "seed {seed}: {sixth:?}"
+                );
+                drop(store);
+            }
+        }
+        assert!(doubted > 0, "no failed sync left a truncation in doubt");
+    }
+
+    #[test]
     fn a_mark_damaged_in_any_bit_never_lets_a_start_report_the_batch_it_marked() {
         for bit in 0..SECTOR as u64 * 8 {
             let disk = formatted(1000 + bit);
