@@ -171,7 +171,7 @@ pub use error::RuntimeError;
 pub use group::GroupConfig;
 pub use links::{
     Inbound, LinkConfig, LinkRefusal, LinkSecurity, LinkStats, LinkStream, PeerLinks, Refusal,
-    TcpLinks,
+    TcpLinks, Unanswered,
 };
 pub use runtime::{Builder, Handle, Health, Runtime, View};
 pub use shared::{DroppedMessage, Sleeps};
