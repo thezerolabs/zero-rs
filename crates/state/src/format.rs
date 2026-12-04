@@ -176,7 +176,10 @@ impl std::error::Error for FormatError {}
 /// The table a key belongs to: its first two bytes, big-endian, so that keys sort by table.
 /// `None` for a key shorter than two bytes.
 pub fn table_of(key: &[u8]) -> Option<u16> {
-    todo!()
+    match key {
+        [a, b, ..] => Some(u16::from_be_bytes([*a, *b])),
+        _ => None,
+    }
 }
 
 /// A file's id: its place, the same on every replica and known before the file exists.
@@ -192,47 +195,91 @@ impl FileId {
     /// The id of file `index` of job `job` chosen at boundary `boundary`, or the limit it
     /// passes.
     pub fn new(boundary: u64, job: u32, index: u32) -> Result<FileId, FormatError> {
-        todo!()
+        if !(1..=BOUNDARY_MAX).contains(&boundary) {
+            return Err(FormatError::OutOfRange {
+                what: "boundary",
+                value: boundary,
+                least: 1,
+                most: BOUNDARY_MAX,
+            });
+        }
+        if job > JOB_MAX {
+            return Err(FormatError::OutOfRange {
+                what: "job",
+                value: job.into(),
+                least: 0,
+                most: JOB_MAX.into(),
+            });
+        }
+        if index > INDEX_MAX {
+            return Err(FormatError::OutOfRange {
+                what: "file index",
+                value: index.into(),
+                least: 0,
+                most: INDEX_MAX.into(),
+            });
+        }
+        Ok(FileId(
+            (boundary << (JOB_BITS + INDEX_BITS))
+                | (u64::from(job) << INDEX_BITS)
+                | u64::from(index),
+        ))
     }
 
     /// The id packed in `raw`, or why it is none.
     pub fn from_u64(raw: u64) -> Result<FileId, FormatError> {
-        todo!()
+        if raw >> (JOB_BITS + INDEX_BITS) == 0 {
+            return Err(FormatError::OutOfRange {
+                what: "boundary",
+                value: 0,
+                least: 1,
+                most: BOUNDARY_MAX,
+            });
+        }
+        Ok(FileId(raw))
     }
 
     /// The packed value.
     pub fn get(self) -> u64 {
-        todo!()
+        self.0
     }
 
     /// The boundary at which its job was chosen, from 1.
     pub fn boundary(self) -> u64 {
-        todo!()
+        self.0 >> (JOB_BITS + INDEX_BITS)
     }
 
     /// The job's index at its boundary: 0 for the flush, from 1 for pieces.
     pub fn job(self) -> u32 {
-        todo!()
+        (self.0 >> INDEX_BITS) as u32 & JOB_MAX
     }
 
     /// The file's index among its job's written files.
     pub fn index(self) -> u32 {
-        todo!()
+        self.0 as u32 & INDEX_MAX
     }
 
     /// The file's name in its store's directory: 16 hex digits and `.run`.
     pub fn file_name(self) -> String {
-        todo!()
+        format!("{:016x}.run", self.0)
     }
 
     /// The name the file is written under before it is checked and renamed.
     pub fn temp_name(self) -> String {
-        todo!()
+        format!("{:016x}.tmp", self.0)
     }
 
     /// The id a run's file name gives, or `None` for any other name.
     pub fn parse_file_name(name: &str) -> Option<FileId> {
-        todo!()
+        let digits = name.strip_suffix(".run")?;
+        if digits.len() != 16
+            || !digits
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return None;
+        }
+        FileId::from_u64(u64::from_str_radix(digits, 16).ok()?).ok()
     }
 }
 
@@ -268,23 +315,33 @@ pub enum Parity {
 impl Parity {
     /// Its byte in the recorded settings and in a footer.
     pub fn byte(self) -> u8 {
-        todo!()
+        match self {
+            Parity::OneInSixteen => 1,
+            Parity::FourteenPlusTwo => 2,
+        }
     }
 
     /// The parity a byte names.
     pub fn from_byte(byte: u8) -> Option<Parity> {
-        todo!()
+        match byte {
+            1 => Some(Parity::OneInSixteen),
+            2 => Some(Parity::FourteenPlusTwo),
+            _ => None,
+        }
     }
 
     /// The parity blocks of a group.
     pub fn parity_blocks(self) -> u32 {
-        todo!()
+        match self {
+            Parity::OneInSixteen => 1,
+            Parity::FourteenPlusTwo => 2,
+        }
     }
 
     /// The most blocks of content a file may have: whole groups of [`PARITY_GROUP`] blocks
     /// below 2^32 places, less their parity.
     pub fn content_max(self) -> u32 {
-        todo!()
+        u32::MAX / PARITY_GROUP * (PARITY_GROUP - self.parity_blocks())
     }
 }
 
@@ -316,7 +373,12 @@ pub struct TableSettings {
 impl TableSettings {
     /// A table of records with 10 bits a key.
     pub fn records(id: u16) -> TableSettings {
-        todo!()
+        TableSettings {
+            id,
+            bits: 10,
+            kind: KIND_RECORDS,
+            appended: false,
+        }
     }
 }
 
@@ -360,29 +422,177 @@ impl Default for Settings {
 impl Settings {
     /// The settings of table `id`.
     pub fn table(&self, id: u16) -> Option<&TableSettings> {
-        todo!()
+        self.tables
+            .binary_search_by_key(&id, |t| t.id)
+            .ok()
+            .map(|i| &self.tables[i])
     }
 
     /// Whether every setting is within the format's limits, or the first that is not.
     pub fn validate(&self) -> Result<(), FormatError> {
-        todo!()
+        check_block_size(self.block_size)?;
+        let at_least = |what, value: u64, least: u64, most: u64| {
+            if (least..=most).contains(&value) {
+                Ok(())
+            } else {
+                Err(FormatError::OutOfRange {
+                    what,
+                    value,
+                    least,
+                    most,
+                })
+            }
+        };
+        at_least("table bytes", self.table_bytes, 1, u64::MAX)?;
+        at_least("snapshot every", self.snapshot_every, 1, u64::MAX)?;
+        at_least(
+            "tier ratio",
+            self.tier_ratio.into(),
+            2,
+            TIER_RATIO_MAX.into(),
+        )?;
+        at_least(
+            "piece bytes",
+            self.piece_bytes,
+            self.block_size.into(),
+            u64::MAX,
+        )?;
+        at_least(
+            "merge rule version",
+            self.rule_version.into(),
+            1,
+            u32::MAX.into(),
+        )?;
+        for table in &self.tables {
+            at_least("bits a key", table.bits.into(), 0, FILTER_BITS_MAX.into())?;
+            at_least("kind", table.kind.into(), 0, COUNTER_LANES_MAX.into())?;
+        }
+        if self.tables.len() > usize::from(u16::MAX)
+            || self.tables.windows(2).any(|w| w[0].id >= w[1].id)
+        {
+            return Err(FormatError::Refused {
+                what: "settings",
+                why: "the table order: ids must ascend, each once",
+            });
+        }
+        Ok(())
     }
 
     /// Appends the settings' bytes to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        todo!()
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.block_size.to_le_bytes());
+        out.extend_from_slice(&self.table_bytes.to_le_bytes());
+        out.extend_from_slice(&self.snapshot_every.to_le_bytes());
+        out.extend_from_slice(&self.piece_bytes.to_le_bytes());
+        out.push(self.tier_ratio);
+        out.push(self.parity.byte());
+        out.extend_from_slice(&self.rule_version.to_le_bytes());
+        out.extend_from_slice(&(self.tables.len() as u16).to_le_bytes());
+        for t in &self.tables {
+            out.extend_from_slice(&t.id.to_le_bytes());
+            out.push(t.bits);
+            out.push(t.kind);
+            out.push(u8::from(t.appended));
+        }
     }
 
     /// The settings at the start of `bytes`, and the bytes they take.
     pub fn decode(bytes: &[u8]) -> Result<(Settings, usize), FormatError> {
-        todo!()
+        let what = "the recorded settings";
+        let mut r = Reader::new(bytes, what);
+        let found = r.u32()?;
+        if found != FORMAT_VERSION {
+            return Err(FormatError::Version { what, found });
+        }
+        let block_size = r.u32()?;
+        let table_bytes = r.u64()?;
+        let snapshot_every = r.u64()?;
+        let piece_bytes = r.u64()?;
+        let tier_ratio = r.u8()?;
+        let parity = Parity::from_byte(r.u8()?)
+            .ok_or_else(|| r.damaged("its parity is not one the format names"))?;
+        let rule_version = r.u32()?;
+        let count = r.u16()?;
+        let count = r.count(count.into(), 5)?;
+        let mut tables = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = r.u16()?;
+            let bits = r.u8()?;
+            let kind = r.u8()?;
+            let flags = r.u8()?;
+            if flags > 1 {
+                return Err(r.damaged("a table's flags are not the format's"));
+            }
+            tables.push(TableSettings {
+                id,
+                bits,
+                kind,
+                appended: flags == 1,
+            });
+        }
+        let settings = Settings {
+            block_size,
+            table_bytes,
+            snapshot_every,
+            tier_ratio,
+            piece_bytes,
+            parity,
+            rule_version,
+            tables,
+        };
+        settings.validate()?;
+        Ok((settings, r.at()))
     }
 
     /// Compares these settings, the recorded ones, with `configured`, field by field, and
     /// names the first that differs. A table recorded and not configured differs, and so does
     /// one configured and not recorded: whether a table may be added is the caller's rule.
     pub fn compare(&self, configured: &Settings) -> Result<(), FormatError> {
-        todo!()
+        fn differ<T: PartialEq + fmt::Display>(
+            field: &dyn fmt::Display,
+            recorded: T,
+            configured: T,
+        ) -> Result<(), FormatError> {
+            if recorded == configured {
+                return Ok(());
+            }
+            Err(FormatError::SettingsDiffer {
+                field: field.to_string(),
+                recorded: recorded.to_string(),
+                configured: configured.to_string(),
+            })
+        }
+        let c = configured;
+        differ(&"block size", self.block_size, c.block_size)?;
+        differ(&"table bytes", self.table_bytes, c.table_bytes)?;
+        differ(&"snapshot every", self.snapshot_every, c.snapshot_every)?;
+        differ(&"tier ratio", self.tier_ratio, c.tier_ratio)?;
+        differ(&"piece bytes", self.piece_bytes, c.piece_bytes)?;
+        differ(&"parity", self.parity, c.parity)?;
+        differ(&"merge rule version", self.rule_version, c.rule_version)?;
+        let recorded: BTreeMap<u16, &TableSettings> =
+            self.tables.iter().map(|t| (t.id, t)).collect();
+        let now: BTreeMap<u16, &TableSettings> = c.tables.iter().map(|t| (t.id, t)).collect();
+        let ids: BTreeSet<u16> = recorded.keys().chain(now.keys()).copied().collect();
+        for id in ids {
+            match (recorded.get(&id), now.get(&id)) {
+                (Some(r), Some(n)) => {
+                    differ(&format_args!("table {id} bits a key"), r.bits, n.bits)?;
+                    differ(&format_args!("table {id} kind"), r.kind, n.kind)?;
+                    differ(&format_args!("table {id} appended"), r.appended, n.appended)?;
+                }
+                (r, _) => {
+                    let side = |s: bool| if s { "present" } else { "absent" };
+                    differ(
+                        &format_args!("table {id}"),
+                        side(r.is_some()),
+                        side(r.is_none()),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -391,7 +601,21 @@ pub const TIER_RATIO_MAX: u8 = 64;
 
 /// Whether `size` is a block size the format allows.
 pub fn check_block_size(size: u32) -> Result<(), FormatError> {
-    todo!()
+    if !(BLOCK_SIZE_MIN..=BLOCK_SIZE_MAX).contains(&size) {
+        return Err(FormatError::OutOfRange {
+            what: "block size",
+            value: size.into(),
+            least: BLOCK_SIZE_MIN.into(),
+            most: BLOCK_SIZE_MAX.into(),
+        });
+    }
+    if !size.is_power_of_two() {
+        return Err(FormatError::Refused {
+            what: "block size",
+            why: "it is not a power of two",
+        });
+    }
+    Ok(())
 }
 
 /// A reader of untrusted bytes that refuses to read past their end.
