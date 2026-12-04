@@ -671,29 +671,52 @@ fn a_client_told_to_keep_alive_pings_an_idle_connection_and_finds_out_when_it_ha
     let proxy = Proxy::start(live.addr());
     let mut client = client(&proxy);
 
-    // Before the interval has passed there is nothing to do.
-    client.keep_alive().unwrap();
+    // Before the interval has passed there is nothing to do. The interval
+    // is far longer here than a slow machine takes from connecting to the
+    // call.
+    client.set_keepalive(Some(PATIENCE)).unwrap();
+    assert!(!client.keep_alive().unwrap());
     assert_eq!(proxy.pings(), 0);
+
+    // Once it has passed with nothing sent, the call pings, and returns
+    // without waiting for the answer, which the proxy holds back: a call
+    // that waited for it would fail once the wait for the server had
+    // passed, which is far longer here than a slow machine takes to pass
+    // the answer on afterwards.
+    client.set_keepalive(Some(KEEPALIVE)).unwrap();
+    client.set_pong_wait(Some(PATIENCE)).unwrap();
     thread::sleep(KEEPALIVE + Duration::from_millis(50));
-    let started = Instant::now();
-    client.keep_alive().unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    proxy.set(Pass::Forward, Pass::Hold);
+    assert!(client.keep_alive().unwrap());
     until("the ping has gone out", || proxy.pings() == 1);
+    proxy.set(Pass::Forward, Pass::Forward);
+    // The client hears from the server, so that no ping is due.
+    client.ping().unwrap();
+    client.set_pong_wait(Some(PONG_WAIT)).unwrap();
 
     // Once the network has gone, keeping alive finds out without ever
-    // waiting for the server.
+    // waiting for the server: the call that pings into the silence returns
+    // at once, and a later one finds out once the wait for the server after
+    // that ping has passed in full.
     proxy.set(Pass::Drop, Pass::Drop);
     let deadline = Instant::now() + PATIENCE;
+    let mut pinged = None;
     let error = loop {
-        let started = Instant::now();
+        let called = Instant::now();
         match client.keep_alive() {
-            Ok(()) => {}
+            Ok(true) => {
+                pinged.get_or_insert(called);
+            }
+            Ok(false) => {}
             Err(error) => break error,
         }
-        assert!(started.elapsed() < Duration::from_secs(1));
         assert!(Instant::now() < deadline, "the silence was never noticed");
         thread::sleep(TICK);
     };
+    // Only a ping sent since the client last heard the server can have
+    // fallen due.
+    let pinged = pinged.expect("a call pinged into the silence and returned");
+    assert!(pinged.elapsed() >= PONG_WAIT, "{:?}", pinged.elapsed());
     assert!(
         matches!(
             wire(&error),
