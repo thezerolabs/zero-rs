@@ -6,6 +6,7 @@
 //! was whatever the faults of the sweeps become.
 
 use zero_rs_sim::{ClusterConfig, ClusterPlan, NetFaults, run_cluster};
+use zr_cluster::QueryMode;
 use zr_io::Faults;
 
 /// The steps of each seed.
@@ -121,6 +122,12 @@ fn a_committed_batch_one_replica_can_no_longer_read_is_still_in_the_log_after_tw
 /// the batch. The catch-up and the release must agree on where the log
 /// starts: headers the primary shows from below the new start name nothing
 /// this log holds, and the replica counts no anomaly for them.
+///
+/// The run no longer reaches that state since a replica writes the batch of
+/// the log it follows over one it cannot read, where it cut its log before:
+/// it passes without the release's part of the fix. The test
+/// `a_backup_that_releases_its_log_past_where_its_catch_up_stands_goes_on_from_the_new_start`
+/// of the cluster crate holds the release to it.
 #[test]
 fn a_replica_that_releases_its_log_while_it_catches_up_counts_no_anomaly() {
     a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(33_056_392);
@@ -138,4 +145,64 @@ fn a_replica_that_releases_its_log_while_it_catches_up_counts_no_anomaly() {
 #[test]
 fn a_replica_whose_start_finds_an_empty_batch_file_in_the_middle_of_its_log_still_trusts_it() {
     a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(33_081_849);
+}
+
+/// The group of `replicas` of a seed of the cluster tests' chaos, as they
+/// build it. By the seed, a crash keeps, loses or tears what was not
+/// synced; one seed in four has a network that loses, repeats and holds
+/// back messages; and a quarter of the seeds, by a hash of the seed, run on
+/// the model of a store that tells where a batch starts only by its header.
+fn chaos_group(seed: u64, replicas: u16) -> ClusterConfig {
+    let mut cfg = ClusterConfig::new(seed, replicas);
+    cfg.disk = match seed % 3 {
+        0 => Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        },
+        1 => Faults {
+            crash_keep: (0, 1),
+            crash_tear: (1, 1),
+            ..Faults::default()
+        },
+        _ => Faults::default(),
+    };
+    if (seed / 3).is_multiple_of(4) {
+        cfg.net = NetFaults {
+            drop: (1, 8),
+            duplicate: (1, 20),
+            hold: (1, 5),
+            ..NetFaults::default()
+        };
+    }
+    cfg.runs_as_one = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 62 == 0;
+    cfg
+}
+
+/// The group of three of a seed whose primaries answer reads under their
+/// backups' leases, with every clock within the drift the lease allows
+/// for, as the cluster tests build it.
+fn reading_under_leases(seed: u64) -> ClusterConfig {
+    let mut cfg = chaos_group(seed, 3);
+    cfg.max_drift_ppm = 45_000;
+    cfg.tune = |c| c.query_mode = QueryMode::Lease;
+    cfg
+}
+
+/// The run that found committed positions lost after an install. A replica
+/// installed a snapshot received from a peer over a log that did not know
+/// its chain hash at the snapshot's base, and cut every batch after the
+/// base, though nothing showed them to differ from the committed log. A
+/// view change then chose a log without batches that had been committed.
+/// The install keeps such batches (D316).
+#[test]
+fn a_replica_that_installs_a_snapshot_over_batches_of_unknown_chain_hash_keeps_what_was_committed()
+{
+    let plan = ClusterPlan {
+        steps: STEPS,
+        ..ClusterPlan::default()
+    };
+    if let Err(failure) = run_cluster(reading_under_leases(23_010_118), &plan) {
+        panic!("{failure}");
+    }
 }
