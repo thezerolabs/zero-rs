@@ -57,7 +57,9 @@
 //! (two each), every number little-endian, then fields of an identifier, a
 //! length and a value, which a node that does not know them skips; 26
 //! bytes with no field. Before its hello, a connection that sends anything
-//! but a frame of the node of at most 64 bytes is refused. A frame of
+//! but a frame of the node of at most 1024 bytes is refused, so that a
+//! hello has room for the fields later releases add and a connection that
+//! has proved nothing makes a node hold no more than that. A frame of
 //! length 0 and a frame of the node of a kind this node does not know are
 //! skipped after it: a newer node may send either, and an older one does
 //! without them.
@@ -595,8 +597,10 @@ type Queued = (u16, Bytes);
 /// Bit 31 of a frame's length: the frame is the node's, not a message of a
 /// partition.
 const NODE_FRAME: u32 = 1 << 31;
-/// The longest frame taken before a connection's hello has been read.
-const MAX_OPENING: usize = 64;
+/// The longest frame taken before a connection's hello has been read: room
+/// for a hello with fields of later releases, read into a buffer of this
+/// size on the stack.
+const MAX_OPENING: usize = 1024;
 /// The kind of frame of the node that a hello is.
 const HELLO: u8 = 1;
 /// The version of the hello's kind this build writes. A later version of
