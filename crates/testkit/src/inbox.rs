@@ -311,6 +311,22 @@ mod tests {
     }
 
     #[test]
+    fn a_query_it_does_not_know_is_answered_as_unsupported() {
+        // So that a protocol that asks for something the application may
+        // not have, such as the JMAP Session for a caller, can tell.
+        for name in ["jmap.session", "nope", ""] {
+            assert_eq!(
+                Inbox.decode_query(name, b"{}").err(),
+                Some(CodecError::unsupported()),
+                "{name}"
+            );
+        }
+        for name in ["count"] {
+            assert!(Inbox.decode_query(name, b"").is_ok(), "{name}");
+        }
+    }
+
+    #[test]
     fn a_delivery_names_its_blob_and_a_closed_mailbox_turns_it_away() {
         let app = Inbox;
         let mut state = app.init(0);
