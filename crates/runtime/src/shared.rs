@@ -639,6 +639,13 @@ pub(crate) struct PeerDrops {
     /// The newest of both, oldest first, at most [`LAST_DROPPED`], none
     /// with the sender and the reason of the one before it.
     pub(crate) last: Mutex<VecDeque<DroppedMessage>>,
+    /// For the tests: how many drops took the slow path, the lock.
+    #[cfg(test)]
+    pub(crate) slow: AtomicU64,
+    /// For the tests: each sender's drops of a tag this node does not know,
+    /// and its others.
+    #[cfg(test)]
+    tally: Mutex<Vec<(Option<u16>, u64, u64)>>,
 }
 
 impl PeerDrops {
@@ -650,7 +657,21 @@ impl PeerDrops {
             .get(SENDER_AT..SENDER_AT + 2)
             .map(|at| u16::from_le_bytes([at[0], at[1]]));
         let key = digest(from, error);
+        #[cfg(test)]
+        {
+            let mut tally = self.tally.lock().unwrap_or_else(|p| p.into_inner());
+            let unknown = u64::from(matches!(error, DecodeError::UnknownTag(_)));
+            match tally.iter_mut().find(|(sender, _, _)| *sender == from) {
+                Some(counts) => {
+                    counts.1 += unknown;
+                    counts.2 += 1 - unknown;
+                }
+                None => tally.push((from, unknown, 1 - unknown)),
+            }
+        }
         if self.newest.load(Ordering::Acquire) != key {
+            #[cfg(test)]
+            self.slow.fetch_add(1, Ordering::Relaxed);
             let mut last = self
                 .last
                 .lock()
@@ -678,6 +699,21 @@ impl PeerDrops {
             _ => &self.unreadable,
         };
         counter.fetch_add(1, Ordering::Release);
+    }
+
+    /// For the tests: the drops of the messages that named `from` as their
+    /// sender, of a tag this node does not know and the others, and the
+    /// newest of them.
+    #[cfg(test)]
+    pub(crate) fn sender(&self, from: Option<u16>) -> (u64, u64, Option<DroppedMessage>) {
+        let tally = self.tally.lock().unwrap_or_else(|p| p.into_inner());
+        let (unknown, others) = tally
+            .iter()
+            .find(|(sender, _, _)| *sender == from)
+            .map_or((0, 0), |&(_, unknown, others)| (unknown, others));
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        let newest = last.iter().rev().find(|d| d.from == from).copied();
+        (unknown, others, newest)
     }
 }
 
@@ -1495,5 +1531,70 @@ mod tests {
         assert_eq!(last.len(), LAST_DROPPED);
         assert_eq!(last.first().and_then(|d| d.from), Some(24));
         assert_eq!(last.last().and_then(|d| d.from), Some(39));
+    }
+
+    #[test]
+    fn peers_alternating_reasons_drop_without_a_lock_each_with_its_own_counts_and_newest() {
+        let cut = DecodeError::Malformed("message cut short");
+        let after = DecodeError::Malformed("bytes after the message");
+        // Each of three peers alternates two reasons, and the peers take
+        // turns: no drop has the sender and the reason of the one before
+        // it, nor of the one before that from its own sender.
+        let reason = |peer: u16, i: u64| {
+            let (a, b) = match peer {
+                1 => (DecodeError::UnknownTag(0xe0), DecodeError::UnknownTag(0xe1)),
+                2 => (cut, after),
+                _ => (DecodeError::UnknownTag(0xe0), cut),
+            };
+            if i % 2 == 0 { a } else { b }
+        };
+        let version = |peer: u16| if peer == 3 { 2 } else { 1 };
+        let newest = |peer: u16, error| {
+            Some(DroppedMessage {
+                from: Some(peer),
+                version: version(peer),
+                error,
+            })
+        };
+        let rounds = 1000;
+        let check = |drops: &PeerDrops| {
+            assert_eq!(
+                drops.sender(Some(1)),
+                (1000, 0, newest(1, DecodeError::UnknownTag(0xe1)))
+            );
+            assert_eq!(drops.sender(Some(2)), (0, 1000, newest(2, after)));
+            assert_eq!(drops.sender(Some(3)), (500, 500, newest(3, cut)));
+            assert_eq!(drops.sender(Some(0)), (0, 0, None));
+        };
+
+        // One drop after another, the peers in turn.
+        let drops = PeerDrops::default();
+        for i in 0..rounds {
+            for peer in 1..=3 {
+                drops.dropped(version(peer), &from(peer), reason(peer, i));
+            }
+        }
+        // The slow path was taken only to list each of the two reasons
+        // that are not a tag, the first time it was seen.
+        assert_eq!(drops.slow.load(Ordering::Relaxed), 2);
+        check(&drops);
+
+        // Each peer's drops on a thread of its own, as each peer's reader
+        // is: a reason two of them see first at once may be listed by both
+        // tries, one of which finds it listed.
+        let drops = PeerDrops::default();
+        std::thread::scope(|scope| {
+            for peer in 1..=3u16 {
+                let drops = &drops;
+                scope.spawn(move || {
+                    for i in 0..rounds {
+                        drops.dropped(version(peer), &from(peer), reason(peer, i));
+                    }
+                });
+            }
+        });
+        let slow = drops.slow.load(Ordering::Relaxed);
+        assert!((2..=3).contains(&slow), "{slow}");
+        check(&drops);
     }
 }
