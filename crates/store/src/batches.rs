@@ -12,7 +12,8 @@
 //! wherever it lies. A file whose record is zeros that a start keeps as a
 //! faulty batch, because a file not marked follows it, the start marks as
 //! kept, so that every later start keeps it too. A start reports only what
-//! it has made durable ([`BatchStore::boot`]).
+//! it has made durable, but for one case it does not cover yet
+//! ([`BatchStore::boot`]).
 //!
 //! The store carries out [`DiskOp`]s in phases: [`BatchStore::begin`]
 //! makes the first writes, and each [`BatchStore::step`] the next syncs
@@ -417,9 +418,18 @@ impl BatchStore {
     /// name that goes. A file whose record is zeros that it keeps as a
     /// faulty batch it marks as kept and syncs, and every later start keeps
     /// such a file wherever it lies. If any of its calls fails, the start
-    /// fails and reports nothing. A replica that started after its process died, with
-    /// the machine still up, may find writes that were never synced, and
-    /// acts on them.
+    /// fails and reports nothing. A replica that started after its process
+    /// died, with the machine still up, may find writes that were never
+    /// synced, and acts on them.
+    ///
+    /// One case is not covered yet. An append whose file sync failed stops
+    /// the store, and what that sync covered may be lost, which only a
+    /// crash of the machine shows; a later sync that succeeds says nothing
+    /// of it. A start on the cache may find that batch whole and report it,
+    /// and after such a crash a later start finds its file empty or torn,
+    /// the last, and takes it out as an append that never completed. A
+    /// start that writes the last batch it reports again, and syncs it,
+    /// before it reports, closes this case.
     pub fn boot(
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
@@ -514,7 +524,10 @@ impl BatchStore {
                     let header = match record {
                         Record::Zero if last => {
                             // An append that never completed: never reported,
-                            // so never acknowledged.
+                            // so never acknowledged. Except where a start
+                            // reported it whole from the cache after a failed
+                            // sync lost it, the case this start does not
+                            // cover yet (the doc of `boot`).
                             drop(file);
                             log.remove(name)?;
                             stats.dropped += 1;
@@ -789,7 +802,10 @@ impl BatchStore {
     /// brings back a marked file, never the batch. So a truncation cut
     /// short at any point leaves the log as it was or shorter by the
     /// highest of its batches, without a gap, and a removal leaves each of
-    /// its batches as it was or not at all.
+    /// its batches as it was or not at all. One exception: where the sync
+    /// of a mark fails and a crash tears its write, the zeros may reach the
+    /// header without the mark reaching the record, and that file is then
+    /// found faulty, with the header its record holds or none.
     fn remove_phase(&mut self, names: &[String], phase: u32) -> io::Result<Option<DiskDone>> {
         if let Some(name) = names.get(phase as usize - 1) {
             let first = batch_of(name).ok_or_else(|| refuse("a file that holds no batch"))?;

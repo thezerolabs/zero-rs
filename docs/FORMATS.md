@@ -148,9 +148,9 @@ writes any of it (D317).
   A start reports only what it has made durable, so two starts in a row
   find the same log, or the first fails: a file it takes out it marks
   again and syncs first, it syncs the directory after every name that
-  goes, and if any call fails it reports nothing. A version before this
-  one reads either form as a damaged record, and the file as a batch it
-  cannot read. A snapshot
+  goes, and if any call fails it reports nothing. One case is not covered
+  yet: a batch whose write a failed sync may have lost, which a start
+  finds whole in the machine's cache and reports (D499). A snapshot
   received from a peer is written to `received.part` in the snapshot
   directory until it is checked.
 - **Segments of format 4** are the same log in files made ahead and written

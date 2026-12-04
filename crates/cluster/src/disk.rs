@@ -64,7 +64,9 @@ pub enum DiskOp {
     ///
     /// Until it completes, a start finds the batches after `after` from
     /// the lowest up to some position, each as it was, and none above it:
-    /// the log is never left with a gap. Once a start has not found one,
+    /// the log is never left with a gap. The highest of those it finds may
+    /// be faulty instead, where a crash tore a write the store could not
+    /// sync. Once a start has not found one,
     /// no later start does, so a batch appended at a position the
     /// truncation took out is the one every later start finds there.
     Truncate {
@@ -78,8 +80,10 @@ pub enum DiskOp {
     /// Nothing there, it completes.
     ///
     /// Until it completes, a start finds each of those batches as it was,
-    /// or not at all, never another batch at its position. Once a start
-    /// has not found one, no later start does.
+    /// or not at all, never another batch at its position; the one the
+    /// store was taking out when a write failed may be found faulty
+    /// instead, where a crash tore that write. Once a start has not found
+    /// one, no later start does.
     Remove {
         /// The first position of the range.
         first: u64,
