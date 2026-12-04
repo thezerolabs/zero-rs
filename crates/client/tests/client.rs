@@ -267,7 +267,7 @@ fn note() -> Message {
 fn outbound_bytes(request: RequestId, reply: Reply) -> Vec<u8> {
     let mut out = Vec::new();
     let max = FrameLimits::default().max_outbound();
-    frame::put_outbound(&mut out, &Outbound { request, reply }, max).unwrap();
+    frame::put_outbound(&mut out, &Outbound::new(request, reply), max).unwrap();
     out
 }
 
@@ -576,6 +576,7 @@ fn a_request_goes_out_at_once_unless_told_to_wait() {
         Outbound {
             request: 1,
             reply: Reply::Signalled,
+            promised: None,
         }
     );
     server.done(client);
@@ -620,6 +621,7 @@ fn requests_gathered_into_one_flush_are_answered_in_any_order() {
             Outbound {
                 request,
                 reply: answer(request),
+                promised: None,
             }
         );
     }
@@ -646,10 +648,12 @@ fn a_batch_goes_out_in_one_frame_and_its_replies_may_come_back_in_one() {
             Outbound {
                 request: 3,
                 reply: answer(3),
+                promised: None,
             },
             Outbound {
                 request: 1,
                 reply: answer(1),
+                promised: None,
             },
         ]));
         peer.reply(2, answer(2));
@@ -672,6 +676,7 @@ fn a_batch_goes_out_in_one_frame_and_its_replies_may_come_back_in_one() {
             Outbound {
                 request,
                 reply: answer(request),
+                promised: None,
             }
         );
     }
@@ -697,10 +702,12 @@ fn a_command_batch_returns_the_replies_in_the_order_of_the_commands() {
             Outbound {
                 request: 4,
                 reply: Reply::Rejected { body: "no".into() },
+                promised: None,
             },
             Outbound {
                 request: 1,
                 reply: Reply::Signalled,
+                promised: None,
             },
         ]));
         peer.reply(
@@ -744,6 +751,7 @@ fn a_command_batch_returns_the_replies_in_the_order_of_the_commands() {
         Outbound {
             request: 1,
             reply: Reply::Signalled,
+            promised: None,
         }
     );
     server.done(client);
@@ -847,22 +855,27 @@ fn in_a_pipeline_a_subscribe_is_answered_by_its_first_reply_and_pushes_do_not_co
             Outbound {
                 request: 1,
                 reply: Reply::Subscribed { position: at(1) },
+                promised: None,
             },
             Outbound {
                 request: 1,
                 reply: push("room", 2, "hi"),
+                promised: None,
             },
             Outbound {
                 request: 1,
                 reply: push("room", 3, "again"),
+                promised: None,
             },
             Outbound {
                 request: 2,
                 reply: Reply::Signalled,
+                promised: None,
             },
             Outbound {
                 request: 1,
                 reply: Reply::Unsubscribed,
+                promised: None,
             },
         ]
     );
@@ -902,6 +915,7 @@ fn a_subscribe_after_a_position_carries_it_and_waits_only_for_the_first_reply() 
     let pushed = |lsn: u64, body: &'static str| Outbound {
         request: 1,
         reply: push("room", lsn, body),
+        promised: None,
     };
     assert_eq!(client.recv().unwrap(), pushed(5, "missed"));
     assert_eq!(client.recv().unwrap(), pushed(9, "live"));
@@ -921,6 +935,7 @@ fn a_subscribe_after_a_position_carries_it_and_waits_only_for_the_first_reply() 
                 topic: Bytes::from_static(b"room"),
                 position: at(3),
             },
+            promised: None,
         }
     );
     assert_eq!(client.waiting(), 0);
@@ -936,10 +951,12 @@ fn a_batch_of_replies_cut_anywhere_gives_none_of_them_and_then_an_error() {
                 position: at(5),
                 body: "first".into(),
             },
+            promised: None,
         },
         Outbound {
             request: 2,
             reply: Reply::Signalled,
+            promised: None,
         },
     ];
     let stream = outbound_batch_bytes(&replies);
@@ -1038,6 +1055,7 @@ fn pushes_come_through_between_the_replies() {
     let pushed = |lsn: u64, body: &'static str| Outbound {
         request: 1,
         reply: push("room-1", lsn, body),
+        promised: None,
     };
 
     let (subscription, reply) = client.subscribe("room-1").unwrap();
@@ -1236,6 +1254,7 @@ fn what_arrived_before_the_connection_ended_can_still_be_received() {
         Outbound {
             request: 1,
             reply: Reply::Signalled,
+            promised: None,
         }
     );
     assert_eq!(
@@ -1341,6 +1360,7 @@ fn a_call_that_times_out_leaves_the_connection_usable() {
                 position: at(1),
                 body: "late".into(),
             },
+            promised: None,
         }
     );
     assert_eq!(client.signal("note", "k", "").unwrap(), Reply::Signalled);
@@ -1467,6 +1487,7 @@ fn replies_nobody_takes_are_held_to_a_limit_and_none_is_lost() {
             Outbound {
                 request,
                 reply: Reply::Signalled,
+                promised: None,
             }
         );
     }
@@ -1509,6 +1530,7 @@ fn replies_nobody_takes_are_held_to_a_limit_of_bytes_as_well_and_none_is_lost() 
             Outbound {
                 request,
                 reply: answer(request),
+                promised: None,
             }
         );
     }
@@ -1681,6 +1703,7 @@ fn a_client_that_has_to_receive_first_is_told_so_and_loses_nothing() {
             Outbound {
                 request: 99,
                 reply: push("feed", n, vec![n as u8; PUSH_SIZE]),
+                promised: None,
             }
         );
     }
@@ -1696,6 +1719,7 @@ fn a_client_that_has_to_receive_first_is_told_so_and_loses_nothing() {
             Outbound {
                 request,
                 reply: Reply::Signalled,
+                promised: None,
             }
         );
     }
@@ -1819,6 +1843,7 @@ fn writing_to_a_server_that_has_said_goodbye_reports_the_goodbye() {
         Outbound {
             request: 5,
             reply: Reply::Signalled,
+            promised: None,
         }
     );
     assert_eq!(
@@ -1873,10 +1898,12 @@ fn a_reply_stream_cut_anywhere_gives_what_was_whole_and_then_an_error() {
             position: at(5),
             body: "first".into(),
         },
+        promised: None,
     };
     let second = Outbound {
         request: 2,
         reply: Reply::Refused(Refusal::new(RefusalCode::NotFound, "no such thing")),
+        promised: None,
     };
     let max = FrameLimits::default().max_outbound();
     let mut stream = Vec::new();
@@ -2041,6 +2068,7 @@ fn a_server_of_the_version_before_the_hello_is_sent_a_batch_as_separate_messages
             Outbound {
                 request,
                 reply: answer(request),
+                promised: None,
             }
         );
     }

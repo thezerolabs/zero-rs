@@ -109,10 +109,12 @@ pub(crate) fn weight(outbound: &Outbound) -> usize {
         Reply::Push { topic, body, .. } => topic.len() + body.len(),
         Reply::Lagged { topic, .. } => topic.len(),
         Reply::Refused(refusal) => refusal.detail.len(),
+        Reply::Boundaries { boundaries } => size_of_val(boundaries.as_slice()),
         Reply::Signalled
         | Reply::Subscribed { .. }
         | Reply::Unsubscribed
-        | Reply::BlobStored { .. } => 0,
+        | Reply::BlobStored { .. }
+        | Reply::Durable { .. } => 0,
     };
     ITEM + carried
 }
@@ -126,6 +128,7 @@ mod tests {
         Outbound {
             request,
             reply: Reply::Signalled,
+            promised: None,
         }
     }
 
@@ -199,6 +202,7 @@ mod tests {
                 },
                 body: vec![7u8; len].into(),
             },
+            promised: None,
         };
         let mut inbox = Inbox::new(100);
         inbox.set_max_bytes(1_000);

@@ -340,6 +340,8 @@ fn too_many() -> Refusal {
         retry_after_ms: 1000,
         detail: "too many requests are open on this connection".to_string(),
         leader: None,
+        incarnation: None,
+        boundary: None,
     }
 }
 
@@ -809,6 +811,7 @@ impl GatewayHandler {
             Outbound {
                 request: local,
                 reply,
+                promised: None,
             },
             &mut actions,
         );
@@ -864,6 +867,7 @@ impl GatewayHandler {
                     let refused = Outbound {
                         request: local,
                         reply: Reply::Refused(refusal),
+                        promised: None,
                     };
                     socket.session.on_outbound(refused, &mut answers);
                     for answer in answers.drain(..).rev() {
@@ -1085,7 +1089,7 @@ impl HttpHandler for GatewayHandler {
     }
 
     fn outbound(&mut self, outbound: Outbound, gateway: &mut dyn Dispatch, out: &mut Vec<HttpOut>) {
-        let Outbound { request, reply } = outbound;
+        let Outbound { request, reply, .. } = outbound;
         let Some(route) = self.requests.get(&request).copied() else {
             return;
         };

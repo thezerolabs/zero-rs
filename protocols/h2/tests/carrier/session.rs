@@ -345,6 +345,7 @@ impl Session {
             Outbound {
                 request: 0,
                 reply: Reply::Signalled,
+                promised: None,
             },
             self.now,
         );

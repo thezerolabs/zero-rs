@@ -84,7 +84,7 @@ impl Rig {
     }
 
     fn deliver(&mut self, request: RequestId, reply: Reply) {
-        let out = Outbound { request, reply };
+        let out = Outbound::new(request, reply);
         self.carrier
             .deliver(&mut self.server, &mut self.gateway, out, self.now);
     }
@@ -233,6 +233,7 @@ fn outbound_frame(request: RequestId, reply: &Reply) -> Vec<u8> {
     let outbound = Outbound {
         request,
         reply: reply.clone(),
+        promised: None,
     };
     frame::put_outbound(&mut out, &outbound, usize::MAX).unwrap();
     out
@@ -246,7 +247,7 @@ fn header(len: u32, kind: u8) -> Vec<u8> {
 }
 
 fn reply_event(request: RequestId, reply: Reply) -> ClientEvent {
-    ClientEvent::Outbound(Outbound { request, reply })
+    ClientEvent::Outbound(Outbound::new(request, reply))
 }
 
 fn pong(body: &'static [u8]) -> ClientEvent {
@@ -1745,6 +1746,7 @@ fn the_subscription_limit_refuses_at_once() {
     let ClientEvent::Outbound(Outbound {
         request: 3,
         reply: Reply::Refused(refusal),
+        ..
     }) = &events[0]
     else {
         panic!("expected a refusal for request 3, got {events:?}");
@@ -1788,6 +1790,7 @@ fn a_reply_too_large_for_a_frame_becomes_a_refusal() {
     let ClientEvent::Outbound(Outbound {
         request: 1,
         reply: Reply::Refused(refusal),
+        ..
     }) = &events[0]
     else {
         panic!("expected a refusal for request 1, got {events:?}");
@@ -1819,6 +1822,7 @@ fn a_refusal_with_a_huge_detail_still_gets_through_as_a_refusal() {
     let ClientEvent::Outbound(Outbound {
         request: u64::MAX,
         reply: Reply::Refused(refusal),
+        ..
     }) = &events[0]
     else {
         panic!("expected a refusal, got {events:?}");
@@ -2178,6 +2182,7 @@ fn on_a_transport_with_many_streams_the_protocol_has_stream_zero() {
     let out = Outbound {
         request: 1,
         reply: Reply::Signalled,
+        promised: None,
     };
     carrier.deliver(&mut server, &mut gateway, out.clone(), now);
     let (bytes, end) = client.read_available(stream).unwrap();
@@ -2599,6 +2604,7 @@ fn a_message_of_a_batch_that_is_refused_is_answered_on_its_own_and_the_rest_go_o
     let ClientEvent::Outbound(Outbound {
         request: 3,
         reply: Reply::Refused(refusal),
+        ..
     }) = &events[1]
     else {
         panic!("{events:?}");
@@ -2675,6 +2681,7 @@ fn in_a_batch_sent_as_early_data_what_is_not_safe_to_repeat_is_refused_on_its_ow
             ClientEvent::Outbound(Outbound {
                 request,
                 reply: Reply::Refused(refusal),
+                ..
             }) => (*request, refusal.code),
             other => panic!("{other:?}"),
         })
@@ -3321,7 +3328,7 @@ impl Seam {
     /// Passes a reply from the backend on as an edge does: through the
     /// gateway, and to the carrier if the gateway says so.
     fn reply(&mut self, request: RequestId, reply: Reply) {
-        let mut out = Outbound { request, reply };
+        let mut out = Outbound::new(request, reply);
         if self.gateway.outgoing(&mut self.state, &mut out) {
             self.carrier.deliver(
                 &mut self.server,
@@ -3365,6 +3372,7 @@ impl Seam {
                 ClientEvent::Outbound(Outbound {
                     request,
                     reply: Reply::Refused(_),
+                    ..
                 }) => request,
                 other => panic!("expected a refusal, got {other:?}"),
             })
@@ -3704,7 +3712,7 @@ impl Subscriber {
 
     fn take(&mut self, events: &[ClientEvent]) {
         for event in events {
-            let ClientEvent::Outbound(Outbound { request, reply }) = event else {
+            let ClientEvent::Outbound(Outbound { request, reply, .. }) = event else {
                 continue;
             };
             match reply {
@@ -3900,6 +3908,7 @@ fn bad_messages(events: &[ClientEvent]) -> Vec<RequestId> {
             ClientEvent::Outbound(Outbound {
                 request,
                 reply: Reply::Refused(refusal),
+                ..
             }) if refusal.code == RefusalCode::BadMessage => Some(*request),
             _ => None,
         })
@@ -4456,6 +4465,7 @@ fn refusal_code(events: &[ClientEvent], request: RequestId) -> Option<RefusalCod
         ClientEvent::Outbound(Outbound {
             request: r,
             reply: Reply::Refused(refusal),
+            ..
         }) if *r == request => Some(refusal.code),
         _ => None,
     })
@@ -4823,6 +4833,7 @@ fn a_command_that_was_carried_out_is_not_said_to_be_too_large_when_its_reply_doe
             ClientEvent::Outbound(Outbound {
                 request: 1,
                 reply: Reply::Refused(refusal),
+                ..
             }) => Some(refusal.clone()),
             _ => None,
         })

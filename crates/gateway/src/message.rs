@@ -1,7 +1,7 @@
 //! The gateway message: the one shape every protocol is turned into.
 
 use bytes::Bytes;
-use zr_core::{BlobRef, IdemKey, Position, Refusal};
+use zr_core::{BlobRef, IdemKey, Lsn, Position, Promise, Refusal};
 
 /// Identifies a request within one connection.
 ///
@@ -26,6 +26,15 @@ pub enum Kind {
     /// Stop receiving it. The message carries the request id of the subscribe
     /// it ends, and the same key.
     Unsubscribe = 5,
+    /// Be answered once a position is durable: `after` and
+    /// `after_incarnation` name it. Answered [`Reply::Durable`]. Only a
+    /// client that reads promises sends it.
+    WaitDurable = 6,
+    /// Ask for the boundary of each incarnation of a partition after one:
+    /// `after` names the partition, at position 0, and `after_incarnation`,
+    /// if given, the incarnation after which they are listed. Answered
+    /// [`Reply::Boundaries`]. Only a client that reads promises sends it.
+    Boundaries = 7,
 }
 
 impl Kind {
@@ -37,6 +46,8 @@ impl Kind {
             3 => Kind::Signal,
             4 => Kind::Subscribe,
             5 => Kind::Unsubscribe,
+            6 => Kind::WaitDurable,
+            7 => Kind::Boundaries,
             _ => return None,
         })
     }
@@ -72,6 +83,21 @@ pub struct Message {
     /// then on. A subscription that cannot catch up from it, because the log
     /// no longer holds what came after it, ends at once with `Lagged`.
     pub after: Option<Position>,
+    /// The incarnation of the partition's log that `after` belongs to, where
+    /// the client named one. Without it, `after` is read in the current
+    /// incarnation.
+    pub after_incarnation: Option<u32>,
+    /// For a command, the promise its answer waits for; for a query or a
+    /// subscription, the point it reads at: [`Promise::Durable`], the
+    /// durable point, or [`Promise::Replicated`], the memory point.
+    ///
+    /// Every message is built `Some(Durable)`, and only a carrier whose
+    /// client reads promises sets another: `Some(Replicated)` where the
+    /// client asked for the memory point, and `None` where it could have and
+    /// did not. `None` is the partition's default promise for a command and
+    /// the durable point for anything else. A client that cannot see which
+    /// promise it got is never given the weaker one.
+    pub promise: Option<Promise>,
     /// A credential presented with the message, such as a bearer token. The
     /// authentication check slot reads it.
     pub credential: Bytes,
@@ -95,6 +121,8 @@ impl Message {
             payload: Bytes::new(),
             idem: None,
             after: None,
+            after_incarnation: None,
+            promise: Some(Promise::Durable),
             credential: Bytes::new(),
             principal: Bytes::new(),
             tenant: Bytes::new(),
@@ -211,7 +239,11 @@ impl Message {
     /// once. Only such messages are accepted as early data.
     pub fn safe_to_repeat(&self) -> bool {
         match self.kind {
-            Kind::Query | Kind::Subscribe | Kind::Unsubscribe => true,
+            Kind::Query
+            | Kind::Subscribe
+            | Kind::Unsubscribe
+            | Kind::WaitDurable
+            | Kind::Boundaries => true,
             Kind::Command => self.idem.is_some(),
             Kind::Signal => false,
         }
@@ -226,6 +258,43 @@ pub struct Outbound {
     pub request: RequestId,
     /// What happened.
     pub reply: Reply,
+    /// Where the partition stood when it was sent, for a client that reads
+    /// promises. `None` says incarnation 0 and durable through the reply's
+    /// own position: true of every answer that waited for the durable point.
+    pub promised: Option<Promised>,
+}
+
+impl Outbound {
+    /// The reply to `request`, durable.
+    pub fn new(request: RequestId, reply: Reply) -> Outbound {
+        Outbound {
+            request,
+            reply,
+            promised: None,
+        }
+    }
+
+    /// The promise a reply that names a position reached: replicated if its
+    /// position is above the durable point it was sent with, durable if not.
+    /// `None` for a reply that names no position.
+    pub fn promise(&self) -> Option<Promise> {
+        let position = self.reply.position()?;
+        Some(match self.promised {
+            Some(p) if position.lsn > p.durable_through => Promise::Replicated,
+            _ => Promise::Durable,
+        })
+    }
+}
+
+/// Where a partition stood when a reply was sent: what a reply that names a
+/// position carries to a client that reads promises.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Promised {
+    /// The incarnation of the partition's log the position belongs to.
+    pub incarnation: u32,
+    /// The partition's durable point: every position at or below it is
+    /// durable.
+    pub durable_through: Lsn,
 }
 
 /// The outcome of a request, or one item of a subscription.
@@ -294,6 +363,20 @@ pub enum Reply {
     /// The gateway or the engine refused the message. The application never
     /// saw it.
     Refused(Refusal),
+    /// The answer to [`Kind::WaitDurable`]: the position is durable in that
+    /// incarnation.
+    Durable {
+        /// The incarnation of the partition's log.
+        incarnation: u32,
+        /// The position, at or below the durable point.
+        position: Position,
+    },
+    /// The answer to [`Kind::Boundaries`]: each incarnation asked for, with
+    /// the last position it kept, in order.
+    Boundaries {
+        /// The incarnations and their boundaries.
+        boundaries: Vec<(u32, Lsn)>,
+    },
 }
 
 impl Reply {
@@ -301,5 +384,28 @@ impl Reply {
     /// `Subscribed` and after each `Push`.
     pub fn is_final(&self) -> bool {
         !matches!(self, Reply::Subscribed { .. } | Reply::Push { .. })
+    }
+
+    /// The position of a reply that names one from the log, which a client
+    /// that reads promises gets with where the partition stood: an accepted
+    /// command, an answer, a subscription, a push and a lag. `None` for every
+    /// other reply, [`Reply::Durable`] among them, which carries its
+    /// incarnation itself.
+    pub fn position(&self) -> Option<Position> {
+        match self {
+            Reply::Accepted { position, .. }
+            | Reply::Answer { position, .. }
+            | Reply::Subscribed { position }
+            | Reply::Push { position, .. }
+            | Reply::Lagged { position, .. } => Some(*position),
+            Reply::Rejected { .. }
+            | Reply::Signalled
+            | Reply::Unsubscribed
+            | Reply::BlobStored { .. }
+            | Reply::Blob { .. }
+            | Reply::Refused(_)
+            | Reply::Durable { .. }
+            | Reply::Boundaries { .. } => None,
+        }
     }
 }

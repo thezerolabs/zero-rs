@@ -336,6 +336,7 @@ fn answer(h: &mut Harness, message: &Message, rng: &mut Rng) {
         Kind::Subscribe if rng.below(3) == 0 => refused(RefusalCode::Overloaded),
         Kind::Subscribe => subscribed(),
         Kind::Unsubscribe => Reply::Unsubscribed,
+        Kind::WaitDurable | Kind::Boundaries => panic!("a {:?} from MQTT", message.kind),
         Kind::Query => panic!("a query from MQTT"),
     };
     let subscription = message.kind == Kind::Subscribe && matches!(reply, Reply::Subscribed { .. });

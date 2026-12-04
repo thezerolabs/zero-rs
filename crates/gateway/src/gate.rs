@@ -420,6 +420,7 @@ impl<B: Backend> Gateway<B> {
             | Reply::Signalled
             | Reply::BlobStored { .. }
             | Reply::Blob { .. } => false,
+            Reply::Durable { .. } | Reply::Boundaries { .. } => false,
         };
         if ends
             && let Some(sub) = state.end(out.request)
@@ -456,6 +457,7 @@ impl<B: Backend> Gateway<B> {
                 Some(Outbound {
                     request,
                     reply: Reply::Refused(refusal),
+                    promised: None,
                 })
             }
             None => {

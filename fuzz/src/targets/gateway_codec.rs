@@ -247,6 +247,7 @@ fn outbound_value(input: &mut Input<'_>) {
     let outbound = Outbound {
         request: input.u64(),
         reply: values::reply(input),
+        promised: None,
     };
     let mut out = Vec::new();
     encode_outbound(&outbound, &mut out);
@@ -324,6 +325,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
             &Outbound {
                 request: i as u64,
                 reply,
+                promised: None,
             },
             &mut bytes,
         );

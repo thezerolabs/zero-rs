@@ -268,7 +268,8 @@ fn the_opening_handshake_over_http2_and_http3() {
             heard(&f.reply(1, answer("yes")), 4),
             vec![Outbound {
                 request: 1,
-                reply: answer("yes")
+                reply: answer("yes"),
+                promised: None,
             }]
         );
     }
@@ -413,7 +414,7 @@ fn a_command_and_its_reply_cross_the_websocket() {
         body: Bytes::from_static(b"done"),
     };
     let out = f.reply(1, reply.clone());
-    assert_eq!(heard(&out, 1), vec![Outbound { request: 7, reply }]);
+    assert_eq!(heard(&out, 1), vec![Outbound::new(7, reply)]);
     assert_eq!(
         (f.handler.open_exchanges(), f.handler.open_requests()),
         (1, 0)
@@ -461,7 +462,8 @@ fn every_kind_of_reply_is_passed_on() {
             heard(&out, 1),
             vec![Outbound {
                 request: local,
-                reply
+                reply,
+                promised: None,
             }]
         );
         assert_eq!(f.handler.open_requests(), 0);
@@ -503,21 +505,24 @@ fn sessions_number_their_own_requests() {
         heard(&f.reply(2, answer("b")), 3),
         vec![Outbound {
             request: 1,
-            reply: answer("b")
+            reply: answer("b"),
+            promised: None,
         }]
     );
     assert_eq!(
         heard(&f.reply(4, answer("c")), 1),
         vec![Outbound {
             request: 2,
-            reply: answer("c")
+            reply: answer("c"),
+            promised: None,
         }]
     );
     assert_eq!(
         heard(&f.reply(1, answer("a")), 1),
         vec![Outbound {
             request: 1,
-            reply: answer("a")
+            reply: answer("a"),
+            promised: None,
         }]
     );
     assert_eq!(only_response(f.reply(3, Reply::Signalled), 5).status, 202);
@@ -533,7 +538,8 @@ fn sessions_number_their_own_requests() {
         heard(&f.reply(5, answer("d")), 3),
         vec![Outbound {
             request: 1,
-            reply: answer("d")
+            reply: answer("d"),
+            promised: None,
         }]
     );
     // A reply that comes twice is dropped.
@@ -551,7 +557,8 @@ fn a_refusal_known_at_once_reaches_the_session_at_once() {
         heard(&out, 1),
         vec![Outbound {
             request: 9,
-            reply: Reply::Refused(Refusal::overloaded(250))
+            reply: Reply::Refused(Refusal::overloaded(250)),
+            promised: None,
         }]
     );
     assert!(f.gateway.messages.is_empty());
@@ -580,7 +587,8 @@ fn a_subscription_over_the_websocket() {
         heard(&f.reply(1, subscribed.clone()), 1),
         vec![Outbound {
             request: 5,
-            reply: subscribed
+            reply: subscribed,
+            promised: None,
         }]
     );
     for body in ["one", "two"] {
@@ -588,7 +596,8 @@ fn a_subscription_over_the_websocket() {
             heard(&f.reply(1, push(body)), 1),
             vec![Outbound {
                 request: 5,
-                reply: push(body)
+                reply: push(body),
+                promised: None,
             }]
         );
     }
@@ -605,7 +614,8 @@ fn a_subscription_over_the_websocket() {
         heard(&f.reply(1, Reply::Unsubscribed), 1),
         vec![Outbound {
             request: 5,
-            reply: Reply::Unsubscribed
+            reply: Reply::Unsubscribed,
+            promised: None,
         }]
     );
     assert_eq!(f.handler.open_requests(), 0);
@@ -644,7 +654,8 @@ fn a_subscription_the_gateway_drops_is_forgotten() {
         heard(&f.reply(1, lagged.clone()), 1),
         vec![Outbound {
             request: 5,
-            reply: lagged
+            reply: lagged,
+            promised: None,
         }]
     );
     assert_eq!(f.handler.open_requests(), 0);
@@ -740,7 +751,8 @@ fn a_client_that_vanishes_ends_its_subscriptions() {
         heard(&f.reply(2, push("b")), 3),
         vec![Outbound {
             request: 1,
-            reply: push("b")
+            reply: push("b"),
+            promised: None,
         }]
     );
     assert!(f.reply(1, push("a")).is_empty());
@@ -952,7 +964,8 @@ fn several_messages_in_one_read_are_all_handled() {
         heard(&out, 1),
         vec![Outbound {
             request: 2,
-            reply: Reply::Refused(Refusal::overloaded(5))
+            reply: Reply::Refused(Refusal::overloaded(5)),
+            promised: None,
         }]
     );
     f.gateway
@@ -964,6 +977,7 @@ fn several_messages_in_one_read_are_all_handled() {
         vec![Outbound {
             request: 4,
             reply: Reply::Refused(Refusal::new(RefusalCode::Stopped, "not now")),
+            promised: None,
         }]
     );
     // The others went through, each under an id of the connection's own.
@@ -1075,6 +1089,7 @@ fn an_unsubscribe_must_name_an_open_subscription() {
             RefusalCode::NotFound,
             "no subscription is open with this request id",
         )),
+        promised: None,
     };
     // Nothing is open under the id.
     assert_eq!(
@@ -1100,7 +1115,8 @@ fn an_unsubscribe_must_name_an_open_subscription() {
         heard(&out, 1),
         vec![Outbound {
             request: 5,
-            reply: Reply::Refused(Refusal::overloaded(1))
+            reply: Reply::Refused(Refusal::overloaded(1)),
+            promised: None,
         }]
     );
     f.closed(1);
@@ -1124,7 +1140,8 @@ fn a_request_id_cannot_be_open_twice() {
         heard(&out, 1),
         vec![Outbound {
             request: 1,
-            reply: Reply::Refused(refusal)
+            reply: Reply::Refused(refusal),
+            promised: None,
         }]
     );
     let asked = f.gateway.take();
@@ -1135,7 +1152,8 @@ fn a_request_id_cannot_be_open_twice() {
         heard(&f.reply(1, answer("first")), 1),
         vec![Outbound {
             request: 1,
-            reply: answer("first")
+            reply: answer("first"),
+            promised: None,
         }]
     );
 }
@@ -1156,6 +1174,7 @@ fn the_request_table_bounds_what_websockets_can_open() {
         Outbound {
             request: 2,
             reply: Reply::Refused(refusal),
+            ..
         },
     ] = &heard(&out, 1)[..]
     else {
@@ -1649,6 +1668,7 @@ fn not_leader_crosses_the_websocket_only_to_a_client_that_offered_zr_v2() {
                 vec![Outbound {
                     request: 7,
                     reply: Reply::Refused(stopped),
+                    promised: None,
                 }]
             ),
             (
@@ -1656,6 +1676,7 @@ fn not_leader_crosses_the_websocket_only_to_a_client_that_offered_zr_v2() {
                 vec![Outbound {
                     request: 7,
                     reply: Reply::Refused(not_leader),
+                    promised: None,
                 }]
             ),
         ]

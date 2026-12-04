@@ -39,6 +39,7 @@ pub(crate) fn refusal_status(code: RefusalCode) -> u16 {
         RefusalCode::RateLimited => 429,
         RefusalCode::Unsupported => 501,
         RefusalCode::Internal => 500,
+        RefusalCode::PositionLost | RefusalCode::NotCaughtUp => 500,
         RefusalCode::Overloaded
         | RefusalCode::Stopped
         | RefusalCode::ShuttingDown
@@ -108,6 +109,7 @@ impl MethodError {
             // The application could not decode the arguments it was given.
             RefusalCode::BadMessage => "invalidArguments",
             RefusalCode::Internal => "serverFail",
+            RefusalCode::PositionLost | RefusalCode::NotCaughtUp => "serverFail",
         };
         MethodError::new(kind, detail)
     }

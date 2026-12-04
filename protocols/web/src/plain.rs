@@ -263,7 +263,9 @@ impl PlainBinding {
             Reply::Subscribed { .. }
             | Reply::Unsubscribed
             | Reply::Push { .. }
-            | Reply::Lagged { .. } => {
+            | Reply::Lagged { .. }
+            | Reply::Durable { .. }
+            | Reply::Boundaries { .. } => {
                 error_response(500, "internal", "the reply does not fit the request")
             }
         }
@@ -1172,6 +1174,7 @@ mod tests {
                 },
                 body: Bytes::from_static(b"done"),
             },
+            promised: None,
         };
         let mut out = Vec::new();
         session.on_outbound(outbound.clone(), &mut out);

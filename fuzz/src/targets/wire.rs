@@ -466,6 +466,7 @@ fn sample_replies() -> Vec<u8> {
         .map(|(i, reply)| Outbound {
             request: i as u64 + 1,
             reply,
+            promised: None,
         })
         .collect();
     for outbound in &outbounds {

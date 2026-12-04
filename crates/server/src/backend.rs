@@ -72,6 +72,7 @@ impl<A: App> Backend for EdgeBackend<A> {
                 self.port.subscribe_for(conn, request, tenant, key, after)
             }
             Kind::Unsubscribe => self.port.unsubscribe(conn, request, key),
+            Kind::WaitDurable | Kind::Boundaries => Err(codec_refusal(CodecError::unsupported())),
         }
     }
 
@@ -163,5 +164,5 @@ pub(crate) fn delivery<A: App>(app: &A, event: EdgeEvent<A>, buf: &mut Vec<u8>) 
             Err(refusal) => Reply::Refused(refusal),
         },
     };
-    (conn, Delivery::Out(Outbound { request, reply }))
+    (conn, Delivery::Out(Outbound::new(request, reply)))
 }

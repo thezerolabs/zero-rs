@@ -159,7 +159,7 @@ impl Harness {
 
     /// Hands the carrier a reply.
     pub fn deliver(&mut self, request: RequestId, reply: Reply) {
-        let out = Outbound { request, reply };
+        let out = Outbound::new(request, reply);
         self.carrier
             .deliver(&mut self.server, &mut self.gateway, out, self.now);
     }
@@ -180,6 +180,7 @@ impl Harness {
                     Kind::Signal => Reply::Signalled,
                     Kind::Subscribe => subscribed(),
                     Kind::Unsubscribe => Reply::Unsubscribed,
+                    Kind::WaitDurable | Kind::Boundaries => refused(RefusalCode::Unsupported),
                     Kind::Query => refused(RefusalCode::Unsupported),
                 };
                 self.deliver(message.request, reply);

@@ -69,7 +69,7 @@ impl Fixture {
     pub fn reply(&mut self, request: RequestId, reply: Reply) -> Vec<HttpOut> {
         let mut out = Vec::new();
         self.handler
-            .outbound(Outbound { request, reply }, &mut self.gateway, &mut out);
+            .outbound(Outbound::new(request, reply), &mut self.gateway, &mut out);
         out
     }
 

@@ -106,6 +106,7 @@ impl Kinds {
             Kind::Signal => Kinds::SIGNAL,
             Kind::Subscribe => Kinds::SUBSCRIBE,
             Kind::Unsubscribe => Kinds::UNSUBSCRIBE,
+            Kind::WaitDurable | Kind::Boundaries => Kinds(0),
         }
     }
 

@@ -387,7 +387,7 @@ impl Harness {
 
     /// Hands the carrier a reply.
     pub fn deliver(&mut self, reply: Reply) {
-        let out = Outbound { request: 1, reply };
+        let out = Outbound::new(1, reply);
         self.carrier
             .deliver(&mut self.server, &mut self.gateway, out, self.now);
     }

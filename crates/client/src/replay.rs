@@ -83,6 +83,7 @@ impl Replay {
                 ClientEvent::Outbound(Outbound {
                     request,
                     reply: Reply::Refused(refusal),
+                    promised: None,
                 })
             }
         };
@@ -112,6 +113,7 @@ mod tests {
             reply: Reply::Rejected {
                 body: vec![7u8; 100].into(),
             },
+            promised: None,
         };
         replay.push_event(ClientEvent::Outbound(answer.clone()));
         replay.push_event(ClientEvent::Pong(bytes::Bytes::from_static(b"p")));
@@ -122,6 +124,7 @@ mod tests {
         let lost = |request| Outbound {
             request,
             reply: Reply::Refused(Refusal::new(RefusalCode::Unknown, why.to_string())),
+            promised: None,
         };
         let total = weight(&answer) + 2 * weight(&lost(2));
         assert_eq!(replay.bytes(), total);

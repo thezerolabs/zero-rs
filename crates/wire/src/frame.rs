@@ -1002,6 +1002,7 @@ pub(crate) fn read_outbound(body: &Bytes, frame: &'static str) -> Result<Outboun
             Ok(Outbound {
                 request,
                 reply: Reply::Refused(Refusal::new(RefusalCode::Unknown, detail)),
+                promised: None,
             })
         }
         None => Err(FrameError::bad_body(frame, error.0)),
@@ -1593,6 +1594,7 @@ mod tests {
                 },
                 body: Bytes::from_static(b"ok"),
             },
+            promised: None,
         };
         let mut bytes = Vec::new();
         put_outbound(&mut bytes, &outbound, 4096).unwrap();
@@ -1838,6 +1840,7 @@ mod tests {
             reply: Reply::Rejected {
                 body: Bytes::from(vec![0u8; 300]),
             },
+            promised: None,
         };
         assert!(put_outbound(&mut out, &outbound, 256).is_err());
         assert_eq!(out, b"keep");
@@ -1976,16 +1979,19 @@ mod tests {
                     },
                     body: Bytes::from_static(b"5"),
                 },
+                promised: None,
             },
             Outbound {
                 request: 2,
                 reply: Reply::Refused(Refusal::new(RefusalCode::Unauthorized, "no")),
+                promised: None,
             },
             Outbound {
                 request: 3,
                 reply: Reply::Rejected {
                     body: Bytes::from(vec![b'r'; 150]),
                 },
+                promised: None,
             },
         ]
     }
@@ -2232,6 +2238,7 @@ mod tests {
             reply: Reply::Rejected {
                 body: Bytes::from(vec![b'r'; n]),
             },
+            promised: None,
         };
         let body = body_of(|out| put_outbound_batch(out, &[reply(60)], &limits).unwrap());
         assert_eq!(parse_outbounds(&body, &limits), Ok(vec![reply(60)]));
@@ -2352,6 +2359,7 @@ mod tests {
             reply: Reply::Rejected {
                 body: Bytes::from(vec![0u8; 4096]),
             },
+            promised: None,
         };
         assert!(matches!(
             put_outbound_batch(&mut out, &[outbound, huge], &limits),

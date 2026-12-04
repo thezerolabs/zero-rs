@@ -40,6 +40,18 @@ pub enum RefusalCode {
     /// waiting may or may not take effect; sending it again to the primary
     /// with the same idempotency key says which.
     NotLeader = 13,
+    /// A position of an earlier incarnation of the partition's log, above
+    /// that incarnation's boundary, names no record any more: what was there
+    /// was lost when the next incarnation began. [`Refusal::incarnation`] and
+    /// [`Refusal::boundary`] name the position's incarnation and the last
+    /// position it kept. Never the answer to a command, so nothing was
+    /// carried out. Sent only to a client that reads promises.
+    PositionLost = 14,
+    /// A position of an incarnation of the partition's log that the server
+    /// has not reached yet. [`Refusal::incarnation`] names the server's.
+    /// Nothing was carried out; it may pass after the retry hint. Sent only
+    /// to a client that reads promises.
+    NotCaughtUp = 15,
     /// A code this version does not know, as a decoder sees one from a newer
     /// peer: decoders take any code they do not know as this one rather than
     /// fail (D303). Nothing in this version refuses with it. Treat it as a
@@ -65,6 +77,8 @@ impl RefusalCode {
             11 => ShuttingDown,
             12 => Internal,
             13 => NotLeader,
+            14 => PositionLost,
+            15 => NotCaughtUp,
             255 => Unknown,
             _ => return None,
         })
@@ -94,6 +108,13 @@ pub struct Refusal {
     /// For [`RefusalCode::NotLeader`], the replica number of the primary,
     /// when it is known. `None` for every other code.
     pub leader: Option<u16>,
+    /// For [`RefusalCode::PositionLost`], the incarnation of the position
+    /// refused; for [`RefusalCode::NotCaughtUp`], the server's. `None` for
+    /// every other code.
+    pub incarnation: Option<u32>,
+    /// For [`RefusalCode::PositionLost`], the last position the incarnation
+    /// of the position refused kept. `None` for every other code.
+    pub boundary: Option<Lsn>,
 }
 
 impl Refusal {
@@ -104,6 +125,8 @@ impl Refusal {
             retry_after_ms: 0,
             detail: detail.into(),
             leader: None,
+            incarnation: None,
+            boundary: None,
         }
     }
 
@@ -114,6 +137,8 @@ impl Refusal {
             retry_after_ms,
             detail: String::new(),
             leader: None,
+            incarnation: None,
+            boundary: None,
         }
     }
 
@@ -125,6 +150,35 @@ impl Refusal {
             retry_after_ms: 0,
             detail: detail.into(),
             leader,
+            incarnation: None,
+            boundary: None,
+        }
+    }
+
+    /// The refusal of a position of incarnation `incarnation`, above
+    /// `boundary`, the last position that incarnation kept.
+    pub fn position_lost(incarnation: u32, boundary: Lsn) -> Refusal {
+        Refusal {
+            incarnation: Some(incarnation),
+            boundary: Some(boundary),
+            ..Refusal::new(
+                RefusalCode::PositionLost,
+                "the position is above the last its incarnation kept",
+            )
+        }
+    }
+
+    /// The refusal of a position of an incarnation the server has not
+    /// reached, from a server in incarnation `incarnation`, with a retry
+    /// hint.
+    pub fn not_caught_up(incarnation: u32, retry_after_ms: u32) -> Refusal {
+        Refusal {
+            retry_after_ms,
+            incarnation: Some(incarnation),
+            ..Refusal::new(
+                RefusalCode::NotCaughtUp,
+                "the position is of an incarnation this server has not reached",
+            )
         }
     }
 
@@ -144,6 +198,13 @@ impl fmt::Display for Refusal {
         write!(f, "{:?}", self.code)?;
         if let Some(leader) = self.leader {
             write!(f, " (the primary is replica {leader})")?;
+        }
+        match (self.incarnation, self.boundary) {
+            (Some(incarnation), Some(boundary)) => {
+                write!(f, " (incarnation {incarnation}, which kept to {boundary})")?
+            }
+            (Some(incarnation), None) => write!(f, " (incarnation {incarnation})")?,
+            (None, _) => {}
         }
         if !self.detail.is_empty() {
             write!(f, ": {}", self.detail)?;
@@ -299,13 +360,15 @@ mod tests {
         }
         assert_eq!(RefusalCode::from_u8(13), Some(RefusalCode::NotLeader));
         assert_eq!(RefusalCode::from_u8(255), Some(RefusalCode::Unknown));
-        assert_eq!(RefusalCode::from_u8(14), None);
+        assert_eq!(RefusalCode::from_u8(14), Some(RefusalCode::PositionLost));
+        assert_eq!(RefusalCode::from_u8(15), Some(RefusalCode::NotCaughtUp));
+        assert_eq!(RefusalCode::from_u8(16), None);
         assert_eq!(RefusalCode::from_u8(0), None);
     }
 
     #[test]
     fn a_code_this_version_does_not_know_is_read_from_the_wire_as_unknown() {
-        for b in 14..255 {
+        for b in 16..255 {
             assert_eq!(RefusalCode::from_wire(b), Some(RefusalCode::Unknown));
         }
         assert_eq!(RefusalCode::from_wire(0), None);
@@ -323,6 +386,31 @@ mod tests {
         assert_eq!(Refusal::not_leader(None, "").to_string(), "NotLeader");
         assert_eq!(Refusal::new(RefusalCode::Stopped, "x").leader, None);
         assert_eq!(Refusal::overloaded(5).leader, None);
+    }
+
+    #[test]
+    fn only_the_two_refusals_of_a_position_name_an_incarnation() {
+        let r = Refusal::position_lost(3, Lsn(41));
+        assert_eq!(r.code, RefusalCode::PositionLost);
+        assert_eq!((r.incarnation, r.boundary), (Some(3), Some(Lsn(41))));
+        assert_eq!((r.leader, r.retry_after_ms), (None, 0));
+        assert_eq!(
+            r.to_string(),
+            "PositionLost (incarnation 3, which kept to 41): the position is above the last its \
+             incarnation kept"
+        );
+        let r = Refusal::not_caught_up(4, 20);
+        assert_eq!(r.code, RefusalCode::NotCaughtUp);
+        assert_eq!((r.incarnation, r.boundary), (Some(4), None));
+        assert_eq!(r.retry_after_ms, 20);
+        assert!(r.to_string().starts_with("NotCaughtUp (incarnation 4): "));
+        for r in [
+            Refusal::new(RefusalCode::Stopped, "x"),
+            Refusal::overloaded(5),
+            Refusal::not_leader(Some(1), ""),
+        ] {
+            assert_eq!((r.incarnation, r.boundary), (None, None), "{r}");
+        }
     }
 
     #[test]
