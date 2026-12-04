@@ -40,7 +40,7 @@ pub const DEFAULT_LEAST: u64 = 1 << 30;
 /// The size the cache asks for, given the filter and index bytes the live files' footers
 /// declare: the larger of 1 GiB and twice those bytes, so that they fit the pinned half.
 pub fn default_limit(declared: u64) -> u64 {
-    todo!()
+    DEFAULT_LEAST.max(declared.saturating_mul(2))
 }
 
 /// The filter and index bytes `footers` declare: what [`default_limit`] is given.
@@ -396,7 +396,25 @@ impl std::fmt::Debug for BlockCache {
 impl BlockCache {
     /// A cache of `limit` bytes in `shards` shards, at least one.
     pub fn new(limit: u64, shards: usize) -> BlockCache {
-        todo!()
+        BlockCache {
+            parts: (0..shards.max(1))
+                .map(|_| Part {
+                    shard: Mutex::new(Shard::default()),
+                    fronts: CachePadded([
+                        AtomicU64::new(u64::MAX),
+                        AtomicU64::new(u64::MAX),
+                        AtomicU64::new(u64::MAX),
+                    ]),
+                })
+                .collect(),
+            limit: AtomicU64::new(limit),
+            pinned: AtomicU64::new(0),
+            borrowed: AtomicU64::new(0),
+            data: AtomicU64::new(0),
+            live: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            ticks: AtomicU64::new(0),
+            declared: AtomicU64::new(0),
+        }
     }
 
     fn pinned_cap(&self) -> u64 {
@@ -431,36 +449,63 @@ impl BlockCache {
 
     /// The limit it was given.
     pub fn limit(&self) -> u64 {
-        todo!()
+        self.limit.load(Ordering::Relaxed)
     }
 
     /// The filter and index bytes the live files' footers declare, as last followed.
     pub fn declared(&self) -> u64 {
-        todo!()
+        self.declared.load(Ordering::Relaxed)
     }
 
     /// Follows the footers at an install or at start: records the bytes they declare and
     /// re-sizes to the size set, or to [`default_limit`] of those bytes when none is, never past
     /// what the memory account gives the cache. Returns the limit.
     pub fn follow(&self, declared: u64, set: Option<u64>, account: u64) -> u64 {
-        todo!()
+        self.declared.store(declared, Ordering::Relaxed);
+        let limit = set.unwrap_or_else(|| default_limit(declared)).min(account);
+        self.resize(limit);
+        limit
     }
 
     /// Re-sizes the cache, up or down, to `limit`, evicting down to it at once: borrowed
     /// blocks first, then parts by the pinned clock, and data blocks by theirs.
     pub fn resize(&self, limit: u64) {
-        todo!()
+        self.limit.store(limit, Ordering::Relaxed);
+        while self.pinned.load(Ordering::Relaxed) > self.pinned_cap() {
+            if !self.evict(Clock::Borrowed) && !self.evict(Clock::Parts) {
+                break;
+            }
+        }
+        while self.data.load(Ordering::Relaxed) > self.data_cap() {
+            if !self.evict(Clock::Data) {
+                break;
+            }
+        }
     }
 
     /// The block at `slot` of `file`, if held, marked as asked. A part asked and not held is
     /// counted as a lookup that reads a part.
     pub fn get(&self, class: Class, file: FileId, slot: u32) -> Option<Arc<[u8]>> {
-        todo!()
+        let key = Hashed::new(file.get(), slot);
+        let mut shard = self.lock(self.at(key));
+        let found = shard.lookup(key).map(|e| {
+            e.asked = true;
+            e.bytes.clone()
+        });
+        let s = &mut shard.stats;
+        match (class, found.is_some()) {
+            (Class::Part, true) => s.part_hits += 1,
+            (Class::Part, false) => s.part_reads += 1,
+            (Class::Data, true) => s.data_hits += 1,
+            (Class::Data, false) => s.data_reads += 1,
+        }
+        found
     }
 
     /// Whether the block at `slot` of `file` is held, without marking it or counting an ask.
     pub fn holds(&self, file: FileId, slot: u32) -> bool {
-        todo!()
+        let key = Hashed::new(file.get(), slot);
+        self.lock(self.at(key)).map.contains_key(&key)
     }
 
     /// Enters a new file's filter parts and index blocks, from its writer's buffers, marked as
@@ -479,12 +524,50 @@ impl BlockCache {
     /// Admits the block at `slot` of `file`, read on a miss, marked as asked. False when it
     /// could not be: larger than its half, or no room could be made.
     pub fn insert(&self, class: Class, file: FileId, slot: u32, bytes: Arc<[u8]>) -> bool {
-        todo!()
+        let key = Hashed::new(file.get(), slot);
+        let at = self.at(key);
+        if let Some(e) = self.lock(at).lookup(key) {
+            e.asked = true;
+            return true;
+        }
+        let size = bytes.len() as u64;
+        let home = match class {
+            Class::Part => self.reserve_part(size),
+            Class::Data => self.reserve_data(size),
+        };
+        let mut shard = self.lock(at);
+        let Some(home) = home else {
+            shard.stats.refused += 1;
+            return false;
+        };
+        if let Some(e) = shard.lookup(key) {
+            // Another thread admitted it meanwhile.
+            e.asked = true;
+            drop(shard);
+            self.release(home, size);
+            return true;
+        }
+        shard.insert(key, bytes, home, &self.ticks);
+        for &clock in home.clocks() {
+            self.live[clock as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        self.publish(at, &shard);
+        true
     }
 
     /// Removes the blocks at `slots` of `file`: a file no list names any more.
     pub fn remove(&self, file: FileId, slots: Range<u32>) {
-        todo!()
+        for slot in slots {
+            let key = Hashed::new(file.get(), slot);
+            let at = self.at(key);
+            let mut shard = self.lock(at);
+            let Some(&index) = shard.map.get(&key) else {
+                continue;
+            };
+            let entry = shard.remove_at(index, None);
+            self.publish(at, &shard);
+            self.forget(entry.home, entry.bytes.len() as u64);
+        }
     }
 
     /// Reserves room in the pinned half, making it from borrowed data blocks first, then from
@@ -592,13 +675,40 @@ impl BlockCache {
 
     /// The cache's counts, summed over its shards.
     pub fn stats(&self) -> CacheStats {
-        todo!()
+        let borrowed = self.borrowed.load(Ordering::Relaxed);
+        let mut out = CacheStats {
+            limit: self.limit(),
+            part_bytes: self.pinned.load(Ordering::Relaxed).saturating_sub(borrowed),
+            data_bytes: self.data.load(Ordering::Relaxed),
+            borrowed_bytes: borrowed,
+            ..CacheStats::default()
+        };
+        for at in 0..self.parts.len() {
+            let s = self.lock(at).stats;
+            out.part_hits += s.part_hits;
+            out.part_reads += s.part_reads;
+            out.data_hits += s.data_hits;
+            out.data_reads += s.data_reads;
+            out.parts_evicted += s.parts_evicted;
+            out.data_evicted += s.data_evicted;
+            out.refused += s.refused;
+        }
+        out
     }
 
     /// Whether the pinned half cannot hold the parts the footers declare, and if so the bytes
     /// pinned and not, and the lookups that read a part.
     pub fn filters_not_pinned(&self) -> Option<NotPinned> {
-        todo!()
+        let declared = self.declared();
+        if declared <= self.pinned_cap() {
+            return None;
+        }
+        let stats = self.stats();
+        Some(NotPinned {
+            pinned: stats.part_bytes,
+            not_pinned: declared.saturating_sub(stats.part_bytes),
+            part_reads: stats.part_reads,
+        })
     }
 }
 
