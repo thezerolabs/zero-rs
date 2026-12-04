@@ -8,7 +8,7 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use zr_base::{CachePadded, mpsc};
-use zr_cluster::DecodeError;
+use zr_cluster::{DecodeError, MAX_REPLICAS};
 use zr_core::{App, IdemDeriver, LogHalt, PartitionId, Partitioner, Refusal, RefusalCode};
 use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
@@ -615,138 +615,191 @@ pub struct DroppedMessage {
     pub error: DecodeError,
 }
 
-/// How many dropped messages [`PeerDrops`] keeps.
-const LAST_DROPPED: usize = 16;
+/// How many dropped messages [`PeerDrops`] keeps: the newest of each of its
+/// slots, one for each replica a group can have and one for the rest.
+const LAST_DROPPED: usize = MAX_REPLICAS as usize + 1;
+
+/// How many reasons [`PeerDrops`] can list that are neither of a tag nor of
+/// a version. A build of this source gives fewer than ten.
+const REASONS: usize = 32;
 
 /// Where the bytes of a message say its sender, after a tag of one byte,
 /// the cluster of eight and the partition of four.
 const SENDER_AT: usize = 13;
 
-/// The messages from peers dropped because they could not be read: counted,
-/// and the newest kept, for [`Health`](crate::Health). A message dropped
-/// for the same reason from the same sender as the newest kept is counted
-/// without a lock, so that a peer sending many of a kind this node does not
-/// know does not make its readers wait on each other.
+/// The messages from peers dropped because they could not be read, counted
+/// and the newest kept for [`Health`](crate::Health), in a slot for each
+/// replica a group can have and one for the messages that name none of
+/// them.
+///
+/// A connection held to its peer hands on only messages that name that
+/// peer, so a replica's slot is written by the one thread that reads that
+/// peer: a drop writes no line of memory that another reader writes, and
+/// takes no lock. A slot written by more than one, as the last may be,
+/// keeps exact counts and the newest of one of them. The newest drop of a
+/// slot is one word. A reason that is neither of a tag nor of a version
+/// does not fit in a word, so it is listed the first time it is seen, and
+/// the word names its place in the list: that first sight is the only slow
+/// path.
+///
+/// Once the list is full, a drop of a reason it does not hold is counted,
+/// and its sender's newest is left as it was.
 #[derive(Debug, Default)]
 pub(crate) struct PeerDrops {
-    /// Those of a tag this node does not know.
-    pub(crate) unknown: AtomicU64,
-    /// The others.
-    pub(crate) unreadable: AtomicU64,
-    /// The digest of the sender and the reason of the newest kept, 0
-    /// before any: set under the lock of [`last`](Self::last).
-    newest: AtomicU64,
-    /// The newest of both, oldest first, at most [`LAST_DROPPED`], none
-    /// with the sender and the reason of the one before it.
-    pub(crate) last: Mutex<VecDeque<DroppedMessage>>,
-    /// For the tests: how many drops took the slow path, the lock.
+    slots: [CachePadded<DropSlot>; LAST_DROPPED],
+    /// The reasons that are neither of a tag nor of a version, in the order
+    /// they were first seen.
+    reasons: [OnceLock<DecodeError>; REASONS],
+    /// For the tests: how many times a reason was seen at a free place of
+    /// the list, the slow path.
     #[cfg(test)]
     pub(crate) slow: AtomicU64,
-    /// For the tests: each sender's drops of a tag this node does not know,
-    /// and its others.
-    #[cfg(test)]
-    tally: Mutex<Vec<(Option<u16>, u64, u64)>>,
 }
+
+/// The drops of the messages that name one replica, or of those that name
+/// no replica a group can have.
+#[derive(Debug, Default)]
+struct DropSlot {
+    /// Those of a tag this node does not know.
+    unknown: AtomicU64,
+    /// The others.
+    unreadable: AtomicU64,
+    /// The newest, as [`pack`] packs it: 0 before any.
+    newest: AtomicU64,
+}
+
+/// Where a packed drop holds what its reason says: the tag, the version, or
+/// the reason's place in the list, in the low 16 bits; then the kind of
+/// reason in 2 bits, the version of the link in 16, the sender in 16,
+/// whether there is one in 1, and a bit set in every drop, so that none is
+/// 0.
+const KIND_AT: u32 = 16;
+const VERSION_AT: u32 = 18;
+const FROM_AT: u32 = 34;
+const HAS_FROM: u64 = 1 << 50;
+const A_DROP: u64 = 1 << 51;
+
+/// The kinds of reason a packed drop holds.
+const OF_A_TAG: u64 = 1;
+const OF_A_VERSION: u64 = 2;
+const LISTED: u64 = 3;
 
 impl PeerDrops {
     /// Counts `message`, which came over a link that speaks `version` and
-    /// could not be read for `error`, and keeps it unless the newest kept
-    /// has its sender and reason.
+    /// could not be read for `error`, in the slot of its sender, and makes
+    /// it that slot's newest.
     pub(crate) fn dropped(&self, version: u16, message: &[u8], error: DecodeError) {
         let from = message
             .get(SENDER_AT..SENDER_AT + 2)
             .map(|at| u16::from_le_bytes([at[0], at[1]]));
-        let key = digest(from, error);
-        #[cfg(test)]
-        {
-            let mut tally = self.tally.lock().unwrap_or_else(|p| p.into_inner());
-            let unknown = u64::from(matches!(error, DecodeError::UnknownTag(_)));
-            match tally.iter_mut().find(|(sender, _, _)| *sender == from) {
-                Some(counts) => {
-                    counts.1 += unknown;
-                    counts.2 += 1 - unknown;
-                }
-                None => tally.push((from, unknown, 1 - unknown)),
-            }
+        let slot = &self.slots[slot_of(from)];
+        let reason = match error {
+            DecodeError::UnknownTag(tag) => Some((OF_A_TAG, u64::from(tag))),
+            DecodeError::UnknownVersion(unknown) => Some((OF_A_VERSION, u64::from(unknown))),
+            _ => self.listed(error).map(|at| (LISTED, at as u64)),
+        };
+        if let Some((kind, what)) = reason {
+            slot.newest
+                .store(pack(from, version, kind, what), Ordering::Release);
         }
-        if self.newest.load(Ordering::Acquire) != key {
-            #[cfg(test)]
-            self.slow.fetch_add(1, Ordering::Relaxed);
-            let mut last = self
-                .last
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let like = last
-                .back()
-                .is_some_and(|newest| newest.from == from && newest.error == error);
-            if !like {
-                if last.len() >= LAST_DROPPED {
-                    last.pop_front();
-                }
-                last.push_back(DroppedMessage {
-                    from,
-                    version,
-                    error,
-                });
-            }
-            self.newest.store(key, Ordering::Release);
-        }
-        // Counted once it, or the one like it, is kept, so that a count
-        // that has been read has its message kept by the time the list is
-        // read, as the reader reads the counts first.
+        // Counted once it is the newest, so that a count that has been read
+        // has this drop, or a newer one of its slot, as the newest read
+        // after it, as the health reads the counts first.
         let counter = match error {
-            DecodeError::UnknownTag(_) => &self.unknown,
-            _ => &self.unreadable,
+            DecodeError::UnknownTag(_) => &slot.unknown,
+            _ => &slot.unreadable,
         };
         counter.fetch_add(1, Ordering::Release);
     }
 
-    /// For the tests: the drops of the messages that named `from` as their
-    /// sender, of a tag this node does not know and the others, and the
-    /// newest of them.
+    /// The place of `error`, a reason that is neither of a tag nor of a
+    /// version, in the list, where it is put the first time it is seen.
+    /// None once the list is full of others.
+    fn listed(&self, error: DecodeError) -> Option<usize> {
+        for (at, place) in self.reasons.iter().enumerate() {
+            let held = match place.get() {
+                Some(held) => held,
+                None => {
+                    // The slow path. Another reader may put a reason here
+                    // first, and then this one is looked for further on.
+                    #[cfg(test)]
+                    self.slow.fetch_add(1, Ordering::Relaxed);
+                    place.get_or_init(|| error)
+                }
+            };
+            if *held == error {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// How many messages were dropped: of a tag this node does not know,
+    /// and the others. Read before [`newest`](Self::newest).
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        self.slots.iter().fold((0, 0), |(unknown, others), slot| {
+            (
+                unknown + slot.unknown.load(Ordering::Acquire),
+                others + slot.unreadable.load(Ordering::Acquire),
+            )
+        })
+    }
+
+    /// The newest drop of each slot that has one: the replicas in order,
+    /// then the messages that name none of them.
+    pub(crate) fn newest(&self) -> Vec<DroppedMessage> {
+        self.slots
+            .iter()
+            .filter_map(|slot| self.unpack(slot.newest.load(Ordering::Acquire)))
+            .collect()
+    }
+
+    /// For the tests: the drops in the slot of `from`, of a tag this node
+    /// does not know and the others, and the newest.
     #[cfg(test)]
     pub(crate) fn sender(&self, from: Option<u16>) -> (u64, u64, Option<DroppedMessage>) {
-        let tally = self.tally.lock().unwrap_or_else(|p| p.into_inner());
-        let (unknown, others) = tally
-            .iter()
-            .find(|(sender, _, _)| *sender == from)
-            .map_or((0, 0), |&(_, unknown, others)| (unknown, others));
-        let last = self.last.lock().unwrap_or_else(|p| p.into_inner());
-        let newest = last.iter().rev().find(|d| d.from == from).copied();
-        (unknown, others, newest)
+        let slot = &self.slots[slot_of(from)];
+        (
+            slot.unknown.load(Ordering::Acquire),
+            slot.unreadable.load(Ordering::Acquire),
+            self.unpack(slot.newest.load(Ordering::Acquire)),
+        )
+    }
+
+    /// The drop that `packed` holds, as [`pack`] packed it: none for 0.
+    fn unpack(&self, packed: u64) -> Option<DroppedMessage> {
+        if packed == 0 {
+            return None;
+        }
+        let what = packed & 0xffff;
+        let error = match (packed >> KIND_AT) & 3 {
+            OF_A_TAG => DecodeError::UnknownTag(what as u8),
+            OF_A_VERSION => DecodeError::UnknownVersion(what as u16),
+            _ => *self.reasons.get(what as usize)?.get()?,
+        };
+        Some(DroppedMessage {
+            from: ((packed & HAS_FROM) != 0).then_some((packed >> FROM_AT) as u16),
+            version: (packed >> VERSION_AT) as u16,
+            error,
+        })
     }
 }
 
-/// A digest of the sender and the reason of a dropped message, never 0:
-/// FNV-1a over the sender, the kind of reason and what it says. Two that
-/// differ have the same digest about once in 2^64.
-fn digest(from: Option<u16>, error: DecodeError) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut eat = |bytes: &[u8]| {
-        for &byte in bytes {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-    };
+/// The slot of the drops of messages that name `from`: its own for a
+/// replica a group can have, the last for the others and for those too
+/// short to name one.
+fn slot_of(from: Option<u16>) -> usize {
     match from {
-        Some(sender) => {
-            eat(&[1]);
-            eat(&sender.to_le_bytes());
-        }
-        None => eat(&[0]),
+        Some(replica) if replica < MAX_REPLICAS => usize::from(replica),
+        _ => LAST_DROPPED - 1,
     }
-    match error {
-        DecodeError::UnknownTag(tag) => eat(&[1, tag]),
-        DecodeError::UnknownVersion(version) => {
-            eat(&[2]);
-            eat(&version.to_le_bytes());
-        }
-        DecodeError::Malformed(what) => {
-            eat(&[3]);
-            eat(what.as_bytes());
-        }
-        _ => eat(&[4]),
-    }
-    hash.max(1)
+}
+
+/// A drop in one word, never 0: from `from`, over a link of `version`, for
+/// a reason of `kind` that says `what`, which fits in 16 bits.
+fn pack(from: Option<u16>, version: u16, kind: u64, what: u64) -> u64 {
+    let from = from.map_or(0, |sender| HAS_FROM | (u64::from(sender) << FROM_AT));
+    A_DROP | from | (u64::from(version) << VERSION_AT) | (kind << KIND_AT) | what
 }
 
 impl<A: App> Shared<A> {
@@ -1487,8 +1540,7 @@ mod tests {
     }
 
     fn kept(drops: &PeerDrops) -> Vec<DroppedMessage> {
-        let last = drops.last.lock().unwrap_or_else(|p| p.into_inner());
-        last.iter().copied().collect()
+        drops.newest()
     }
 
     #[test]
@@ -1499,7 +1551,7 @@ mod tests {
         for _ in 0..20 {
             drops.dropped(1, &from(2), unknown);
         }
-        assert_eq!(drops.unknown.load(Ordering::Relaxed), 20);
+        assert_eq!(drops.counts().0, 20);
         assert_eq!(
             kept(&drops),
             [DroppedMessage {
@@ -1509,28 +1561,27 @@ mod tests {
             }]
         );
         // Another sender, another reason, then the first again: each
-        // differs from the newest kept.
+        // sender keeps its own newest, listed by sender.
         drops.dropped(1, &from(3), unknown);
         drops.dropped(1, &from(3), cut);
         drops.dropped(1, &from(3), cut);
         drops.dropped(1, &from(2), unknown);
-        let senders: Vec<Option<u16>> = kept(&drops).iter().map(|d| d.from).collect();
-        assert_eq!(senders, [Some(2), Some(3), Some(3), Some(2)]);
-        assert_eq!(
-            (
-                drops.unknown.load(Ordering::Relaxed),
-                drops.unreadable.load(Ordering::Relaxed)
-            ),
-            (22, 2)
-        );
-        // The newest sixteen are kept.
+        let senders: Vec<(Option<u16>, DecodeError)> =
+            kept(&drops).iter().map(|d| (d.from, d.error)).collect();
+        assert_eq!(senders, [(Some(2), unknown), (Some(3), cut)]);
+        assert_eq!(drops.counts(), (22, 2));
+        // The newest of each of the sixteen slots is kept: one for each
+        // replica a group can have, and the last for the senders past them.
         for n in 0..40u16 {
             drops.dropped(1, &from(n), unknown);
         }
         let last = kept(&drops);
         assert_eq!(last.len(), LAST_DROPPED);
-        assert_eq!(last.first().and_then(|d| d.from), Some(24));
+        assert_eq!(last.first().and_then(|d| d.from), Some(0));
         assert_eq!(last.last().and_then(|d| d.from), Some(39));
+        let senders: Vec<Option<u16>> = last.iter().map(|d| d.from).collect();
+        let expected: Vec<Option<u16>> = (0..MAX_REPLICAS).chain([39]).map(Some).collect();
+        assert_eq!(senders, expected);
     }
 
     #[test]
