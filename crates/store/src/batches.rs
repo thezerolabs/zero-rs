@@ -1667,4 +1667,132 @@ mod tests {
         store.keep_snapshots(disk.dir(SNAP)).unwrap();
         assert!(!disk.dir(SNAP).exists(RECEIVED_SNAPSHOT).unwrap());
     }
+
+    /// Appends `count` batches of two records each, at 1, 3, 5, ..., with
+    /// records of `size` bytes, and returns their frames.
+    fn pairs(store: &mut BatchStore, count: u64, size: usize) -> Vec<Bytes> {
+        let mut parent = 0;
+        let mut frames = Vec::new();
+        for k in 0..count {
+            let (a, b) = (vec![k as u8 + 1; size], vec![k as u8 + 101; size]);
+            let (f, h) = batch(2 * k + 1, parent, &[&a, &b]);
+            parent = h;
+            let op = DiskOp::Append {
+                first: 2 * k + 1,
+                frame: f.clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            frames.push(f);
+        }
+        frames
+    }
+
+    #[test]
+    fn a_crash_in_a_write_to_the_last_file_loses_no_batch_reported_done_and_leaves_the_last_at_its_own_first_position()
+     {
+        // Batches of two records at 1, 3 and 5. The write is an append of a
+        // new last batch at 7, a batch written over the last one after its
+        // header was lost, or the last batch written again after its body
+        // was damaged. A crash comes while the batch is written, once it is
+        // synced and its record is being written, or after the end, and
+        // tears every write that was not synced, scrambling what it can or
+        // leaving whole blocks as noise.
+        for seed in 0..180 {
+            let disk = formatted(300 + seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = pairs(&mut store, 3, 700);
+            drop(store);
+            let (kind, steps, blocks) = (seed % 3, seed / 3 % 3, seed / 9 % 2 == 1);
+            let parent = check_batch(&frames[1]).unwrap().hash();
+            let (op, new) = match kind {
+                0 => {
+                    let after = check_batch(&frames[2]).unwrap().hash();
+                    let (new, _) = batch(7, after, &[&[4u8; 900], &[5u8; 900]]);
+                    let op = DiskOp::Append {
+                        first: 7,
+                        frame: new.clone(),
+                    };
+                    (op, new)
+                }
+                1 => {
+                    lose_header(&disk, 5);
+                    // Longer than the batch it takes the place of: nothing
+                    // follows it.
+                    let (new, _) = batch(5, parent, &[&[6u8; 1200], &[7u8; 1200], &[8u8; 1200]]);
+                    let op = DiskOp::Overwrite {
+                        first: 5,
+                        frame: new.clone(),
+                    };
+                    (op, new)
+                }
+                _ => {
+                    assert!(disk.corrupt(LOG, &batch_file(5), BATCH_AT + 900, 0x01));
+                    let op = DiskOp::Replace {
+                        first: 5,
+                        frame: frames[2].clone(),
+                    };
+                    (op, frames[2].clone())
+                }
+            };
+            let before = [1, 3].map(|first| disk.read_file(LOG, &batch_file(first)));
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(firsts(&found), [1, 3, 5], "seed {seed}");
+            let mut faults = Faults {
+                crash_keep: (0, 1),
+                crash_tear: (1, 1),
+                ..Faults::default()
+            };
+            if blocks {
+                faults.crash_tear_block = (1, 1);
+            } else {
+                faults.crash_scramble = (1, 1);
+            }
+            disk.set_faults(faults);
+            let mut pending = store.begin(op);
+            let mut done = None;
+            for _ in 0..steps {
+                done = store.step(&mut pending);
+            }
+            assert_eq!(done, (steps == 2).then_some(DiskDone::Done), "seed {seed}");
+            drop(pending);
+            drop(store);
+            disk.crash();
+            let (_, found, stats) = boot(&disk);
+            // Every batch reported done is there, each at its own first
+            // position, and the last of them is the last batch reported. An
+            // append cut short after its batch reached the disk may be found
+            // too, never reported done and never acknowledged: it is then
+            // the last, at its own first position.
+            let got = firsts(&found);
+            let done_firsts: &[u64] = if kind == 0 && steps == 2 {
+                &[1, 3, 5, 7]
+            } else {
+                &[1, 3, 5]
+            };
+            let cut_short = kind == 0 && got == [1, 3, 5, 7];
+            assert!(
+                got == done_firsts || cut_short,
+                "seed {seed}: a batch reported done is missing, or one is not at its own first position: {got:?}"
+            );
+            if kind != 0 {
+                assert_eq!(stats.dropped, 0, "seed {seed}");
+            }
+            let last = found.batches.last().unwrap();
+            let written = kind != 0 || last.first == 7;
+            if written && (steps == 2 || (steps == 1 && !blocks)) {
+                // The batch was synced before the crash. Only a write torn
+                // in blocks reaches it after that: its record shares a
+                // block with the start of the batch.
+                assert!(last.intact, "seed {seed}");
+                assert_eq!(last.header, check_batch(&new).ok(), "seed {seed}");
+            }
+            let others = found.batches.iter().filter(|b| b.first < 5);
+            assert!(others.clone().all(|b| b.intact), "seed {seed}");
+            if kind == 0 {
+                assert!(found.batches[2].intact, "seed {seed}");
+            }
+            let after = [1, 3].map(|first| disk.read_file(LOG, &batch_file(first)));
+            assert_eq!(before, after, "seed {seed}: a neighbour changed");
+        }
+    }
 }
