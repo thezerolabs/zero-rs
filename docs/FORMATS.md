@@ -133,7 +133,24 @@ writes any of it (D317).
   copy whose checksum fails is.
 - **Batch files** hold one batch each, at byte 512, in format 2 of the
   log's batches. The sector before it holds the persist record, a copy of
-  the batch's header written once the batch is durable. A snapshot
+  the batch's header written once the batch is durable. The record takes
+  two other forms, each a sector of four bytes, the batch's first position
+  in 8 bytes, little-endian, and zeros, whole only in the file named by
+  that position (D498 to D500):
+  - `ZRRM`, a batch removed. A removal or a truncation writes it, and
+    zeros over the batch's header, in one write, and syncs the file before
+    the file's name goes. A start takes out a file so marked wherever it
+    lies.
+  - `ZRKP`, a file kept. A start writes it over a record of zeros when it
+    keeps the file as a batch it cannot read, because a file not marked
+    follows it, and every later start keeps the file wherever it lies.
+
+  A start reports only what it has made durable, so two starts in a row
+  find the same log, or the first fails: a file it takes out it marks
+  again and syncs first, it syncs the directory after every name that
+  goes, and if any call fails it reports nothing. A version before this
+  one reads either form as a damaged record, and the file as a batch it
+  cannot read. A snapshot
   received from a peer is written to `received.part` in the snapshot
   directory until it is checked.
 - **Segments of format 4** are the same log in files made ahead and written
