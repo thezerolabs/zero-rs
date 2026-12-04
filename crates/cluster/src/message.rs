@@ -470,7 +470,10 @@ fn put_frame(out: &mut Vec<u8>, frame: &Bytes) {
 
 impl Message {
     /// A message of the cluster `cluster_id`, for `partition`'s group, from
-    /// replica `from` in its view `view`.
+    /// replica `from` in its view `view`, saying `body`. The parameters
+    /// come in that order, the order of the bytes every message begins with:
+    /// `new(cluster_id, partition, from, view, body)`. The cluster and the
+    /// view are both `u64`, so a call that swaps them still compiles.
     pub fn new(cluster_id: u64, partition: u32, from: u16, view: u64, body: Body) -> Message {
         Message {
             cluster_id,

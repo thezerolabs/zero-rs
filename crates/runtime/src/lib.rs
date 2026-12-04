@@ -178,8 +178,8 @@ pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
 pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
 pub use group::GroupConfig;
 pub use links::{
-    Inbound, KeyPlacement, LinkConfig, LinkRefusal, LinkSecurity, LinkStats, LinkStream, PeerLinks,
-    Refusal, TcpLinks, Unanswered,
+    Inbound, KeyPlacement, LinkConfig, LinkRefusal, LinkRefused, LinkSecurity, LinkStats,
+    LinkStream, PeerLinks, TcpLinks, Unanswered,
 };
 pub use runtime::{BreachWindow, Builder, Handle, Health, Runtime, View};
 pub use shared::{DroppedMessage, Sleeps};

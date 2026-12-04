@@ -600,7 +600,9 @@ pub(crate) fn later(at: Instant, by: Duration) -> Instant {
 
 /// A message from a peer that this node dropped because it could not read
 /// it, as [`Health::last_dropped`](crate::Health::last_dropped) lists it.
+/// A later release may tell more of it, so only a runtime makes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DroppedMessage {
     /// The replica the message said it is from, if it was long enough to
     /// say.

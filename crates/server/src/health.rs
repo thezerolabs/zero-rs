@@ -289,29 +289,9 @@ mod tests {
     use super::*;
 
     fn serving() -> Health {
-        Health {
-            partitions: 2,
-            stopped: Vec::new(),
-            followers: Vec::new(),
-            missing_blobs: 0,
-            last_missing: Vec::new(),
-            sweep_error: None,
-            watch_error: None,
-            storage_not_local: None,
-            blob_workers: Vec::new(),
-            refused: Vec::new(),
-            log_damage: Vec::new(),
-            blob_damage: 0,
-            last_blob_damage: Vec::new(),
-            stalled: Vec::new(),
-            left_running: 0,
-            windows: Vec::new(),
-            stuck_timers: Vec::new(),
-            peers_refused: Vec::new(),
-            unknown_messages: 0,
-            unreadable_messages: 0,
-            last_dropped: Vec::new(),
-        }
+        let mut health = Health::default();
+        health.partitions = 2;
+        health
     }
 
     #[test]

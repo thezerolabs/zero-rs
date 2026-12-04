@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_runtime::{
-    Call, DirStorage, DroppedMessage, GroupConfig, Inbound, LinkConfig, Outcome, PartitionStats,
-    PeerLinks, QueryMode, ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, System, SystemEvent,
+    Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PartitionStats, PeerLinks,
+    QueryMode, ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, System, SystemEvent,
     SystemFeed, TcpLinks,
 };
 use zr_cluster::{Body, DecodeError, Message, Versions};
@@ -2320,14 +2320,13 @@ fn a_message_of_a_tag_this_node_does_not_know_is_dropped_counted_and_recorded_an
         (health.unknown_messages, health.unreadable_messages),
         (1, 0)
     );
-    assert_eq!(
-        health.last_dropped,
-        [DroppedMessage {
-            from: Some(1),
-            version: 1,
-            error: DecodeError::UnknownTag(0xee),
-        }]
-    );
+    // From whom, at which version, and why.
+    let dropped: Vec<(Option<u16>, u16, DecodeError)> = health
+        .last_dropped
+        .iter()
+        .map(|d| (d.from, d.version, d.error))
+        .collect();
+    assert_eq!(dropped, [(Some(1), 1, DecodeError::UnknownTag(0xee))]);
     // The connection is still read, proven by its hello, and nothing was
     // refused.
     let stats = tcp.stats();
