@@ -473,6 +473,9 @@ mod tests {
 
     use super::*;
 
+    /// The map a test keeps beside a tree.
+    type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+
     fn value(v: &[u8]) -> SmallBytes {
         SmallBytes::copy_from_slice(v)
     }
@@ -541,7 +544,7 @@ mod tests {
         let n = rng.below(space);
         // Keys of several lengths, some long enough to leave the node.
         let mut k = format!("{n:06}").into_bytes();
-        if n % 7 == 0 {
+        if n.is_multiple_of(7) {
             k.extend_from_slice(&[b'x'; 40]);
         }
         k
@@ -572,7 +575,7 @@ mod tests {
             let space = [20, 300, 3000][seed as usize % 3];
             let mut tree = Tree::default();
             let mut map = BTreeMap::<Vec<u8>, Vec<u8>>::new();
-            let mut snaps: Vec<(Tree, BTreeMap<Vec<u8>, Vec<u8>>)> = Vec::new();
+            let mut snaps: Vec<(Tree, Map)> = Vec::new();
             for step in 0..3000 {
                 match rng.below(20) {
                     0..=10 => {
