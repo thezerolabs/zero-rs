@@ -2675,6 +2675,9 @@ mod tests {
                 .iter()
                 .all(|r| r.dialled && r.peer == Some(1))
         );
+        // A dial is counted as failed a moment after its refusal is
+        // recorded, by the thread that dialled.
+        wait_for(|| links.stats().failed >= 2);
         let stats = links.stats();
         assert_eq!((stats.connects, stats.sent), (0, 0), "{stats:?}");
         assert!(stats.failed >= 2, "{stats:?}");
