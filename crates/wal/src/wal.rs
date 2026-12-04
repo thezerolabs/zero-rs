@@ -203,21 +203,22 @@ struct Active {
     format: Format,
     /// The chain hash its header names for the batch before its first.
     prev_chain_hash: u64,
-    /// What its batches are padded to, so that each starts where the
-    /// device can take a write directly; 1 for no padding (D401).
+    /// Its file's write unit, which its batches are padded to, so that no
+    /// append goes into a unit that holds a batch written before (D401,
+    /// D498). 1, which only a simulated disk reports, for no padding.
     align: u64,
 }
 
-/// What to pad the batches of `file` to: the alignment its direct writes
-/// need, if it has one and a batch header can say how much padding that
-/// takes; otherwise 1, for none.
-fn pad_align(file: &dyn File) -> u64 {
-    let align = file.direct_align() as u64;
-    if align > 1 && align.is_power_of_two() && align - 1 <= MAX_PAD {
-        align
-    } else {
-        1
-    }
+// A batch header says up to `MAX_PAD` bytes of padding, which is enough for
+// any unit `checked_write_unit` lets through.
+const _: () = assert!(zr_io::MAX_WRITE_UNIT as u64 - 1 <= MAX_PAD);
+
+/// What to pad the batches of `file` to: its write unit, on every path
+/// (D498). A unit a batch header cannot say the padding of fails, with the
+/// error `zr_io::checked_write_unit` names it by: the log never goes on
+/// without padding.
+fn unit_of(file: &dyn File) -> io::Result<u64> {
+    Ok(zr_io::checked_write_unit(file)? as u64)
 }
 
 /// The zero bytes that take a batch ending at `end` to the next multiple of
@@ -518,20 +519,19 @@ fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
 /// the disk, where the rest of an unfinished batch still is. Only writing
 /// them again makes the sync below cover them (D133).
 ///
-/// No write of this starts inside a sector, in a log that pads its batches.
-/// A drive writes whole sectors, and a write that covers one in part can,
+/// No write of this starts inside a unit, `align`, the file's write unit
+/// (D498). A write may rewrite the whole unit it covers in part, and,
 /// torn by a crash, leave all of it as neither what it was nor what it was
 /// to be. In a segment that holds a header and nothing more, the batch is
-/// the header and `tail` is inside the header's sector: a wipe that started
+/// the header and `tail` is inside the header's unit: a wipe that started
 /// there, torn so, left the header as noise, in a log that had lost
-/// nothing. So where `tail` is not at the start of a sector, the batch and
-/// the first zeros go out as one write, from the start of the sector `from`
+/// nothing. So where `tail` is not at the start of a unit, the batch and
+/// the first zeros go out as one write, from the start of the unit `from`
 /// is in to the next megabyte of the segment or to its end, and the zeros
 /// after them megabyte by megabyte. Everywhere else the batch is one write
 /// and the zeros are others, as they always were (DX11324).
-fn settle_tail(file: &mut dyn File, from: u64, tail: u64, size: u64) -> io::Result<()> {
+fn settle_tail(file: &mut dyn File, from: u64, tail: u64, size: u64, align: u64) -> io::Result<()> {
     const STEP: u64 = 1 << 20;
-    let align = pad_align(&*file);
     // Where the first write starts, and where it ends and the zeros that
     // are writes of their own start.
     let (from, first_end) = if align > 1 && !tail.is_multiple_of(align) {
@@ -1101,11 +1101,12 @@ impl Wal {
         let (active, last, chain, found) = match (valid.last().copied(), end) {
             (Some(info), Some(end)) => {
                 let mut file = end.file;
+                // Asked before anything is written to it.
+                let align = unit_of(&*file)?;
                 if !end.trusted {
                     wrote = true;
-                    settle_tail(&mut *file, end.last_start, end.offset, info.size)?;
+                    settle_tail(&mut *file, end.last_start, end.offset, info.size, align)?;
                 }
-                let align = pad_align(&*file);
                 // Nothing but a header, left so by a crash in the segment's
                 // first write. In a log that pads its batches, the header
                 // goes out again with the first batch, the same bytes in
@@ -1134,6 +1135,8 @@ impl Wal {
                         dir.open(&segment_name(1))?
                     }
                 };
+                // Asked before the header is written.
+                let align = unit_of(&*file)?;
                 // The log's first segment gets its header now, on its own,
                 // and with it the log gets its secret: no write that holds
                 // a record goes out before the secret is durable. Were the
@@ -1164,7 +1167,6 @@ impl Wal {
                     format: Format::WRITTEN,
                     prev_chain_hash: 0,
                 });
-                let align = pad_align(&*file);
                 let active = Active {
                     file,
                     seq: 1,
@@ -1324,6 +1326,7 @@ impl Wal {
         };
         let seq = self.active.seq + 1;
         let mut file = self.shared.dir.open(&segment_name(seq))?;
+        let align = unit_of(&*file)?;
         if !self.keyed {
             // The log's first keyed segment: every segment before it is of
             // an earlier format, so none holds the secret. Its header goes
@@ -1345,7 +1348,6 @@ impl Wal {
             format: Format::WRITTEN,
             prev_chain_hash: self.chain,
         });
-        let align = pad_align(&*file);
         self.active = Active {
             file,
             seq,
@@ -1418,9 +1420,9 @@ impl Wal {
         let room = SEG_HEADER + frame as usize + self.active.align as usize;
         let from = lead(&mut buf, self.active.file.direct_mem_align(), room);
         // A segment of an earlier format takes no more batches (D294,
-        // DX11316). Nor does one whose batches end off the alignment the
-        // log pads to, as one written before the log padded them: the next
-        // batch would go into the sector the last one ends in (D402).
+        // DX11316). Nor does one whose batches end off the unit the log
+        // pads to, as one written before the log padded them to it: the
+        // next batch would go into the unit the last one ends in (D402).
         let seal = Seal::new(Format::WRITTEN, self.secret);
         if self.active.format != Format::WRITTEN
             || self.active.offset + frame > self.active.size
@@ -1439,8 +1441,8 @@ impl Wal {
             }
             .encode(&mut buf);
             // Padded as this segment's batches are: the next one is in the
-            // same directory. Were its alignment to differ, the append after
-            // this one would open the segment after it.
+            // same directory. Were its unit to differ, the append after this
+            // one would open the segment after it.
             let end = SEG_HEADER as u64 + frame;
             let pad = padding(end, self.active.align, self.cfg.segment_size);
             let chain = encode_frame(

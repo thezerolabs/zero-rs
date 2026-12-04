@@ -11,10 +11,13 @@ use zero_rs_wal::{Wal, WalConfig};
 
 const SEGMENT: u64 = 4096;
 
+/// A disk whose files take direct writes aligned to `align` and report it
+/// as their write unit too, which is what the log pads to: 1 for none.
 fn sim(seed: u64, align: usize) -> (SimDisk, SimClock) {
     let clock = SimClock::new(0);
     let disk = SimDisk::new(seed, clock.clone());
     disk.set_direct_align(align);
+    disk.set_write_unit(align);
     (disk, clock)
 }
 
