@@ -118,8 +118,10 @@ pub struct ClusterConfig {
     pub store: LogStore,
     /// The versions of the peer protocol each replica speaks when the group
     /// is made, by replica number; each must be within
-    /// [`Versions::known`]. [`ClusterWorld::set_versions`] changes a
-    /// replica's at its next start.
+    /// [`Versions::KNOWN`], or reach the version of the tests of upgrades
+    /// past it once a test has asked for that.
+    /// [`ClusterWorld::set_versions`] changes a replica's at its next
+    /// start.
     ///
     /// Each replica keeps a link to each peer, as a node's links do. A link
     /// writes at the replica's highest version from its start. Its first
@@ -1816,7 +1818,9 @@ impl ClusterWorld {
     ///
     /// # Panics
     ///
-    /// If `versions` is not within [`Versions::known`].
+    /// If `versions` is not within the versions this process knows:
+    /// [`Versions::KNOWN`], and the version of the tests of upgrades once a
+    /// test has asked for it.
     pub fn set_versions(&mut self, i: usize, versions: Versions) {
         assert!(
             versions.within(Versions::known()),
