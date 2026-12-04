@@ -1131,26 +1131,70 @@ mod tests {
     }
 
     #[test]
-    fn a_start_takes_out_an_empty_file_of_a_batch_wherever_it_lies() {
+    fn an_empty_file_in_the_middle_of_the_log_is_a_batch_without_a_header_and_only_the_last_is_taken_out()
+     {
         let disk = formatted(41);
         let (mut store, _, _) = boot(&disk);
         append(&mut store, 5, b"kept");
         drop(store);
-        // What a removal that emptied 3 and 5 leaves where a crash brought
-        // their names back.
+        // Files of batches 3 and 5 found empty, as an append that failed at
+        // the sync of its file leaves one once a crash shows that sync's
+        // writes lost: the last, or one in the middle where the starts in
+        // between kept the machine's cache, found the batch whole there and
+        // appends followed. The last goes. The one in the middle holds the
+        // place of a batch that the batches after it follow on: taken out,
+        // it would leave a gap the replica cuts its log at, where it can
+        // fetch the batch instead.
         for first in [3, 5] {
             let mut file = disk.dir(LOG).open(&batch_file(first)).unwrap();
             file.set_len(0).unwrap();
             file.sync().unwrap();
         }
         let (store, found, stats) = boot(&disk);
-        assert_eq!(firsts(&found), [1, 2, 4]);
+        assert_eq!(firsts(&found), [1, 2, 3, 4]);
+        let third = &found.batches[2];
+        assert!(!third.intact && third.header.is_none(), "{third:?}");
+        assert_eq!((stats.dropped, stats.faulty), (1, 1));
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert_eq!(
+            firsts(&found),
+            [1, 2, 3, 4],
+            "the start took out the last for good"
+        );
+    }
+
+    /// The record a removal writes over that of the batch at `first`
+    /// before it takes the name: `ZRRM`, the position, then zeros.
+    fn removal_mark(first: u64) -> [u8; SECTOR] {
+        let mut sector = [0u8; SECTOR];
+        sector[..4].copy_from_slice(b"ZRRM");
+        sector[4..12].copy_from_slice(&first.to_le_bytes());
+        sector
+    }
+
+    #[test]
+    fn a_start_takes_out_a_file_a_removal_marked_wherever_it_lies() {
+        let disk = formatted(42);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 5, b"kept");
+        drop(store);
+        // What a removal leaves where a crash brought the names of 2 and 4
+        // back: the mark, synced, before the batch.
+        for first in [2, 4] {
+            let mut file = disk.dir(LOG).open(&batch_file(first)).unwrap();
+            file.write_at(0, &removal_mark(first)).unwrap();
+            file.sync().unwrap();
+        }
+        let (store, found, stats) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 3, 5]);
         assert!(found.batches.iter().all(|b| b.intact));
         assert_eq!(stats.dropped, 2);
         drop(store);
         disk.crash();
         let (_, found, _) = boot(&disk);
-        assert_eq!(firsts(&found), [1, 2, 4], "the names are gone for good");
+        assert_eq!(firsts(&found), [1, 3, 5], "the names are gone for good");
     }
 
     #[test]

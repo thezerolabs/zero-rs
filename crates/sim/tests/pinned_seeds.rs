@@ -125,3 +125,17 @@ fn a_committed_batch_one_replica_can_no_longer_read_is_still_in_the_log_after_tw
 fn a_replica_that_releases_its_log_while_it_catches_up_counts_no_anomaly() {
     a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(33_056_392);
 }
+
+/// The run that found a replica distrusting its own log after crashes its
+/// disk took without fault. An append fails at the sync of its file and
+/// the store stops; what that sync covered is left in a state only a crash
+/// shows. The machine keeps its cache, so the starts after it find the
+/// batch whole, and the replica appends after it. A crash of the machine
+/// then shows the batch lost, its file empty at the front of the log, its
+/// name made durable by a sync of the directory since. The start must keep
+/// the place of that batch: taken out, it leaves a gap the replica cuts its
+/// whole log at, as if its disk had lost writes it reported durable.
+#[test]
+fn a_replica_whose_start_finds_an_empty_batch_file_in_the_middle_of_its_log_still_trusts_it() {
+    a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(33_081_849);
+}
