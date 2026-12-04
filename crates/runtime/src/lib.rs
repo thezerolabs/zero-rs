@@ -92,12 +92,9 @@
 //!     "10.0.0.3:7071".parse()?,
 //! ];
 //! let me = 0; // 1 and 2 on the other machines.
-//! // The hello each connection opens with says the group's identity.
-//! let cfg = LinkConfig {
-//!     cluster_id: 7,
-//!     ..LinkConfig::default()
-//! };
-//! let links = TcpLinks::bind(me, peers, cfg)?;
+//! // The hello each connection opens with says the group's identity, which
+//! // the runtime gives the links as it starts.
+//! let links = TcpLinks::bind(me, peers, LinkConfig::default())?;
 //! // The group's routing seed: drawn once for the group, with
 //! // `draw_routing_seed()`, and kept with every node's configuration.
 //! let seed = seed_from_configuration();
@@ -114,13 +111,14 @@
 //! ```
 //!
 //! Every node must have the same number of partitions, the same group
-//! identity, 7 here, in its links as in its group, and the same routing
-//! seed: a node whose storage keeps another seed is refused at start. A
-//! node restarted later is started the same way but without `new_group`,
-//! and catches up from the others. A node whose disk was lost is too: it
-//! learns the group's state from the others, and must never start a group
-//! afresh (D354). A group of one, for trying things out, is started with a
-//! list of one address and `GroupConfig::new(7, 0, 1, seed)`.
+//! identity, 7 here (links whose settings name another are refused at
+//! start), and the same routing seed: a node whose storage keeps another
+//! seed is refused at start. A node restarted later is started the same way
+//! but without `new_group`, and catches up from the others. A node whose
+//! disk was lost is too: it learns the group's state from the others, and
+//! must never start a group afresh (D354). A group of one, for trying
+//! things out, is started with a list of one address and
+//! `GroupConfig::new(7, 0, 1, seed)`.
 //!
 //! A group across hosts runs over `zero-rs-server`'s `TlsLinks`: the same
 //! links, each connection over TLS that proves both ends (D392). Every

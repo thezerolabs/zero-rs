@@ -2071,6 +2071,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
                 .to_string(),
         ));
     }
+    // The links say the group's cluster in their hello, unless they name
+    // another, and then the node does not start.
+    links
+        .cluster(group.cluster_id)
+        .map_err(|named| RuntimeError::Cluster {
+            group: group.cluster_id,
+            links: named,
+        })?;
     // A replica's log is released behind the snapshot before its standby's
     // newest. At one record a batch, a log that cannot hold two stretches of
     // `snapshot_every` records fills before there is a second snapshot, and

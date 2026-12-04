@@ -42,6 +42,16 @@ pub enum RuntimeError {
         /// The first position the log still holds.
         first: Lsn,
     },
+    /// The links name another cluster than the group's: their settings give
+    /// a cluster other than 0 that is not the group's
+    /// [`GroupConfig::cluster_id`](crate::GroupConfig::cluster_id), so their
+    /// hello would say a cluster the group is not of.
+    Cluster {
+        /// The group's cluster.
+        group: u64,
+        /// The cluster the links name.
+        links: u64,
+    },
     /// A thread could not be started.
     Thread(std::io::Error),
     /// A partition's thread could not be pinned to the processor the
@@ -175,6 +185,10 @@ impl fmt::Display for RuntimeError {
                 f,
                 "the {kind} {name} of partition {partition} is at position {at}, but its log \
                  now starts at position {first}, so it can never catch up"
+            ),
+            RuntimeError::Cluster { group, links } => write!(
+                f,
+                "the links name cluster {links}, but the group is of cluster {group}"
             ),
             RuntimeError::Thread(e) => write!(f, "a thread could not be started: {e}"),
             RuntimeError::Pin {
