@@ -204,16 +204,18 @@ impl Group {
 /// from the others.
 fn message(from: u16, view: u64) -> Bytes {
     let mut out = Vec::new();
-    zr_cluster::Message::new(7, 0, from, view, zr_cluster::Body::StartViewChange).encode(&mut out);
+    zr_cluster::Message::new(7, 0, from, view, zr_cluster::Body::StartViewChange)
+        .encode_at(AT, &mut out)
+        .unwrap();
     Bytes::from(out)
 }
 
 fn sender(message: &Bytes) -> u16 {
-    zr_cluster::Message::decode(message).unwrap().from
+    zr_cluster::Message::decode_at(AT, message).unwrap().from
 }
 
 fn view(message: &Bytes) -> u64 {
-    zr_cluster::Message::decode(message).unwrap().view
+    zr_cluster::Message::decode_at(AT, message).unwrap().view
 }
 
 /// Messages as the links put them on the wire: each after its length.

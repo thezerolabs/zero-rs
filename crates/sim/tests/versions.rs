@@ -1,12 +1,14 @@
 //! Groups whose replicas speak different versions of the peer protocol, as
 //! while a group is upgraded one replica at a time.
 //!
-//! The released builds speak one version. These tests run in a build with
-//! the `upgrade-rehearsal` feature, which knows a second one, made up for
-//! them, in which a replica's acknowledgement of a prepared batch is longer
-//! than in the first: a pair that spoke the wrong version could not read
-//! each other's acknowledgements, and the world counts such a message as an
-//! anomaly.
+//! The newest release speaks one version. These tests run in a process
+//! that also knows the one after it, made up for them and known only once
+//! a test asks for it as it runs ([`Versions::rehearse`]), in which a
+//! replica's acknowledgement of a prepared batch is longer than in the
+//! newest: a pair that spoke the wrong version could not read each other's
+//! acknowledgements, and the world counts such a message as an anomaly. A
+//! replica not yet upgraded speaks the newest version a release speaks; an
+//! upgraded one the made-up one too.
 
 use zero_rs_sim::{ClusterConfig, ClusterWorld, NetFaults};
 use zr_cluster::Versions;
@@ -21,13 +23,25 @@ fn versions(lowest: u16, highest: u16) -> Versions {
     Versions::new(lowest, highest).unwrap()
 }
 
+/// The newest version a release speaks, which a replica not yet upgraded
+/// speaks here.
+fn old() -> u16 {
+    Versions::RELEASED.highest()
+}
+
+/// The version after [`old`], made up for these tests, which an upgraded
+/// replica speaks here too. This process knows it from the first call on.
+fn new() -> u16 {
+    Versions::rehearse()
+}
+
 /// A group on a network that loses nothing, every replica speaking the
-/// first version only, settled.
+/// old version only, settled.
 fn started(seed: u64, replicas: u16) -> ClusterWorld {
     let mut cfg = ClusterConfig::new(seed, replicas);
     cfg.net = NetFaults::none();
     cfg.snapshot_every = u64::MAX;
-    cfg.versions = |_| versions(1, 1);
+    cfg.versions = |_| versions(old(), old());
     let mut world = ClusterWorld::new(cfg);
     if let Err(v) = world.settle(SETTLE) {
         panic!(
@@ -80,13 +94,14 @@ fn commit(world: &mut ClusterWorld, count: usize) {
 
 #[test]
 fn a_group_upgraded_one_replica_at_a_time_commits_throughout() {
+    let (old, new) = (old(), new());
     for replicas in [3u16, 5] {
         for seed in 1..=4u64 {
             let mut world = started(seed, replicas);
             commit(&mut world, 5);
-            // First every replica learns the second version and keeps the
-            // first; then every one drops the first.
-            for range in [versions(1, 2), versions(2, 2)] {
+            // First every replica learns the new version and keeps the old
+            // one; then every one drops the old one.
+            for range in [versions(old, new), versions(new, new)] {
                 for i in 0..usize::from(replicas) {
                     // The replica is stopped for its upgrade, and the group
                     // commits without it: the replicas that carry the
@@ -109,15 +124,15 @@ fn a_group_upgraded_one_replica_at_a_time_commits_throughout() {
                 Err(failure) => panic!("{failure}"),
             };
             // No pair was ever without a version in common, and the
-            // upgraded pairs spoke the second.
+            // upgraded pairs spoke the new one.
             assert_eq!(report.versions_refused, 0, "seed {seed}: {report:?}");
             assert!(
-                report.sent_at.get(&2).is_some_and(|&sent| sent > 0),
+                report.sent_at.get(&new).is_some_and(|&sent| sent > 0),
                 "seed {seed}: {:?}",
                 report.sent_at
             );
             assert!(
-                report.sent_at.get(&1).is_some_and(|&sent| sent > 0),
+                report.sent_at.get(&old).is_some_and(|&sent| sent > 0),
                 "seed {seed}: {:?}",
                 report.sent_at
             );
@@ -146,12 +161,13 @@ const ROUND: u64 = 64;
 #[test]
 fn a_replica_started_again_with_versions_no_peer_speaks_is_refused_once_on_each_link_until_an_end_starts_again()
  {
+    let (old, new) = (old(), new());
     for seed in 1..=4u64 {
         let mut world = started(seed, 3);
         commit(&mut world, 5);
         // Replica 2 comes back speaking only a version its peers do not.
         world.kill(2);
-        world.set_versions(2, versions(2, 2));
+        world.set_versions(2, versions(new, new));
         world.restart(2);
         commit(&mut world, 5);
         world.advance(1_000 * MS);
@@ -167,7 +183,7 @@ fn a_replica_started_again_with_versions_no_peer_speaks_is_refused_once_on_each_
         // Taken back to a range its peers share, it is heard again, and
         // nothing more is refused.
         world.kill(2);
-        world.set_versions(2, versions(1, 2));
+        world.set_versions(2, versions(old, new));
         world.restart(2);
         commit(&mut world, 5);
         if let Err(v) = world.settle(SETTLE) {

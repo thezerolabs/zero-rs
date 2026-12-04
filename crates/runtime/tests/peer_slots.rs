@@ -43,7 +43,9 @@ impl Inbound for Collect {
 /// from the others.
 fn message(from: u16, view: u64) -> Bytes {
     let mut out = Vec::new();
-    zr_cluster::Message::new(7, 0, from, view, zr_cluster::Body::StartViewChange).encode(&mut out);
+    zr_cluster::Message::new(7, 0, from, view, zr_cluster::Body::StartViewChange)
+        .encode_at(AT, &mut out)
+        .unwrap();
     Bytes::from(out)
 }
 
