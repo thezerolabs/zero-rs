@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use zero_rs_store::{FileViewStore, ViewConfig};
-use zr_base::Rng;
+use zr_base::{Rng, crc32c};
 use zr_core::{Lsn, ViewBatch, ViewStore};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::stores::IoSteps;
@@ -217,4 +217,132 @@ fn acknowledged_batches_survive_crashes_that_tear_whole_blocks_on_the_default_un
         "{} seeds failed: {failed:#?}",
         failed.len()
     );
+}
+
+/// A record as the journal format lays it out, at `offset` of the journal
+/// of `generation`, with one put at `checkpoint`.
+fn record(generation: u64, offset: u64, checkpoint: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&checkpoint.to_le_bytes());
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    payload.extend_from_slice(key);
+    payload.extend_from_slice(value);
+    let mut record = Vec::new();
+    record.extend_from_slice(b"ZRVR");
+    record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    record.extend_from_slice(&crc32c(&payload).to_le_bytes());
+    let mut covered = Vec::new();
+    covered.extend_from_slice(&generation.to_le_bytes());
+    covered.extend_from_slice(&offset.to_le_bytes());
+    covered.extend_from_slice(&record);
+    record.extend_from_slice(&crc32c(&covered).to_le_bytes());
+    record.extend_from_slice(&payload);
+    record
+}
+
+fn journal_name(generation: u64) -> String {
+    format!("view-{generation:020}.journal")
+}
+
+fn base_name(generation: u64) -> String {
+    format!("view-{generation:020}.base")
+}
+
+fn names(disk: &SimDisk) -> Vec<String> {
+    let mut names = disk.dir(DIR).list().unwrap();
+    names.sort();
+    names
+}
+
+/// A journal is laid out on a unit smaller than the one its directory's
+/// files now report, as every journal of version 1 is (0.2.0 wrote its
+/// records back to back), takes no more records: the store moves to the
+/// next generation as it opens, so that its records go into a base file and
+/// the next commit into a journal laid out on the unit.
+#[test]
+fn a_journal_of_version_1_takes_no_more_records() {
+    let disk = disk(3, None);
+    let mut journal = Vec::new();
+    journal.extend_from_slice(b"ZRVJ");
+    journal.extend_from_slice(&1u32.to_le_bytes());
+    journal.extend_from_slice(&0u64.to_le_bytes());
+    let crc = crc32c(&journal);
+    journal.extend_from_slice(&crc.to_le_bytes());
+    let mut model = Model::default();
+    for i in 0..3u64 {
+        let key = format!("key/{i}").into_bytes();
+        let value = vec![b'a' + i as u8; 50 + i as usize];
+        let at = journal.len() as u64;
+        journal.extend(record(0, at, i + 1, &key, &value));
+        let mut batch = ViewBatch::new();
+        batch.put(key, value);
+        model.apply(&batch, i + 1);
+    }
+    {
+        let dir = disk.dir(DIR);
+        let mut file = dir.create(&journal_name(0)).unwrap();
+        file.write_at(0, &journal).unwrap();
+        file.sync().unwrap();
+        dir.sync().unwrap();
+    }
+    let mut store = FileViewStore::open(disk.dir(DIR), ViewConfig::default()).unwrap();
+    assert_eq!(read_back(&store), model);
+    assert_eq!(
+        store.generation(),
+        1,
+        "the store moved to the next generation"
+    );
+    assert_eq!(names(&disk), vec![base_name(1), journal_name(1)]);
+    let (batch, checkpoint) = next_batch(&mut Rng::new(1), &model);
+    store.commit(&batch, Lsn(checkpoint)).unwrap();
+    model.apply(&batch, checkpoint);
+    let journal = disk.read_file(DIR, &journal_name(1)).unwrap();
+    assert_eq!(journal[4..8], 2u32.to_le_bytes());
+    assert_eq!(journal.len(), 2 * 4096);
+    drop(store);
+    let store = FileViewStore::open(disk.dir(DIR), ViewConfig::default()).unwrap();
+    assert_eq!(store.generation(), 1);
+    assert_eq!(read_back(&store), model);
+}
+
+/// The same for a journal laid out on a unit smaller than the directory's
+/// files report now; one laid out on a larger unit keeps it, and takes more
+/// records on it.
+#[test]
+fn a_journal_on_a_smaller_unit_takes_no_more_records_and_one_on_a_larger_unit_keeps_it() {
+    for (made, now, generation) in [(512, 4096, 1), (8192, 4096, 0)] {
+        let disk = disk(4, Some(made));
+        let mut store = FileViewStore::open(disk.dir(DIR), ViewConfig::default()).unwrap();
+        let mut rng = Rng::new(9);
+        let mut model = Model::default();
+        for _ in 0..3 {
+            let (batch, checkpoint) = next_batch(&mut rng, &model);
+            store.commit(&batch, Lsn(checkpoint)).unwrap();
+            model.apply(&batch, checkpoint);
+        }
+        drop(store);
+        disk.set_write_unit(now);
+        let mut store = FileViewStore::open(disk.dir(DIR), ViewConfig::default()).unwrap();
+        assert_eq!(read_back(&store), model, "made on {made}");
+        assert_eq!(store.generation(), generation, "made on {made}");
+        let (batch, checkpoint) = next_batch(&mut rng, &model);
+        store.commit(&batch, Lsn(checkpoint)).unwrap();
+        model.apply(&batch, checkpoint);
+        let len = disk
+            .read_file(DIR, &journal_name(generation))
+            .unwrap()
+            .len();
+        let unit = made.max(now);
+        assert_eq!(
+            len % unit,
+            0,
+            "made on {made}: the journal is {len} bytes long"
+        );
+        drop(store);
+        let store = FileViewStore::open(disk.dir(DIR), ViewConfig::default()).unwrap();
+        assert_eq!(read_back(&store), model, "made on {made}");
+    }
 }
