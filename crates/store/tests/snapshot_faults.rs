@@ -942,3 +942,79 @@ fn a_snapshot_that_failed_its_check_while_no_other_had_read_back_whole_stays_for
     assert!(why.contains("records 11 to 14"), "{why}");
     assert!(why.contains("the newest that does is at 10"), "{why}");
 }
+
+/// The snapshot files in the directory, as listed now.
+fn snapshot_files(disk: &SimDisk) -> Vec<String> {
+    let mut names: Vec<String> = disk
+        .dir(DIR)
+        .list()
+        .expect("list")
+        .into_iter()
+        .filter(|name| name.ends_with(".snap"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Saves a snapshot at `lsn`, lets it decay where it lies, and has the check
+/// before the next save find it damaged.
+fn save_and_fail_its_check(disk: &SimDisk, store: &mut FileSnapshotStore, lsn: u64) {
+    store.save(Lsn(lsn), &pattern(300, lsn)).expect("save");
+    let len = disk.read_file(DIR, &name_of(lsn)).expect("the file").len() as u64;
+    assert!(disk.corrupt(DIR, &name_of(lsn), len / 2, 0x04));
+    assert!(!store.check(Lsn(lsn)).expect("check"));
+}
+
+#[test]
+fn snapshots_that_fail_their_checks_one_after_another_leave_no_more_than_one_file_behind() {
+    // The store keeps one snapshot, and the newest decays each time before
+    // the check that comes before the next save. When it fails, nothing
+    // else counts, so its file stays for a start to name. The next save
+    // reaches the log's start, and the file kept before is no longer
+    // needed: it goes, and the files do not pile up while the store runs.
+    let disk = disk(6);
+    let mut store = FileSnapshotStore::open(disk.dir(DIR), 1).expect("open");
+    for round in 1..=5u64 {
+        save_and_fail_its_check(&disk, &mut store, round * 10);
+        assert_eq!(
+            snapshot_files(&disk),
+            vec![name_of(round * 10)],
+            "after round {round}"
+        );
+        assert_eq!(store.held(), vec![], "after round {round}");
+    }
+}
+
+#[test]
+fn a_snapshot_saved_again_where_a_damaged_file_was_kept_is_not_removed_with_it() {
+    // The damaged file at 10 stays, as nothing else counts. A replica that
+    // starts afresh can save at that same position again: the new snapshot
+    // replaces the damaged file, and the store must not take it for the one
+    // it kept and remove it.
+    let (disk, later) = (disk(7), disk(8));
+    let mut store = FileSnapshotStore::open(disk.dir(DIR), 1).expect("open");
+    save_and_fail_its_check(&disk, &mut store, 10);
+    assert_eq!(snapshot_files(&disk), vec![name_of(10)]);
+    let again = pattern(400, 11);
+    store.save(Lsn(10), &again).expect("save");
+    assert!(store.check(Lsn(10)).expect("check"));
+    store.save(Lsn(20), &pattern(400, 21)).expect("save");
+    assert_eq!(snapshot_files(&disk), vec![name_of(20)]);
+    drop(store);
+    let mut store = FileSnapshotStore::open(disk.dir(DIR), 1).expect("open");
+    assert_eq!(
+        store.latest().expect("latest").map(|(lsn, _)| lsn),
+        Some(Lsn(20))
+    );
+
+    // The same, with the new snapshot the newest when the store is next
+    // opened.
+    let disk = later;
+    let mut store = FileSnapshotStore::open(disk.dir(DIR), 1).expect("open");
+    save_and_fail_its_check(&disk, &mut store, 10);
+    store.save(Lsn(10), &again).expect("save");
+    assert_eq!(snapshot_files(&disk), vec![name_of(10)]);
+    drop(store);
+    let mut store = FileSnapshotStore::open(disk.dir(DIR), 1).expect("open");
+    assert_eq!(store.latest().expect("latest"), Some((Lsn(10), again)));
+}
