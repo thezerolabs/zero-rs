@@ -1821,9 +1821,13 @@ fn one_connection_cannot_hold_more_than_its_share_while_another_still_gets_memor
         server.memory_held() == 0
     });
 
-    // A share can be used to its last byte.
-    let mut third = start(SHARE + 1, SHARE);
-    wait_for("a whole share held", || server.memory_held() == SHARE);
+    // A share can be used to its last byte: a body of a whole share is
+    // held, by the carrier until its last byte and then while its blob is
+    // stored. A body one byte longer could not be held while it is stored.
+    let mut third = start(SHARE, SHARE - 1);
+    wait_for("all of a share but a byte held", || {
+        server.memory_held() == SHARE - 1
+    });
     third.write_all(b"x").unwrap();
     let stored = read_response(&mut BufReader::new(&third));
     assert_eq!(stored.status, 201, "{stored:?}");
