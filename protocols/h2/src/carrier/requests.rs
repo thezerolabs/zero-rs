@@ -295,14 +295,17 @@ impl<H: HttpHandler> H2Carrier<H> {
                     // tunnel. The bytes are kept until it does, and their
                     // room is not given back before then, so the client can
                     // send no more than one window of them. They have to fit
-                    // in the server's budget too. Where they do not, the
-                    // client has had an exchange dropped that the handler
-                    // still works on, by sending ahead of the answer, and
-                    // the reset counts as one of its own does.
+                    // in the server's budget too. Where they do not fit in
+                    // the connection's own share, the client has had an
+                    // exchange dropped that the handler still works on, by
+                    // sending ahead of the answer, and the reset counts as
+                    // one of its own does; where the share has room and the
+                    // server's budget as a whole is full, it does not.
                     stream.held.extend_from_slice(data);
                     let holds = stream.holds();
                     if !stream.charge.hold(gateway.budget(), holds) {
-                        self.reset_for_client(id, error::CANCEL, gateway);
+                        let more = holds.saturating_sub(stream.charge.bytes());
+                        self.reset_for_want_of_room(id, more, gateway);
                         return;
                     }
                     self.credit_stream(id, length - data.len() as u32);
