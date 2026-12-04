@@ -1390,4 +1390,58 @@ mod tests {
         part.publish_resubmits(now, &mut seen);
         assert_eq!(part.snapshot().resubmits, 99);
     }
+
+    /// The bytes of a message from replica `sender` that is not whole.
+    fn from(sender: u16) -> Vec<u8> {
+        let mut message = vec![0u8; SENDER_AT + 2];
+        message[SENDER_AT..].copy_from_slice(&sender.to_le_bytes());
+        message
+    }
+
+    fn kept(drops: &PeerDrops) -> Vec<DroppedMessage> {
+        let last = drops.last.lock().unwrap_or_else(|p| p.into_inner());
+        last.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_drop_like_the_newest_kept_is_counted_and_not_kept_again() {
+        let drops = PeerDrops::default();
+        let unknown = DecodeError::UnknownTag(0xee);
+        let cut = DecodeError::Malformed("message cut short");
+        for _ in 0..20 {
+            drops.dropped(1, &from(2), unknown);
+        }
+        assert_eq!(drops.unknown.load(Ordering::Relaxed), 20);
+        assert_eq!(
+            kept(&drops),
+            [DroppedMessage {
+                from: Some(2),
+                version: 1,
+                error: unknown
+            }]
+        );
+        // Another sender, another reason, then the first again: each
+        // differs from the newest kept.
+        drops.dropped(1, &from(3), unknown);
+        drops.dropped(1, &from(3), cut);
+        drops.dropped(1, &from(3), cut);
+        drops.dropped(1, &from(2), unknown);
+        let senders: Vec<Option<u16>> = kept(&drops).iter().map(|d| d.from).collect();
+        assert_eq!(senders, [Some(2), Some(3), Some(3), Some(2)]);
+        assert_eq!(
+            (
+                drops.unknown.load(Ordering::Relaxed),
+                drops.unreadable.load(Ordering::Relaxed)
+            ),
+            (22, 2)
+        );
+        // The newest sixteen are kept.
+        for n in 0..40u16 {
+            drops.dropped(1, &from(n), unknown);
+        }
+        let last = kept(&drops);
+        assert_eq!(last.len(), LAST_DROPPED);
+        assert_eq!(last.first().and_then(|d| d.from), Some(24));
+        assert_eq!(last.last().and_then(|d| d.from), Some(39));
+    }
 }
