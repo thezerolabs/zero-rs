@@ -1262,7 +1262,32 @@ mod tests {
         Nothing,
         Write,
         Sync,
+        Remove,
         DirSync,
+    }
+
+    #[test]
+    fn a_truncation_or_a_removal_syncs_each_file_once_and_the_directory_once() {
+        let disk = formatted(48);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 8, b"cut");
+        for op in [
+            DiskOp::Truncate { after: 5 },
+            DiskOp::Remove { first: 2, last: 4 },
+        ] {
+            let what = format!("{op:?}");
+            let before = disk.stats_in(LOG);
+            assert_eq!(store.run(op), DiskDone::Done, "{what}");
+            let after = disk.stats_in(LOG);
+            assert_eq!(
+                (
+                    after.syncs - before.syncs,
+                    after.dir_syncs - before.dir_syncs
+                ),
+                (3, 1),
+                "{what}: the syncs of the files, and of the directory"
+            );
+        }
     }
 
     #[test]
@@ -1270,60 +1295,103 @@ mod tests {
      {
         let mut doubted = 0;
         for seed in 0..16 {
-            // Before its first step, after each of its three, and at each
-            // of them by the failure of the write, of the sync of the file
-            // or of the sync of the directory.
-            for step in 0..=3 {
-                for fails in [Fails::Nothing, Fails::Write, Fails::Sync, Fails::DirSync] {
-                    if step == 0 && !matches!(fails, Fails::Nothing) {
+            // Before its first step and after each of its four: the marks of
+            // 5, 4 and 3, each written and synced in a step of its own, then
+            // the removal of the three names and one sync of the directory.
+            // At each step, by the failure of each call it makes; and the
+            // start after it may fail at the sync of its own directory.
+            for step in 0..=4 {
+                for fails in [
+                    Fails::Nothing,
+                    Fails::Write,
+                    Fails::Sync,
+                    Fails::Remove,
+                    Fails::DirSync,
+                ] {
+                    let makes = match fails {
+                        Fails::Nothing => true,
+                        Fails::Write | Fails::Sync => (1..=3).contains(&step),
+                        Fails::Remove | Fails::DirSync => step == 4,
+                    };
+                    if !makes {
                         continue;
                     }
-                    let disk = formatted(900 + seed);
-                    let (mut store, _, _) = boot(&disk);
-                    append(&mut store, 5, b"truncated");
-                    let mut pending = store.begin(DiskOp::Truncate { after: 2 });
-                    for _ in 1..step {
-                        assert_eq!(store.step(&mut pending), None);
-                    }
-                    let failed = if step == 0 {
-                        false
-                    } else {
-                        match fails {
-                            Fails::Nothing => {}
-                            Fails::Write => disk.fail_next_writes_in(LOG, 1),
-                            Fails::Sync => disk.fail_next_syncs_in(LOG, 1),
-                            Fails::DirSync => disk.fail_next_dir_syncs_in(LOG, 1),
+                    for start_fails in [false, true] {
+                        let case = format!(
+                            "seed {seed}, step {step}, {fails:?}, a start that fails first: {start_fails}"
+                        );
+                        let disk = formatted(900 + seed);
+                        let (mut store, _, _) = boot(&disk);
+                        append(&mut store, 5, b"truncated");
+                        let mut pending = store.begin(DiskOp::Truncate { after: 2 });
+                        for _ in 1..step {
+                            assert_eq!(store.step(&mut pending), None, "{case}");
                         }
-                        let done = store.step(&mut pending);
-                        disk.fail_next_writes_in(LOG, 0);
-                        disk.fail_next_syncs_in(LOG, 0);
-                        disk.fail_next_dir_syncs_in(LOG, 0);
-                        done == Some(DiskDone::Failed)
-                    };
-                    drop(store);
-                    doubted += u32::from(in_doubt(&disk));
-                    // A step that failed stops the store, and the process
-                    // starts again on the machine's cache; otherwise the
-                    // machine crashes there.
-                    if failed {
-                        disk.crash_process();
-                    } else {
+                        let failed = step > 0 && !matches!(fails, Fails::Nothing);
+                        if step > 0 {
+                            match fails {
+                                Fails::Nothing => {}
+                                Fails::Write => disk.fail_next_writes_in(LOG, 1),
+                                Fails::Sync => disk.fail_next_syncs_in(LOG, 1),
+                                Fails::Remove => disk.fail_next_removes_in(LOG, 1),
+                                Fails::DirSync => disk.fail_next_dir_syncs_in(LOG, 1),
+                            }
+                            let done = store.step(&mut pending);
+                            disk.fail_next_writes_in(LOG, 0);
+                            disk.fail_next_syncs_in(LOG, 0);
+                            disk.fail_next_removes_in(LOG, 0);
+                            disk.fail_next_dir_syncs_in(LOG, 0);
+                            let expected = if failed {
+                                Some(DiskDone::Failed)
+                            } else if step == 4 {
+                                Some(DiskDone::Done)
+                            } else {
+                                None
+                            };
+                            assert_eq!(done, expected, "{case}");
+                        }
+                        drop(store);
+                        doubted += u32::from(in_doubt(&disk));
+                        // A step that failed stops the store, and the process
+                        // starts again on the machine's cache; otherwise the
+                        // machine crashes there.
+                        if failed {
+                            disk.crash_process();
+                        } else {
+                            disk.crash();
+                        }
+                        if start_fails {
+                            disk.fail_next_dir_syncs_in(LOG, 1);
+                            assert!(
+                                BatchStore::boot(disk.dir(LOG), disk.dir(META)).is_err(),
+                                "{case}: a start whose sync of the directory fails reports nothing"
+                            );
+                            disk.fail_next_dir_syncs_in(LOG, 0);
+                            disk.crash_process();
+                        }
+                        let (store, found, _) = boot(&disk);
+                        let shown = firsts(&found);
+                        assert!(
+                            (2..=5).contains(&shown.len())
+                                && shown.iter().copied().eq(1..=shown.len() as u64),
+                            "{case}: a start found {shown:?}"
+                        );
+                        if !failed {
+                            // A crash after the marks of the highest files
+                            // were synced: those files go, and only they.
+                            assert_eq!(
+                                shown.len() as u64,
+                                5 - step.min(3),
+                                "{case}: a start found {shown:?}"
+                            );
+                        }
+                        assert!(found.batches.iter().all(|b| b.intact), "{case}");
+                        drop(store);
                         disk.crash();
+                        let (_, found, _) = boot(&disk);
+                        assert_eq!(firsts(&found), shown, "{case}: the next start");
+                        assert!(found.batches.iter().all(|b| b.intact), "{case}");
                     }
-                    let (store, found, _) = boot(&disk);
-                    let shown = firsts(&found);
-                    let case = format!("seed {seed}, step {step}, {fails:?}");
-                    assert!(
-                        (2..=5).contains(&shown.len())
-                            && shown.iter().copied().eq(1..=shown.len() as u64),
-                        "{case}: a start found {shown:?}"
-                    );
-                    assert!(found.batches.iter().all(|b| b.intact), "{case}");
-                    drop(store);
-                    disk.crash();
-                    let (_, found, _) = boot(&disk);
-                    assert_eq!(firsts(&found), shown, "{case}: the next start");
-                    assert!(found.batches.iter().all(|b| b.intact), "{case}");
                 }
             }
         }
