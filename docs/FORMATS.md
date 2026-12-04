@@ -173,7 +173,7 @@ or the group code (`crates/cluster`, through the area given to
 | 72..80 | u64 | the chain hash at that position, 0 when none | with 64..72 | replica | |
 | 80..84 | u32 | L, the length of the group area: 0 to 8,192 | by a pair given a group area | wal | refuses the start above 8,192; `open` refuses it above 0 |
 | 84..88 | u32 | `incarnation` | placed; no code writes it yet. By every pair that sets the log view, whoever writes it (a new primary, a backup that takes the view, a replica that recovers): the incarnation of the replica's own log at its head, which goes down when a truncate cut an incarnation entry. A record for the operator and for builds without the code: the replica never reads it back to decide | replica | refuses the start when not 0 |
-| 88..96 | u64 | `incarnation_at`: when the incarnation was decided, in milliseconds since the Unix epoch by the wall clock; 0 = never | placed; no code writes it yet. With `incarnation`, in the same pair: the decision time of the log's incarnation at its head. Never read back to decide | replica | refuses the start when not 0 |
+| 88..96 | u64 | `incarnation_at`: when the incarnation was decided, in milliseconds since the Unix epoch by the wall clock; 0 = never | placed; no code writes it yet. With `incarnation`, in the same pair: the decision time of the log's incarnation at its head. Never read back to decide. It is the decision time of `incarnation` (84..88), written with it as one pair. Carried unchanged while `incarnation` moves on, it would be stale, and fields written as one pair belong in one area class | replica | refuses the start when not 0 |
 | 96..2048 | 1,952 | the rest of the area that must be understood: zero, no field yet | never yet | | refuses the start when a byte is set |
 | 2048..2192 | 144 | the give-up record (below) | placed; no code writes it yet. By the pair of a view change in which the replica gives up its view for a reason the store gives | replica, for the store | carries it unchanged |
 | 2192..4092 | 1,900 | the rest of the carried area: zero, no field yet | never yet | | carries it unchanged |
@@ -194,9 +194,12 @@ says version 4, its CRC matches and its generation is of its file's
 parity. An open reads both files, takes the whole copy of the highest
 generation, syncs the directory, so that a name a write made is not
 forgotten at a crash, and writes the copy to both files before it returns.
-When no copy is
-whole and `superblock` is there, the open fails and writes nothing; the
-replica then recovers from its peers.
+At generation 0, and when the next generation would pass the last, the
+open writes nothing: a superblock made again stays at generation 0. With
+`superblock` missing and no whole copy in the twin, the open makes a new
+superblock at generation 0. When no copy is whole and `superblock` is
+there, the open fails and writes nothing; the replica then recovers from
+its peers.
 
 **Later fields.** A later field takes the next free offset of one of the
 two areas, aligned to 8 bytes, and keeps it. Its value 0 means what a build
