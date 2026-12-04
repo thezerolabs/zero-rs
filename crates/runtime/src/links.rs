@@ -126,11 +126,10 @@ pub trait PeerLinks: Send + Sync + 'static {
     /// [`start`](Self::start): the cluster their hello says. Returns, as
     /// the error, the cluster the links' own settings name instead, if they
     /// name another; the runtime then does not start. Links that say no
-    /// hello, as in tests, need no cluster, as this default says.
-    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
-        let _ = cluster_id;
-        Ok(())
-    }
+    /// hello, as in tests, need no cluster and return `Ok`. It has no
+    /// default, so that links that wrap others cannot forget to hand it
+    /// on, and say no cluster in their hello.
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64>;
 
     /// Queues one message for replica `to`, encoded at `version` of the
     /// peer protocol, the version [`versions`](Self::versions) gave for

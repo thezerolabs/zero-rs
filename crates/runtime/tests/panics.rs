@@ -274,6 +274,10 @@ impl PeerLinks for NoPeers {
         Ok(())
     }
 
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+        Ok(())
+    }
+
     fn send(&self, _to: u16, _version: u16, _message: Bytes) -> bool {
         false
     }
@@ -357,6 +361,10 @@ struct NetLinks {
 impl PeerLinks for NetLinks {
     fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
         self.net.nodes.lock().unwrap()[usize::from(self.me)] = Some(inbound);
+        Ok(())
+    }
+
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
         Ok(())
     }
 
