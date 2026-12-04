@@ -1,0 +1,646 @@
+//! A run: one file written once from sorted entries, and read by point lookups and cursors.
+//!
+//! **Building.** [`RunBuilder`] takes a run's entries in key order and its range deletions in
+//! key order, and lays out its content as the format says: data blocks (a large entry's
+//! included) from place 0, the blocks of range deletions, the filter parts, the index blocks
+//! and the footer's blocks; then the parity blocks over all of them, and the trailer that lists
+//! the footer's blocks and the parity blocks with their checksums. What it gives back is the
+//! file's image, whole, its footer, and the filter parts and index blocks as the cache takes
+//! them at the file's install.
+//!
+//! **Filter parts.** Each table's keys are cut into parts of at most [`PART_BLOCKS`] data
+//! blocks, at the table's bits in a file of the last level and six more above it, a part ending
+//! at a block's end when the next block could pass its capacity. A table declared with no bits
+//! has no parts.
+//!
+//! **Reading.** [`Run::open`] reads a file's footer from its length alone and its range
+//! deletions. [`Run::get`] looks a key up through its filter part, its index block and one data
+//! block, each from the cache when it holds it; [`Run::cursor`] reads entries in key order. Both
+//! read blocks through [`Blocks`], which the file system's reader joins; each block read is
+//! checked by its frame and by the checksum its index or footer names.
+
+use std::sync::Arc;
+
+use crate::block::{
+    self, BlockKind, DataBlock, DataBlockBuilder, Entry, Op, RangeBlock, RangeBlockBuilder,
+};
+use crate::cache::{BlockCache, Class};
+use crate::filter::{self, FilterPart};
+use crate::footer::{Counts, Footer, TableRange};
+use crate::format::{FileId, FormatError, KEY_MAX, Parity, Settings, table_of};
+use crate::index::{BlockEntry, DirEntry, IndexBlock, IndexBlockBuilder, PartEntry};
+use crate::parity::{self, Layout};
+
+/// The most data blocks one filter part covers.
+pub const PART_BLOCKS: u32 = 64;
+
+/// What a run is written as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSpec {
+    /// Its id.
+    pub id: FileId,
+    /// The level it is written for.
+    pub level: u8,
+    /// Whether that level is the last: its filters are at the tables' bits, else six more.
+    pub last_level: bool,
+    /// Whether it is the last file its job writes.
+    pub last: bool,
+    /// The first log position its entries came from.
+    pub first_position: u64,
+    /// The last log position its entries came from.
+    pub last_position: u64,
+    /// The runs it is merged from, ascending; none for a flush.
+    pub inputs: Vec<FileId>,
+}
+
+/// A table's filter part being filled.
+struct OpenPart {
+    table: u16,
+    bits: u8,
+    first_block: u32,
+    last_block: u32,
+    hashes: Vec<u64>,
+    first_key: Vec<u8>,
+    last_key: Vec<u8>,
+}
+
+/// A data block's entry in the index, held until the index is written.
+struct Indexed {
+    slot: u32,
+    crc: u32,
+    kind: BlockKind,
+    last_key: Vec<u8>,
+}
+
+/// Builds a run's file from its entries and its range deletions, each in key order.
+pub struct RunBuilder<'s> {
+    spec: RunSpec,
+    settings: &'s Settings,
+    bs: usize,
+    /// The content's blocks so far; while `open`, the last is the data block being filled.
+    image: Vec<u8>,
+    data: DataBlockBuilder,
+    open: bool,
+    open_last: Vec<u8>,
+    index: Vec<Indexed>,
+    part: Option<OpenPart>,
+    parts: Vec<OpenPart>,
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    last_key: Option<Vec<u8>>,
+    counts: Counts,
+    /// Each table's point entries, first and last key, in table order.
+    tables: Vec<(u16, u64, Vec<u8>, Vec<u8>)>,
+    /// The most entries a data block can hold: the least entry is 9 bytes with its offset.
+    most_a_block: usize,
+}
+
+/// A run built: its file's image, whole, its footer, and what the cache takes at its install.
+#[derive(Debug)]
+pub struct BuiltRun {
+    /// The file's bytes: content, parity and trailer.
+    pub image: Vec<u8>,
+    /// Its footer.
+    pub footer: Footer,
+    /// Its places.
+    pub layout: Layout,
+    /// Its filter parts and index blocks, by place, as its writer built them.
+    pub pinned: Vec<(u32, Arc<[u8]>)>,
+}
+
+fn refused(what: &'static str, why: &'static str) -> FormatError {
+    FormatError::Refused { what, why }
+}
+
+impl<'s> RunBuilder<'s> {
+    /// A builder of the run `spec` under the store's `settings`.
+    pub fn new(spec: RunSpec, settings: &'s Settings) -> RunBuilder<'s> {
+        todo!()
+    }
+
+    fn slots(&self) -> u32 {
+        (self.image.len() / self.bs) as u32
+    }
+
+    /// The table of `key`, which the settings must declare.
+    fn table(&self, key: &[u8]) -> Result<u16, FormatError> {
+        let t = table_of(key).ok_or_else(|| refused("a key", "it is shorter than a table's id"))?;
+        self.settings
+            .table(t)
+            .map(|_| t)
+            .ok_or_else(|| refused("a key", "its table is not one the settings declare"))
+    }
+
+    /// Adds a point entry; keys strictly ascending. A deletion has no value.
+    pub fn add(&mut self, op: Op, key: &[u8], value: &[u8]) -> Result<(), FormatError> {
+        todo!()
+    }
+
+    /// Adds the range deletion `[start, end)`, after every range added before and not touching
+    /// the last; `end` is in `start`'s table or is the next table's two bytes alone.
+    pub fn add_range(&mut self, start: &[u8], end: &[u8]) -> Result<(), FormatError> {
+        todo!()
+    }
+
+    fn open_block(&mut self) {
+        self.image.resize(self.image.len() + self.bs, 0);
+        self.open = true;
+    }
+
+    /// Finishes the open data block, if one is open.
+    fn finish_block(&mut self) {
+        if !self.open {
+            return;
+        }
+        let slot = self.slots() - 1;
+        let at = self.image.len() - self.bs;
+        let crc = self.data.finish(&mut self.image[at..], self.spec.id, slot);
+        self.index.push(Indexed {
+            slot,
+            crc,
+            kind: BlockKind::Data,
+            last_key: std::mem::take(&mut self.open_last),
+        });
+        self.open = false;
+        self.after_block();
+    }
+
+    /// At a block's end: the open part ends if one more block could pass its capacity or its
+    /// blocks.
+    fn after_block(&mut self) {
+        let Some(p) = &self.part else { return };
+        let capacity = filter::part_capacity(self.bs, p.bits);
+        let blocks = p.last_block - p.first_block + 1;
+        if blocks >= PART_BLOCKS || p.hashes.len() + self.most_a_block > capacity {
+            self.close_part();
+        }
+    }
+
+    fn close_part(&mut self) {
+        if let Some(p) = self.part.take() {
+            self.parts.push(p);
+        }
+    }
+
+    /// Counts `key` of `table` in its filter part, the key's blocks being `first..=last`.
+    fn note_key(&mut self, table: u16, key: &[u8], first: u32, last: u32) {
+        let bits = self
+            .settings
+            .table(table)
+            .map_or(0, |t| filter::bits_for_level(t.bits, self.spec.last_level));
+        if bits == 0 {
+            return;
+        }
+        let capacity = filter::part_capacity(self.bs, bits);
+        if self
+            .part
+            .as_ref()
+            .is_some_and(|p| p.hashes.len() >= capacity)
+        {
+            // Only a large entry's key can find its part full: blocks of the most small
+            // entries are counted before they are begun.
+            self.close_part();
+        }
+        let hash = filter::key_hash(key);
+        match &mut self.part {
+            Some(p) => {
+                if first > p.last_block && p.last_block + 1 != first {
+                    // A part's blocks are consecutive; nothing writes a gap, but a part never
+                    // spans one.
+                    self.close_part();
+                    return self.note_key(table, key, first, last);
+                }
+                p.hashes.push(hash);
+                p.last_block = last;
+                p.last_key.clear();
+                p.last_key.extend_from_slice(key);
+            }
+            None => {
+                self.part = Some(OpenPart {
+                    table,
+                    bits,
+                    first_block: first,
+                    last_block: last,
+                    hashes: vec![hash],
+                    first_key: key.to_vec(),
+                    last_key: key.to_vec(),
+                })
+            }
+        }
+    }
+
+    /// Writes the ranges, the filter parts, the index and the footer, then the parity.
+    pub fn finish(mut self) -> Result<BuiltRun, FormatError> {
+        todo!()
+    }
+}
+
+/// Where a run's blocks are read from: a file, or an image in memory.
+pub trait Blocks {
+    /// Reads the blocks from place `slot` into `out`, a whole number of blocks.
+    fn read(&self, slot: u32, out: &mut [u8]) -> Result<(), RunError>;
+}
+
+/// A file's image in memory, read by blocks of `block_size`.
+#[derive(Clone, Copy, Debug)]
+pub struct Image<'a> {
+    /// The file's bytes.
+    pub bytes: &'a [u8],
+    /// Its block size.
+    pub block_size: usize,
+}
+
+impl Blocks for Image<'_> {
+    fn read(&self, slot: u32, out: &mut [u8]) -> Result<(), RunError> {
+        let at = slot as usize * self.block_size;
+        let src = self
+            .bytes
+            .get(at..at + out.len())
+            .ok_or_else(|| RunError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)))?;
+        out.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+/// Why reading or writing a run failed.
+#[derive(Debug)]
+pub enum RunError {
+    /// A block, or the footer, breaks the format.
+    Format(FormatError),
+    /// The device or the file system failed.
+    Io(std::io::Error),
+}
+
+impl From<FormatError> for RunError {
+    fn from(e: FormatError) -> RunError {
+        RunError::Format(e)
+    }
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::Format(e) => write!(f, "{e}"),
+            RunError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
+
+/// What a point lookup in one run found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// An entry under the key.
+    Entry {
+        /// What it does.
+        op: Op,
+        /// Its value.
+        value: Vec<u8>,
+    },
+    /// No entry, and a range deletion of this run covers the key: older runs are not asked.
+    Deleted,
+    /// Nothing in this run.
+    Absent,
+}
+
+/// A run opened for reading: its footer and its range deletions.
+#[derive(Debug)]
+pub struct Run {
+    footer: Footer,
+    layout: Layout,
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Run {
+    /// Opens run `id`, a file of `len` bytes with blocks of `block_size` and `parity`: reads
+    /// its last content block, then its footer, then its range deletions.
+    pub fn open(
+        blocks: &(impl Blocks + ?Sized),
+        id: FileId,
+        len: u64,
+        block_size: usize,
+        parity: Parity,
+    ) -> Result<Run, RunError> {
+        let layout = Layout::for_file(len, block_size, parity)?;
+        let bs = block_size;
+        let last = layout.content() - 1;
+        let mut buf = vec![0u8; bs];
+        blocks.read(last, &mut buf)?;
+        let f = Footer::blocks_named(&buf, id, last)?;
+        let first = last + 1 - f;
+        let mut fb = vec![0u8; f as usize * bs];
+        blocks.read(first, &mut fb)?;
+        let footer = Footer::read_blocks(&fb, bs, id, first)?;
+        if footer.parity != parity {
+            return Err(FormatError::Damaged {
+                what: "a footer",
+                why: "its parity is not its file's",
+            }
+            .into());
+        }
+        let mut ranges = Vec::with_capacity(footer.counts.ranges as usize);
+        for (r, &crc) in footer.range_crcs.iter().enumerate() {
+            let slot = footer.data_blocks + r as u32;
+            blocks.read(slot, &mut buf)?;
+            check_crc(&buf, crc, "a block of ranges")?;
+            let rb = RangeBlock::parse(&buf, id, slot)?;
+            ranges.extend(rb.iter().map(|(s, e)| (s.to_vec(), e.to_vec())));
+        }
+        Ok(Run {
+            footer,
+            layout,
+            ranges,
+        })
+    }
+
+    /// Its footer.
+    pub fn footer(&self) -> &Footer {
+        todo!()
+    }
+
+    /// Its places.
+    pub fn layout(&self) -> &Layout {
+        todo!()
+    }
+
+    /// Its range deletions, in key order.
+    pub fn ranges(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        todo!()
+    }
+
+    fn id(&self) -> FileId {
+        self.footer.id
+    }
+
+    fn bs(&self) -> usize {
+        self.footer.block_size as usize
+    }
+
+    /// The block at `slot` as `class`, from `cache` when it holds it, else read, checked
+    /// against `crc`, and entered.
+    fn block(
+        &self,
+        blocks: &(impl Blocks + ?Sized),
+        cache: Option<&BlockCache>,
+        class: Class,
+        slot: u32,
+        crc: u32,
+        what: &'static str,
+    ) -> Result<Arc<[u8]>, RunError> {
+        if let Some(b) = cache.and_then(|c| c.get(class, self.id(), slot)) {
+            return Ok(b);
+        }
+        let mut buf = vec![0u8; self.bs()];
+        blocks.read(slot, &mut buf)?;
+        check_crc(&buf, crc, what)?;
+        block::check(&buf, self.id(), slot)?;
+        let b: Arc<[u8]> = Arc::from(buf);
+        if let Some(c) = cache {
+            c.insert(class, self.id(), slot, b.clone());
+        }
+        Ok(b)
+    }
+
+    /// Whether a range deletion of this run covers `key`.
+    pub fn deletes(&self, key: &[u8]) -> bool {
+        todo!()
+    }
+
+    /// Looks `key` up: its filter part, then its index block and one data block (a large
+    /// entry's blocks all), each from `cache` when it holds it.
+    pub fn get(
+        &self,
+        blocks: &(impl Blocks + ?Sized),
+        cache: Option<&BlockCache>,
+        key: &[u8],
+    ) -> Result<Found, RunError> {
+        let none = || {
+            if self.deletes(key) {
+                Found::Deleted
+            } else {
+                Found::Absent
+            }
+        };
+        let Some(table) = table_of(key) else {
+            return Ok(Found::Absent);
+        };
+        let Ok(t) = self.footer.tables.binary_search_by_key(&table, |t| t.table) else {
+            return Ok(Found::Absent);
+        };
+        let range = &self.footer.tables[t];
+        if key < range.first_key.as_slice() || key > range.last_key.as_slice() {
+            return Ok(Found::Absent);
+        }
+        if range.entries == 0 {
+            return Ok(none());
+        }
+        // The table's filter part whose keys span `key`; between two parts, none holds it.
+        let parts = &self.footer.parts;
+        let from = parts.partition_point(|p| p.table < table);
+        let to = parts.partition_point(|p| p.table <= table);
+        if from < to {
+            let i = from + parts[from..to].partition_point(|p| p.last_key.as_slice() < key);
+            if i == to || key < parts[i].first_key.as_slice() {
+                return Ok(none());
+            }
+            let p = &parts[i];
+            let b = self.block(blocks, cache, Class::Part, p.slot, p.crc, "a filter part")?;
+            if !FilterPart::body(&b)?.may_contain(filter::key_hash(key)) {
+                return Ok(none());
+            }
+        }
+        // The index block, then the data block.
+        let dir = &self.footer.index;
+        let d = dir.partition_point(|e| e.last_key.as_slice() < key);
+        let Some(e) = dir.get(d) else {
+            return Ok(none());
+        };
+        let ib = self.block(blocks, cache, Class::Part, e.slot, e.crc, "an index block")?;
+        let index = IndexBlock::parse(&ib, self.id(), e.slot)?;
+        let Some(entry) = index.find(key) else {
+            return Ok(none());
+        };
+        match entry.kind {
+            BlockKind::Data => {
+                let db = self.block(
+                    blocks,
+                    cache,
+                    Class::Data,
+                    entry.slot,
+                    entry.crc,
+                    "a data block",
+                )?;
+                let data = DataBlock::parse(&db, self.id(), entry.slot)?;
+                Ok(match data.get(key) {
+                    Some(e) => Found::Entry {
+                        op: e.op,
+                        value: e.value.to_vec(),
+                    },
+                    None => none(),
+                })
+            }
+            _ if entry.last_key != key => Ok(none()),
+            _ => {
+                let large = self.read_large(blocks, entry.slot)?;
+                Ok(Found::Entry {
+                    op: large.op,
+                    value: large.value,
+                })
+            }
+        }
+    }
+
+    /// Reads the large entry whose first block is at `slot`, past the cache.
+    fn read_large(
+        &self,
+        blocks: &(impl Blocks + ?Sized),
+        slot: u32,
+    ) -> Result<block::LargeEntry, RunError> {
+        let bs = self.bs();
+        let mut first = vec![0u8; bs];
+        blocks.read(slot, &mut first)?;
+        block::check(&first, self.id(), slot)?;
+        let key = block::large_key(&first)?;
+        let vlen = block::get32(&first, block::HEADER + 3) as usize;
+        let n = block::large_blocks(bs, key.len(), vlen);
+        if slot as usize + n > self.footer.data_blocks as usize {
+            return Err(FormatError::Damaged {
+                what: "a large entry",
+                why: "its blocks run past the file's data",
+            }
+            .into());
+        }
+        let mut all = vec![0u8; n * bs];
+        all[..bs].copy_from_slice(&first);
+        if n > 1 {
+            blocks.read(slot + 1, &mut all[bs..])?;
+        }
+        Ok(block::read_large(&all, bs, self.id(), slot)?)
+    }
+
+    /// A cursor over the run's entries in key order, from the first key at or after `from`.
+    /// It reads data blocks past the cache, one after another.
+    pub fn cursor<'r, B: Blocks + ?Sized>(
+        &'r self,
+        blocks: &'r B,
+        from: &[u8],
+    ) -> Result<Cursor<'r, B>, RunError> {
+        todo!()
+    }
+}
+
+/// Reads a run's entries in key order. See [`Run::cursor`].
+pub struct Cursor<'r, B: Blocks + ?Sized> {
+    run: &'r Run,
+    blocks: &'r B,
+    /// The place of the block whose entries are held, or the data's end.
+    slot: u32,
+    /// The place of the block after it.
+    next_slot: u32,
+    block: Vec<u8>,
+    /// The entries of the data block at `slot`, read; none for a large entry's first block.
+    entries: Vec<OwnedEntry>,
+    at: usize,
+}
+
+/// An entry a cursor read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedEntry {
+    /// What it does.
+    pub op: Op,
+    /// Its key.
+    pub key: Vec<u8>,
+    /// Its value.
+    pub value: Vec<u8>,
+}
+
+impl<B: Blocks + ?Sized> Cursor<'_, B> {
+    /// Reads the block at `slot`, if within the data: a data block's entries, or a large
+    /// entry whole.
+    fn load(&mut self) -> Result<(), RunError> {
+        self.entries.clear();
+        self.at = 0;
+        let run = self.run;
+        if self.slot >= run.footer.data_blocks {
+            return Ok(());
+        }
+        self.blocks.read(self.slot, &mut self.block)?;
+        let header = block::check(&self.block, run.id(), self.slot)?;
+        match header.kind {
+            BlockKind::Data => {
+                let data = DataBlock::parse(&self.block, run.id(), self.slot)?;
+                self.entries.extend(data.iter().map(|e| OwnedEntry {
+                    op: e.op,
+                    key: e.key.to_vec(),
+                    value: e.value.to_vec(),
+                }));
+                self.next_slot = self.slot + 1;
+            }
+            BlockKind::Large => {
+                let large = run.read_large(self.blocks, self.slot)?;
+                let n = block::large_blocks(run.bs(), large.key.len(), large.value.len());
+                self.next_slot = self.slot + n as u32;
+                self.entries.push(OwnedEntry {
+                    op: large.op,
+                    key: large.key,
+                    value: large.value,
+                });
+            }
+            _ => {
+                return Err(FormatError::Damaged {
+                    what: "a run's data",
+                    why: "a block in it is of another kind",
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<Option<OwnedEntry>, RunError> {
+        loop {
+            if self.slot >= self.run.footer.data_blocks {
+                return Ok(None);
+            }
+            if self.at < self.entries.len() {
+                let e = std::mem::replace(
+                    &mut self.entries[self.at],
+                    OwnedEntry {
+                        op: Op::Put,
+                        key: Vec::new(),
+                        value: Vec::new(),
+                    },
+                );
+                self.at += 1;
+                return Ok(Some(e));
+            }
+            self.slot = self.next_slot;
+            self.load()?;
+        }
+    }
+}
+
+impl<B: Blocks + ?Sized> Iterator for Cursor<'_, B> {
+    type Item = Result<OwnedEntry, RunError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.step() {
+            Ok(Some(e)) => Some(Ok(e)),
+            Ok(None) => None,
+            Err(e) => {
+                self.slot = self.run.footer.data_blocks;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+fn check_crc(block: &[u8], crc: u32, what: &'static str) -> Result<(), FormatError> {
+    if block::trailer_crc(block) != crc {
+        return Err(FormatError::Damaged {
+            what,
+            why: "its checksum is not the one its file names",
+        });
+    }
+    Ok(())
+}
