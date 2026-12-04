@@ -609,10 +609,27 @@ fn a_node_will_not_send_to_a_peer_that_cannot_prove_it_is_the_replica_dialled() 
     // where replica 0 looks for replica 1.
     let (impostor, ci) = group.node(1, ours.peer(2), cfg);
     // Messages until four dials have failed, however long their setups
-    // take.
+    // take. For each count k of failures, the instant before the last look
+    // that saw fewer, and the instant after the first look that saw k or
+    // more.
     let began = Instant::now();
+    let mut fewer = [None; 5];
+    let mut reached = [None; 5];
     let mut v = 0;
-    while la.stats().failed < 4 {
+    loop {
+        let ahead = Instant::now();
+        let failed = la.stats().failed;
+        let behind = Instant::now();
+        for (k, (fewer, reached)) in fewer.iter_mut().zip(&mut reached).enumerate() {
+            if failed < k as u64 {
+                *fewer = Some(ahead);
+            } else if reached.is_none() {
+                *reached = Some(behind);
+            }
+        }
+        if failed >= 4 {
+            break;
+        }
         assert!(began.elapsed() < PATIENCE, "{:?}", la.stats());
         v += 1;
         la.send(1, message(0, v));
@@ -620,6 +637,20 @@ fn a_node_will_not_send_to_a_peer_that_cannot_prove_it_is_the_replica_dialled() 
     }
     let stats = la.stats();
     let ms = began.elapsed().as_secs_f64() * 1000.0;
+    // The dial after failure k waits for the pause that follows it, which
+    // doubles from ten milliseconds, so failure k + 1 is seen no sooner
+    // than that pause after the last look that had not seen failure k. A
+    // slow machine only widens the gap.
+    for (k, (fewer, reached)) in fewer.iter().zip(&reached[1..]).enumerate().skip(1) {
+        let gap = reached.expect("seen") - fewer.expect("looked before");
+        let pause = Duration::from_millis(10 << (k - 1));
+        assert!(
+            gap >= pause,
+            "failure {} was seen {gap:?} after the last look without failure {k}, \
+             within the pause of {pause:?}: {stats:?}",
+            k + 1
+        );
+    }
     // Each failure is tried again after a pause that doubles from ten
     // milliseconds, the links' first pause, so in `ms` there are at most
     // this many.
