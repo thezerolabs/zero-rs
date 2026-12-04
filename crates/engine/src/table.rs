@@ -33,6 +33,7 @@ use zr_core::{
 };
 
 use crate::load::Residency;
+use crate::part::{Breach, check_names};
 
 const NONE: u32 = u32::MAX;
 
@@ -192,6 +193,11 @@ impl<T: Copy> Fifo<T> {
     fn pop(&mut self) {
         self.front = (self.front + 1) % self.slots.len();
         self.len -= 1;
+    }
+
+    fn clear(&mut self) {
+        self.front = 0;
+        self.len = 0;
     }
 }
 
@@ -544,6 +550,35 @@ impl Table {
     /// Gives the table the tags it keeps for the edge.
     pub(crate) fn tag(&mut self, tags: Arc<Residency>) {
         self.tags = Some(tags);
+    }
+
+    /// Empties the table, keeping its room, for an engine built again at
+    /// `r`: it starts cold, as a new primary's does, and allocates nothing.
+    pub(crate) fn clear(&mut self, r: Lsn) {
+        for kind in &mut self.kinds {
+            kind.root = NONE;
+            kind.head = false;
+            kind.ranges = 0;
+        }
+        self.head = 0;
+        self.tail = 0;
+        self.used = 0;
+        self.entries.fill(EMPTY);
+        for c in &self.clock {
+            c.set(false);
+        }
+        self.free.clear();
+        self.free.extend((0..self.entries.len() as u32).rev());
+        self.index.fill(NONE);
+        self.ops.clear();
+        self.pins.clear();
+        self.ranges_front = 0;
+        self.ranges_len = 0;
+        self.pinned_bytes = 0;
+        self.r = r;
+        if let Some(tags) = &self.tags {
+            tags.clear();
+        }
     }
 
     fn find(&self, kind: usize, key: &[u8]) -> Option<u32> {
@@ -1505,12 +1540,12 @@ impl Reads<'_> {
     /// table; each one that is not is recorded as a miss of the run, so the
     /// run waits for it, and `apply` never reads a record it cannot answer.
     /// Nothing is evicted between this check and `apply`: the hand works
-    /// only before a run.
-    pub(crate) fn named_missing<A: App>(&self, app: &A, facts: &[A::Fact]) -> bool {
+    /// only before a run. What the facts name is first counted against the
+    /// limits of one record, and a breach returned, with nothing recorded.
+    pub(crate) fn named_missing<A: App>(&self, app: &A, facts: &[A::Fact]) -> Result<bool, Breach> {
         let mut named = self.named.borrow_mut();
-        named.clear();
-        for fact in facts {
-            app.apply_reads(fact, &mut named);
+        if let Some(breach) = check_names(app, facts, &mut named) {
+            return Err(breach);
         }
         let mut missing = false;
         for (table, key) in named.keys() {
@@ -1519,7 +1554,7 @@ impl Reads<'_> {
                 missing = true;
             }
         }
-        missing
+        Ok(missing)
     }
 }
 
@@ -1582,12 +1617,6 @@ pub(crate) struct Writes<'a> {
 
 impl StateWrite for Writes<'_> {
     fn put(&mut self, table: TableId, key: &[u8], value: &[u8]) {
-        assert!(
-            key.len() <= limits::KEY_BYTES && value.len() <= limits::VALUE_BYTES,
-            "a key over {} bytes or a value over {} bytes",
-            limits::KEY_BYTES,
-            limits::VALUE_BYTES
-        );
         self.count += 1;
         self.table.put(table, key, value, self.lsn);
     }
@@ -1609,6 +1638,240 @@ impl StateWrite for Writes<'_> {
 
     fn named(&self, table: TableId, key: &[u8]) -> Option<&[u8]> {
         match self.table.get(table, key) {
+            Look::Known(value) => value,
+            Look::Unknown => panic!(
+                "apply read a record of table {table} through named that its fact did not name \
+                 in apply_reads"
+            ),
+        }
+    }
+
+    fn boundary(&mut self) {}
+}
+
+/// A write held in the overlay; its bytes are in [`Overlay`]'s buffer, as
+/// (start, length).
+#[derive(Clone, Copy)]
+enum HeldWrite {
+    Put {
+        table: TableId,
+        key: (u32, u32),
+        value: (u32, u32),
+    },
+    Delete {
+        table: TableId,
+        key: (u32, u32),
+    },
+    Range {
+        table: TableId,
+        from: (u32, u32),
+        to: (u32, u32),
+    },
+    Add {
+        table: TableId,
+        key: (u32, u32),
+        lanes: [i128; limits::COUNTER_LANES],
+        n: u8,
+        /// The counter's lanes after the add, when what it held before was
+        /// known; a start of `NONE` otherwise.
+        sum: (u32, u32),
+    },
+}
+
+/// The writes of one record, held aside until its `apply` returns with no
+/// limit broken, inside the window after a breach. Its room is one
+/// record's at every limit, reserved and written at start, so holding a
+/// record allocates nothing; the counter of the record's writes takes no
+/// write past a limit, so the room is never overrun.
+pub(crate) struct Overlay {
+    writes: Vec<HeldWrite>,
+    bytes: Vec<u8>,
+}
+
+impl Overlay {
+    pub(crate) fn new() -> Overlay {
+        // The keys and values of one record; the ends of its range
+        // deletions; a counter's lanes after each add.
+        let bytes = limits::RECORD_BYTES
+            + 2 * limits::RECORD_RANGE_DELETIONS * limits::KEY_BYTES
+            + limits::RECORD_ENTRIES * 16 * limits::COUNTER_LANES;
+        let writes = limits::RECORD_ENTRIES + limits::RECORD_RANGE_DELETIONS;
+        let none = HeldWrite::Delete {
+            table: TableId(0),
+            key: (0, 0),
+        };
+        let mut overlay = Overlay {
+            writes: vec![none; writes],
+            bytes: vec![1; bytes],
+        };
+        overlay.clear();
+        overlay
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.writes.clear();
+        self.bytes.clear();
+    }
+
+    fn keep(&mut self, bytes: &[u8]) -> (u32, u32) {
+        let at = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(bytes);
+        (at, bytes.len() as u32)
+    }
+
+    fn slice(&self, (at, len): (u32, u32)) -> &[u8] {
+        &self.bytes[at as usize..(at + len) as usize]
+    }
+
+    /// What the record's own writes say of `key`, the latest first: `None`
+    /// when it wrote nothing that covers it. A scan back over the writes:
+    /// one record's at most, inside the window only.
+    fn look(&self, table: TableId, key: &[u8]) -> Option<Look<Option<&[u8]>>> {
+        for w in self.writes.iter().rev() {
+            match *w {
+                HeldWrite::Put {
+                    table: t,
+                    key: k,
+                    value,
+                } if t == table && self.slice(k) == key => {
+                    return Some(Look::Known(Some(self.slice(value))));
+                }
+                HeldWrite::Delete { table: t, key: k } if t == table && self.slice(k) == key => {
+                    return Some(Look::Known(None));
+                }
+                HeldWrite::Range { table: t, from, to }
+                    if t == table && self.slice(from) <= key && key < self.slice(to) =>
+                {
+                    return Some(Look::Known(None));
+                }
+                HeldWrite::Add {
+                    table: t,
+                    key: k,
+                    sum,
+                    ..
+                } if t == table && self.slice(k) == key => {
+                    return Some(if sum.0 == NONE {
+                        Look::Unknown
+                    } else {
+                        Look::Known(Some(self.slice(sum)))
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Writes what it holds into the engine's table, in the order `apply`
+    /// made it, and empties.
+    pub(crate) fn release(&mut self, writes: &mut Writes<'_>) {
+        for w in &self.writes {
+            match *w {
+                HeldWrite::Put { table, key, value } => {
+                    writes.put(table, self.slice(key), self.slice(value));
+                }
+                HeldWrite::Delete { table, key } => writes.delete(table, self.slice(key)),
+                HeldWrite::Range { table, from, to } => {
+                    writes.delete_range(table, self.slice(from), self.slice(to));
+                }
+                HeldWrite::Add {
+                    table,
+                    key,
+                    lanes,
+                    n,
+                    ..
+                } => writes.add(table, self.slice(key), &lanes[..n as usize]),
+            }
+        }
+        self.clear();
+    }
+}
+
+/// The writer `apply` is given on the primary inside the window: the
+/// record's writes go to the overlay, and what it reads through `named`
+/// sees them first, then the engine's table.
+pub(crate) struct Holding<'a> {
+    pub(crate) overlay: &'a mut Overlay,
+    pub(crate) table: &'a Table,
+}
+
+impl Holding<'_> {
+    fn look(&self, table: TableId, key: &[u8]) -> Look<Option<&[u8]>> {
+        match self.overlay.look(table, key) {
+            Some(look) => look,
+            None => self.table.get(table, key),
+        }
+    }
+}
+
+impl StateWrite for Holding<'_> {
+    fn put(&mut self, table: TableId, key: &[u8], value: &[u8]) {
+        let key = self.overlay.keep(key);
+        let value = self.overlay.keep(value);
+        self.overlay
+            .writes
+            .push(HeldWrite::Put { table, key, value });
+    }
+
+    fn delete(&mut self, table: TableId, key: &[u8]) {
+        let key = self.overlay.keep(key);
+        self.overlay.writes.push(HeldWrite::Delete { table, key });
+    }
+
+    fn delete_range(&mut self, table: TableId, from: &[u8], to: &[u8]) {
+        if from >= to {
+            return;
+        }
+        let from = self.overlay.keep(from);
+        let to = self.overlay.keep(to);
+        self.overlay
+            .writes
+            .push(HeldWrite::Range { table, from, to });
+    }
+
+    fn add(&mut self, table: TableId, key: &[u8], lanes: &[i128]) {
+        let width = self.table.lanes(table);
+        assert!(
+            lanes.len() <= width,
+            "table {table} has {width} lanes; {} were added",
+            lanes.len()
+        );
+        let mut sum = [0i128; limits::COUNTER_LANES];
+        let known = match self.look(table, key) {
+            Look::Known(value) => {
+                if let Some(value) = value {
+                    counter_lanes(value, &mut sum[..width]);
+                }
+                true
+            }
+            Look::Unknown => false,
+        };
+        let sum = if known {
+            for (s, a) in sum.iter_mut().zip(lanes) {
+                *s = s.wrapping_add(*a);
+            }
+            let at = self.overlay.bytes.len() as u32;
+            for lane in &sum[..width] {
+                self.overlay.bytes.extend_from_slice(&lane.to_le_bytes());
+            }
+            (at, (width * 16) as u32)
+        } else {
+            (NONE, 0)
+        };
+        let mut held = [0i128; limits::COUNTER_LANES];
+        held[..lanes.len()].copy_from_slice(lanes);
+        let key = self.overlay.keep(key);
+        self.overlay.writes.push(HeldWrite::Add {
+            table,
+            key,
+            lanes: held,
+            n: lanes.len() as u8,
+            sum,
+        });
+    }
+
+    fn named(&self, table: TableId, key: &[u8]) -> Option<&[u8]> {
+        match self.look(table, key) {
             Look::Known(value) => value,
             Look::Unknown => panic!(
                 "apply read a record of table {table} through named that its fact did not name \

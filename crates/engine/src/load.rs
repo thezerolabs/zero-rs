@@ -386,6 +386,13 @@ impl Residency {
         &self.tags[hash as usize & self.mask]
     }
 
+    /// Clears every tag, for a table emptied.
+    pub(crate) fn clear(&self) {
+        for tag in &self.tags {
+            tag.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Whether the engine is likely to hold `key` of `table`. An undeclared
     /// table holds nothing.
     pub fn holds(&self, table: TableId, key: &[u8]) -> bool {

@@ -3,13 +3,15 @@
 //! the same state from the log to take snapshots.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use zr_base::crc32c;
 use zr_core::record::{RecordView, get_var, put_var};
 use zr_core::{
-    App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, StateWrite, Timer, TimerOps, Timestamp,
+    App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, ReadSet, StateStore, StateVersion,
+    StateWrite, TableId, TableSpec, Timer, TimerOps, Timestamp, check_tables, hash64, limits,
 };
+use zr_state::MemStore;
 
 use crate::error::EngineError;
 use crate::idem::{IdemTable, Place};
@@ -63,11 +65,38 @@ pub struct Core<A: App> {
     /// it has applied them all. A panic of the application in between
     /// leaves it set, with a state that holds half of the record (DX11210).
     poisoned: bool,
+    /// The counts of the record being applied against the limits of one
+    /// record, kept outside the call that applies it, so that a panic
+    /// after a limit is broken still finds the mark.
+    pub(crate) tally: Tally,
+    /// What the facts of a record read from the log name, for the check
+    /// of the names' limits.
+    named: ReadSet,
+    /// For an application with tables: the store its tables are written
+    /// into, which [`Core::apply_record`] writes through and whose
+    /// checkpoint a snapshot carries. The standby's copy holds one; a copy
+    /// made for an engine ([`Core::duplicate`]) and the engine's own hold
+    /// none. The lock is taken only by the thread that applies, so that it
+    /// can publish a version from a shared reference
+    /// ([`Core::publish_tables`]); applying takes no lock.
+    store: Option<Mutex<Box<dyn StateStore>>>,
+    /// On a copy made for an engine: the tables at the copy's position,
+    /// which the engine starts from.
+    pub(crate) version: Option<Arc<dyn StateVersion>>,
+}
+
+/// The store a new partition of an application with tables writes into:
+/// the store in memory, in this stage.
+fn new_store(tables: &[TableSpec]) -> Option<Mutex<Box<dyn StateStore>>> {
+    (!tables.is_empty()).then(|| Mutex::new(Box::new(MemStore::new(tables)) as Box<dyn StateStore>))
 }
 
 impl<A: App> Core<A> {
     /// An empty partition. The idempotency table remembers up to
     /// `idem_entries` commands and `idem_bytes` bytes of replies.
+    ///
+    /// For an application with tables it holds an empty store of them,
+    /// which the records it applies write into.
     pub fn new(
         app: Arc<A>,
         partition: PartitionId,
@@ -76,6 +105,7 @@ impl<A: App> Core<A> {
     ) -> Core<A> {
         let state = app.init(partition);
         let stamps = Stamps::new(!app.tables().is_empty());
+        let store = new_store(app.tables());
         Core {
             app,
             partition,
@@ -89,7 +119,85 @@ impl<A: App> Core<A> {
             idem_bytes,
             scratch: Vec::new(),
             poisoned: false,
+            tally: Tally::default(),
+            named: ReadSet::new(),
+            store,
+            version: None,
         }
+    }
+
+    /// Publishes a version of the tables at this copy's position, if they
+    /// changed since the last one, and returns it. `None` for an
+    /// application with no tables, a copy that holds no store, or tables
+    /// unchanged. When to publish is the caller's to say: the standby's
+    /// thread, every so often and when a reader or the engine waits
+    /// (2.6).
+    ///
+    /// **Not stable**: the standby's side of the tables, for the runtime
+    /// and the simulator.
+    #[doc(hidden)]
+    pub fn publish_tables(&self) -> Option<Arc<dyn StateVersion>> {
+        let store = self.store.as_ref()?;
+        store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish()
+    }
+
+    /// The newest version of the tables published, or the version a copy
+    /// made for an engine holds. `None` for an application with no tables.
+    ///
+    /// **Not stable**, as [`Core::publish_tables`].
+    #[doc(hidden)]
+    pub fn tables_version(&self) -> Option<Arc<dyn StateVersion>> {
+        match &self.store {
+            Some(store) => Some(
+                store
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .version(),
+            ),
+            None => self.version.clone(),
+        }
+    }
+
+    /// Whether a reader waits for a position this copy's store holds and
+    /// no published version shows yet ([`StateStore::wanted`]).
+    ///
+    /// **Not stable**, as [`Core::publish_tables`].
+    #[doc(hidden)]
+    pub fn tables_wanted(&self) -> bool {
+        self.store.as_ref().is_some_and(|store| {
+            store
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .wanted()
+        })
+    }
+
+    /// Whether this copy holds a store of its tables.
+    pub(crate) fn has_store(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Takes the store out of this copy and returns a version of the
+    /// tables at its position: what an engine built from this copy starts
+    /// from. The version a copy made for an engine holds, if it holds no
+    /// store.
+    ///
+    /// `None` if the tables it holds are not at its position: those of a
+    /// copy whose records were written elsewhere
+    /// ([`Core::apply_record_to`]).
+    pub(crate) fn take_tables(&mut self) -> Option<Arc<dyn StateVersion>> {
+        let version = match self.store.take() {
+            Some(store) => {
+                let mut store = store.into_inner().unwrap_or_else(PoisonError::into_inner);
+                store.publish();
+                store.version()
+            }
+            None => self.version.take()?,
+        };
+        (version.position() == self.applied).then_some(version)
     }
 
     /// An empty partition like this one: the same application, the same
@@ -123,24 +231,6 @@ impl<A: App> Core<A> {
     /// it drops it and starts from a snapshot taken before (DX11210).
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
-    }
-
-    /// Not built yet.
-    #[doc(hidden)]
-    pub fn publish_tables(&self) -> Option<Arc<dyn zr_core::StateVersion>> {
-        None
-    }
-
-    /// Not built yet.
-    #[doc(hidden)]
-    pub fn tables_version(&self) -> Option<Arc<dyn zr_core::StateVersion>> {
-        None
-    }
-
-    /// Not built yet.
-    #[doc(hidden)]
-    pub fn tables_wanted(&self) -> bool {
-        false
     }
 
     /// The application.
@@ -178,9 +268,15 @@ impl<A: App> Core<A> {
     /// it comes with, or, with none, for any caller, as one read from a
     /// record written before scopes is.
     ///
-    /// `store` is where `apply` writes the tables: the engine's table on the
-    /// primary, the store on a standby, none for an application without
-    /// tables.
+    /// `writing` is where `apply` writes the tables, for an application
+    /// with tables: the engine's table on the primary, the store on a
+    /// standby. Each write is counted against the limits of one record, and
+    /// none is taken past the first that breaks one: the facts after it are
+    /// not applied, the breach is returned, and the partition is left
+    /// poisoned with half of the record, for its owner to replace. Inside
+    /// the window after a breach the timers the record sets, cancels or
+    /// fires are held in `writing.held` too, for the engine to apply once
+    /// the record is whole.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit(
         &mut self,
@@ -192,27 +288,75 @@ impl<A: App> Core<A> {
         reply: &[u8],
         facts: &[A::Fact],
         replay: bool,
-        mut store: Option<&mut dyn StateWrite>,
-    ) {
+        writing: Option<Writing<'_>>,
+    ) -> Option<Breach> {
         debug_assert_eq!(lsn, self.applied.next());
         // Cleared below, once every fact is applied. If the application
         // panics in between, the mark stays (DX11210).
         self.poisoned = true;
-        if let Some(id) = timer {
-            // The timer fired. Its facts may set it again.
-            self.timers.remove(id);
-            self.stamps.remove(id);
-        }
-        for fact in facts {
-            let mut timers = Stamped {
-                timers: &mut self.timers,
-                stamps: &mut self.stamps,
-            };
-            let mut ctx = ApplyCtx::new(lsn, at, key, replay, &mut timers);
-            if let Some(store) = store.as_deref_mut() {
-                ctx = ctx.with_store(store);
+        match writing {
+            None => {
+                if let Some(id) = timer {
+                    // The timer fired. Its facts may set it again.
+                    self.timers.remove(id);
+                    self.stamps.remove(id);
+                }
+                for fact in facts {
+                    let mut timers = Stamped {
+                        timers: &mut self.timers,
+                        stamps: &mut self.stamps,
+                    };
+                    let mut ctx = ApplyCtx::new(lsn, at, key, replay, &mut timers);
+                    self.app.apply(&mut self.state, fact, &mut ctx);
+                }
             }
-            self.app.apply(&mut self.state, fact, &mut ctx);
+            Some(Writing { store, mut held }) => {
+                self.tally.reset();
+                match held.as_deref_mut() {
+                    Some(list) => {
+                        list.clear();
+                        list.extend(timer.map(TimerOp::Fired));
+                    }
+                    None => {
+                        if let Some(id) = timer {
+                            self.timers.remove(id);
+                            self.stamps.remove(id);
+                        }
+                    }
+                }
+                let tables = self.app.tables();
+                for fact in facts {
+                    let mut counted = Counted {
+                        inner: &mut *store,
+                        tally: &mut self.tally,
+                        tables,
+                    };
+                    let mut stamped;
+                    let mut holding;
+                    let timers: &mut dyn TimerOps = match held.as_deref_mut() {
+                        Some(list) => {
+                            holding = Held {
+                                list,
+                                stamps: &self.stamps,
+                            };
+                            &mut holding
+                        }
+                        None => {
+                            stamped = Stamped {
+                                timers: &mut self.timers,
+                                stamps: &mut self.stamps,
+                            };
+                            &mut stamped
+                        }
+                    };
+                    let mut ctx =
+                        ApplyCtx::new(lsn, at, key, replay, timers).with_store(&mut counted);
+                    self.app.apply(&mut self.state, fact, &mut ctx);
+                    if let Some(breach) = self.tally.breach {
+                        return Some(breach);
+                    }
+                }
+            }
         }
         if let Some((place, scope)) = idem {
             self.idem.insert_at(place, key, scope, lsn, reply);
@@ -221,6 +365,37 @@ impl<A: App> Core<A> {
         if at > self.at {
             self.at = at;
         }
+        self.poisoned = false;
+        None
+    }
+
+    /// Applies the timers a record set, cancelled or fired, held while its
+    /// `apply` ran inside the window, in the order it made them.
+    pub(crate) fn release_timers(&mut self, held: &mut Vec<TimerOp>) {
+        for op in held.drain(..) {
+            match op {
+                TimerOp::Fired(id) => {
+                    self.timers.remove(id);
+                    self.stamps.remove(id);
+                }
+                TimerOp::Set(timer) => {
+                    self.stamps.set(timer.id);
+                    self.timers.set(timer);
+                }
+                TimerOp::Cancel(id) => {
+                    self.stamps.remove(id);
+                    self.timers.cancel(id);
+                }
+            }
+        }
+    }
+
+    /// Takes the state of `copy`, a copy of the partition at the same
+    /// position, in place of a state that a record which broke a limit left
+    /// half changed inside the window: nothing else of the record was kept.
+    pub(crate) fn take_state(&mut self, copy: Core<A>) {
+        debug_assert_eq!(copy.applied, self.applied);
+        self.state = copy.state;
         self.poisoned = false;
     }
 
@@ -232,13 +407,26 @@ impl<A: App> Core<A> {
     /// If the application panics while it applies the record, the partition
     /// is poisoned ([`Core::is_poisoned`]), and every later call returns
     /// [`EngineError::Poisoned`].
+    ///
+    /// For an application with tables the record's writes go into the
+    /// store this copy holds: the standby writes through its store. A copy
+    /// that holds none applies no record.
     pub fn apply_record(&mut self, lsn: Lsn, payload: &[u8]) -> Result<(), EngineError> {
-        self.apply_record_in(lsn, payload, None)
+        let Some(mut store) = self.store.take() else {
+            return self.apply_record_in(lsn, payload, None);
+        };
+        let result = {
+            let inner = store.get_mut().unwrap_or_else(PoisonError::into_inner);
+            self.apply_through(lsn, payload, inner.as_mut())
+        };
+        self.store = Some(store);
+        result
     }
 
     /// Applies one record read from the log as [`Core::apply_record`] does,
-    /// writing the partition's tables into `store`: what a standby does with
-    /// the store it keeps.
+    /// writing the partition's tables into `store` in place of a store of
+    /// its own: for a copy whose tables are kept elsewhere. A store this
+    /// copy held is dropped, since it no longer follows the copy.
     ///
     /// **Not stable**: the standby's path, for the runtime and the
     /// simulator.
@@ -249,15 +437,36 @@ impl<A: App> Core<A> {
         payload: &[u8],
         store: &mut dyn StateWrite,
     ) -> Result<(), EngineError> {
+        self.store = None;
         self.apply_record_in(lsn, payload, Some(store))
     }
 
-    fn apply_record_in(
+    /// Applies a record through the store this copy holds: the store takes
+    /// the record only once the copy has checked its position, and a record
+    /// the store took and the copy then refused leaves the copy poisoned,
+    /// since the two no longer agree.
+    fn apply_through(
         &mut self,
         lsn: Lsn,
         payload: &[u8],
-        store: Option<&mut dyn StateWrite>,
+        store: &mut dyn StateStore,
     ) -> Result<(), EngineError> {
+        self.admit(lsn)?;
+        let Some(writer) = store.record(lsn) else {
+            return Err(EngineError::Record {
+                lsn,
+                error: CodecError::new("the store of the tables holds this record already"),
+            });
+        };
+        let result = self.apply_record_in(lsn, payload, Some(writer));
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    /// Whether the record at `lsn` is the one this copy applies next.
+    fn admit(&self, lsn: Lsn) -> Result<(), EngineError> {
         if self.poisoned {
             return Err(EngineError::Poisoned);
         }
@@ -273,6 +482,16 @@ impl<A: App> Core<A> {
                 found: lsn,
             });
         }
+        Ok(())
+    }
+
+    fn apply_record_in(
+        &mut self,
+        lsn: Lsn,
+        payload: &[u8],
+        store: Option<&mut dyn StateWrite>,
+    ) -> Result<(), EngineError> {
+        self.admit(lsn)?;
         let view =
             RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
         let mut facts = std::mem::take(&mut self.scratch);
@@ -293,12 +512,44 @@ impl<A: App> Core<A> {
         let idem = view
             .idem
             .map(|k| (self.idem.place(k, view.key, view.scope), view.scope));
-        self.commit(
-            lsn, view.at, view.key, idem, view.timer, view.reply, &facts, true, store,
-        );
+        // A record that breaks a limit is never logged by its primary: one
+        // here is the fault of a release that counts otherwise.
+        let fault = |breach: Breach| EngineError::Record {
+            lsn,
+            error: CodecError::new(format!(
+                "the record breaks a limit its primary checks before it logs one: {}",
+                breach.detail()
+            )),
+        };
+        let breach = match store {
+            Some(store) => match check_names(self.app.as_ref(), &facts, &mut self.named) {
+                Some(breach) => {
+                    // Nothing more is applied to this copy.
+                    self.poisoned = true;
+                    Some(breach)
+                }
+                None => self.commit(
+                    lsn,
+                    view.at,
+                    view.key,
+                    idem,
+                    view.timer,
+                    view.reply,
+                    &facts,
+                    true,
+                    Some(Writing { store, held: None }),
+                ),
+            },
+            None => self.commit(
+                lsn, view.at, view.key, idem, view.timer, view.reply, &facts, true, None,
+            ),
+        };
         facts.clear();
         self.scratch = facts;
-        Ok(())
+        match breach {
+            Some(breach) => Err(fault(breach)),
+            None => Ok(()),
+        }
     }
 
     /// Writes a snapshot of the partition as of [`Core::applied`] into
@@ -308,9 +559,23 @@ impl<A: App> Core<A> {
     /// is the state of.
     ///
     /// The snapshot holds the application's own snapshot, the idempotency
-    /// table and the timers, and ends with a checksum. The same partition
+    /// table and the timers, then, for an application with tables, the
+    /// checkpoint of its store, and ends with a checksum. The same partition
     /// always gives the same bytes, provided the application's snapshot does.
+    ///
+    /// A copy of an application with tables that holds no store, the
+    /// engine's own or one made for it, takes none.
     pub fn snapshot(&self, out: &mut Vec<u8>) -> bool {
+        if !self.app.tables().is_empty() && self.store.is_none() {
+            out.clear();
+            return false;
+        }
+        self.write_snapshot(out, true)
+    }
+
+    /// Writes a snapshot as [`Core::snapshot`] does, with the store's
+    /// checkpoint only if `tables` says so.
+    fn write_snapshot(&self, out: &mut Vec<u8>, tables: bool) -> bool {
         out.clear();
         if self.poisoned {
             return false;
@@ -357,6 +622,16 @@ impl<A: App> Core<A> {
             out.extend_from_slice(&timer.key);
             put_var(out, timer.payload.len() as u64);
             out.extend_from_slice(&timer.payload);
+        }
+        if let Some(store) = self.store.as_ref().filter(|_| tables) {
+            let mut section = Vec::new();
+            let mut store = store.lock().unwrap_or_else(PoisonError::into_inner);
+            if store.checkpoint(&mut section).is_err() {
+                out.clear();
+                return false;
+            }
+            put_var(out, section.len() as u64);
+            out.extend_from_slice(&section);
         }
         let crc = crc32c(out);
         out.extend_from_slice(&crc.to_le_bytes());
@@ -442,6 +717,24 @@ impl<A: App> Core<A> {
                 payload,
             });
         }
+        // An application with tables: the store's checkpoint, which only a
+        // snapshot of the standby's copy holds.
+        let store = match new_store(app.tables()) {
+            Some(store) if !cur.0.is_empty() => {
+                let section = cur.bytes().ok_or_else(truncated)?;
+                let mut inner = store.into_inner().unwrap_or_else(PoisonError::into_inner);
+                let took = inner.restore(lsn, section).map_err(|e| {
+                    EngineError::Snapshot(format!("its tables could not be read: {e}"))
+                })?;
+                if took != section.len() {
+                    return Err(bad("its tables have bytes left over"));
+                }
+                check_tables(app.tables(), inner.recorded(), true)
+                    .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+                Some(Mutex::new(inner))
+            }
+            _ => None,
+        };
         if !cur.0.is_empty() {
             return Err(bad("has bytes left over"));
         }
@@ -464,29 +757,50 @@ impl<A: App> Core<A> {
             idem_bytes,
             scratch: Vec::new(),
             poisoned: false,
+            tally: Tally::default(),
+            named: ReadSet::new(),
+            store,
+            version: None,
         })
     }
 
     /// A second copy of the partition, made by taking a snapshot and
     /// restoring it. `None` if the application does not support snapshots.
     /// A poisoned partition ([`Core::is_poisoned`]) is not copied.
+    ///
+    /// For an application with tables the copy is one to build an engine
+    /// from: it holds no store, but a version of the tables at its position,
+    /// shared with this copy and not copied (2.6, DX28066). A copy that
+    /// holds neither is not copied.
     pub fn duplicate(&self) -> Result<Option<Core<A>>, EngineError> {
         if self.poisoned {
             return Err(EngineError::Poisoned);
         }
+        let version = if self.app.tables().is_empty() {
+            None
+        } else {
+            if self.store.is_some() {
+                self.publish_tables();
+            }
+            match self.tables_version() {
+                Some(version) if version.position() == self.applied => Some(version),
+                _ => return Ok(None),
+            }
+        };
         let mut bytes = Vec::new();
-        if !self.snapshot(&mut bytes) {
+        if !self.write_snapshot(&mut bytes, false) {
             return Ok(None);
         }
-        Core::restore(
+        let mut copy = Core::restore(
             self.app.clone(),
             self.partition,
             self.idem_entries,
             self.idem_bytes,
             self.applied,
             &bytes,
-        )
-        .map(Some)
+        )?;
+        copy.version = version;
+        Ok(Some(copy))
     }
 }
 
@@ -544,6 +858,356 @@ impl TimerOps for Stamped<'_> {
     fn cancel(&mut self, id: u64) -> bool {
         self.stamps.remove(id);
         self.timers.cancel(id)
+    }
+}
+
+/// Where `apply` writes a record's tables, and how its timers are kept.
+pub(crate) struct Writing<'a> {
+    pub(crate) store: &'a mut dyn StateWrite,
+    /// Inside the window after a breach: where the record's timers wait for
+    /// `apply` to return with no limit broken. `None`: applied as made.
+    pub(crate) held: Option<&'a mut Vec<TimerOp>>,
+}
+
+/// A timer a record set, cancelled or fired, held inside the window.
+pub(crate) enum TimerOp {
+    Fired(u64),
+    Set(Timer),
+    Cancel(u64),
+}
+
+/// The timers as `apply` sees them inside the window: what it sets and
+/// cancels is held, and what it asks is answered from what it held, then
+/// from the partition's timers.
+struct Held<'a> {
+    list: &'a mut Vec<TimerOp>,
+    /// Every timer set has a stamp in an application with tables, the only
+    /// one with a window.
+    stamps: &'a Stamps,
+}
+
+impl TimerOps for Held<'_> {
+    fn set(&mut self, timer: Timer) {
+        self.list.push(TimerOp::Set(timer));
+    }
+
+    fn cancel(&mut self, id: u64) -> bool {
+        let set = self
+            .list
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                TimerOp::Set(timer) if timer.id == id => Some(true),
+                TimerOp::Cancel(i) | TimerOp::Fired(i) if *i == id => Some(false),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.stamps.get(id).is_some());
+        self.list.push(TimerOp::Cancel(id));
+        set
+    }
+}
+
+/// The limit a record broke, the count that broke it and the most it
+/// allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Breach {
+    pub(crate) limit: &'static str,
+    pub(crate) count: usize,
+    pub(crate) most: usize,
+}
+
+impl Breach {
+    /// What the refusal says.
+    pub(crate) fn detail(&self) -> String {
+        format!(
+            "the record breaks its limit of {}: {} where the most is {}",
+            self.limit, self.count, self.most
+        )
+    }
+}
+
+/// The counts of one record's writes against the limits of one record.
+#[derive(Default)]
+pub(crate) struct Tally {
+    bytes: usize,
+    entries: usize,
+    ranges: usize,
+    /// The first limit broken, once one is.
+    pub(crate) breach: Option<Breach>,
+}
+
+impl Tally {
+    pub(crate) fn reset(&mut self) {
+        *self = Tally::default();
+    }
+
+    fn mark(&mut self, limit: &'static str, count: usize, most: usize) -> bool {
+        self.breach = Some(Breach { limit, count, most });
+        false
+    }
+
+    /// Counts one write of a key, of a value, of entries and of range
+    /// deletions. False once a limit is broken, by this write or one before.
+    fn take(&mut self, key: usize, value: usize, entries: usize, ranges: usize) -> bool {
+        if self.breach.is_some() {
+            return false;
+        }
+        if key > limits::KEY_BYTES {
+            return self.mark("key bytes", key, limits::KEY_BYTES);
+        }
+        if value > limits::VALUE_BYTES {
+            return self.mark("value bytes", value, limits::VALUE_BYTES);
+        }
+        self.entries += entries;
+        if self.entries > limits::RECORD_ENTRIES {
+            return self.mark("entries", self.entries, limits::RECORD_ENTRIES);
+        }
+        self.ranges += ranges;
+        if self.ranges > limits::RECORD_RANGE_DELETIONS {
+            return self.mark(
+                "range deletions",
+                self.ranges,
+                limits::RECORD_RANGE_DELETIONS,
+            );
+        }
+        if ranges == 0 {
+            self.bytes += key + value;
+            if self.bytes > limits::RECORD_BYTES {
+                return self.mark("bytes", self.bytes, limits::RECORD_BYTES);
+            }
+        }
+        true
+    }
+}
+
+/// The writer `apply` is given, around the one that takes the writes: it
+/// counts each write against the limits of one record and passes on none
+/// from the first that breaks one.
+struct Counted<'a, 'b> {
+    inner: &'a mut (dyn StateWrite + 'b),
+    tally: &'a mut Tally,
+    tables: &'a [TableSpec],
+}
+
+impl StateWrite for Counted<'_, '_> {
+    fn put(&mut self, table: TableId, key: &[u8], value: &[u8]) {
+        if self.tally.take(key.len(), value.len(), 1, 0) {
+            self.inner.put(table, key, value);
+        }
+    }
+
+    fn delete(&mut self, table: TableId, key: &[u8]) {
+        if self.tally.take(key.len(), 0, 1, 0) {
+            self.inner.delete(table, key);
+        }
+    }
+
+    fn delete_range(&mut self, table: TableId, from: &[u8], to: &[u8]) {
+        if self.tally.take(from.len().max(to.len()), 0, 0, 1) {
+            self.inner.delete_range(table, from, to);
+        }
+    }
+
+    fn add(&mut self, table: TableId, key: &[u8], lanes: &[i128]) {
+        let width = self
+            .tables
+            .iter()
+            .find(|t| t.id == table)
+            .map_or(lanes.len(), TableSpec::lanes);
+        if self.tally.take(key.len(), 16 * width, 1, 0) {
+            self.inner.add(table, key, lanes);
+        }
+    }
+
+    fn named(&self, table: TableId, key: &[u8]) -> Option<&[u8]> {
+        self.inner.named(table, key)
+    }
+
+    fn boundary(&mut self) {
+        self.inner.boundary();
+    }
+}
+
+/// Checks what a record's facts name for `apply` to read against the
+/// limits of one record: at most [`limits::FACT_NAMED`] keys a fact, and
+/// [`limits::RECORD_NAMED`] distinct keys a record. `named` is left holding
+/// every key the facts named.
+pub(crate) fn check_names<A: App>(
+    app: &A,
+    facts: &[A::Fact],
+    named: &mut ReadSet,
+) -> Option<Breach> {
+    named.clear();
+    for fact in facts {
+        let before = named.len();
+        app.apply_reads(fact, named);
+        let n = named.len() - before;
+        if n > limits::FACT_NAMED {
+            return Some(Breach {
+                limit: "keys named by a fact",
+                count: n,
+                most: limits::FACT_NAMED,
+            });
+        }
+    }
+    if named.len() <= limits::RECORD_NAMED {
+        return None;
+    }
+    // Distinct keys, counted until one more than the most is seen.
+    let mut seen: [(TableId, &[u8]); limits::RECORD_NAMED + 1] =
+        [(TableId(0), &[]); limits::RECORD_NAMED + 1];
+    let mut distinct = 0;
+    for (table, key) in named.keys() {
+        if seen[..distinct].contains(&(table, key)) {
+            continue;
+        }
+        seen[distinct] = (table, key);
+        distinct += 1;
+        if distinct > limits::RECORD_NAMED {
+            return Some(Breach {
+                limit: "keys named by a record",
+                count: distinct,
+                most: limits::RECORD_NAMED,
+            });
+        }
+    }
+    None
+}
+
+/// How long a repeat of a breaking command is refused, and how long the
+/// window lasts after the latest breach (DX28219, DX28255).
+pub(crate) const BREACH_HOLD: u64 = 60_000_000_000;
+
+/// Breaking commands the ring remembers.
+const RING: usize = 1024;
+
+/// Slots of the ring's filter: a power of two, twice the ring.
+const FILTER: usize = 2 * RING;
+
+/// Tenants named in the window's account; the others are counted together.
+const TENANTS: usize = 64;
+
+/// The name the tenants past the first [`TENANTS`] are counted under.
+pub(crate) const OTHER_TENANTS: &[u8] = b"(others)";
+
+#[derive(Clone, Copy)]
+struct Broken {
+    print: u64,
+    at: Timestamp,
+    breach: Breach,
+}
+
+/// What a partition remembers of the records that broke a limit: the ring
+/// of breaking commands whose repeats are refused for a minute, the window
+/// during which `apply` writes through an overlay, and the window's account
+/// by tenant. It is the partition's, not an engine's: a member hands it from
+/// the engine that leaves to the next.
+pub(crate) struct Breaches {
+    ring: Box<[Option<Broken>]>,
+    next: usize,
+    /// For each slot, the print of the newest breaking command that fell in
+    /// it: a command whose print is not there was not in the ring, which
+    /// one load and one compare tell.
+    filter: Box<[u64]>,
+    /// The end of the window: a minute after the latest breach.
+    until: Timestamp,
+    /// When the window open now, or the last one, opened.
+    opened: Timestamp,
+    /// Nanoseconds in windows that have closed.
+    closed: u64,
+    /// Breaches that opened the window or held it open, by tenant.
+    tenants: Vec<(Vec<u8>, u64)>,
+    others: u64,
+}
+
+impl Breaches {
+    pub(crate) fn new() -> Breaches {
+        Breaches {
+            ring: vec![None; RING].into_boxed_slice(),
+            next: 0,
+            filter: vec![0; FILTER].into_boxed_slice(),
+            until: Timestamp(0),
+            opened: Timestamp(0),
+            closed: 0,
+            tenants: Vec::with_capacity(TENANTS),
+            others: 0,
+        }
+    }
+
+    /// A command's print: its routing key and what it is, its idempotency
+    /// key with the scope it was taken in, or its facts as encoded. Never
+    /// zero, the filter's empty slot.
+    pub(crate) fn print(key: &[u8], identity: &[u8], scope: &[u8]) -> u64 {
+        (hash64(key) ^ hash64(identity).rotate_left(23) ^ hash64(scope).rotate_left(41)) | 1
+    }
+
+    /// Whether a repeat may be in the ring at `now`: a minute has not passed
+    /// since the latest breach. Outside that, nothing is asked of the ring.
+    pub(crate) fn live(&self, now: Timestamp) -> bool {
+        now < self.until
+    }
+
+    /// The breach a command of this print made within the last minute.
+    pub(crate) fn repeat(&self, print: u64, now: Timestamp) -> Option<Breach> {
+        if self.filter[print as usize & (FILTER - 1)] != print {
+            return None;
+        }
+        self.ring
+            .iter()
+            .flatten()
+            .find(|b| b.print == print && now.0 < b.at.0.saturating_add(BREACH_HOLD))
+            .map(|b| b.breach)
+    }
+
+    /// Whether `apply` writes through the overlay at `now`.
+    pub(crate) fn in_window(&self, now: Timestamp) -> bool {
+        now < self.until
+    }
+
+    /// Remembers a breach of `apply` at `now`: the print of its command, if
+    /// it has one, and its tenant. Opens the window, or holds it open a
+    /// minute more.
+    pub(crate) fn record(
+        &mut self,
+        print: Option<u64>,
+        breach: Breach,
+        tenant: &[u8],
+        now: Timestamp,
+    ) {
+        if let Some(print) = print {
+            self.ring[self.next] = Some(Broken {
+                print,
+                at: now,
+                breach,
+            });
+            self.next = (self.next + 1) % RING;
+            self.filter[print as usize & (FILTER - 1)] = print;
+        }
+        if !self.in_window(now) {
+            self.closed += self.until.0.saturating_sub(self.opened.0);
+            self.opened = now;
+        }
+        self.until = Timestamp(now.0.saturating_add(BREACH_HOLD));
+        match self.tenants.iter().position(|(t, _)| t == tenant) {
+            Some(at) => self.tenants[at].1 += 1,
+            None if self.tenants.len() < TENANTS => self.tenants.push((tenant.to_vec(), 1)),
+            None => self.others += 1,
+        }
+    }
+
+    /// Nanoseconds spent in the window, up to `now`.
+    pub(crate) fn window_nanos(&self, now: Timestamp) -> u64 {
+        self.closed + self.until.0.min(now.0).saturating_sub(self.opened.0)
+    }
+
+    /// The breaches that opened the window or held it open, by tenant, the
+    /// tenants past the first 64 together under [`OTHER_TENANTS`].
+    pub(crate) fn by_tenant(&self) -> Vec<(Vec<u8>, u64)> {
+        let mut all = self.tenants.clone();
+        if self.others > 0 {
+            all.push((OTHER_TENANTS.to_vec(), self.others));
+        }
+        all
     }
 }
 
