@@ -4039,6 +4039,74 @@ mod tests {
     }
 
     #[test]
+    fn an_open_mark_after_units_that_lost_the_segment_header_ends_the_log_open_and_the_start_writes_nothing()
+     {
+        let twelve = shape(12);
+        // An earlier start found 3 open and wrote the marks of an open end
+        // at 10 and 11; then the segment's header, every unit before those
+        // marks and the second of them were lost. The superblock is the
+        // one the store was made with: base 0.
+        let layout = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            append(&mut store, 3, b"open");
+            assert_eq!(place(&store, 3), (1, 8, 1));
+            drop(store);
+            let mut marks = Vec::new();
+            for at in [10, 11] {
+                mark(twelve, 1, at, at + 1, 3, 0, true).encode(twelve.layout, &mut marks);
+            }
+            let mut file = disk.dir(LOG).open(&segment_file(1)).unwrap();
+            file.write_at(10 * UNIT, &marks).unwrap();
+            file.sync().unwrap();
+            drop(file);
+            assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
+            for unit in (1..=9).chain([11]) {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            disk
+        };
+        let disk = layout(47);
+        let bytes = || {
+            let file = disk.dir(LOG).open(&segment_file(1)).unwrap();
+            let mut bytes = vec![0; file.len().unwrap() as usize];
+            assert!(read_full(&*file, 0, &mut bytes).unwrap());
+            bytes
+        };
+        let before = bytes();
+        let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), twelve);
+        let (store, found, _) = started.unwrap_or_else(|e| panic!("the start was refused: {e}"));
+        assert_eq!(found_as(&found), vec![(1, false, false)]);
+        assert!(store.open);
+        // Nothing after the segment's header is written.
+        let head = UNIT as usize;
+        assert!(
+            bytes()[head..] == before[head..],
+            "the start wrote at an open end"
+        );
+        drop(store);
+        disk.crash();
+        let after = bytes();
+        let (store, again, _) = boot_n(&disk, 12);
+        assert_eq!(report(&again), report(&found));
+        assert_eq!(store.counters().start_steps, 0);
+        assert!(bytes() == after, "the second start wrote at an open end");
+        drop(store);
+        // The machine stops right after each step the start issues.
+        for stop in 1.. {
+            let disk = layout(48);
+            let first = SegmentStore::start(disk.dir(LOG), disk.dir(META), twelve, Some(stop));
+            let first = first.unwrap_or_else(|e| panic!("stop {stop}: the start was refused: {e}"));
+            if first.is_some() {
+                break;
+            }
+            disk.crash();
+            let (_, found, _) = boot_n(&disk, 12);
+            assert_eq!(found_as(&found), vec![(1, false, false)], "stop {stop}");
+        }
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
