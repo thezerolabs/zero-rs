@@ -15,6 +15,6 @@ pub mod binding;
 pub mod handler;
 pub mod model;
 
-pub use binding::{HttpBinding, State, Step, WsAction, WsSession};
+pub use binding::{EventFilter, EventStream, HttpBinding, Ping, State, Step, WsAction, WsSession};
 pub use handler::{HttpHandler, HttpOut};
 pub use model::{Headers, HttpRequest, HttpResponse, Version, percent_decode, reason};

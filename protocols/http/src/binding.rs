@@ -9,9 +9,10 @@
 //! what an exchange needs to remember travels in the `state` of each step.
 
 use std::any::Any;
+use std::borrow::Cow;
 
 use bytes::Bytes;
-use zr_core::BlobRef;
+use zr_core::{BlobRef, Nanos};
 use zr_gateway::{ConnInfo, Message, Outbound, Reply};
 
 use crate::model::{HttpRequest, HttpResponse};
@@ -64,16 +65,102 @@ pub enum Step {
         state: State,
     },
     /// Open the subscription in `message` and stream what it pushes as
-    /// server-sent events until the client goes away.
+    /// server-sent events, as `stream` says, until the client goes away.
     Events {
         /// A subscribe message.
         message: Message,
+        /// What each push is sent as, and when else the stream sends
+        /// something.
+        stream: EventStream,
     },
     /// Accept a WebSocket and let `session` run it.
     WebSocket {
         /// The session.
         session: Box<dyn WsSession>,
     },
+}
+
+/// How a subscription is streamed as server-sent events.
+///
+/// Each push is sent as one event whose id is the push's position,
+/// `<partition>:<lsn>`, so that a client that reconnects can say where it
+/// got to in `last-event-id`. Its data is the push's body, or what
+/// [`filter`](EventStream::filter) makes of it. Data that is not UTF-8
+/// text without carriage returns is sent in base64, in an event whose name
+/// has `-base64` after [`name`](EventStream::name).
+#[non_exhaustive]
+pub struct EventStream {
+    /// The name of the event each push is sent as.
+    pub name: Cow<'static, str>,
+    /// The event sent whenever this long has passed with no other event
+    /// sent, if any.
+    pub ping: Option<Ping>,
+    /// What each push is sent as. Without one, the body as it is.
+    pub filter: Option<Box<dyn EventFilter>>,
+    /// Whether the stream ends after the first event that is not a ping:
+    /// the subscription is ended and the response with it.
+    pub once: bool,
+}
+
+impl EventStream {
+    /// A stream that sends each push's body as an event called `name`, with
+    /// no pings, for as long as the client stays.
+    pub fn new(name: impl Into<Cow<'static, str>>) -> EventStream {
+        EventStream {
+            name: name.into(),
+            ping: None,
+            filter: None,
+            once: false,
+        }
+    }
+
+    /// Sends `ping` whenever its interval passes with no other event sent.
+    pub fn with_ping(mut self, ping: Ping) -> EventStream {
+        self.ping = Some(ping);
+        self
+    }
+
+    /// Sends what `filter` makes of each push in place of its body.
+    pub fn with_filter(mut self, filter: Box<dyn EventFilter>) -> EventStream {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// Ends the stream after its first event that is not a ping.
+    pub fn once(mut self) -> EventStream {
+        self.once = true;
+        self
+    }
+}
+
+impl std::fmt::Debug for EventStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventStream")
+            .field("name", &self.name)
+            .field("ping", &self.ping)
+            .field("filter", &self.filter.is_some())
+            .field("once", &self.once)
+            .finish()
+    }
+}
+
+/// An event an event stream sends when it has sent nothing else for a
+/// while, so that a client can tell a quiet stream from a dead one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ping {
+    /// How long the stream may be silent, in nanoseconds; above zero.
+    pub every: Nanos,
+    /// The name of the event.
+    pub name: Cow<'static, str>,
+    /// Its data, which must be UTF-8 text without carriage returns.
+    pub data: Bytes,
+}
+
+/// Decides what each push of an event stream is sent as.
+pub trait EventFilter: Send {
+    /// The data of the event `body` is sent as, or `None` to send nothing
+    /// for it.
+    fn data(&self, body: &Bytes) -> Option<Bytes>;
 }
 
 /// Gives HTTP requests their meaning.

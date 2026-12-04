@@ -10,7 +10,9 @@ use support::*;
 use zero_rs_web::{Router, WebLimits};
 use zr_core::{BlobRef, IdemKey, Refusal, RefusalCode};
 use zr_gateway::{BLOB_LOAD, BLOB_STORE, ConnInfo, Kind, Message, Reply};
-use zr_http::{HttpBinding, HttpHandler, HttpRequest, HttpResponse, State, Step, Version};
+use zr_http::{
+    EventStream, HttpBinding, HttpHandler, HttpRequest, HttpResponse, State, Step, Version,
+};
 
 const REFUSALS: [(RefusalCode, u16, &str); 12] = [
     (RefusalCode::Overloaded, 503, "overloaded"),
@@ -81,9 +83,11 @@ impl Batch {
             },
             "events" => Step::Events {
                 message: Message::subscribe(0, "k"),
+                stream: EventStream::new("push"),
             },
             "bad-events" => Step::Events {
                 message: Message::query(0, "q", "k", ""),
+                stream: EventStream::new("push"),
             },
             other => Step::Respond(HttpResponse::text(500, format!("unknown call {other}"))),
         }

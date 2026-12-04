@@ -1,5 +1,5 @@
-//! The binding: the Session resource, the API endpoint, and the upload and
-//! download of blobs.
+//! The binding: the Session resource, the API endpoint, the upload and
+//! download of blobs, and the event source.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +14,7 @@ use zr_http::{Headers, HttpBinding, HttpRequest, HttpResponse, State, Step, perc
 
 use crate::config::{CORE_CAPABILITY, JmapConfig, JsonObject, MethodKind};
 use crate::error::{self, MethodError};
+use crate::events;
 use crate::json::{self, ARGUMENTS_CEILING, DEPTH_CEILING};
 use crate::reference::{self, Response};
 use crate::request::{self, Call};
@@ -37,8 +38,9 @@ pub const UPLOAD_PATH: &str = "/jmap/upload/";
 /// id, the blob id and a file name, with slashes between them.
 pub const DOWNLOAD_PATH: &str = "/jmap/download/";
 
-/// The path of the event source, which this binding does not serve: it is
-/// answered 501.
+/// The path of the event source: a `GET` of it with the parameters `types`,
+/// `closeafter` and `ping` is answered with `state` events for as long as
+/// the client stays, or 501 when [`JmapConfig::state_topic`] is empty.
 pub const EVENT_SOURCE_PATH: &str = "/jmap/eventsource/";
 
 /// The name of the query by which the gateway's checks judge each request for
@@ -103,6 +105,8 @@ pub struct JmapBinding {
     max_calls_in_request: usize,
     max_depth: usize,
     max_size_upload: usize,
+    /// The topic the event source subscribes to; empty for none.
+    state_topic: Bytes,
 }
 
 /// How a Response object begins.
@@ -218,6 +222,7 @@ impl JmapBinding {
             max_calls_in_request: config.max_calls_in_request,
             max_depth: config.max_depth.clamp(LEAST_DEPTH, DEPTH_CEILING),
             max_size_upload: usize::try_from(config.max_size_upload).unwrap_or(usize::MAX),
+            state_topic: Bytes::from(config.state_topic),
         }
     }
 
@@ -609,11 +614,16 @@ impl HttpBinding for JmapBinding {
             WELL_KNOWN_PATH | SESSION_PATH => self.session(&request),
             API_PATH if request.method_str() == "POST" => self.api(request),
             API_PATH => Step::Respond(not_allowed("POST")),
-            EVENT_SOURCE_PATH => {
+            EVENT_SOURCE_PATH if self.state_topic.is_empty() => {
                 let detail = "This server has no event source. Changes are found with the \
                               /changes methods.";
                 Step::Respond(error::problem(501, error::PLAIN, detail))
             }
+            EVENT_SOURCE_PATH if request.method_str() == "GET" => {
+                let credential = bearer_token(&request.headers);
+                events::open(&request, &self.state_topic, credential)
+            }
+            EVENT_SOURCE_PATH => Step::Respond(not_allowed("GET")),
             _ if path.starts_with(UPLOAD_PATH) => self.upload(request),
             _ if path.starts_with(DOWNLOAD_PATH) => self.download(&request),
             _ => not_found(),

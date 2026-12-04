@@ -62,8 +62,9 @@ pub struct JmapConfig {
     /// names.
     pub upload_url: String,
     /// The `eventSourceUrl` template. It must have the variables `types`,
-    /// `closeafter` and `ping`. The binding answers `/jmap/eventsource/`,
-    /// which the default names, with 501: it has no event source.
+    /// `closeafter` and `ping`. The binding serves the event source at
+    /// `/jmap/eventsource/`, which the default names, from
+    /// [`state_topic`](JmapConfig::state_topic).
     pub event_source_url: String,
     /// The `state` of the Session object and the `sessionState` of every
     /// response. Empty means: make it from everything else in the Session
@@ -127,6 +128,26 @@ pub struct JmapConfig {
     /// Either way, a check that refuses the caller as unsupported lets it
     /// see the Session that is the same for everyone.
     pub session_per_caller: bool,
+    /// The topic the event source subscribes to, with the caller's bearer
+    /// token: the routing key under which the application records a fact
+    /// for each change a client should hear of, and whose items it
+    /// publishes (`App::publish`) as StateChange objects, `@type`
+    /// `StateChange` with the new state of each type that changed in each
+    /// account. The binding sends each client only the types it asked for.
+    ///
+    /// Every caller the gateway's checks let subscribe hears of every change
+    /// published on the topic, the ids of other callers' accounts among
+    /// them. A tenant check that keeps keys apart gives each tenant a topic
+    /// of its own; to keep callers apart within a tenant, a check must
+    /// rewrite the key of a subscribe to the topic into one of the caller's
+    /// own, and the application record each caller's changes under that
+    /// key.
+    ///
+    /// Empty: the binding has no event source, and answers it 501, which
+    /// is right for an application that publishes no changes. The Session
+    /// object announces `eventSourceUrl` either way, since RFC 8620 makes it
+    /// part of the Session.
+    pub state_topic: String,
 }
 
 impl Default for JmapConfig {
@@ -134,9 +155,9 @@ impl Default for JmapConfig {
     /// state made from the rest, the limits RFC 8620 suggests as minimums
     /// (50 MB uploads, 4 at once; 10 MB requests, 4 at once, 16 calls each;
     /// 500 objects in a get or a set), no collations, no methods out of the
-    /// ordinary, nesting up to 64 deep, and the Session served to each
-    /// caller the gateway's checks let through, without asking the
-    /// application.
+    /// ordinary, nesting up to 64 deep, the Session served to each caller
+    /// the gateway's checks let through, without asking the application, and
+    /// the event source subscribed to the topic `jmap.state`.
     fn default() -> JmapConfig {
         JmapConfig {
             capabilities: BTreeMap::new(),
@@ -160,6 +181,7 @@ impl Default for JmapConfig {
             methods: BTreeMap::new(),
             max_depth: 64,
             session_per_caller: false,
+            state_topic: "jmap.state".to_string(),
         }
     }
 }

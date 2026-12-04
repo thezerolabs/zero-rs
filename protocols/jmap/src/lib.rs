@@ -5,10 +5,11 @@
 //! Session resource, which tells a client what the server can do and where,
 //! and the API endpoint, to which a client posts a batch of method calls.
 //! It also serves the upload and the download of blobs (RFC 8620 section
-//! 6) through the blob store of the gateway. What the methods are and what
-//! they mean is up to the application behind the gateway. The binding knows
-//! the envelope, and the one method the core specification defines,
-//! `Core/echo`.
+//! 6) through the blob store of the gateway, and the event source (section
+//! 7.3), through which a client hears of changes as they are made. What
+//! the methods are and what they mean is up to the application behind the
+//! gateway. The binding knows the envelope, and the one method the core
+//! specification defines, `Core/echo`.
 //!
 //! | Request | What it gets |
 //! |---|---|
@@ -16,7 +17,7 @@
 //! | `POST /jmap/api` with a Request object | a Response object: one gateway message per method call, in order, once the checks have judged the caller by its bearer token as the message [`REQUEST_NAME`]; a caller they refuse gets what the refusal calls for, 401 with a challenge for one unknown, before the body is read |
 //! | `POST /jmap/upload/{accountId}/` | the body stored as a blob; 201 with `accountId`, `blobId`, `type` and `size` |
 //! | `GET /jmap/download/{accountId}/{blobId}/{name}?accept={type}` | the blob, as an attachment of the type asked for |
-//! | `/jmap/eventsource/` | 501: the binding has no event source |
+//! | `GET /jmap/eventsource/?types={types}&closeafter={closeafter}&ping={ping}` | an event stream: a `state` event with a StateChange object for each change the application publishes on [`JmapConfig::state_topic`] to a type the client asked for, and a `ping` event whenever the interval passes with nothing else sent; with an empty topic, 501 |
 //!
 //! | Of a method call | In the gateway message |
 //! |---|---|
@@ -125,10 +126,22 @@
 //! * The upload and download URLs of the Session object are served where
 //!   the default templates put them. A template that points elsewhere is
 //!   for the server there to answer.
-//! * The event source is answered 501. The events the HTTP layer streams
-//!   are not the `state` events of JMAP, so a client is told plainly that
-//!   there are none rather than given a stream it cannot read; it finds
-//!   changes with the `/changes` methods.
+//! * The event source subscribes, with the caller's bearer token, to one
+//!   topic, [`JmapConfig::state_topic`], on which the application publishes
+//!   a StateChange object for each change. The gateway's checks judge the
+//!   subscribe; one they refuse is answered as the refusal calls for, 401
+//!   with a challenge for a caller they do not know. Each change goes out as
+//!   it was published when every type was asked for, and is otherwise
+//!   written anew with the types asked for alone, or not sent when none of
+//!   them changed. What is published that is not a StateChange object is
+//!   not sent at all. The id of each event is the change's position, and a
+//!   client that comes back with it in `last-event-id` is sent the changes
+//!   after it. A ping interval is kept between 5 and 300 seconds.
+//! * Every caller let subscribe to the topic hears of every change published
+//!   on it, including the ids of accounts that are not its own: callers are
+//!   kept apart only by a check that rewrites the topic for each tenant or
+//!   each caller, and changes published under each such key (see
+//!   [`JmapConfig::state_topic`]).
 //! * Because the binding reports `maxSizeRequest` as its body limit, an HTTP
 //!   layer that honours body limits answers a longer body with 413 before
 //!   the binding sees it. The `limit` problem is what a longer body gets
@@ -165,6 +178,7 @@
 mod binding;
 mod config;
 mod error;
+mod events;
 mod json;
 mod reference;
 mod request;
