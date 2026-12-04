@@ -51,7 +51,7 @@ impl Fixture {
     fn send_with(&mut self, method: &str, target: &str, fields: &[(&str, &str)]) -> Vec<HttpOut> {
         let mut request = HttpRequest::new(Version::H2, method, target);
         request.headers.push("authorization", "Bearer t0ken");
-        for (name, value) in fields {
+        for &(name, value) in fields {
             request.headers.push(name, value);
         }
         let mut out = Vec::new();
