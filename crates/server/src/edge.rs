@@ -1584,8 +1584,13 @@ fn make_h3_carrier(
         shared.config.web.clone(),
         info.clone(),
     )
-    .with_tally(web.clone());
-    Box::new(H3Carrier::new(handler, shared.config.h3.clone()))
+    .with_tally(web.clone())
+    .with_policy(shared.policy(listener).clone());
+    Box::new(
+        H3Carrier::new(handler, shared.config.h3.clone())
+            .with_min_rate(shared.config.h3_min_rate)
+            .with_reset_limit(shared.config.h3_max_resets, shared.config.h3_reset_window),
+    )
 }
 
 /// Makes the carrier for a protocol, for a connection made through listener
@@ -1604,6 +1609,7 @@ fn make_carrier(
             info.clone(),
         )
         .with_tally(web.clone())
+        .with_policy(shared.policy(listener).clone())
     };
     match choice {
         Choice::H1 => (

@@ -57,6 +57,10 @@ pub(crate) struct Shared {
     pub(crate) share: usize,
     /// What each edge says of itself, by edge.
     pub(crate) health: Arc<[Mutex<EdgeHealth>]>,
+    /// The origin policy of each listener, by its place in the
+    /// configuration: [`ServerConfig::origin_policy`] unless
+    /// [`ServerConfig::listener_origin_policies`] names the listener.
+    pub(crate) policies: Vec<Arc<zr_web::OriginPolicy>>,
     /// What a test of this crate has switched on.
     #[cfg(test)]
     pub(crate) faults: Faults,
@@ -88,6 +92,12 @@ impl Shared {
             Some(router) if self.config.metrics_listeners.contains(&listener) => router,
             _ => &self.router,
         }
+    }
+
+    /// The origin policy for a connection made through listener
+    /// `listener`, by its place in the configuration.
+    pub(crate) fn policy(&self, listener: usize) -> &Arc<zr_web::OriginPolicy> {
+        &self.policies[listener]
     }
 }
 
@@ -149,6 +159,24 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
+    /// Sets the origin policy of every HTTP listener that has none of its
+    /// own. See [`ServerConfig::origin_policy`].
+    pub fn origin_policy(mut self, policy: zr_web::OriginPolicy) -> Self {
+        self.config.origin_policy = policy;
+        self
+    }
+
+    /// Sets the origin policy of the listener at place `listener` in
+    /// [`ServerConfig::listeners`], in place of any it was given before.
+    /// It must speak HTTP: [`Protocol::Http`], [`Protocol::Https`] or
+    /// [`Protocol::Http3`]. See [`ServerConfig::listener_origin_policies`].
+    pub fn listener_origin_policy(mut self, listener: usize, policy: zr_web::OriginPolicy) -> Self {
+        let policies = &mut self.config.listener_origin_policies;
+        policies.retain(|(at, _)| *at != listener);
+        policies.push((listener, policy));
+        self
+    }
+
     /// Binds every listener and starts the edge threads.
     pub fn start(mut self) -> Result<Server, ServerError> {
         let mut config = self.config.clone();
@@ -195,6 +223,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 Some(_) => {}
             }
         }
+        let policies = origin_policies(&config)?;
 
         // Every listener keeps its place in the configuration, which gives
         // its poll token.
@@ -329,6 +358,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             budget,
             share: config.share(),
             health: edge_health,
+            policies,
             #[cfg(test)]
             faults: Faults::default(),
             config,
@@ -482,6 +512,48 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         }
         Ok(server)
     }
+}
+
+/// The origin policy of each listener, by its place in the configuration,
+/// or why the configuration's policies cannot be applied: a policy for a
+/// listener that does not exist or does not speak HTTP, or two for one
+/// listener, which a server does not guess between.
+fn origin_policies(config: &ServerConfig) -> Result<Vec<Arc<zr_web::OriginPolicy>>, ServerError> {
+    let shared = Arc::new(config.origin_policy.clone());
+    let mut policies = vec![shared; config.listeners.len()];
+    let mut named = vec![false; config.listeners.len()];
+    for (at, policy) in &config.listener_origin_policies {
+        let at = *at;
+        match config.listeners.get(at) {
+            None => {
+                return Err(ServerError::Config(format!(
+                    "listener_origin_policies names listener {at}, but there are only {}",
+                    config.listeners.len()
+                )));
+            }
+            Some(listener)
+                if !matches!(
+                    listener.protocol,
+                    Protocol::Http | Protocol::Https | Protocol::Http3
+                ) =>
+            {
+                return Err(ServerError::Config(format!(
+                    "listener {at} speaks {:?}, which has no origin policy",
+                    listener.protocol
+                )));
+            }
+            Some(_) if named[at] => {
+                return Err(ServerError::Config(format!(
+                    "listener_origin_policies names listener {at} twice"
+                )));
+            }
+            Some(_) => {
+                named[at] = true;
+                policies[at] = Arc::new(policy.clone());
+            }
+        }
+    }
+    Ok(policies)
 }
 
 /// A running server. Dropping it stops it.

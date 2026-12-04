@@ -341,6 +341,60 @@ pub struct ServerConfig {
     pub mqtt: MqttConfig,
     /// SMTP.
     pub smtp: SmtpConfig,
+    /// Which origins may send an HTTP request that can change state, and
+    /// which hosts the HTTP listeners answer for: the policy of every
+    /// HTTP, HTTPS and HTTP/3 listener that
+    /// [`ServerConfig::listener_origin_policies`] does not name.
+    ///
+    /// The default, [`OriginPolicy::same_origin`](zr_web::OriginPolicy::same_origin),
+    /// lets a browser send a command or open a WebSocket only from a page
+    /// of the listener's own origin, and answers for any host. A request
+    /// with no `Origin` field, as a client that is not a browser sends it,
+    /// is let through, and so is one that only reads. An origin that is
+    /// not let in is answered 403, and a host that is not answered for
+    /// 421. See [`OriginPolicy`](zr_web::OriginPolicy) for what a policy
+    /// can say, and for when letting every origin in is safe.
+    pub origin_policy: zr_web::OriginPolicy,
+    /// Policies for single listeners, each in place of
+    /// [`ServerConfig::origin_policy`] for the listener at that place in
+    /// [`ServerConfig::listeners`]. Empty by default.
+    ///
+    /// Only HTTP, HTTPS and HTTP/3 listeners have a policy. A server whose
+    /// list names another listener, a place past the end, or one place
+    /// twice does not start. See also
+    /// [`ServerBuilder::listener_origin_policy`](crate::ServerBuilder::listener_origin_policy).
+    pub listener_origin_policies: Vec<(usize, zr_web::OriginPolicy)>,
+    /// The slowest an HTTP/3 client may be, in bytes a second, at sending a
+    /// request and at taking the output of an exchange: what it moves buys
+    /// more of [`H3Config::request_idle_timeout`] only at this rate, never
+    /// more than that timeout at once. 1,024 by default, the default of
+    /// [`H1Config::min_rate`] and [`H2Config::min_rate`], so that a client
+    /// meets one rule whatever version it speaks. Zero asks for no rate:
+    /// any byte then gives the whole timeout again. See
+    /// [`H3Carrier::with_min_rate`](zr_h3::H3Carrier::with_min_rate).
+    pub h3_min_rate: u32,
+    /// How many request streams an HTTP/3 client may bring to an end early
+    /// within [`ServerConfig::h3_reset_window`] before its connection is
+    /// closed with `H3_EXCESSIVE_LOAD`: the defence against the rapid reset
+    /// attack. 1,000 by default, the default of [`H2Config::max_resets`].
+    /// See [`H3Carrier::with_reset_limit`](zr_h3::H3Carrier::with_reset_limit)
+    /// for what counts.
+    ///
+    /// A stream refused because [`H3Config::max_request_streams`] or
+    /// [`H3Config::max_partial_requests`] is reached counts too, and
+    /// nothing tells an HTTP/3 client of those two limits. Keep them no
+    /// lower than `quic.max_bidi_streams`, the limit a client is told of,
+    /// as the defaults are (128 each). Set lower, they let a client that
+    /// keeps to every limit it was told of be counted, and in the end
+    /// closed; the server starts all the same, since a lower
+    /// `max_partial_requests` is also a defence against clients that hold
+    /// requests open.
+    pub h3_max_resets: u32,
+    /// The time, in nanoseconds, over which
+    /// [`ServerConfig::h3_max_resets`] is counted. 30 seconds by default,
+    /// the default of [`H2Config::reset_window`], and in the same unit.
+    /// Zero is taken as one nanosecond.
+    pub h3_reset_window: zr_core::Nanos,
 }
 
 impl ServerConfig {
@@ -585,6 +639,11 @@ impl Default for ServerConfig {
             wire: WireConfig::default(),
             mqtt: MqttConfig::default(),
             smtp: SmtpConfig::default(),
+            origin_policy: zr_web::OriginPolicy::same_origin(),
+            listener_origin_policies: Vec::new(),
+            h3_min_rate: 1024,
+            h3_max_resets: 1000,
+            h3_reset_window: 30_000_000_000,
         }
     }
 }
