@@ -23,6 +23,9 @@ pub const DATE: &str = "date: Sun, 06 Nov 1994 08:49:37 GMT\r\n";
 pub struct Script {
     /// Every request handed over, with its exchange number.
     pub requests: Vec<(u64, HttpRequest)>,
+    /// What the memory budget had charged when each request was handed
+    /// over.
+    pub charged: Vec<usize>,
     /// Every exchange reported closed.
     pub closed: Vec<u64>,
     /// Every byte received on a tunnel.
@@ -56,9 +59,10 @@ impl HttpHandler for Script {
         &mut self,
         stream: u64,
         request: HttpRequest,
-        _gateway: &mut dyn Dispatch,
+        gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
+        self.charged.push(gateway.budget().used());
         let path = request.path_str().to_string();
         let n = request
             .query_param("n")

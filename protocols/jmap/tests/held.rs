@@ -8,6 +8,7 @@ use zero_rs_jmap::{JmapBinding, JmapConfig};
 use zr_core::{Lsn, Position};
 use zr_gateway::testing::Recorder;
 use zr_gateway::{Budget, ConnInfo, Outbound, Reply};
+use zr_http::{HttpBinding, HttpOut, Step};
 use zr_http::{HttpHandler, HttpRequest, Version};
 use zr_web::{GatewayHandler, Router, WebLimits};
 
@@ -61,4 +62,146 @@ fn a_request_of_sixteen_calls_that_waits_on_the_engine_is_counted_by_the_budget(
         "the budget counts {used} bytes while the request holds {body_len} of body and \
          {replies} of replies"
     );
+}
+
+/// A request of `calls` calls to `Foo/set`, with ids `c0` onwards.
+fn api(calls: usize) -> HttpRequest {
+    let calls: Vec<String> = (0..calls)
+        .map(|i| format!(r#"["Foo/set",{{"accountId":"A1"}},"c{i}"]"#))
+        .collect();
+    let body = format!(
+        r#"{{"using":["urn:ietf:params:jmap:core"],"methodCalls":[{}]}}"#,
+        calls.join(",")
+    );
+    let mut request = HttpRequest::new(Version::H2, "POST", "/jmap/api");
+    request.headers.push("content-type", "application/json");
+    request.body = Bytes::from(body);
+    request
+}
+
+/// A handler for JMAP whose connection may hold `budget` bytes.
+fn handler(budget: usize) -> (GatewayHandler, Recorder) {
+    let binding = Arc::new(JmapBinding::new(JmapConfig::default()));
+    let router = Arc::new(Router::new().mount(binding));
+    let handler = GatewayHandler::new(router, WebLimits::default(), ConnInfo::memory(1));
+    let mut gateway = Recorder::new();
+    gateway.budget = Budget::new(budget);
+    (handler, gateway)
+}
+
+/// Answers the call that waits on the engine with `body`.
+fn answer(handler: &mut GatewayHandler, gateway: &mut Recorder, body: &Bytes) -> Vec<HttpOut> {
+    let message = gateway.messages.pop().expect("a call waits on the engine");
+    let reply = Reply::Answer {
+        position: Position {
+            partition: 0,
+            lsn: Lsn(1),
+        },
+        body: body.clone(),
+    };
+    let mut out = Vec::new();
+    let outbound = Outbound {
+        request: message.request,
+        reply,
+    };
+    handler.outbound(outbound, gateway, &mut out);
+    out
+}
+
+/// The body of the one response in `out`.
+fn response(out: &[HttpOut]) -> (u16, String) {
+    match out {
+        [HttpOut::Response { response, .. }] => (
+            response.status,
+            String::from_utf8_lossy(&response.body).into_owned(),
+        ),
+        _ => panic!("one response, not {out:?}"),
+    }
+}
+
+#[test]
+fn what_an_exchange_says_it_holds_is_each_reply_it_keeps_whole() {
+    let binding = JmapBinding::new(JmapConfig::default());
+    let Step::Judge { state, .. } = binding.start(api(2), &ConnInfo::memory(1)) else {
+        panic!("the caller is judged first");
+    };
+    let Step::Submit { state, .. } = binding.resume(state, Reply::Signalled) else {
+        panic!("the first call goes to the engine");
+    };
+    assert_eq!(
+        binding.held(&state),
+        0,
+        "the body is for the HTTP layer to count"
+    );
+
+    // The response is a part of the reply, so all of the reply stays, the
+    // white space around its object too.
+    let reply = Bytes::from_static(b"  {\"ok\":true}  \n");
+    let at = Position {
+        partition: 0,
+        lsn: Lsn(1),
+    };
+    let answer = Reply::Answer {
+        position: at,
+        body: reply.clone(),
+    };
+    let Step::Submit { state, .. } = binding.resume(state, answer) else {
+        panic!("the second call goes to the engine");
+    };
+    let first = reply.len() + "Foo/set".len() + "c0".len();
+    assert_eq!(binding.held(&state), first);
+
+    // A reply that is not an object is not kept: the error in its place is.
+    let answer = Reply::Answer {
+        position: at,
+        body: Bytes::from(vec![b'x'; 4096]),
+    };
+    let Step::Respond(response) = binding.resume(state, answer) else {
+        panic!("the request is answered");
+    };
+    let text = String::from_utf8_lossy(&response.body).into_owned();
+    assert!(text.contains(r#"["error",{"type":"serverFail""#), "{text}");
+}
+
+#[test]
+fn once_the_response_is_queued_the_budget_has_all_of_it_back() {
+    let (mut handler, mut gateway) = handler(1 << 30);
+    let request = api(3);
+    let body_len = request.body.len();
+    let mut out = Vec::new();
+    handler.request(1, request, &mut gateway, &mut out);
+    assert_eq!(gateway.budget.used(), body_len);
+    let reply = Bytes::from_static(b"{\"done\":true}");
+    assert!(answer(&mut handler, &mut gateway, &reply).is_empty());
+    assert!(answer(&mut handler, &mut gateway, &reply).is_empty());
+    let kept = 2 * (reply.len() + "Foo/set".len() + "c0".len());
+    assert_eq!(gateway.budget.used(), body_len + kept);
+    let (status, _) = response(&answer(&mut handler, &mut gateway, &reply));
+    assert_eq!(status, 200);
+    assert_eq!(gateway.budget.used(), 0);
+}
+
+#[test]
+fn calls_the_budget_has_no_room_for_are_answered_server_unavailable() {
+    let request = api(3);
+    let body_len = request.body.len();
+    let reply = Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(1000)));
+    let one = reply.len() + "Foo/set".len() + "c0".len();
+    // Room for the body and one reply, not two.
+    let (mut handler, mut gateway) = handler(body_len + one + one / 2);
+    let mut out = Vec::new();
+    handler.request(1, request, &mut gateway, &mut out);
+    assert!(answer(&mut handler, &mut gateway, &reply).is_empty());
+    let (status, text) = response(&answer(&mut handler, &mut gateway, &reply));
+    assert!(gateway.messages.is_empty(), "the third call is not made");
+    assert_eq!(status, 200);
+    // The calls that were made are reported, so a client knows which of its
+    // commands were carried out.
+    assert!(text.contains(r#"["Foo/set",{"pad""#), "{text}");
+    assert!(
+        text.contains(r#""c1"],["error",{"type":"serverUnavailable""#),
+        "{text}"
+    );
+    assert!(text.contains("the server is short of memory"), "{text}");
+    assert_eq!(gateway.budget.used(), 0);
 }
