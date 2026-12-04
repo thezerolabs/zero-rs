@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The fields of the line a run ends with, in the order it prints them.
-const FIELDS: [&str; 37] = [
+const FIELDS: [&str; 38] = [
     "store",
     "order",
     "log",
