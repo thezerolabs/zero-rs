@@ -17,6 +17,7 @@ use zr_runtime::Runtime;
 use zr_testkit::Ledger;
 use zr_transport::rustls::ClientConfig;
 use zr_transport::{QuicConfig, QuicEndpoint, QuicHandle, insecure_client_config};
+use zr_web::OriginPolicy;
 
 fn runtime(partitions: u32) -> Runtime<Ledger> {
     Runtime::builder(Ledger)
@@ -318,6 +319,11 @@ impl H3 {
             self.conn().finish(stream).unwrap();
         }
         stream.0
+    }
+
+    /// Abandons a request that is still being sent: resets the stream.
+    fn reset(&mut self, stream: u64) {
+        self.conn().reset(StreamId(stream), H3_REQUEST_CANCELLED);
     }
 
     /// Waits for the whole response on `stream`.
@@ -1206,4 +1212,174 @@ fn http3_output_that_a_client_gives_no_room_is_given_up_within_two_seconds() {
     h3.close();
     server.shutdown();
     runtime.shutdown();
+}
+
+/// The status of a deposit of one into `key`'s account over HTTP/1.1, from
+/// `origin`, on a connection of its own.
+fn http1_deposit_status(addr: SocketAddr, origin: &str, key: &str) -> u16 {
+    let mut tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        tcp,
+        "POST /c/deposit?key={key} HTTP/1.1\r\nhost: {addr}\r\norigin: {origin}\r\n\
+         content-length: 1\r\nconnection: close\r\n\r\n1"
+    )
+    .unwrap();
+    let mut response = String::new();
+    tcp.read_to_string(&mut response).unwrap();
+    response
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("not an HTTP/1.1 response: {response}"))
+}
+
+#[test]
+fn an_http3_listener_given_an_origin_policy_of_its_own_applies_it_and_the_others_do_not() {
+    const APP: &str = "https://app.example";
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .listen(Protocol::Http, local())
+        .listener_origin_policy(0, OriginPolicy::same_origin().allow_origin(APP).unwrap())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http3).unwrap();
+    let http = server.addr(Protocol::Http).unwrap();
+    let mut h3 = H3::connect(addr);
+    let mut status = |origin: Option<&str>| {
+        let stream = deposit_from(&mut h3, "localhost", origin, "petra");
+        let response = h3.response(stream);
+        (response.status, response.text().to_string())
+    };
+    assert_eq!(status(Some(APP)), (200, "1".into()));
+    assert_eq!(status(Some("https://other.example")).0, 403);
+    // The HTTP listener keeps the server's policy, which does not let the
+    // origin in.
+    assert_eq!(http1_deposit_status(http, APP, "petra"), 403);
+    assert_eq!(status(None), (200, "2".into()));
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// The header section of a `POST` to `/c/x` that declares 4 KiB of content.
+const DECLARES_4K: [(&[u8], &[u8]); 5] = [
+    (b":method", b"POST"),
+    (b":scheme", b"https"),
+    (b":authority", b"localhost"),
+    (b":path", b"/c/x"),
+    (b"content-length", b"4096"),
+];
+
+#[test]
+fn with_no_minimum_rate_an_http3_request_that_comes_a_byte_every_half_second_is_waited_for() {
+    let runtime = runtime(1);
+    let server = h3_server_waiting_a_second(&runtime, |config| config.h3_min_rate = 0);
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    // What the server answers the request when it arrives whole.
+    let whole = h3.open_with(&DECLARES_4K, &[b'x'; 4096], true);
+    let answer = h3.response(whole).status;
+    assert_ne!(answer, 408);
+
+    let (stream, sent, took) = trickle(&mut h3, Duration::from_secs(3));
+    assert!(
+        !h3.ended.contains(&stream),
+        "answered after {took:?}: {:?}",
+        h3.raw.get(&stream)
+    );
+    assert!(sent >= 4, "{sent} bytes sent in {took:?}");
+    let mut out = Vec::new();
+    frame::encode_frame(frame::DATA, &vec![b'x'; 4096 - sent], &mut out);
+    h3.write_all(StreamId(stream), &out);
+    h3.end(stream);
+    assert_eq!(h3.response(stream).status, answer);
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// An HTTP/3 server with the reset limit changed as `change` says.
+fn h3_server_counting_resets(
+    runtime: &Runtime<Ledger>,
+    change: impl FnOnce(&mut zero_rs_server::ServerConfig),
+) -> Server {
+    Server::builder(runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .configure(change)
+        .start()
+        .unwrap()
+}
+
+/// Starts a request that asks for 100 (Continue) before its content, waits
+/// for the 100, which shows that the server has taken the request's head,
+/// and abandons the request: resets the stream.
+fn reset_once_taken(h3: &mut H3) -> u64 {
+    let mut fields = DECLARES_4K.to_vec();
+    fields.push((b"expect", b"100-continue"));
+    let stream = h3.open_with(&fields, b"", false);
+    h3.until("the 100", |h3| h3.raw.contains_key(&stream));
+    h3.reset(stream);
+    h3.step();
+    stream
+}
+
+/// Steps for `time`.
+fn wait(h3: &mut H3, time: Duration) {
+    let until = Instant::now() + time;
+    while Instant::now() < until {
+        h3.step();
+    }
+}
+
+#[test]
+fn an_http3_connection_is_closed_at_one_reset_more_than_the_server_is_set_to_take() {
+    let runtime = runtime(1);
+    let server = h3_server_counting_resets(&runtime, |config| config.h3_max_resets = 10);
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    h3.resets_expected = true;
+    for _ in 0..10 {
+        reset_once_taken(&mut h3);
+    }
+    // Ten are not too many.
+    wait(&mut h3, Duration::from_millis(100));
+    assert_eq!(h3.request("GET", "/healthz", "").status, 200);
+    reset_once_taken(&mut h3);
+    h3.until("the close", |h3| h3.closed.is_some());
+    match &h3.closed {
+        Some(CloseReason::Peer { code, .. }) => assert_eq!(*code, H3_EXCESSIVE_LOAD),
+        other => panic!("closed with {other:?}"),
+    }
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn eleven_http3_resets_close_nothing_under_the_default_limit_or_spread_beyond_the_window() {
+    for limited in [false, true] {
+        let runtime = runtime(1);
+        let server = h3_server_counting_resets(&runtime, |config| {
+            if limited {
+                // Ten at most, but in a millisecond.
+                config.h3_max_resets = 10;
+                config.h3_reset_window = 1_000_000;
+            }
+        });
+        let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+        h3.resets_expected = true;
+        for _ in 0..11 {
+            reset_once_taken(&mut h3);
+            if limited {
+                wait(&mut h3, Duration::from_millis(20));
+            }
+        }
+        wait(&mut h3, Duration::from_millis(100));
+        assert!(h3.closed.is_none(), "closed: {:?}", h3.closed);
+        assert_eq!(h3.request("GET", "/healthz", "").status, 200);
+        h3.close();
+        server.shutdown();
+        runtime.shutdown();
+    }
 }
