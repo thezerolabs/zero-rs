@@ -401,7 +401,7 @@ where
         for slot in &mut slots {
             slot.dir = within(&slot.dir);
         }
-        let oracle = false.then(|| {
+        let oracle = (!app.tables().is_empty()).then(|| {
             let idem = (cfg.engine.idem_entries, cfg.engine.idem_bytes);
             Oracle::new(app.clone(), cfg.engine.partition, idem, hooks())
         });

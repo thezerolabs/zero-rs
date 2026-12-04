@@ -681,8 +681,6 @@ pub(crate) fn link<A: App, T: Clone + PartialEq, H: Hooks<A>>(
     cfg: &TablesConfig,
 ) -> Option<Result<Link<A>, &'static str>> {
     let residency = engine.residency()?;
-    let _ = (&residency, partition, cfg);
-    return Some(Err("the tables are not linked to the other threads yet"));
     let Some(head) = engine.tables_version() else {
         return Some(Err(
             "the engine of an application with tables was built with no version of its store",

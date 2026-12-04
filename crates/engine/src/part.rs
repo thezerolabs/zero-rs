@@ -1088,7 +1088,7 @@ impl StateWrite for Counted<'_, '_> {
     fn named(&self, table: TableId, key: &[u8]) -> Option<&[u8]> {
         // The same on the engine and on every copy, whatever is in memory
         // (DX28360): at most 64 keys, looked through in place.
-        if false && !self.named.keys().any(|(t, k)| t == table && k == key) {
+        if !self.named.keys().any(|(t, k)| t == table && k == key) {
             panic!(
                 "apply read a record of table {table} through named that its fact did not name \
                  in apply_reads"
