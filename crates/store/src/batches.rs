@@ -131,6 +131,18 @@ fn removed_record(first: u64) -> [u8; SECTOR] {
     sector
 }
 
+/// What a removal or a truncation writes at the start of the file of the
+/// batch that starts at `first`, in one write: the mark over the persist
+/// record, then zeros over the header of the frame. A mark damaged since is
+/// a damaged record over a frame without a header, which a start finds
+/// faulty and without a header: never the batch whole, nor a header that
+/// says what it was.
+fn removal_bytes(first: u64) -> [u8; SECTOR + BATCH_HEADER] {
+    let mut bytes = [0u8; SECTOR + BATCH_HEADER];
+    bytes[..SECTOR].copy_from_slice(&removed_record(first));
+    bytes
+}
+
 /// A change in which batches a store holds durable, by chain hash, for
 /// whoever checks what a group holds, as the simulator does (D347). A
 /// store keeps them only once [`BatchStore::track_held`] is called. Damage
@@ -701,17 +713,18 @@ impl BatchStore {
     }
 
     /// Removes the first file of `left`, and syncs the directory. The
-    /// file's record is first written over with the mark of a removal and
-    /// synced so: a crash that forgets the removal, after a sync of the
-    /// directory that failed, brings back a marked file, which a start takes
-    /// out wherever it lies, and never the batch. Done once `left` is.
+    /// file's record is first written over with the mark of a removal, and
+    /// the header of its frame with zeros, in one write, and synced so: a
+    /// crash that forgets the removal, after a sync of the directory that
+    /// failed, brings back a marked file, which a start takes out wherever
+    /// it lies, and never the batch. Done once `left` is.
     fn remove_next(&mut self, left: &mut Vec<String>) -> io::Result<Option<DiskDone>> {
         let Some(name) = left.first().cloned() else {
             return Ok(Some(DiskDone::Done));
         };
         let first = batch_of(&name).ok_or_else(|| refuse("a file that holds no batch"))?;
         let mut file = self.log.open(&name)?;
-        file.write_at(0, &removed_record(first))?;
+        file.write_at(0, &removal_bytes(first))?;
         file.sync()?;
         drop(file);
         self.log.remove(&name)?;
