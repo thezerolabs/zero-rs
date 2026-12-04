@@ -85,15 +85,15 @@ enum Record {
     Zero,
     /// The header of the batch the file is for.
     Whole(BatchHeader),
-    /// The mark of a removal: the batch is gone, whatever else the file
-    /// still holds.
+    /// The mark of a removal or a truncation: the batch is gone, whatever
+    /// else the file still holds.
     Removed,
     /// Something else: written and damaged since.
     Damaged,
 }
 
-/// What a removal writes at the start of the record, before the first
-/// position of the batch it removes. No batch's header starts so.
+/// What a removal or a truncation writes at the start of the record, before
+/// the first position of the batch it takes out. No batch's header starts so.
 const REMOVED: [u8; 4] = *b"ZRRM";
 
 fn record_of(bytes: &[u8], first: u64) -> Record {
@@ -215,8 +215,8 @@ fn refuse(why: impl ToString) -> io::Error {
 pub struct BootStats {
     /// Batches found faulty.
     pub faulty: u64,
-    /// Appends that never completed, and files of batches a removal
-    /// marked, dropped.
+    /// Appends that never completed, and files of batches a removal or a
+    /// truncation marked, dropped.
     pub dropped: u64,
     /// Persist records written for batches that lacked a whole one.
     pub recorded: u64,
@@ -418,9 +418,9 @@ impl BatchStore {
             let bytes = read_all(&*file)?;
             let record = record_of(&bytes, *first);
             if record == Record::Removed {
-                // A batch a removal marked, whose name a crash brought
-                // back after a sync of the directory failed, wherever it
-                // lies. The removal is finished: the replica asked for it.
+                // A batch a removal or a truncation marked, whose name a
+                // crash brought back after a sync of the directory failed,
+                // wherever it lies. It is finished: the replica asked for it.
                 // A file found empty is not one: it is an append that never
                 // completed, which goes where it is the last, and in the
                 // middle, where later appends followed on, holds the place
@@ -623,7 +623,9 @@ impl BatchStore {
                     .filter(|(first, _)| *first > after)
                     .collect();
                 // Removed from the highest down, so that whatever a crash
-                // keeps, the log has no gap.
+                // keeps, the log has no gap; each marked first, as a
+                // removal does, so that one a failed sync of the directory
+                // left in doubt never comes back.
                 left.sort_unstable_by(|a, b| b.cmp(a));
                 Job::Truncate {
                     left: left.into_iter().map(|(_, name)| name).collect(),
@@ -698,22 +700,20 @@ impl BatchStore {
         Ok(next.is_none_or(|n| n == header.last().0 + 1))
     }
 
-    /// Removes the first file of `left`, and syncs the directory. With
-    /// `mark`, the file's record is first written over with the mark of a
-    /// removal and synced so: a crash that forgets the removal, after a
-    /// sync of the directory that failed, brings back a marked file, which
-    /// a start takes out wherever it lies, and never the batch. Done once
-    /// `left` is.
-    fn remove_next(&mut self, left: &mut Vec<String>, mark: bool) -> io::Result<Option<DiskDone>> {
+    /// Removes the first file of `left`, and syncs the directory. The
+    /// file's record is first written over with the mark of a removal and
+    /// synced so: a crash that forgets the removal, after a sync of the
+    /// directory that failed, brings back a marked file, which a start takes
+    /// out wherever it lies, and never the batch. Done once `left` is.
+    fn remove_next(&mut self, left: &mut Vec<String>) -> io::Result<Option<DiskDone>> {
         let Some(name) = left.first().cloned() else {
             return Ok(Some(DiskDone::Done));
         };
-        if mark {
-            let first = batch_of(&name).ok_or_else(|| refuse("a file that holds no batch"))?;
-            let mut file = self.log.open(&name)?;
-            file.write_at(0, &removed_record(first))?;
-            file.sync()?;
-        }
+        let first = batch_of(&name).ok_or_else(|| refuse("a file that holds no batch"))?;
+        let mut file = self.log.open(&name)?;
+        file.write_at(0, &removed_record(first))?;
+        file.sync()?;
+        drop(file);
         self.log.remove(&name)?;
         self.log.sync()?;
         left.remove(0);
@@ -750,8 +750,7 @@ impl BatchStore {
                 }
                 Ok(Some(DiskDone::Done))
             }
-            Job::Truncate { left } => self.remove_next(left, false),
-            Job::Remove { left } => self.remove_next(left, true),
+            Job::Truncate { left } | Job::Remove { left } => self.remove_next(left),
             Job::Read { first } => {
                 self.stats.read += 1;
                 let bytes = match self.log.open(&batch_file(*first)) {
