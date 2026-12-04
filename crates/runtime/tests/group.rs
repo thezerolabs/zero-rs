@@ -135,6 +135,10 @@ impl PeerLinks for NetLinks {
         Ok(())
     }
 
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+        Ok(())
+    }
+
     fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         // Noted even when the message is lost.
         if self.net.noting.load(Ordering::SeqCst)
