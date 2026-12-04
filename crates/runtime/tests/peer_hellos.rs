@@ -50,15 +50,17 @@ fn start(
     (node, peers, listeners.collect())
 }
 
-/// The hello of replica 1 of cluster `cluster_id` that speaks the versions
-/// a node speaks unless told otherwise: a frame of the node, as bit 31 of
-/// its length says, of kind 1 and of the first version of that kind, with
-/// the CRC-32C of what follows it, then the cluster, the node, and the
-/// lowest and highest versions.
+/// The hello of replica 1 of cluster `cluster_id`, meant for replica 0,
+/// that speaks the versions a node speaks unless told otherwise: a frame of
+/// the node, as bit 31 of its length says, of kind 1 and of the first
+/// version of that kind, with the CRC-32C of what follows it, then the
+/// cluster, the node, the node it is meant for, and the lowest and highest
+/// versions.
 fn hello(cluster_id: u64) -> Vec<u8> {
     let versions = zr_cluster::Versions::RELEASED;
     let mut rest = cluster_id.to_le_bytes().to_vec();
     rest.extend_from_slice(&1u16.to_le_bytes());
+    rest.extend_from_slice(&0u16.to_le_bytes());
     rest.extend_from_slice(&versions.lowest().to_le_bytes());
     rest.extend_from_slice(&versions.highest().to_le_bytes());
     let len = (2 + 4 + rest.len()) as u32 | 1 << 31;

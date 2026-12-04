@@ -38,20 +38,24 @@
 //! Every connection between two nodes opens with a hello, each way: the
 //! node that dials sends its own, and the node that takes the connection
 //! answers with its own once it has read it. A hello says the cluster, the
-//! node, and the lowest and highest versions of the peer protocol, the
-//! messages replicas send each other, that the node speaks
-//! ([`LinkConfig::versions`]). A link speaks the highest version both its
-//! nodes speak, which each end works out alone from the two hellos, and its
-//! messages are encoded at that version ([`PeerLinks::versions`]). A link
-//! whose nodes speak no version in common, are of other clusters, or whose
-//! answer comes from another node than the one dialled, is refused at both
-//! ends, counted, and recorded with why ([`TcpLinks::refusals`]). On the
-//! wire a hello is a frame of the node, not a message of a partition, as
-//! bit 31 of its length says: the length, then its kind (1, a hello) and
-//! the version of the kind (1), the CRC-32C of what follows, the cluster
-//! (eight bytes), the node (two), and the lowest and highest versions (two
-//! each), every number little-endian, then fields of an identifier, a
-//! length and a value, which a node that does not know them skips; 24
+//! node, the replica it is meant for, and the lowest and highest versions
+//! of the peer protocol, the messages replicas send each other, that the
+//! node speaks ([`LinkConfig::versions`]). A link speaks the highest
+//! version both its nodes speak, which each end works out alone from the
+//! two hellos, and its messages are encoded at that version
+//! ([`PeerLinks::versions`]). A link whose nodes speak no version in
+//! common, are of other clusters, or that reached another node than the
+//! one dialled, is refused at both ends, counted, and recorded with why
+//! ([`TcpLinks::refusals`]): a node that takes a connection whose hello is
+//! meant for another replica refuses it before the connection proves
+//! anything there, so that a dialler with a wrong list of peers cannot
+//! take the place of a live connection. On the wire a hello is a frame of
+//! the node, not a message of a partition, as bit 31 of its length says:
+//! the length, then its kind (1, a hello) and the version of the kind (1),
+//! the CRC-32C of what follows, the cluster (eight bytes), the node (two),
+//! the replica it is meant for (two), and the lowest and highest versions
+//! (two each), every number little-endian, then fields of an identifier, a
+//! length and a value, which a node that does not know them skips; 26
 //! bytes with no field. Before its hello, a connection that sends anything
 //! but a frame of the node of at most 64 bytes is refused. A frame of
 //! length 0 and a frame of the node of a kind this node does not know are
@@ -521,13 +525,19 @@ pub enum LinkRefusal {
         /// The peer's.
         theirs: u64,
     },
-    /// The peer said it is another replica than the one dialled, or, over a
-    /// [`LinkSecurity`], than the one it proved: the list of peers is
-    /// wrong, or a node runs with the wrong number.
+    /// The link reached another replica than the one it was meant for: the
+    /// list of peers is wrong, or a node runs with the wrong number. At the
+    /// end that dialled, the answer names another replica than the one
+    /// dialled; at the end that took the connection, the hello is meant for
+    /// another replica than this node, or, over a [`LinkSecurity`], names
+    /// another than the one its peer proved. Both ends of a link that
+    /// reached the wrong node record the same two numbers.
     OtherNode {
-        /// The replica dialled, or proved.
+        /// The replica dialled, which a hello names as the one it is meant
+        /// for; or, over a security, the replica the peer proved.
         expected: u16,
-        /// The replica its hello said.
+        /// The replica reached: the one an answer names, or this node; or,
+        /// over a security, the one the peer's hello names.
         said: u16,
     },
     /// The peer did not open with a hello, or sent one that is not whole
@@ -547,12 +557,10 @@ impl fmt::Display for LinkRefusal {
                 f,
                 "a node of cluster {theirs}, not of this node's cluster {ours}"
             ),
-            LinkRefusal::OtherNode { expected, said } => {
-                write!(
-                    f,
-                    "the peer said it is replica {said}, not replica {expected}"
-                )
-            }
+            LinkRefusal::OtherNode { expected, said } => write!(
+                f,
+                "the link found replica {said} where it expected replica {expected}"
+            ),
             LinkRefusal::NoHello => f.write_str("the peer did not open with a hello"),
         }
     }
@@ -597,9 +605,9 @@ const HELLO_VERSION: u8 = 1;
 /// The bytes of a frame of the node before what its CRC covers: its kind,
 /// the version of the kind and the CRC.
 const NODE_HEAD: usize = 6;
-/// The bytes of a hello's fixed part: the cluster, the node, and the lowest
-/// and highest versions.
-const HELLO_FIXED: usize = 14;
+/// The bytes of a hello's fixed part: the cluster, the node, the replica it
+/// is meant for, and the lowest and highest versions.
+const HELLO_FIXED: usize = 16;
 /// A hello with no field, its length included.
 const HELLO_BYTES: usize = 4 + NODE_HEAD + HELLO_FIXED;
 
@@ -608,6 +616,9 @@ const HELLO_BYTES: usize = 4 + NODE_HEAD + HELLO_FIXED;
 struct Hello {
     cluster_id: u64,
     node: u16,
+    /// The replica the hello is meant for: the one dialled, or, in an
+    /// answer, the one that dialled.
+    to: u16,
     versions: Versions,
 }
 
@@ -621,8 +632,9 @@ impl Hello {
         out[5] = HELLO_VERSION;
         out[10..18].copy_from_slice(&self.cluster_id.to_le_bytes());
         out[18..20].copy_from_slice(&self.node.to_le_bytes());
-        out[20..22].copy_from_slice(&self.versions.lowest().to_le_bytes());
-        out[22..24].copy_from_slice(&self.versions.highest().to_le_bytes());
+        out[20..22].copy_from_slice(&self.to.to_le_bytes());
+        out[22..24].copy_from_slice(&self.versions.lowest().to_le_bytes());
+        out[24..26].copy_from_slice(&self.versions.highest().to_le_bytes());
         let crc = zr_base::crc32c(&out[4 + NODE_HEAD..]);
         out[6..10].copy_from_slice(&crc.to_le_bytes());
         out
@@ -650,7 +662,8 @@ impl Hello {
         Some(Hello {
             cluster_id: u64::from_le_bytes(cluster),
             node: u16_at(8),
-            versions: Versions::new(u16_at(10), u16_at(12))?,
+            to: u16_at(10),
+            versions: Versions::new(u16_at(12), u16_at(14))?,
         })
     }
 }
@@ -1049,22 +1062,32 @@ impl Node {
         replica != self.me && usize::from(replica) < self.replicas
     }
 
-    /// The hello this node says.
-    fn hello(&self) -> Hello {
+    /// The hello this node says to replica `to`.
+    fn hello(&self, to: u16) -> Hello {
         Hello {
             cluster_id: self.cfg.cluster_id,
             node: self.me,
+            to,
             versions: self.cfg.versions,
         }
     }
 
     /// The version a link whose other end said `theirs` speaks, or why it
-    /// is refused; with `expected`, the replica the other end must be.
+    /// is refused; with `expected`, the replica the other end must be. A
+    /// hello meant for another replica than this node is refused before
+    /// anything else of the node is looked at, so that a connection that
+    /// reached the wrong node proves nothing there.
     fn judge(&self, theirs: &Hello, expected: Option<u16>) -> Result<u16, LinkRefusal> {
         if theirs.cluster_id != self.cfg.cluster_id {
             return Err(LinkRefusal::OtherCluster {
                 ours: self.cfg.cluster_id,
                 theirs: theirs.cluster_id,
+            });
+        }
+        if theirs.to != self.me {
+            return Err(LinkRefusal::OtherNode {
+                expected: theirs.to,
+                said: self.me,
             });
         }
         if let Some(expected) = expected
@@ -1436,7 +1459,7 @@ fn take(state: &State, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut s
         }
     };
     let verdict = node.judge(&hello, proved);
-    let answer = node.hello().bytes();
+    let answer = node.hello(hello.node).bytes();
     let answered = stream.write_all(&answer).and_then(|()| stream.flush());
     let version = match (verdict, answered) {
         (Err(why), _) => {
@@ -1762,7 +1785,7 @@ fn open(
             state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline
         })?,
     };
-    stream.write_all(&node.hello().bytes())?;
+    stream.write_all(&node.hello(to).bytes())?;
     stream.flush()?;
     let refused = |why: LinkRefusal| {
         state.refuse(Some(to), address(addr), true, why);
@@ -2232,7 +2255,7 @@ mod tests {
         // so in its hello, and sends a message from replica 0, is cut off.
         let mut raw = TcpStream::connect(lb.local_addr()).unwrap();
         let mut bytes = 2u16.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&hello(0, 2).bytes());
+        bytes.extend_from_slice(&hello(0, 2, 1).bytes());
         put(&mut bytes, &message_from(0));
         raw.write_all(&bytes).unwrap();
         wait_for(|| lb.stats().refused == 1);
@@ -2255,12 +2278,13 @@ mod tests {
         assert_eq!(lb.stats().refused, 3);
     }
 
-    /// The hello of replica `node` of cluster `cluster_id` that speaks the
-    /// first version.
-    fn hello(cluster_id: u64, node: u16) -> Hello {
+    /// The hello of replica `node` of cluster `cluster_id` meant for replica
+    /// `to`, speaking the versions a node speaks unless told otherwise.
+    fn hello(cluster_id: u64, node: u16, to: u16) -> Hello {
         Hello {
             cluster_id,
             node,
+            to,
             versions: Versions::RELEASED,
         }
     }
@@ -2274,17 +2298,18 @@ mod tests {
         let said = Hello {
             cluster_id: 0x0102_0304_0506_0708,
             node: 3,
+            to: 4,
             versions: Versions::new(1, 2).unwrap(),
         };
         let bytes = said.bytes();
-        // Its length, 20, with bit 31 set; kind 1, version 1 of the kind;
-        // the CRC-32C of the rest; the cluster, the node, the lowest and the
-        // highest version.
+        // Its length, 22, with bit 31 set; kind 1, version 1 of the kind;
+        // the CRC-32C of the rest; the cluster, the node, the replica it is
+        // meant for, the lowest and the highest version.
         let crc = zr_base::crc32c(&bytes[10..]).to_le_bytes();
         assert_eq!(
             hex(&bytes),
             format!(
-                "14000080 0101 {} 0807060504030201 0300 0100 0200",
+                "16000080 0101 {} 0807060504030201 0300 0400 0100 0200",
                 hex(&crc)
             )
             .replace(' ', "")
@@ -2320,7 +2345,7 @@ mod tests {
             assert_eq!(Hello::read(&bytes[4..4 + cut]), None, "cut at {cut}");
         }
         let mut none = bytes[4..].to_vec();
-        none[16..18].copy_from_slice(&3u16.to_le_bytes());
+        none[18..20].copy_from_slice(&3u16.to_le_bytes());
         let crc = zr_base::crc32c(&none[NODE_HEAD..]).to_le_bytes();
         none[2..6].copy_from_slice(&crc);
         assert_eq!(Hello::read(&none), None, "versions 3 to 2");
@@ -2407,8 +2432,8 @@ mod tests {
         let at = IpAddr::from([127, 0, 0, 1]);
         // Another cluster: answered, so that the dialler can name it, then
         // refused.
-        let (_, answer) = opened(&links, &hello(8, 1).bytes());
-        assert_eq!(answer, Some(hello(7, 0)));
+        let (_, answer) = opened(&links, &hello(8, 1, 0).bytes());
+        assert_eq!(answer, Some(hello(7, 0, 1)));
         // It is recorded once the answer has gone.
         wait_for(|| links.refusals().len() == 1);
         // No hello: a message first, as a node of a release before hellos
@@ -2420,7 +2445,7 @@ mod tests {
             .to_le_bytes()
             .to_vec();
         long.extend_from_slice(&[0; MAX_OPENING + 1]);
-        let mut broken = hello(7, 1).bytes();
+        let mut broken = hello(7, 1, 0).bytes();
         broken[20] ^= 1;
         for opening in [&first[..], &long[..], &broken[..]] {
             let (_, answer) = opened(&links, opening);
@@ -2448,8 +2473,8 @@ mod tests {
         );
         // A hello of this node's own cluster from a replica is answered and
         // taken, and its messages are read.
-        let (mut raw, answer) = opened(&links, &hello(7, 2).bytes());
-        assert_eq!(answer, Some(hello(7, 0)));
+        let (mut raw, answer) = opened(&links, &hello(7, 2, 0).bytes());
+        assert_eq!(answer, Some(hello(7, 0, 2)));
         let mut bytes = Vec::new();
         put(&mut bytes, &message_from(2));
         raw.write_all(&bytes).unwrap();
@@ -2468,7 +2493,7 @@ mod tests {
     #[test]
     fn after_its_hello_a_connection_skips_empty_frames_and_frames_of_the_node_it_does_not_know() {
         let (links, got, _held) = alone(2);
-        let (mut raw, answer) = opened(&links, &hello(7, 1).bytes());
+        let (mut raw, answer) = opened(&links, &hello(7, 1, 0).bytes());
         assert!(answer.is_some());
         let mut bytes = Vec::new();
         // A frame of length 0, as a keep-alive.
@@ -2478,7 +2503,7 @@ mod tests {
         bytes.extend_from_slice(&(3000u32 | NODE_FRAME).to_le_bytes());
         bytes.extend_from_slice(&[9; 3000]);
         // A second hello.
-        bytes.extend_from_slice(&hello(7, 1).bytes());
+        bytes.extend_from_slice(&hello(7, 1, 0).bytes());
         put(&mut bytes, &message_from(1));
         raw.write_all(&bytes).unwrap();
         wait_for(|| lock(&got.0).len() == 1);
@@ -2514,13 +2539,13 @@ mod tests {
         links
             .start(Arc::new(Collect(Mutex::new(Vec::new()))))
             .unwrap();
-        let answers = [hello(7, 2), hello(9, 1)];
+        let answers = [hello(7, 2, 0), hello(9, 1, 0)];
         let answering = std::thread::spawn(move || {
             for answer in answers {
                 let (mut conn, _) = fake.accept().unwrap();
                 let mut theirs = [0u8; HELLO_BYTES];
                 conn.read_exact(&mut theirs).unwrap();
-                assert_eq!(Hello::read(&theirs[4..]), Some(hello(7, 0)));
+                assert_eq!(Hello::read(&theirs[4..]), Some(hello(7, 0, 1)));
                 conn.write_all(&answer.bytes()).unwrap();
             }
         });
@@ -2584,7 +2609,7 @@ mod tests {
     #[test]
     fn over_plain_tcp_a_connection_is_held_to_the_replica_its_hello_named() {
         let (links, got, _held) = alone(3);
-        let (mut raw, answer) = opened(&links, &hello(7, 1).bytes());
+        let (mut raw, answer) = opened(&links, &hello(7, 1, 0).bytes());
         assert!(answer.is_some());
         // A message from the replica the hello named, then one from another
         // replica of the group, then one more from the first.
@@ -2718,13 +2743,13 @@ mod tests {
     fn a_hello_whose_frame_takes_up_to_a_kibibyte_is_answered_and_a_longer_one_is_none() {
         let (links, _got, _held) = alone(2);
         let bare = HELLO_BYTES - 4;
-        let longest = hello_with(hello(7, 1), &fields(1024 - bare));
+        let longest = hello_with(hello(7, 1, 0), &fields(1024 - bare));
         assert_eq!(longest.len(), 4 + 1024);
-        assert_eq!(Hello::read(&longest[4..]), Some(hello(7, 1)));
+        assert_eq!(Hello::read(&longest[4..]), Some(hello(7, 1, 0)));
         let (raw, answer) = opened(&links, &longest);
         assert!(answer.is_some());
         drop(raw);
-        let (_, answer) = opened(&links, &hello_with(hello(7, 1), &fields(1025 - bare)));
+        let (_, answer) = opened(&links, &hello_with(hello(7, 1, 0), &fields(1025 - bare)));
         assert_eq!(answer, None);
         wait_for(|| links.stats().refused == 1);
         links.stop();

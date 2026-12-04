@@ -715,12 +715,14 @@ Every connection between nodes opens with a hello: a frame of the node of
 kind 1, which each end sends once.
 
 ```
-u32  length, with bit 31 set: 20 with no field
+u32  length, with bit 31 set: 22 with no field
 u8   kind = 1
 u8   version of the kind = 1
 u32  CRC-32C of everything after it
 u64  cluster id
 u16  node number
+u16  node number the hello is meant for: the replica dialled, or in an
+     answer the node that dialled
 u16  lowest version of the peer protocol the node speaks
 u16  highest version of the peer protocol the node speaks
 ...  fields to the end of the frame: u8 id, u8 length, that many bytes
@@ -741,14 +743,19 @@ id 1 is kept for the address a node says it listens at.
    fields do not fill it, one whose range holds no version (a lowest of 0,
    or a lowest above the highest), and a hello that has not come whole
    within the setup time, 2 seconds.
-3. The node that accepts checks the cluster and the node. Over TLS the node
-   must be the replica its certificate proved. Over plain TCP a node number
-   that is a replica of the group is the sender each message on the
-   connection must then name (rule 2 of section 11.4). It answers with its
-   own hello, whether it takes the connection or not, so that the other end
-   can tell why, and closes the connection if it does not take it.
-4. The node that dialled checks the answer: the cluster, that the node is
-   the one it dialled, and the version (section 11.3).
+3. The node that accepts checks the cluster, that the hello is meant for
+   it, and the node. A hello meant for another node is refused before the
+   connection counts as that peer's, so a node with a wrong list of peers
+   cannot take the place of a live connection. Over TLS the node must be
+   the replica its certificate proved. Over plain TCP a node number that is
+   a replica of the group is the sender each message on the connection must
+   then name (rule 2 of section 11.4). It answers with its own hello, meant
+   for the node that dialled, whether it takes the connection or not, so
+   that the other end can tell why, and closes the connection if it does
+   not take it.
+4. The node that dialled checks the answer: the cluster, that it is meant
+   for it, that the node is the one it dialled, and the version (section
+   11.3).
 5. From then on, frames go one way, from the node that dialled. A frame of
    the node of a kind the reader does not know, a second hello among them,
    is skipped by its length and counted.
@@ -764,8 +771,9 @@ same answer, so no byte says it.
 If the ranges share no version, both ends refuse the link, name why (no
 shared version, with both ranges) and count it. The node that dialled tries
 again later, since the other may be upgraded in the meantime. A hello of
-another cluster, or from a node other than the one dialled, is refused the
-same way, with a reason of its own.
+another cluster, or a link that reached a node other than the one dialled,
+is refused the same way, with a reason of its own; both ends of such a link
+record the same reason, the node meant and the node reached.
 
 Every message on a link is written and read at the link's version.
 

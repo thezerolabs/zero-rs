@@ -50,13 +50,14 @@ fn message(from: u16, view: u64) -> Bytes {
 /// The hello a node of cluster 0, as the links here are, sends first on
 /// each connection: a frame of the node, as bit 31 of its length says, of
 /// kind 1 and of the first version of that kind, with the CRC-32C of what
-/// follows it, then the cluster, the node `from`, and the lowest and
-/// highest versions of the peer protocol it speaks, here those a node
-/// speaks unless told otherwise.
-fn hello(from: u16) -> Vec<u8> {
+/// follows it, then the cluster, the node `from`, the node `to` it is meant
+/// for, and the lowest and highest versions of the peer protocol it speaks,
+/// here those a node speaks unless told otherwise.
+fn hello(from: u16, to: u16) -> Vec<u8> {
     let versions = zr_cluster::Versions::RELEASED;
     let mut rest = 0u64.to_le_bytes().to_vec();
     rest.extend_from_slice(&from.to_le_bytes());
+    rest.extend_from_slice(&to.to_le_bytes());
     rest.extend_from_slice(&versions.lowest().to_le_bytes());
     rest.extend_from_slice(&versions.highest().to_le_bytes());
     let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
@@ -67,16 +68,17 @@ fn hello(from: u16) -> Vec<u8> {
     out
 }
 
-/// A connection to `links` that has said the hello of node `from`, and read
-/// the hello the node answers with: replica 1's, of the same cluster.
+/// A connection to `links`, replica 1, that has said the hello of node
+/// `from`, and read the hello the node answers with: replica 1's, of the
+/// same cluster, meant for `from`.
 #[track_caller]
 fn said_hello(links: &TcpLinks, from: u16) -> TcpStream {
     let mut conn = TcpStream::connect(links.local_addr()).unwrap();
-    conn.write_all(&hello(from)).unwrap();
+    conn.write_all(&hello(from, 1)).unwrap();
     conn.set_read_timeout(Some(PATIENCE)).unwrap();
-    let mut answer = [0u8; 24];
+    let mut answer = [0u8; 26];
     conn.read_exact(&mut answer).unwrap();
-    assert_eq!(answer[..], hello(1)[..]);
+    assert_eq!(answer[..], hello(1, from)[..]);
     conn
 }
 
@@ -199,7 +201,7 @@ fn a_plain_connection_that_stops_inside_its_hello_is_closed_when_its_setup_times
     let began = Instant::now();
     let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
     // The length of a hello and the first half of it, then nothing.
-    let bytes = hello(0);
+    let bytes = hello(0, 1);
     conn.write_all(&bytes[..bytes.len() / 2]).unwrap();
     closed(&mut conn);
     let held = began.elapsed();
@@ -216,7 +218,7 @@ fn a_plain_connection_closed_before_its_whole_hello_is_counted_as_abandoned() {
     let (la, _ca, lb, cb) = pair(LinkConfig::default());
     // The length of a hello and the first half of it, then the peer closes
     // the connection; and a connection closed before a byte.
-    let bytes = hello(0);
+    let bytes = hello(0, 1);
     for sent in [bytes.len() / 2, 0] {
         let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
         conn.write_all(&bytes[..sent]).unwrap();
