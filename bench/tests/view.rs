@@ -35,6 +35,7 @@ const FIELDS: [&str; 37] = [
     "commit_p50_us",
     "commit_p99_us",
     "commit_max_us",
+    "commit_total_s",
     "lookups",
     "get_p50_ns",
     "get_p99_ns",
@@ -129,6 +130,10 @@ fn check_counts(f: &HashMap<String, String>, records: u64, from: u64, view_entri
     assert!(number(f, "last_tenth_per_s") > 0.0);
     assert!(number(f, "step_max_us") >= number(f, "step_p50_us"));
     assert!(number(f, "commit_max_us") >= number(f, "commit_p50_us"));
+    // Every commit is made inside a step, so the time in commits is a part
+    // of take-in.
+    assert!(number(f, "commit_total_s") > 0.0);
+    assert!(number(f, "commit_total_s") <= number(f, "take_in_s"));
     assert!(number(f, "source_per_s") > 0.0);
     // Resident memory is read where the system says it, and not elsewhere.
     let rss = &f["rss_bytes_per_entry"];
