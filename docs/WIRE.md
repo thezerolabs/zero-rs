@@ -734,7 +734,9 @@ sends again what matters.
 5. An addition a node can do without comes as a new tag, which a node that
    does not know it drops and counts while the link stays up; or, if it is
    not a partition's, as a new kind of frame of the node, which a node that
-   does not know it skips and counts.
+   does not know it skips and counts. Either is one a node can do without,
+   and a node that sends it never waits on an answer to it from a node at
+   an older version.
 6. The protocol identifier `zr-peer` names the framing below the hello. It
    does not change with the version.
 7. Version 1 is the messages as release 0.2 sends them, with no hello, so a
