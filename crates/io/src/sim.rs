@@ -3623,10 +3623,13 @@ mod tests {
         );
     }
 
-    /// Writes at random to three files of a disk that shares full flushes
-    /// and fails some syncs and flushes, crashes it, and returns the
-    /// outcomes of the write-and-syncs, which of them succeeded, the files
-    /// and the disk's counters.
+    /// Writes at random to three files of a disk that shares full flushes,
+    /// fails some syncs and flushes and scrambles torn sectors, crashes it,
+    /// and returns the outcomes of the write-and-syncs, which of them
+    /// succeeded, the files and the disk's counters. Each write fills a
+    /// write unit of its own, as a writer that keeps what it acknowledged out
+    /// of the way of its next writes does: a torn write then covers no
+    /// sector in part, and no sector of another write is scrambled.
     #[allow(clippy::type_complexity)]
     fn shared_run(
         seed: u64,
@@ -3646,6 +3649,7 @@ mod tests {
         });
         disk.set_shared_full_flush(true);
         let dir = disk.dir("p");
+        let unit = dir.write_unit() as u64;
         let mut files: Vec<_> = (0..3)
             .map(|i| dir.create(&format!("f{i}")).unwrap())
             .collect();
@@ -3664,9 +3668,11 @@ mod tests {
                     }
                 }
                 if on_way[i].is_none() && rng.chance(1, 2) {
-                    let data = (step * 3 + i as u64).to_le_bytes().to_vec();
-                    f.begin_write_sync(step * 8, data.clone()).unwrap();
-                    on_way[i] = Some((step * 8, data));
+                    let data = (step * 3 + i as u64)
+                        .to_le_bytes()
+                        .repeat(unit as usize / 8);
+                    f.begin_write_sync(step * unit, data.clone()).unwrap();
+                    on_way[i] = Some((step * unit, data));
                 }
                 if rng.chance(1, 50) {
                     let _ = f.sync();
