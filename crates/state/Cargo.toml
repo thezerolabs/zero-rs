@@ -1,0 +1,12 @@
+[package]
+name = "zero-rs-state"
+description = "zero-rs: the store of a partition's tables: versions published by the standby, and the store in memory."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-base.workspace = true
+sha2.workspace = true
