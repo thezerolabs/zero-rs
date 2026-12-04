@@ -456,9 +456,20 @@ fn two_nodes_that_share_no_version_refuse_the_link_at_both_ends_and_say_why() {
     }
     // Every refusal is counted, and a refusal that comes again is counted
     // on its entry rather than taking another: each node keeps two, one
-    // for each end of its link.
+    // for each end of its link. A node that stops while the other's hello
+    // is on its way leaves that hello without an answer, which the other
+    // records too, as such.
     for links in [&la, &lb] {
-        let refusals = links.refusals();
+        let (refusals, unanswered): (Vec<Refusal>, Vec<Refusal>) = links
+            .refusals()
+            .into_iter()
+            .partition(|r| matches!(r.why, LinkRefusal::NoSharedVersion { .. }));
+        assert!(
+            unanswered
+                .iter()
+                .all(|r| r.dialled && matches!(r.why, LinkRefusal::NoAnswer(_))),
+            "{unanswered:?}"
+        );
         assert_eq!(refusals.len(), 2, "{refusals:?}");
         let times: u64 = refusals.iter().map(|r| r.times).sum();
         assert_eq!(links.stats().versions_refused, times, "{refusals:?}");

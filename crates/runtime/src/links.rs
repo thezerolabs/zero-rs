@@ -545,6 +545,22 @@ pub enum LinkRefusal {
     /// The peer did not open with a hello, or sent one that is not whole
     /// and sound: a node of a release before hellos, or no node at all.
     NoHello,
+    /// The peer took the connection this node dialled and did not answer
+    /// its hello: a node still starting, or too loaded to answer in time, a
+    /// node that refused the connection before reading the hello, or no
+    /// node at all. Recorded at the end that dialled only.
+    NoAnswer(Unanswered),
+}
+
+/// How a hello went without an answer ([`LinkRefusal::NoAnswer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unanswered {
+    /// No whole answer came in the two seconds a setup may take.
+    Late,
+    /// The peer closed the connection, or gave up on it, before a whole
+    /// answer came.
+    Left,
 }
 
 impl fmt::Display for LinkRefusal {
@@ -564,6 +580,12 @@ impl fmt::Display for LinkRefusal {
                 "the link found replica {said} where it expected replica {expected}"
             ),
             LinkRefusal::NoHello => f.write_str("the peer did not open with a hello"),
+            LinkRefusal::NoAnswer(Unanswered::Late) => {
+                f.write_str("the peer gave no answer to the hello within two seconds")
+            }
+            LinkRefusal::NoAnswer(Unanswered::Left) => {
+                f.write_str("the peer closed the connection without answering the hello")
+            }
         }
     }
 }
@@ -1230,10 +1252,11 @@ impl TcpLinks {
         self.local
     }
 
-    /// The links refused at their hello, the newest last: up to 16, each
-    /// with how many times it was refused for the same reason, at the same
-    /// end. A link refused is counted in [`LinkStats`] too; this says why.
-    /// Nothing is logged here: an embedding program logs from it.
+    /// The links refused at their hello, and the hellos this node said that
+    /// got no answer, the newest last: up to 16, each with how many times
+    /// it was refused for the same reason, at the same end. A link refused
+    /// is counted in [`LinkStats`] too; this says why. Nothing is logged
+    /// here: an embedding program logs from it.
     pub fn refusals(&self) -> Vec<Refusal> {
         lock(&self.state.refusals).iter().copied().collect()
     }
@@ -1771,7 +1794,10 @@ fn gather(rx: &Receiver<Queued>, first: Queued, mut each: impl FnMut(u16, &Bytes
 /// version of the peer protocol it speaks, once the answer has come and
 /// names the replica dialled, of this node's cluster, speaking a version in
 /// common with this node. An answer this node would not take is recorded
-/// with why.
+/// with why, as is a hello that got no answer: the peer closed the
+/// connection, or said nothing within the setup time. A connection that
+/// could not be made, or set up, is not recorded: it is counted in
+/// [`LinkStats::failed`], and the security says why.
 fn open(
     state: &State,
     to: u16,
@@ -1789,15 +1815,30 @@ fn open(
             state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline
         })?,
     };
-    stream.write_all(&node.hello(to).bytes())?;
-    stream.flush()?;
     let refused = |why: LinkRefusal| {
         state.refuse(Some(to), address(addr), true, why);
         io::Error::new(io::ErrorKind::ConnectionRefused, why.to_string())
     };
+    let stopping = || state.stop.load(Ordering::Relaxed);
+    let said = stream
+        .write_all(&node.hello(to).bytes())
+        .and_then(|()| stream.flush());
+    match said {
+        Ok(()) => {}
+        Err(e) if peer_left(&e) && !stopping() => {
+            return Err(refused(LinkRefusal::NoAnswer(Unanswered::Left)));
+        }
+        Err(e) => return Err(e),
+    }
     let theirs = match read_hello(state, &mut *stream, deadline) {
         Ok(hello) => hello,
         Err(Opening::NotHello) => return Err(refused(LinkRefusal::NoHello)),
+        Err(Opening::Short(Short::Late)) => {
+            return Err(refused(LinkRefusal::NoAnswer(Unanswered::Late)));
+        }
+        Err(Opening::Short(Short::Left)) if !stopping() => {
+            return Err(refused(LinkRefusal::NoAnswer(Unanswered::Left)));
+        }
         Err(Opening::Short(short)) => {
             return Err(io::Error::other(format!(
                 "no answer to the hello: {short:?}"
@@ -2544,6 +2585,9 @@ mod tests {
             .start(Arc::new(Collect(Mutex::new(Vec::new()))))
             .unwrap();
         let answers = [hello(7, 2, 0), hello(9, 1, 0)];
+        // The listener is handed back and kept: a connection made after the
+        // two answers waits in its queue, unanswered, rather than being
+        // reset, which the dialler would record as a hello with no answer.
         let answering = std::thread::spawn(move || {
             for answer in answers {
                 let (mut conn, _) = fake.accept().unwrap();
@@ -2552,6 +2596,7 @@ mod tests {
                 assert_eq!(Hello::read(&theirs[4..]), Some(hello(7, 0, 1)));
                 conn.write_all(&answer.bytes()).unwrap();
             }
+            fake
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while links.refusals().len() < 2 {
@@ -2559,7 +2604,7 @@ mod tests {
             links.send(1, AT, message_from(0));
             std::thread::sleep(Duration::from_millis(5));
         }
-        answering.join().unwrap();
+        let _fake = answering.join().unwrap();
         let why: Vec<LinkRefusal> = links.refusals().iter().map(|r| r.why).collect();
         assert_eq!(
             why,
