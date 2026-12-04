@@ -118,7 +118,7 @@ pub struct ClusterConfig {
     pub store: LogStore,
     /// The versions of the peer protocol each replica speaks when the group
     /// is made, by replica number; each must be within
-    /// [`Versions::KNOWN`]. Two replicas speak the highest version both
+    /// [`Versions::known`]. Two replicas speak the highest version both
     /// hold, and send each other nothing if they hold none, as a link whose
     /// hello was refused. [`ClusterWorld::set_versions`] changes a
     /// replica's at its next start.
@@ -714,7 +714,7 @@ impl ClusterWorld {
             .map(|i| {
                 let versions = (cfg.versions)(i as u16);
                 assert!(
-                    versions.within(Versions::KNOWN),
+                    versions.within(Versions::known()),
                     "replica {i}: {versions} of the peer protocol, which this build does not all know"
                 );
                 let disk = SimDisk::new(rng.next_u64(), SimClock::new(0));
@@ -1706,10 +1706,10 @@ impl ClusterWorld {
     ///
     /// # Panics
     ///
-    /// If `versions` is not within [`Versions::KNOWN`].
+    /// If `versions` is not within [`Versions::known`].
     pub fn set_versions(&mut self, i: usize, versions: Versions) {
         assert!(
-            versions.within(Versions::KNOWN),
+            versions.within(Versions::known()),
             "replica {i}: {versions} of the peer protocol, which this build does not all know"
         );
         self.nodes[i].next_versions = Some(versions);

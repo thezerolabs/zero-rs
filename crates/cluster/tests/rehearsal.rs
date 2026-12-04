@@ -1,0 +1,119 @@
+//! The version of the peer protocol made up for the tests of a group whose
+//! nodes speak different versions. A process knows it only once a test has
+//! asked for it, as this one does, in a process of its own: a test of what
+//! a build knows unasked runs in another.
+
+use bytes::Bytes;
+use zero_rs_cluster::{Body, DecodeError, Message, Versions};
+
+/// One message of each tag.
+fn every_tag() -> Vec<Body> {
+    let frame = Bytes::from_static(b"frame");
+    vec![
+        Body::Prepare {
+            commit: 3,
+            frame: frame.clone(),
+        },
+        Body::PrepareOk {
+            head: 6,
+            hash: 99,
+            round: 4,
+            lease: 100_000_000,
+        },
+        Body::Commit {
+            commit: 4,
+            head: 6,
+            round: 2,
+        },
+        Body::StartViewChange,
+        Body::DoViewChange {
+            log_view: 1,
+            commit: 2,
+            head: 6,
+            head_hash: 5,
+        },
+        Body::StartView { commit: 2, head: 6 },
+        Body::HeadersRequest { after: 4 },
+        Body::Headers {
+            normal: true,
+            log_view: 2,
+            head: 6,
+            head_hash: 8,
+            after: 4,
+            after_hash: 77,
+            base: 3,
+            base_hash: 41,
+            headers: Vec::new(),
+        },
+        Body::RepairRequest { first: 5, hash: 9 },
+        Body::Repair {
+            first: 5,
+            hash: 9,
+            base: 11,
+            frame: Some(frame),
+        },
+        Body::Recovery { nonce: 12 },
+        Body::RecoveryResponse {
+            nonce: 12,
+            commit: 3,
+            head: 6,
+        },
+        Body::InstallSnap {
+            snap_lsn: 40,
+            total_len: 100,
+            base: 38,
+            base_hash: 0xabc,
+            offset: 64,
+            crc: 0x1234_5678,
+            chunk: Bytes::from_static(b"chunk"),
+        },
+        Body::SnapRequest {
+            snap_lsn: 40,
+            offset: 64,
+        },
+        Body::PreVote { nonce: 13 },
+        Body::PreVoteAnswer {
+            nonce: 13,
+            yes: true,
+        },
+    ]
+}
+
+#[test]
+fn at_the_rehearsed_version_an_acknowledgement_is_longer_and_neither_version_reads_the_other() {
+    let newest_known = Versions::KNOWN.highest();
+    let rehearsed_version = Versions::rehearse();
+    assert_eq!(rehearsed_version, newest_known + 1);
+    assert_eq!(Versions::known().highest(), rehearsed_version);
+    assert!(!Versions::RELEASED.contains(rehearsed_version));
+    let newest_version = Versions::RELEASED.highest();
+    for body in every_tag() {
+        let m = Message::new(7, 3, 2, 9, body);
+        let (mut newest, mut rehearsed) = (Vec::new(), Vec::new());
+        m.encode_at(newest_version, &mut newest).unwrap();
+        m.encode_at(rehearsed_version, &mut rehearsed).unwrap();
+        let (newest, rehearsed) = (Bytes::from(newest), Bytes::from(rehearsed));
+        assert_eq!(
+            Message::decode_at(rehearsed_version, &rehearsed).as_ref(),
+            Ok(&m)
+        );
+        if !matches!(m.body, Body::PrepareOk { .. }) {
+            // Every other message is the same at both versions.
+            assert_eq!(newest, rehearsed, "{m:?}");
+            continue;
+        }
+        assert_eq!(rehearsed.len(), newest.len() + 8);
+        assert_eq!(
+            Message::decode_at(newest_version, &rehearsed),
+            Err(DecodeError::Malformed("bytes after the message"))
+        );
+        assert_eq!(
+            Message::decode_at(rehearsed_version, &newest),
+            Err(DecodeError::Malformed("message cut short"))
+        );
+        let mut wrong = rehearsed.to_vec();
+        let n = wrong.len();
+        wrong[n - 1] ^= 1;
+        assert!(Message::decode_at(rehearsed_version, &Bytes::from(wrong)).is_err());
+    }
+}

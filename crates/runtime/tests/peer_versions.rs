@@ -2,11 +2,13 @@
 //! messages replicas send each other, over real links on one machine: what
 //! a group upgraded one node at a time goes through.
 //!
-//! The released builds speak one version. These tests run in a build with
-//! the `upgrade-rehearsal` feature, which knows a second one, made up for
-//! them, in which a replica's acknowledgement of a prepared batch is longer
-//! than in the first: a pair that spoke the wrong version could not read
-//! each other's acknowledgements.
+//! The newest release speaks one version. These tests run in a process
+//! that also knows the one after it, made up for them and known only once
+//! a test asks for it as it runs ([`Versions::rehearse`]), in which a
+//! replica's acknowledgement of a prepared batch is longer than in the
+//! newest: a pair that spoke the wrong version could not read each other's
+//! acknowledgements. A node not yet upgraded speaks the newest version a
+//! release speaks; an upgraded one the made-up one too.
 
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
@@ -39,6 +41,18 @@ fn quick(c: &mut ReplicaConfig) {
 
 fn versions(lowest: u16, highest: u16) -> Versions {
     Versions::new(lowest, highest).unwrap()
+}
+
+/// The newest version a release speaks, which a node not yet upgraded
+/// speaks here.
+fn old() -> u16 {
+    Versions::RELEASED.highest()
+}
+
+/// The version after [`old`], made up for these tests, which an upgraded
+/// node speaks here too. This process knows it from the first call on.
+fn new() -> u16 {
+    Versions::rehearse()
 }
 
 /// A disk in memory whose writes take no time.
@@ -183,20 +197,21 @@ fn wait_for(what: impl Fn() -> bool) {
 fn replicas_whose_versions_overlap_commit_with_each_pair_at_the_highest_version_it_shares() {
     // Node 0 has not been upgraded; nodes 1 and 2 have, and still speak
     // the version node 0 speaks.
-    let (mut nodes, links) = group(&[versions(1, 1), versions(1, 2), versions(1, 2)]);
+    let (old, new) = (old(), new());
+    let (mut nodes, links) = group(&[versions(old, old), versions(old, new), versions(old, new)]);
     let mut sum = 0;
     for i in 1..=20u64 {
         sum += i;
         assert_eq!(deposit(&nodes, "alice", u128::from(i), i), sum);
     }
     // Each pair speaks the highest version both know: node 0 speaks the
-    // first to both, nodes 1 and 2 the second to each other.
-    wait_for(|| spoken(&links[0], 0, 3) == [0, 1, 1]);
-    wait_for(|| spoken(&links[1], 1, 3) == [1, 0, 2]);
-    wait_for(|| spoken(&links[2], 2, 3) == [1, 2, 0]);
+    // old one to both, nodes 1 and 2 the new one to each other.
+    wait_for(|| spoken(&links[0], 0, 3) == [0, old, old]);
+    wait_for(|| spoken(&links[1], 1, 3) == [old, 0, new]);
+    wait_for(|| spoken(&links[2], 2, 3) == [old, new, 0]);
 
     // With node 0 stopped, nodes 1 and 2 are the only quorum there is, and
-    // they speak the second version to each other.
+    // they speak the new version to each other.
     nodes[0].take().unwrap().shutdown();
     for i in 21..=40u64 {
         sum += i;
@@ -278,13 +293,14 @@ fn links_speak_their_highest_version_until_a_hello_says_otherwise_and_a_peer_sta
         .collect();
     let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
     let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let (old, new) = (old(), new());
     let (mut nodes, mut links) = (Vec::new(), Vec::new());
     for (me, listener) in listeners.into_iter().enumerate() {
         let (node, tcp) = started(
             me as u16,
             listener,
             &peers,
-            versions(1, 2),
+            versions(old, new),
             &disks[me],
             true,
         );
@@ -301,19 +317,20 @@ fn links_speak_their_highest_version_until_a_hello_says_otherwise_and_a_peer_sta
     };
     more(&nodes, &mut sum);
     more(&nodes, &mut sum);
-    // Every node speaks versions 1 to 2, so every link comes to speak 2;
-    // a node that encodes at 2 before a link's first hello loses nothing.
+    // Every node speaks the old and the new version, so every link comes
+    // to speak the new one; a node that encodes at it before a link's
+    // first hello loses nothing.
     for tcp in &links {
         let stats = tcp.stats();
         assert_eq!(stats.stale, 0, "{stats:?}");
     }
     for (i, tcp) in links.iter().enumerate() {
-        wait_for(|| spoken(tcp, i, 3).iter().all(|&v| v == 0 || v == 2));
+        wait_for(|| spoken(tcp, i, 3).iter().all(|&v| v == 0 || v == new));
     }
 
     // Node 2 is started again on its disk and at its address, first with
-    // only version 1, then with versions 1 to 2 again.
-    for range in [versions(1, 1), versions(1, 2)] {
+    // only the old version, then with both again.
+    for range in [versions(old, old), versions(old, new)] {
         nodes[2].take().unwrap().shutdown();
         links[2].stop();
         let before: Vec<u64> = links.iter().map(|l| l.stats().stale).collect();
@@ -370,10 +387,12 @@ impl Inbound for Collect {
 }
 
 /// A message of the cluster from replica `from`, which `view` tells apart
-/// from the others, at the first version.
-fn message(from: u16, view: u64) -> Bytes {
+/// from the others, at `version`.
+fn message(from: u16, view: u64, version: u16) -> Bytes {
     let mut out = Vec::new();
-    Message::new(CLUSTER, 0, from, view, Body::StartViewChange).encode(&mut out);
+    Message::new(CLUSTER, 0, from, view, Body::StartViewChange)
+        .encode_at(version, &mut out)
+        .unwrap();
     Bytes::from(out)
 }
 
@@ -414,7 +433,8 @@ fn refusal(links: &TcpLinks, peer: u16, dialled: bool) -> Option<Refusal> {
 #[test]
 fn two_nodes_that_share_no_version_refuse_the_link_at_both_ends_and_say_why() {
     // Node 1 speaks only a version that node 0 does not know.
-    let (la, ca, lb, cb) = pair(versions(1, 1), versions(2, 2));
+    let (old, new) = (old(), new());
+    let (la, ca, lb, cb) = pair(versions(old, old), versions(new, new));
     // Each sends to the other until both ends of both links have refused.
     let deadline = Instant::now() + PATIENCE;
     let mut view = 0;
@@ -424,8 +444,8 @@ fn two_nodes_that_share_no_version_refuse_the_link_at_both_ends_and_say_why() {
     {
         assert!(Instant::now() < deadline, "the links were not refused");
         view += 1;
-        la.send(1, 1, message(0, view));
-        lb.send(0, 2, message(1, view));
+        la.send(1, old, message(0, view, old));
+        lb.send(0, new, message(1, view, new));
         std::thread::sleep(Duration::from_millis(20));
     }
     la.stop();
@@ -439,8 +459,8 @@ fn two_nodes_that_share_no_version_refuse_the_link_at_both_ends_and_say_why() {
 
     // Each end names why, with both ranges: the dialler from the hello the
     // other answered with, the acceptor from the one it was sent.
-    let ours = versions(1, 1);
-    let theirs = versions(2, 2);
+    let ours = versions(old, old);
+    let theirs = versions(new, new);
     for (links, peer, ours, theirs) in [(&la, 1, ours, theirs), (&lb, 0, theirs, ours)] {
         for dialled in [true, false] {
             let r = refusal(links, peer, dialled).unwrap();

@@ -5,7 +5,7 @@
 //! Each step delivers every message in flight, carries out every disk
 //! operation given so far, moves the clock on by a millisecond and lets every
 //! replica's timers run. An exchange does the first two while time stands
-//! still. Every message goes through the codec.
+//! still. Every message goes through the codec, at [`VERSION`].
 
 #![allow(dead_code)]
 
@@ -14,7 +14,12 @@ use std::collections::{BTreeMap, VecDeque};
 use bytes::Bytes;
 use zero_rs_cluster::{
     BatchState, Body, Boot, Config, DiskDone, DiskOp, Found, Message, Output, Replica, Role,
+    Versions,
 };
+
+/// The version of the peer protocol the replicas here speak: the newest a
+/// release speaks.
+pub const VERSION: u16 = Versions::RELEASED.highest();
 use zr_core::{Lsn, Records, Refusal};
 use zr_wal::SuperblockState;
 use zr_wal::batch::{check_batch, decode_batch_header};
@@ -466,7 +471,9 @@ impl Group {
                         *chunk = Bytes::from(bytes);
                     }
                     let mut buf = Vec::new();
-                    message.encode(&mut buf);
+                    message
+                        .encode_at(VERSION, &mut buf)
+                        .expect("a release knows the version it speaks");
                     if self.recording {
                         let role = self.nodes[i].roles.last().map(|r| r.1);
                         self.sent.push((i as u16, to, message, role));
@@ -505,7 +512,7 @@ impl Group {
                 .any(|n| n.replica.is_some() && !n.store.paused && n.store.ready());
         let msgs: Vec<(u16, Bytes)> = self.net.drain(..).collect();
         for (to, bytes) in msgs {
-            let m = Message::decode(&bytes).expect("a message reads back");
+            let m = Message::decode_at(VERSION, &bytes).expect("a message reads back");
             if self.blocked[m.from as usize][to as usize] {
                 continue;
             }

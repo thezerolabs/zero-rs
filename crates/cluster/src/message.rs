@@ -23,6 +23,7 @@
 //! is installed.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use zr_core::Lsn;
@@ -229,10 +230,11 @@ pub enum Body {
 #[non_exhaustive]
 pub enum DecodeError {
     /// A tag that no message of the version has: a message added in a
-    /// later version, which a node that does not know it drops. Its header,
-    /// which every message begins with, was whole.
+    /// later version, which a node that does not know it drops. Its first
+    /// 15 bytes, which every message of every version begins with, were
+    /// whole; what follows them may be of any length.
     UnknownTag(u8),
-    /// A version of the peer protocol this build does not know.
+    /// A version of the peer protocol this process does not know.
     UnknownVersion(u16),
     /// Bytes that are not a message of the version, and what is wrong.
     Malformed(&'static str),
@@ -282,22 +284,30 @@ const NEWEST: u16 = 1;
 
 /// A version made up for the tests of groups whose nodes speak different
 /// versions, one past the newest, so that it is never a version a release
-/// speaks. Only a build with the `upgrade-rehearsal` feature knows it.
+/// speaks. A process knows it only once a test has asked it to, as it runs
+/// ([`Versions::rehearse`]), so what a version means never hangs on how
+/// the build was made.
 const REHEARSED: u16 = NEWEST + 1;
 
-/// The newest version this build can encode and read.
-const HIGHEST_KNOWN: u16 = if cfg!(feature = "upgrade-rehearsal") {
-    REHEARSED
-} else {
-    NEWEST
-};
+/// Whether a test of upgrades has asked this process to know
+/// [`REHEARSED`]. Read only for a version past the newest, so a version a
+/// release speaks never reads it.
+static REHEARSING: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process can encode and read `version`: one from the first
+/// to the newest, or the version made up for tests once a test asked for
+/// it.
+fn knows(version: u16) -> bool {
+    (FIRST..=NEWEST).contains(&version) || rehearsed(version)
+}
 
 /// Whether a message of `version` is of the version made up for the tests
-/// of upgrades, in which a [`Body::PrepareOk`] ends with the head
-/// inverted: a pair of nodes that agreed on the wrong version could not
-/// read each other's acknowledgements.
+/// of upgrades, which this process has been asked to know, in which a
+/// [`Body::PrepareOk`] ends with the head inverted: a pair of nodes that
+/// agreed on the wrong version could not read each other's
+/// acknowledgements.
 fn rehearsed(version: u16) -> bool {
-    cfg!(feature = "upgrade-rehearsal") && version == REHEARSED
+    version == REHEARSED && REHEARSING.load(Ordering::Relaxed)
 }
 
 /// A range of versions of the peer protocol: those a node speaks, from the
@@ -311,11 +321,39 @@ pub struct Versions {
 }
 
 impl Versions {
-    /// The versions this build can encode and read.
+    /// The versions a build of this source can encode and read.
     pub const KNOWN: Versions = Versions {
         lowest: FIRST,
-        highest: HIGHEST_KNOWN,
+        highest: NEWEST,
     };
+
+    /// The versions this process can encode and read: [`Versions::KNOWN`],
+    /// and the version made up for the tests of upgrades past it once a
+    /// test has asked for it.
+    pub fn known() -> Versions {
+        let highest = if REHEARSING.load(Ordering::Relaxed) {
+            REHEARSED
+        } else {
+            NEWEST
+        };
+        Versions {
+            lowest: FIRST,
+            highest,
+        }
+    }
+
+    /// For tests alone: makes this process know, from now on, a version of
+    /// the peer protocol made up for the tests of a group whose nodes speak
+    /// different versions, and returns it. It is the one past
+    /// [`Versions::KNOWN`], at which a [`Body::PrepareOk`] ends with its
+    /// head inverted, so that a pair of nodes that agreed on the wrong
+    /// version could not read each other's acknowledgements. No release
+    /// speaks it, and a process that runs a group must never call this.
+    #[doc(hidden)]
+    pub fn rehearse() -> u16 {
+        REHEARSING.store(true, Ordering::Relaxed);
+        REHEARSED
+    }
 
     /// The versions a node speaks unless told otherwise: the newest alone,
     /// since no earlier release says its versions in a hello, so none
@@ -443,17 +481,13 @@ impl Message {
         }
     }
 
-    /// Appends the encoding of the message at the first version of the
-    /// peer protocol to `out`.
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        self.write(FIRST, out);
-    }
-
     /// Appends the encoding of the message at `version` of the peer
-    /// protocol to `out`: the version of the link it goes over. A version
-    /// this build does not know is refused, and nothing is appended.
+    /// protocol to `out`: the version of the link it goes over. There is no
+    /// version by default: a message means what its version says. A
+    /// version this process does not know ([`Versions::known`]) is refused,
+    /// and nothing is appended.
     pub fn encode_at(&self, version: u16, out: &mut Vec<u8>) -> Result<(), UnknownVersion> {
-        if !Versions::KNOWN.contains(version) {
+        if !knows(version) {
             return Err(UnknownVersion(version));
         }
         self.write(version, out);
@@ -621,22 +655,17 @@ impl Message {
         }
     }
 
-    /// Reads one message of the first version of the peer protocol that
-    /// fills `bytes` exactly. Batches in it are slices of `bytes`, not
-    /// copies. Nothing is allocated before the lengths it depends on are
-    /// checked against what is there.
-    pub fn decode(bytes: &Bytes) -> Result<Message, DecodeError> {
-        Message::read(FIRST, bytes)
-    }
-
     /// Reads one message of `version` of the peer protocol, the version of
-    /// the link it came over, that fills `bytes` exactly, as
-    /// [`Message::decode`] does. A tag the version does not have is
-    /// [`DecodeError::UnknownTag`], once the header every message begins
-    /// with is whole: a message added in a later version, which the caller
-    /// drops and counts.
+    /// the link it came over, that fills `bytes` exactly. Batches in it are
+    /// slices of `bytes`, not copies. Nothing is allocated before the
+    /// lengths it depends on are checked against what is there. A tag the
+    /// version does not have is [`DecodeError::UnknownTag`] once the first
+    /// 15 bytes, which every message of every version begins with, are
+    /// whole, however long what follows them is: a message added in a later
+    /// version, which the caller drops and counts. A version this process
+    /// does not know ([`Versions::known`]) is refused.
     pub fn decode_at(version: u16, bytes: &Bytes) -> Result<Message, DecodeError> {
-        if !Versions::KNOWN.contains(version) {
+        if !knows(version) {
             return Err(DecodeError::UnknownVersion(version));
         }
         Message::read(version, bytes)
@@ -648,6 +677,11 @@ impl Message {
         let cluster_id = r.u64()?;
         let partition = r.u32()?;
         let from = r.u16()?;
+        // Every version has the same tags so far; a later one that adds a
+        // tag says so here.
+        if !(PREPARE..=PRE_VOTE_ANSWER).contains(&tag) {
+            return Err(DecodeError::UnknownTag(tag));
+        }
         let view = r.u64()?;
         let body = match tag {
             PREPARE => Body::Prepare {
@@ -1011,9 +1045,9 @@ mod tests {
                 body,
             };
             let mut out = Vec::new();
-            m.encode(&mut out);
+            m.encode_at(NEWEST, &mut out).unwrap();
             let bytes = Bytes::from(out);
-            assert_eq!(Message::decode(&bytes).unwrap(), m);
+            assert_eq!(Message::decode_at(NEWEST, &bytes).unwrap(), m);
         }
     }
 
@@ -1028,15 +1062,18 @@ mod tests {
                 body,
             };
             let mut out = Vec::new();
-            m.encode(&mut out);
+            m.encode_at(NEWEST, &mut out).unwrap();
             for cut in 0..out.len() {
                 let bytes = Bytes::copy_from_slice(&out[..cut]);
-                assert!(Message::decode(&bytes).is_err(), "{m:?} cut at {cut}");
+                assert!(
+                    Message::decode_at(NEWEST, &bytes).is_err(),
+                    "{m:?} cut at {cut}"
+                );
             }
             out.push(0);
-            assert!(Message::decode(&Bytes::from(out)).is_err());
+            assert!(Message::decode_at(NEWEST, &Bytes::from(out)).is_err());
         }
-        assert!(Message::decode(&Bytes::from_static(&[0; 40])).is_err());
+        assert!(Message::decode_at(NEWEST, &Bytes::from_static(&[0; 40])).is_err());
     }
 
     #[test]
@@ -1125,11 +1162,11 @@ mod tests {
             },
         };
         let mut out = Vec::new();
-        m.encode(&mut out);
+        m.encode_at(NEWEST, &mut out).unwrap();
         let n = out.len();
         out[n - 2..].copy_from_slice(&u16::MAX.to_le_bytes());
         assert_eq!(
-            Message::decode(&Bytes::from(out)),
+            Message::decode_at(NEWEST, &Bytes::from(out)),
             Err(DecodeError::Malformed("more headers than bytes"))
         );
     }
@@ -1153,8 +1190,8 @@ mod tests {
         };
         let decode = |m: Message| {
             let mut out = Vec::new();
-            m.encode(&mut out);
-            Message::decode(&Bytes::from(out))
+            m.encode_at(NEWEST, &mut out).unwrap();
+            Message::decode_at(NEWEST, &Bytes::from(out))
         };
         assert!(decode(chunk(10, 20, 10)).is_ok());
         assert_eq!(
@@ -1312,15 +1349,14 @@ mod tests {
             // The header every message begins with: the tag, the cluster,
             // the partition, the sender and the view.
             let header = format!("{tag:02x}07000000000000000300000002000900000000000000");
-            for version in [None, Some(FIRST)] {
+            // There is no version by default: the lowest a build knows is
+            // the first, whose bytes are frozen.
+            for version in [Versions::KNOWN.lowest(), FIRST] {
                 let mut out = Vec::new();
-                match version {
-                    None => m.encode(&mut out),
-                    Some(version) => m.encode_at(version, &mut out).unwrap(),
-                }
+                m.encode_at(version, &mut out).unwrap();
                 assert_eq!(hex(&out), format!("{header}{after}"), "{m:?}");
                 let bytes = Bytes::from(out);
-                assert_eq!(Message::decode(&bytes).as_ref(), Ok(&m));
+                assert_eq!(Message::decode_at(version, &bytes).as_ref(), Ok(&m));
                 assert_eq!(Message::decode_at(FIRST, &bytes).as_ref(), Ok(&m));
             }
         }
@@ -1329,11 +1365,16 @@ mod tests {
     #[test]
     fn a_tag_the_version_does_not_have_is_told_apart_from_bytes_that_are_wrong() {
         let mut out = Vec::new();
-        Message::new(7, 3, 2, 9, Body::StartViewChange).encode(&mut out);
+        Message::new(7, 3, 2, 9, Body::StartViewChange)
+            .encode_at(FIRST, &mut out)
+            .unwrap();
         out[0] = 0xee;
         out.extend_from_slice(b"a body the version does not know");
         let bytes = Bytes::from(out);
-        assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownTag(0xee)));
+        assert_eq!(
+            Message::decode_at(NEWEST, &bytes),
+            Err(DecodeError::UnknownTag(0xee))
+        );
         assert_eq!(
             Message::decode_at(FIRST, &bytes),
             Err(DecodeError::UnknownTag(0xee))
@@ -1343,7 +1384,7 @@ mod tests {
         // however long what follows it is. Fewer are wrong bytes, whatever
         // the tag.
         assert_eq!(
-            Message::decode(&bytes.slice(..14)),
+            Message::decode_at(FIRST, &bytes.slice(..14)),
             Err(DecodeError::Malformed("message cut short"))
         );
         for len in [15, 16, 22] {
@@ -1365,7 +1406,7 @@ mod tests {
             assert_eq!(m.encode_at(version, &mut out), Err(UnknownVersion(version)));
             assert!(out.is_empty());
             let mut good = Vec::new();
-            m.encode(&mut good);
+            m.encode_at(NEWEST, &mut good).unwrap();
             assert_eq!(
                 Message::decode_at(version, &Bytes::from(good)),
                 Err(DecodeError::UnknownVersion(version))
@@ -1425,35 +1466,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "upgrade-rehearsal")]
-    #[test]
-    fn at_the_rehearsed_version_an_acknowledgement_is_longer_and_neither_version_reads_the_other() {
-        assert_eq!(Versions::KNOWN.highest(), REHEARSED);
-        for (body, _) in frozen() {
-            let m = Message::new(7, 3, 2, 9, body);
-            let (mut newest, mut rehearsed) = (Vec::new(), Vec::new());
-            m.encode_at(NEWEST, &mut newest).unwrap();
-            m.encode_at(REHEARSED, &mut rehearsed).unwrap();
-            let (newest, rehearsed) = (Bytes::from(newest), Bytes::from(rehearsed));
-            assert_eq!(Message::decode_at(REHEARSED, &rehearsed).as_ref(), Ok(&m));
-            if !matches!(m.body, Body::PrepareOk { .. }) {
-                // Every other message is the same at both versions.
-                assert_eq!(newest, rehearsed, "{m:?}");
-                continue;
-            }
-            assert_eq!(rehearsed.len(), newest.len() + 8);
-            assert_eq!(
-                Message::decode_at(NEWEST, &rehearsed),
-                Err(DecodeError::Malformed("bytes after the message"))
-            );
-            assert_eq!(
-                Message::decode_at(REHEARSED, &newest),
-                Err(DecodeError::Malformed("message cut short"))
-            );
-            let mut wrong = rehearsed.to_vec();
-            let n = wrong.len();
-            wrong[n - 1] ^= 1;
-            assert!(Message::decode_at(REHEARSED, &Bytes::from(wrong)).is_err());
-        }
-    }
+    // The version made up for the tests of upgrades is tested where a test
+    // can ask for it without the others here seeing it: in
+    // `tests/rehearsal.rs`, a process of its own.
 }

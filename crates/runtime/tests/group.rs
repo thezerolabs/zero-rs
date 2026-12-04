@@ -2309,7 +2309,9 @@ fn a_message_of_a_tag_this_node_does_not_know_is_dropped_counted_and_recorded_an
     // One it knows, after it on the same connection, is taken.
     let before = delivered(&node);
     let mut known = Vec::new();
-    Message::new(7, 0, 1, 1, Body::StartViewChange).encode(&mut known);
+    Message::new(7, 0, 1, 1, Body::StartViewChange)
+        .encode_at(1, &mut known)
+        .unwrap();
     conn.write_all(&frame(&known)).unwrap();
     wait_for(|| delivered(&node) > before);
 

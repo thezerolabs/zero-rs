@@ -411,13 +411,13 @@ impl LinkConfig {
                 ),
             ));
         }
-        if !self.versions.within(Versions::KNOWN) {
+        let known = Versions::known();
+        if !self.versions.within(known) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "versions ({}) must be among those of the peer protocol this build knows ({})",
-                    self.versions,
-                    Versions::KNOWN
+                    self.versions, known
                 ),
             ));
         }
@@ -2011,7 +2011,9 @@ mod tests {
     /// messages can be told apart.
     fn numbered(from: u16, n: u64) -> Bytes {
         let mut out = Vec::new();
-        zr_cluster::Message::new(7, 3, from, n, zr_cluster::Body::StartViewChange).encode(&mut out);
+        zr_cluster::Message::new(7, 3, from, n, zr_cluster::Body::StartViewChange)
+            .encode_at(Versions::RELEASED.highest(), &mut out)
+            .unwrap();
         Bytes::from(out)
     }
 
@@ -2748,7 +2750,8 @@ mod tests {
         let numbered = |n: u64| {
             let mut out = Vec::new();
             zr_cluster::Message::new(7, 3, 0, n, zr_cluster::Body::StartViewChange)
-                .encode(&mut out);
+                .encode_at(AT, &mut out)
+                .unwrap();
             Bytes::from(out)
         };
         let mut sent = 0u64;
