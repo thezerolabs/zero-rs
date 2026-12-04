@@ -3887,14 +3887,28 @@ mod tests {
     }
 
     /// The first 100 bytes of a file as a crash leaves them, after they were
-    /// synced and a second write, `offset` for `len` bytes, was not.
+    /// synced and a second write, `offset` for `len` bytes, was not, with
+    /// every torn sector scrambled that can be.
     fn after_torn_write(seed: u64, offset: u64, len: usize) -> Vec<u8> {
+        after_torn_write_with(
+            seed,
+            offset,
+            len,
+            Faults {
+                crash_scramble: (1, 1),
+                ..Faults::default()
+            },
+        )
+    }
+
+    /// As [`after_torn_write`], with `faults` but for the write being torn
+    /// for certain.
+    fn after_torn_write_with(seed: u64, offset: u64, len: usize, faults: Faults) -> Vec<u8> {
         let (disk, clock) = disk(seed);
         disk.set_faults(Faults {
             crash_keep: (0, 1),
             crash_tear: (1, 1),
-            crash_scramble: (1, 1),
-            ..Faults::default()
+            ..faults
         });
         let dir = disk.dir("p");
         let mut f = dir.create("a").unwrap();
@@ -3911,6 +3925,16 @@ mod tests {
     fn a_crash_can_scramble_durable_data_in_a_sector_a_torn_write_covered_in_part() {
         let damaged = (0..64)
             .filter(|seed| after_torn_write(*seed, 100, 100) != vec![7; 100])
+            .count();
+        assert!(damaged > 0, "no seed scrambled the shared sector");
+    }
+
+    #[test]
+    fn a_crash_with_the_default_faults_can_scramble_a_sector_a_torn_write_covered_in_part() {
+        let damaged = (0..64)
+            .filter(|seed| {
+                after_torn_write_with(*seed, 100, 100, Faults::default()) != vec![7; 100]
+            })
             .count();
         assert!(damaged > 0, "no seed scrambled the shared sector");
     }
