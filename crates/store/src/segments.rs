@@ -2330,6 +2330,7 @@ mod tests {
     use zr_base::Rng;
     use zr_core::Records;
     use zr_io::{Faults, IoBuf, SimClock, SimDisk};
+    use zr_wal::segments::MAX_UNIT;
     use zr_wal::{check_batch, encode_batch};
 
     const LOG: &str = "log";
@@ -4454,6 +4455,93 @@ mod tests {
                 drop(store);
                 disk.crash();
             }
+        }
+    }
+
+    #[test]
+    fn a_frame_and_the_marks_before_and_after_it_lie_in_units_of_their_own_and_no_write_touches_a_sector_that_holds_data()
+     {
+        // An answered batch leaves three records: the mark at the head of
+        // its write, its frame, and the mark written once the frame is
+        // durable, which holds a copy of the frame's header. Each lies in
+        // units of its own, from a unit's start, and a unit is at least
+        // 4 KiB: so no two share a sector of 512 bytes or a block of 4 KiB,
+        // and a write, which covers whole units, touches no sector that
+        // holds data written before it. So in a segment the store goes on
+        // in, in one it begins after the mark that closes the one before,
+        // for frames of one unit and of several.
+        let empty = frame(1, 0, b"").0.len();
+        for unit in [MIN_UNIT, 16 * 1024, MAX_UNIT] {
+            let u = unit as usize;
+            let shape = Shape::new(unit, 32, SECRET, 9).unwrap();
+            let disk = formatted(0x5ec7_0000 + u64::from(unit));
+            disk.set_faults(Faults {
+                latency: (0, 0),
+                ..Faults::default()
+            });
+            let (mut store, _, _) =
+                SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape).unwrap();
+            store.poll_writes();
+            // Frames of a few bytes, of about a unit, of a little more than
+            // a unit, and of three units.
+            let lengths = [8, u - empty, u - empty + 1, 2 * u + 8];
+            let (mut first, mut parent) = (1, 0);
+            for i in 0..16 {
+                let (f, hash) = frame(first, parent, &vec![0x5a; lengths[i % 4]]);
+                assert_eq!(
+                    store.run(DiskOp::Append { first, frame: f }),
+                    DiskDone::Done
+                );
+                (first, parent) = (first + 1, hash);
+            }
+            let risked = disk.stats_in(LOG).rewritten_sectors;
+            assert_eq!(
+                risked, 0,
+                "unit {unit}: a write touched a sector that held data"
+            );
+            let layout = shape.layout();
+            let mut began = 0;
+            for first in 1..=16 {
+                let (seq, at, units) = place(&store, first);
+                let bytes = file_bytes(&disk, seq);
+                let span = |from: u32, to: u32| &bytes[from as usize * u..to as usize * u];
+                if at == 2 {
+                    began += 1;
+                    let header = ReplicaSegment::decode(span(0, 1), layout);
+                    assert_eq!(header.expect("the segment's header").first, Lsn(first));
+                }
+                let head = Mark::decode(span(at - 1, at), layout, seq, shape.at(at - 1));
+                let head = head.expect("the mark at the head of the write");
+                assert_eq!((head.through, head.end), (first - 1, shape.at(at + units)));
+                let header = check_replica_frame(span(at, at + units), layout).expect("the frame");
+                assert_eq!(header.first.0, first);
+                let covering = at + units;
+                let covers = Mark::decode(
+                    span(covering, covering + 1),
+                    layout,
+                    seq,
+                    shape.at(covering),
+                );
+                let covers = covers.expect("the mark that covers the frame");
+                assert_eq!(covers.copies, vec![HeaderCopy { unit: at, header }]);
+                let records = [
+                    shape.at(at - 1)..shape.at(at),
+                    shape.at(at)..shape.at(covering),
+                    shape.at(covering)..shape.at(covering + 1),
+                ];
+                for size in [512, 4096] {
+                    for pair in records.windows(2) {
+                        assert!(
+                            (pair[0].end - 1) / size < pair[1].start / size,
+                            "unit {unit}, batch {first}: two records share a block of {size} bytes"
+                        );
+                    }
+                }
+            }
+            assert!(
+                began >= 2,
+                "unit {unit}: the appends began no segment after the first"
+            );
         }
     }
 
