@@ -10,8 +10,8 @@
 
 mod support;
 
-use support::Group;
-use zero_rs_cluster::{Body, Role};
+use support::{Group, MS};
+use zero_rs_cluster::{Body, Config, Message, Role};
 use zr_core::Lsn;
 
 /// A settled group of three whose last batch, of three records, every
@@ -637,4 +637,137 @@ fn a_replica_whose_last_batch_lost_its_header_where_its_superblock_records_the_c
 fn a_replica_whose_last_batch_lost_its_header_where_its_superblock_records_the_commit_point_offers_its_log_whole()
  {
     the_commit_point_ends_the_last_batch_without_a_header(72, false);
+}
+
+/// Waits ten times the usual for a view, so that the steps a test takes by
+/// hand in one view change all fall within it.
+fn patient(c: &mut Config) {
+    c.election_timeout = 5_000 * MS;
+}
+
+/// The DoViewChange messages replica `from` sent replica `to`, of the
+/// messages kept, in the order sent.
+fn offers_to(g: &Group, from: usize, to: usize) -> Vec<Message> {
+    g.sent
+        .iter()
+        .filter(|(f, t, m, _)| {
+            *f as usize == from && *t as usize == to && matches!(m.body, Body::DoViewChange { .. })
+        })
+        .map(|(_, _, m, _)| m.clone())
+        .collect()
+}
+
+/// Whether `m` offers a log as whole.
+fn offered_whole(m: &Message) -> bool {
+    matches!(m.body, Body::DoViewChange { whole: true, .. })
+}
+
+#[test]
+fn an_offer_not_whole_that_arrives_after_the_whole_one_its_sender_made_since_holds_the_view_back_at_most_a_heartbeat()
+ {
+    // Five replicas: the new primary needs three logs.
+    let mut g = Group::tuned(5, 73, patient);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    g.commit_batches(2);
+    assert!(g.run_until(2_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let view = g.replica(p).view();
+    let (r, a, b, c) = ((p + 1) % 5, (p + 2) % 5, (p + 3) % 5, (p + 4) % 5);
+    // The backup that leads the next view, and one other, are cut off, and
+    // the group commits two more batches without them.
+    g.isolate(r, true);
+    g.isolate(a, true);
+    let next = g.commit_batches(2);
+    let (x, _) = next[0];
+    let (y, _) = next[1];
+    for i in 0..5 {
+        g.crash(i);
+    }
+    g.isolate(r, false);
+    g.isolate(a, false);
+    let recorded = g.nodes[p].store.superblock.unwrap().commit_lsn;
+    assert!(
+        recorded < x,
+        "the superblock does not vouch for the batches"
+    );
+    // The old primary cannot read the body of the first of them. Of the
+    // others, only what the old primary sends reaches the new primary, and
+    // the last replica stays down.
+    g.nodes[p].store.damage_body(x.0);
+    g.blocked[a][r] = true;
+    g.blocked[b][r] = true;
+    g.sent.clear();
+    g.recording = true;
+    g.start(p);
+    g.start(r);
+    g.start(a);
+    assert_eq!(g.replica(p).faulty(), 1, "the batch is found faulty");
+    // No replica up holds the batch: the old primary offers its log, not
+    // whole.
+    assert!(
+        g.run_until(1_000, |g| !offers_to(g, p, r).is_empty()),
+        "the old primary offers its log"
+    );
+    let stale = offers_to(&g, p, r)[0].clone();
+    assert!(!offered_whole(&stale), "{stale:?}");
+    assert_eq!(stale.view, view + 1);
+    // A replica that holds the batch starts. The old primary takes the
+    // batch from it, and offers its log again, whole. The new primary
+    // takes that offer.
+    g.start(b);
+    assert!(
+        g.run_until(5_000, |g| offers_to(g, p, r).iter().any(offered_whole)),
+        "the old primary offers its log again, whole"
+    );
+    g.exchange();
+    let from_a = offers_to(&g, a, r)
+        .last()
+        .cloned()
+        .expect("the other backup offers its log");
+    assert!(offered_whole(&from_a), "{from_a:?}");
+    assert_eq!(from_a.view, view + 1);
+    // The old primary's first offer was held up on its way. It reaches the
+    // new primary now, after the whole one, and then the other backup's
+    // offer does. The offer that came last from each is the one taken:
+    // three logs are offered, the one that ends last is not whole, and the
+    // new primary waits.
+    let asked = |g: &Group, to: usize| {
+        g.sent.iter().any(|(f, t, m, _)| {
+            *f as usize == r && *t as usize == to && matches!(m.body, Body::HeadersRequest { .. })
+        })
+    };
+    assert!(
+        (0..5).all(|i| !asked(&g, i)),
+        "the new primary chose a log before the last offer reached it"
+    );
+    g.sent.clear();
+    g.call(r, |rep, now, out| rep.receive(now, stale.clone(), out));
+    g.call(r, |rep, now, out| rep.receive(now, from_a.clone(), out));
+    assert!(
+        (0..5).all(|i| !asked(&g, i)),
+        "the new primary chose a log at once: the offer that came last was not taken"
+    );
+    // The old primary sends the offer it made last again each heartbeat:
+    // within one, the new primary takes it, and the view starts from its
+    // log.
+    let heartbeat = (g.config(p).heartbeat / MS) as usize;
+    assert!(
+        g.run_until(heartbeat + 30, |g| g.primary() == Some(r)),
+        "the view starts within a heartbeat"
+    );
+    g.recording = false;
+    assert!(asked(&g, p), "the view starts from the old primary's log");
+    assert_eq!(g.replica(r).view(), view + 1, "in the view first offered");
+    assert_eq!(g.replica(r).head(), y);
+    g.blocked[a][r] = false;
+    g.blocked[b][r] = false;
+    g.start(c);
+    assert!(g.run_until(30_000, |g| g.settled()), "the group settles");
+    for i in 0..5 {
+        for &(lsn, h) in &next {
+            assert_eq!(g.replica(i).hash_at(lsn), Some(h), "replica {i}");
+        }
+        assert_eq!(g.replica(i).counters().anomalies, 0, "replica {i}");
+    }
+    assert!(g.nodes[p].store.truncated.is_empty());
 }
