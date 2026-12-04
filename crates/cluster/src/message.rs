@@ -1338,11 +1338,21 @@ mod tests {
             Message::decode_at(FIRST, &bytes),
             Err(DecodeError::UnknownTag(0xee))
         );
-        // A header cut short is wrong bytes, whatever its tag.
+        // The tag is told once the first 15 bytes, which every message of
+        // every version begins with, are whole: an unknown tag is unknown
+        // however long what follows it is. Fewer are wrong bytes, whatever
+        // the tag.
         assert_eq!(
-            Message::decode(&bytes.slice(..22)),
+            Message::decode(&bytes.slice(..14)),
             Err(DecodeError::Malformed("message cut short"))
         );
+        for len in [15, 16, 22] {
+            assert_eq!(
+                Message::decode_at(FIRST, &bytes.slice(..len)),
+                Err(DecodeError::UnknownTag(0xee)),
+                "{len} bytes"
+            );
+        }
         let text = DecodeError::UnknownTag(0xee).to_string();
         assert!(text.contains("238"), "{text}");
     }
