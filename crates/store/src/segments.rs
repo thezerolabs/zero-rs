@@ -4701,6 +4701,62 @@ mod tests {
     }
 
     #[test]
+    fn an_answered_last_batch_is_dropped_only_where_its_records_read_as_an_append_a_crash_cut_short()
+     {
+        // Four batches answered, the fourth's records at units 10 (the mark
+        // at the head of its write), 11 (its frame) and 12 (the mark that
+        // covers it). Losses short of these leave the fourth reported. These
+        // leave what a torn append leaves, and the start clears the fourth
+        // as one: the fault a replica counts as having never received the
+        // batch.
+        fn after(seed: u64, damage: &dyn Fn(&SimDisk)) -> (Vec<u64>, bool) {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 4, b"answered");
+            assert_eq!(place(&store, 4), (1, 11, 1));
+            drop(store);
+            disk.crash();
+            damage(&disk);
+            let (_, found, _) = boot(&disk);
+            let (_, again, _) = boot(&disk);
+            assert_eq!(
+                firsts(&again),
+                firsts(&found),
+                "a second start reports otherwise"
+            );
+            (firsts(&found), found.superblock.is_some())
+        }
+        // Three damaged sectors, one in each record.
+        let all = after(57, &|disk| {
+            for unit in [10, 11, 12] {
+                lose(disk, 1, unit, Loss::Rot);
+            }
+        });
+        assert_eq!(all, (vec![1, 2, 3], true));
+        // The covering mark's write lost, and one bit of the frame's body
+        // rotten: its header and the mark at its head are whole, and still
+        // nothing tells the frame from the torn first write of an append
+        // never answered.
+        let lost = after(58, &|disk| {
+            lose(disk, 1, 12, Loss::Gone);
+            assert!(disk.corrupt(LOG, &segment_file(1), 11 * UNIT + 52, 0x01));
+        });
+        assert_eq!(lost, (vec![1, 2, 3], true));
+        // The covering mark's write gone astray, over the frame it covers:
+        // its own unit keeps its zeros, and the frame is damaged. One write
+        // fault.
+        let astray = after(59, &|disk| {
+            let bytes = file_bytes(disk, 1);
+            let mark = &bytes[12 * UNIT as usize..13 * UNIT as usize];
+            let mut file = disk.dir(LOG).open(&segment_file(1)).unwrap();
+            file.write_at(11 * UNIT, mark).unwrap();
+            file.write_at(12 * UNIT, &[0; UNIT as usize]).unwrap();
+            file.sync().unwrap();
+        });
+        assert_eq!(astray, (vec![1, 2, 3], true));
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
