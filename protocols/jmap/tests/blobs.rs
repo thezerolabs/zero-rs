@@ -102,7 +102,7 @@ fn every_url_of_the_session_is_answered() {
         session["eventSourceUrl"].as_str().unwrap(),
         &[("types", "*"), ("closeafter", "no"), ("ping", "0")],
     );
-    for (method, url) in [("GET", &download), ("POST", &upload), ("GET", &events)] {
+    for (method, url) in [("GET", &download), ("POST", &upload)] {
         let request = request(method, url);
         assert!(binding.matches(&request), "{method} {url}");
         let (response, _) = run(&binding, request, |_| Reply::Blob {
@@ -111,6 +111,17 @@ fn every_url_of_the_session_is_answered() {
         });
         assert_ne!(response.status, 404, "{method} {url}: {response:?}");
     }
+    // The event source is answered with a stream of events, which begins
+    // with a subscription rather than a response.
+    let request = request("GET", &events);
+    assert!(binding.matches(&request), "GET {events}");
+    assert!(
+        matches!(
+            binding.start(request, &ConnInfo::memory(1)),
+            Step::Events { .. }
+        ),
+        "GET {events}"
+    );
 }
 
 #[test]
