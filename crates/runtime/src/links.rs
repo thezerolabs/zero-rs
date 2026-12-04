@@ -2569,4 +2569,30 @@ mod tests {
         assert_eq!(kept.front().map(|r| r.peer), Some(Some(4)));
         assert_eq!(kept.back().map(|r| r.peer), Some(Some(19)));
     }
+
+    #[test]
+    fn over_plain_tcp_a_connection_is_held_to_the_replica_its_hello_named() {
+        let (links, got, _held) = alone(3);
+        let (mut raw, answer) = opened(&links, &hello(7, 1).bytes());
+        assert!(answer.is_some());
+        // A message from the replica the hello named, then one from another
+        // replica of the group, then one more from the first.
+        let mut bytes = Vec::new();
+        put(&mut bytes, &message_from(1));
+        put(&mut bytes, &message_from(2));
+        put(&mut bytes, &message_from(1));
+        raw.write_all(&bytes).unwrap();
+        // The second cuts the connection off; nothing after it is read.
+        wait_for(|| links.stats().refused == 1);
+        assert_eq!(*lock(&got.0), [message_from(1)]);
+        let mut rest = [0u8; 1];
+        let closed = raw.read(&mut rest);
+        assert!(
+            matches!(&closed, Ok(0)) || closed.as_ref().is_err_and(peer_left),
+            "{closed:?}"
+        );
+        let stats = links.stats();
+        assert_eq!((stats.received, stats.refused), (1, 1), "{stats:?}");
+        links.stop();
+    }
 }
