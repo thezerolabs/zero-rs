@@ -1306,6 +1306,26 @@ mod tests {
         assert_eq!(v(1, 2).to_string(), "versions 1 to 2");
     }
 
+    #[test]
+    fn a_build_knows_no_version_past_the_newest_whatever_features_it_was_built_with() {
+        // What a version means never hangs on how the build was made: the
+        // version made up for the tests of upgrades is known only once a
+        // test that rehearses one says so as it runs, which none here does.
+        assert_eq!(Versions::KNOWN, Versions::new(FIRST, NEWEST).unwrap());
+        assert!(!rehearsed(REHEARSED));
+        let m = Message::new(7, 3, 2, 9, Body::StartViewChange);
+        let mut out = Vec::new();
+        assert_eq!(
+            m.encode_at(REHEARSED, &mut out),
+            Err(UnknownVersion(REHEARSED))
+        );
+        assert!(out.is_empty());
+        assert_eq!(
+            Message::decode_at(REHEARSED, &Bytes::new()),
+            Err(DecodeError::UnknownVersion(REHEARSED))
+        );
+    }
+
     #[cfg(feature = "upgrade-rehearsal")]
     #[test]
     fn at_the_rehearsed_version_an_acknowledgement_is_longer_and_neither_version_reads_the_other() {
