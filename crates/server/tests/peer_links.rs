@@ -1021,6 +1021,70 @@ fn stopping_tls_links_ends_a_setup_whose_bytes_come_one_at_a_time() {
     assert_eq!((stats.refused, stats.abandoned), (0, 0), "{stats:?}");
 }
 
+#[test]
+fn a_hello_whose_record_comes_one_byte_at_a_time_after_the_setup_is_closed_when_its_two_seconds_are_up()
+ {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    // The clock starts before the connection exists, as above.
+    let began = Instant::now();
+    let tcp = TcpStream::connect(lb.local_addr()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    let name = ServerName::try_from(NAMES[1].to_string()).unwrap();
+    let config = client(&ours, Some(ours.issue(&[NAMES[0]])));
+    let mut stream =
+        rustls::StreamOwned::new(rustls::ClientConnection::new(config, name).unwrap(), tcp);
+    // Replica 0 proves who it is and says so, and hears the node say who
+    // it is: the setup is done.
+    stream.write_all(&0u16.to_le_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut said = [0u8; 2];
+    stream.read_exact(&mut said).unwrap();
+    assert_eq!(u16::from_le_bytes(said), 1);
+    // Then its hello, at the head of a record of 12 KiB that comes a byte
+    // at a time, one every 5 ms: a minute to come whole. Each byte comes
+    // long before a read of the node times out.
+    let mut plain = hello(0);
+    plain.resize(12 << 10, 0);
+    stream.conn.writer().write_all(&plain).unwrap();
+    let mut record = Vec::new();
+    while stream.conn.wants_write() {
+        stream.conn.write_tls(&mut record).unwrap();
+    }
+    let mut out = stream.sock.try_clone().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let dripping = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            for byte in record {
+                if stop.load(Ordering::Relaxed) || out.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(DRIP_EVERY);
+            }
+        }
+    });
+    // The node closes it when its two seconds from the connection are up,
+    // within a read's timeout; the test allows far more, for a busy
+    // machine.
+    stream.sock.set_read_timeout(Some(CLOSE_WITHIN)).unwrap();
+    gone(stream.read(&mut [0u8; 1]));
+    let held = began.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    dripping.join().unwrap();
+    println!("closed after {held:?}");
+    assert!(
+        held >= Duration::from_millis(1900) && held < CLOSE_WITHIN,
+        "{held:?}"
+    );
+    wait_for(|| lb.stats().refused == 1);
+    wait_for(|| lb.stats().inbound == 0);
+    let stats = lb.stats();
+    assert_eq!((stats.received, cb.count()), (0, 0), "{stats:?}");
+}
+
 /// The first bytes of a TLS handshake from replica 0 to replica 1, as
 /// replica 0's links send them.
 fn client_hello(ours: &Authority) -> Vec<u8> {
