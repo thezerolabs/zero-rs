@@ -133,10 +133,12 @@
 //! that a store opened later does not list it either. While none counts,
 //! the file stays: the log may be released up to it already, and a start
 //! that finds no whole snapshot reaching its log is then told which one the
-//! disk damaged (`latest_for`). That removal is best effort: a file that
-//! could not be removed, that a crash brings back, or that stayed, is
-//! listed when the store is next opened and fails again when it is next
-//! read.
+//! disk damaged (`latest_for`). It goes as soon as a snapshot counts again,
+//! by a save, a check or `latest`, so the files kept so do not pile up
+//! while the store runs: none outlasts the next save. That removal is best
+//! effort: a file that could not be removed, that a crash brings back, or
+//! that stayed, is listed when the store is next opened and fails again
+//! when it is next read.
 //!
 //! # Failures
 //!
@@ -343,6 +345,10 @@ pub struct FileSnapshotStore {
     /// The positions of the snapshot files listed with their mark: nothing
     /// says whether the disk has their names.
     in_doubt: BTreeSet<u64>,
+    /// The positions of the files that failed a check and stayed, for a
+    /// start to name, because no other snapshot counted. None is held. They
+    /// go once one counts again.
+    kept: BTreeSet<u64>,
     failed: bool,
 }
 
@@ -401,6 +407,7 @@ impl FileSnapshotStore {
             held,
             counted: BTreeSet::new(),
             in_doubt,
+            kept: BTreeSet::new(),
             failed: false,
         })
     }
@@ -511,8 +518,9 @@ impl FileSnapshotStore {
     /// Reads the snapshot held at `lsn` back, a piece at a time, and says
     /// whether it is whole. One that is whole counts toward the number kept
     /// from then on. One that is not is no longer held, and its file is
-    /// removed as far as that succeeds, if another snapshot counts. A save
-    /// has just counted the one it wrote, so `prune` always removes it.
+    /// removed as far as that succeeds, if another snapshot counts; if none
+    /// does, it is kept until one does. A save has just counted the one it
+    /// wrote, so `prune` always removes it.
     fn read_back(&mut self, lsn: u64) -> Result<bool, StoreError> {
         let whole = match open_at(&*self.dir, lsn, self.max_bytes)? {
             Some(opened) => check_file(&*opened.file, lsn, opened.len)?,
@@ -520,6 +528,7 @@ impl FileSnapshotStore {
         };
         if whole {
             self.counted.insert(lsn);
+            self.let_kept_go();
             return Ok(true);
         }
         self.held.remove(&lsn);
@@ -527,13 +536,37 @@ impl FileSnapshotStore {
         // With no other snapshot known to be whole, this file may be all
         // that shows what the log was released behind: it stays, as the
         // damaged files `latest` passes over stay until it finds an intact
-        // one. Otherwise it goes, best effort, as those do. A file that is
-        // not removed, or that a crash brings back, is listed when the store
-        // is next opened and fails again when it is next read.
-        if !self.counted.is_empty() && remove_if_present(&*self.dir, &snapshot_name(lsn)).is_ok() {
+        // one, and goes when one counts again. Otherwise it goes, best
+        // effort, as those do. A file that is not removed, or that a crash
+        // brings back, is listed when the store is next opened and fails
+        // again when it is next read.
+        if !self.one_counts() {
+            self.kept.insert(lsn);
+        } else if remove_if_present(&*self.dir, &snapshot_name(lsn)).is_ok() {
             let _ = self.dir.sync();
         }
         Ok(false)
+    }
+
+    /// Whether a snapshot that counts stands, so that a file that failed its
+    /// check shows nothing a start would need.
+    fn one_counts(&self) -> bool {
+        !self.counted.is_empty()
+    }
+
+    /// Removes the files kept after failed checks, once a snapshot counts
+    /// again: they show nothing a start would need from then on. Best
+    /// effort, and without a sync of its own: one that stays is tried again
+    /// the next time, a crash that brings one back costs a file that is
+    /// listed when the store is next opened and fails again when it is next
+    /// read, and the next save syncs the directory anyway.
+    fn let_kept_go(&mut self) {
+        if self.kept.is_empty() || !self.one_counts() {
+            return;
+        }
+        let dir = &*self.dir;
+        self.kept
+            .retain(|&lsn| remove_if_present(dir, &snapshot_name(lsn)).is_err());
     }
 
     /// Removes the snapshots, and the files in doubt, below the oldest of
@@ -632,6 +665,9 @@ impl SnapshotStore for FileSnapshotStore {
                 self.max_bytes
             )));
         }
+        // A file kept at this position is replaced by the new snapshot, and
+        // must not be removed as the kept one later.
+        self.kept.remove(&lsn.0);
         if let Err(e) = self.write(lsn.0, bytes) {
             self.failed = true;
             return Err(e.into());
@@ -641,6 +677,7 @@ impl SnapshotStore for FileSnapshotStore {
         // Written and synced by this store: it counts toward the number kept.
         self.counted.insert(lsn.0);
         self.prune();
+        self.let_kept_go();
         Ok(())
     }
 
@@ -679,10 +716,10 @@ impl SnapshotStore for FileSnapshotStore {
     /// file is removed, as far as that succeeds, while another snapshot
     /// that counts stands, so that a store opened later does not list it
     /// either; while none counts, the file stays, for a start whose log no
-    /// longer holds what it covered to name (see "Checking" in the module
-    /// documentation). A position at which no snapshot is
-    /// held, one whose name is in doubt among them, gets `Ok(false)`, and
-    /// nothing is read or removed.
+    /// longer holds what it covered to name, until one counts again (see
+    /// "Checking" in the module documentation). A position at which no
+    /// snapshot is held, one whose name is in doubt among them, gets
+    /// `Ok(false)`, and nothing is read or removed.
     ///
     /// The two things `latest` reports and does not take for damage, a
     /// version this code does not know and a payload over the size limit,
@@ -781,6 +818,7 @@ impl FileSnapshotStore {
         if let Some((lsn, _)) = &found {
             // Read back whole, and held: one in doubt was written again.
             self.counted.insert(lsn.0);
+            self.let_kept_go();
         }
         if found.is_some() {
             // Best effort, as pruning is. A file that is not removed, or
