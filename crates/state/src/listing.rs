@@ -70,12 +70,49 @@ pub const SEAL_HASH_LEN: usize = 16;
 
 /// The file of a payload at `position`: its header, then the payload.
 pub fn file_bytes(position: u64, payload: &[u8]) -> Vec<u8> {
-    todo!()
+    let mut out = Vec::with_capacity(FILE_HEADER + payload.len());
+    out.extend_from_slice(&FILE_MAGIC);
+    out.extend_from_slice(&FILE_VERSION.to_le_bytes());
+    out.extend_from_slice(&position.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&crc32c(payload).to_le_bytes());
+    let crc = crc32c(&out[..28]);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
 }
 
 /// Reads a file's header and checks its payload: the position and the payload.
 pub fn read_file(bytes: &[u8]) -> Result<(u64, &[u8]), FormatError> {
-    todo!()
+    let what = "a checkpoint's file";
+    let damaged = |why| FormatError::Damaged { what, why };
+    if bytes.len() < FILE_HEADER {
+        return Err(damaged("it is shorter than its header"));
+    }
+    let mut r = Reader::new(&bytes[..FILE_HEADER], what);
+    let magic = r.array::<4>()?;
+    let version = r.u32()?;
+    let position = r.u64()?;
+    let len = r.u64()?;
+    let payload_crc = r.u32()?;
+    let header_crc = r.u32()?;
+    if magic != FILE_MAGIC || header_crc != crc32c(&bytes[..28]) {
+        return Err(damaged("its header is not whole"));
+    }
+    if version != FILE_VERSION {
+        return Err(FormatError::Version {
+            what,
+            found: version,
+        });
+    }
+    let payload = &bytes[FILE_HEADER..];
+    if len != payload.len() as u64 {
+        return Err(damaged("its length is not its header's"));
+    }
+    if crc32c(payload) != payload_crc {
+        return Err(damaged("its payload's checksum does not match its bytes"));
+    }
+    Ok((position, payload))
 }
 
 /// The hash of a seal: the first 16 bytes of the SHA-256 of its payload, the bytes after its
@@ -223,12 +260,189 @@ impl Intent {
     /// The intent's payload. Its files and pieces are written in their order whatever the order
     /// they are held in; one named twice, or a field past the format's limits, is refused.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        todo!()
+        let what = "an intent";
+        self.settings.validate()?;
+        check_boundary(self.boundary, what)?;
+        let mut files: Vec<&KnownFile> = self.files.iter().collect();
+        files.sort_by_key(|f| f.id);
+        let mut pieces = self.pieces.clone();
+        pieces.sort_unstable();
+        if files.windows(2).any(|w| w[0].id == w[1].id) || pieces.windows(2).any(|w| w[0] == w[1]) {
+            return Err(refused(what, "a file or a piece is named twice"));
+        }
+        let mut out = begin(INTENT_MAGIC);
+        self.settings.encode(&mut out);
+        out.extend_from_slice(&self.boundary.to_le_bytes());
+        out.extend_from_slice(&self.position.to_le_bytes());
+        if self.places.len() > usize::from(u8::MAX) {
+            return Err(refused(what, "it names more levels than the format holds"));
+        }
+        out.push(self.places.len() as u8);
+        for place in &self.places {
+            check_key(place, what)?;
+            put_key(&mut out, place);
+        }
+        out.extend_from_slice(&(self.merges.len() as u32).to_le_bytes());
+        for m in &self.merges {
+            if m.inputs.is_empty()
+                || m.inputs.len() > usize::from(u16::MAX)
+                || m.inputs.windows(2).any(|w| w[0] >= w[1])
+            {
+                return Err(refused(
+                    what,
+                    "a merge's inputs are not one or more, ascending",
+                ));
+            }
+            if m.inputs
+                .iter()
+                .any(|i| files.binary_search_by_key(i, |f| f.id).is_err())
+            {
+                return Err(refused(what, "a merge reads a file the list does not know"));
+            }
+            check_key(&m.cursor, what)?;
+            out.extend_from_slice(&(m.inputs.len() as u16).to_le_bytes());
+            for id in &m.inputs {
+                out.extend_from_slice(&id.get().to_le_bytes());
+            }
+            put_key(&mut out, &m.cursor);
+        }
+        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        for f in &files {
+            if f.id.boundary() > self.boundary || f.len == 0 {
+                return Err(refused(what, "a file is from a later boundary, or empty"));
+            }
+            check_key_order(&f.first_key, &f.last_key, what)?;
+            check_key(&f.first_key, what)?;
+            check_key(&f.last_key, what)?;
+            out.extend_from_slice(&f.id.get().to_le_bytes());
+            out.push(f.level);
+            out.extend_from_slice(&f.len.to_le_bytes());
+            put_key(&mut out, &f.first_key);
+            put_key(&mut out, &f.last_key);
+            let c = &f.counts;
+            if c.puts
+                .checked_add(c.deletes)
+                .and_then(|s| s.checked_add(c.adds))
+                != Some(c.entries)
+            {
+                return Err(refused(what, "a file's counts of entries do not add up"));
+            }
+            put_counts(&mut out, c);
+        }
+        out.extend_from_slice(&(pieces.len() as u32).to_le_bytes());
+        for p in &pieces {
+            check_piece(p, self.boundary).map_err(|why| refused(what, why))?;
+            out.extend_from_slice(&p.boundary.to_le_bytes());
+            out.push(p.job);
+        }
+        out.extend_from_slice(&(self.small.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.small);
+        Ok(out)
     }
 
     /// Reads an intent's payload, exactly.
     pub fn decode(payload: &[u8]) -> Result<Intent, FormatError> {
-        todo!()
+        let what = "an intent";
+        let mut r = open(payload, INTENT_MAGIC, what)?;
+        let (settings, used) = Settings::decode(&payload[r.at()..])?;
+        r.take(used)?;
+        let boundary = r.u64()?;
+        let position = r.u64()?;
+        if boundary == 0 || FileId::new(boundary, 0, 0).is_err() {
+            return Err(r.damaged("its boundary is not one the format numbers"));
+        }
+        let n = r.u8()?;
+        let n = r.count(n.into(), 2)?;
+        let mut places = Vec::with_capacity(n);
+        for _ in 0..n {
+            places.push(r.key()?.to_vec());
+        }
+        let n = r.u32()?;
+        let n = r.count(n.into(), 12)?;
+        let mut merges = Vec::with_capacity(n);
+        for _ in 0..n {
+            let k = r.u16()?;
+            let k = r.count(k.into(), 8)?;
+            let mut inputs: Vec<FileId> = Vec::with_capacity(k);
+            for _ in 0..k {
+                let id = FileId::from_u64(r.u64()?)
+                    .map_err(|_| r.damaged("a merge's input names no boundary"))?;
+                if inputs.last().is_some_and(|&l| l >= id) {
+                    return Err(r.damaged("a merge's inputs are not in ascending order"));
+                }
+                inputs.push(id);
+            }
+            if inputs.is_empty() {
+                return Err(r.damaged("a merge reads no file"));
+            }
+            merges.push(MergeUnderWay {
+                inputs,
+                cursor: r.key()?.to_vec(),
+            });
+        }
+        let n = r.u32()?;
+        let n = r.count(n.into(), 8 + 1 + 8 + 8 + 56)?;
+        let mut files: Vec<KnownFile> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let id = FileId::from_u64(r.u64()?)
+                .map_err(|_| r.damaged("a file's id names no boundary"))?;
+            if files.last().is_some_and(|l| l.id >= id) || id.boundary() > boundary {
+                return Err(r.damaged("its files are not in id order, up to its boundary"));
+            }
+            let level = r.u8()?;
+            let len = r.u64()?;
+            let first_key = r.key()?.to_vec();
+            let last_key = r.key()?.to_vec();
+            if len == 0 || check_key_order(&first_key, &last_key, what).is_err() {
+                return Err(r.damaged("a file is empty, or its keys are not in order"));
+            }
+            files.push(KnownFile {
+                id,
+                level,
+                len,
+                first_key,
+                last_key,
+                counts: get_counts(&mut r)?,
+            });
+        }
+        for m in &merges {
+            if m.inputs
+                .iter()
+                .any(|i| files.binary_search_by_key(i, |f| f.id).is_err())
+            {
+                return Err(r.damaged("a merge reads a file it does not know"));
+            }
+        }
+        let n = r.u32()?;
+        let n = r.count(n.into(), 9)?;
+        let mut pieces: Vec<Piece> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let p = Piece {
+                boundary: r.u64()?,
+                job: r.u8()?,
+            };
+            check_piece(&p, boundary).map_err(|why| r.damaged(why))?;
+            if pieces.last().is_some_and(|&l| l >= p) {
+                return Err(r.damaged("its pieces are not in order"));
+            }
+            pieces.push(p);
+        }
+        let n = r.u64()?;
+        if n != r.left() as u64 {
+            return Err(r.damaged("its small part is not the rest of it"));
+        }
+        let small = r.take(n as usize)?.to_vec();
+        r.done()?;
+        Ok(Intent {
+            settings,
+            boundary,
+            position,
+            places,
+            merges,
+            files,
+            pieces,
+            small,
+        })
     }
 }
 
@@ -281,7 +495,32 @@ impl Seal {
     /// bytes are fixed by the list alone. A file named twice, or one whose length no file of
     /// these settings has, is refused.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        todo!()
+        let what = "a seal";
+        self.settings.validate()?;
+        check_boundary(self.boundary, what)?;
+        let mut files: Vec<&SealedFile> = self.files.iter().collect();
+        files.sort_by_key(|f| f.id);
+        if files.windows(2).any(|w| w[0].id == w[1].id) {
+            return Err(refused(what, "a file is named twice"));
+        }
+        let mut out = begin(SEAL_MAGIC);
+        self.settings.encode(&mut out);
+        out.extend_from_slice(&self.boundary.to_le_bytes());
+        out.extend_from_slice(&self.position.to_le_bytes());
+        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        out.reserve(files.len() * SEALED_FILE);
+        for f in files {
+            if f.id.boundary() > self.boundary {
+                return Err(refused(what, "a file is from a later boundary"));
+            }
+            self.check_len(f.len)
+                .map_err(|_| refused(what, "a file's length is not one a file has"))?;
+            out.extend_from_slice(&f.id.get().to_le_bytes());
+            out.push(f.level);
+            out.extend_from_slice(&f.len.to_le_bytes());
+            out.extend_from_slice(&f.footer_hash);
+        }
+        Ok(out)
     }
 
     fn check_len(&self, len: u64) -> Result<Layout, FormatError> {
@@ -290,7 +529,43 @@ impl Seal {
 
     /// Reads a seal's payload, exactly.
     pub fn decode(payload: &[u8]) -> Result<Seal, FormatError> {
-        todo!()
+        let what = "a seal";
+        let mut r = open(payload, SEAL_MAGIC, what)?;
+        let (settings, used) = Settings::decode(&payload[r.at()..])?;
+        r.take(used)?;
+        let boundary = r.u64()?;
+        let position = r.u64()?;
+        if boundary == 0 || FileId::new(boundary, 0, 0).is_err() {
+            return Err(r.damaged("its boundary is not one the format numbers"));
+        }
+        let n = r.u32()?;
+        let n = r.count(n.into(), SEALED_FILE)?;
+        let mut seal = Seal {
+            settings,
+            boundary,
+            position,
+            files: Vec::with_capacity(n),
+        };
+        for _ in 0..n {
+            let id = FileId::from_u64(r.u64()?)
+                .map_err(|_| r.damaged("a file's id names no boundary"))?;
+            if seal.files.last().is_some_and(|l| l.id >= id) || id.boundary() > boundary {
+                return Err(r.damaged("its files are not in id order, up to its boundary"));
+            }
+            let level = r.u8()?;
+            let len = r.u64()?;
+            if seal.check_len(len).is_err() {
+                return Err(r.damaged("a file's length is not one a file has"));
+            }
+            seal.files.push(SealedFile {
+                id,
+                level,
+                len,
+                footer_hash: r.array()?,
+            });
+        }
+        r.done()?;
+        Ok(seal)
     }
 }
 
@@ -352,12 +627,56 @@ impl DeviceRecord {
 
     /// The record's payload; one that breaks its rules is refused.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        todo!()
+        self.check()
+            .map_err(|why| refused("the device's record", why))?;
+        let mut out = begin(DEVICE_MAGIC);
+        out.extend_from_slice(&self.rate.to_le_bytes());
+        let (source, window_ms, run_ms) = match self.source {
+            RateSource::Measured { window_ms, run_ms } => (1u8, window_ms, run_ms),
+            RateSource::Stated => (2u8, 0, 0),
+        };
+        out.extend_from_slice(&[source, u8::from(self.provisional), 0, 0]);
+        out.extend_from_slice(&window_ms.to_le_bytes());
+        out.extend_from_slice(&run_ms.to_le_bytes());
+        for v in [
+            self.found_ms,
+            self.background_bytes,
+            self.lowered,
+            self.lowered_ms,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        debug_assert_eq!(out.len(), DEVICE_RECORD_LEN);
+        Ok(out)
     }
 
     /// Reads the record's payload, exactly.
     pub fn decode(payload: &[u8]) -> Result<DeviceRecord, FormatError> {
-        todo!()
+        let mut r = open(payload, DEVICE_MAGIC, "the device's record")?;
+        let rate = r.u64()?;
+        let [source, flags, z0, z1] = r.array()?;
+        let window_ms = r.u32()?;
+        let run_ms = r.u32()?;
+        if flags > 1 || z0 != 0 || z1 != 0 {
+            return Err(r.damaged("its flags are not the format's"));
+        }
+        let source = match (source, window_ms, run_ms) {
+            (1, _, _) => RateSource::Measured { window_ms, run_ms },
+            (2, 0, 0) => RateSource::Stated,
+            _ => return Err(r.damaged("how its rate was found is not the format's")),
+        };
+        let record = DeviceRecord {
+            rate,
+            source,
+            found_ms: r.u64()?,
+            provisional: flags == 1,
+            background_bytes: r.u64()?,
+            lowered: r.u64()?,
+            lowered_ms: r.u64()?,
+        };
+        r.done()?;
+        record.check().map_err(|why| r.damaged(why))?;
+        Ok(record)
     }
 }
 
@@ -382,7 +701,15 @@ pub enum DamageCheck {
 impl DamageCheck {
     /// The check a byte names.
     pub fn from_byte(byte: u8) -> Option<DamageCheck> {
-        todo!()
+        Some(match byte {
+            1 => DamageCheck::Checksum,
+            2 => DamageCheck::Misplaced,
+            3 => DamageCheck::Named,
+            4 => DamageCheck::Rules,
+            5 => DamageCheck::Parity,
+            6 => DamageCheck::Read,
+            _ => return None,
+        })
     }
 }
 
@@ -403,17 +730,30 @@ pub const DAMAGE_MARK_LEN: usize = 24;
 impl DamageMark {
     /// The mark's payload.
     pub fn encode(&self) -> Vec<u8> {
-        todo!()
+        let mut out = begin(DAMAGE_MAGIC);
+        out.extend_from_slice(&self.file.get().to_le_bytes());
+        out.extend_from_slice(&self.block.to_le_bytes());
+        out.extend_from_slice(&[self.check as u8, 0, 0, 0]);
+        out
     }
 
     /// Reads a mark's payload, exactly.
     pub fn decode(payload: &[u8]) -> Result<DamageMark, FormatError> {
-        todo!()
+        let mut r = open(payload, DAMAGE_MAGIC, "a damage mark")?;
+        let file =
+            FileId::from_u64(r.u64()?).map_err(|_| r.damaged("its file names no boundary"))?;
+        let block = r.u32()?;
+        let [check, z0, z1, z2] = r.array()?;
+        let check = DamageCheck::from_byte(check)
+            .filter(|_| z0 == 0 && z1 == 0 && z2 == 0)
+            .ok_or_else(|| r.damaged("its check is not one the format names"))?;
+        r.done()?;
+        Ok(DamageMark { file, block, check })
     }
 
     /// The mark's file name: the file's id and the block's place in hex, so a file and a block
     /// have one mark.
     pub fn file_name(&self) -> String {
-        todo!()
+        format!("{:016x}-{:08x}.damage", self.file.get(), self.block)
     }
 }
