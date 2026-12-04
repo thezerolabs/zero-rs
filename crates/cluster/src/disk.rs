@@ -61,6 +61,12 @@ pub enum DiskOp {
     },
     /// Remove every batch after position `after`, which ends a batch or
     /// is 0.
+    ///
+    /// Until it completes, a start finds the batches after `after` from
+    /// the lowest up to some position, each as it was, and none above it:
+    /// the log is never left with a gap. Once a start has not found one,
+    /// no later start does, so a batch appended at a position the
+    /// truncation took out is the one every later start finds there.
     Truncate {
         /// The last position kept.
         after: u64,
@@ -71,9 +77,9 @@ pub enum DiskOp {
     /// before `first` stays, even where it holds positions of the range.
     /// Nothing there, it completes.
     ///
-    /// Until it completes, a start finds each of those batches whole or
-    /// not at all, never another batch at its position. Once a start has
-    /// not found one, no later start does.
+    /// Until it completes, a start finds each of those batches as it was,
+    /// or not at all, never another batch at its position. Once a start
+    /// has not found one, no later start does.
     Remove {
         /// The first position of the range.
         first: u64,

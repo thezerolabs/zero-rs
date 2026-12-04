@@ -6,7 +6,13 @@
 //! record: a copy of the batch's header, written only once the batch is
 //! durable. At start the record tells an append that never completed, which
 //! is dropped, from a batch that completed and was damaged since, which is
-//! faulty and never dropped.
+//! faulty and never dropped. A removal or a truncation writes the mark of a
+//! removal over the record, and zeros over the header of the frame, and
+//! syncs the file before its name goes: a start takes out a marked file
+//! wherever it lies. A file whose record is zeros that a start keeps as a
+//! faulty batch, because a file not marked follows it, the start marks as
+//! kept, so that every later start keeps it too. A start reports only what
+//! it has made durable ([`BatchStore::boot`]).
 //!
 //! The store carries out [`DiskOp`]s in phases: [`BatchStore::begin`]
 //! makes the first writes, and each [`BatchStore::step`] the next syncs
