@@ -2614,4 +2614,68 @@ mod tests {
         wait_for(|| links.stats().refused == 1);
         links.stop();
     }
+
+    #[test]
+    fn a_dialler_whose_hello_gets_no_answer_records_why_once_for_each_peer_and_reason() {
+        // Node 0 of a group of three: at replica 1's address a listener
+        // closes each connection it takes; at replica 2's, one is bound and
+        // takes none, so that a connection is made and nothing is said on it.
+        let mine = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closing = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peers = vec![
+            mine.local_addr().unwrap(),
+            closing.local_addr().unwrap(),
+            silent.local_addr().unwrap(),
+        ];
+        let cfg = LinkConfig {
+            cluster_id: 7,
+            max_backoff: Duration::from_millis(20),
+            ..LinkConfig::default()
+        };
+        let links = TcpLinks::new(0, mine, peers, cfg).unwrap();
+        links
+            .start(Arc::new(Collect(Mutex::new(Vec::new()))))
+            .unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        closing.set_nonblocking(true).unwrap();
+        let closer = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                while !done.load(Ordering::Relaxed) {
+                    match closing.accept() {
+                        Ok((conn, _)) => drop(conn),
+                        Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+            }
+        });
+        let of = |peer: u16| -> Vec<Refusal> {
+            links
+                .refusals()
+                .into_iter()
+                .filter(|r| r.peer == Some(peer))
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while of(1).first().is_none_or(|r| r.times < 3) || of(2).is_empty() {
+            assert!(Instant::now() < deadline, "{:?}", links.refusals());
+            links.send(1, AT, message_from(0));
+            links.send(2, AT, message_from(0));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done.store(true, Ordering::Relaxed);
+        closer.join().unwrap();
+        // One entry for each peer, counted each time it came again.
+        for peer in [1, 2] {
+            let kept = of(peer);
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            assert!(kept[0].dialled, "{kept:?}");
+            assert!(kept[0].why.to_string().contains("answer"), "{kept:?}");
+        }
+        assert_ne!(of(1)[0].why, of(2)[0].why);
+        let stats = links.stats();
+        assert_eq!((stats.connects, stats.sent), (0, 0), "{stats:?}");
+        links.stop();
+    }
 }
