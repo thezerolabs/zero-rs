@@ -99,8 +99,10 @@ impl Inbound for Echo {
         match read(&message) {
             Some((ASK, number, from)) => {
                 if let Some(links) = self.links.get() {
-                    // The link back speaks the version the message came
-                    // at: both ends agree it from the same two hellos.
+                    // The link back is another connection, with a hello
+                    // of its own; it speaks the version the message came
+                    // at while neither end's range changes, as here, since
+                    // both connections agree it from the same two ranges.
                     links.send(from, version, self::message(ECHO, number, self.me));
                 }
             }

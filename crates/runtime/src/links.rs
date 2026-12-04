@@ -500,9 +500,10 @@ pub struct LinkStats {
     /// [`refused`](Self::refused) at the end that took the connection, and
     /// recorded in [`TcpLinks::refusals`].
     pub versions_refused: u64,
-    /// Frames of the node, not messages of a partition, of a kind this node
-    /// does not know, skipped on connections already set up: additions of a
-    /// newer node that this one does without.
+    /// Frames skipped on connections already set up: frames of the node,
+    /// not messages of a partition, of a kind this node does not know,
+    /// additions of a newer node that this one does without, and frames of
+    /// length 0, which hold nothing.
     pub skipped: u64,
 }
 
@@ -1679,6 +1680,8 @@ fn read<S: Read + ?Sized>(
             continue;
         }
         if len == 0 {
+            // Counted, so that a peer that sends nothing else shows.
+            state.skipped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         let mut body = vec![0u8; len];
