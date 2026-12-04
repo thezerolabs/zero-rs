@@ -26,8 +26,12 @@ pub struct Cut {
     /// switch, that the disk fails as it fails any sync; 0 for none.
     pub fail_sync: AtomicU64,
     syncs: AtomicU64,
-    /// Every call that changed something, in order: what it was and the
-    /// name it was made on.
+    /// The read of a file, counted from 1 among those made through the
+    /// switch, that fails; 0 for none.
+    pub fail_read: AtomicU64,
+    reads: AtomicU64,
+    /// Every call that changed something, and every read failed, in order:
+    /// what it was and the name it was made on.
     calls: Mutex<Vec<String>>,
 }
 
@@ -39,6 +43,8 @@ impl Cut {
             happened: AtomicBool::new(false),
             fail_sync: AtomicU64::new(0),
             syncs: AtomicU64::new(0),
+            fail_read: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
             calls: Mutex::new(Vec::new()),
         })
     }
@@ -63,12 +69,16 @@ impl Cut {
         Ok(())
     }
 
-    /// A call that changed something has returned.
-    fn called(&self, what: String) {
+    fn record(&self, what: String) {
         self.calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(what);
+    }
+
+    /// A call that changed something has returned.
+    fn called(&self, what: String) {
+        self.record(what);
         let left = self.left.load(Ordering::SeqCst);
         if left == 0 {
             return;
@@ -169,6 +179,11 @@ impl File for CutFile {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         self.cut.alive()?;
+        let n = self.cut.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == self.cut.fail_read.load(Ordering::SeqCst) {
+            self.cut.record(format!("a failed read of {}", self.name));
+            return Err(io::Error::other("the read fails"));
+        }
         self.inner.read_at(offset, buf)
     }
 

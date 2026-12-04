@@ -1,5 +1,5 @@
-//! Power cuts at every call of the superblock's open, make and writes, and
-//! the calls each makes, in order.
+//! Power cuts at every call of the superblock's open, make and writes, the
+//! calls each makes, in order, and a read that fails at open.
 
 mod cut;
 
@@ -447,6 +447,30 @@ fn a_power_cut_at_any_point_of_an_open_after_a_write_that_stopped_before_the_dir
                 assert_eq!(open(&disk).unwrap().state(), &given, "{what}");
             }
         }
+    }
+}
+
+#[test]
+fn a_read_of_the_twin_that_fails_beside_a_whole_first_file_fails_the_open_and_nothing_is_written() {
+    // The twin holds the newer copy, a commit point alone: taken for no
+    // copy, it would be written over with the older state. A copy is read
+    // in two reads, its first block and the rest, the first file's first.
+    for read in [3, 4] {
+        let what = format!("read {read}");
+        let disk = before_open(5, Other::Whole);
+        let files = |disk: &SimDisk| [SUPERBLOCK_NAME, TWIN].map(|name| disk.read_file(DIR, name));
+        let before = files(&disk);
+        let cut = Cut::new(&disk);
+        cut.fail_read.store(read, Ordering::SeqCst);
+        let opened = Superblock::open(cut.dir(DIR));
+        assert!(matches!(opened, Err(LogError::Io(_))), "{what}");
+        assert_eq!(cut.calls(), [format!("a failed read of {TWIN}")], "{what}");
+        assert!(
+            files(&disk) == before,
+            "{what}: a failed read was taken for no copy"
+        );
+        // The next open reads it.
+        takes_last(&disk, false, &what);
     }
 }
 
