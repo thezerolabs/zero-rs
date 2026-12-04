@@ -29,7 +29,7 @@ use zr_core::{App, Hooks, IdemKey, Lsn, Nanos, Records, Refusal, RefusalCode, Ti
 
 use crate::engine::{Caller, Engine, EngineConfig, Outcome};
 use crate::error::EngineError;
-use crate::part::Core;
+use crate::part::{Breaches, Core};
 
 /// How long a client is asked to wait before it tries a primary that is
 /// still taking over its partition again.
@@ -93,6 +93,10 @@ pub struct Member<A: App, T: Clone + PartialEq, H: Hooks<A> = ()> {
     taken: u64,
     now: Timestamp,
     stats: MemberStats,
+    /// The partition's memory of breaches between one engine and the next:
+    /// the ring of commands whose repeats are refused, and the minute in
+    /// which `apply` writes aside.
+    breaches: Option<Box<Breaches>>,
     _app: std::marker::PhantomData<A>,
 }
 
@@ -113,6 +117,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
             taken: 0,
             now: Timestamp::default(),
             stats: MemberStats::default(),
+            breaches: None,
             _app: std::marker::PhantomData,
         }
     }
@@ -218,14 +223,23 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
     /// read, and it has no engine. The driver then calls
     /// [`Member::promote`] with a copy of the standby that has applied up
     /// to this position, or a copy from before it that the log reaches back
-    /// to.
+    /// to. For an application with tables the copy is at this position: the
+    /// standby keeps the tables in its store, and the engine is built with
+    /// an empty table at the head of the log.
+    ///
+    /// Also the head while the engine waits for a copy of its state after a
+    /// record broke a limit ([`Engine::wants_state`]): the copy given to
+    /// [`Member::promote`] then goes to that engine.
     pub fn wants_core(&self, replica: &Replica) -> Option<Lsn> {
         let head = replica.head();
-        (self.seat.is_none()
-            && replica.role() == Role::Primary
+        let ready = replica.role() == Role::Primary
             && replica.commit() == head
-            && replica.readable() == head)
-            .then_some(head)
+            && replica.readable() == head;
+        match &self.seat {
+            _ if !ready => None,
+            None => Some(head),
+            Some(seat) => (seat.engine.wants_state() == Some(head)).then_some(head),
+        }
     }
 
     /// Builds the engine from `core`, a copy of the partition no further
@@ -234,6 +248,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
     /// longer ready for one. Fails as [`Engine::from_core`] does, for
     /// example while a batch of the log is damaged and being repaired; the
     /// driver tries again later.
+    ///
+    /// While the engine there is waits for a copy of its state, it takes it
+    /// from `core` ([`Engine::rebuild`]) and stays: `hooks` are dropped and
+    /// the result is false. The replica stays in its group.
     pub fn promote(
         &mut self,
         replica: &Replica,
@@ -243,6 +261,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
         let Some(head) = self.wants_core(replica) else {
             return Ok(false);
         };
+        if let Some(seat) = self.seat.as_mut() {
+            seat.engine.rebuild(core)?;
+            return Ok(false);
+        }
         self.point.set_first(replica.base().next());
         self.point.set(replica.readable());
         let (log, feed) = replicated(
@@ -254,6 +276,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
         // The log is the group's, so it must take every group record.
         let mut engine = Engine::from_core_in(core, hooks, Box::new(log), self.cfg.clone(), true)?;
         engine.set_time(self.now);
+        if let Some(breaches) = self.breaches.take() {
+            engine.give_breaches(breaches);
+        }
         self.seat = Some(Seat {
             engine,
             feed,
@@ -299,6 +324,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
         }
         // The count of what was taken never goes back.
         self.taken += seat.engine.taken();
+        self.breaches = seat.engine.take_breaches();
     }
 
     /// Takes the outcomes of the member's own reads out of `out`.

@@ -4,15 +4,15 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_core::record::{GROUP_RECORD_MAX, RecordWriter, put_group_record, put_var};
 use zr_core::{
     App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, Promise,
-    QueryCtx, ReadSet, Records, Refusal, RefusalCode, Release, StateVersion, StateWrite, TableSpec,
-    Timer, Timestamp, limits,
+    QueryCtx, ReadSet, Records, Refusal, RefusalCode, Release, StateVersion, TableSpec, Timer,
+    Timestamp, limits,
 };
 
 use crate::catchup::{CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
@@ -21,9 +21,9 @@ use crate::gather::Gather;
 use crate::idem::Place;
 use crate::load::{LoadJob, Residency, Shape};
 use crate::park::{NONE, Park, Request};
-use crate::part::{Core, Stamps};
+use crate::part::{Breach, Breaches, Core, Stamps, TimerOp, Writing};
 use crate::subs::Subs;
-use crate::table::{MISSES_MAX, Misses, Reads, Sizes, Table, Writes, reserved};
+use crate::table::{Holding, MISSES_MAX, Misses, Overlay, Reads, Sizes, Table, Writes, reserved};
 
 /// The largest record the record format can frame: a fact's length and a
 /// record's fact count are written in four bytes of seven bits each.
@@ -503,11 +503,15 @@ pub struct EngineStats {
     /// Records refused because their facts named, or their `apply` wrote,
     /// more than one record may.
     pub limit_breaches: u64,
-    /// Of those, the ones after which the engine was built again.
+    /// Of those, the ones after which the engine was built again from a
+    /// copy of the partition, its table cold: those outside the minute
+    /// after an earlier one.
     pub limit_rebuilds: u64,
-    /// Nanoseconds the partition has spent within a minute of a breach.
+    /// Nanoseconds the partition has spent within a minute of a breach,
+    /// while `apply` writes aside until it returns.
     pub window_nanos: u64,
-    /// Commands of timers dropped and tried again.
+    /// Commands of timers dropped at a bound or after their runs missed,
+    /// each tried again after `timer_retry_ms`.
     pub timer_retries: u64,
     /// Timers whose commands were dropped 100 times in a row.
     pub timers_stuck: u64,
@@ -641,6 +645,9 @@ enum Cause {
     /// There is no room for it: the batch being built is full, and a later
     /// batch may take it, or the log has no position left for any record.
     Room,
+    /// Its `apply` broke a limit of one record: nothing of it was kept, and
+    /// the engine waits for a copy of the partition's state.
+    Limit,
 }
 
 /// A change of the members of the partition's replication group on its way
@@ -827,9 +834,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 core.applied
             )));
         }
-        if !core.app.tables().is_empty() && core.applied != last {
+        if !core.app.tables().is_empty() && core.applied != last && !core.has_store() {
             // Its tables are the store's, which the standby keeps; the
-            // engine holds what it reads of them and is built at the head.
+            // engine holds what it reads of them and is built at the head
+            // (DX28066). A copy that holds the store is brought there by the
+            // replay below, through its store, as a standby would be.
             return Err(EngineError::Snapshot(format!(
                 "an application with tables is opened at the head of its log, from its standby: \
                  the state is at {} and the log ends at {last}",
@@ -866,8 +875,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let soft = cfg.max_batch_bytes.min(hard / 2).max(1);
         let gather = Gather::new(log.shares_full_flushes());
         let now = core.at;
-        let tables = (!core.app.tables().is_empty())
-            .then(|| Box::new(Tables::new(core.app.tables(), &cfg, core.applied)));
+        // The engine starts with an empty table at the head, from the
+        // tables at the head: R is its first position.
+        let tables = (!core.app.tables().is_empty()).then(|| {
+            let mut tables = Box::new(Tables::new(core.app.tables(), &cfg, core.applied));
+            tables.newest = core.take_tables();
+            tables
+        });
         Ok(Engine {
             tables,
             core,
@@ -1050,7 +1064,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     ///
     /// A stopped engine always says yes, and refuses whatever it is given.
     pub fn can_accept(&self) -> bool {
-        self.stopped.is_some() || (self.waiting < self.cfg.max_waiting && self.batch_has_room())
+        self.stopped.is_some()
+            || (self.waiting < self.cfg.max_waiting && self.batch_has_room() && !self.waits_state())
     }
 
     /// Closes the log at the end of a shutdown in order, when the engine is
@@ -1164,6 +1179,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             s.parked = t.park.len();
             s.evicted = t.table.evicted;
             s.loads_dropped = t.dropped;
+            s.window_nanos = t.breaches.window_nanos(self.now);
         }
         s
     }
@@ -1250,6 +1266,47 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.inside = poisoned;
     }
 
+    /// Answers a repeat of a command already decided, found at `place`,
+    /// with its stored reply, released at the point `at` names. Hands the
+    /// token back when there is no such command.
+    fn repeat(&mut self, token: T, key: &[u8], place: Place, at: Point) -> Option<T> {
+        let scope = (!self.scope.is_empty()).then_some(&self.scope[..]);
+        let Some(entry) = self.core.idem.get_at(place, key, scope) else {
+            return Some(token);
+        };
+        let lsn = entry.lsn;
+        let outcome = match self.core.app.decode_reply(&entry.reply) {
+            Ok(reply) => Outcome::Accepted {
+                position: Position {
+                    partition: self.cfg.partition,
+                    lsn,
+                },
+                reply,
+                duplicate: true,
+            },
+            Err(e) => Outcome::Refused(Refusal::new(
+                RefusalCode::Internal,
+                format!("the stored reply cannot be decoded: {e}"),
+            )),
+        };
+        self.stats.duplicates += 1;
+        // The reply rests on the first command alone. Once that has reached
+        // the point this request waits for, the reply reveals nothing that
+        // has not, so it waits for nothing (D161); before, it waits for it
+        // (DX28221). A reply that cannot be decoded is a refusal, and waits
+        // for the durable point.
+        let (at, gate) = match &outcome {
+            Outcome::Refused(_) => (Point::Durable, Lsn::ZERO),
+            _ => (at, self.gate_at(lsn)),
+        };
+        if lsn <= self.point(at) {
+            self.ready_at(gate, token, outcome);
+        } else {
+            self.hold_at(at, token, outcome);
+        }
+        None
+    }
+
     /// Takes the scope a command's idempotency key is remembered for: the
     /// tenant after its length, then the principal, so that no two callers
     /// have one scope. With scopes off it is taken only while the table
@@ -1280,39 +1337,20 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let at = Point::of(promise);
         let scope = (!self.scope.is_empty()).then_some(&self.scope[..]);
         let place = idem.map(|key| self.core.idem.place(key, caller.key, scope));
-        if let Some(place) = place
-            && let Some(entry) = self.core.idem.get_at(place, caller.key, scope)
+        let token = match place {
+            Some(place) => self.repeat(token, caller.key, place, at)?,
+            None => token,
+        };
+        // A repeat of a command that broke a limit within the last minute,
+        // known by its idempotency key, is refused before it runs.
+        if let (Some(place), Some(t)) = (place, self.tables.as_deref())
+            && t.breaches.live(self.now)
+            && let Some(breach) = t.breaches.repeat(
+                Breaches::print(caller.key, &place.key().0.to_le_bytes(), &self.scope),
+                self.now,
+            )
         {
-            let lsn = entry.lsn;
-            let outcome = match self.core.app.decode_reply(&entry.reply) {
-                Ok(reply) => Outcome::Accepted {
-                    position: Position {
-                        partition: self.cfg.partition,
-                        lsn: entry.lsn,
-                    },
-                    reply,
-                    duplicate: true,
-                },
-                Err(e) => Outcome::Refused(Refusal::new(
-                    RefusalCode::Internal,
-                    format!("the stored reply cannot be decoded: {e}"),
-                )),
-            };
-            self.stats.duplicates += 1;
-            // The reply rests on the first command alone. Once that has
-            // reached the point this request waits for, the reply reveals
-            // nothing that has not, so it waits for nothing (D161). A reply
-            // that cannot be decoded is a refusal, and waits for the durable
-            // point.
-            let (at, gate) = match &outcome {
-                Outcome::Refused(_) => (Point::Durable, Lsn::ZERO),
-                _ => (at, self.gate_at(lsn)),
-            };
-            if lsn <= self.point(at) {
-                self.ready_at(gate, token, outcome);
-            } else {
-                self.hold_at(at, token, outcome);
-            }
+            self.refuse(token, repeat_refusal(breach));
             return None;
         }
 
@@ -1341,9 +1379,16 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     .app
                     .decide(&self.core.state, decided_on, &ctx, &mut self.facts)
             });
+        let mut named = None;
         if let Some(reads) = &reads
             && (reads.missed()
-                || (decided.is_ok() && reads.named_missing(self.core.app.as_ref(), &self.facts)))
+                || (decided.is_ok()
+                    && reads
+                        .named_missing(self.core.app.as_ref(), &self.facts)
+                        .unwrap_or_else(|breach| {
+                            named = Some(breach);
+                            false
+                        })))
         {
             // Nothing of the run is kept; it runs again once the data is in.
             self.facts.clear();
@@ -1366,6 +1411,14 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 return None;
             }
         };
+        if let Some(breach) = named {
+            // The facts name more records for `apply` than one record may:
+            // refused, and nothing has been touched (DX28219, step 1).
+            self.facts.clear();
+            self.stats.limit_breaches += 1;
+            self.refuse_held(token, Refusal::new(RefusalCode::TooLarge, breach.detail()));
+            return None;
+        }
         if self.facts.is_empty() && idem.is_none() {
             // Nothing to record. The reply may still rest on facts that are
             // not durable yet, so it waits for them like any other.
@@ -1387,7 +1440,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if idem.is_some() {
             self.core.app.encode_reply(&reply, &mut self.reply);
         }
-        let lsn = match self.write_record(caller.key, place, None) {
+        let lsn = match self.write_record(caller.key, place, None, caller.tenant) {
             Ok(lsn) => lsn,
             Err((Cause::Room, _)) if self.tables.is_some() && !self.building.is_empty() => {
                 // The record does not fit what is left of the batch: the run
@@ -1919,6 +1972,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 ..Refusal::overloaded(self.cfg.retry_after_ms)
             });
         }
+        if self.waits_state() {
+            return Err(self.rebuilding());
+        }
         if self.assigned.0 >= u64::MAX - 1 {
             // No record takes the last position there is (D478).
             return Err(Refusal::new(
@@ -2033,9 +2089,16 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             self.run_after_commit();
             progress = true;
         }
-        progress |= self.tables_turn();
-        let fired = self.fire_timers(self.cfg.timer_burst);
-        progress |= fired > 0;
+        let mut fired = 0;
+        if self.waits_state() {
+            // Nothing is decided until the state is taken again: the batch
+            // being built goes to the log as it is.
+            progress |= self.refuse_parked();
+        } else {
+            progress |= self.tables_turn();
+            fired = self.fire_timers(self.cfg.timer_burst);
+            progress |= fired > 0;
+        }
         if self.flying.is_none()
             && let Some(change) = &mut self.change
         {
@@ -2327,7 +2390,21 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if self.waiting >= self.cfg.max_waiting {
             return Some(Refusal::overloaded(self.cfg.retry_after_ms));
         }
+        if self.waits_state() {
+            return Some(self.rebuilding());
+        }
         None
+    }
+
+    /// What a request is refused with while the engine waits for a copy of
+    /// its state after a breach.
+    fn rebuilding(&self) -> Refusal {
+        Refusal {
+            detail: "a record broke a limit of one record, and the partition takes its state \
+                     again from its standby"
+                .into(),
+            ..Refusal::overloaded(self.cfg.retry_after_ms)
+        }
     }
 
     /// Holds the outcome of a request until the durable point covers every
@@ -2405,6 +2482,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         key: &[u8],
         idem: Option<Place>,
         timer: Option<u64>,
+        tenant: &[u8],
     ) -> Result<Lsn, (Cause, Refusal)> {
         if self.assigned.0 >= u64::MAX - 1 {
             // No record takes the last position there is, and the log ends
@@ -2429,6 +2507,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let start = self.building.byte_len();
         let hard = self.hard;
         let mut over = None;
+        // Where the facts are in the record, for a print of the command.
+        let (mut from, mut to) = (usize::MAX, 0);
         let scoped = idem.map(|place| (place.key(), &self.scope[..]));
         let (idem_scope, now, reply) = (self.cfg.idem_scope, self.now, &self.reply[..]);
         let (facts, app, encoded) = (&self.facts, &self.core.app, &mut self.encoded);
@@ -2460,7 +2540,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     if framed > hard {
                         over = Some(framed);
                     } else {
+                        from = from.min(out.len() - start);
                         out.extend_from_slice(encoded);
+                        to = out.len() - start;
                     }
                 });
                 if over.is_some() {
@@ -2497,30 +2579,184 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return Err((Cause::Room, Refusal::overloaded(self.cfg.retry_after_ms)));
         }
         let lsn = self.assigned.next();
-        // An application with tables writes them into the engine's table,
-        // from the room kept for one record.
-        let mut writes = self.tables.as_deref_mut().map(|t| Writes {
-            table: &mut t.table,
-            lsn,
-            count: 0,
-        });
-        self.core.commit(
-            lsn,
-            self.now,
-            key,
-            idem.map(|place| (place, self.cfg.idem_scope.then_some(&self.scope[..]))),
-            timer,
-            &self.reply,
-            &self.facts,
-            false,
-            writes.as_mut().map(|w| w as &mut dyn StateWrite),
-        );
-        if let Some(count) = writes.map(|w| w.count) {
-            self.tables_wrote(count);
+        if self.tables.is_none() {
+            let scoped = idem.map(|place| (place, self.cfg.idem_scope.then_some(&self.scope[..])));
+            self.core.commit(
+                lsn,
+                self.now,
+                key,
+                scoped,
+                timer,
+                &self.reply,
+                &self.facts,
+                false,
+                None,
+            );
+        } else if let Err(refused) = self.apply_tables(lsn, key, idem, timer, (from, to), tenant) {
+            // Nothing of the record is kept.
+            self.building.pop();
+            return Err(refused);
         }
         self.assigned = lsn;
         self.stats.records += 1;
         Ok(lsn)
+    }
+
+    /// Applies a record of an application with tables, the last in the
+    /// batch being built, whose facts as encoded are its bytes `from..to`:
+    /// writes are counted against the limits of one record, and inside the
+    /// minute after a breach held aside until `apply` returns. A breach is
+    /// refused `TooLarge`, and nothing of the record is kept: the engine
+    /// waits for a copy of the state (DX28219, DX28255).
+    fn apply_tables(
+        &mut self,
+        lsn: Lsn,
+        key: &[u8],
+        idem: Option<Place>,
+        timer: Option<u64>,
+        (from, to): (usize, usize),
+        tenant: &[u8],
+    ) -> Result<(), (Cause, Refusal)> {
+        let now = self.now;
+        let scope = self.cfg.idem_scope.then_some(&self.scope[..]);
+        let scoped = idem.map(|place| (place, scope));
+        let record = self.building.get(self.building.len() - 1);
+        let facts = record.get(from..to).unwrap_or_default();
+        let t = self.tables.as_deref_mut().expect(TABLES);
+        if timer.is_none()
+            && scoped.is_none()
+            && t.breaches.live(now)
+            && let Some(breach) = t.breaches.repeat(Breaches::print(key, facts, b""), now)
+        {
+            // A repeat of a command that broke a limit within the minute,
+            // known by its facts: refused before anything of it is applied.
+            // One with an idempotency key was refused before it ran.
+            return Err((Cause::Record, repeat_refusal(breach)));
+        }
+        let window = t.breaches.in_window(now);
+        let Tables {
+            table,
+            overlay,
+            held_timers,
+            ..
+        } = t;
+        let core = &mut self.core;
+        let (reply, facts_of) = (&self.reply, &self.facts);
+        core.tally.reset();
+        let mut count = 0;
+        let ran = catch_unwind(AssertUnwindSafe(|| {
+            if window {
+                let mut holding = Holding {
+                    overlay: &mut *overlay,
+                    table: &*table,
+                };
+                let writing = Writing {
+                    store: &mut holding,
+                    held: Some(&mut *held_timers),
+                };
+                core.commit(
+                    lsn,
+                    now,
+                    key,
+                    scoped,
+                    timer,
+                    reply,
+                    facts_of,
+                    false,
+                    Some(writing),
+                )
+            } else {
+                let mut writes = Writes {
+                    table: &mut *table,
+                    lsn,
+                    count: 0,
+                };
+                let writing = Writing {
+                    store: &mut writes,
+                    held: None,
+                };
+                let breach = core.commit(
+                    lsn,
+                    now,
+                    key,
+                    scoped,
+                    timer,
+                    reply,
+                    facts_of,
+                    false,
+                    Some(writing),
+                );
+                count = writes.count;
+                breach
+            }
+        }));
+        let breach = match ran {
+            Ok(breach) => breach,
+            // A panic of the application after a limit was broken is part
+            // of the breach: the facts after it may well have found what
+            // they expected missing (DX28219, step 2).
+            Err(panic) => match self.core.tally.breach {
+                Some(breach) => Some(breach),
+                None => resume_unwind(panic),
+            },
+        };
+        let t = self.tables.as_deref_mut().expect(TABLES);
+        let Some(breach) = breach else {
+            if window {
+                // `apply` returned with no breach: what it held aside is
+                // written as it would have been.
+                let mut writes = Writes {
+                    table: &mut t.table,
+                    lsn,
+                    count: 0,
+                };
+                t.overlay.release(&mut writes);
+                count = writes.count;
+                self.core.release_timers(&mut t.held_timers);
+            }
+            t.last_writes += count;
+            if let Some(id) = timer
+                && !t.retries.is_empty()
+            {
+                t.retries.remove(&id);
+            }
+            return Ok(());
+        };
+        t.overlay.clear();
+        t.held_timers.clear();
+        // The print of the command: its idempotency key, or its facts. A
+        // timer's record has none.
+        let print = match (timer, scoped) {
+            (Some(_), _) => None,
+            (None, Some((place, _))) => Some(Breaches::print(
+                key,
+                &place.key().0.to_le_bytes(),
+                &self.scope,
+            )),
+            (None, None) => Some(Breaches::print(
+                key,
+                self.building
+                    .get(self.building.len() - 1)
+                    .get(from..to)
+                    .unwrap_or_default(),
+                b"",
+            )),
+        };
+        t.breaches.record(print, breach, tenant, now);
+        self.stats.limit_breaches += 1;
+        t.wait = Some(if window {
+            // Only `State` may hold anything of the record.
+            Wait::State
+        } else {
+            // `apply` wrote into the table and the timers: the engine is
+            // built again, its table cold.
+            self.stats.limit_rebuilds += 1;
+            Wait::Rebuild
+        });
+        Err((
+            Cause::Limit,
+            Refusal::new(RefusalCode::TooLarge, breach.detail()),
+        ))
     }
 
     /// Queues, for each subscriber of `key`, what the application publishes
@@ -2764,7 +3000,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// whose batch set aside and group record go first.
     fn fire_timers(&mut self, budget: usize) -> usize {
         let mut fired = 0;
-        while fired < budget && self.batch_has_room() {
+        while fired < budget && self.batch_has_room() && !self.waits_state() {
             let Some(timer) = self.due_timer().cloned() else {
                 break;
             };
@@ -2814,9 +3050,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         // The key the record is written with, which the after-commit hook
         // and the subscribers are shown.
         let mut key = key;
-        let lsn = match self.write_record(key, None, Some(id)) {
+        let lsn = match self.write_record(key, None, Some(id), b"") {
             Ok(lsn) => lsn,
-            Err((Cause::Record, _)) => {
+            Err((Cause::Record | Cause::Limit, _)) => {
                 // What the timer led to can never be written, on this tick or
                 // a later one: its record is longer than the log takes in one
                 // append. The timer is recorded as fired with nothing else,
@@ -2824,11 +3060,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 // with it, and counted as dropped once that record is
                 // written. If there is no room for it, the loop stops and the
                 // timer is tried again, from the start, in the next batch.
+                // One whose `apply` broke a limit is recorded so too: it is
+                // not fired again after the state is taken again.
                 self.facts.clear();
-                let bare = match self.write_record(key, None, Some(id)) {
+                let bare = match self.write_record(key, None, Some(id), b"") {
                     Err((Cause::Record, _)) => {
                         key = b"";
-                        self.write_record(key, None, Some(id))
+                        self.write_record(key, None, Some(id), b"")
                     }
                     written => written,
                 };
@@ -3045,6 +3283,46 @@ enum Aside {
     NoRoom(u32),
 }
 
+/// Commands of one timer dropped in a row after which health names it.
+const STUCK: u32 = 100;
+
+/// Timers tried again that the engine keeps track of before it forgets
+/// those set again or cancelled since.
+const RETRIES_MAX: usize = 4096;
+
+/// What the engine waits for after a record's `apply` broke a limit: a copy
+/// of the partition at the head of its log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    /// Outside the minute after an earlier breach: `apply` wrote into the
+    /// table and the timers, so the engine is built again from the copy,
+    /// its table cold, and the requests set aside are refused.
+    Rebuild,
+    /// Within it: `apply` wrote aside, and only `State` may hold anything
+    /// of the record. It alone is taken from the copy.
+    State,
+}
+
+/// A timer whose command was dropped: the stamp it was dropped at, when it
+/// is tried again, and how many times in a row.
+#[derive(Clone, Copy)]
+struct Retry {
+    stamp: u64,
+    at: Timestamp,
+    count: u32,
+}
+
+/// The refusal of a repeat of a command that broke a limit.
+fn repeat_refusal(breach: Breach) -> Refusal {
+    Refusal::new(
+        RefusalCode::TooLarge,
+        format!(
+            "{}; the same command broke it within the last minute",
+            breach.detail()
+        ),
+    )
+}
+
 /// Why a request is turned away.
 #[derive(Clone, Copy)]
 enum Why {
@@ -3094,6 +3372,19 @@ struct Tables<A: App, T> {
     last_writes: usize,
     /// Loads read below R and asked again.
     dropped: u64,
+    /// Where a record's writes wait inside the minute after a breach.
+    overlay: Overlay,
+    /// Where its timers wait meanwhile.
+    held_timers: Vec<TimerOp>,
+    /// The partition's memory of breaches: kept across a rebuild, and
+    /// handed from one engine to the next by a member.
+    breaches: Box<Breaches>,
+    /// Set from a breach until the state is taken again.
+    wait: Option<Wait>,
+    /// Timers whose commands were dropped, by id.
+    retries: HashMap<u64, Retry>,
+    /// `timer_retry_ms`, in nanoseconds.
+    retry: u64,
 }
 
 impl<A: App, T> Tables<A, T> {
@@ -3138,7 +3429,21 @@ impl<A: App, T> Tables<A, T> {
             load_wait: u64::from(cfg.load_wait_ms) * 1_000_000,
             last_writes: 0,
             dropped: 0,
+            overlay: Overlay::new(),
+            held_timers: Vec::with_capacity(limits::RECORD_NAMED),
+            breaches: Box::new(Breaches::new()),
+            wait: None,
+            retries: HashMap::with_capacity(parked),
+            retry: u64::from(cfg.timer_retry_ms) * 1_000_000,
         }
+    }
+
+    /// Whether a timer's command was dropped with the stamp the timer holds
+    /// now, and is not to be tried again before a later time than `now`.
+    fn retrying(&self, id: u64, stamps: &Stamps, now: Timestamp) -> bool {
+        self.retries
+            .get(&id)
+            .is_some_and(|r| r.at > now && stamps.get(id) == Some(r.stamp))
     }
 
     /// The reader for one run, its recorder of misses cleared.
@@ -3534,61 +3839,219 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.tables.as_ref().map(|t| Arc::clone(&t.residency))
     }
 
-    /// Not built yet.
+    /// The position a copy of the partition's state is wanted at, after a
+    /// record's `apply` broke a limit: the head of the log, once the batch
+    /// sealed without that record is durable. The driver then hands the
+    /// engine a copy of its standby at that position with
+    /// [`Engine::rebuild`]. Until it does, the engine decides nothing, and
+    /// refuses what it is offered as overloaded (DX28219, DX28255).
     #[doc(hidden)]
     pub fn wants_state(&self) -> Option<Lsn> {
-        None
+        (self.waits_state()
+            && self.stopped.is_none()
+            && self.flying.is_none()
+            && self.building.is_empty()
+            && self.change.is_none()
+            && self.durable == self.assigned)
+            .then_some(self.assigned)
     }
 
-    /// Not built yet.
+    /// Takes the state again from `core`, a copy of the partition's standby
+    /// at [`Engine::wants_state`]. After a breach outside the minute that
+    /// follows an earlier one, the engine is built again from it, as a new
+    /// primary's is, its table cold. Within that minute only `State` is
+    /// taken from it: the table, the timers and the requests set aside are
+    /// the engine's own, which the record never reached.
+    ///
+    /// Fails, changing nothing, when no copy is wanted or `core` is not at
+    /// that position.
     #[doc(hidden)]
-    pub fn rebuild(&mut self, _core: Core<A>) -> Result<(), EngineError> {
-        Err(EngineError::Snapshot("not built yet".into()))
+    pub fn rebuild(&mut self, core: Core<A>) -> Result<(), EngineError> {
+        self.check();
+        let Some(head) = self.wants_state() else {
+            return Err(EngineError::Snapshot(
+                "the engine is not waiting for a copy of its state".into(),
+            ));
+        };
+        if core.partition() != self.cfg.partition || core.applied != head {
+            return Err(EngineError::Snapshot(format!(
+                "a copy of partition {} at {} is wanted, and the copy is of partition {} at {}",
+                self.cfg.partition,
+                head,
+                core.partition(),
+                core.applied
+            )));
+        }
+        if core.is_poisoned() {
+            return Err(EngineError::Poisoned);
+        }
+        let wait = self.tables.as_deref().and_then(|t| t.wait);
+        match wait {
+            Some(Wait::State) => self.core.take_state(core),
+            _ => {
+                self.refuse_parked();
+                let mut core = core;
+                let version = core.take_tables();
+                self.core = core;
+                let t = self.tables.as_deref_mut().expect(TABLES);
+                t.table.clear(head);
+                if version.is_some() {
+                    t.newest = version;
+                }
+                t.overlay.clear();
+                t.held_timers.clear();
+                // The copy's timers hold stamps of their own.
+                t.retries.clear();
+                t.last_writes = 0;
+            }
+        }
+        self.tables.as_deref_mut().expect(TABLES).wait = None;
+        Ok(())
     }
 
-    /// Not built yet.
+    /// The breaches that opened the minute in which `apply` writes aside,
+    /// or held it open, by tenant: the first 64 tenants by name, the others
+    /// together under `(others)` (DX28281).
     #[doc(hidden)]
     pub fn window_breaches(&self) -> Vec<(Vec<u8>, u64)> {
-        Vec::new()
+        self.tables
+            .as_ref()
+            .map_or_else(Vec::new, |t| t.breaches.by_tenant())
     }
 
-    /// Not built yet.
+    /// The timers whose commands were dropped 100 times or more in a row,
+    /// by id (DX28227).
     #[doc(hidden)]
     pub fn stuck_timers(&self) -> Vec<u64> {
-        Vec::new()
+        let Some(t) = self.tables.as_ref() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<u64> = t
+            .retries
+            .iter()
+            .filter(|(id, r)| r.count >= STUCK && self.core.stamps.get(**id) == Some(r.stamp))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Takes the partition's memory of breaches, for the engine that comes
+    /// next on this replica.
+    pub(crate) fn take_breaches(&mut self) -> Option<Box<Breaches>> {
+        let t = self.tables.as_deref_mut()?;
+        Some(std::mem::replace(
+            &mut t.breaches,
+            Box::new(Breaches::new()),
+        ))
+    }
+
+    /// Gives the engine the partition's memory of breaches, from the engine
+    /// before it.
+    pub(crate) fn give_breaches(&mut self, breaches: Box<Breaches>) {
+        if let Some(t) = self.tables.as_deref_mut() {
+            t.breaches = breaches;
+        }
+    }
+
+    /// Whether the engine waits for a copy of its state after a breach.
+    fn waits_state(&self) -> bool {
+        self.tables.as_ref().is_some_and(|t| t.wait.is_some())
+    }
+
+    /// Refuses the requests set aside, as overloaded, when the engine is to
+    /// be built again: none was decided, so each may be sent again.
+    fn refuse_parked(&mut self) -> bool {
+        let Some(t) = self.tables.as_deref_mut() else {
+            return false;
+        };
+        if t.wait != Some(Wait::Rebuild) || t.park.is_empty() {
+            return false;
+        }
+        let mut tokens = Vec::new();
+        t.drain(|token| tokens.push(token));
+        let refusal = self.rebuilding();
+        for token in tokens {
+            self.stats.refused += 1;
+            self.waiting += 1;
+            self.ready.push_back(Held {
+                gate: Lsn::ZERO,
+                seq: 0,
+                class: Class::Request,
+                token,
+                outcome: Outcome::Refused(refusal.clone()),
+            });
+        }
+        true
     }
 
     // ---- inside
 
-    fn tables_wrote(&mut self, count: usize) {
-        if let Some(t) = self.tables.as_deref_mut() {
-            t.last_writes += count;
-        }
-    }
-
-    /// When the earliest timer not set aside is due.
+    /// When the earliest timer not set aside is due, or is tried again.
     fn next_due(&self) -> Option<Timestamp> {
+        let stamps = &self.core.stamps;
         match &self.tables {
-            Some(t) if !t.parked_timers.is_empty() => self
-                .core
-                .timers
-                .in_order()
-                .find(|x| !t.parks_timer(x.id, &self.core.stamps))
-                .map(|x| x.due),
+            Some(t) if !t.parked_timers.is_empty() || !t.retries.is_empty() => {
+                let due = self
+                    .core
+                    .timers
+                    .in_order()
+                    .find(|x| !t.parks_timer(x.id, stamps) && !t.retrying(x.id, stamps, self.now))
+                    .map(|x| x.due);
+                let again = t
+                    .retries
+                    .iter()
+                    .filter(|(id, r)| stamps.get(**id) == Some(r.stamp))
+                    .filter(|(id, _)| !t.parks_timer(**id, stamps))
+                    .map(|(_, r)| r.at)
+                    .min();
+                due.into_iter().chain(again).min()
+            }
             _ => self.core.timers.next_due(),
         }
     }
 
-    /// The earliest timer that is due and not set aside.
+    /// The earliest timer that is due, not set aside and not waiting to be
+    /// tried again.
     fn due_timer(&self) -> Option<&Timer> {
+        let stamps = &self.core.stamps;
         match &self.tables {
-            Some(t) if !t.parked_timers.is_empty() => self
+            Some(t) if !t.parked_timers.is_empty() || !t.retries.is_empty() => self
                 .core
                 .timers
                 .in_order()
                 .take_while(|x| x.due <= self.now)
-                .find(|x| !t.parks_timer(x.id, &self.core.stamps)),
+                .find(|x| !t.parks_timer(x.id, stamps) && !t.retrying(x.id, stamps, self.now)),
             _ => self.core.timers.peek_due(self.now),
+        }
+    }
+
+    /// Drops a timer's command: the timer is tried again after
+    /// `timer_retry_ms`, and the drops in a row are counted.
+    fn retry_timer(&mut self, id: u64, stamp: u64) {
+        let now = self.now;
+        let stamps = &self.core.stamps;
+        let t = self.tables.as_deref_mut().expect(TABLES);
+        if t.retries.len() >= RETRIES_MAX {
+            t.retries.retain(|id, r| stamps.get(*id) == Some(r.stamp));
+        }
+        let r = t.retries.entry(id).or_insert(Retry {
+            stamp,
+            at: now,
+            count: 0,
+        });
+        if r.stamp != stamp {
+            *r = Retry {
+                stamp,
+                at: now,
+                count: 0,
+            };
+        }
+        r.count += 1;
+        r.at = Timestamp(now.0.saturating_add(t.retry));
+        self.stats.timer_retries += 1;
+        if r.count == STUCK {
+            self.stats.timers_stuck += 1;
         }
     }
 
@@ -3621,6 +4084,30 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             self.run_fresh(caller, request);
             return;
         }
+        // A repeat of a command already decided gets its stored reply, and
+        // never waits behind the chain (4.2 step 1, DX28221).
+        let request = match request {
+            Request::Command {
+                token,
+                idem: Some(idem),
+                command,
+                promise,
+            } => {
+                let scope = (!self.scope.is_empty()).then_some(&self.scope[..]);
+                let place = self.core.idem.place(idem, caller.key, scope);
+                match self.repeat(token, caller.key, place, Point::of(promise)) {
+                    Some(token) => Request::Command {
+                        token,
+                        idem: Some(idem),
+                        command,
+                        promise,
+                    },
+                    None => return,
+                }
+            }
+            request => request,
+        };
+        let t = self.tables.as_deref_mut().expect(TABLES);
         if let Some(full) = t.park.full(caller) {
             self.turn_away(request, Why::Bound(full.name()));
             return;
@@ -3716,6 +4203,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Refuses a request at a bound of the tables, saying which. A timer's
     /// command is dropped instead, and false returned: its timer stays due.
     fn turn_away(&mut self, request: Request<A, T>, why: Why) -> bool {
+        if let Request::Timer { id, stamp, .. } = request {
+            // There is nobody to tell: the command is dropped, and the timer
+            // is tried again after `timer_retry_ms` (DX28227).
+            self.retry_timer(id, stamp);
+            return true;
+        }
         let Some(token) = request.into_token() else {
             return false;
         };
@@ -3794,15 +4287,29 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             .core
             .app
             .decide(&self.core.state, &command, &ctx, &mut self.facts);
+        let mut named = None;
         if let Some(reads) = &reads
             && (reads.missed()
-                || (decided.is_ok() && reads.named_missing(self.core.app.as_ref(), &self.facts)))
+                || (decided.is_ok()
+                    && reads
+                        .named_missing(self.core.app.as_ref(), &self.facts)
+                        .unwrap_or_else(|breach| {
+                            named = Some(breach);
+                            false
+                        })))
         {
             self.facts.clear();
             return Some((Aside::Missed, Request::Timer { id, stamp, command }));
         }
         if decided.is_err() {
             self.facts.clear();
+        }
+        if named.is_some() {
+            // Its facts name more records for `apply` than one record may:
+            // the timer is recorded as fired with nothing else.
+            self.facts.clear();
+            self.stats.limit_breaches += 1;
+            self.stats.timers_dropped += 1;
         }
         if !self.write_timer(key, id) {
             // No room in this batch: the run is lost, and it waits for the
@@ -3841,7 +4348,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return self.run_fresh(&caller, request);
         }
         if t.park.full(&caller).is_some() {
-            return false;
+            self.retry_timer(timer.id, stamp);
+            return true;
         }
         t.parked_timers.insert(timer.id, stamp);
         t.park.park(&caller, request);
@@ -3885,6 +4393,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     fn reruns(&mut self) -> bool {
         let mut progress = false;
         for _ in 0..RERUNS_A_TURN {
+            if self.waits_state() {
+                break;
+            }
             let Some(at) = self.tables.as_deref_mut().and_then(|t| t.park.next_ready()) else {
                 break;
             };
