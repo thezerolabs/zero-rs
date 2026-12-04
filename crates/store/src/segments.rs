@@ -3922,6 +3922,10 @@ mod tests {
         let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), twelve);
         let (store, found, _) = started.unwrap_or_else(|e| panic!("the start was refused: {e}"));
         assert_eq!(found_as(&found), vec![(1, false, false)]);
+        // The batch from 1 holds the open batch at 3 that the mark names
+        // and the run before it: the last batch is not reported by itself
+        // at its own first position, so the superblock is not reported.
+        assert!(found.superblock.is_none(), "the superblock was reported");
         assert!(store.open);
         // Nothing after the segment's header is written.
         let head = UNIT as usize;
@@ -3934,6 +3938,10 @@ mod tests {
         let after = bytes();
         let (store, again, _) = boot_n(&disk, 12);
         assert_eq!(report(&again), report(&found));
+        assert!(
+            again.superblock.is_none(),
+            "the second start reported the superblock"
+        );
         assert_eq!(store.counters().start_steps, 0);
         assert!(bytes() == after, "the second start wrote at an open end");
         drop(store);
@@ -3948,6 +3956,8 @@ mod tests {
             disk.crash();
             let (_, found, _) = boot_n(&disk, 12);
             assert_eq!(found_as(&found), vec![(1, false, false)], "stop {stop}");
+            let none = found.superblock.is_none();
+            assert!(none, "stop {stop}: the superblock was reported");
         }
     }
 
