@@ -1018,3 +1018,67 @@ fn a_snapshot_saved_again_where_a_damaged_file_was_kept_is_not_removed_with_it()
     let mut store = FileSnapshotStore::open(disk.dir(DIR), 1).expect("open");
     assert_eq!(store.latest().expect("latest"), Some((Lsn(10), again)));
 }
+
+/// Flips the bit at the middle of the snapshot file at `lsn`.
+fn decay(disk: &SimDisk, lsn: u64) {
+    let len = disk.read_file(DIR, &name_of(lsn)).expect("the file").len() as u64;
+    assert!(disk.corrupt(DIR, &name_of(lsn), len / 2, 0x04));
+}
+
+/// What the start of a store opened again over `disk` is told, with the log
+/// beginning at `first`, when it lacks records the disk damaged.
+fn told_at_start(disk: &SimDisk, first: Lsn) -> String {
+    let mut store = FileSnapshotStore::open(disk.dir(DIR), 2).expect("open");
+    match store.latest_for(first) {
+        Err(StoreError::Corrupt(why)) => why,
+        other => panic!("the start was not told of the damage: {other:?}"),
+    }
+}
+
+#[test]
+fn a_failed_snapshot_stays_while_none_that_counts_reaches_the_record_before_the_log() {
+    // The start was told that the log begins at 21. The snapshot at 10
+    // reads back whole and counts, but the log no longer holds records 11
+    // to 20, so it does not reach the log's start. The one at 20 then
+    // decays: its file stays, and the next start is told what the disk
+    // took, and not of a gap.
+    let (disk, mut store, _, newer) = two_snapshots(&[]);
+    assert!(store.latest_for(Lsn(21)).expect("latest_for") == Some((Lsn(20), newer)));
+    assert!(store.check(Lsn(10)).expect("check"));
+    decay(&disk, 20);
+    assert!(!store.check(Lsn(20)).expect("check"));
+    assert!(snapshot_files(&disk).contains(&name_of(20)));
+    drop(store);
+    let why = told_at_start(&disk, Lsn(21));
+    assert!(why.contains("records 11 to 20"), "{why}");
+    assert!(why.contains("the snapshot at 20 does not"), "{why}");
+    assert!(why.contains("the newest that does is at 10"), "{why}");
+
+    // Told that the log begins at 11; then the check of the one at 20 says
+    // it is whole, and the log may be let go up to it from then on. When it
+    // decays and fails a later check, the one at 10 no longer reaches the
+    // log's start, and the file stays.
+    let (disk, mut store, _, newer) = two_snapshots(&[]);
+    assert!(store.latest_for(Lsn(11)).expect("latest_for") == Some((Lsn(20), newer)));
+    assert!(store.check(Lsn(10)).expect("check"));
+    assert!(store.check(Lsn(20)).expect("check"));
+    decay(&disk, 20);
+    assert!(!store.check(Lsn(20)).expect("check"));
+    assert!(snapshot_files(&disk).contains(&name_of(20)));
+    drop(store);
+    let why = told_at_start(&disk, Lsn(21));
+    assert!(why.contains("records 11 to 20"), "{why}");
+
+    // Told that the log begins at 11, and no check has said that the one
+    // at 20 is whole: the one at 10 reaches the log's start, and the file
+    // of the one at 20 goes.
+    let (disk, mut store, older, newer) = two_snapshots(&[]);
+    assert!(store.latest_for(Lsn(11)).expect("latest_for") == Some((Lsn(20), newer)));
+    assert!(store.check(Lsn(10)).expect("check"));
+    decay(&disk, 20);
+    assert!(!store.check(Lsn(20)).expect("check"));
+    assert_eq!(snapshot_files(&disk), vec![name_of(10)]);
+    drop(store);
+    let mut store = FileSnapshotStore::open(disk.dir(DIR), 2).expect("open");
+    assert!(store.latest_for(Lsn(11)).expect("latest_for") == Some((Lsn(10), older)));
+}
