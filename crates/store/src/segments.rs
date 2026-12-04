@@ -2036,7 +2036,7 @@ mod tests {
     use zr_base::Rng;
     use zr_core::Records;
     use zr_io::{Faults, IoBuf, SimClock, SimDisk};
-    use zr_wal::{check_batch, encode_batch};
+    use zr_wal::{SUPERBLOCK_TWIN_NAME, check_batch, encode_batch};
 
     const LOG: &str = "log";
     const META: &str = "meta";
@@ -2258,13 +2258,40 @@ mod tests {
         file
     }
 
+    /// The length of each file of the superblock: one copy of three blocks.
+    const SUPERBLOCK_FILE: u64 = 3 * 4096;
+
+    /// Takes the writes over durable data since the disk was asked to keep
+    /// them, and gives back those outside the superblock. Every start writes
+    /// the copy it takes to both files of the superblock, over the copies
+    /// there: each such write is checked to lie inside one of the two files.
+    fn rewrites_outside_the_superblock(disk: &SimDisk) -> Vec<(String, String, Range<u64>)> {
+        let mut rest = Vec::new();
+        for (dir, name, span) in disk.take_rewrites() {
+            if dir == META {
+                assert!(
+                    name == SUPERBLOCK_NAME || name == SUPERBLOCK_TWIN_NAME,
+                    "a write over {name} in {META}"
+                );
+                assert!(
+                    span.end <= SUPERBLOCK_FILE,
+                    "a write over {span:?} of {name}"
+                );
+            } else {
+                rest.push((dir, name, span));
+            }
+        }
+        rest
+    }
+
     /// Checks that a write went over durable data since the disk was asked
-    /// to keep such writes, and that each one lies inside the units
-    /// `at..at + units` of segment `seq`.
+    /// to keep such writes, and that each one, apart from a start's writes
+    /// over the superblock, lies inside the units `at..at + units` of
+    /// segment `seq`.
     fn only_over(disk: &SimDisk, seq: u64, at: u32, units: u32) {
         let from = u64::from(at) * UNIT;
         let to = from + u64::from(units) * UNIT;
-        let rewrites = disk.take_rewrites();
+        let rewrites = rewrites_outside_the_superblock(disk);
         assert!(!rewrites.is_empty());
         for (dir, name, span) in rewrites {
             assert_eq!((dir.as_str(), name), (LOG, segment_file(seq)));
@@ -2747,18 +2774,18 @@ mod tests {
         assert_eq!(stats, BootStats::default());
         assert_eq!(store.counters().start_steps, 1);
         assert_eq!(fingerprint(&store), knew);
-        let rewrites = disk.take_rewrites();
+        let rewrites = rewrites_outside_the_superblock(&disk);
         assert!(!rewrites.is_empty());
         for (dir, name, span) in rewrites {
             assert_eq!((dir.as_str(), name), (LOG, segment_file(2)));
             assert!(span.end <= UNIT, "a write over {span:?}");
         }
         drop(store);
-        // The second start has nothing to do.
+        // The second start has nothing to do but write the superblock.
         let (store, _, _) = boot_n(&disk, 12);
         assert_eq!(store.counters().start_steps, 0);
         assert_eq!(fingerprint(&store), knew);
-        assert!(disk.take_rewrites().is_empty());
+        assert!(rewrites_outside_the_superblock(&disk).is_empty());
     }
 
     #[test]
