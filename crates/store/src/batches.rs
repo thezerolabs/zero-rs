@@ -1224,6 +1224,114 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_whose_truncation_a_failed_directory_sync_left_in_doubt_never_comes_back_once_a_start_passed()
+     {
+        let mut doubted = 0;
+        for seed in 0..32 {
+            let disk = formatted(800 + seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 6, b"truncated");
+            // A change of view truncates the last batch, and the sync of the
+            // directory after its file goes fails: the store stops.
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            assert_eq!(store.run(DiskOp::Truncate { after: 5 }), DiskDone::Failed);
+            drop(store);
+            doubted += u32::from(in_doubt(&disk));
+            // The process starts again on the machine's cache, and the
+            // replica acts on what its start shows: the view can commit
+            // another batch at 6 on the other replicas. Then the machine
+            // crashes.
+            disk.crash_process();
+            let (store, found, _) = boot(&disk);
+            let shown = firsts(&found);
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            let again = firsts(&found);
+            assert!(
+                again.iter().all(|first| shown.contains(first)),
+                "seed {seed}: a start found {shown:?}, and the next {again:?}"
+            );
+            assert!(found.batches.iter().all(|b| b.intact), "seed {seed}");
+        }
+        assert!(doubted > 0, "no failed sync left a truncation in doubt");
+    }
+
+    /// How a step of an operation is made to fail, if one is.
+    #[derive(Clone, Copy, Debug)]
+    enum Fails {
+        Nothing,
+        Write,
+        Sync,
+        DirSync,
+    }
+
+    #[test]
+    fn a_truncation_cut_short_at_any_step_leaves_a_log_without_a_gap_that_every_later_start_reports_the_same()
+     {
+        let mut doubted = 0;
+        for seed in 0..16 {
+            // Before its first step, after each of its three, and at each
+            // of them by the failure of the write, of the sync of the file
+            // or of the sync of the directory.
+            for step in 0..=3 {
+                for fails in [Fails::Nothing, Fails::Write, Fails::Sync, Fails::DirSync] {
+                    if step == 0 && !matches!(fails, Fails::Nothing) {
+                        continue;
+                    }
+                    let disk = formatted(900 + seed);
+                    let (mut store, _, _) = boot(&disk);
+                    append(&mut store, 5, b"truncated");
+                    let mut pending = store.begin(DiskOp::Truncate { after: 2 });
+                    for _ in 1..step {
+                        assert_eq!(store.step(&mut pending), None);
+                    }
+                    let failed = if step == 0 {
+                        false
+                    } else {
+                        match fails {
+                            Fails::Nothing => {}
+                            Fails::Write => disk.fail_next_writes_in(LOG, 1),
+                            Fails::Sync => disk.fail_next_syncs_in(LOG, 1),
+                            Fails::DirSync => disk.fail_next_dir_syncs_in(LOG, 1),
+                        }
+                        let done = store.step(&mut pending);
+                        disk.fail_next_writes_in(LOG, 0);
+                        disk.fail_next_syncs_in(LOG, 0);
+                        disk.fail_next_dir_syncs_in(LOG, 0);
+                        done == Some(DiskDone::Failed)
+                    };
+                    drop(store);
+                    doubted += u32::from(in_doubt(&disk));
+                    // A step that failed stops the store, and the process
+                    // starts again on the machine's cache; otherwise the
+                    // machine crashes there.
+                    if failed {
+                        disk.crash_process();
+                    } else {
+                        disk.crash();
+                    }
+                    let (store, found, _) = boot(&disk);
+                    let shown = firsts(&found);
+                    let case = format!("seed {seed}, step {step}, {fails:?}");
+                    assert!(
+                        (2..=5).contains(&shown.len())
+                            && shown.iter().copied().eq(1..=shown.len() as u64),
+                        "{case}: a start found {shown:?}"
+                    );
+                    assert!(found.batches.iter().all(|b| b.intact), "{case}");
+                    drop(store);
+                    disk.crash();
+                    let (_, found, _) = boot(&disk);
+                    assert_eq!(firsts(&found), shown, "{case}: the next start");
+                    assert!(found.batches.iter().all(|b| b.intact), "{case}");
+                }
+            }
+        }
+        assert!(doubted > 0, "no failed sync left a truncation in doubt");
+    }
+
+    #[test]
     fn what_a_store_ran_whole_survives_a_crash_and_reads_back() {
         let disk = formatted(1);
         assert!(BatchStore::formatted(&*disk.dir(META)).unwrap());
