@@ -88,7 +88,9 @@
 //! from another address than the one it listens at, as from a host with
 //! several addresses, through address translation, or from a temporary
 //! IPv6 address, finds none. Over plain TCP a hello that names a replica is
-//! believed (D351), so it is no guard against a sender that names one.
+//! believed (D351), so it is no guard against a sender that names one; the
+//! connection is then held to that replica, each of its messages naming it
+//! as its sender, as over a security.
 //!
 //! A connection that proves a replica takes the place of that replica's
 //! older connection, if one is still read, and closes it: each peer sends
@@ -445,9 +447,9 @@ pub struct LinkStats {
     /// keys otherwise, [`misplaced`](Self::misplaced)), or none, in the
     /// time a setup may take, bytes the stream could not take, a message
     /// too long, or a message that names another sender than the replica
-    /// the peer proved it is. A connection its peer closed, or gave
-    /// up on, during its setup is not refused but
-    /// [`abandoned`](Self::abandoned).
+    /// the peer proved it is, or over plain TCP the one its hello named. A
+    /// connection its peer closed, or gave up on, during its setup is not
+    /// refused but [`abandoned`](Self::abandoned).
     pub refused: u64,
     /// Of [`refused`](Self::refused), the connections closed as they came
     /// because their address already held as many connections that had not
@@ -1380,9 +1382,10 @@ fn prepare(stream: &TcpStream) -> io::Result<()> {
 /// names a replica of the group other than this node proves the
 /// connection, which then takes the place of any older connection of that
 /// replica, and one that names no such replica leaves it unproven, to be
-/// read as any other. A setup the peer ended, by closing the connection or
-/// giving up on it, is counted as abandoned; one this node would not take,
-/// as refused.
+/// read as any other. A proven connection is cut off at the first message
+/// that names another sender. A setup the peer ended, by closing the
+/// connection or giving up on it, is counted as abandoned; one this node
+/// would not take, as refused.
 fn take(state: &State, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut slot: Slot) {
     match tcp.try_clone() {
         Ok(socket) => slot.socket = Some(socket),
@@ -1453,12 +1456,14 @@ fn take(state: &State, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut s
         }
         (Ok(version), Ok(())) => version,
     };
-    match proved {
-        Some(peer) => slot.prove(peer),
-        None if node.is_peer(hello.node) => slot.prove(hello.node),
-        None => {}
+    // Over plain TCP nothing is proved, but a hello that names a replica of
+    // the group holds the connection to it as a setup would: each message
+    // must then name that replica as its sender.
+    let peer = proved.or(node.is_peer(hello.node).then_some(hello.node));
+    if let Some(peer) = peer {
+        slot.prove(peer);
     }
-    read(state, &mut *stream, proved, version, inbound, node);
+    read(state, &mut *stream, peer, version, inbound, node);
 }
 
 /// Why a read fell short of filling its buffer.
@@ -1594,11 +1599,12 @@ fn sender(message: &[u8]) -> Option<u16> {
 
 /// Reads the frames of one connection once its hello has been read, over a
 /// link that speaks `version`. With `peer`, the replica the connection
-/// proved it is, each message must name it as its sender: the connection is
-/// proven, but the runtime believes the sender a message names (D394). A
-/// frame of length 0 is skipped, as is a frame of the node, by its length,
-/// and counted: this node knows no kind of them once a connection is set
-/// up, and both are what a newer node may add.
+/// proved it is, or over plain TCP the replica of the group its hello
+/// named, each message must name it as its sender: the connection is held
+/// to that replica, but the runtime believes the sender a message names
+/// (D394). A frame of length 0 is skipped, as is a frame of the node, by
+/// its length, and counted: this node knows no kind of them once a
+/// connection is set up, and both are what a newer node may add.
 fn read<S: Read + ?Sized>(
     state: &State,
     stream: &mut S,
@@ -1828,21 +1834,18 @@ mod tests {
     #[test]
     fn messages_go_both_ways_in_the_order_they_were_sent() {
         let (la, lb, ca, cb) = pair();
-        for i in 0..5u8 {
-            while !la.send(1, AT, Bytes::from(vec![i; 3])) {
+        // Each names its sender, as the replica each connection's hello
+        // named must be.
+        for i in 0..5u64 {
+            while !la.send(1, AT, numbered(0, i)) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        assert!(lb.send(0, AT, Bytes::from_static(b"back")));
+        assert!(lb.send(0, AT, numbered(1, 9)));
         wait_for(|| lock(&cb.0).len() == 5 && lock(&ca.0).len() == 1);
         let got: Vec<Bytes> = lock(&cb.0).clone();
-        assert_eq!(
-            got,
-            (0..5u8)
-                .map(|i| Bytes::from(vec![i; 3]))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(lock(&ca.0)[0], Bytes::from_static(b"back"));
+        assert_eq!(got, (0..5u64).map(|i| numbered(0, i)).collect::<Vec<_>>());
+        assert_eq!(lock(&ca.0)[0], numbered(1, 9));
         assert!(!la.send(0, AT, Bytes::from_static(b"to myself")));
         assert!(!la.send(7, AT, Bytes::from_static(b"to nobody")));
         la.stop();
@@ -1886,7 +1889,7 @@ mod tests {
         raw.write_all(&(u32::MAX).to_le_bytes()).unwrap();
         wait_for(|| lb.stats().refused == 1);
         // Its own peers are still heard.
-        assert!(la.send(1, AT, Bytes::from_static(b"still here")));
+        assert!(la.send(1, AT, message_from(0)));
         wait_for(|| lock(&cb.0).len() == 1);
         la.stop();
         lb.stop();
@@ -1894,8 +1897,14 @@ mod tests {
 
     /// A message of the cluster from replica `from`.
     fn message_from(from: u16) -> Bytes {
+        numbered(from, 1)
+    }
+
+    /// A message of the cluster from replica `from`, of view `n`, so that
+    /// messages can be told apart.
+    fn numbered(from: u16, n: u64) -> Bytes {
         let mut out = Vec::new();
-        zr_cluster::Message::new(7, 3, from, 1, zr_cluster::Body::StartViewChange).encode(&mut out);
+        zr_cluster::Message::new(7, 3, from, n, zr_cluster::Body::StartViewChange).encode(&mut out);
         Bytes::from(out)
     }
 
