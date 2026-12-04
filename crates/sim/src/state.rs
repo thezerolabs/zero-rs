@@ -671,9 +671,18 @@ impl Driver {
         if let (Some(wanted), Some(replica)) = (engine.wants_state(), replica)
             && replica.core().applied() >= wanted
             && let Ok(Some(copy)) = replica.core().duplicate()
-            && engine.rebuild(copy).is_ok()
         {
-            self.stats.copies += 1;
+            // Taking the copy published the standby's store, which does not
+            // publish that version again: loads run against it from here, as
+            // the runtime's loader's do.
+            let version = copy.tables_version();
+            if engine.rebuild(copy).is_ok() {
+                self.stats.copies += 1;
+                if version.is_some() {
+                    self.newest = version;
+                    self.given = false;
+                }
+            }
         }
     }
 
