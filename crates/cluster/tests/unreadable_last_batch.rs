@@ -513,3 +513,128 @@ fn a_replica_that_cannot_read_the_body_of_its_last_batch_offers_no_log_that_ends
  {
     offers_no_log_that_ends_before_the_last_it_acknowledged(70, Damage::LastBody);
 }
+
+/// A replica whose last batch lost its header, where its superblock records
+/// the commit point at that batch's end, starts a view with the one peer up,
+/// whose log ends before the batch. The commit point ends the batch, so the
+/// replica's log is whole, with its head exact, and the view starts from
+/// it. `leads` says whether that replica leads the view, or its peer does.
+fn the_commit_point_ends_the_last_batch_without_a_header(seed: u64, leads: bool) {
+    // Each replica writes the commit point to its superblock as each batch
+    // is committed.
+    let mut g = Group::tuned(3, seed, |c| c.commit_every = 1);
+    assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
+    g.commit_batches(2);
+    assert!(g.run_until(2_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    // The next view's primary is p + 1.
+    let (r, t) = if leads {
+        ((p + 1) % 3, (p + 2) % 3)
+    } else {
+        ((p + 2) % 3, (p + 1) % 3)
+    };
+    // The last batch is committed with r's acknowledgement, t cut off, and
+    // r writes to its superblock that it is committed.
+    g.isolate(t, true);
+    let last = g.submit(p, &[b"one", b"two", b"three"]).unwrap();
+    let first = last.0 - 2;
+    let hash = g.replica(p).hash_at(last).unwrap();
+    assert!(
+        g.run_until(2_000, |g| g.nodes[r]
+            .store
+            .superblock
+            .is_some_and(|sb| sb.commit_lsn == last)),
+        "leads {leads}: the superblock records the commit point at the batch's end"
+    );
+    for i in 0..3 {
+        g.crash(i);
+    }
+    g.isolate(t, false);
+    g.nodes[r].store.damage_header(first);
+    // The old primary stays down.
+    g.start(r);
+    g.start(t);
+    assert_eq!(
+        g.replica(r).faulty(),
+        1,
+        "leads {leads}: the batch is faulty"
+    );
+    assert_eq!(
+        g.replica(r).commit(),
+        last,
+        "leads {leads}: the superblock is trusted"
+    );
+    assert_eq!(
+        g.replica(r).head(),
+        last,
+        "leads {leads}: the batch ends at the commit point"
+    );
+    assert_eq!(g.replica(t).head(), Lsn(first - 1));
+    if leads {
+        // Its own log and its peer's are both whole, and its own ends
+        // last: it chooses its own, and leads the view, before it can read
+        // the batch. A log that was not whole would wait for a second whole
+        // one.
+        assert!(
+            g.run_until(30_000, |g| g.primary().is_some()),
+            "a view starts with the old primary down"
+        );
+        assert_eq!(g.primary(), Some(r), "from the log that ends last");
+        assert_eq!(g.replica(r).head(), last);
+        assert_eq!(g.replica(r).commit(), last);
+    } else {
+        // It offers its log to its peer, whole, ending at the commit point.
+        g.sent.clear();
+        g.recording = true;
+        assert!(
+            g.run_until(30_000, |g| !offers(g, r).is_empty()),
+            "it offers its log"
+        );
+        g.recording = false;
+        for (head, whole) in offers(&g, r) {
+            assert!(whole && head == last.0, "offered {head} {whole}");
+        }
+    }
+    // The old primary starts again, with the batch whole. Every replica
+    // ends up holding it, and the replica that could not read it cut
+    // nothing from its log.
+    g.start(p);
+    assert!(
+        g.run_until(30_000, |g| g.settled()),
+        "leads {leads}: the group settles"
+    );
+    for i in 0..3 {
+        assert_eq!(
+            g.replica(i).hash_at(last),
+            Some(hash),
+            "leads {leads}: replica {i} holds the batch"
+        );
+        assert_eq!(g.replica(i).faulty(), 0, "leads {leads}: replica {i}");
+        assert_eq!(
+            g.replica(i).counters().anomalies,
+            0,
+            "leads {leads}: replica {i}"
+        );
+    }
+    assert_eq!(
+        g.nodes[r].store.batches[&first],
+        g.nodes[p].store.batches[&first]
+    );
+    assert!(
+        g.nodes[r].store.truncated.is_empty(),
+        "leads {leads}: the replica cut its log: {:?}",
+        g.nodes[r].store.truncated
+    );
+}
+
+#[test]
+fn a_replica_whose_last_batch_lost_its_header_where_its_superblock_records_the_commit_point_leads_a_view_from_its_log()
+ {
+    the_commit_point_ends_the_last_batch_without_a_header(71, true);
+}
+
+#[test]
+fn a_replica_whose_last_batch_lost_its_header_where_its_superblock_records_the_commit_point_offers_its_log_whole()
+ {
+    the_commit_point_ends_the_last_batch_without_a_header(72, false);
+}
