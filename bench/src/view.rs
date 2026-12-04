@@ -41,7 +41,8 @@
 //! - take-in: records fed a second, from the start to the end and over the
 //!   last tenth; and the time of each step of the follower (a read of up to
 //!   1,024 records, their projection and one commit) and of each commit,
-//!   the time the store holds the follower's thread;
+//!   the time the store holds the follower's thread, with the commits' time
+//!   in all;
 //! - resident memory an entry, what the process grew by while the view was
 //!   fed, divided by the entries (Linux only);
 //! - lookups of keys the view holds and of keys it lacks, spread among them,
@@ -954,6 +955,11 @@ fn micros(nanos: u64) -> f64 {
     nanos as f64 / 1000.0
 }
 
+/// The time the store took over all its commits, in seconds.
+fn commit_total(commits: &Histogram) -> f64 {
+    commits.mean() * commits.count() as f64 / 1e9
+}
+
 /// Prints the figures for a reader, then on one line for scripts.
 fn print(options: &ViewOptions, f: &Figures) {
     let records = options.records;
@@ -1005,11 +1011,13 @@ fn print(options: &ViewOptions, f: &Figures) {
         micros(f.steps.max())
     );
     println!(
-        "commits: {}: p50 {:.1} us, p99 {:.1} us, max {:.1} us",
+        "commits: {}: p50 {:.1} us, p99 {:.1} us, max {:.1} us; {:.3} s in all, {:.0}% of take-in",
         f.commits.count(),
         micros(f.commits.quantile(0.5)),
         micros(f.commits.quantile(0.99)),
-        micros(f.commits.max())
+        micros(f.commits.max()),
+        commit_total(&f.commits),
+        100.0 * commit_total(&f.commits) / f.take_in.as_secs_f64().max(1e-9)
     );
     println!(
         "lookups: {} of keys held, p50 {} ns, p99 {} ns; {} of keys lacked, p50 {} ns, p99 {} ns; a read of the clock {:.0} ns",
@@ -1088,6 +1096,7 @@ fn print(options: &ViewOptions, f: &Figures) {
             format!("{:.1}", micros(f.commits.quantile(0.99))),
         ),
         ("commit_max_us", format!("{:.1}", micros(f.commits.max()))),
+        ("commit_total_s", format!("{:.6}", commit_total(&f.commits))),
         ("lookups", f.hits.count().to_string()),
         ("get_p50_ns", f.hits.quantile(0.5).to_string()),
         ("get_p99_ns", f.hits.quantile(0.99).to_string()),
