@@ -1035,6 +1035,20 @@ fn abandoned_for(h: &mut Harness, why: &str) -> bool {
 }
 
 #[test]
+fn a_body_is_charged_by_the_carrier_only_until_the_handler_has_it() {
+    // The handler charges the body of a request it has been handed, against
+    // the same budget, for as long as the request is in hand. The carrier's
+    // charge for it is gone by then, or the body would count twice.
+    let budget = Budget::new(1 << 20);
+    let mut h = part_upload(&budget);
+    assert_eq!(budget.used(), 40_000);
+    h.send([b'x'; 10_000]);
+    assert_eq!(String::from_utf8(h.recv()).unwrap(), ok("hello"));
+    assert_eq!(h.script().charged, vec![0]);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn bodies_past_the_memory_budget_are_refused_until_others_end() {
     // Eight connections with bodies arriving, and room for four of them.
     let budget = Budget::new(4 * 40_000 + 1000);
