@@ -621,44 +621,94 @@ const LAST_DROPPED: usize = 16;
 const SENDER_AT: usize = 13;
 
 /// The messages from peers dropped because they could not be read: counted,
-/// and the newest kept, for [`Health`](crate::Health).
+/// and the newest kept, for [`Health`](crate::Health). A message dropped
+/// for the same reason from the same sender as the newest kept is counted
+/// without a lock, so that a peer sending many of a kind this node does not
+/// know does not make its readers wait on each other.
 #[derive(Debug, Default)]
 pub(crate) struct PeerDrops {
     /// Those of a tag this node does not know.
     pub(crate) unknown: AtomicU64,
     /// The others.
     pub(crate) unreadable: AtomicU64,
-    /// The newest of both, oldest first, at most [`LAST_DROPPED`].
+    /// The digest of the sender and the reason of the newest kept, 0
+    /// before any: set under the lock of [`last`](Self::last).
+    newest: AtomicU64,
+    /// The newest of both, oldest first, at most [`LAST_DROPPED`], none
+    /// with the sender and the reason of the one before it.
     pub(crate) last: Mutex<VecDeque<DroppedMessage>>,
 }
 
 impl PeerDrops {
-    /// Counts and keeps `message`, which came over a link that speaks
-    /// `version` and could not be read for `error`.
+    /// Counts `message`, which came over a link that speaks `version` and
+    /// could not be read for `error`, and keeps it unless the newest kept
+    /// has its sender and reason.
     pub(crate) fn dropped(&self, version: u16, message: &[u8], error: DecodeError) {
         let from = message
             .get(SENDER_AT..SENDER_AT + 2)
             .map(|at| u16::from_le_bytes([at[0], at[1]]));
-        let mut last = self
-            .last
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Counted under the lock, so that a count that has been read has
-        // its message kept by the time the list is read.
+        let key = digest(from, error);
+        if self.newest.load(Ordering::Acquire) != key {
+            let mut last = self
+                .last
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let like = last
+                .back()
+                .is_some_and(|newest| newest.from == from && newest.error == error);
+            if !like {
+                if last.len() >= LAST_DROPPED {
+                    last.pop_front();
+                }
+                last.push_back(DroppedMessage {
+                    from,
+                    version,
+                    error,
+                });
+            }
+            self.newest.store(key, Ordering::Release);
+        }
+        // Counted once it, or the one like it, is kept, so that a count
+        // that has been read has its message kept by the time the list is
+        // read, as the reader reads the counts first.
         let counter = match error {
             DecodeError::UnknownTag(_) => &self.unknown,
             _ => &self.unreadable,
         };
-        counter.fetch_add(1, Ordering::Relaxed);
-        if last.len() >= LAST_DROPPED {
-            last.pop_front();
-        }
-        last.push_back(DroppedMessage {
-            from,
-            version,
-            error,
-        });
+        counter.fetch_add(1, Ordering::Release);
     }
+}
+
+/// A digest of the sender and the reason of a dropped message, never 0:
+/// FNV-1a over the sender, the kind of reason and what it says. Two that
+/// differ have the same digest about once in 2^64.
+fn digest(from: Option<u16>, error: DecodeError) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    match from {
+        Some(sender) => {
+            eat(&[1]);
+            eat(&sender.to_le_bytes());
+        }
+        None => eat(&[0]),
+    }
+    match error {
+        DecodeError::UnknownTag(tag) => eat(&[1, tag]),
+        DecodeError::UnknownVersion(version) => {
+            eat(&[2]);
+            eat(&version.to_le_bytes());
+        }
+        DecodeError::Malformed(what) => {
+            eat(&[3]);
+            eat(what.as_bytes());
+        }
+        _ => eat(&[4]),
+    }
+    hash.max(1)
 }
 
 impl<A: App> Shared<A> {

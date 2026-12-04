@@ -1409,8 +1409,8 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
     // The counts first: a message they count is in the list by the time
     // the list is read.
     let drops = &shared.peer_drops;
-    let unknown_messages = drops.unknown.load(Ordering::Relaxed);
-    let unreadable_messages = drops.unreadable.load(Ordering::Relaxed);
+    let unknown_messages = drops.unknown.load(Ordering::Acquire);
+    let unreadable_messages = drops.unreadable.load(Ordering::Acquire);
     let last_dropped = drops
         .last
         .lock()
@@ -1604,7 +1604,8 @@ pub struct Health {
     /// what matters, and a node cannot stop its peers from sending.
     pub unreadable_messages: u64,
     /// The newest of both, oldest first, up to 16: from whom, at which
-    /// version, and why.
+    /// version, and why. A message from the same sender for the same reason
+    /// as the one before it is counted and not listed again.
     pub last_dropped: Vec<DroppedMessage>,
 }
 
