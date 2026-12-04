@@ -114,7 +114,24 @@ fn refused(what: &'static str, why: &'static str) -> FormatError {
 impl<'s> RunBuilder<'s> {
     /// A builder of the run `spec` under the store's `settings`.
     pub fn new(spec: RunSpec, settings: &'s Settings) -> RunBuilder<'s> {
-        todo!()
+        let bs = settings.block_size as usize;
+        RunBuilder {
+            spec,
+            settings,
+            bs,
+            image: Vec::with_capacity(68 << 20),
+            data: DataBlockBuilder::new(bs),
+            open: false,
+            open_last: Vec::new(),
+            index: Vec::new(),
+            part: None,
+            parts: Vec::new(),
+            ranges: Vec::new(),
+            last_key: None,
+            counts: Counts::default(),
+            tables: Vec::new(),
+            most_a_block: block::body_len(bs) / (block::ENTRY_HEADER + 2 + 2),
+        }
     }
 
     fn slots(&self) -> u32 {
@@ -132,13 +149,123 @@ impl<'s> RunBuilder<'s> {
 
     /// Adds a point entry; keys strictly ascending. A deletion has no value.
     pub fn add(&mut self, op: Op, key: &[u8], value: &[u8]) -> Result<(), FormatError> {
-        todo!()
+        let table = self.table(key)?;
+        if key.len() > KEY_MAX {
+            return Err(refused("a key", "it is longer than the format's"));
+        }
+        if self.last_key.as_deref().is_some_and(|last| last >= key) {
+            return Err(refused("an entry", "its key does not follow the last"));
+        }
+        if op == Op::Delete && !value.is_empty() {
+            return Err(refused("a deletion", "it has a value"));
+        }
+        if u32::try_from(value.len()).is_err() {
+            return Err(refused("an entry", "its value is longer than the format's"));
+        }
+        let large = !block::fits_a_block(self.bs, key.len(), value.len());
+        if large && op == Op::Delete {
+            return Err(refused("a deletion", "it does not fit a block"));
+        }
+        // The part this key goes to ends here if it is another table's.
+        if self.part.as_ref().is_some_and(|p| p.table != table) {
+            self.close_part();
+        }
+        let first_slot;
+        let last_slot;
+        if large {
+            self.finish_block();
+            let n = block::large_blocks(self.bs, key.len(), value.len());
+            let first = self.slots();
+            self.image.resize(self.image.len() + n * self.bs, 0);
+            let mut crcs = Vec::with_capacity(n);
+            let at = first as usize * self.bs;
+            block::write_large(
+                &mut self.image[at..],
+                self.bs,
+                self.spec.id,
+                first,
+                Entry { op, key, value },
+                &mut crcs,
+            );
+            for (b, crc) in crcs.into_iter().enumerate() {
+                self.index.push(Indexed {
+                    slot: first + b as u32,
+                    crc,
+                    kind: if b == 0 {
+                        BlockKind::Large
+                    } else {
+                        BlockKind::LargeNext
+                    },
+                    last_key: key.to_vec(),
+                });
+            }
+            first_slot = first;
+            last_slot = first + n as u32 - 1;
+        } else {
+            if !self.open {
+                self.open_block();
+            }
+            let at = self.image.len() - self.bs;
+            if !self.data.add(&mut self.image[at..], op, key, value) {
+                self.finish_block();
+                self.open_block();
+                let at = self.image.len() - self.bs;
+                let added = self.data.add(&mut self.image[at..], op, key, value);
+                debug_assert!(added, "an entry that fits a block fits an empty one");
+            }
+            self.open_last.clear();
+            self.open_last.extend_from_slice(key);
+            first_slot = self.slots() - 1;
+            last_slot = first_slot;
+        }
+        self.note_key(table, key, first_slot, last_slot);
+        self.counts.entries += 1;
+        match op {
+            Op::Put => self.counts.puts += 1,
+            Op::Delete => self.counts.deletes += 1,
+            Op::Add => self.counts.adds += 1,
+        }
+        self.counts.key_bytes += key.len() as u64;
+        self.counts.value_bytes += value.len() as u64;
+        match self.tables.last_mut() {
+            Some(t) if t.0 == table => {
+                t.1 += 1;
+                t.3.clear();
+                t.3.extend_from_slice(key);
+            }
+            _ => self.tables.push((table, 1, key.to_vec(), key.to_vec())),
+        }
+        self.last_key = Some(key.to_vec());
+        if large {
+            self.after_block();
+        }
+        Ok(())
     }
 
     /// Adds the range deletion `[start, end)`, after every range added before and not touching
     /// the last; `end` is in `start`'s table or is the next table's two bytes alone.
     pub fn add_range(&mut self, start: &[u8], end: &[u8]) -> Result<(), FormatError> {
-        todo!()
+        let table = self.table(start)?;
+        if start.len() > KEY_MAX || end.len() > KEY_MAX {
+            return Err(refused("a range", "a key is longer than the format's"));
+        }
+        if start >= end {
+            return Err(refused("a range", "it does not end after it starts"));
+        }
+        let next = table.checked_add(1).map(u16::to_be_bytes);
+        if table_of(end) != Some(table) && next.is_none_or(|n| end != n.as_slice()) {
+            return Err(refused("a range", "it ends past its table"));
+        }
+        if self
+            .ranges
+            .last()
+            .is_some_and(|(_, e)| e.as_slice() >= start)
+        {
+            return Err(refused("a range", "it does not start after the last ends"));
+        }
+        self.ranges.push((start.to_vec(), end.to_vec()));
+        self.counts.ranges += 1;
+        Ok(())
     }
 
     fn open_block(&mut self) {
@@ -230,7 +357,183 @@ impl<'s> RunBuilder<'s> {
 
     /// Writes the ranges, the filter parts, the index and the footer, then the parity.
     pub fn finish(mut self) -> Result<BuiltRun, FormatError> {
-        todo!()
+        self.finish_block();
+        self.close_part();
+        if self.index.is_empty() && self.ranges.is_empty() {
+            return Err(refused("a run", "it has no entry and no range"));
+        }
+        let bs = self.bs;
+        let id = self.spec.id;
+        let data_blocks = self.slots();
+
+        // Range deletions.
+        let mut range_crcs = Vec::new();
+        let mut rb = RangeBlockBuilder::new(bs);
+        let mut i = 0;
+        while i < self.ranges.len() {
+            let slot = self.slots();
+            self.image.resize(self.image.len() + bs, 0);
+            let at = self.image.len() - bs;
+            while i < self.ranges.len() {
+                let (s, e) = &self.ranges[i];
+                if !rb.add(&mut self.image[at..], s, e) {
+                    if rb.is_empty() {
+                        return Err(refused("a range", "it does not fit a block"));
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            range_crcs.push(rb.finish(&mut self.image[at..], id, slot));
+        }
+
+        // Filter parts.
+        let mut parts = Vec::with_capacity(self.parts.len());
+        let mut pinned = Vec::new();
+        for p in std::mem::take(&mut self.parts) {
+            let slot = self.slots();
+            self.image.resize(self.image.len() + bs, 0);
+            let at = self.image.len() - bs;
+            let crc =
+                filter::write_part(&mut self.image[at..], id, slot, p.table, p.bits, &p.hashes)?;
+            pinned.push((slot, Arc::<[u8]>::from(&self.image[at..])));
+            parts.push(PartEntry {
+                table: p.table,
+                bits: p.bits,
+                keys: p.hashes.len() as u32,
+                first_block: p.first_block,
+                last_block: p.last_block,
+                slot,
+                crc,
+                first_key: p.first_key,
+                last_key: p.last_key,
+            });
+        }
+
+        // Index blocks.
+        let mut dir = Vec::new();
+        let mut ib = IndexBlockBuilder::new(bs);
+        let mut i = 0;
+        while i < self.index.len() {
+            let slot = self.slots();
+            self.image.resize(self.image.len() + bs, 0);
+            let at = self.image.len() - bs;
+            let mut entries = 0;
+            while i < self.index.len() {
+                let e = &self.index[i];
+                let entry = BlockEntry {
+                    slot: e.slot,
+                    crc: e.crc,
+                    kind: e.kind,
+                    last_key: &e.last_key,
+                };
+                if !ib.add(&mut self.image[at..], entry) {
+                    break;
+                }
+                entries += 1;
+                i += 1;
+            }
+            let last_key = self.index[i - 1].last_key.clone();
+            let crc = ib.finish(&mut self.image[at..], id, slot);
+            pinned.push((slot, Arc::<[u8]>::from(&self.image[at..])));
+            dir.push(DirEntry {
+                slot,
+                crc,
+                entries,
+                last_key,
+            });
+        }
+
+        // The tables' ranges: entries and range deletions together.
+        let mut tables: Vec<TableRange> = self
+            .tables
+            .iter()
+            .map(|(t, n, first, last)| TableRange {
+                table: *t,
+                entries: *n,
+                ranges: 0,
+                first_key: first.clone(),
+                last_key: last.clone(),
+            })
+            .collect();
+        for (s, e) in &self.ranges {
+            let t = table_of(s).expect("checked when added");
+            let at = match tables.binary_search_by_key(&t, |r| r.table) {
+                Ok(at) => at,
+                Err(at) => {
+                    tables.insert(
+                        at,
+                        TableRange {
+                            table: t,
+                            entries: 0,
+                            ranges: 0,
+                            first_key: s.clone(),
+                            last_key: e.clone(),
+                        },
+                    );
+                    at
+                }
+            };
+            let r = &mut tables[at];
+            r.ranges += 1;
+            if *s < r.first_key {
+                r.first_key = s.clone();
+            }
+            if *e > r.last_key {
+                r.last_key = e.clone();
+            }
+        }
+
+        let footer = Footer {
+            id,
+            level: self.spec.level,
+            last: self.spec.last,
+            block_size: self.settings.block_size,
+            parity: self.settings.parity,
+            first_position: self.spec.first_position,
+            last_position: self.spec.last_position,
+            counts: self.counts,
+            data_blocks,
+            range_crcs,
+            first_key: tables
+                .first()
+                .map(|t| t.first_key.clone())
+                .unwrap_or_default(),
+            last_key: tables
+                .last()
+                .map(|t| t.last_key.clone())
+                .unwrap_or_default(),
+            inputs: self.spec.inputs.clone(),
+            tables,
+            parts,
+            index: dir,
+        };
+        let bytes = footer.encode();
+        let first = self.slots();
+        let f = Footer::blocks_for(bytes.len(), bs);
+        if f > usize::from(u16::MAX) {
+            return Err(refused(
+                "a run",
+                "its footer has more blocks than a frame counts",
+            ));
+        }
+        self.image.resize(self.image.len() + f * bs, 0);
+        let at = first as usize * bs;
+        Footer::write_blocks(&bytes, &mut self.image[at..], bs, id, first);
+
+        let layout = Layout::for_content(self.slots(), bs, self.settings.parity)?;
+        self.image.resize(layout.file_len() as usize, 0);
+        parity::compute(&mut self.image, &layout);
+        parity::write_trailer(&mut self.image, &layout, id)?;
+        // What the writer built, the reader reads: a footer that breaks a rule is refused
+        // before any byte is written.
+        Footer::decode(&bytes)?;
+        Ok(BuiltRun {
+            image: self.image,
+            footer,
+            layout,
+            pinned,
+        })
     }
 }
 
@@ -355,17 +658,17 @@ impl Run {
 
     /// Its footer.
     pub fn footer(&self) -> &Footer {
-        todo!()
+        &self.footer
     }
 
     /// Its places.
     pub fn layout(&self) -> &Layout {
-        todo!()
+        &self.layout
     }
 
     /// Its range deletions, in key order.
     pub fn ranges(&self) -> &[(Vec<u8>, Vec<u8>)] {
-        todo!()
+        &self.ranges
     }
 
     fn id(&self) -> FileId {
@@ -403,7 +706,8 @@ impl Run {
 
     /// Whether a range deletion of this run covers `key`.
     pub fn deletes(&self, key: &[u8]) -> bool {
-        todo!()
+        let i = self.ranges.partition_point(|(s, _)| s.as_slice() <= key);
+        i > 0 && key < self.ranges[i - 1].1.as_slice()
     }
 
     /// Looks `key` up: its filter part, then its index block and one data block (a large
@@ -525,7 +829,37 @@ impl Run {
         blocks: &'r B,
         from: &[u8],
     ) -> Result<Cursor<'r, B>, RunError> {
-        todo!()
+        let dir = &self.footer.index;
+        let mut cursor = Cursor {
+            run: self,
+            blocks,
+            slot: self.footer.data_blocks,
+            next_slot: self.footer.data_blocks,
+            block: vec![0u8; self.bs()],
+            entries: Vec::new(),
+            at: 0,
+        };
+        let d = dir.partition_point(|e| e.last_key.as_slice() < from);
+        if let Some(e) = dir.get(d) {
+            let mut ib = vec![0u8; self.bs()];
+            blocks.read(e.slot, &mut ib)?;
+            check_crc(&ib, e.crc, "an index block")?;
+            let index = IndexBlock::parse(&ib, self.id(), e.slot)?;
+            let i = (0..index.len()).find(|&i| index.entry(i).last_key >= from);
+            if let Some(i) = i {
+                let mut slot = index.entry(i).slot;
+                // A large entry's further block starts the cursor at its first.
+                let mut j = i;
+                while index.entry(j).kind == BlockKind::LargeNext && j > 0 {
+                    j -= 1;
+                    slot = index.entry(j).slot;
+                }
+                cursor.slot = slot;
+                cursor.load()?;
+                cursor.at = cursor.entries.partition_point(|e| e.key.as_slice() < from);
+            }
+        }
+        Ok(cursor)
     }
 }
 
