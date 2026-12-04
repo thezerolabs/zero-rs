@@ -26,7 +26,9 @@
 //!
 //! The client's own work grows with the input too: what it has yet to send
 //! is moved at most once more after it is queued, however few bytes a
-//! write takes at a time ([`Unsent`]), and each write checks that.
+//! write takes at a time ([`Unsent`]), and each write checks that. Each of
+//! its turns visits only the streams it queued something on and those the
+//! connection reported, not every stream the connection has had.
 //!
 //! A target whose carrier keeps a count of its subscriptions can have the
 //! counts held to each other as well ([`Edge::watch_subscriptions`]): the
@@ -660,6 +662,14 @@ struct ClientStream {
     received: Vec<u8>,
 }
 
+/// The streams of `streams` the client still has something to send on.
+fn sending(streams: &BTreeMap<u64, ClientStream>) -> impl Iterator<Item = u64> + '_ {
+    streams
+        .iter()
+        .filter(|(_, s)| !s.unsent.is_empty() && !s.done)
+        .map(|(&id, _)| id)
+}
+
 /// A carrier's own count of its subscriptions, for a carrier that keeps
 /// one: the carrier tells it after everything it does, and the edge holds
 /// it against the gateway's ([`Edge::watch_subscriptions`]).
@@ -730,6 +740,14 @@ pub struct Edge {
     /// The nanoseconds the run allows itself for each drive
     /// ([`Edge::allow_time_per_drive`]).
     time_per_drive: u64,
+    /// The streams the client visits on its next turn: those it queued
+    /// something on, and those whose sending can go on or has failed; in
+    /// no order, and a stream may be in it more than once. A list, not a
+    /// set, so that a turn allocates nothing once it has room.
+    wake: Vec<u64>,
+    /// The streams with something to read: bytes, their end or a reset.
+    /// The client reads them on its next turn while it is reading.
+    unread: Vec<u64>,
     /// The client's turns so far.
     turns: u64,
     /// The streams the client visited in its turns, once for each turn.
@@ -788,6 +806,8 @@ impl Edge {
             tally: None,
             kept: None,
             time_per_drive: 0,
+            wake: Vec::new(),
+            unread: Vec::new(),
             turns: 0,
             visits: 0,
         }
@@ -896,6 +916,7 @@ impl Edge {
             && !s.done
         {
             s.unsent.push(data);
+            self.wake.push(stream.0);
         }
         self.settle();
     }
@@ -904,6 +925,7 @@ impl Edge {
     pub fn fin(&mut self, stream: StreamId) {
         if let Some(s) = self.streams.get_mut(&stream.0) {
             s.fin = true;
+            self.wake.push(stream.0);
         }
         self.settle();
     }
@@ -1096,6 +1118,15 @@ impl Edge {
 
     /// The client sends what it can, and reads what it was sent if it is
     /// reading. Returns whether anything moved.
+    ///
+    /// It visits the streams it queued something on since its last turn
+    /// and those the connection reported, and no other: [`MemConn`] reports
+    /// each change that lets a visit do something (bytes, an end or a reset
+    /// to read, room to write after a write cut short, a stop, the close).
+    /// The one change it does not report is the room the server's TLS
+    /// handshake makes, taking whatever is sent and dropping what the server
+    /// had not read, so while that is under way every stream with something
+    /// to send is visited.
     fn client_turn(&mut self) -> bool {
         let mut moved = false;
         while let Some(event) = self.client.poll_event() {
@@ -1103,13 +1134,37 @@ impl Edge {
                 ConnEvent::Opened { stream, .. } => {
                     self.streams.entry(stream.0).or_default();
                 }
-                ConnEvent::Closed { .. } => self.over = true,
-                _ => {}
+                ConnEvent::Readable { stream } | ConnEvent::Reset { stream, .. } => {
+                    self.unread.push(stream.0);
+                }
+                ConnEvent::Writable { stream } | ConnEvent::Stopped { stream, .. } => {
+                    self.wake.push(stream.0);
+                }
+                ConnEvent::Closed { .. } => {
+                    self.over = true;
+                    // What each stream still had to send fails now.
+                    self.wake.extend(sending(&self.streams));
+                }
+                ConnEvent::Connected => {}
             }
         }
+        if self.server.is_starting_tls() {
+            self.wake.extend(sending(&self.streams));
+        }
+        if self.reading {
+            self.wake.append(&mut self.unread);
+        }
+        // Each stream once, in the order of `streams`; the list keeps its
+        // room for the next turn.
+        let mut wake = std::mem::take(&mut self.wake);
+        wake.sort_unstable();
+        wake.dedup();
         let mut buf = [0u8; 4096];
         self.turns += 1;
-        for (&id, s) in &mut self.streams {
+        for &id in &wake {
+            let Some(s) = self.streams.get_mut(&id) else {
+                continue;
+            };
             self.visits += 1;
             let stream = StreamId(id);
             if !s.unsent.is_empty() && !s.done {
@@ -1149,6 +1204,8 @@ impl Edge {
                 }
             }
         }
+        wake.clear();
+        self.wake = wake;
         moved
     }
 

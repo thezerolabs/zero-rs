@@ -502,7 +502,10 @@ mod tests {
     fn the_clients_turns_leave_out_the_streams_it_is_done_with() {
         let data = ended_streams();
         let (streams, turns, visits) = connection(&mut Input::new(&data), data.len() as u64);
-        assert!(streams >= ENDED as u64, "the connection had {streams} streams");
+        assert!(
+            streams >= ENDED as u64,
+            "the connection had {streams} streams"
+        );
         assert!(
             turns >= STEPS as u64,
             "each step brings the connection to rest: {turns} turns"
