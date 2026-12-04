@@ -1597,7 +1597,7 @@ mod tests {
                 2 => (cut, after),
                 _ => (DecodeError::UnknownTag(0xe0), cut),
             };
-            if i % 2 == 0 { a } else { b }
+            if i.is_multiple_of(2) { a } else { b }
         };
         let version = |peer: u16| if peer == 3 { 2 } else { 1 };
         let newest = |peer: u16, error| {
