@@ -378,10 +378,16 @@ impl BatchStore {
         meta.exists(SUPERBLOCK_NAME)
     }
 
-    /// Opens the store as a replica starts, and says what it
-    /// found. Everything it reports is durable when this returns: a replica
-    /// that started after its process died, with the machine still up, may
-    /// find writes that were never synced, and acts on them.
+    /// Opens the store as a replica starts, and says what it found.
+    ///
+    /// A start reports only what it has made durable, so that two starts
+    /// in a row find the same log, or the first fails. A file it takes out
+    /// as marked by a removal or a truncation it marks again and syncs
+    /// before the name goes, and the directory is synced once after every
+    /// name that goes. If any of its calls fails, the start fails and
+    /// reports nothing. A replica that started after its process died, with
+    /// the machine still up, may find writes that were never synced, and
+    /// acts on them.
     pub fn boot(
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
@@ -424,8 +430,13 @@ impl BatchStore {
         }
         let mut batches = Vec::with_capacity(names.len());
         let mut held = Vec::new();
-        let last = names.len().checked_sub(1);
-        for (i, (first, name)) in names.iter().enumerate() {
+        // The files are taken from the highest down, so that each is known
+        // for marked or not before any below it: the last file that is not
+        // marked, the only one a start takes out as an append that never
+        // completed, is then known when it is reached, whatever marked files
+        // lie above it.
+        let mut above = false;
+        for (first, name) in names.iter().rev() {
             let mut file = log.open(name)?;
             let bytes = read_all(&*file)?;
             let record = record_of(&bytes, *first);
@@ -433,15 +444,23 @@ impl BatchStore {
                 // A batch a removal or a truncation marked, whose name a
                 // crash brought back after a sync of the directory failed,
                 // wherever it lies. It is finished: the replica asked for it.
-                // A file found empty is not one: it is an append that never
-                // completed, which goes where it is the last, and in the
-                // middle, where later appends followed on, holds the place
-                // of its batch (below).
+                // The mark the cache shows may never have reached the disk:
+                // it is written again and synced before the name goes, so
+                // that a crash that forgets this removal too brings back a
+                // marked file, never the batch.
+                file.write_at(0, &removal_bytes(*first))?;
+                file.sync()?;
                 drop(file);
                 log.remove(name)?;
                 stats.dropped += 1;
                 continue;
             }
+            // A file found empty is not marked: it is an append that never
+            // completed, which goes where it is the last file not marked,
+            // and below that, where later appends followed on, holds the
+            // place of its batch.
+            let last = !above;
+            above = true;
             let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
             match check_batch(frame) {
                 Ok(h) if h.first.0 == *first => {
@@ -461,7 +480,7 @@ impl BatchStore {
                 }
                 _ => {
                     let header = match record {
-                        Record::Zero if Some(i) == last => {
+                        Record::Zero if last => {
                             // An append that never completed: never reported,
                             // so never acknowledged.
                             drop(file);
@@ -487,7 +506,10 @@ impl BatchStore {
             }
             file.sync()?;
         }
+        // Once, for every name that went.
         log.sync()?;
+        batches.reverse();
+        held.reverse();
         let boot = Boot {
             superblock: trusted.then(|| *superblock.state()),
             batches,
