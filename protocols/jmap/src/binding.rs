@@ -915,6 +915,45 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_is_copied_once_into_a_response_written_into_the_room_it_needs() {
+        let binding = JmapBinding::new(JmapConfig::default());
+        // A reply is kept as a part of itself, not copied.
+        let reply = Bytes::from_static(b" {\"ok\":true} ");
+        let at = Position {
+            partition: 0,
+            lsn: Lsn(1),
+        };
+        let answer = Reply::Answer {
+            position: at,
+            body: reply.clone(),
+        };
+        let kept = method_response("Foo/get".into(), "c\u{1}\"0".into(), answer);
+        assert!(part_of(&reply, &kept.arguments));
+        // Names and ids that need escaping, and createdIds, take room of
+        // their own.
+        let error = MethodError::new("serverFail", "a \"quoted\"\n detail");
+        let ids: Vec<String> = (0..64).map(|i| format!(r#""k{i}":"id\n{i}""#)).collect();
+        let exchange = Exchange {
+            calls: Vec::new().into_iter(),
+            place: 2,
+            waiting: None,
+            responses: vec![kept, failure("\u{0}\t\u{1f}".into(), &error)],
+            created_ids: Some(Bytes::from(format!("{{{}}}", ids.join(",")))),
+            credential: Bytes::new(),
+            request_id: None,
+            budget: 0,
+            held: 0,
+        };
+        // The buffer is made with the room the response needs and never
+        // grows, so each reply is copied into it once and only once.
+        let body = binding.response_body(&exchange);
+        assert_eq!(body.len(), binding.response_len(&exchange));
+        let value: Value = serde_json::from_slice(&body).expect("a Response object");
+        assert_eq!(value["methodResponses"][0][2], "c\u{1}\"0");
+        assert_eq!(value["createdIds"]["k63"], "id\n63");
+    }
+
+    #[test]
     fn bearer_tokens() {
         let token = |value: &'static str| bearer_token(&headers("authorization", value));
         assert_eq!(&token("Bearer abc.def")[..], b"abc.def");
