@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zero_rs_blob::FileBlobStore;
-use zr_core::{BlobStore, Scrub};
+use zr_core::BlobStore;
 use zr_io::{Dir, StdDir, StdOptions};
 
 /// The bytes of a step: the runtime's default.
