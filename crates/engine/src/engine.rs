@@ -2869,4 +2869,77 @@ mod tests {
         assert_eq!(settle(&mut e), 1);
         assert_eq!(e.assigned(), Lsn(2));
     }
+
+    /// The records in the batch being built, how many there are, and their
+    /// bytes.
+    fn building(e: &E) -> (Vec<Vec<u8>>, usize, usize) {
+        let records = e.building.iter().map(<[u8]>::to_vec).collect();
+        (records, e.building.len(), e.building.byte_len())
+    }
+
+    /// An engine on an empty log that takes 1 MiB in one append, whose
+    /// batches hold two records at most.
+    fn two_a_batch() -> E {
+        let cfg = EngineConfig {
+            max_batch_records: 2,
+            ..EngineConfig::default()
+        };
+        let core = Core::new(Arc::new(Ledger), 0, cfg.idem_entries, cfg.idem_bytes);
+        let log = Box::new(MemLog::with_max_batch(1 << 20));
+        Engine::from_core_in(core, (), log, cfg, false).unwrap()
+    }
+
+    /// Ticks until the engine is idle, and returns each outcome's token and
+    /// the code of its refusal, if it is one, in the order of the tokens.
+    fn codes(e: &mut E) -> Vec<(u64, Option<RefusalCode>)> {
+        let mut codes = Vec::new();
+        for _ in 0..100 {
+            e.tick();
+            while let Some((token, outcome)) = e.next_outcome() {
+                codes.push((token, outcome.refusal().map(|r| r.code)));
+            }
+            if e.is_idle() {
+                break;
+            }
+        }
+        codes.sort_by_key(|(token, _)| *token);
+        codes
+    }
+
+    /// A record refused part-way, its fact too large for the log once its
+    /// head is written, leaves the batch being built as it was: the same
+    /// records, as many, and the same bytes.
+    #[test]
+    fn a_record_refused_part_way_leaves_the_batch_being_built_as_it_was() {
+        let mut e = two_a_batch();
+        e.command(1, &Caller::key(b"a"), None, Command::Deposit(5));
+        let one = building(&e);
+        assert_eq!(one.1, 1, "the first record waits in the batch being built");
+        // The fact is four times what one append takes.
+        e.command(2, &Caller::key(b"b"), None, Command::Pad(4 << 20));
+        assert_eq!(building(&e), one);
+        assert_eq!(
+            codes(&mut e),
+            vec![(1, None), (2, Some(RefusalCode::TooLarge))]
+        );
+        assert_eq!(e.assigned(), Lsn(1));
+    }
+
+    /// A record refused once it is written whole, the batch being built
+    /// holding as many records as it may, leaves that batch as it was.
+    #[test]
+    fn a_record_refused_for_want_of_room_leaves_the_batch_being_built_as_it_was() {
+        let mut e = two_a_batch();
+        e.command(1, &Caller::key(b"a"), None, Command::Deposit(5));
+        e.command(2, &Caller::key(b"a"), None, Command::Deposit(6));
+        let two = building(&e);
+        assert_eq!(two.1, 2, "both records wait in the batch being built");
+        e.command(3, &Caller::key(b"c"), None, Command::Deposit(7));
+        assert_eq!(building(&e), two);
+        assert_eq!(
+            codes(&mut e),
+            vec![(1, None), (2, None), (3, Some(RefusalCode::Overloaded))]
+        );
+        assert_eq!(e.assigned(), Lsn(2));
+    }
 }
