@@ -10,13 +10,15 @@ use std::sync::{Arc, PoisonError, RwLock};
 use bytes::Bytes;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::verify_server_name;
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::DnsName;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::server::danger::ClientCertVerifier;
-use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
+use rustls::pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
+};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
-use rustls::{DigitallySignedStruct, HandshakeKind, SignatureScheme};
+use rustls::{DigitallySignedStruct, DistinguishedName, HandshakeKind, SignatureScheme};
 use zr_core::Nanos;
 use zr_gateway::{
     CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
@@ -155,7 +157,7 @@ pub fn insecure_client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
 
 /// Builds the TLS configuration of a server that takes only clients that
 /// prove who they are: each must present a certificate that chains to
-/// `client_roots`.
+/// `client_roots`, and that is not on one of the revocation lists `crls`.
 ///
 /// It is for links between the servers of one deployment, each of which
 /// holds a certificate from the deployment's own authority, and pairs with
@@ -164,20 +166,22 @@ pub fn insecure_client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
 /// certificates in full. `alpn` lists the application protocols the server
 /// speaks, as for [`server_config`].
 ///
+/// With `crls` empty, no certificate is looked up on a list. Otherwise the
+/// client's own certificate is, not the authorities between it and a root,
+/// and one whose authority has no list among `crls` is refused, since
+/// whether it was revoked cannot be told. A list is taken past the date it
+/// gives for the next one.
+///
 /// It is built with the provider the [crate documentation](crate) describes.
 pub fn mutual_server_config(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     client_roots: rustls::RootCertStore,
+    crls: Vec<CertificateRevocationListDer<'static>>,
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ServerConfig>, TransportError> {
     let provider = provider();
-    let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(
-        Arc::new(client_roots),
-        provider.clone(),
-    )
-    .build()
-    .map_err(|err| TransportError::Config(err.to_string()))?;
+    let clients = client_verifier(Arc::new(client_roots), crls, &provider)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(config_error)?
@@ -191,8 +195,10 @@ pub fn mutual_server_config(
 }
 
 /// Builds the TLS configuration of a client that trusts the servers whose
-/// certificates chain to `roots`, and proves who it is with `cert_chain`
-/// and `key`: the other side of [`mutual_server_config`].
+/// certificates chain to `roots` and are not on one of the revocation
+/// lists `crls`, and proves who it is with `cert_chain` and `key`: the
+/// other side of [`mutual_server_config`], whose lists are looked up the
+/// same way.
 ///
 /// Only TLS 1.3 is spoken, no session is resumed and no early data is
 /// sent. `alpn` lists the application protocols to offer.
@@ -200,14 +206,24 @@ pub fn mutual_server_config(
 /// It is built with the provider the [crate documentation](crate) describes.
 pub fn mutual_client_config(
     roots: rustls::RootCertStore,
+    crls: Vec<CertificateRevocationListDer<'static>>,
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
-    let mut config = rustls::ClientConfig::builder_with_provider(provider())
+    let provider = provider();
+    let servers = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .with_crls(crls)
+    .only_check_end_entity_revocation()
+    .build()
+    .map_err(|err| TransportError::Config(err.to_string()))?;
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(config_error)?
-        .with_root_certificates(roots)
+        .with_webpki_verifier(servers)
         .with_client_auth_cert(cert_chain, key)
         .map_err(config_error)?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
@@ -363,15 +379,181 @@ impl ResolvesServerCert for ServerCerts {
     }
 }
 
+/// Whether a server that asks its clients for a certificate serves one
+/// that sends none.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ClientAuth {
+    /// It does, and the connection has no verified name. A certificate
+    /// that is sent is checked all the same, and one that fails the check
+    /// fails the handshake.
+    Optional,
+    /// It does not: the handshake fails.
+    Required,
+}
+
+/// The authorities a server checks its clients' certificates against, with
+/// their revocation lists, which can be replaced while it runs: what the
+/// verifiers of [`ClientCerts::verifier`] check with.
+///
+/// A handshake in which the client sends a certificate reads them once,
+/// when the certificate has come, and nothing after the handshake does.
+/// [`ClientCerts::replace`] changes what the handshakes that begin after it
+/// check against.
+pub struct ClientCerts {
+    verifier: RwLock<Arc<dyn ClientCertVerifier>>,
+    /// What the signatures of a handshake are checked with: the provider's,
+    /// which a replacement does not change.
+    algorithms: WebPkiSupportedAlgorithms,
+    lookups: AtomicU64,
+}
+
+impl ClientCerts {
+    /// Checks against the authorities `roots` and their revocation lists
+    /// `crls`, which are looked up as [`mutual_server_config`] says.
+    ///
+    /// Fails if there is no root, or if a root or a list cannot be read.
+    pub fn new(
+        roots: Vec<CertificateDer<'static>>,
+        crls: Vec<CertificateRevocationListDer<'static>>,
+    ) -> Result<ClientCerts, TransportError> {
+        let provider = provider();
+        let mut store = rustls::RootCertStore::empty();
+        for root in roots {
+            store.add(root).map_err(config_error)?;
+        }
+        Ok(ClientCerts {
+            verifier: RwLock::new(client_verifier(Arc::new(store), crls, &provider)?),
+            algorithms: provider.signature_verification_algorithms,
+            lookups: AtomicU64::new(0),
+        })
+    }
+
+    /// Checks the certificates of the handshakes that begin from now on as
+    /// `other` does. `other` was built and checked before this call, which
+    /// only swaps it in.
+    pub fn replace(&self, other: ClientCerts) {
+        let verifier = other
+            .verifier
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::replace(
+            &mut *self
+                .verifier
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            verifier,
+        );
+        drop(old);
+    }
+
+    /// The verifier for a configuration of [`server_config_from`]: it asks
+    /// each client for a certificate, as `auth` says, and checks it with
+    /// these roots and lists, as they are at that handshake.
+    ///
+    /// It names no authority to the client, so a client with several
+    /// certificates chooses one without that hint.
+    pub fn verifier(self: &Arc<Self>, auth: ClientAuth) -> Arc<dyn ClientCertVerifier> {
+        Arc::new(Asking {
+            certs: self.clone(),
+            auth,
+        })
+    }
+
+    /// How many certificates were checked: once for each handshake in which
+    /// the client sent one.
+    pub fn lookups(&self) -> u64 {
+        self.lookups.load(Ordering::Relaxed)
+    }
+}
+
+impl fmt::Debug for ClientCerts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientCerts")
+            .field("lookups", &self.lookups())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The verifier of [`ClientCerts::verifier`].
+#[derive(Debug)]
+struct Asking {
+    certs: Arc<ClientCerts>,
+    auth: ClientAuth,
+}
+
+impl ClientCertVerifier for Asking {
+    fn client_auth_mandatory(&self) -> bool {
+        self.auth == ClientAuth::Required
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.certs.lookups.fetch_add(1, Ordering::Relaxed);
+        // The lock is held only to take the verifier, not while it checks.
+        let verifier = self
+            .certs
+            .verifier
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        verifier.verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.certs.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.certs.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.certs.algorithms.supported_schemes()
+    }
+}
+
+/// The verifier of clients' certificates that chain to `roots`, looking up
+/// the client's own certificate on `crls`, if there are any.
+fn client_verifier(
+    roots: Arc<rustls::RootCertStore>,
+    crls: Vec<CertificateRevocationListDer<'static>>,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Arc<dyn ClientCertVerifier>, TransportError> {
+    WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+        .with_crls(crls)
+        .only_check_end_entity_revocation()
+        .build()
+        .map_err(|err| TransportError::Config(err.to_string()))
+}
+
 /// Builds a server's TLS configuration that presents the certificates of
 /// `certs`, chosen anew for each handshake, so that replacing them changes
 /// what later handshakes get without a new configuration.
 ///
 /// `alpn` and `early_data` are as for [`server_config`]. With `clients`,
-/// the server asks each client for a certificate and checks it with that
-/// verifier; then no session is resumed and no early data is taken, so
-/// that every connection's client certificate is checked in full, against
-/// the verifier as it is at that handshake.
+/// such as a verifier of [`ClientCerts::verifier`], the server asks each
+/// client for a certificate and checks it with that verifier; then no
+/// session is resumed and no early data is taken, so that every
+/// connection's client certificate is checked in full, against the
+/// verifier as it is at that handshake.
 ///
 /// It is built with the provider the [crate documentation](crate) describes.
 pub fn server_config_from(
@@ -706,6 +888,10 @@ macro_rules! tls_link {
             fn close(&mut self, code: u64, _reason: &[u8]) {
                 self.tls.close(code);
             }
+
+            fn verified_name(&self) -> Option<String> {
+                self.tls.verified_name()
+            }
         }
 
         impl fmt::Debug for $link {
@@ -807,6 +993,17 @@ impl Tls {
 
     fn is_resumed(&self) -> bool {
         self.conn.handshake_kind() == Some(HandshakeKind::Resumed)
+    }
+
+    /// The name of the certificate the client proved, on the server side
+    /// once the handshake is through.
+    fn verified_name(&self) -> Option<String> {
+        match &self.conn {
+            rustls::Connection::Server(conn) if self.connected => {
+                certificate_name(conn.peer_certificates()?.first()?)
+            }
+            _ => None,
+        }
     }
 
     /// Whether bytes from the socket still matter.
@@ -1256,6 +1453,182 @@ impl Tls {
     }
 }
 
+/// The name a certificate gives its subject: the first email address, DNS
+/// name or URI among its subject alternative names, or, if it lists none,
+/// the first common name of its subject. `None` if it has neither, or if
+/// the name is not text without control characters.
+///
+/// It reads the DER of a certificate that the handshake has already parsed
+/// and checked, and reads it again with no trust in it: each length is
+/// checked against what is there, and anything it does not expect ends
+/// the reading with `None`.
+pub(crate) fn certificate_name(cert: &CertificateDer<'_>) -> Option<String> {
+    // The certificate is the part to be signed, then the signature's
+    // algorithm and the signature.
+    let (tag, signed) = der::Elements(der::inside(cert, der::SEQUENCE)?).next()?;
+    if tag != der::SEQUENCE {
+        return None;
+    }
+    let mut tbs = der::Elements(signed);
+    let (mut tag, _) = tbs.next()?;
+    if tag == der::VERSION {
+        (tag, _) = tbs.next()?;
+    }
+    // The serial number, then the signature's algorithm, the issuer and
+    // the validity.
+    if tag != der::INTEGER {
+        return None;
+    }
+    for _ in 0..3 {
+        tbs.next()?;
+    }
+    let (tag, subject) = tbs.next()?;
+    if tag != der::SEQUENCE {
+        return None;
+    }
+    // The subject's public key, then the optional fields.
+    tbs.next()?;
+    let alternative = tbs
+        .find(|(tag, _)| *tag == der::EXTENSIONS)
+        .and_then(|(_, extensions)| der::alternative_name(extensions));
+    alternative.or_else(|| der::common_name(subject))
+}
+
+/// The little of DER that [`certificate_name`] reads.
+mod der {
+    pub(super) const INTEGER: u8 = 0x02;
+    pub(super) const SEQUENCE: u8 = 0x30;
+    const BOOLEAN: u8 = 0x01;
+    const OCTET_STRING: u8 = 0x04;
+    const OBJECT_ID: u8 = 0x06;
+    const SET: u8 = 0x31;
+    /// A certificate's version and its extensions, tagged in context.
+    pub(super) const VERSION: u8 = 0xa0;
+    pub(super) const EXTENSIONS: u8 = 0xa3;
+    /// The alternative names taken as a name: an email address, a DNS name
+    /// and a URI.
+    const EMAIL: u8 = 0x81;
+    const DNS: u8 = 0x82;
+    const URI: u8 = 0x86;
+    /// The kinds of string a common name is taken in.
+    const UTF8_STRING: u8 = 0x0c;
+    const PRINTABLE_STRING: u8 = 0x13;
+    const IA5_STRING: u8 = 0x16;
+    /// The subject alternative name extension, 2.5.29.17.
+    const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+    /// The common name attribute, 2.5.4.3.
+    const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+
+    /// The first element of `input`: its tag, its contents and what follows
+    /// it. `None` if it is cut short, its tag takes more than one byte, or
+    /// its length is not definite or takes more than four bytes.
+    fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let tag = *input.first()?;
+        if tag & 0x1f == 0x1f {
+            return None;
+        }
+        let first = *input.get(1)?;
+        let (len, start) = if first < 0x80 {
+            (usize::from(first), 2)
+        } else {
+            let count = usize::from(first & 0x7f);
+            if count == 0 || count > 4 {
+                return None;
+            }
+            let mut len = 0usize;
+            for &byte in input.get(2..2 + count)? {
+                len = len.checked_mul(256)?.checked_add(usize::from(byte))?;
+            }
+            (len, 2 + count)
+        };
+        let end = start.checked_add(len)?;
+        Some((tag, input.get(start..end)?, input.get(end..)?))
+    }
+
+    /// The contents of `input` if it is one element tagged `tag`.
+    pub(super) fn inside(input: &[u8], tag: u8) -> Option<&[u8]> {
+        match element(input)? {
+            (found, contents, []) if found == tag => Some(contents),
+            _ => None,
+        }
+    }
+
+    /// The elements one after another, each as its tag and its contents,
+    /// until the input ends or one does not read.
+    pub(super) struct Elements<'a>(pub(super) &'a [u8]);
+
+    impl<'a> Iterator for Elements<'a> {
+        type Item = (u8, &'a [u8]);
+
+        fn next(&mut self) -> Option<(u8, &'a [u8])> {
+            let (tag, contents, rest) = element(self.0)?;
+            self.0 = rest;
+            Some((tag, contents))
+        }
+    }
+
+    /// The first email address, DNS name or URI of the subject alternative
+    /// name extension among `extensions`.
+    pub(super) fn alternative_name(extensions: &[u8]) -> Option<String> {
+        for (tag, extension) in Elements(inside(extensions, SEQUENCE)?) {
+            if tag != SEQUENCE {
+                return None;
+            }
+            let mut parts = Elements(extension);
+            let (tag, id) = parts.next()?;
+            if tag != OBJECT_ID || id != SUBJECT_ALT_NAME {
+                continue;
+            }
+            let (mut tag, mut value) = parts.next()?;
+            if tag == BOOLEAN {
+                (tag, value) = parts.next()?;
+            }
+            if tag != OCTET_STRING {
+                return None;
+            }
+            return Elements(inside(value, SEQUENCE)?)
+                .filter(|(tag, _)| matches!(*tag, EMAIL | DNS | URI))
+                .find_map(|(_, name)| text(name));
+        }
+        None
+    }
+
+    /// The first common name of a distinguished name.
+    pub(super) fn common_name(name: &[u8]) -> Option<String> {
+        for (tag, set) in Elements(name) {
+            if tag != SET {
+                return None;
+            }
+            for (tag, attribute) in Elements(set) {
+                if tag != SEQUENCE {
+                    return None;
+                }
+                let mut parts = Elements(attribute);
+                let (tag, id) = parts.next()?;
+                if tag != OBJECT_ID || id != COMMON_NAME {
+                    continue;
+                }
+                let (tag, value) = parts.next()?;
+                return match tag {
+                    UTF8_STRING | PRINTABLE_STRING | IA5_STRING => text(value),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    /// `bytes` as text, if they are UTF-8 with no control character and not
+    /// empty.
+    fn text(bytes: &[u8]) -> Option<String> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return None;
+        }
+        Some(text.to_string())
+    }
+}
+
 /// Collects TLS records into the caller's vector, up to a limit.
 struct Sink<'a> {
     out: &'a mut Vec<u8>,
@@ -1289,6 +1662,106 @@ impl io::Write for Sink<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name [`certificate_name`] reads from a certificate, signed by its
+    /// own new key, whose subject has the common name `common`, if any,
+    /// after an organisation, and whose alternative names are `alternative`.
+    fn name_of(alternative: Vec<rcgen::SanType>, common: Option<rcgen::DnValue>) -> Option<String> {
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationName, "Group");
+        if let Some(common) = common {
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common);
+        }
+        params.subject_alt_names = alternative;
+        let key = rcgen::KeyPair::generate().unwrap();
+        certificate_name(params.self_signed(&key).unwrap().der())
+    }
+
+    fn ia5(text: &str) -> rcgen::Ia5String {
+        rcgen::Ia5String::try_from(text).unwrap()
+    }
+
+    #[test]
+    fn a_certificates_name_is_its_first_alternative_name_of_a_known_kind_or_else_its_common_name() {
+        use rcgen::{DnValue, SanType};
+        let named = |text: &str| Some(text.to_string());
+        let dns = vec![
+            SanType::DnsName(ia5("a.clients.test")),
+            SanType::DnsName(ia5("b.clients.test")),
+        ];
+        assert_eq!(name_of(dns, Some("Common".into())), named("a.clients.test"));
+        let mixed = vec![
+            SanType::IpAddress("10.0.0.1".parse().unwrap()),
+            SanType::Rfc822Name(ia5("alice@clients.test")),
+            SanType::DnsName(ia5("a.clients.test")),
+        ];
+        assert_eq!(name_of(mixed, None), named("alice@clients.test"));
+        let uri = vec![SanType::URI(ia5("spiffe://group.test/node/1"))];
+        assert_eq!(name_of(uri, None), named("spiffe://group.test/node/1"));
+        // An address alone is not a name: the common name is.
+        let address = vec![SanType::IpAddress("10.0.0.1".parse().unwrap())];
+        assert_eq!(name_of(address, Some("Node One".into())), named("Node One"));
+        let printable = rcgen::PrintableString::try_from("Printable Name").unwrap();
+        assert_eq!(
+            name_of(Vec::new(), Some(DnValue::PrintableString(printable))),
+            named("Printable Name")
+        );
+        assert_eq!(
+            name_of(Vec::new(), Some(DnValue::Ia5String(ia5("ia5-name")))),
+            named("ia5-name")
+        );
+        // Neither, a name with a control character, or one in a kind of
+        // string not read, is no name.
+        assert_eq!(name_of(Vec::new(), None), None);
+        assert_eq!(name_of(Vec::new(), Some("two\nlines".into())), None);
+        let bmp = rcgen::BmpString::try_from("Wide").unwrap();
+        assert_eq!(name_of(Vec::new(), Some(DnValue::BmpString(bmp))), None);
+    }
+
+    #[test]
+    fn a_certificate_cut_short_or_damaged_anywhere_gives_no_name_or_one_and_never_a_panic() {
+        let mut params = rcgen::CertificateParams::new(vec!["a.clients.test".to_string()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Common");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap().der().to_vec();
+        assert_eq!(
+            certificate_name(&CertificateDer::from(cert.clone())).as_deref(),
+            Some("a.clients.test")
+        );
+        // Every prefix is cut short at the outermost element.
+        for len in 0..cert.len() {
+            let cut = CertificateDer::from(cert[..len].to_vec());
+            assert_eq!(certificate_name(&cut), None, "{len} bytes");
+        }
+        // Bytes past the certificate are not a certificate either.
+        let mut longer = cert.clone();
+        longer.push(0);
+        assert_eq!(certificate_name(&CertificateDer::from(longer)), None);
+        // Each byte changed to a few values that break tags and lengths.
+        for at in 0..cert.len() {
+            for value in [0x00, 0x1f, 0x80, 0x84, 0x85, 0xff] {
+                let mut damaged = cert.clone();
+                damaged[at] = value;
+                let _ = certificate_name(&CertificateDer::from(damaged));
+            }
+        }
+        // Lengths the reader refuses: indefinite, and longer than it reads.
+        assert_eq!(
+            certificate_name(&CertificateDer::from(vec![0x30, 0x80, 0, 0])),
+            None
+        );
+        let five = vec![0x30, 0x85, 0, 0, 0, 0, 1, 0];
+        assert_eq!(certificate_name(&CertificateDer::from(five)), None);
+        let huge = vec![0x30, 0x84, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(certificate_name(&CertificateDer::from(huge)), None);
+    }
 
     #[test]
     fn the_sink_takes_no_more_than_its_room() {

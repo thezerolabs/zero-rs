@@ -14,12 +14,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use zr_gateway::{ConnInfo, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
-use zr_transport::ServerCerts;
+use zr_transport::{CertTable, ClientCerts, ServerCerts};
 use zr_web::error::{error_response, json_string};
 
 use crate::config::TlsSettings;
 use crate::error::ServerError;
-use crate::peer::PeerTls;
+use crate::peer::{PeerState, PeerTls};
 
 /// The operator's path that reloads the certificates from their files.
 pub(crate) const RELOAD_TLS: &str = "/admin/reload-tls";
@@ -41,6 +41,9 @@ pub(crate) struct Certificates {
     /// What the handshakes of HTTPS, HTTP/3, SMTPS and STARTTLS choose
     /// their certificate from; `None` when the server has no certificate.
     public: Option<Arc<ServerCerts>>,
+    /// What the listeners that ask for a client certificate check it
+    /// against; `None` when none asks.
+    clients: Option<Arc<ClientCerts>>,
     /// What is in use now. Held while a reload reads, checks and swaps, so
     /// reloads take turns; the edges never take it.
     now: Mutex<Now>,
@@ -52,14 +55,31 @@ struct Now {
     peer: Option<PeerTls>,
 }
 
+/// What a reload built and checked, to be swapped in together once every
+/// part is.
+#[derive(Default)]
+struct Built {
+    /// The new settings, when they differ from those in use.
+    tls: Option<TlsSettings>,
+    /// Their table, when their certificates differ.
+    table: Option<CertTable>,
+    /// Their client roots, when they differ and a listener asks for a
+    /// client certificate.
+    clients: Option<ClientCerts>,
+    /// The links' new TLS, when it differs.
+    peer: Option<Arc<PeerState>>,
+}
+
 impl Certificates {
     pub(crate) fn new(
         public: Option<Arc<ServerCerts>>,
+        clients: Option<Arc<ClientCerts>>,
         tls: Option<TlsSettings>,
         peer: Option<PeerTls>,
     ) -> Certificates {
         Certificates {
             public,
+            clients,
             now: Mutex::new(Now { tls, peer }),
         }
     }
@@ -68,19 +88,31 @@ impl Certificates {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Swaps in the certificates of `tls`, if they differ from those in
-    /// use. See [`Server::reload_tls`](crate::Server::reload_tls).
+    /// Swaps in the certificates and client roots of `tls`, if they differ
+    /// from those in use. See [`Server::reload_tls`](crate::Server::reload_tls).
     pub(crate) fn reload_tls(&self, tls: TlsSettings) -> Result<bool, ServerError> {
         let mut now = self.now();
         let built = self.build_public(&now, tls)?;
-        Ok(self.swap(&mut now, built, None))
+        Ok(self.swap(&mut now, built))
     }
 
-    /// Swaps in the peer settings `peer`, if they differ from those in use.
-    /// See [`Server::reload_peer_tls`](crate::Server::reload_peer_tls).
+    /// Swaps in what the peer settings `peer` set up connections with, if
+    /// it differs from what is in use. See
+    /// [`Server::reload_peer_tls`](crate::Server::reload_peer_tls).
     pub(crate) fn reload_peer(&self, peer: PeerTls) -> Result<bool, ServerError> {
-        let _ = peer;
-        Ok(false)
+        let mut now = self.now();
+        let Some(current) = &now.peer else {
+            return Err(ServerError::Config(
+                "the server was started without the links' TLS, so it has none to reload: \
+                 give it with peer_tls()"
+                    .into(),
+            ));
+        };
+        let built = Built {
+            peer: current.taken_from(&peer)?,
+            ..Built::default()
+        };
+        Ok(self.swap(&mut now, built))
     }
 
     /// Reads again every file the settings in use were read from, and swaps
@@ -88,23 +120,22 @@ impl Certificates {
     /// [`Server::reload_tls_files`](crate::Server::reload_tls_files).
     pub(crate) fn reload_files(&self) -> Result<bool, ServerError> {
         let mut now = self.now();
-        let public = match &now.tls {
+        let mut built = match &now.tls {
             Some(tls) if tls.has_files() => {
                 let again = tls.read_again()?;
                 self.build_public(&now, again)?
             }
-            _ => None,
+            _ => Built::default(),
         };
-        Ok(self.swap(&mut now, public, None))
+        if let Some(peer) = &now.peer {
+            built.peer = peer.read_again()?;
+        }
+        Ok(self.swap(&mut now, built))
     }
 
-    /// The table for `tls`, built and checked, with `tls` itself; `None`
-    /// if it holds the certificates in use.
-    fn build_public(
-        &self,
-        now: &Now,
-        tls: TlsSettings,
-    ) -> Result<Option<(TlsSettings, zr_transport::CertTable)>, ServerError> {
+    /// The table and client roots of `tls`, built and checked, with `tls`
+    /// itself; nothing if it holds what is in use.
+    fn build_public(&self, now: &Now, tls: TlsSettings) -> Result<Built, ServerError> {
         let Some(current) = &now.tls else {
             return Err(ServerError::Config(
                 "the server was started without a certificate, so it has none to reload: \
@@ -112,31 +143,41 @@ impl Certificates {
                     .into(),
             ));
         };
-        if current.same_certificates(&tls) {
-            return Ok(None);
+        let same_certificates = current.same_certificates(&tls);
+        let same_clients = current.same_client_roots(&tls);
+        if same_certificates && same_clients {
+            return Ok(Built::default());
         }
-        let table = tls.table()?;
-        Ok(Some((tls, table)))
+        let table = match same_certificates {
+            true => None,
+            false => Some(tls.table()?),
+        };
+        let clients = match (same_clients, &self.clients) {
+            (false, Some(_)) => Some(tls.client_certs()?),
+            _ => None,
+        };
+        Ok(Built {
+            tls: Some(tls),
+            table,
+            clients,
+            peer: None,
+        })
     }
 
     /// Swaps in what was built, and says whether anything was.
-    fn swap(
-        &self,
-        now: &mut Now,
-        public: Option<(TlsSettings, zr_transport::CertTable)>,
-        peer: Option<PeerTls>,
-    ) -> bool {
-        let mut changed = false;
-        if let Some((tls, table)) = public
-            && let Some(certs) = &self.public
-        {
+    fn swap(&self, now: &mut Now, built: Built) -> bool {
+        let changed = built.tls.is_some() || built.peer.is_some();
+        if let (Some(table), Some(certs)) = (built.table, &self.public) {
             certs.replace(table);
-            now.tls = Some(tls);
-            changed = true;
         }
-        if let Some(peer) = peer {
-            now.peer = Some(peer);
-            changed = true;
+        if let (Some(clients), Some(in_use)) = (built.clients, &self.clients) {
+            in_use.replace(clients);
+        }
+        if let Some(tls) = built.tls {
+            now.tls = Some(tls);
+        }
+        if let (Some(state), Some(peer)) = (built.peer, &now.peer) {
+            peer.install(state);
         }
         changed
     }
@@ -314,5 +355,126 @@ impl HttpBinding for AdminBinding {
             500,
             "{\"error\":\"internal\",\"detail\":\"\"}",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use zr_transport::rustls;
+
+    use crate::{ClientAuth, Protocol, Server, TlsSettings};
+
+    type Pair = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
+
+    /// A certificate for `names` that `ca` signs, and its key.
+    fn issue(ca: &(rcgen::Certificate, rcgen::KeyPair), names: &[&str]) -> Pair {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        let params = rcgen::CertificateParams::new(names).unwrap();
+        let cert = params.signed_by(&key, &ca.0, &ca.1).unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        (vec![cert.der().clone()], key)
+    }
+
+    /// A TLS connection that trusts `ca` and presents `identity`, if it
+    /// has one.
+    fn connect(
+        addr: std::net::SocketAddr,
+        ca: &CertificateDer<'static>,
+        identity: Option<Pair>,
+    ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+        let mut config = match identity {
+            Some((chain, key)) => builder.with_client_auth_cert(chain, key).unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let name = ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        rustls::StreamOwned::new(conn, tcp)
+    }
+
+    /// Asks for `/healthz` on the connection, and checks that it is served.
+    fn healthz(stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>) {
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+    }
+
+    #[test]
+    fn a_clients_name_is_kept_in_its_connections_gateway_state_and_its_certificate_checked_once() {
+        const REQUESTS: u64 = 200;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = (params.self_signed(&key).unwrap(), key);
+        let root = ca.0.der().clone();
+        let (chain, own) = issue(&ca, &["localhost"]);
+        let runtime = zr_runtime::Runtime::builder(zr_testkit::Ledger)
+            .memory()
+            .partitions(1)
+            .start()
+            .unwrap();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let server = Server::builder(&runtime)
+            .listen_with_client_auth(Protocol::Https, local, ClientAuth::Optional)
+            .tls(TlsSettings::new(chain, own).with_client_roots(vec![root.clone()]))
+            .start()
+            .unwrap();
+        let addr = server.addr(Protocol::Https).unwrap();
+        let clients = server.certificates().clients.clone().unwrap();
+        let names = || server.faults().names.lock().unwrap().clone();
+
+        let alice = issue(&ca, &["alice.clients.test"]);
+        let mut stream = connect(addr, &root, Some(alice));
+        healthz(&mut stream);
+        assert_eq!(names(), [Some("alice.clients.test".to_string())]);
+        assert_eq!(clients.lookups(), 1);
+        // What the connection carries reads neither the roots nor the name
+        // from the certificate again.
+        for _ in 1..REQUESTS {
+            healthz(&mut stream);
+        }
+        assert_eq!(clients.lookups(), 1);
+        assert_eq!(names().len(), 1);
+        // A client with no certificate has no name, and nothing to check.
+        healthz(&mut connect(addr, &root, None));
+        assert_eq!(names(), [Some("alice.clients.test".to_string()), None]);
+        assert_eq!(clients.lookups(), 1);
+        server.shutdown();
+        runtime.shutdown();
     }
 }

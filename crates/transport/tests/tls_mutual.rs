@@ -49,12 +49,12 @@ impl Authority {
 
     fn server(&self, clients: &Authority) -> Arc<ServerConfig> {
         let (chain, key) = self.issue("server.test");
-        mutual_server_config(chain, key, clients.roots(), &[b"zr-test"]).unwrap()
+        mutual_server_config(chain, key, clients.roots(), Vec::new(), &[b"zr-test"]).unwrap()
     }
 
     fn client(&self, servers: &Authority) -> Arc<ClientConfig> {
         let (chain, key) = self.issue("client.test");
-        mutual_client_config(servers.roots(), chain, key, &[b"zr-test"]).unwrap()
+        mutual_client_config(servers.roots(), Vec::new(), chain, key, &[b"zr-test"]).unwrap()
     }
 }
 
@@ -154,13 +154,26 @@ fn a_client_refuses_a_server_its_authority_did_not_issue() {
 fn a_mutual_configuration_needs_an_authority_and_a_usable_key() {
     let ours = Authority::new("ours");
     let (chain, key) = ours.issue("server.test");
-    let err = mutual_server_config(chain.clone(), key.clone_key(), RootCertStore::empty(), &[])
-        .unwrap_err();
+    let err = mutual_server_config(
+        chain.clone(),
+        key.clone_key(),
+        RootCertStore::empty(),
+        Vec::new(),
+        &[],
+    )
+    .unwrap_err();
     assert!(matches!(err, TransportError::Config(_)), "{err:?}");
     let bad = PrivateKeyDer::Pkcs8(vec![1u8, 2, 3].into());
-    let err = mutual_server_config(chain.clone(), bad.clone_key(), ours.roots(), &[]).unwrap_err();
+    let err = mutual_server_config(
+        chain.clone(),
+        bad.clone_key(),
+        ours.roots(),
+        Vec::new(),
+        &[],
+    )
+    .unwrap_err();
     assert!(matches!(err, TransportError::Config(_)), "{err:?}");
-    let err = mutual_client_config(ours.roots(), chain, bad, &[]).unwrap_err();
+    let err = mutual_client_config(ours.roots(), Vec::new(), chain, bad, &[]).unwrap_err();
     assert!(matches!(err, TransportError::Config(_)), "{err:?}");
     // Neither side offers to resume or to send early data.
     let client = ours.client(&ours);

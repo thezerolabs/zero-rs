@@ -229,7 +229,16 @@ pub struct ConnState {
     /// What is taken from the server's budget for the keys of the
     /// subscriptions.
     held: Charge,
+    /// The name of the certificate the client proved at the handshake,
+    /// behind one thin pointer: every connection held pays eight bytes for
+    /// it, and only one whose client proved a name pays for the name.
+    verified_name: Option<Box<ProvedName>>,
 }
+
+/// The name of the certificate a client proved, boxed apart from its
+/// connection's state.
+#[derive(Debug)]
+struct ProvedName(String);
 
 impl ConnState {
     /// The state of a new connection.
@@ -241,6 +250,7 @@ impl ConnState {
             in_flight: 0,
             closed: false,
             held: Charge::new(),
+            verified_name: None,
         }
     }
 
@@ -300,6 +310,20 @@ impl ConnState {
     /// Whether the connection has been closed.
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// The name of the certificate the client proved at the handshake, as
+    /// [`Connection::verified_name`](crate::Connection::verified_name) gave
+    /// it; `None` if it proved none.
+    pub fn verified_name(&self) -> Option<&str> {
+        self.verified_name.as_deref().map(|name| name.0.as_str())
+    }
+
+    /// Notes the name of the certificate the client proved. The host calls
+    /// it once, when the handshake ends, with what the connection's
+    /// [`Connection::verified_name`](crate::Connection::verified_name) says.
+    pub fn set_verified_name(&mut self, name: Option<String>) {
+        self.verified_name = name.map(|name| Box::new(ProvedName(name)));
     }
 }
 

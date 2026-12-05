@@ -92,3 +92,4 @@ pub use peer::{PeerTls, TlsLinks};
 pub use server::{Server, ServerBuilder};
 pub use stats::{EdgeStats, ProtocolStats};
 pub use zr_gateway::{Check, CheckCtx, Checks, Limits, Lineup, Refused, Slot, Verdict};
+pub use zr_transport::ClientAuth;

@@ -15,7 +15,7 @@ use zr_h2::H2Config;
 use zr_http::HttpBinding;
 use zr_io::SystemClock;
 use zr_runtime::Runtime;
-use zr_transport::{QuicEndpoint, QuicGroup, ServerCerts, rustls};
+use zr_transport::{ClientAuth, QuicEndpoint, QuicGroup, ServerCerts, rustls};
 use zr_web::{PlainBinding, Router};
 
 use crate::admin::{Admin, AdminBinding, Certificates};
@@ -36,10 +36,11 @@ pub(crate) struct Shared {
     /// is advertised.
     pub(crate) h1: H1Config,
     pub(crate) h2: H2Config,
-    /// TLS over TCP, for HTTPS.
-    pub(crate) tls_tcp: Option<Arc<rustls::ServerConfig>>,
-    /// TLS over TCP, for SMTPS and for STARTTLS on plain SMTP.
-    pub(crate) tls_smtp: Option<Arc<rustls::ServerConfig>>,
+    /// The TLS configuration of each listener, by its place in the
+    /// configuration: for HTTPS, HTTP/3, SMTPS and STARTTLS on plain SMTP
+    /// where the server has a certificate, `None` otherwise. Listeners of
+    /// one kind that ask the same of their clients share one.
+    pub(crate) tls: Box<[Option<Arc<rustls::ServerConfig>>]>,
     /// The HTTP bindings of each listener, by its place in the
     /// configuration, in the order they are asked: `/healthz`, then
     /// `/metrics` for the listeners in [`ServerConfig::metrics_listeners`],
@@ -86,6 +87,9 @@ pub(crate) struct Faults {
     /// Where each edge's working space for reads is, by name, first
     /// address and length in bytes, written by the edge before its loop.
     pub(crate) buffers: Mutex<Vec<(&'static str, usize, usize)>>,
+    /// The client's verified name each TLS or QUIC handshake left in its
+    /// connection's gateway state, in the order the handshakes ended.
+    pub(crate) names: Mutex<Vec<Option<String>>>,
 }
 
 impl Shared {
@@ -151,6 +155,22 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
+    /// Adds a listener that asks each client for a certificate, as `auth`
+    /// says. It must speak HTTPS, HTTP/3, SMTPS or SMTP, and the
+    /// [`TlsSettings`] must have client roots. See
+    /// [`ServerConfig::client_auth`].
+    pub fn listen_with_client_auth(
+        mut self,
+        protocol: Protocol,
+        addr: SocketAddr,
+        auth: ClientAuth,
+    ) -> Self {
+        let at = self.config.listeners.len();
+        self.config.listeners.push(Listener { protocol, addr });
+        self.config.client_auth.push((at, auth));
+        self
+    }
+
     /// Sets the certificate for HTTPS, HTTP/3 and SMTPS.
     pub fn tls(mut self, tls: TlsSettings) -> Self {
         self.config.tls = Some(tls);
@@ -159,7 +179,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
 
     /// Hands the server the TLS of this node's links to its group, the
     /// same [`PeerTls`] the node's [`TlsLinks`](crate::TlsLinks) were made
-    /// with, so that [`Server::reload_peer_tls`] and
+    /// with, or a clone of it, so that [`Server::reload_peer_tls`] and
     /// [`Server::reload_tls_files`] reach them.
     pub fn peer_tls(mut self, peer: PeerTls) -> Self {
         self.peer = Some(peer);
@@ -260,6 +280,41 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             }
         }
         let policies = origin_policies(&config)?;
+        for (i, &(at, _)) in config.client_auth.iter().enumerate() {
+            match config.listeners.get(at) {
+                None => {
+                    return Err(ServerError::Config(format!(
+                        "client_auth names listener {at}, but there are only {}",
+                        config.listeners.len()
+                    )));
+                }
+                Some(listener)
+                    if !matches!(
+                        listener.protocol,
+                        Protocol::Https | Protocol::Http3 | Protocol::Smtps | Protocol::Smtp
+                    ) =>
+                {
+                    return Err(ServerError::Config(format!(
+                        "listener {at} speaks {:?}, which has no TLS handshake to ask for \
+                         a client certificate in",
+                        listener.protocol
+                    )));
+                }
+                Some(_) if config.client_auth[..i].iter().any(|&(was, _)| was == at) => {
+                    return Err(ServerError::Config(format!(
+                        "client_auth names listener {at} twice"
+                    )));
+                }
+                Some(_) if config.tls.is_none() => {
+                    return Err(ServerError::Config(
+                        "a listener that asks for a client certificate needs a certificate \
+                         of its own: call tls()"
+                            .into(),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
 
         // Every listener keeps its place in the configuration, which gives
         // its poll token.
@@ -291,16 +346,16 @@ impl<'r, A: App> ServerBuilder<'r, A> {
 
         // Every TLS configuration below chooses its certificate from one
         // table, read once for each handshake, which a reload replaces
-        // without a new configuration.
+        // without a new configuration; and those that ask clients for a
+        // certificate check it against one set of roots, which a reload
+        // replaces the same way.
         let public = match &config.tls {
             Some(tls) => Some(Arc::new(ServerCerts::new(tls.table()?))),
             None => None,
         };
-        let tls_config = |alpn: &[&[u8]], early_data: bool| match &public {
-            Some(certs) => zr_transport::server_config_from(certs.clone(), None, alpn, early_data)
-                .map(Some)
-                .map_err(|e| ServerError::Tls(e.to_string())),
-            None => Ok(None),
+        let clients = match &config.tls {
+            Some(tls) if !config.client_auth.is_empty() => Some(Arc::new(tls.client_certs()?)),
+            _ => None,
         };
 
         // HTTP/3 has a TLS configuration of its own: its one protocol is h3,
@@ -308,12 +363,52 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         // requests that are safe to repeat. Where there is a limit for one
         // address it takes none: early data is served before the client has
         // proved its address, and so before its connection can be counted
-        // (DX11106).
+        // (DX11106). SMTP has one of its own too, for SMTPS and for
+        // STARTTLS: it chooses no protocol, so a client that asks for one is
+        // not turned away, and nothing else is spoken on it. A listener that
+        // asks for a client certificate takes no early data.
         let early_data = config.max_connections_per_address.is_none();
-        let tls_quic = match udp.is_empty() {
-            false => tls_config(&[b"h3"], early_data)?,
-            true => None,
-        };
+        const HTTPS: &[&[u8]] = &[b"h2", b"http/1.1", zr_wire::ALPN];
+        const H3: &[&[u8]] = &[b"h3"];
+        // Each configuration made, by the listeners' kind and what they ask
+        // of their clients.
+        type Asks = (Protocol, Option<ClientAuth>);
+        let mut made: Vec<(Asks, Arc<rustls::ServerConfig>)> = Vec::new();
+        let mut tls = Vec::with_capacity(config.listeners.len());
+        for (at, listener) in config.listeners.iter().enumerate() {
+            let (kind, alpn, early) = match listener.protocol {
+                Protocol::Https => (Protocol::Https, HTTPS, false),
+                Protocol::Http3 => (Protocol::Http3, H3, early_data),
+                Protocol::Smtp | Protocol::Smtps => (Protocol::Smtps, &[][..], false),
+                _ => {
+                    tls.push(None);
+                    continue;
+                }
+            };
+            let Some(certs) = &public else {
+                tls.push(None);
+                continue;
+            };
+            let auth = config
+                .client_auth
+                .iter()
+                .find(|&&(was, _)| was == at)
+                .map(|&(_, auth)| auth);
+            let key = (kind, auth);
+            if let Some((_, made)) = made.iter().find(|(made, _)| *made == key) {
+                tls.push(Some(made.clone()));
+                continue;
+            }
+            let verifier = auth
+                .zip(clients.as_ref())
+                .map(|(auth, clients)| clients.verifier(auth));
+            let built = zr_transport::server_config_from(certs.clone(), verifier, alpn, early)
+                .map_err(|e| ServerError::Tls(e.to_string()))?;
+            made.push((key, built.clone()));
+            tls.push(Some(built));
+        }
+        let tls: Box<[Option<Arc<rustls::ServerConfig>>]> = tls.into();
+
         let mut h1 = config.h1.clone();
         let mut h2 = config.h2.clone();
         if let Some((_, h3)) = addrs.iter().find(|(p, _)| p.is_udp())
@@ -324,28 +419,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             h2.alt_svc.get_or_insert(alt_svc);
         }
 
-        let tls_tcp = match config
-            .listeners
-            .iter()
-            .any(|l| l.protocol == Protocol::Https)
-        {
-            true => tls_config(&[b"h2", b"http/1.1", zr_wire::ALPN], false)?,
-            false => None,
-        };
-
-        // SMTP has one of its own too, for SMTPS and for STARTTLS: it
-        // chooses no protocol, so a client that asks for one is not turned
-        // away, and nothing else is spoken on it.
-        let tls_smtp = match config
-            .listeners
-            .iter()
-            .any(|l| matches!(l.protocol, Protocol::Smtp | Protocol::Smtps))
-        {
-            true => tls_config(&[], false)?,
-            false => None,
-        };
         let certificates = Arc::new(Certificates::new(
             public,
+            clients,
             config.tls.clone(),
             self.peer.take(),
         ));
@@ -415,8 +491,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             #[cfg(test)]
             faults: Faults::default(),
             config,
-            tls_tcp,
-            tls_smtp,
+            tls,
             routers,
             edge_stats,
             stop: AtomicBool::new(false),
@@ -506,43 +581,46 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 listeners[*i] = Some((*protocol, listener));
             }
             let mut quic = Vec::new();
-            if let Some(tls) = &tls_quic {
-                for (i, sockets, addr) in &mut udp {
-                    let (i, addr) = (*i, *addr);
-                    // The edge's own socket, or the one there is, on the
-                    // first edge.
-                    let Some(socket) = sockets.get_mut(index).and_then(Option::take) else {
-                        continue;
-                    };
-                    let mut seed = [0u8; 32];
-                    rustls::crypto::ring::default_provider()
-                        .secure_random
-                        .fill(&mut seed)
-                        .map_err(|_| ServerError::Tls("could not draw random bytes".into()))?;
-                    let udp = UdpSocketState::new(UdpSockRef::from(&socket))
-                        .map_err(|e| ServerError::io("could not set up a UDP socket", e))?;
-                    let mut cfg = shared.config.quic.clone();
-                    // No more datagrams in one transmit than the system can
-                    // send in one call.
-                    cfg.max_segments = cfg.max_segments.min(udp.max_gso_segments()).max(1);
-                    let mut endpoint = match &group {
-                        Some(group) => {
-                            QuicEndpoint::in_group(cfg, Some(tls.clone()), seed, group, index)
-                        }
-                        None => QuicEndpoint::new(cfg, Some(tls.clone()), seed),
+            for (i, sockets, addr) in &mut udp {
+                let (i, addr) = (*i, *addr);
+                // HTTP/3 needs a certificate, so each of its listeners
+                // has a TLS configuration.
+                let Some(tls) = &shared.tls[i] else {
+                    continue;
+                };
+                // The edge's own socket, or the one there is, on the
+                // first edge.
+                let Some(socket) = sockets.get_mut(index).and_then(Option::take) else {
+                    continue;
+                };
+                let mut seed = [0u8; 32];
+                rustls::crypto::ring::default_provider()
+                    .secure_random
+                    .fill(&mut seed)
+                    .map_err(|_| ServerError::Tls("could not draw random bytes".into()))?;
+                let udp = UdpSocketState::new(UdpSockRef::from(&socket))
+                    .map_err(|e| ServerError::io("could not set up a UDP socket", e))?;
+                let mut cfg = shared.config.quic.clone();
+                // No more datagrams in one transmit than the system can
+                // send in one call.
+                cfg.max_segments = cfg.max_segments.min(udp.max_gso_segments()).max(1);
+                let mut endpoint = match &group {
+                    Some(group) => {
+                        QuicEndpoint::in_group(cfg, Some(tls.clone()), seed, group, index)
                     }
-                    .map_err(|e| ServerError::Config(format!("HTTP/3: {e}")))?;
-                    endpoint.set_local_addr(addr);
-                    let mut socket = mio::net::UdpSocket::from_std(socket);
-                    poll.registry()
-                        .register(
-                            &mut socket,
-                            listener_token(i),
-                            Interest::READABLE | Interest::WRITABLE,
-                        )
-                        .map_err(|e| ServerError::io("could not watch a UDP socket", e))?;
-                    quic.push(QuicSide::new(i, socket, udp, endpoint));
+                    None => QuicEndpoint::new(cfg, Some(tls.clone()), seed),
                 }
+                .map_err(|e| ServerError::Config(format!("HTTP/3: {e}")))?;
+                endpoint.set_local_addr(addr);
+                let mut socket = mio::net::UdpSocket::from_std(socket);
+                poll.registry()
+                    .register(
+                        &mut socket,
+                        listener_token(i),
+                        Interest::READABLE | Interest::WRITABLE,
+                    )
+                    .map_err(|e| ServerError::io("could not watch a UDP socket", e))?;
+                quic.push(QuicSide::new(i, socket, udp, endpoint));
             }
             let parts = EdgeParts {
                 index,
@@ -689,9 +767,12 @@ impl Server {
     }
 
     /// Gives the handshakes of HTTPS, HTTP/3, SMTPS and STARTTLS that begin
-    /// from now on the certificates of `tls`. Connections already made keep
-    /// the certificates they were given. Returns whether anything changed:
-    /// settings that hold the certificates and keys in use change nothing.
+    /// from now on the certificates of `tls`, and, on the listeners that ask
+    /// for a client certificate, its client roots and revocation lists.
+    /// Connections already made keep what they were given. Returns whether
+    /// anything changed: settings that hold the certificates, keys, roots
+    /// and lists in use change nothing. A server with a listener that asks
+    /// for a client certificate refuses settings without client roots.
     ///
     /// The certificates are read and checked on the calling thread, and
     /// swapped in only if all of them are good: one that is not leaves
@@ -710,8 +791,11 @@ impl Server {
     /// Gives the links to the group that are made from now on `peer`: the
     /// node's certificate, the group's authority and its revocation lists.
     /// Links already made go on. `peer` must be for the same replica of the
-    /// same group as the [`PeerTls`] given to [`ServerBuilder::peer_tls`].
-    /// Returns whether anything changed.
+    /// same group as the [`PeerTls`] given to [`ServerBuilder::peer_tls`],
+    /// and the links must have been made with that one or a clone of it.
+    /// Returns whether anything changed. `peer` was checked when it was
+    /// made, so nothing here can fail but a `peer` for another replica, or
+    /// a server given no [`PeerTls`].
     pub fn reload_peer_tls(&self, peer: PeerTls) -> Result<bool, ServerError> {
         self.certificates.reload_peer(peer)
     }
@@ -735,6 +819,12 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn faults(&self) -> &Faults {
         &self.shared.faults
+    }
+
+    /// What the server's certificates are now, for a test.
+    #[cfg(test)]
+    pub(crate) fn certificates(&self) -> &Certificates {
+        &self.certificates
     }
 
     /// What each edge thread has counted, as it last published it: by edge,

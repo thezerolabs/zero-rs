@@ -1249,6 +1249,17 @@ impl Connection for QuicConn {
             acks: 0,
         });
     }
+
+    fn verified_name(&self) -> Option<String> {
+        if !self.server || !self.connected {
+            return None;
+        }
+        let chain = self.inner.crypto_session().peer_identity()?;
+        let chain = chain
+            .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+            .ok()?;
+        crate::tls::certificate_name(chain.first()?)
+    }
 }
 
 /// What the endpoint keeps for one connection besides the connection.

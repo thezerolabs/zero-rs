@@ -287,4 +287,17 @@ pub trait Connection {
     fn start_tls(&mut self) -> bool {
         false
     }
+
+    /// The name of the certificate the client presented, once the handshake
+    /// has checked it against the roots the listener trusts: on the side
+    /// that took the connection, after [`ConnEvent::Connected`]. `None` for
+    /// a client that presented none, for a transport without TLS, and on
+    /// the side that dialled.
+    ///
+    /// It is read from the certificate on each call, so a host reads it
+    /// once, when the handshake ends, and keeps it, as the server does in
+    /// the connection's `ConnState`.
+    fn verified_name(&self) -> Option<String> {
+        None
+    }
 }

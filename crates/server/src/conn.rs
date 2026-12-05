@@ -141,6 +141,10 @@ impl Connection for Held<'_> {
             }
         }
     }
+
+    fn verified_name(&self) -> Option<String> {
+        self.link.verified_name()
+    }
 }
 
 /// One TCP connection.

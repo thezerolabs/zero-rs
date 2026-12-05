@@ -826,12 +826,7 @@ impl<A: App> Edge<A> {
         };
         let limits = self.shared.config.link;
         let link: Box<dyn ByteLink + Send> = if tls {
-            let config = if protocol == Protocol::Smtps {
-                &self.shared.tls_smtp
-            } else {
-                &self.shared.tls_tcp
-            };
-            let config = config.clone()?;
+            let config = self.shared.tls[i].clone()?;
             Box::new(TlsLink::with_limits(config, info, limits).ok()?)
         } else {
             Box::new(TcpLink::with_limits(info, limits))
@@ -859,7 +854,7 @@ impl<A: App> Edge<A> {
         // A plain SMTP connection can turn into TLS where the server has
         // a certificate.
         if protocol == Protocol::Smtp
-            && let Some(config) = &self.shared.tls_smtp
+            && let Some(config) = &self.shared.tls[i]
         {
             conn.upgrade = Upgrade::Offered(config.clone());
         }
@@ -1014,6 +1009,17 @@ impl<A: App> Edge<A> {
                         Some(true) => {
                             let info = conn.link.info().clone();
                             *conn.state.info_mut() = info.clone();
+                            // The name of the client's certificate, which the
+                            // handshake checked, is read once and kept for
+                            // the gateway.
+                            conn.state.set_verified_name(conn.link.verified_name());
+                            #[cfg(test)]
+                            self.shared
+                                .faults
+                                .names
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(conn.state.verified_name().map(str::to_owned));
                             // The carrier that asked for TLS goes on over it.
                             let carrier = match std::mem::replace(&mut conn.phase, Phase::Closing) {
                                 Phase::Upgrading(carrier) => carrier,
@@ -1414,6 +1420,17 @@ impl<A: App> Edge<A> {
             // only name an address would use up its connections (DX11106).
             if !q.counted && conn.is_established() {
                 q.counted = true;
+                // The name of the client's certificate, which the handshake
+                // checked, is read once and kept for the gateway, before
+                // the carrier sees a request that is not early data.
+                q.state.set_verified_name(conn.verified_name());
+                #[cfg(test)]
+                self.shared
+                    .faults
+                    .names
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(q.state.verified_name().map(str::to_owned));
                 match self.sources.admit(conn.info().peer.ip()) {
                     Ok(source) => q.source = source,
                     Err(Full) => {
@@ -1740,7 +1757,8 @@ mod tests {
     /// table's entry. A field added to a connection makes it larger, and
     /// every connection held pays for it: the bounds are the sizes as they
     /// were measured, so that growth is a choice made with the figure in
-    /// hand.
+    /// hand. The name of a client's certificate, in the gateway's state of
+    /// the connection, took eight bytes of each (440, 296 and 440 before).
     #[test]
     fn a_connection_in_the_table_is_no_larger_than_it_was_measured() {
         let (conn, quic, entry) = (
@@ -1751,9 +1769,9 @@ mod tests {
         println!("size_of: Conn {conn} bytes, QConn {quic} bytes, Entry {entry} bytes");
         #[cfg(target_pointer_width = "64")]
         for (name, size, bound) in [
-            ("Conn", conn, 440),
-            ("QConn", quic, 296),
-            ("Entry", entry, 440),
+            ("Conn", conn, 448),
+            ("QConn", quic, 304),
+            ("Entry", entry, 448),
         ] {
             assert!(size <= bound, "{name} is {size} bytes, over {bound}");
         }

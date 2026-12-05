@@ -29,9 +29,10 @@
 //! server whose certificates are to change while it runs, or that presents
 //! one for each name a client may ask for, builds its configuration with
 //! [`server_config_from`] over [`ServerCerts`], whose [`CertTable`] it
-//! replaces; each handshake reads it once, and nothing after. They
-//! are built with rustls's process-wide default provider when the
-//! application has installed one
+//! replaces, and, to ask its clients for a certificate, over
+//! [`ClientCerts`] too; each handshake reads them once, and nothing after.
+//! The configurations are built with rustls's process-wide default
+//! provider when the application has installed one
 //! ([`rustls::crypto::CryptoProvider::install_default`]), and with *ring*'s
 //! otherwise. To run on aws-lc-rs, for example, an application
 //! depends on rustls with its `aws_lc_rs` feature and installs
@@ -59,6 +60,7 @@ pub use rustls;
 pub use rustls::pki_types;
 pub use tcp::TcpLink;
 pub use tls::{
-    CertTable, ServerCerts, TlsClientLink, TlsLink, client_config, insecure_client_config,
-    mutual_client_config, mutual_server_config, server_config, server_config_from,
+    CertTable, ClientAuth, ClientCerts, ServerCerts, TlsClientLink, TlsLink, client_config,
+    insecure_client_config, mutual_client_config, mutual_server_config, server_config,
+    server_config_from,
 };

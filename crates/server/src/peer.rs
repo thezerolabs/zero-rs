@@ -4,12 +4,12 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use bytes::Bytes;
 use zr_runtime::{Inbound, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks};
-use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, ServerName, UnixTime};
 use zr_transport::rustls;
 use zr_transport::rustls::client::WebPkiServerVerifier;
@@ -18,7 +18,7 @@ use zr_transport::rustls::client::verify_server_name;
 use zr_transport::rustls::server::{ParsedCertificate, WebPkiClientVerifier};
 use zr_transport::{mutual_client_config, mutual_server_config};
 
-use crate::config::TlsSettings;
+use crate::config::{TlsSettings, read_crls, read_roots};
 use crate::error::ServerError;
 
 /// The application protocol both ends of a link agree on in the handshake,
@@ -28,7 +28,8 @@ const ALPN: &[u8] = b"zr-peer";
 
 /// What one node needs to run its links to the rest of its group over TLS:
 /// its replica number, the name of every replica, the group's own
-/// certificate authority, and its certificate and key.
+/// certificate authority, and its certificate and key; and, if it is given
+/// them, the authority's revocation lists.
 ///
 /// Every node holds a certificate from the group's authority and trusts
 /// that authority alone. Each replica has a name, a DNS name or an IP
@@ -40,12 +41,109 @@ const ALPN: &[u8] = b"zr-peer";
 /// Since every node both dials and takes connections, a certificate that
 /// lists extended key usages must allow both server and client
 /// authentication.
+///
+/// Clones share what they set up connections with: a server given one
+/// with [`ServerBuilder::peer_tls`](crate::ServerBuilder::peer_tls) can
+/// replace the authority, the certificate and the lists while the
+/// [`TlsLinks`] made with another run, with
+/// [`Server::reload_peer_tls`](crate::Server::reload_peer_tls) or
+/// [`Server::reload_tls_files`](crate::Server::reload_tls_files). The
+/// connections made after that are set up with what replaced them; those
+/// already made go on.
 #[derive(Clone)]
 pub struct PeerTls {
     me: u16,
     names: Arc<[ServerName<'static>]>,
+    /// What the links set up connections with now, shared by every clone.
+    now: Arc<Slot>,
+}
+
+/// What a node's links set up their next connections with, which a reload
+/// replaces.
+struct Slot {
+    tls: RwLock<Arc<PeerState>>,
+    /// How many times the links have read it: once for each connection they
+    /// set up, and never for what a connection carries.
+    reads: AtomicU64,
+}
+
+impl Slot {
+    fn new(state: PeerState) -> Arc<Slot> {
+        Arc::new(Slot {
+            tls: RwLock::new(Arc::new(state)),
+            reads: AtomicU64::new(0),
+        })
+    }
+
+    /// What is in use now, for one connection's setup.
+    fn read(&self) -> Arc<PeerState> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.current()
+    }
+
+    fn current(&self) -> Arc<PeerState> {
+        self.tls
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Puts `state` in place of what is in use. What was is dropped once the
+    /// lock is let go.
+    fn replace(&self, state: Arc<PeerState>) {
+        let old = std::mem::replace(
+            &mut *self.tls.write().unwrap_or_else(PoisonError::into_inner),
+            state,
+        );
+        drop(old);
+    }
+}
+
+/// The TLS a node's links set up connections with, built and checked, with
+/// what it was built from.
+pub(crate) struct PeerState {
     client: Arc<rustls::ClientConfig>,
     server: Arc<rustls::ServerConfig>,
+    source: Source,
+}
+
+/// What the TLS of a node's links is built from, each part with the file it
+/// was read from, if it was.
+#[derive(Clone)]
+struct Source {
+    ca: Vec<CertificateDer<'static>>,
+    ca_file: Option<PathBuf>,
+    identity: TlsSettings,
+    crls: Vec<CertificateRevocationListDer<'static>>,
+    crls_file: Option<PathBuf>,
+}
+
+impl Source {
+    /// Whether `other` holds the same authority, certificate, key and lists,
+    /// wherever they came from.
+    fn same(&self, other: &Source) -> bool {
+        self.ca == other.ca
+            && self.crls == other.crls
+            && self.identity.same_certificates(&other.identity)
+    }
+
+    fn has_files(&self) -> bool {
+        self.ca_file.is_some() || self.identity.has_files() || self.crls_file.is_some()
+    }
+
+    /// The same source, with every part that was read from a file read
+    /// again.
+    fn read_again(&self) -> Result<Source, ServerError> {
+        let mut again = self.clone();
+        if let Some(ca) = &self.ca_file {
+            again.ca = read_roots(ca)?;
+        }
+        again.identity = self.identity.read_again()?;
+        if let Some(crls) = &self.crls_file {
+            again.crls = read_crls(crls)?;
+        }
+        Ok(again)
+    }
 }
 
 impl PeerTls {
@@ -63,81 +161,26 @@ impl PeerTls {
         ca: Vec<CertificateDer<'static>>,
         identity: TlsSettings,
     ) -> Result<PeerTls, ServerError> {
-        if usize::from(me) >= names.len() {
-            return Err(ServerError::Config(format!(
-                "replica {me} is past the {} names of the group",
-                names.len()
-            )));
-        }
-        let mut parsed: Vec<ServerName<'static>> = Vec::with_capacity(names.len());
-        for name in names {
-            let server_name = ServerName::try_from(*name)
-                .map_err(|_| {
-                    ServerError::Config(format!("{name:?} is not a DNS name or an IP address"))
-                })?
-                .to_owned();
-            if parsed.contains(&server_name) {
-                return Err(ServerError::Config(format!(
-                    "{name:?} names two replicas of the group"
-                )));
-            }
-            parsed.push(server_name);
-        }
-        let names: Arc<[ServerName<'static>]> = parsed.into();
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in ca {
-            roots
-                .add(cert)
-                .map_err(|e| ServerError::Tls(format!("the group's authority: {e}")))?;
-        }
-        let chain = identity.cert_chain;
-        let Some(own) = chain.first().cloned() else {
-            return Err(ServerError::Tls("no certificate".to_string()));
+        let names = group_names(me, names)?;
+        let source = Source {
+            ca,
+            ca_file: None,
+            identity,
+            crls: Vec::new(),
+            crls_file: None,
         };
-        let tls = |e: zr_transport::TransportError| ServerError::Tls(e.to_string());
-        let server = mutual_server_config(
-            chain.clone(),
-            identity.key.clone_key(),
-            roots.clone(),
-            &[ALPN],
-        )
-        .map_err(tls)?;
-        let client = mutual_client_config(roots.clone(), chain.clone(), identity.key, &[ALPN])
-            .map_err(tls)?;
-
-        // The checks the peers make of this node's certificate, made now, so
-        // that a node they would refuse does not start.
-        let would_refuse =
-            |e: rustls::Error| ServerError::Tls(format!("the certificate would be refused: {e}"));
-        let provider = server.crypto_provider().clone();
-        let roots = Arc::new(roots);
-        let (intermediates, now) = (&chain[1..], UnixTime::now());
-        WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
-            .build()
-            .map_err(|e| ServerError::Tls(e.to_string()))?
-            .verify_client_cert(&own, intermediates, now)
-            .map_err(would_refuse)?;
-        WebPkiServerVerifier::builder_with_provider(roots, provider)
-            .build()
-            .map_err(|e| ServerError::Tls(e.to_string()))?
-            .verify_server_cert(&own, intermediates, &names[usize::from(me)], &[], now)
-            .map_err(would_refuse)?;
-        if replica_of(&own, &names) != Some(me) {
-            return Err(ServerError::Tls(
-                "the certificate names another replica of the group too".to_string(),
-            ));
-        }
+        let state = build(me, &names, source)?;
         Ok(PeerTls {
             me,
             names,
-            client,
-            server,
+            now: Slot::new(state),
         })
     }
 
     /// Reads the TLS of replica `me` from PEM files: the certificates of
     /// the group's authority from `ca`, and the node's certificate chain
-    /// and private key from `cert` and `key`. See [`PeerTls::new`].
+    /// and private key from `cert` and `key`. See [`PeerTls::new`]. A
+    /// reload of the files reads them again.
     pub fn from_pem_files(
         me: u16,
         names: &[&str],
@@ -146,41 +189,211 @@ impl PeerTls {
         key: impl AsRef<Path>,
     ) -> Result<PeerTls, ServerError> {
         let ca = ca.as_ref();
-        let roots = CertificateDer::pem_file_iter(ca)
-            .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
-            .map_err(|e| ServerError::Tls(format!("{}: {e}", ca.display())))?;
-        if roots.is_empty() {
-            return Err(ServerError::Tls(format!(
-                "{}: no certificate in the file",
-                ca.display()
-            )));
-        }
-        PeerTls::new(me, names, roots, TlsSettings::from_pem_files(cert, key)?)
+        let names = group_names(me, names)?;
+        let source = Source {
+            ca: read_roots(ca)?,
+            ca_file: Some(ca.to_path_buf()),
+            identity: TlsSettings::from_pem_files(cert, key)?,
+            crls: Vec::new(),
+            crls_file: None,
+        };
+        let state = build(me, &names, source)?;
+        Ok(PeerTls {
+            me,
+            names,
+            now: Slot::new(state),
+        })
     }
 
     /// The same TLS, checking the certificate of every peer, both those it
     /// dials and those that dial it, against the revocation lists `crls` of
     /// the group's authority: a peer whose certificate is on one is refused
-    /// at the handshake.
+    /// at the handshake. These replace any lists given before; none, as at
+    /// first, looks nothing up.
+    ///
+    /// With lists, a peer whose certificate's authority has none among them
+    /// is refused too, since whether it was revoked cannot be told. Only a
+    /// peer's own certificate is looked up, not those of the authorities
+    /// that issued it, and a list is taken past the date it gives for the
+    /// next one. It fails if the lists cannot be read, or if the node's own
+    /// certificate is on one, or its authority has none among them: its
+    /// peers would refuse it.
+    ///
+    /// The result shares nothing with this one: links made with a clone of
+    /// this one do not take its lists.
     pub fn with_crls(
         self,
         crls: Vec<CertificateRevocationListDer<'static>>,
     ) -> Result<PeerTls, ServerError> {
-        let _ = crls;
-        Ok(self)
+        self.with_lists(crls, None)
+    }
+
+    /// The same as [`PeerTls::with_crls`], with the lists read from a PEM
+    /// file, which a reload of the files reads again.
+    pub fn with_crls_from_pem_file(self, crls: impl AsRef<Path>) -> Result<PeerTls, ServerError> {
+        let crls = crls.as_ref();
+        self.with_lists(read_crls(crls)?, Some(crls.to_path_buf()))
+    }
+
+    fn with_lists(
+        self,
+        crls: Vec<CertificateRevocationListDer<'static>>,
+        crls_file: Option<PathBuf>,
+    ) -> Result<PeerTls, ServerError> {
+        let mut source = self.now.current().source.clone();
+        source.crls = crls;
+        source.crls_file = crls_file;
+        let state = build(self.me, &self.names, source)?;
+        Ok(PeerTls {
+            me: self.me,
+            names: self.names,
+            now: Slot::new(state),
+        })
     }
 
     /// The number of the replica this node is.
     pub fn me(&self) -> u16 {
         self.me
     }
+
+    /// What `other` sets up connections with, to put in place of what this
+    /// one does; `None` if it is the same. It fails if `other` is for
+    /// another replica, or another group.
+    pub(crate) fn taken_from(
+        &self,
+        other: &PeerTls,
+    ) -> Result<Option<Arc<PeerState>>, ServerError> {
+        if other.me != self.me || other.names != self.names {
+            return Err(ServerError::Config(format!(
+                "the links run as replica {} of a group named {:?}, and the new settings are \
+                 for replica {} of a group named {:?}",
+                self.me, self.names, other.me, other.names
+            )));
+        }
+        let (now, new) = (self.now.current(), other.now.current());
+        Ok((!now.source.same(&new.source)).then_some(new))
+    }
+
+    /// What reading again the files this one was read from gives, built and
+    /// checked; `None` if no part was read from a file, or the files hold
+    /// what is in use.
+    pub(crate) fn read_again(&self) -> Result<Option<Arc<PeerState>>, ServerError> {
+        let now = self.now.current();
+        if !now.source.has_files() {
+            return Ok(None);
+        }
+        let again = now.source.read_again()?;
+        if now.source.same(&again) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(build(self.me, &self.names, again)?)))
+    }
+
+    /// Puts `state` in place of what this one, and every clone of it, sets
+    /// up connections with.
+    pub(crate) fn install(&self, state: Arc<PeerState>) {
+        self.now.replace(state);
+    }
+}
+
+/// The names of a group's replicas, parsed and checked.
+fn group_names(me: u16, names: &[&str]) -> Result<Arc<[ServerName<'static>]>, ServerError> {
+    if usize::from(me) >= names.len() {
+        return Err(ServerError::Config(format!(
+            "replica {me} is past the {} names of the group",
+            names.len()
+        )));
+    }
+    let mut parsed: Vec<ServerName<'static>> = Vec::with_capacity(names.len());
+    for name in names {
+        let server_name = ServerName::try_from(*name)
+            .map_err(|_| {
+                ServerError::Config(format!("{name:?} is not a DNS name or an IP address"))
+            })?
+            .to_owned();
+        if parsed.contains(&server_name) {
+            return Err(ServerError::Config(format!(
+                "{name:?} names two replicas of the group"
+            )));
+        }
+        parsed.push(server_name);
+    }
+    Ok(parsed.into())
+}
+
+/// The TLS of replica `me` of the group named `names`, built from `source`
+/// and checked as its peers will check it.
+fn build(me: u16, names: &[ServerName<'static>], source: Source) -> Result<PeerState, ServerError> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in &source.ca {
+        roots
+            .add(cert.clone())
+            .map_err(|e| ServerError::Tls(format!("the group's authority: {e}")))?;
+    }
+    let chain = &source.identity.cert_chain;
+    let Some(own) = chain.first() else {
+        return Err(ServerError::Tls("no certificate".to_string()));
+    };
+    let key = &source.identity.key;
+    let tls = |e: zr_transport::TransportError| ServerError::Tls(e.to_string());
+    let server = mutual_server_config(
+        chain.clone(),
+        key.clone_key(),
+        roots.clone(),
+        source.crls.clone(),
+        &[ALPN],
+    )
+    .map_err(tls)?;
+    let client = mutual_client_config(
+        roots.clone(),
+        source.crls.clone(),
+        chain.clone(),
+        key.clone_key(),
+        &[ALPN],
+    )
+    .map_err(tls)?;
+
+    // The checks the peers make of this node's certificate, made now, so
+    // that a node they would refuse does not start. A peer checks the lists
+    // it was given, which are the group's, so these use this node's.
+    let would_refuse =
+        |e: rustls::Error| ServerError::Tls(format!("the certificate would be refused: {e}"));
+    let provider = server.crypto_provider().clone();
+    let roots = Arc::new(roots);
+    let (intermediates, now) = (&chain[1..], UnixTime::now());
+    WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
+        .with_crls(source.crls.clone())
+        .only_check_end_entity_revocation()
+        .build()
+        .map_err(|e| ServerError::Tls(e.to_string()))?
+        .verify_client_cert(own, intermediates, now)
+        .map_err(would_refuse)?;
+    WebPkiServerVerifier::builder_with_provider(roots, provider)
+        .with_crls(source.crls.clone())
+        .only_check_end_entity_revocation()
+        .build()
+        .map_err(|e| ServerError::Tls(e.to_string()))?
+        .verify_server_cert(own, intermediates, &names[usize::from(me)], &[], now)
+        .map_err(would_refuse)?;
+    if replica_of(own, names) != Some(me) {
+        return Err(ServerError::Tls(
+            "the certificate names another replica of the group too".to_string(),
+        ));
+    }
+    Ok(PeerState {
+        client,
+        server,
+        source,
+    })
 }
 
 impl fmt::Debug for PeerTls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let now = self.now.current();
         f.debug_struct("PeerTls")
             .field("me", &self.me)
             .field("names", &self.names)
+            .field("crls", &now.source.crls.len())
             .finish_non_exhaustive()
     }
 }
@@ -330,14 +543,14 @@ impl LinkSecurity for Secured {
         tcp: TcpStream,
         give_up: &dyn Fn() -> bool,
     ) -> io::Result<Box<dyn LinkStream>> {
-        let PeerTls {
-            me, names, client, ..
-        } = &self.0;
+        let PeerTls { me, names, now } = &self.0;
         let name = names
             .get(usize::from(to))
             .cloned()
             .ok_or_else(|| refused("no such replica"))?;
-        let conn = rustls::ClientConnection::new(client.clone(), name).map_err(tls_error)?;
+        // What is in use now, read once for the connection.
+        let client = now.read().client.clone();
+        let conn = rustls::ClientConnection::new(client, name).map_err(tls_error)?;
         let mut stream = TlsStream {
             tls: rustls::Connection::Client(conn),
             tcp,
@@ -358,10 +571,10 @@ impl LinkSecurity for Secured {
         tcp: TcpStream,
         give_up: &dyn Fn() -> bool,
     ) -> io::Result<(Box<dyn LinkStream>, u16)> {
-        let PeerTls {
-            me, names, server, ..
-        } = &self.0;
-        let conn = rustls::ServerConnection::new(server.clone()).map_err(tls_error)?;
+        let PeerTls { me, names, now } = &self.0;
+        // What is in use now, read once for the connection.
+        let server = now.read().server.clone();
+        let conn = rustls::ServerConnection::new(server).map_err(tls_error)?;
         let mut stream = TlsStream {
             tls: rustls::Connection::Server(conn),
             tcp,
@@ -621,5 +834,111 @@ impl Write for TlsStream {
         self.tls.writer().flush()?;
         write_out(&mut self.tls, &mut self.tcp)?;
         self.tcp.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    use zr_transport::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    use super::*;
+
+    const NAMES: [&str; 2] = ["replica-0.group.test", "replica-1.group.test"];
+
+    /// A group's authority, a certificate for each of its two replicas, and
+    /// a revocation list of the authority that names neither.
+    fn group() -> (
+        Vec<CertificateDer<'static>>,
+        [TlsSettings; 2],
+        CertificateRevocationListDer<'static>,
+    ) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca = params.self_signed(&key).unwrap();
+        let identity = |replica: usize| {
+            let own = rcgen::KeyPair::generate().unwrap();
+            let params = rcgen::CertificateParams::new(vec![NAMES[replica].to_string()]).unwrap();
+            let cert = params.signed_by(&own, &ca, &key).unwrap();
+            let own = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(own.serialize_der()));
+            TlsSettings::new(vec![cert.der().clone()], own)
+        };
+        let crl = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2020, 1, 1),
+            next_update: rcgen::date_time_ymd(2090, 1, 1),
+            crl_number: rcgen::SerialNumber::from_slice(&[1]),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from_slice(&[1]),
+                revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+                reason_code: None,
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&ca, &key)
+        .unwrap();
+        (
+            vec![ca.der().clone()],
+            [identity(0), identity(1)],
+            crl.der().clone(),
+        )
+    }
+
+    fn reads(tls: &PeerTls) -> u64 {
+        tls.now.reads.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn the_links_read_their_tls_once_for_each_connection_and_never_for_what_it_carries() {
+        const MESSAGES: u64 = 2_000;
+        let (ca, [zero, one], crl) = group();
+        let tls0 = PeerTls::new(0, &NAMES, ca.clone(), zero)
+            .unwrap()
+            .with_crls(vec![crl.clone()])
+            .unwrap();
+        let tls1 = PeerTls::new(1, &NAMES, ca, one)
+            .unwrap()
+            .with_crls(vec![crl])
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let taker = Secured(tls1.clone());
+        let echo = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let (mut stream, peer) = taker.accept(tcp, &|| false).unwrap();
+            assert_eq!(peer, 0);
+            let mut buf = [0u8; 8];
+            for _ in 0..MESSAGES {
+                stream.read_exact(&mut buf).unwrap();
+                stream.write_all(&buf).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut stream = Secured(tls0.clone()).dial(1, tcp, &|| false).unwrap();
+        // One read for the dial, by a clone: they share what they read.
+        assert_eq!(reads(&tls0), 1);
+        let mut buf = [0u8; 8];
+        for i in 0..MESSAGES {
+            stream.write_all(&i.to_le_bytes()).unwrap();
+            stream.flush().unwrap();
+            stream.read_exact(&mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf), i);
+        }
+        echo.join().unwrap();
+        // And none for the messages, on either end.
+        assert_eq!((reads(&tls0), reads(&tls1)), (1, 1));
     }
 }

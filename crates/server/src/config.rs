@@ -13,8 +13,8 @@ use zr_mqtt::MqttConfig;
 use zr_runtime::{CoreSet, Profile, RuntimeConfig};
 use zr_smtp::SmtpConfig;
 use zr_transport::pki_types::pem::PemObject;
-use zr_transport::pki_types::{CertificateDer, PrivateKeyDer};
-use zr_transport::{CertTable, LinkLimits, QuicConfig};
+use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
+use zr_transport::{CertTable, ClientAuth, ClientCerts, LinkLimits, QuicConfig};
 use zr_web::{PlainConfig, WebLimits};
 use zr_wire::WireConfig;
 
@@ -68,7 +68,9 @@ pub struct Listener {
 }
 
 /// The certificates the server presents: a chain and its private key, and
-/// for each name in a table of names, another (SNI).
+/// for each name in a table of names, another (SNI); and, for the
+/// listeners that ask their clients for a certificate, the authorities
+/// those are checked against.
 ///
 /// Settings read from files remember the files, so that
 /// [`Server::reload_tls_files`](crate::Server::reload_tls_files) can read
@@ -83,6 +85,25 @@ pub struct TlsSettings {
     files: Option<(PathBuf, PathBuf)>,
     /// The table of names, in the order given.
     names: Vec<Named>,
+    /// What client certificates are checked against.
+    clients: Clients,
+}
+
+/// The authorities that issue the certificates of clients, and their
+/// revocation lists, each with the file it was read from, if it was.
+#[derive(Clone, Default)]
+struct Clients {
+    roots: Vec<CertificateDer<'static>>,
+    roots_file: Option<PathBuf>,
+    crls: Vec<CertificateRevocationListDer<'static>>,
+    crls_file: Option<PathBuf>,
+}
+
+impl Clients {
+    /// Whether they hold the same roots and lists, wherever they came from.
+    fn same(&self, other: &Clients) -> bool {
+        self.roots == other.roots && self.crls == other.crls
+    }
 }
 
 /// The certificate for one name of [`TlsSettings`].
@@ -116,6 +137,7 @@ impl TlsSettings {
             key,
             files: None,
             names: Vec::new(),
+            clients: Clients::default(),
         }
     }
 
@@ -172,6 +194,56 @@ impl TlsSettings {
         Ok(tls)
     }
 
+    /// Checks the certificates of clients, on the listeners that ask for one
+    /// ([`ServerConfig::client_auth`]), against the authorities `roots`:
+    /// a client's certificate must chain to one of them. These replace any
+    /// roots given before.
+    pub fn with_client_roots(mut self, roots: Vec<CertificateDer<'static>>) -> TlsSettings {
+        self.clients.roots = roots;
+        self.clients.roots_file = None;
+        self
+    }
+
+    /// The same as [`TlsSettings::with_client_roots`], with the roots read
+    /// from a PEM file, which a reload reads again.
+    pub fn with_client_roots_from_pem_file(
+        mut self,
+        roots: impl AsRef<Path>,
+    ) -> Result<TlsSettings, ServerError> {
+        let roots = roots.as_ref();
+        self.clients.roots = read_roots(roots)?;
+        self.clients.roots_file = Some(roots.to_path_buf());
+        Ok(self)
+    }
+
+    /// Looks up the certificate of each client that presents one on the
+    /// revocation lists `crls` of the client roots' authorities, and
+    /// refuses it at the handshake if it is on one. With lists, a client
+    /// whose authority has none among them is refused too, since whether
+    /// its certificate was revoked cannot be told; only the client's own
+    /// certificate is looked up, and a list is taken past the date it gives
+    /// for the next one. These replace any lists given before.
+    pub fn with_client_crls(
+        mut self,
+        crls: Vec<CertificateRevocationListDer<'static>>,
+    ) -> TlsSettings {
+        self.clients.crls = crls;
+        self.clients.crls_file = None;
+        self
+    }
+
+    /// The same as [`TlsSettings::with_client_crls`], with the lists read
+    /// from a PEM file, which a reload reads again.
+    pub fn with_client_crls_from_pem_file(
+        mut self,
+        crls: impl AsRef<Path>,
+    ) -> Result<TlsSettings, ServerError> {
+        let crls = crls.as_ref();
+        self.clients.crls = read_crls(crls)?;
+        self.clients.crls_file = Some(crls.to_path_buf());
+        Ok(self)
+    }
+
     /// A self-signed certificate for the given names, made now. For tests and
     /// local development only: clients must be told to accept it.
     pub fn self_signed(names: &[&str]) -> Result<TlsSettings, ServerError> {
@@ -186,7 +258,10 @@ impl TlsSettings {
 
     /// Whether any part of the settings was read from a file.
     pub(crate) fn has_files(&self) -> bool {
-        self.files.is_some() || self.names.iter().any(|named| named.files.is_some())
+        self.files.is_some()
+            || self.names.iter().any(|named| named.files.is_some())
+            || self.clients.roots_file.is_some()
+            || self.clients.crls_file.is_some()
     }
 
     /// The same settings with every part that was read from files read
@@ -201,7 +276,33 @@ impl TlsSettings {
                 (named.cert_chain, named.key) = read_pair(cert, key)?;
             }
         }
+        if let Some(roots) = &self.clients.roots_file {
+            again.clients.roots = read_roots(roots)?;
+        }
+        if let Some(crls) = &self.clients.crls_file {
+            again.clients.crls = read_crls(crls)?;
+        }
         Ok(again)
+    }
+
+    /// Whether `other` checks client certificates against the same roots
+    /// and lists, wherever they came from.
+    pub(crate) fn same_client_roots(&self, other: &TlsSettings) -> bool {
+        self.clients.same(&other.clients)
+    }
+
+    /// What client certificates are checked against, built and checked.
+    pub(crate) fn client_certs(&self) -> Result<ClientCerts, ServerError> {
+        if self.clients.roots.is_empty() {
+            return Err(ServerError::Config(
+                "client_auth names listeners that ask for a client certificate, \
+                 and the TLS settings have no roots to check one against: \
+                 give them with_client_roots()"
+                    .into(),
+            ));
+        }
+        ClientCerts::new(self.clients.roots.clone(), self.clients.crls.clone())
+            .map_err(|e| ServerError::Tls(format!("the client roots: {e}")))
     }
 
     /// Whether `other` holds the same certificates and keys for the same
@@ -258,6 +359,36 @@ fn read_pair(
     Ok((cert_chain, key))
 }
 
+/// Reads the certificates of authorities from a PEM file.
+pub(crate) fn read_roots(path: &Path) -> Result<Vec<CertificateDer<'static>>, ServerError> {
+    let roots = CertificateDer::pem_file_iter(path)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| ServerError::Tls(format!("{}: {e}", path.display())))?;
+    if roots.is_empty() {
+        return Err(ServerError::Tls(format!(
+            "{}: no certificate in the file",
+            path.display()
+        )));
+    }
+    Ok(roots)
+}
+
+/// Reads certificate revocation lists from a PEM file.
+pub(crate) fn read_crls(
+    path: &Path,
+) -> Result<Vec<CertificateRevocationListDer<'static>>, ServerError> {
+    let crls = CertificateRevocationListDer::pem_file_iter(path)
+        .and_then(|crls| crls.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| ServerError::Tls(format!("{}: {e}", path.display())))?;
+    if crls.is_empty() {
+        return Err(ServerError::Tls(format!(
+            "{}: no revocation list in the file",
+            path.display()
+        )));
+    }
+    Ok(crls)
+}
+
 impl Clone for TlsSettings {
     fn clone(&self) -> TlsSettings {
         TlsSettings {
@@ -265,6 +396,7 @@ impl Clone for TlsSettings {
             key: self.key.clone_key(),
             files: self.files.clone(),
             names: self.names.clone(),
+            clients: self.clients.clone(),
         }
     }
 }
@@ -275,6 +407,8 @@ impl fmt::Debug for TlsSettings {
         f.debug_struct("TlsSettings")
             .field("certificates", &self.cert_chain.len())
             .field("names", &names)
+            .field("client_roots", &self.clients.roots.len())
+            .field("client_crls", &self.clients.crls.len())
             .field("from_files", &self.has_files())
             .finish_non_exhaustive()
     }
@@ -568,6 +702,24 @@ pub struct ServerConfig {
     ///
     /// [`Server::reload_tls_files`]: crate::Server::reload_tls_files
     pub admin_listeners: Vec<usize>,
+    /// The listeners, by their place in [`ServerConfig::listeners`], that
+    /// ask each client for a certificate, each with whether a client that
+    /// sends none is served. Only HTTPS, HTTP/3, SMTPS and SMTP, for
+    /// STARTTLS, can, and [`ServerConfig::tls`] must have the roots to
+    /// check the certificates against
+    /// ([`TlsSettings::with_client_roots`]). A listener may be named once.
+    ///
+    /// None does by default. A certificate that is sent is checked against
+    /// the roots and the revocation lists whatever the setting says, and
+    /// one that fails the check fails the handshake. The name of a
+    /// certificate that passes, its first email address, DNS name or URI
+    /// among its subject alternative names, or else its subject's common
+    /// name, is handed to the gateway with the connection, in its
+    /// `ConnState`. These listeners resume no session and take no early
+    /// data, so that every connection's certificate is checked in full. See
+    /// also
+    /// [`ServerBuilder::listen_with_client_auth`](crate::ServerBuilder::listen_with_client_auth).
+    pub client_auth: Vec<(usize, ClientAuth)>,
 }
 
 impl ServerConfig {
@@ -818,6 +970,7 @@ impl Default for ServerConfig {
             h3_max_resets: 1000,
             h3_reset_window: 30_000_000_000,
             admin_listeners: Vec::new(),
+            client_auth: Vec::new(),
         }
     }
 }
