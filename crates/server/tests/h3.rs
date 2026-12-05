@@ -1060,6 +1060,78 @@ fn an_http3_body_larger_than_the_connections_share_is_answered_413_with_no_retry
     runtime.shutdown();
 }
 
+/// A server with a blob store on HTTP/3 whose connections each get a share
+/// of `share` bytes of a budget of 1 MiB.
+fn shared_upload_server(share: usize) -> (Runtime<Ledger>, Server, SocketAddr) {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .configure(|c| {
+            c.memory_budget = 1 << 20;
+            c.connection_share = Some(share);
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http3).unwrap();
+    (runtime, server, addr)
+}
+
+#[test]
+fn an_http3_declared_length_larger_than_the_share_is_answered_413_before_the_body_is_read() {
+    const SHARE: usize = 40_000;
+    let (runtime, server, addr) = shared_upload_server(SHARE);
+    let mut h3 = H3::connect(addr);
+    let length = (SHARE + 1).to_string();
+    let fields: [(&[u8], &[u8]); 5] = [
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", b"/blobs"),
+        (b"content-length", length.as_bytes()),
+    ];
+    let upload = h3.open_with(&fields, b"", false);
+    let refused = h3.response(upload);
+    assert_eq!(refused.status, 413, "{refused:?}");
+    assert_eq!(refused.header("retry-after"), None, "{refused:?}");
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn an_http3_body_that_fits_the_share_but_finds_no_room_while_it_arrives_is_answered_503_with_a_retry()
+ {
+    const SHARE: usize = 40_000;
+    let (runtime, server, addr) = shared_upload_server(SHARE);
+    let mut h3 = H3::connect(addr);
+    let held = h3.start("/blobs", &[b'x'; 30_000]);
+    h3.until("a part held", |_| server.memory_held() == 30_000);
+
+    // A part of another, which fits a share but not what is left of it.
+    let refused = h3.start("/blobs", &[b'x'; 15_000]);
+    let refused = h3.response(refused);
+    assert_eq!(refused.status, 503, "{refused:?}");
+    assert_eq!(refused.header("retry-after"), Some("1"), "{refused:?}");
+    assert_eq!(
+        refused.header("zr-retry-after-ms"),
+        Some("1000"),
+        "{refused:?}"
+    );
+
+    h3.end(held);
+    let stored = h3.response(held);
+    assert_eq!(stored.status, 201, "{stored:?}");
+    h3.until("the budget to come back", |_| server.memory_held() == 0);
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// An authentication check that lets every message through and names
 /// nobody, without saying that it means to let anonymous messages in.
 struct Unnamed;

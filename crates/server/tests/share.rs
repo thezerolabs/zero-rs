@@ -1,17 +1,21 @@
 //! What a connection's share of the memory budget says to a request whose
 //! body it cannot hold, through a running server over HTTP/1.1 and HTTP/2.
 //! A body larger than a whole share could never be held: it is refused as
-//! too large, 413, with nothing that says to try again. A body that fits a
+//! too large, 413, with nothing that says to try again, and as soon as its
+//! declared length says so, before any of it is read. A body that fits a
 //! share but not the room left now is refused for now, 503, with a
-//! `retry-after`. The same over HTTP/3 is in `h3.rs`, beside its QUIC
+//! `retry-after`, whether the carrier finds that while it arrives or the
+//! handler once it is whole. The same over HTTP/3 is in `h3.rs`, beside its QUIC
 //! client.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zero_rs_server::{Protocol, Server};
 use zr_h2::hpack::{Decoder, Encoder};
+use zr_jmap::{JmapBinding, JmapConfig};
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
 
@@ -182,6 +186,89 @@ fn over_http1_a_body_past_the_share_while_it_arrives_is_answered_413_and_the_con
 }
 
 #[test]
+fn over_http1_a_declared_length_larger_than_the_share_is_answered_413_before_the_body_is_read() {
+    let runtime = runtime();
+    let (server, addr) = server(&runtime, 1 << 20, H1_SHARE);
+
+    // The head alone says the body could never be held: the answer comes
+    // without a byte of it, and the connection ends with it.
+    let upload = h1_upload(addr, H1_SHARE + 1, 0);
+    let mut reader = BufReader::new(&upload);
+    let refused = h1_response(&mut reader);
+    assert_eq!(refused.status, 413, "{refused:?}");
+    no_retry(&refused);
+    assert_eq!(refused.header("connection"), Some("close"), "{refused:?}");
+    let mut rest = Vec::new();
+    match reader.read_to_end(&mut rest) {
+        Ok(_) => assert!(rest.is_empty(), "{rest:?}"),
+        Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionReset, "{e}"),
+    }
+
+    drop(reader);
+    drop(upload);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http1_a_body_that_fits_the_share_but_finds_no_room_while_it_arrives_is_answered_503_with_a_retry()
+ {
+    // Two shares do not fit the budget at once.
+    const BUDGET: usize = 150_000;
+    let runtime = runtime();
+    let (server, addr) = server(&runtime, BUDGET, H1_SHARE);
+
+    let first = h1_upload(addr, 90_000, 80_000);
+    wait_for("the first part held", || server.memory_held() == 80_000);
+    // The second's part fits its share, but not what is left of the budget:
+    // the carrier refuses it while it arrives, for now.
+    let second = h1_upload(addr, 90_000, 80_000);
+    let mut reader = BufReader::new(&second);
+    let refused = h1_response(&mut reader);
+    assert_eq!(refused.status, 503, "{refused:?}");
+    retry(&refused);
+    assert_eq!(refused.header("connection"), Some("close"), "{refused:?}");
+    assert!(server.memory_refused().full >= 1);
+
+    drop(reader);
+    drop((first, second));
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_jmap_request_larger_than_the_share_is_answered_413_before_its_body_is_read() {
+    let runtime = runtime();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
+        .binding(Arc::new(JmapBinding::new(JmapConfig::default())))
+        .configure(|c| {
+            c.memory_budget = 1 << 20;
+            c.connection_share = Some(H1_SHARE);
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+
+    // Well within maxSizeRequest, and more than the connection may hold.
+    let mut stream = connect(addr);
+    let head = format!(
+        "POST /jmap/api HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n",
+        H1_SHARE + 1
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    let refused = h1_response(&mut BufReader::new(&stream));
+    assert_eq!(refused.status, 413, "{refused:?}");
+    no_retry(&refused);
+
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
 fn over_http1_a_body_that_fits_the_share_but_not_the_room_left_now_is_answered_503_with_a_retry() {
     // Two shares do not fit the budget at once.
     const BUDGET: usize = 150_000;
@@ -239,12 +326,22 @@ impl H2 {
 
     /// Opens `stream` with the head of an upload.
     fn upload(&mut self, stream: u32) {
-        let fields: Vec<(&[u8], &[u8])> = vec![
+        self.upload_of(stream, None);
+    }
+
+    /// Opens `stream` with the head of an upload, which declares its length
+    /// if `length` says so.
+    fn upload_of(&mut self, stream: u32, length: Option<usize>) {
+        let length = length.map(|n| n.to_string());
+        let mut fields: Vec<(&[u8], &[u8])> = vec![
             (b":method", b"POST"),
             (b":scheme", b"http"),
             (b":path", b"/blobs"),
             (b":authority", b"test"),
         ];
+        if let Some(length) = &length {
+            fields.push((b"content-length", length.as_bytes()));
+        }
         let mut block = Vec::new();
         self.encoder.encode(fields, &mut block);
         frame(&mut self.io, HEADERS, END_HEADERS, stream, &block);
@@ -398,6 +495,53 @@ fn over_http2_a_body_of_a_whole_share_is_stored() {
 
     h2.upload(1);
     h2.body(1, H2_SHARE, true);
+    let stored = h2.response(1);
+    assert_eq!(stored.status, 201, "{stored:?}");
+
+    drop(h2);
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http2_a_declared_length_larger_than_the_share_is_answered_413_before_the_body_is_read() {
+    let runtime = runtime();
+    let (server, addr) = server(&runtime, 1 << 20, H2_SHARE);
+    let mut h2 = H2::new(addr);
+
+    h2.upload_of(1, Some(H2_SHARE + 1));
+    let refused = h2.response(1);
+    assert_eq!(refused.status, 413, "{refused:?}");
+    no_retry(&refused);
+
+    drop(h2);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http2_a_body_that_fits_the_share_but_finds_no_room_while_it_arrives_is_answered_503_with_a_retry()
+ {
+    let runtime = runtime();
+    let (server, addr) = server(&runtime, 1 << 20, H2_SHARE);
+    let mut h2 = H2::new(addr);
+
+    // Most of the share is held by a part of one upload.
+    h2.upload(1);
+    h2.body(1, 30_000, false);
+    wait_for("a part held", || server.memory_held() == 30_000);
+
+    // A part of another, which fits a share but not what is left of it:
+    // the carrier refuses it while it arrives, for now.
+    h2.upload(3);
+    h2.body(3, 15_000, false);
+    let refused = h2.response(3);
+    assert_eq!(refused.status, 503, "{refused:?}");
+    retry(&refused);
+
+    // The first, which kept within the share, is stored.
+    h2.data(1, b"", true);
     let stored = h2.response(1);
     assert_eq!(stored.status, 201, "{stored:?}");
 
