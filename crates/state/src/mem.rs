@@ -227,19 +227,29 @@ impl MemStore {
 
     /// Places the newest version where readers find it, unless one holds
     /// the slot; the standby never waits for it.
+    ///
+    /// The version it takes the place of goes after the lock is let go, so
+    /// that a reader taking the newest never waits on the drop of the nodes
+    /// written since. Readers are woken only when one waits for a position
+    /// that version did not hold: a reader says what it waits for under the
+    /// lock before it waits, so the lock taken here orders that before the
+    /// look at it, and no wake is lost.
     fn place(&mut self) {
         match self.slot.newest.try_lock() {
             Ok(mut newest) => {
                 #[cfg(test)]
                 tally::LOCKED.set(true);
-                *newest = self.newest.clone();
+                let before = std::mem::replace(&mut *newest, self.newest.clone());
                 #[cfg(test)]
                 tally::LOCKED.set(false);
                 drop(newest);
                 self.pending = false;
-                #[cfg(test)]
-                self.slot.wakes.fetch_add(1, Ordering::Relaxed);
-                self.slot.published.notify_all();
+                if self.slot.wanted.load(Ordering::Acquire) > before.at.0 {
+                    #[cfg(test)]
+                    self.slot.wakes.fetch_add(1, Ordering::Relaxed);
+                    self.slot.published.notify_all();
+                }
+                drop(before);
             }
             Err(_) => self.pending = true,
         }

@@ -5,12 +5,27 @@
 //! the nodes on its path that a snapshot still shares, and only those, so
 //! writes between two snapshots copy each node at most once.
 //!
+//! A node is one allocation holding what a search reads in it: a prefix all
+//! its keys have, each key's next eight bytes after it as a number (its
+//! head), and an inner node's children. A search compares heads in the node
+//! and reads a key's own bytes only where two heads are equal, and once at
+//! the leaf for the key it finds; so a walk from the root waits on about one
+//! line of memory a level, where a binary search over keys held apart from
+//! the node waits on one a step.
+//!
 //! A leaf holds its keys and its short values in one buffer of bytes, so
-//! copying a leaf is copying two blocks of bytes, and no reference count is
-//! touched for them. A value longer than [`SHORT`] bytes is a shared buffer
-//! of its own, so copying a leaf never copies a long value. Inner nodes
-//! hold their separators as [`SmallBytes`].
+//! copying a leaf is copying the node and that buffer, and no reference
+//! count is touched for them. A value longer than [`SHORT`] bytes is a
+//! shared buffer of its own, so copying a leaf never copies a long value.
+//! An inner node holds its separators in one buffer the same way.
+//!
+//! Copying an inner node raises a reference count in each child, and
+//! freeing one lowers them: a locked operation each, on a line of memory of
+//! each child. The counts are read first, all together, so that the locked
+//! operations find their lines in the cache instead of waiting on memory one
+//! after another.
 
+use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
@@ -35,15 +50,124 @@ const LONG: u32 = 1 << 31;
 /// to be written.
 const ROOM: usize = 2 * SHORT;
 
+/// The bytes of a node's prefix held in the node; a longer prefix is
+/// compared past them against the node's first key.
+const PREFIX: usize = 22;
+
+/// A prefix every key of a node has.
+#[derive(Clone, Copy, Default)]
+struct Prefix {
+    /// Its length.
+    len: u16,
+    /// Its first bytes, up to [`PREFIX`].
+    bytes: [u8; PREFIX],
+}
+
+impl Prefix {
+    /// The prefix `a` and `b` have in common, which every key between them
+    /// has.
+    fn of(a: &[u8], b: &[u8]) -> Prefix {
+        let len = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let mut bytes = [0; PREFIX];
+        let held = len.min(PREFIX);
+        bytes[..held].copy_from_slice(&a[..held]);
+        Prefix {
+            len: u16::try_from(len).expect("a key is shorter than 64 KiB"),
+            bytes,
+        }
+    }
+
+    /// The eight bytes of `key` after the prefix, which `key` has, as a
+    /// number that orders as the keys do. A key that ends sooner is padded
+    /// with zeros, so two keys may have one head and differ.
+    fn head(&self, key: &[u8]) -> u64 {
+        let rest = &key[self.len as usize..];
+        let n = rest.len().min(8);
+        let mut eight = [0; 8];
+        eight[..n].copy_from_slice(&rest[..n]);
+        u64::from_be_bytes(eight)
+    }
+}
+
+/// The keys of a node, in order, with a prefix they all have and their
+/// heads.
+trait Sorted {
+    fn prefix(&self) -> &Prefix;
+
+    /// The heads of its keys, one a key.
+    fn heads(&self) -> &[u64];
+
+    /// Key `i`'s bytes.
+    fn key(&self, i: usize) -> &[u8];
+
+    /// Where `key` stands against the keys: `Equal` if it has their prefix.
+    /// A prefix longer than the node holds is compared past what it holds
+    /// against the first key.
+    fn place(&self, key: &[u8]) -> Ordering {
+        let prefix = self.prefix();
+        let len = prefix.len as usize;
+        let held = len.min(PREFIX);
+        let n = key.len().min(held);
+        match key[..n].cmp(&prefix.bytes[..n]) {
+            Ordering::Equal if n < held => return Ordering::Less,
+            Ordering::Equal if len == held => return Ordering::Equal,
+            Ordering::Equal => {}
+            other => return other,
+        }
+        // `key` holds at least `PREFIX` bytes, all of the prefix's first.
+        let m = key.len().min(len);
+        #[cfg(test)]
+        tally::probe();
+        match key[PREFIX..m].cmp(&self.key(0)[PREFIX..m]) {
+            Ordering::Equal if m < len => Ordering::Less,
+            other => other,
+        }
+    }
+
+    /// Where `key` is among the keys, or where it would go.
+    fn find(&self, key: &[u8]) -> Result<usize, usize> {
+        let heads = self.heads();
+        match self.place(key) {
+            Ordering::Less => return Err(0),
+            Ordering::Greater => return Err(heads.len()),
+            Ordering::Equal => {}
+        }
+        let h = self.prefix().head(key);
+        // The heads are in order: the number below `h` is where it would
+        // go, and only keys of an equal head are read.
+        let mut i = heads.iter().filter(|&&x| x < h).count();
+        while i < heads.len() && heads[i] == h {
+            #[cfg(test)]
+            tally::probe();
+            match self.key(i).cmp(key) {
+                Ordering::Less => i += 1,
+                Ordering::Equal => return Ok(i),
+                Ordering::Greater => break,
+            }
+        }
+        Err(i)
+    }
+
+    /// How many keys are below `key`, or at most `key` with `or_equal`.
+    fn rank(&self, key: &[u8], or_equal: bool) -> usize {
+        match self.find(key) {
+            Ok(i) if or_equal => i + 1,
+            Ok(i) | Err(i) => i,
+        }
+    }
+}
+
 /// The entries of a leaf, in the order of their keys.
-#[derive(Default)]
 struct Leaf {
+    len: usize,
+    prefix: Prefix,
+    heads: [u64; MAX + 1],
+    /// For each entry: where its key ends in `bytes`, and where the entry
+    /// ends, marked [`LONG`] if its value is long.
+    ends: [[u32; 2]; MAX + 1],
     /// Each entry's key, then its value or the index of its long value,
     /// from where the entry before it ends.
     bytes: Vec<u8>,
-    /// For each entry: where its key ends in `bytes`, and where the entry
-    /// ends, marked [`LONG`] if its value is long.
-    ends: Vec<[u32; 2]>,
     /// The long values, in no order.
     long: Vec<Arc<[u8]>>,
 }
@@ -85,11 +209,12 @@ impl Clone for Leaf {
     fn clone(&self) -> Leaf {
         let mut bytes = Vec::with_capacity(self.bytes.len() + ROOM);
         bytes.extend_from_slice(&self.bytes);
-        let mut ends = Vec::with_capacity(self.ends.len() + 1);
-        ends.extend_from_slice(&self.ends);
         Leaf {
+            len: self.len,
+            prefix: self.prefix,
+            heads: self.heads,
+            ends: self.ends,
             bytes,
-            ends,
             long: self.long.clone(),
         }
     }
@@ -110,9 +235,35 @@ fn offset(n: usize) -> u32 {
         .expect("a leaf holds less than 2 GiB")
 }
 
+impl Sorted for Leaf {
+    fn prefix(&self) -> &Prefix {
+        &self.prefix
+    }
+
+    fn heads(&self) -> &[u64] {
+        &self.heads[..self.len]
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        &self.bytes[self.start(i)..self.ends[i][0] as usize]
+    }
+}
+
 impl Leaf {
+    /// An empty leaf whose bytes have room for `room`.
+    fn with_room(room: usize) -> Leaf {
+        Leaf {
+            len: 0,
+            prefix: Prefix::default(),
+            heads: [0; MAX + 1],
+            ends: [[0; 2]; MAX + 1],
+            bytes: Vec::with_capacity(room),
+            long: Vec::new(),
+        }
+    }
+
     fn len(&self) -> usize {
-        self.ends.len()
+        self.len
     }
 
     /// Where entry `i` starts in `bytes`; at `len`, where the last ends.
@@ -121,10 +272,6 @@ impl Leaf {
             0 => 0,
             _ => (self.ends[i - 1][1] & !LONG) as usize,
         }
-    }
-
-    fn key(&self, i: usize) -> &[u8] {
-        &self.bytes[self.start(i)..self.ends[i][0] as usize]
     }
 
     /// What entry `i` holds after its key, and whether that is the index of
@@ -155,34 +302,17 @@ impl Leaf {
         range.map(|i| self.key(i).len() + self.val(i).len()).sum()
     }
 
-    /// The first entry whose key `before` is false of, `before` being true
-    /// of the keys up to some entry and false of the rest.
-    fn partition_point(&self, before: impl Fn(&[u8]) -> bool) -> usize {
-        let (mut lo, mut hi) = (0, self.len());
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            #[cfg(test)]
-            tally::probe();
-            if before(self.key(mid)) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+    /// The prefix of its first and last keys, and every head again.
+    fn reprefix(&mut self) {
+        self.prefix = match self.len {
+            0 => Prefix::default(),
+            n => Prefix::of(self.key(0), self.key(n - 1)),
+        };
+        let mut heads = [0; MAX + 1];
+        for (i, head) in heads.iter_mut().enumerate().take(self.len) {
+            *head = self.prefix.head(self.key(i));
         }
-        lo
-    }
-
-    fn search(&self, key: &[u8]) -> Result<usize, usize> {
-        let i = self.partition_point(|k| k < key);
-        #[cfg(test)]
-        if i < self.len() {
-            tally::probe();
-        }
-        if i < self.len() && self.key(i) == key {
-            Ok(i)
-        } else {
-            Err(i)
-        }
+        self.heads = heads;
     }
 
     /// Takes `value` in: what its entry holds for it, the value itself if
@@ -201,7 +331,7 @@ impl Leaf {
     /// Moves the ends of the entries from `i` on by `by` bytes, forward or
     /// back.
     fn shift(&mut self, i: usize, by: u32, forward: bool) {
-        for end in &mut self.ends[i..] {
+        for end in &mut self.ends[i..self.len] {
             if forward {
                 end[0] += by;
                 end[1] += by;
@@ -212,8 +342,13 @@ impl Leaf {
         }
     }
 
-    /// Puts an entry at `i`, before the one there now.
+    /// Puts an entry at `i`, before the one there now. A leaf may hold one
+    /// entry more than [`MAX`] until it is split.
     fn insert(&mut self, i: usize, key: &[u8], value: Value<'_>) {
+        if self.len == 0 {
+            self.prefix = Prefix::default();
+        }
+        let fits = self.place(key) == Ordering::Equal;
         let held = self.hold(value);
         let piece = held.bytes();
         let at = self.start(i);
@@ -224,15 +359,23 @@ impl Leaf {
         self.bytes.copy_within(at..old, at + add);
         self.bytes[at..at + key.len()].copy_from_slice(key);
         self.bytes[at + key.len()..at + add].copy_from_slice(piece);
+        let n = self.len;
+        self.ends.copy_within(i..n, i + 1);
+        self.heads.copy_within(i..n, i + 1);
+        self.len = n + 1;
         // The marks stay clear of the sums: every place is below 2 GiB.
-        self.shift(i, offset(add), true);
-        let ends = [offset(at + key.len()), offset(at + add) | held.mark()];
-        self.ends.insert(i, ends);
+        self.shift(i + 1, offset(add), true);
+        self.ends[i] = [offset(at + key.len()), offset(at + add) | held.mark()];
+        if fits {
+            self.heads[i] = self.prefix.head(key);
+        } else {
+            self.reprefix();
+        }
     }
 
     /// Puts an entry after the last.
     fn push(&mut self, key: &[u8], value: Value<'_>) {
-        self.insert(self.len(), key, value);
+        self.insert(self.len, key, value);
     }
 
     /// Puts `value` in place of entry `i`'s. Returns the length of the
@@ -280,8 +423,14 @@ impl Leaf {
             self.drop_long(gone);
         }
         self.bytes.drain(from..to);
-        self.ends.remove(i);
+        let n = self.len;
+        self.ends.copy_within(i + 1..n, i);
+        self.heads.copy_within(i + 1..n, i);
+        self.len = n - 1;
         self.shift(i, offset(to - from), false);
+        if self.len == 0 {
+            self.prefix = Prefix::default();
+        }
     }
 
     /// Lets long value `gone` go: the last long value takes its index.
@@ -291,7 +440,7 @@ impl Leaf {
         if gone == last {
             return;
         }
-        for j in 0..self.len() {
+        for j in 0..self.len {
             let [key_end, end] = self.ends[j];
             if end & LONG == 0 {
                 continue;
@@ -314,59 +463,274 @@ impl Leaf {
 
     /// The entries in `range`, in a leaf of their own.
     fn copy_of(&self, range: Range<usize>) -> Leaf {
-        let mut leaf = Leaf {
-            bytes: Vec::with_capacity(self.start(range.end) - self.start(range.start) + ROOM),
-            ends: Vec::with_capacity(range.len() + 1),
-            long: Vec::new(),
-        };
+        let room = self.start(range.end) - self.start(range.start) + ROOM;
+        let mut leaf = Leaf::with_room(room);
         for i in range {
             leaf.push(self.key(i), self.value(i));
         }
+        leaf.reprefix();
         leaf
     }
 
     /// Splits the leaf at entry `at`: it keeps the entries before, and
     /// returns the rest.
     fn split_off(&mut self, at: usize) -> Leaf {
-        let right = self.copy_of(at..self.len());
+        let right = self.copy_of(at..self.len);
         *self = self.copy_of(0..at);
         right
     }
 
     /// Takes every entry of `right`, whose keys all follow its own.
     fn extend(&mut self, right: &Leaf) {
-        for i in 0..right.len() {
+        for i in 0..right.len {
             self.push(right.key(i), right.value(i));
         }
+        self.reprefix();
+    }
+}
+
+/// An inner node: its children, and the separators between them.
+struct Inner {
+    /// Its children. An inner node may hold one more than [`MAX`] until it
+    /// is split.
+    len: usize,
+    prefix: Prefix,
+    /// The separators' heads, `len - 1` of them.
+    heads: [u64; MAX],
+    /// Where each separator ends in `seps`.
+    ends: [u32; MAX],
+    /// `kids[..len]`, each `Some`. Separator `i` is at most every key of
+    /// `kids[i + 1]` and above every key of `kids[i]`.
+    kids: [Option<Arc<Node>>; MAX + 1],
+    /// The separators' bytes, one after another.
+    seps: Vec<u8>,
+}
+
+/// Reads each child's count, all of them before any is changed: the lines
+/// come in together, and the locked operations that follow find them in the
+/// cache instead of waiting on memory one after another.
+fn touch(kids: &[Option<Arc<Node>>]) {
+    let mut sum = 0;
+    for kid in kids.iter().flatten() {
+        sum += Arc::strong_count(kid);
+    }
+    std::hint::black_box(sum);
+    #[cfg(test)]
+    tally::touched(kids.len());
+}
+
+impl Clone for Inner {
+    fn clone(&self) -> Inner {
+        touch(&self.kids[..self.len]);
+        let mut seps = Vec::with_capacity(self.seps.len() + ROOM);
+        seps.extend_from_slice(&self.seps);
+        Inner {
+            len: self.len,
+            prefix: self.prefix,
+            heads: self.heads,
+            ends: self.ends,
+            kids: self.kids.clone(),
+            seps,
+        }
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        touch(&self.kids[..self.len]);
+    }
+}
+
+impl Sorted for Inner {
+    fn prefix(&self) -> &Prefix {
+        &self.prefix
+    }
+
+    fn heads(&self) -> &[u64] {
+        &self.heads[..self.len.saturating_sub(1)]
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        &self.seps[self.sep_start(i)..self.ends[i] as usize]
+    }
+}
+
+impl Inner {
+    /// A node over `left` and `right`, separated by `sep`.
+    fn pair(left: Arc<Node>, sep: &[u8], right: Arc<Node>) -> Inner {
+        let mut inner = Inner {
+            len: 2,
+            prefix: Prefix::default(),
+            heads: [0; MAX],
+            ends: [0; MAX],
+            kids: [const { None }; MAX + 1],
+            seps: sep.to_vec(),
+        };
+        inner.ends[0] = offset(sep.len());
+        inner.kids[0] = Some(left);
+        inner.kids[1] = Some(right);
+        inner.reprefix();
+        inner
+    }
+
+    /// Where separator `i` starts in `seps`.
+    fn sep_start(&self, i: usize) -> usize {
+        match i {
+            0 => 0,
+            _ => self.ends[i - 1] as usize,
+        }
+    }
+
+    fn kid(&self, i: usize) -> &Arc<Node> {
+        self.kids[i].as_ref().expect("a child")
+    }
+
+    fn kid_mut(&mut self, i: usize) -> &mut Arc<Node> {
+        self.kids[i].as_mut().expect("a child")
+    }
+
+    /// The child `key` is under.
+    fn child(&self, key: &[u8]) -> usize {
+        self.rank(key, true)
+    }
+
+    /// The prefix of its first and last separators, and every head again.
+    fn reprefix(&mut self) {
+        let seps = self.len.saturating_sub(1);
+        self.prefix = match seps {
+            0 => Prefix::default(),
+            n => Prefix::of(self.key(0), self.key(n - 1)),
+        };
+        let mut heads = [0; MAX];
+        for (i, head) in heads.iter_mut().enumerate().take(seps) {
+            *head = self.prefix.head(self.key(i));
+        }
+        self.heads = heads;
+    }
+
+    /// Puts `sep` at separator `i` and `kid` after it, at child `i + 1`.
+    fn insert(&mut self, i: usize, sep: &[u8], kid: Arc<Node>) {
+        let seps = self.len - 1;
+        if seps == 0 {
+            self.prefix = Prefix::default();
+        }
+        let fits = self.place(sep) == Ordering::Equal;
+        let at = self.sep_start(i);
+        let old = self.seps.len();
+        self.seps.resize(old + sep.len(), 0);
+        self.seps.copy_within(at..old, at + sep.len());
+        self.seps[at..at + sep.len()].copy_from_slice(sep);
+        self.ends.copy_within(i..seps, i + 1);
+        self.heads.copy_within(i..seps, i + 1);
+        let add = offset(sep.len());
+        for end in &mut self.ends[i + 1..=seps] {
+            *end += add;
+        }
+        self.ends[i] = offset(at + sep.len());
+        self.kids[i + 1..=self.len].rotate_right(1);
+        self.kids[i + 1] = Some(kid);
+        self.len += 1;
+        if fits {
+            self.heads[i] = self.prefix.head(sep);
+        } else {
+            self.reprefix();
+        }
+    }
+
+    /// Takes child `i` out, with the separator before it, or after it for
+    /// the first. Returns both; the separator is empty if there was none.
+    fn take(&mut self, i: usize) -> (Arc<Node>, SmallBytes) {
+        let n = self.len;
+        let seps = n - 1;
+        let sep = if seps > 0 {
+            let s = i.saturating_sub(1);
+            let (from, to) = (self.sep_start(s), self.ends[s] as usize);
+            let bytes = SmallBytes::copy_from_slice(&self.seps[from..to]);
+            self.seps.drain(from..to);
+            let gone = offset(to - from);
+            self.ends.copy_within(s + 1..seps, s);
+            self.heads.copy_within(s + 1..seps, s);
+            for end in &mut self.ends[s..seps - 1] {
+                *end -= gone;
+            }
+            bytes
+        } else {
+            SmallBytes::new()
+        };
+        let kid = self.kids[i].take().expect("a child");
+        self.kids[i..n].rotate_left(1);
+        self.len = n - 1;
+        if self.len <= 1 {
+            self.prefix = Prefix::default();
+        }
+        (kid, sep)
+    }
+
+    /// Splits the node in two: it keeps the first half of its children, and
+    /// returns the separator between the halves and the rest.
+    fn split(&mut self) -> (SmallBytes, Inner) {
+        let n = self.len;
+        let half = n / 2;
+        let up = SmallBytes::copy_from_slice(self.key(half - 1));
+        let mut right = Inner {
+            len: n - half,
+            prefix: Prefix::default(),
+            heads: [0; MAX],
+            ends: [0; MAX],
+            kids: [const { None }; MAX + 1],
+            seps: Vec::with_capacity(self.seps.len() - self.sep_start(half) + ROOM),
+        };
+        for (j, s) in (half..n - 1).enumerate() {
+            right.seps.extend_from_slice(self.key(s));
+            right.ends[j] = offset(right.seps.len());
+        }
+        for (slot, kid) in right.kids.iter_mut().zip(&mut self.kids[half..n]) {
+            *slot = kid.take();
+        }
+        self.seps.truncate(self.sep_start(half - 1));
+        self.len = half;
+        self.reprefix();
+        right.reprefix();
+        (up, right)
+    }
+
+    /// Takes every child of `right`, whose keys all follow its own, with
+    /// `sep` between.
+    fn append(&mut self, sep: &[u8], right: &mut Inner) {
+        let mut s = self.len - 1;
+        self.seps.extend_from_slice(sep);
+        self.ends[s] = offset(self.seps.len());
+        for r in 0..right.len.saturating_sub(1) {
+            s += 1;
+            self.seps.extend_from_slice(right.key(r));
+            self.ends[s] = offset(self.seps.len());
+        }
+        let moved = right.len;
+        for (slot, kid) in self.kids[self.len..]
+            .iter_mut()
+            .zip(&mut right.kids[..moved])
+        {
+            *slot = kid.take();
+        }
+        self.len += right.len;
+        right.len = 0;
+        self.reprefix();
     }
 }
 
 #[derive(Clone)]
 enum Node {
     Leaf(Leaf),
-    /// `keys[i]` is at most every key of `kids[i + 1]` and above every key
-    /// of `kids[i]`, so `keys.len() == kids.len() - 1`.
-    Inner {
-        keys: Vec<SmallBytes>,
-        kids: Vec<Arc<Node>>,
-    },
+    Inner(Inner),
 }
 
 impl Node {
     fn size(&self) -> usize {
         match self {
-            Node::Leaf(leaf) => leaf.len(),
-            Node::Inner { kids, .. } => kids.len(),
+            Node::Leaf(leaf) => leaf.len,
+            Node::Inner(inner) => inner.len,
         }
     }
-}
-
-fn child(keys: &[SmallBytes], key: &[u8]) -> usize {
-    keys.partition_point(|k| {
-        #[cfg(test)]
-        tally::probe();
-        k.as_slice() <= key
-    })
 }
 
 /// A table's tree. Cloning it is a snapshot.
@@ -402,8 +766,8 @@ impl Tree {
         let mut node = self.root.as_deref()?;
         loop {
             match node {
-                Node::Leaf(leaf) => return leaf.search(key).ok().map(|i| leaf.val(i)),
-                Node::Inner { keys, kids } => node = &kids[child(keys, key)],
+                Node::Leaf(leaf) => return leaf.find(key).ok().map(|i| leaf.val(i)),
+                Node::Inner(inner) => node = inner.kid(inner.child(key)).as_ref(),
             }
         }
     }
@@ -412,7 +776,7 @@ impl Tree {
     pub(crate) fn put(&mut self, key: &[u8], value: &[u8]) {
         let added = key.len() + value.len();
         let Some(root) = self.root.as_mut() else {
-            let mut leaf = Leaf::default();
+            let mut leaf = Leaf::with_room(added + ROOM);
             leaf.push(key, Value::Bytes(value));
             self.root = Some(Arc::new(Node::Leaf(leaf)));
             self.len = 1;
@@ -429,10 +793,7 @@ impl Tree {
         }
         if let Some((sep, right)) = split {
             let left = self.root.take().expect("a root that split");
-            self.root = Some(Arc::new(Node::Inner {
-                keys: vec![sep],
-                kids: vec![left, right],
-            }));
+            self.root = Some(Arc::new(Node::Inner(Inner::pair(left, &sep, right))));
         }
     }
 
@@ -472,8 +833,8 @@ impl Tree {
     fn settle(&mut self) {
         loop {
             match self.root.as_deref() {
-                Some(Node::Inner { kids, .. }) if kids.len() == 1 => {
-                    let only = kids[0].clone();
+                Some(Node::Inner(inner)) if inner.len == 1 => {
+                    let only = Arc::clone(inner.kid(0));
                     self.root = Some(only);
                 }
                 Some(node) if node.size() == 0 => self.root = None,
@@ -528,8 +889,8 @@ fn forward(
     match node {
         Node::Leaf(leaf) => {
             let first = match range.start() {
-                Bound::Included(s) => leaf.partition_point(|k| k < s),
-                Bound::Excluded(s) => leaf.partition_point(|k| k <= s),
+                Bound::Included(s) => leaf.rank(s, false),
+                Bound::Excluded(s) => leaf.rank(s, true),
                 Bound::Unbounded => 0,
             };
             for i in first..leaf.len() {
@@ -545,12 +906,12 @@ fn forward(
             }
             Flow::On
         }
-        Node::Inner { keys, kids } => {
+        Node::Inner(inner) => {
             let first = match range.start() {
-                Bound::Included(s) | Bound::Excluded(s) => child(keys, s),
+                Bound::Included(s) | Bound::Excluded(s) => inner.child(s),
                 Bound::Unbounded => 0,
             };
-            for kid in &kids[first..] {
+            for kid in inner.kids[first..inner.len].iter().flatten() {
                 match forward(kid, range, left, visit) {
                     Flow::On => {}
                     stop => return stop,
@@ -570,8 +931,8 @@ fn backward(
     match node {
         Node::Leaf(leaf) => {
             let end = match range.end() {
-                Bound::Included(e) => leaf.partition_point(|k| k <= e),
-                Bound::Excluded(e) => leaf.partition_point(|k| k < e),
+                Bound::Included(e) => leaf.rank(e, true),
+                Bound::Excluded(e) => leaf.rank(e, false),
                 Bound::Unbounded => leaf.len(),
             };
             for i in (0..end).rev() {
@@ -587,13 +948,13 @@ fn backward(
             }
             Flow::On
         }
-        Node::Inner { keys, kids } => {
+        Node::Inner(inner) => {
             let last = match range.end() {
-                Bound::Included(e) => keys.partition_point(|k| k.as_slice() <= e),
-                Bound::Excluded(e) => keys.partition_point(|k| k.as_slice() < e),
-                Bound::Unbounded => keys.len(),
+                Bound::Included(e) => inner.rank(e, true),
+                Bound::Excluded(e) => inner.rank(e, false),
+                Bound::Unbounded => inner.len - 1,
             };
-            for kid in kids[..=last].iter().rev() {
+            for kid in inner.kids[..=last].iter().rev().flatten() {
                 match backward(kid, range, left, visit) {
                     Flow::On => {}
                     stop => return stop,
@@ -642,7 +1003,7 @@ pub(crate) mod tally {
         /// Children whose counts were read, all together, before an inner
         /// node's copy raised them or its drop lowered them.
         pub touched: u64,
-        /// Keys whose own bytes a search compared with the key it looks for.
+        /// Keys whose own bytes a search read, outside the heads.
         pub probes: u64,
     }
 
@@ -664,26 +1025,32 @@ pub(crate) mod tally {
         TALLY.replace(Tally::default())
     }
 
-    pub(super) fn copied(node: &Node) {
+    fn add(f: impl FnOnce(&mut Tally)) {
         let mut t = TALLY.get();
-        match node {
+        f(&mut t);
+        TALLY.set(t);
+    }
+
+    pub(super) fn copied(node: &Node) {
+        add(|t| match node {
             Node::Leaf(leaf) => {
                 t.leaves += 1;
                 t.counts += leaf.long.len() as u64;
                 t.bytes += leaf.bytes.len() as u64;
             }
-            Node::Inner { kids, .. } => {
+            Node::Inner(inner) => {
                 t.inners += 1;
-                t.counts += kids.len() as u64;
+                t.counts += inner.len as u64;
             }
-        }
-        TALLY.set(t);
+        });
+    }
+
+    pub(super) fn touched(kids: usize) {
+        add(|t| t.touched += kids as u64);
     }
 
     pub(super) fn probe() {
-        let mut t = TALLY.get();
-        t.probes += 1;
-        TALLY.set(t);
+        add(|t| t.probes += 1);
     }
 }
 
@@ -691,7 +1058,7 @@ pub(crate) mod tally {
 /// replaced, and the right half if the node split.
 fn insert(node: &mut Arc<Node>, key: &[u8], value: &[u8]) -> (Option<usize>, Split) {
     match write(node) {
-        Node::Leaf(leaf) => match leaf.search(key) {
+        Node::Leaf(leaf) => match leaf.find(key) {
             Ok(i) => (Some(leaf.set(i, value)), None),
             Err(i) => {
                 leaf.insert(i, key, Value::Bytes(value));
@@ -703,26 +1070,18 @@ fn insert(node: &mut Arc<Node>, key: &[u8], value: &[u8]) -> (Option<usize>, Spl
                 (None, Some((sep, Arc::new(Node::Leaf(right)))))
             }
         },
-        Node::Inner { keys, kids } => {
-            let i = child(keys, key);
-            let (old, split) = insert(&mut kids[i], key, value);
+        Node::Inner(inner) => {
+            let i = inner.child(key);
+            let (old, split) = insert(inner.kid_mut(i), key, value);
             let Some((sep, right)) = split else {
                 return (old, None);
             };
-            keys.insert(i, sep);
-            kids.insert(i + 1, right);
-            if kids.len() <= MAX {
+            inner.insert(i, &sep, right);
+            if inner.len <= MAX {
                 return (old, None);
             }
-            let half = kids.len() / 2;
-            let right_kids = kids.split_off(half);
-            let right_keys = keys.split_off(half);
-            let sep = keys.pop().expect("an inner node that split has separators");
-            let right = Node::Inner {
-                keys: right_keys,
-                kids: right_kids,
-            };
-            (old, Some((sep, Arc::new(right))))
+            let (sep, right) = inner.split();
+            (old, Some((sep, Arc::new(Node::Inner(right)))))
         }
     }
 }
@@ -731,14 +1090,14 @@ fn insert(node: &mut Arc<Node>, key: &[u8], value: &[u8]) -> (Option<usize>, Spl
 fn remove(node: &mut Arc<Node>, key: &[u8]) {
     match write(node) {
         Node::Leaf(leaf) => {
-            if let Ok(i) = leaf.search(key) {
+            if let Ok(i) = leaf.find(key) {
                 leaf.remove(i);
             }
         }
-        Node::Inner { keys, kids } => {
-            let i = child(keys, key);
-            remove(&mut kids[i], key);
-            repair(keys, kids);
+        Node::Inner(inner) => {
+            let i = inner.child(key);
+            remove(inner.kid_mut(i), key);
+            repair(inner);
         }
     }
 }
@@ -748,36 +1107,37 @@ fn remove(node: &mut Arc<Node>, key: &[u8]) {
 fn remove_range(node: &mut Arc<Node>, from: &[u8], to: &[u8]) -> (usize, usize) {
     match write(node) {
         Node::Leaf(leaf) => {
-            let lo = leaf.partition_point(|k| k < from);
-            let hi = leaf.partition_point(|k| k < to);
+            let lo = leaf.rank(from, false);
+            let hi = leaf.rank(to, false);
             let bytes = leaf.weight(lo..hi);
             leaf.drain(lo, hi);
             (hi - lo, bytes)
         }
-        Node::Inner { keys, kids } => {
-            let lo = child(keys, from);
+        Node::Inner(inner) => {
+            let lo = inner.child(from);
             // The last child that may hold a key below `to`.
-            let hi = keys.partition_point(|k| k.as_slice() < to);
+            let hi = inner.rank(to, false);
             let (mut count, mut bytes) = (0, 0);
             // Children wholly inside the range go at once.
             if hi > lo + 1 {
-                for kid in &kids[lo + 1..hi] {
+                for kid in inner.kids[lo + 1..hi].iter().flatten() {
                     let (c, b) = measure(kid);
                     count += c;
                     bytes += b;
                 }
-                kids.drain(lo + 1..hi);
-                keys.drain(lo..hi - 1);
+                for _ in lo + 1..hi {
+                    inner.take(lo + 1);
+                }
             }
-            let (c, b) = remove_range(&mut kids[lo], from, to);
+            let (c, b) = remove_range(inner.kid_mut(lo), from, to);
             count += c;
             bytes += b;
             if hi > lo {
-                let (c, b) = remove_range(&mut kids[lo + 1], from, to);
+                let (c, b) = remove_range(inner.kid_mut(lo + 1), from, to);
                 count += c;
                 bytes += b;
             }
-            repair(keys, kids);
+            repair(inner);
             (count, bytes)
         }
     }
@@ -787,54 +1147,49 @@ fn remove_range(node: &mut Arc<Node>, from: &[u8], to: &[u8]) -> (usize, usize) 
 fn measure(node: &Node) -> (usize, usize) {
     match node {
         Node::Leaf(leaf) => (leaf.len(), leaf.weight(0..leaf.len())),
-        Node::Inner { kids, .. } => kids.iter().fold((0, 0), |(c, b), kid| {
-            let (kc, kb) = measure(kid);
-            (c + kc, b + kb)
-        }),
+        Node::Inner(inner) => {
+            inner.kids[..inner.len]
+                .iter()
+                .flatten()
+                .fold((0, 0), |(c, b), kid| {
+                    let (kc, kb) = measure(kid);
+                    (c + kc, b + kb)
+                })
+        }
     }
 }
 
 /// Removes empty children and merges small ones with a neighbour they fit
 /// beside.
-fn repair(keys: &mut Vec<SmallBytes>, kids: &mut Vec<Arc<Node>>) {
+fn repair(inner: &mut Inner) {
     let mut i = 0;
-    while i < kids.len() {
-        if kids[i].size() == 0 {
-            kids.remove(i);
-            if !keys.is_empty() {
-                keys.remove(i.saturating_sub(1));
-            }
+    while i < inner.len {
+        let size = inner.kid(i).size();
+        if size == 0 {
+            inner.take(i);
             continue;
         }
-        if i + 1 < kids.len()
-            && (kids[i].size() < MIN || kids[i + 1].size() < MIN)
-            && kids[i].size() + kids[i + 1].size() <= MAX
-            && kids[i + 1].size() > 0
-        {
-            let right = kids.remove(i + 1);
-            let sep = keys.remove(i);
-            merge(&mut kids[i], right, sep);
-            continue;
+        if i + 1 < inner.len {
+            let next = inner.kid(i + 1).size();
+            if (size < MIN || next < MIN) && size + next <= MAX && next > 0 {
+                let (right, sep) = inner.take(i + 1);
+                merge(inner.kid_mut(i), right, &sep);
+                continue;
+            }
         }
         i += 1;
     }
 }
 
-fn merge(left: &mut Arc<Node>, right: Arc<Node>, sep: SmallBytes) {
+fn merge(left: &mut Arc<Node>, right: Arc<Node>, sep: &[u8]) {
     match (write(left), &*right) {
         (Node::Leaf(left), Node::Leaf(right)) => left.extend(right),
-        (Node::Inner { keys, kids }, Node::Inner { .. }) => {
+        (Node::Inner(left), Node::Inner(_)) => {
             let mut right = Arc::unwrap_or_clone(right);
-            let Node::Inner {
-                keys: rk,
-                kids: rkids,
-            } = &mut right
-            else {
+            let Node::Inner(right) = &mut right else {
                 unreachable!("matched as inner");
             };
-            keys.push(sep);
-            keys.append(rk);
-            kids.append(rkids);
+            left.append(sep, right);
         }
         _ => unreachable!("siblings are at one depth"),
     }
@@ -854,6 +1209,32 @@ mod tests {
     /// The map a test keeps beside a tree.
     type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 
+    /// Checks that every key of a node has the node's prefix and is a
+    /// comparison it places as `Equal`, and that its head is the number of
+    /// its eight bytes after the prefix.
+    fn heads(node: &Node) {
+        fn each(sorted: &impl Sorted) {
+            let prefix = sorted.prefix();
+            let len = prefix.len as usize;
+            let held = len.min(PREFIX);
+            for (i, &head) in sorted.heads().iter().enumerate() {
+                let k = sorted.key(i);
+                assert!(k.len() >= len, "a key shorter than its node's prefix");
+                assert_eq!(&k[..held], &prefix.bytes[..held]);
+                assert_eq!(&k[..len], &sorted.key(0)[..len]);
+                assert_eq!(sorted.place(k), Ordering::Equal);
+                let mut eight = [0u8; 8];
+                let rest = &k[len..];
+                eight[..rest.len().min(8)].copy_from_slice(&rest[..rest.len().min(8)]);
+                assert_eq!(head, u64::from_be_bytes(eight));
+            }
+        }
+        match node {
+            Node::Leaf(leaf) => each(leaf),
+            Node::Inner(inner) => each(inner),
+        }
+    }
+
     /// Checks the tree's shape: separators order the children, leaves are
     /// at one depth, no node is empty but an empty root.
     fn check(tree: &Tree) {
@@ -866,6 +1247,7 @@ mod tests {
         ) {
             assert!(node.size() > 0, "an empty node below the root");
             assert!(node.size() <= MAX);
+            heads(node);
             match node {
                 Node::Leaf(leaf) => {
                     let mut at = 0;
@@ -888,25 +1270,27 @@ mod tests {
                         assert!(hi.is_none_or(|hi| k < hi));
                     }
                     assert_eq!(at, leaf.bytes.len());
+                    assert!(leaf.len() <= MAX);
                     longs.sort_unstable();
                     let each: Vec<usize> = (0..leaf.long.len()).collect();
                     assert_eq!(longs, each, "each long value held by one entry");
                     leaves.push(depth);
                 }
-                Node::Inner { keys, kids } => {
-                    assert_eq!(keys.len() + 1, kids.len());
-                    for (i, kid) in kids.iter().enumerate() {
-                        let klo = if i == 0 {
-                            lo
-                        } else {
-                            Some(keys[i - 1].as_slice())
-                        };
-                        let khi = if i == keys.len() {
-                            hi
-                        } else {
-                            Some(keys[i].as_slice())
-                        };
-                        walk(kid, klo, khi, depth + 1, leaves);
+                Node::Inner(inner) => {
+                    let n = inner.len;
+                    assert!(inner.kids[..n].iter().all(Option::is_some));
+                    assert!(inner.kids[n..].iter().all(Option::is_none));
+                    assert_eq!(
+                        inner.ends[..n - 1].last().map_or(0, |&e| e as usize),
+                        inner.seps.len()
+                    );
+                    for i in 1..n.saturating_sub(1) {
+                        assert!(inner.key(i - 1) < inner.key(i), "separators in order");
+                    }
+                    for i in 0..n {
+                        let klo = if i == 0 { lo } else { Some(inner.key(i - 1)) };
+                        let khi = if i == n - 1 { hi } else { Some(inner.key(i)) };
+                        walk(inner.kid(i), klo, khi, depth + 1, leaves);
                     }
                 }
             }
@@ -939,6 +1323,27 @@ mod tests {
         k
     }
 
+    /// Keys of a prefix longer than a node holds and a number: some cut
+    /// short, inside the prefix or the number, so that keys are prefixes of
+    /// others; some with zeros after, which their heads do not tell apart;
+    /// some that differ only past the eight bytes their heads hold.
+    fn long_key(rng: &mut Rng, space: u64) -> Vec<u8> {
+        let n = rng.below(space);
+        let mut k = vec![b'p'; 30];
+        k.extend_from_slice(format!("{n:06}").as_bytes());
+        match rng.below(6) {
+            0 => k.truncate(rng.below(37) as usize),
+            1 => k.extend_from_slice(&[0; 3]),
+            2 => k.extend_from_slice(&[b'q'; 12]),
+            3 => {
+                k.extend_from_slice(&[b'q'; 12]);
+                k.push(b'r');
+            }
+            _ => {}
+        }
+        k
+    }
+
     fn bound(rng: &mut Rng, k: Vec<u8>) -> Bound<Vec<u8>> {
         match rng.below(3) {
             0 => Bound::Included(k),
@@ -959,6 +1364,17 @@ mod tests {
     /// snapshot left untouched by later writes.
     #[test]
     fn the_tree_matches_a_map() {
+        against_a_map(key);
+    }
+
+    /// The same, with keys that share a prefix longer than a node holds.
+    #[test]
+    fn the_tree_matches_a_map_with_long_shared_prefixes() {
+        against_a_map(long_key);
+    }
+
+    /// The tree beside a map, with keys from `key`.
+    fn against_a_map(key: fn(&mut Rng, u64) -> Vec<u8>) {
         for seed in 0..40 {
             let mut rng = Rng::new(seed);
             let space = [20, 300, 3000][seed as usize % 3];
@@ -1099,11 +1515,14 @@ mod tests {
         let (Some(a), Some(b)) = (tree.root.as_deref(), snap.root.as_deref()) else {
             panic!("roots");
         };
-        let (Node::Inner { kids: ka, .. }, Node::Inner { kids: kb, .. }) = (a, b) else {
+        let (Node::Inner(a), Node::Inner(b)) = (a, b) else {
             panic!("inner roots");
         };
-        let shared = ka.iter().zip(kb).filter(|(x, y)| Arc::ptr_eq(x, y)).count();
-        assert_eq!(shared, ka.len() - 1, "all but the written child are shared");
+        assert_eq!(a.len, b.len);
+        let shared = (0..a.len)
+            .filter(|&i| Arc::ptr_eq(a.kid(i), b.kid(i)))
+            .count();
+        assert_eq!(shared, a.len - 1, "all but the written child are shared");
         assert_eq!(snap.get(b"00005000"), Some(&b"v"[..]));
         assert_eq!(tree.get(b"00005000"), Some(&b"w"[..]));
     }

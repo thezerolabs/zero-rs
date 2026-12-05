@@ -10,7 +10,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zr_base::{Rng, SmallBytes};
+use zr_base::Rng;
 
 use super::tally::{self, Tally};
 use super::{Node, Tree};
@@ -105,21 +105,17 @@ fn shape(tree: &Tree) -> Vec<(usize, usize, usize)> {
         let own = 2 * size_of::<usize>() + size_of::<Node>();
         let heap = match node {
             Node::Leaf(leaf) => {
-                leaf.bytes.capacity()
-                    + leaf.ends.capacity() * size_of::<[u32; 2]>()
-                    + leaf.long.capacity() * size_of::<Arc<[u8]>>()
+                leaf.bytes.capacity() + leaf.long.capacity() * size_of::<Arc<[u8]>>()
             }
-            Node::Inner { keys, kids } => {
-                keys.capacity() * size_of::<SmallBytes>() + kids.capacity() * size_of::<Arc<Node>>()
-            }
+            Node::Inner(inner) => inner.seps.capacity(),
         };
         let level = &mut levels[depth];
         level.0 += 1;
         level.1 += own + heap;
         level.2 += node.size();
-        if let Node::Inner { kids, .. } = node {
-            for kid in kids {
-                walk(kid, depth + 1, levels);
+        if let Node::Inner(inner) = node {
+            for i in 0..inner.len {
+                walk(inner.kid(i), depth + 1, levels);
             }
         }
     }
@@ -137,9 +133,9 @@ fn last_two<'a>(tree: &'a Tree, key: &[u8]) -> (&'a Arc<Node>, &'a Arc<Node>) {
     loop {
         match &**node {
             Node::Leaf(_) => return (parent, node),
-            Node::Inner { keys, kids } => {
+            Node::Inner(inner) => {
                 parent = node;
-                node = &kids[super::child(keys, key)];
+                node = inner.kid(inner.child(key));
             }
         }
     }
@@ -148,11 +144,13 @@ fn last_two<'a>(tree: &'a Tree, key: &[u8]) -> (&'a Arc<Node>, &'a Arc<Node>) {
 fn per(t: Tally, writes: usize) -> String {
     let w = writes as f64;
     format!(
-        "{:.3} leaves ({:.0} bytes of entries) and {:.3} inner nodes copied, {:.2} counts raised",
+        "{:.3} leaves ({:.0} bytes of entries) and {:.3} inner nodes copied, {:.2} counts raised \
+         ({:.2} read first)",
         t.leaves as f64 / w,
         t.bytes as f64 / w,
         t.inners as f64 / w,
-        t.counts as f64 / w
+        t.counts as f64 / w,
+        t.touched as f64 / w
     )
 }
 
@@ -182,6 +180,7 @@ fn sweep(n: usize, ops: usize, units: usize) {
         })
         .collect();
 
+    tally::take();
     let start = Instant::now();
     let mut found = 0;
     for i in 0..ops {
@@ -189,14 +188,19 @@ fn sweep(n: usize, ops: usize, units: usize) {
     }
     let get = ns(start.elapsed(), ops);
     assert_eq!(found, ops);
+    let compared = tally::take().probes as f64 / ops as f64;
 
-    tally::take();
     let start = Instant::now();
     for i in 0..ops {
         tree.put(at(i), if i % 2 == 0 { &other } else { &value });
     }
     let put = ns(start.elapsed(), ops);
-    assert_eq!(tally::take(), Tally::default(), "no snapshot, no copy");
+    let t = tally::take();
+    assert_eq!(
+        (t.leaves, t.inners, t.counts, t.bytes, t.touched),
+        (0, 0, 0, 0, 0),
+        "no snapshot, no copy"
+    );
 
     let mut snap: Option<Tree> = None;
     let mut dropping = Duration::ZERO;
@@ -270,7 +274,7 @@ fn sweep(n: usize, ops: usize, units: usize) {
         shape_line.join("; ")
     );
     println!(
-        "parts of a write, {n} keys: a read {get:.0} ns; a write in place, no snapshot \
+        "parts of a write, {n} keys: a read {get:.0} ns ({compared:.2} keys compared); a write in place, no snapshot \
          {put:.0} ns; with a snapshot every 1000 writes {cow:.0} ns, of it {dropping:.0} ns \
          dropping the snapshot before; a write copied {}; alone, at random: the walk to a leaf \
          {walk:.0} ns, a leaf's copy {leaf_copy:.0} ns and its drop {leaf_drop:.0} ns, an inner \
