@@ -146,6 +146,8 @@ fn gateway() -> (Gateway<Fake>, Arc<AtomicUsize>) {
     (gateway, seen)
 }
 
+/// Makes a subscription, and gives the gateway the partition's answer to
+/// it.
 fn subscribe(
     gateway: &mut Gateway<Fake>,
     state: &mut ConnState,
@@ -157,6 +159,23 @@ fn subscribe(
         .conn(state)
         .submit(Message::subscribe(request, key).with_credential(credential))
         .unwrap();
+    answer(gateway, state, request);
+}
+
+/// Gives the gateway the partition's answer to the subscribe `request`,
+/// and returns what the carrier is to be given.
+fn answer(gateway: &mut Gateway<Fake>, state: &mut ConnState, request: RequestId) -> Outbound {
+    let mut out = Outbound {
+        request,
+        reply: Reply::Subscribed {
+            position: Position {
+                partition: 0,
+                lsn: Lsn(1),
+            },
+        },
+    };
+    assert!(gateway.outgoing(state, &mut out));
+    out
 }
 
 /// What an edge core does once a round, after setting the time: ends what
@@ -245,6 +264,9 @@ fn a_shared_credentials_subscriptions_end_at_its_expiry() {
         .unwrap();
     assert_eq!(seen.load(Ordering::Relaxed), 2);
     assert_eq!(c.subscriptions(), 4);
+    for request in [1, 2, 3, 5] {
+        answer(&mut g, &mut c, request);
+    }
 
     g.set_time(2, Timestamp(200));
     let mut ended: Vec<RequestId> = round(&mut g, &mut [&mut c])
@@ -438,4 +460,31 @@ fn no_push_reaches_the_client_once_the_credential_has_run_out_while_an_unsubscri
         g.backend().dropped.is_empty(),
         "the unsubscribe has let go of it already"
     );
+}
+
+#[test]
+fn a_subscribe_whose_credential_lapses_before_it_is_answered_is_answered_with_the_refusal() {
+    let (mut g, _) = gateway();
+    let mut c = ConnState::new(ConnInfo::memory(9));
+    g.conn(&mut c)
+        .submit(Message::subscribe(1, "k").with_credential("ann/200/a"))
+        .unwrap();
+
+    g.set_time(2, Timestamp(200));
+    assert!(g.lapsing());
+    let mut lapsed = Vec::new();
+    g.lapsed(&mut lapsed);
+    assert_eq!(lapsed, [(9, 1)]);
+    assert_eq!(
+        g.lapse(&mut c, 1),
+        None,
+        "the subscribe has yet to be answered"
+    );
+    assert_eq!(c.subscriptions(), 1);
+    let given = answer(&mut g, &mut c, 1);
+    let refused = refusal(&given);
+    assert_eq!(refused.code, RefusalCode::Unauthorized);
+    assert!(refused.detail.contains("expired"), "{}", refused.detail);
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 0));
+    assert_eq!(g.backend().dropped, [(9, 1)], "the partition is told");
 }
