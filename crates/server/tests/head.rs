@@ -1,0 +1,387 @@
+//! What a request whose caller the gateway's checks refuse gets, through a
+//! running server over HTTP/1.1 and HTTP/2. The checks judge the caller as
+//! soon as the head has arrived: the answer is the binding's 401 with its
+//! challenge, before any of the body is read, with no `100 Continue`, and
+//! never a 413, whatever length the head declares. The same over HTTP/3 is
+//! in `h3.rs`, beside its QUIC client.
+
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+use zero_rs_server::{Protocol, Server};
+use zr_core::{Refusal, RefusalCode};
+use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
+use zr_h2::hpack::{Decoder, Encoder};
+use zr_jmap::{API_PATH, JmapBinding, JmapConfig};
+use zr_runtime::Runtime;
+use zr_testkit::Ledger;
+
+/// More than the JMAP binding takes in one request by default.
+const OVER_MAX_SIZE_REQUEST: usize = 10_000_001;
+
+/// A check that knows a caller only by a bearer token, and refuses one
+/// with none as unknown.
+struct Tokens;
+
+impl Check for Tokens {
+    fn name(&self) -> &'static str {
+        "tokens"
+    }
+
+    fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        if message.credential.is_empty() {
+            return Verdict::Refuse(Refusal {
+                code: RefusalCode::Unauthorized,
+                retry_after_ms: 0,
+                detail: "who are you?".to_string(),
+                leader: None,
+            });
+        }
+        message.principal = message.credential.clone();
+        Verdict::Pass
+    }
+}
+
+fn start() -> (Runtime<Ledger>, Server, SocketAddr) {
+    let runtime = Runtime::builder(Ledger).memory().start().unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
+        .binding(Arc::new(JmapBinding::new(JmapConfig::default())))
+        .checks(|_| Checks::new().with(Slot::Authenticate, Box::new(Tokens)))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    (runtime, server, addr)
+}
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+}
+
+/// A response: its status, its header fields, names in lower case, and the
+/// statuses of the interim responses before it.
+#[derive(Debug, Default)]
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    interim: Vec<u16>,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Asserts that this is the binding's answer to a caller with no
+    /// credential, and nothing a size or a limit would call for.
+    fn assert_unauthorized(&self) {
+        assert_eq!(self.status, 401, "{self:?}");
+        assert_eq!(self.header("www-authenticate"), Some("Bearer"), "{self:?}");
+        assert_eq!(self.interim, Vec::<u16>::new(), "{self:?}");
+    }
+}
+
+/// Reads one HTTP/1.1 response with a `content-length` body, and any
+/// interim responses before it.
+fn h1_response(reader: &mut impl BufRead) -> Response {
+    let mut response = Response::default();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let status: u16 = line
+            .split(' ')
+            .nth(1)
+            .unwrap_or_else(|| panic!("no status in {line:?}"))
+            .parse()
+            .unwrap();
+        let mut headers = Vec::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            let (name, value) = (name.trim().to_ascii_lowercase(), value.trim().to_string());
+            if name == "content-length" {
+                length = value.parse().unwrap();
+            }
+            headers.push((name, value));
+        }
+        if status < 200 {
+            response.interim.push(status);
+            continue;
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        response.status = status;
+        response.headers = headers;
+        return response;
+    }
+}
+
+/// The head of a request to the API endpoint over HTTP/1.1, with a body of
+/// `length` bytes and the fields in `extra`.
+fn h1_head(length: usize, extra: &str) -> String {
+    format!(
+        "POST {API_PATH} HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
+         content-length: {length}\r\n{extra}\r\n"
+    )
+}
+
+#[test]
+fn over_http1_an_anonymous_request_longer_than_the_server_takes_is_answered_401_not_413() {
+    let (runtime, server, addr) = start();
+    let mut stream = connect(addr);
+    stream
+        .write_all(h1_head(OVER_MAX_SIZE_REQUEST, "").as_bytes())
+        .unwrap();
+    let mut reader = BufReader::new(&stream);
+    let refused = h1_response(&mut reader);
+    refused.assert_unauthorized();
+    // The body the head declared was not read: the connection ends.
+    assert_eq!(refused.header("connection"), Some("close"), "{refused:?}");
+    let mut rest = Vec::new();
+    match reader.read_to_end(&mut rest) {
+        Ok(_) => assert!(rest.is_empty(), "{rest:?}"),
+        Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionReset, "{e}"),
+    }
+    drop(reader);
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http1_an_anonymous_request_that_expects_100_continue_is_answered_401_without_it() {
+    let (runtime, server, addr) = start();
+    let mut stream = connect(addr);
+    stream
+        .write_all(h1_head(100, "expect: 100-continue\r\n").as_bytes())
+        .unwrap();
+    let refused = h1_response(&mut BufReader::new(&stream));
+    refused.assert_unauthorized();
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http1_an_anonymous_request_whose_body_is_on_its_way_is_answered_401_and_the_connection_closed()
+ {
+    let (runtime, server, addr) = start();
+    let mut stream = connect(addr);
+    stream.write_all(h1_head(1 << 20, "").as_bytes()).unwrap();
+    stream.write_all(&[b' '; 64 << 10]).unwrap();
+    let mut reader = BufReader::new(&stream);
+    let refused = h1_response(&mut reader);
+    refused.assert_unauthorized();
+    assert_eq!(refused.header("connection"), Some("close"), "{refused:?}");
+    drop(reader);
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http1_a_caller_with_a_credential_still_meets_the_limit_on_requests() {
+    let (runtime, server, addr) = start();
+    let mut stream = connect(addr);
+    let head = h1_head(OVER_MAX_SIZE_REQUEST, "authorization: Bearer alice\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    let refused = h1_response(&mut BufReader::new(&stream));
+    assert_eq!(refused.status, 413, "{refused:?}");
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const DATA: u8 = 0x0;
+const HEADERS: u8 = 0x1;
+const RST_STREAM: u8 = 0x3;
+const SETTINGS: u8 = 0x4;
+const PING: u8 = 0x6;
+const GOAWAY: u8 = 0x7;
+const END_STREAM: u8 = 0x1;
+const ACK: u8 = 0x1;
+const END_HEADERS: u8 = 0x4;
+/// The error code of a reset that asks only that no more be sent.
+const NO_ERROR: u32 = 0;
+
+/// Just enough of an HTTP/2 client to send the head of a request and read
+/// what comes back on its stream.
+struct H2 {
+    io: TcpStream,
+    encoder: Encoder,
+    decoder: Decoder,
+}
+
+impl H2 {
+    fn new(addr: SocketAddr) -> H2 {
+        let mut io = connect(addr);
+        io.write_all(PREFACE).unwrap();
+        frame(&mut io, SETTINGS, 0, 0, &[]);
+        H2 {
+            io,
+            encoder: Encoder::new(),
+            decoder: Decoder::new(4096, 64 << 10),
+        }
+    }
+
+    /// Opens `stream` with the head of a request to the API endpoint that
+    /// declares `length` bytes of body, with the fields in `extra`.
+    fn head(&mut self, stream: u32, length: usize, extra: &[(&[u8], &[u8])]) {
+        let length = length.to_string();
+        let mut fields: Vec<(&[u8], &[u8])> = vec![
+            (b":method", b"POST"),
+            (b":scheme", b"http"),
+            (b":path", API_PATH.as_bytes()),
+            (b":authority", b"test"),
+            (b"content-type", b"application/json"),
+            (b"content-length", length.as_bytes()),
+        ];
+        fields.extend_from_slice(extra);
+        let mut block = Vec::new();
+        self.encoder.encode(fields, &mut block);
+        frame(&mut self.io, HEADERS, END_HEADERS, stream, &block);
+    }
+
+    /// Reads until the response on `stream` is complete, and then until the
+    /// stream is reset, if `reset` says it will be: returns the response and
+    /// the reset's error code.
+    fn response(&mut self, stream: u32, reset: bool) -> (Response, Option<u32>) {
+        let mut response = Response::default();
+        let mut done = false;
+        loop {
+            let mut head = [0u8; 9];
+            match self.io.read_exact(&mut head) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    panic!("the connection ended before stream {stream} was answered")
+                }
+                Err(e) => panic!("{e}"),
+            }
+            let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+            let (kind, flags) = (head[3], head[4]);
+            let on = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+            let mut payload = vec![0; len];
+            self.io.read_exact(&mut payload).unwrap();
+            match kind {
+                SETTINGS if flags & ACK == 0 => frame(&mut self.io, SETTINGS, ACK, 0, &[]),
+                PING if flags & ACK == 0 => frame(&mut self.io, PING, ACK, 0, &payload),
+                HEADERS => {
+                    assert_eq!(flags & END_HEADERS, END_HEADERS, "a header block in pieces");
+                    let mut fields = Vec::new();
+                    self.decoder.decode(&payload, &mut fields).unwrap();
+                    if on != stream {
+                        continue;
+                    }
+                    let mut status = 0;
+                    let mut headers = Vec::new();
+                    for (name, value) in fields {
+                        let name = String::from_utf8(name.to_vec()).unwrap();
+                        let value = String::from_utf8(value.to_vec()).unwrap();
+                        if name == ":status" {
+                            status = value.parse().unwrap();
+                        } else {
+                            headers.push((name, value));
+                        }
+                    }
+                    if status < 200 {
+                        response.interim.push(status);
+                    } else {
+                        response.status = status;
+                        response.headers = headers;
+                    }
+                    if flags & END_STREAM != 0 {
+                        done = true;
+                    }
+                }
+                DATA if on == stream && flags & END_STREAM != 0 => done = true,
+                RST_STREAM if on == stream => {
+                    assert!(done, "stream {stream} was reset before its answer ended");
+                    let code = u32::from_be_bytes(payload[..4].try_into().unwrap());
+                    return (response, Some(code));
+                }
+                GOAWAY => panic!("the server sent GOAWAY"),
+                _ => {}
+            }
+            if done && !reset {
+                return (response, None);
+            }
+        }
+    }
+}
+
+fn frame(out: &mut impl Write, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+    let len = payload.len() as u32;
+    let mut head = [0u8; 9];
+    head[..3].copy_from_slice(&len.to_be_bytes()[1..]);
+    head[3] = kind;
+    head[4] = flags;
+    head[5..].copy_from_slice(&stream.to_be_bytes());
+    out.write_all(&head).unwrap();
+    out.write_all(payload).unwrap();
+    out.flush().unwrap();
+}
+
+#[test]
+fn over_http2_an_anonymous_request_longer_than_the_server_takes_is_answered_401_not_413() {
+    let (runtime, server, addr) = start();
+    let mut h2 = H2::new(addr);
+    h2.head(1, OVER_MAX_SIZE_REQUEST, &[]);
+    let (refused, reset) = h2.response(1, true);
+    refused.assert_unauthorized();
+    // The body is not wanted: the client is asked to send none of it.
+    assert_eq!(reset, Some(NO_ERROR));
+    drop(h2);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http2_an_anonymous_request_that_expects_100_continue_is_answered_401_without_it() {
+    let (runtime, server, addr) = start();
+    let mut h2 = H2::new(addr);
+    h2.head(1, 100, &[(b"expect", b"100-continue")]);
+    let (refused, reset) = h2.response(1, true);
+    refused.assert_unauthorized();
+    assert_eq!(reset, Some(NO_ERROR));
+    drop(h2);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http2_a_caller_with_a_credential_still_meets_the_limit_on_requests() {
+    let (runtime, server, addr) = start();
+    let mut h2 = H2::new(addr);
+    h2.head(
+        1,
+        OVER_MAX_SIZE_REQUEST,
+        &[(b"authorization", b"Bearer alice")],
+    );
+    let (refused, _) = h2.response(1, false);
+    assert_eq!(refused.status, 413, "{refused:?}");
+    drop(h2);
+    server.shutdown();
+    runtime.shutdown();
+}

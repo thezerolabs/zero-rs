@@ -1132,6 +1132,75 @@ fn an_http3_body_that_fits_the_share_but_finds_no_room_while_it_arrives_is_answe
     runtime.shutdown();
 }
 
+/// A check that knows a caller only by a bearer token, and refuses one
+/// with none as unknown.
+struct Tokens;
+
+impl Check for Tokens {
+    fn name(&self) -> &'static str {
+        "tokens"
+    }
+
+    fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        if message.credential.is_empty() {
+            return Verdict::Refuse(zr_core::Refusal {
+                code: zr_core::RefusalCode::Unauthorized,
+                retry_after_ms: 0,
+                detail: "who are you?".to_string(),
+                leader: None,
+            });
+        }
+        message.principal = message.credential.clone();
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn an_http3_anonymous_request_longer_than_the_server_takes_is_answered_401_not_413() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .binding(Arc::new(zr_jmap::JmapBinding::new(
+            zr_jmap::JmapConfig::default(),
+        )))
+        .checks(|_| Checks::new().with(Slot::Authenticate, Box::new(Tokens)))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http3).unwrap();
+    let mut h3 = H3::connect(addr);
+    // More than the binding takes in one request, and a client that waits
+    // to be told the body is wanted.
+    let fields: [(&[u8], &[u8]); 7] = [
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", zr_jmap::API_PATH.as_bytes()),
+        (b"content-type", b"application/json"),
+        (b"content-length", b"10000001"),
+        (b"expect", b"100-continue"),
+    ];
+    let request = h3.open_with(&fields, b"", false);
+    h3.until("the answer", |h3| h3.ended.contains(&request));
+    let heads = frames(&h3.raw[&request])
+        .iter()
+        .filter(|(ty, _)| *ty == frame::HEADERS)
+        .count();
+    let refused = h3.response(request);
+    assert_eq!(refused.status, 401, "{refused:?}");
+    assert_eq!(
+        refused.header("www-authenticate"),
+        Some("Bearer"),
+        "{refused:?}"
+    );
+    assert!(!refused.body.is_empty(), "{refused:?}");
+    // No interim response came before it.
+    assert_eq!(heads, 1, "{refused:?}");
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// An authentication check that lets every message through and names
 /// nobody, without saying that it means to let anonymous messages in.
 struct Unnamed;
