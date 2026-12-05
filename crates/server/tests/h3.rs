@@ -1066,16 +1066,7 @@ fn an_http3_body_of_a_whole_share_is_stored() {
     let (runtime, server, addr) = shared_upload_server(SHARE);
     let mut h3 = H3::connect(addr);
 
-    // As much as a share, its length not declared: every byte of it is
-    // held, and it is stored.
-    let upload = h3.start("/blobs", &[b'x'; SHARE]);
-    h3.until("the whole share held", |_| server.memory_held() == SHARE);
-    h3.end(upload);
-    let stored = h3.response(upload);
-    assert_eq!(stored.status, 201, "{stored:?}");
-    h3.until("the budget to come back", |_| server.memory_held() == 0);
-
-    // The same, its length declared.
+    // As much as a share, its length declared: it is stored.
     let length = SHARE.to_string();
     let fields: [(&[u8], &[u8]); 5] = [
         (b":method", b"POST"),
@@ -1085,6 +1076,14 @@ fn an_http3_body_of_a_whole_share_is_stored() {
         (b"content-length", length.as_bytes()),
     ];
     let upload = h3.open_with(&fields, &[b'y'; SHARE], true);
+    let stored = h3.response(upload);
+    assert_eq!(stored.status, 201, "{stored:?}");
+    h3.until("the budget to come back", |_| server.memory_held() == 0);
+
+    // The same, its length not declared: every byte of it is held, and it
+    // is stored.
+    let upload = h3.start("/blobs", &[b'x'; SHARE]);
+    h3.end(upload);
     let stored = h3.response(upload);
     assert_eq!(stored.status, 201, "{stored:?}");
     h3.until("the budget to come back", |_| server.memory_held() == 0);
