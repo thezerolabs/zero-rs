@@ -11,12 +11,23 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use zero_rs_runtime::{
     DirStorage, GroupConfig, Handle, Inbound, Outcome, PeerLinks, ReplicaConfig, Runtime,
+    RuntimeConfig, RuntimeError,
 };
 use zr_core::{IdemKey, RefusalCode};
 use zr_io::{Dir, Doorbell, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_testkit::ledger::{Balance, Command, Ledger};
 
 const MS: u64 = 1_000_000;
+
+/// How long a write-and-sync may be outstanding before its partition is
+/// stalled, in these tests.
+const STALL_AFTER: Duration = Duration::from_millis(300);
+
+/// How often the runtime looks for stalls: a quarter of `stall_after`, and
+/// at least four times a second.
+fn tick(stall_after: Duration) -> Duration {
+    (stall_after / 4).min(Duration::from_millis(250))
+}
 
 /// The grace a shutdown gives the disk in these tests.
 const GRACE: Duration = Duration::from_secs(1);
@@ -287,19 +298,16 @@ fn quick(c: &mut ReplicaConfig) {
     c.request_timeout = 50 * MS;
 }
 
-/// One partition, alone or the only replica of a group of one, on a disk
-/// behind `gate`.
-fn start(disk: &SimDisk, gate: &Arc<Gate>, group: bool) -> Runtime<Ledger> {
+/// One partition, alone or the only replica of a group of one, with its
+/// data in `root`.
+fn start(root: Arc<dyn Dir>, group: bool) -> Runtime<Ledger> {
     let builder = Runtime::builder(Ledger)
         .partitions(1)
         .configure(|cfg| {
             cfg.shutdown_grace = GRACE;
+            cfg.stall_after = STALL_AFTER;
         })
-        .storage(DirStorage::new(StuckDir::wrap(
-            disk.dir("data"),
-            gate,
-            false,
-        )));
+        .storage(DirStorage::new(root));
     let builder = if group {
         let mut cfg = GroupConfig::new(9, 0, 1);
         cfg.new_group = true;
@@ -367,7 +375,7 @@ fn a_shutdown_leaves_behind_a_partition_whose_disk_never_answers(group: bool) {
     let disk = disk();
     let gate = Arc::new(Gate::default());
     let _opens = Opens(gate.clone());
-    let runtime = start(&disk, &gate, group);
+    let runtime = start(StuckDir::wrap(disk.dir("data"), &gate, false), group);
     let handle = runtime.handle();
     assert_eq!(deposit(&handle, "a", 1), 1);
 
@@ -387,7 +395,16 @@ fn a_shutdown_leaves_behind_a_partition_whose_disk_never_answers(group: bool) {
     assert!(gate.holding() > 0, "nothing was left waiting for the disk");
     let health = handle.health();
     assert!(
-        health.stopped.iter().any(|(partition, _)| *partition == 0),
+        health
+            .stopped
+            .iter()
+            .any(|(partition, reason)| *partition == 0
+                && reason.contains("left running at shutdown")),
+        "{health:?}"
+    );
+    // And it is still stalled: its write is still outstanding.
+    assert!(
+        health.stalled.iter().any(|(partition, _)| *partition == 0),
         "{health:?}"
     );
     if let Ok(outcome) = call.wait_timeout(Duration::ZERO) {
@@ -410,4 +427,158 @@ fn a_shutdown_leaves_behind_a_partition_whose_log_never_answers() {
 #[test]
 fn a_shutdown_leaves_behind_a_replica_whose_disk_thread_never_answers() {
     a_shutdown_leaves_behind_a_partition_whose_disk_never_answers(true);
+}
+
+/// Partition 0's stalls so far.
+fn stalls(handle: &Handle<Ledger>) -> u64 {
+    handle.stats_snapshot(0).unwrap().stalls
+}
+
+/// Waits until health shows partition 0 stalled, which must be no sooner
+/// than `STALL_AFTER` after `began`, before its write was begun, and no
+/// later than that and a tick, with some slack. Returns how long after
+/// `began` it was shown.
+fn wait_stalled(handle: &Handle<Ledger>, began: Instant) -> Duration {
+    loop {
+        let health = handle.health();
+        let since = began.elapsed();
+        if let Some(&(_, waited)) = health.stalled.iter().find(|(p, _)| *p == 0) {
+            assert!(since >= STALL_AFTER, "stalled after only {since:?}");
+            assert!(
+                waited >= STALL_AFTER && waited <= since,
+                "it says it waited {waited:?}, {since:?} after the command"
+            );
+            assert!(!health.is_ok(), "{health:?}");
+            return since;
+        }
+        assert!(health.is_ok(), "{health:?}");
+        let bound = STALL_AFTER + tick(STALL_AFTER) + SLACK;
+        assert!(since < bound, "not stalled after {since:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A write-and-sync of the simulated disk that never ends: the partition
+/// is shown stalled once `stall_after` has passed, and within a tick of it,
+/// counts the stall once however long it lasts, acknowledges nothing, and
+/// shuts down within its grace and the margin.
+#[test]
+fn a_write_that_never_ends_is_one_stall_and_is_never_acknowledged() {
+    let disk = disk();
+    let runtime = start(disk.dir("data"), false);
+    let handle = runtime.handle();
+    assert_eq!(deposit(&handle, "a", 1), 1);
+    assert!(handle.health().is_ok());
+    assert_eq!(stalls(&handle), 0);
+
+    disk.hang_next_write_syncs_in("data/p0000/log", 1);
+    let began = Instant::now();
+    let call = handle.command_once("a", IdemKey(2), Command::Deposit(1));
+    let seen = wait_stalled(&handle, began);
+    println!("stalled after {seen:?}, for a stall_after of {STALL_AFTER:?}");
+    assert_eq!(disk.hung(), 1);
+    assert_eq!(stalls(&handle), 1);
+    std::thread::sleep(4 * tick(STALL_AFTER));
+    assert_eq!(stalls(&handle), 1, "one stall counted more than once");
+    assert!(
+        !call.is_ready(),
+        "a command that is not durable was answered"
+    );
+
+    let took = shut_down(runtime, &Arc::new(Gate::default()));
+    println!("shut down in {took:?}, for a grace of {GRACE:?}");
+    assert!(took >= GRACE, "the shutdown gave the disk only {took:?}");
+    if let Ok(outcome) = call.wait_timeout(PATIENCE) {
+        assert!(
+            !matches!(outcome, Outcome::Accepted { .. }),
+            "a command that was never durable was acknowledged: {outcome:?}"
+        );
+    }
+}
+
+/// The same for a replica: its partition is stalled while its disk thread
+/// does not answer, and no longer once it has.
+#[test]
+fn a_replica_whose_disk_thread_does_not_answer_is_stalled_until_it_does() {
+    let disk = disk();
+    let gate = Arc::new(Gate::default());
+    let _opens = Opens(gate.clone());
+    let runtime = start(StuckDir::wrap(disk.dir("data"), &gate, false), true);
+    let handle = runtime.handle();
+    assert_eq!(deposit(&handle, "a", 1), 1);
+    assert_eq!(stalls(&handle), 0);
+
+    gate.shut();
+    let began = Instant::now();
+    let call = handle.command_once("a", IdemKey(2), Command::Deposit(1));
+    let seen = wait_stalled(&handle, began);
+    println!("stalled after {seen:?}, for a stall_after of {STALL_AFTER:?}");
+    assert_eq!(gate.holding(), 1, "the disk thread is not the one waiting");
+    assert_eq!(stalls(&handle), 1);
+    std::thread::sleep(4 * tick(STALL_AFTER));
+    assert_eq!(stalls(&handle), 1, "one stall counted more than once");
+    assert!(
+        !call.is_ready(),
+        "a command that is not durable was answered"
+    );
+
+    // The disk answers: the command is acknowledged, and the stall ends.
+    gate.open();
+    match call.wait_timeout(PATIENCE) {
+        Ok(Outcome::Accepted {
+            reply: Balance(2), ..
+        }) => {}
+        other => panic!("expected the deposit to be accepted, got {other:?}"),
+    }
+    let start = Instant::now();
+    while !handle.health().stalled.is_empty() {
+        assert!(start.elapsed() < tick(STALL_AFTER) + SLACK, "still stalled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(handle.health().is_ok(), "{:?}", handle.health());
+    assert_eq!(stalls(&handle), 1);
+    runtime.shutdown();
+}
+
+/// Writes one after another for several times `stall_after`, each one
+/// shorter: no stall.
+#[test]
+fn writes_one_after_another_for_longer_than_stall_after_are_no_stall() {
+    for group in [false, true] {
+        let disk = disk();
+        let runtime = start(disk.dir("data"), group);
+        let handle = runtime.handle();
+        assert_eq!(deposit(&handle, "warm", 1), 1);
+        let start = Instant::now();
+        let senders: Vec<_> = (0..4)
+            .map(|t| {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    let mut n = 0;
+                    while start.elapsed() < 5 * STALL_AFTER {
+                        n += 1;
+                        let idem = (t << 32) + n;
+                        deposit(&handle, &format!("k{t}"), idem);
+                    }
+                    n
+                })
+            })
+            .collect();
+        let made: u128 = senders.into_iter().map(|s| s.join().unwrap()).sum();
+        assert!(made >= 20, "only {made} writes");
+        assert_eq!(stalls(&handle), 0, "group {group}");
+        assert!(handle.health().is_ok(), "{:?}", handle.health());
+        runtime.shutdown();
+    }
+}
+
+#[test]
+fn stall_after_is_two_seconds_unless_set_and_never_zero() {
+    assert_eq!(RuntimeConfig::default().stall_after, Duration::from_secs(2));
+    let refused = Runtime::builder(Ledger)
+        .partitions(1)
+        .configure(|cfg| cfg.stall_after = Duration::ZERO)
+        .storage(DirStorage::new(disk().dir("data")))
+        .start();
+    assert!(matches!(refused, Err(RuntimeError::Config(_))));
 }
