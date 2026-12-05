@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError, Timestamp};
-use zr_io::{Dir, File, IoBuf, Pending};
+use zr_io::{Dir, File, IoBuf, Pending, StdDir, StdOptions, SyncMode};
 
 /// A time to stamp on records: the start of the last day of November 2025.
 pub const TIME: u64 = 1_764_460_800_000_000_000;
@@ -85,6 +85,58 @@ pub fn fresh_dir(group: &str, test: &str) -> PathBuf {
         fs::remove_dir_all(&dir).unwrap();
     }
     dir
+}
+
+/// The unit a sink pads its batches and headers to in `dir`, on this
+/// machine: the write unit of the directory's files, 4 KiB at least.
+pub fn unit_in(dir: &Path) -> u64 {
+    let options = StdOptions {
+        sync: SyncMode::Full,
+        uring: false,
+        ..StdOptions::default()
+    };
+    let unit = StdDir::open(dir, options).unwrap().write_unit();
+    unit.max(zr_io::MIN_WRITE_UNIT) as u64
+}
+
+/// The text of a file a sink wrote, without its padding: the spaces before
+/// the line feed of its header and of the last line of each batch. Checks
+/// that every line that ends with spaces ends on a multiple of `unit`.
+pub fn unpadded(bytes: &[u8], unit: u64) -> String {
+    let text = std::str::from_utf8(bytes).expect("a file of a sink is text");
+    let mut out = String::with_capacity(text.len());
+    let mut end = 0u64;
+    for line in text.split_inclusive('\n') {
+        end += line.len() as u64;
+        match line.strip_suffix('\n') {
+            Some(body) if body.ends_with(' ') => {
+                assert!(
+                    end.is_multiple_of(unit),
+                    "spaces end a line at {end}, not on a multiple of {unit}"
+                );
+                out.push_str(body.trim_end_matches(' '));
+                out.push('\n');
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// `text`, which begins at byte `start` of a file, padded as a sink pads a
+/// batch or a header: spaces before the line feed of its last line, so that
+/// it ends on a multiple of `unit`.
+pub fn padded(text: &str, start: u64, unit: u64) -> String {
+    let body = text.strip_suffix('\n').expect("whole lines");
+    let end = start + text.len() as u64;
+    let spaces = end.next_multiple_of(unit) - end;
+    format!("{body}{}\n", " ".repeat(spaces as usize))
+}
+
+/// The text of the file `file` of a sink in `dir`, without its padding, as
+/// [`unpadded`] gives it.
+pub fn text_of(dir: &Path, file: &str) -> String {
+    unpadded(&fs::read(dir.join(file)).unwrap(), unit_in(dir))
 }
 
 /// Adds bytes to the end of a file, as a write that was never synced would.

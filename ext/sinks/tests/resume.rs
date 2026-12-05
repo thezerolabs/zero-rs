@@ -370,7 +370,10 @@ fn crashes_and_restarts_at_any_point_lose_nothing_and_repeat_nothing() {
                         .filter(|partition| at[*partition] > 0)
                         .map(|partition| (partition as PartitionId, at[partition]))
                         .collect();
-                    fs::write(file(&dir, number + 1), common::header(&positions)).unwrap();
+                    // Padded to the write unit, as the sink writes it.
+                    let header = common::header(&positions);
+                    let header = common::padded(&header, 0, common::unit_in(&dir));
+                    fs::write(file(&dir, number + 1), header).unwrap();
                     sink = open(&dir, limit);
                     following = followers();
                     assert_eq!(sink.file_number(), number + 1);

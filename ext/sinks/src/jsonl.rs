@@ -9,7 +9,9 @@
 //! [`JsonlSink::open`] locks and whose content nothing reads.
 //!
 //! Every line is one JSON object followed by a line feed (0x0A). There
-//! are no spaces between the parts of a line and no other line breaks.
+//! are no spaces between the parts of a line and no other line breaks. The
+//! last line of a batch, and the header, can end with spaces after the
+//! closing brace, before the line feed: see "Padding".
 //!
 //! The first line of every file is its header:
 //!
@@ -43,6 +45,27 @@
 //! be larger than 2^53, which a reader that keeps numbers as doubles does
 //! not hold exactly.
 //!
+//! # Padding
+//!
+//! A write can rewrite more of a file than the bytes it was given: the page
+//! cache writes whole pages, a drive whole physical blocks. If power goes
+//! during such a write, what was around the new bytes in the same span can
+//! be lost with them. The sink never lets that span hold a record it has
+//! acknowledged: every batch, and the header of every file, ends on a
+//! multiple of the write unit of the directory's files (`Dir::write_unit`,
+//! 4 KiB or more), so the next batch starts on one (D498). The last line of
+//! a batch ends with as many spaces before its line feed as that takes, up
+//! to one less than the unit, and so does the header. A reader of JSON
+//! takes them as the white space after a value; a reader that checks a line
+//! drops them before it drops the checksum.
+//!
+//! When the sink opens and its newest file does not end on a multiple of
+//! the unit (written before batches were padded, or padded to a smaller
+//! unit, or found ending inside a batch a crash cut short), it writes
+//! nothing more into it and begins the next file at once. So a file can be
+//! much larger than the records in it: with batches of one short record,
+//! each takes a unit.
+//!
 //! # Checksums
 //!
 //! Every line ends with the member `crc32c`, last, the header's as well as
@@ -52,6 +75,7 @@
 //! `{"positions":[],"crc32c":"c7dd1acc"}` holds the CRC-32C of the 15 bytes
 //! `{"positions":[]`. A reader that checks a line drops the last 21 bytes,
 //! `,"crc32c":"c7dd1acc"}`, takes the CRC-32C of what is left, and compares.
+//! Spaces after the closing brace are padding, and go first.
 //!
 //! Files written before lines carried checksums are read as they are: their
 //! header has no `crc32c` member, and neither has any line of theirs. A
@@ -152,7 +176,8 @@
 //! writes one, and a complete line only if it is exactly as this sink
 //! writes a record, down to the escapes in a string and the padding of
 //! base64, with a position above the last of its partition and, in a file
-//! with checksums, a checksum that matches. So whatever the sink counts as
+//! with checksums, a checksum that matches. Spaces after the closing brace
+//! of either are padding, and are not part of what must match. So whatever the sink counts as
 //! delivered is a line any reader of JSON can read. A file that holds
 //! anything else, apart from the two kinds of torn end and the lost line
 //! feed described above, makes `open` fail and is left untouched: it is
@@ -290,6 +315,19 @@ const CHECKSUM_OPEN: &[u8] = b",\"crc32c\":\"";
 const CHECKSUM_LEN: usize = CHECKSUM_OPEN.len() + 8 + 2;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// Spaces, which pad the last line of a batch before its line feed.
+const SPACES: [u8; 256] = [b' '; 256];
+
+/// The most spaces a line can end with: what pads it to the largest write
+/// unit a sink takes.
+const MAX_PADDING: usize = zr_io::MAX_WRITE_UNIT - 1;
+
+/// The smallest unit the sink pads to, whatever its directory's files
+/// report: 4 KiB. Every unit it pads to is a power of two of at least this,
+/// so a line that ends with spaces ends on a multiple of it, in whichever
+/// directory it was written.
+const PAD_ALIGN: u64 = zr_io::MIN_WRITE_UNIT as u64;
 
 /// The table of CRC-32C (Castagnoli), the checksum of every line, one byte
 /// at a time.
@@ -493,6 +531,9 @@ pub struct JsonlSink {
     /// The lock file, locked for as long as the sink lives, for a sink
     /// opened by its path.
     lock: Option<fs::File>,
+    /// The write unit of the directory's files, which every batch and every
+    /// header is padded to (D498).
+    unit: u64,
 }
 
 impl JsonlSink {
@@ -542,8 +583,14 @@ impl JsonlSink {
         config: JsonlConfig,
         lock: Option<fs::File>,
     ) -> Result<JsonlSink, SinkError> {
-        let (durable, file, repair) = recover(&*dir, &config, true)?;
+        // At least 4 KiB, as the view store larger than memory lays out its
+        // journal, so that a reader knows where padding can end.
+        let unit = zr_io::check_write_unit(dir.write_unit())
+            .map_err(|error| failed("write to", &config.dir, error))?
+            .max(zr_io::MIN_WRITE_UNIT) as u64;
+        let (durable, file, repair) = recover(&*dir, &config, true, unit)?;
         let checked = durable.checked;
+        let on_unit = durable.len.is_multiple_of(unit);
         let mut sink = JsonlSink {
             config,
             dir,
@@ -554,11 +601,15 @@ impl JsonlSink {
             repeats: 0,
             repair,
             lock,
+            unit,
         };
-        if !checked {
-            // The newest file was written before lines carried checksums.
-            // Nothing more goes into it: the next file, which carries them,
-            // is begun now.
+        if !checked || !on_unit {
+            // The newest file was written before lines carried checksums,
+            // or it ends inside a write unit, where an append would go into
+            // the unit that holds its last lines: written before batches
+            // were padded, or found ending inside a batch, or padded to a
+            // smaller unit. Nothing more goes into it: the next file is
+            // begun now (D498).
             sink.rotate()?;
         }
         Ok(sink)
@@ -619,7 +670,7 @@ impl JsonlSink {
         // a zero byte, cuts and syncs before the positions are compared
         // below. What it did here is not reported, and a later start finds
         // the file as this left it and counts nothing as cut.
-        let (found, file, _) = recover(&*self.dir, &self.config, false)?;
+        let (found, file, _) = recover(&*self.dir, &self.config, false, self.unit)?;
         // Once open, the sink writes only files with checksums. A newest
         // file without them is not one it wrote.
         if found.positions != self.durable.positions || !found.checked {
@@ -691,7 +742,13 @@ impl JsonlSink {
         // before anything more is written. Nothing is waiting in the writer
         // between batches.
         self.writer = None;
-        create(&*self.dir, &self.config, next, &self.durable.positions)?;
+        create(
+            &*self.dir,
+            &self.config,
+            next,
+            &self.durable.positions,
+            self.unit,
+        )?;
         self.ready()
     }
 
@@ -737,7 +794,7 @@ impl Sink for JsonlSink {
                 self.rotate()?;
             }
             let written = match self.writer.as_mut() {
-                Some(writer) => append(writer, batch, &self.fresh),
+                Some(writer) => append(writer, batch, &self.fresh, self.durable.len, self.unit),
                 None => Err(io::Error::other("the file is not open")),
             };
             let written = match written {
@@ -862,20 +919,26 @@ impl Read for Reader<'_> {
     }
 }
 
-/// Writes the new records of a batch to the file and syncs it. Returns the
-/// number of bytes written.
+/// Writes the new records of a batch to the file, which ends at `start`,
+/// and syncs it. The last line ends with spaces before its line feed, so
+/// that the batch ends on a multiple of `unit` and the next one starts on
+/// one (D498). Returns the number of bytes written.
 fn append(
     writer: &mut BufWriter<Appender>,
     batch: &[Committed<'_>],
     fresh: &[bool],
+    start: u64,
+    unit: u64,
 ) -> io::Result<u64> {
     let mut out = Counted {
         inner: &mut *writer,
         written: 0,
     };
-    for (record, fresh) in batch.iter().zip(fresh) {
+    let last = fresh.iter().rposition(|fresh| *fresh);
+    for (index, (record, fresh)) in batch.iter().zip(fresh).enumerate() {
         if *fresh {
-            write_record_line(&mut out, record)?;
+            let pad = (Some(index) == last).then_some((start + out.written, unit));
+            write_record_line(&mut out, record, pad)?;
         }
     }
     let written = out.written;
@@ -884,22 +947,41 @@ fn append(
     Ok(written)
 }
 
-/// Writes the line of a record, with its checksum.
-fn write_record_line<W: Write>(out: &mut W, record: &Committed<'_>) -> io::Result<()> {
+/// Writes the line of a record, with its checksum. With `pad`, the offset
+/// in the file where the line starts and a write unit, it ends with as many
+/// spaces before its line feed as end it on a multiple of the unit.
+fn write_record_line<W: Write>(
+    out: &mut W,
+    record: &Committed<'_>,
+    pad: Option<(u64, u64)>,
+) -> io::Result<()> {
     let mut line = Checked::new(out);
     format::write_record(&mut line, record)?;
-    line.finish()
+    line.finish(pad)
 }
 
 /// Writes the header line of a file begun when the last positions delivered
-/// were `positions`, with its checksum.
+/// were `positions`, with its checksum, and with spaces before its line
+/// feed that end it on a multiple of `unit`: the first batch starts on the
+/// next unit.
 fn write_header_line<W: Write>(
     out: &mut W,
     positions: &BTreeMap<PartitionId, Lsn>,
+    unit: u64,
 ) -> io::Result<()> {
     let mut line = Checked::new(out);
     format::write_header(&mut line, positions)?;
-    line.finish()
+    line.finish(Some((0, unit)))
+}
+
+/// Writes `count` spaces.
+fn write_spaces<W: Write>(out: &mut W, mut count: u64) -> io::Result<()> {
+    while count > 0 {
+        let n = count.min(SPACES.len() as u64) as usize;
+        out.write_all(&SPACES[..n])?;
+        count -= n as u64;
+    }
+    Ok(())
 }
 
 /// Gives a line its checksum as it is written. It passes the line on and
@@ -914,6 +996,8 @@ struct Checked<'a, W> {
     held: [u8; 2],
     /// How many of them there are.
     count: usize,
+    /// How many bytes have been passed on.
+    passed: u64,
 }
 
 impl<'a, W: Write> Checked<'a, W> {
@@ -923,24 +1007,32 @@ impl<'a, W: Write> Checked<'a, W> {
             crc: 0,
             held: [0; 2],
             count: 0,
+            passed: 0,
         }
     }
 
     fn pass(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.inner.write_all(bytes)?;
         self.crc = crc32c_append(self.crc, bytes);
+        self.passed += bytes.len() as u64;
         Ok(())
     }
 
     /// Ends the line with its checksum, its closing brace and its line
-    /// feed.
-    fn finish(self) -> io::Result<()> {
+    /// feed. With `pad`, the offset where the line starts and a write unit,
+    /// spaces go before the line feed, as many as end the line on a
+    /// multiple of the unit.
+    fn finish(self, pad: Option<(u64, u64)>) -> io::Result<()> {
         if self.held[..self.count] != b"}\n"[..] {
             return Err(io::Error::other(
                 "a line did not end with a closing brace and a line feed",
             ));
         }
         self.inner.write_all(&checksum_end(self.crc))?;
+        if let Some((start, unit)) = pad {
+            let end = start + self.passed + CHECKSUM_LEN as u64 + 1;
+            write_spaces(self.inner, end.next_multiple_of(unit) - end)?;
+        }
         self.inner.write_all(b"\n")
     }
 }
@@ -1084,6 +1176,7 @@ fn create(
     config: &JsonlConfig,
     number: u64,
     positions: &BTreeMap<PartitionId, Lsn>,
+    unit: u64,
 ) -> Result<(), SinkError> {
     let name = config.file_name(number);
     let path = config.file_path(number);
@@ -1098,7 +1191,7 @@ fn create(
         Err(error) => return Err(failed("look for", &path, error)),
     }
     let mut header = Vec::new();
-    write_header_line(&mut header, positions)
+    write_header_line(&mut header, positions, unit)
         .map_err(|error| failed("write the header of", &path, error))?;
     let tmp = format!("{name}.tmp");
     let tmp_path = config.dir.join(&tmp);
@@ -1147,7 +1240,8 @@ fn cut_back(dir: &dyn Dir, config: &JsonlConfig, number: u64, len: u64) -> Resul
 
 /// Finds the newest file, reads it, cuts off a torn end, and writes again
 /// the line feed of a last record that lost it. With `create_first`, a
-/// directory that holds no file of this sink gets the first one.
+/// directory that holds no file of this sink gets the first one, its header
+/// padded to `unit`.
 ///
 /// Returns what the files hold, the end of the newest file, and what
 /// putting that file right took.
@@ -1155,11 +1249,12 @@ fn recover(
     dir: &dyn Dir,
     config: &JsonlConfig,
     create_first: bool,
+    unit: u64,
 ) -> Result<(Durable, Appender, Repair), SinkError> {
     let number = match newest(dir, config)? {
         Some(number) => number,
         None if create_first => {
-            create(dir, config, 1, &BTreeMap::new())?;
+            create(dir, config, 1, &BTreeMap::new(), unit)?;
             1
         }
         None => {
@@ -1257,6 +1352,9 @@ struct Line {
     zero: bool,
     /// For a line of a file with checksums, what its checksum needs.
     check: Option<Check>,
+    /// The spaces at the end of what has been taken, held back: padding if
+    /// the line ends there, and part of the line if more follows them.
+    spaces: u64,
 }
 
 /// What a line of a file with checksums keeps for its checksum: the CRC-32C
@@ -1278,6 +1376,7 @@ impl Line {
             len: 0,
             zero: false,
             check: None,
+            spaces: 0,
         }
     }
 
@@ -1293,10 +1392,26 @@ impl Line {
         }
     }
 
-    /// Takes the next bytes of the line.
+    /// Takes the next bytes of the line. Spaces at its end are padding,
+    /// which neither the record nor its checksum covers (D498).
     fn push(&mut self, bytes: &[u8]) {
         self.zero = self.zero || bytes.contains(&0);
         self.len += bytes.len() as u64;
+        let Some(last) = bytes.iter().rposition(|byte| *byte != b' ') else {
+            self.spaces += bytes.len() as u64;
+            return;
+        };
+        while self.spaces > 0 {
+            let n = self.spaces.min(SPACES.len() as u64) as usize;
+            self.take(&SPACES[..n]);
+            self.spaces -= n as u64;
+        }
+        self.take(&bytes[..=last]);
+        self.spaces = (bytes.len() - last - 1) as u64;
+    }
+
+    /// Takes bytes of the line that are not padding.
+    fn take(&mut self, bytes: &[u8]) {
         let Some(check) = &mut self.check else {
             self.record.push(bytes);
             return;
@@ -1370,7 +1485,7 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
     };
     let mut header = Vec::new();
     (&mut reader)
-        .take(longest + CHECKSUM_LEN as u64)
+        .take(longest + (CHECKSUM_LEN + MAX_PADDING) as u64)
         .read_until(b'\n', &mut header)
         .map_err(read)?;
     if header.pop() != Some(b'\n') {
@@ -1378,6 +1493,12 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
     }
     // How much of the file has been taken from the reader.
     let mut taken = header.len() as u64 + 1;
+    // The spaces that pad the header to the write unit.
+    let mut padding = 0;
+    while header.last() == Some(&b' ') {
+        header.pop();
+        padding += 1;
+    }
     // A header that ends with a checksum says the file's lines carry them.
     let end = header.len().saturating_sub(CHECKSUM_LEN);
     let checked = match checksum_of(&header[end..]) {
@@ -1390,17 +1511,21 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
             header.push(b'}');
             true
         }
-        None if taken > longest => return Err(too_long()),
+        None if header.len() as u64 >= longest => return Err(too_long()),
         None => false,
     };
+    let not_ours = || {
+        SinkError(format!(
+            "{} does not begin with a header this sink wrote",
+            path.display()
+        ))
+    };
+    if !padded(checked, padding, taken) {
+        return Err(not_ours());
+    }
     let mut positions = match format::parse_header(&header, max_partitions) {
         Ok(positions) => positions,
-        Err(HeaderError::Malformed) => {
-            return Err(SinkError(format!(
-                "{} does not begin with a header this sink wrote",
-                path.display()
-            )));
-        }
+        Err(HeaderError::Malformed) => return Err(not_ours()),
         Err(HeaderError::TooManyPartitions) => return Err(too_many(path, max_partitions)),
     };
 
@@ -1443,7 +1568,8 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
             };
             line.push(&rest[..at]);
             used += at + 1;
-            let whole = in_order(&line, &mut positions, path, max_partitions)?;
+            let whole = padded(checked, line.spaces, taken + used as u64)
+                && in_order(&line, &mut positions, path, max_partitions)?;
             if whole {
                 records += 1;
                 len = taken + used as u64;
@@ -1475,10 +1601,15 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
     if let Some(last) = held {
         let mut whole = false;
         if checked {
-            whole = in_order(&line, &mut positions, path, max_partitions)?;
+            // The line ends one byte after it if `last` is its line feed
+            // turned into another byte, and two after it if `last` is part
+            // of the line, which then lost only its line feed.
+            whole = padded(checked, line.spaces, len + line.len + 1)
+                && in_order(&line, &mut positions, path, max_partitions)?;
             if !whole {
                 line.push(&[last]);
-                whole = in_order(&line, &mut positions, path, max_partitions)?;
+                whole = padded(checked, line.spaces, len + line.len + 1)
+                    && in_order(&line, &mut positions, path, max_partitions)?;
             }
         }
         if whole {
@@ -1497,6 +1628,15 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
         checked,
         mended,
     })
+}
+
+/// Whether the spaces a line ends with, `spaces` of them before the line
+/// feed that ends it at `end` in its file, are padding as a sink writes it:
+/// none, or, in a file with checksums, spaces that end the line on a
+/// multiple of [`PAD_ALIGN`]. A file written before lines carried checksums
+/// was never padded.
+fn padded(checked: bool, spaces: u64, end: u64) -> bool {
+    spaces == 0 || (checked && end.is_multiple_of(PAD_ALIGN))
 }
 
 /// Whether a line is a record, with a position above its partition's last,
@@ -1605,13 +1745,16 @@ mod tests {
         out
     }
 
-    /// The lines of these records with their checksums, as the sink writes
-    /// them now.
-    fn checked_lines(records: &[Rec]) -> Vec<u8> {
+    /// The lines of these records as the sink writes them in one batch
+    /// that starts at `start` in its file: with their checksums, the last
+    /// one padded with spaces to a multiple of `unit`.
+    fn batch_lines(records: &[Rec], start: u64, unit: u64) -> Vec<u8> {
         let mut out = Vec::new();
-        for record in records {
-            write_record_line(&mut out, &committed(record)).unwrap();
+        for (index, record) in records.iter().enumerate() {
+            let pad = (index + 1 == records.len()).then(|| (start + out.len() as u64, unit));
+            write_record_line(&mut out, &committed(record), pad).unwrap();
         }
+        assert!((start + out.len() as u64).is_multiple_of(unit));
         out
     }
 
@@ -1965,6 +2108,62 @@ mod tests {
     }
 
     #[test]
+    fn spaces_before_a_line_feed_are_padding_only_where_a_sink_pads() {
+        // A header and a batch padded to a unit, of 4 KiB or of 16 KiB, as
+        // the sink writes them: every line is read.
+        let records = [rec(0, 1, "a", &["one"]), rec(0, 2, "b", &["two"])];
+        let padded = |unit: u64| {
+            let mut bytes = Vec::new();
+            write_header_line(&mut bytes, &positions(&[]), unit).unwrap();
+            assert_eq!(bytes.len() as u64, unit);
+            bytes.extend_from_slice(&batch_lines(&records, unit, unit));
+            bytes
+        };
+        for unit in [4096, 16384] {
+            let found = scan(&padded(unit)[..], name(), 16).unwrap();
+            assert_eq!((found.records, found.len), (2, 2 * unit), "{unit}");
+            assert!(!found.torn && !found.mended, "{unit}");
+        }
+        let bytes = padded(4096);
+        // A space more or less before the last line feed: the line no longer
+        // ends on a multiple of 4 KiB, and is not as a sink writes it.
+        for changed in [
+            [&bytes[..8190], &b"\n"[..]].concat(),
+            [&bytes[..8191], &b" \n"[..]].concat(),
+        ] {
+            let error = scan(&changed[..], name(), 16).unwrap_err();
+            assert!(error.0.contains("line 3 of"), "{error}");
+        }
+        // Spaces after a line that does not end its batch.
+        let first = bytes[4096..].iter().position(|b| *b == b'\n').unwrap() + 4096;
+        let changed = [&bytes[..first], &b" "[..], &bytes[first..]].concat();
+        let error = scan(&changed[..], name(), 16).unwrap_err();
+        assert!(error.0.contains("line 2 of"), "{error}");
+        // A header whose spaces do not end it on 4 KiB.
+        let changed = [&bytes[..4094], &b"\n"[..]].concat();
+        let error = scan(&changed[..], name(), 16).unwrap_err();
+        assert!(error.0.contains("does not begin with a header"), "{error}");
+        // A file without checksums was never padded.
+        let (mut old, _) = file(&[], &records);
+        old.truncate(old.len() - 1);
+        old.extend_from_slice(b" \n");
+        assert!(scan(&old[..], name(), 16).is_err());
+
+        // Cut inside the padding of the last line, the line is the torn
+        // end of a write and goes; cut just before its line feed, it lost
+        // only its line feed and is kept.
+        let found = scan(&bytes[..8000], name(), 16).unwrap();
+        assert_eq!(
+            (found.records, found.len, found.torn),
+            (1, first as u64 + 1, true)
+        );
+        let found = scan(&bytes[..8190], name(), 16).unwrap();
+        assert_eq!((found.records, found.torn, found.mended), (1, true, false));
+        let found = scan(&bytes[..8191], name(), 16).unwrap();
+        assert_eq!((found.records, found.len, found.mended), (2, 8192, true));
+    }
+
+    #[test]
     fn a_file_with_too_many_partitions_is_refused() {
         let records = sample();
         let (bytes, _) = file(&HEADER, &records);
@@ -2141,10 +2340,10 @@ mod tests {
     /// records, and where each of its lines ends, the header's end first.
     fn checked_file(header: &[(PartitionId, u64)], records: &[Rec]) -> (Vec<u8>, Vec<usize>) {
         let mut bytes = Vec::new();
-        write_header_line(&mut bytes, &positions(header)).unwrap();
+        write_header_line(&mut bytes, &positions(header), 1).unwrap();
         let mut ends = vec![bytes.len()];
         for record in records {
-            write_record_line(&mut bytes, &committed(record)).unwrap();
+            write_record_line(&mut bytes, &committed(record), None).unwrap();
             ends.push(bytes.len());
         }
         (bytes, ends)
@@ -2202,7 +2401,7 @@ mod tests {
             format::write_record(&mut plain, &committed(&record)).unwrap();
             let expected = with_checksum(&plain);
             let mut whole = Vec::new();
-            write_record_line(&mut whole, &committed(&record)).unwrap();
+            write_record_line(&mut whole, &committed(&record), None).unwrap();
             assert_eq!(whole, expected);
             for size in 1..=plain.len() {
                 let mut out = Vec::new();
@@ -2211,14 +2410,14 @@ mod tests {
                     line.write_all(piece).unwrap();
                     line.write_all(b"").unwrap();
                 }
-                line.finish().unwrap();
+                line.finish(None).unwrap();
                 assert_eq!(out, expected, "pieces of {size}");
             }
         }
         let mut plain = Vec::new();
         format::write_header(&mut plain, &positions(&HEADER)).unwrap();
         let mut out = Vec::new();
-        write_header_line(&mut out, &positions(&HEADER)).unwrap();
+        write_header_line(&mut out, &positions(&HEADER), 1).unwrap();
         assert_eq!(out, with_checksum(&plain));
         // A line that does not end as every line of this sink does is not
         // finished.
@@ -2226,17 +2425,21 @@ mod tests {
             let mut out = Vec::new();
             let mut line = Checked::new(&mut out);
             line.write_all(text).unwrap();
-            assert!(line.finish().is_err(), "{}", String::from_utf8_lossy(text));
+            assert!(
+                line.finish(None).is_err(),
+                "{}",
+                String::from_utf8_lossy(text)
+            );
         }
     }
 
     #[test]
     fn the_lines_the_documentation_shows_are_the_lines_written() {
         let mut out = Vec::new();
-        write_header_line(&mut out, &BTreeMap::new()).unwrap();
+        write_header_line(&mut out, &BTreeMap::new(), 1).unwrap();
         assert_eq!(out, b"{\"positions\":[],\"crc32c\":\"c7dd1acc\"}\n");
         let mut out = Vec::new();
-        write_header_line(&mut out, &positions(&HEADER)).unwrap();
+        write_header_line(&mut out, &positions(&HEADER), 1).unwrap();
         assert_eq!(
             out,
             b"{\"positions\":[[0,41],[3,7]],\"crc32c\":\"a5af624a\"}\n"
@@ -2250,7 +2453,7 @@ mod tests {
             facts: facts.to_vec(),
         };
         let mut out = Vec::new();
-        write_record_line(&mut out, &record).unwrap();
+        write_record_line(&mut out, &record, None).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "{\"partition\":0,\"position\":42,\"time\":1764460800000000000,\
@@ -2651,6 +2854,9 @@ mod tests {
         let held = fs::read(&path).unwrap();
         assert_eq!(sink.durable.len, held.len() as u64);
         assert_eq!(sink.durable.records, 2);
+        // The header and the batch each end on the write unit.
+        assert!(held.len() as u64 >= 2 * sink.unit);
+        assert!((held.len() as u64).is_multiple_of(sink.unit));
         (sink, path, held)
     }
 
@@ -2679,7 +2885,7 @@ mod tests {
         deliver(&mut sink, &next_batch()).unwrap();
         assert_eq!(sink.position(0).unwrap(), Lsn(4));
         let mut whole = held.clone();
-        whole.extend_from_slice(&checked_lines(&next_batch()));
+        whole.extend_from_slice(&batch_lines(&next_batch(), held.len() as u64, sink.unit));
         assert_eq!(fs::read(&path).unwrap(), whole);
         assert_eq!(sink.durable.len, whole.len() as u64);
         assert_eq!(sink.repeats(), 0);
@@ -2703,7 +2909,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), held);
         deliver(&mut sink, &next_batch()).unwrap();
         let mut whole = held.clone();
-        whole.extend_from_slice(&checked_lines(&next_batch()));
+        whole.extend_from_slice(&batch_lines(&next_batch(), held.len() as u64, sink.unit));
         assert_eq!(fs::read(&path).unwrap(), whole);
     }
 
@@ -2720,7 +2926,11 @@ mod tests {
         assert_eq!(sink.position(0).unwrap(), Lsn(2));
         assert_eq!(sink.position(1).unwrap(), Lsn(1));
         let mut whole = held.clone();
-        whole.extend_from_slice(&checked_lines(&[rec(1, 1, "other", &["partition"])]));
+        whole.extend_from_slice(&batch_lines(
+            &[rec(1, 1, "other", &["partition"])],
+            held.len() as u64,
+            sink.unit,
+        ));
         assert_eq!(fs::read(&path).unwrap(), whole);
     }
 
@@ -2739,7 +2949,8 @@ mod tests {
 
         // As long, and holding other records.
         let (mut other, _) = file(&[], &[rec(0, 1, "a", &["one"]), rec(1, 1, "b", &["two"])]);
-        other.extend_from_slice(&lines(&[rec(1, 2, "padding", &["to be long enough"])]));
+        let long = "to be long enough ".repeat(held.len() / 16);
+        other.extend_from_slice(&lines(&[rec(1, 2, "padding", &[&long])]));
         assert!(other.len() > held.len());
         fs::write(&path, &other).unwrap();
         let error = sink.position(0).unwrap_err();
@@ -2757,7 +2968,7 @@ mod tests {
         assert_eq!(sink.position(0).unwrap(), Lsn(2));
         deliver(&mut sink, &next_batch()).unwrap();
         let mut whole = held.clone();
-        whole.extend_from_slice(&checked_lines(&next_batch()));
+        whole.extend_from_slice(&batch_lines(&next_batch(), held.len() as u64, sink.unit));
         assert_eq!(fs::read(&path).unwrap(), whole);
     }
 

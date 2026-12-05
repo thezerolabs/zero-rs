@@ -54,9 +54,10 @@ fn committed(lsn: u64, payload: &[u8]) -> Committed<'_> {
     }
 }
 
-/// The lines of the sink's first file after its header.
+/// The lines of the sink's first file after its header, without the
+/// padding.
 fn lines(dir: &Path) -> Vec<String> {
-    let text = fs::read_to_string(dir.join("facts-000001.jsonl")).unwrap();
+    let text = common::text_of(dir, "facts-000001.jsonl");
     text.strip_prefix(HEADER)
         .expect("the file begins with its header")
         .split_inclusive('\n')
@@ -106,15 +107,20 @@ fn a_group_record_is_written_as_an_applications_record_with_no_key_and_no_facts_
     assert_ne!(group, plain);
 
     let mut files = Vec::new();
+    let mut unit = 0;
     for (name, payload) in [("as-group", &group), ("as-plain", &plain)] {
         let dir = dir(name);
         let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
         sink.deliver(&[committed(1, payload)]).unwrap();
         files.push(fs::read(dir.join("facts-000001.jsonl")).unwrap());
+        unit = common::unit_in(&dir);
     }
-    assert_eq!(files[0], files[1], "byte for byte, checksum included");
     assert_eq!(
-        String::from_utf8(files[0].clone()).unwrap(),
+        files[0], files[1],
+        "byte for byte, checksum and padding included"
+    );
+    assert_eq!(
+        common::unpadded(&files[0], unit),
         format!(
             "{HEADER}{}",
             common::line(&Rec {

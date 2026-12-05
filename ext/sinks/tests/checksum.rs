@@ -201,10 +201,10 @@ fn files_written_before_checksums_are_read_and_the_sink_goes_on_in_a_new_file() 
     deliver(&mut sink, &run(0, 3..=5)).unwrap();
     drop(sink);
     assert_eq!(fs::read_to_string(&first).unwrap(), old);
-    // The new file carries checksums from its header on.
+    // The new file carries checksums from its header on, and padding.
     let positions = BTreeMap::from([(0, 3), (1, 2)]);
     assert_eq!(
-        fs::read_to_string(dir.join("facts-000002.jsonl")).unwrap(),
+        common::text_of(&dir, "facts-000002.jsonl"),
         format!(
             "{}{}",
             common::header(&positions),

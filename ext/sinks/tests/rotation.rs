@@ -28,13 +28,38 @@ fn file(dir: &Path, number: u64) -> PathBuf {
     JsonlConfig::new(dir).file_path(number)
 }
 
+/// Makes the directory, and returns it and the write unit a sink pads to
+/// there, on which these tests set their limits.
+fn made(test: &str) -> (PathBuf, u64) {
+    let dir = dir(test);
+    fs::create_dir_all(&dir).unwrap();
+    let unit = common::unit_in(&dir);
+    (dir, unit)
+}
+
+/// The run of plain records of partition 0 from `from` on whose lines take
+/// at least `bytes`.
+fn spanning(from: u64, bytes: u64) -> Vec<Rec> {
+    let mut records = Vec::new();
+    let mut taken = 0;
+    while taken < bytes {
+        let record = Rec::plain(0, from + records.len() as u64);
+        taken += common::line(&record).len() as u64;
+        records.push(record);
+    }
+    records
+}
+
 /// What each file should hold, byte for byte, after these batches were
 /// delivered in turn to a sink with this limit: a batch goes into the next
 /// file once the one being written holds a record and has reached the
-/// limit.
-fn files_for(batches: &[Vec<Rec>], limit: u64) -> Vec<String> {
+/// limit. The header and each batch are padded to the write unit `unit`.
+fn files_for(batches: &[Vec<Rec>], limit: u64, unit: u64) -> Vec<String> {
     let mut positions: BTreeMap<PartitionId, u64> = BTreeMap::new();
-    let mut files = vec![common::header(&positions)];
+    let header = |positions: &BTreeMap<PartitionId, u64>| {
+        common::padded(&common::header(positions), 0, unit)
+    };
+    let mut files = vec![header(&positions)];
     let mut records = 0;
     for batch in batches {
         if batch.is_empty() {
@@ -42,12 +67,13 @@ fn files_for(batches: &[Vec<Rec>], limit: u64) -> Vec<String> {
         }
         let current = files.last().unwrap();
         if records > 0 && current.len() as u64 >= limit {
-            files.push(common::header(&positions));
+            files.push(header(&positions));
             records = 0;
         }
         let current = files.last_mut().unwrap();
+        let lines: String = batch.iter().map(common::line).collect();
+        current.push_str(&common::padded(&lines, current.len() as u64, unit));
         for record in batch {
-            current.push_str(&common::line(record));
             positions.insert(record.partition, record.lsn);
             records += 1;
         }
@@ -58,7 +84,7 @@ fn files_for(batches: &[Vec<Rec>], limit: u64) -> Vec<String> {
 /// Checks that the directory holds exactly the files those batches make,
 /// and the lock file.
 fn check_files(dir: &Path, batches: &[Vec<Rec>], limit: u64) {
-    let expected = files_for(batches, limit);
+    let expected = files_for(batches, limit, common::unit_in(dir));
     let mut names: Vec<String> = (1..=expected.len() as u64)
         .map(|number| format!("facts-{number:06}.jsonl"))
         .collect();
@@ -77,8 +103,10 @@ fn check_files(dir: &Path, batches: &[Vec<Rec>], limit: u64) {
 
 #[test]
 fn a_file_that_has_reached_its_size_is_followed_by_the_next() {
-    let dir = dir("size");
-    let limit = 400;
+    // A batch of one record takes one write unit, and so does the header:
+    // a file reaches the limit with its third batch.
+    let (dir, unit) = made("size");
+    let limit = 3 * unit + 400;
     let mut sink = open(&dir, limit);
     assert_eq!(sink.file_number(), 1);
     let batches: Vec<Vec<Rec>> = (1..=18).map(|lsn| run(0, lsn..=lsn)).collect();
@@ -92,12 +120,13 @@ fn a_file_that_has_reached_its_size_is_followed_by_the_next() {
     assert_eq!(sink.file_number(), files.len() as u64);
     let (_, full) = files.split_last().unwrap();
     for (number, path) in full {
-        // Each reached the size with its last record, and not before.
+        // Each reached the size with its last batch, one record padded to
+        // the unit, and not before.
         let len = fs::metadata(path).unwrap().len();
         let (_, records) = common::read_file(path);
-        let last_line = common::line(records.last().unwrap()).len() as u64;
+        assert_eq!(records.len(), 3, "file {number}");
         assert!(len >= limit, "file {number} is {len} bytes");
-        assert!(len - last_line < limit, "file {number} is {len} bytes");
+        assert!(len - unit < limit, "file {number} is {len} bytes");
     }
     check_files(&dir, &batches, limit);
     assert_eq!(common::read_sink(&dir, "facts"), run(0, 1..=18));
@@ -105,14 +134,20 @@ fn a_file_that_has_reached_its_size_is_followed_by_the_next() {
 
 #[test]
 fn a_batch_is_never_split_between_files() {
-    let dir = dir("whole-batches");
-    let limit = 300;
+    let (dir, unit) = made("whole-batches");
+    let limit = 3 * unit;
     let mut sink = open(&dir, limit);
+    // The first batch takes more than two units, the third more than three
+    // times the limit.
+    let first = spanning(1, 2 * unit + 1);
+    let second = (first.len() + 1) as u64;
+    let third = spanning(second + 1, 3 * limit + 1);
+    let fourth = second + third.len() as u64 + 1;
     let batches = [
-        run(0, 1..=5),
-        run(0, 6..=6),
-        run(0, 7..=15),
-        run(0, 16..=17),
+        first.clone(),
+        run(0, second..=second),
+        third.clone(),
+        run(0, fourth..=fourth + 1),
     ];
     for batch in &batches {
         deliver(&mut sink, batch).unwrap();
@@ -121,10 +156,16 @@ fn a_batch_is_never_split_between_files() {
 
     // The first batch alone passes the limit and stays whole. The second
     // begins a file and leaves room, so the third follows it there, all
-    // nine records of it, however far past the limit that goes.
-    assert_eq!(common::read_file(&file(&dir, 1)).1, run(0, 1..=5));
-    assert_eq!(common::read_file(&file(&dir, 2)).1, run(0, 6..=15));
-    assert_eq!(common::read_file(&file(&dir, 3)).1, run(0, 16..=17));
+    // of it, however far past the limit that goes.
+    assert_eq!(common::read_file(&file(&dir, 1)).1, first);
+    assert_eq!(
+        common::read_file(&file(&dir, 2)).1,
+        [run(0, second..=second), third].concat()
+    );
+    assert_eq!(
+        common::read_file(&file(&dir, 3)).1,
+        run(0, fourth..=fourth + 1)
+    );
     assert!(fs::metadata(file(&dir, 2)).unwrap().len() > 3 * limit);
     check_files(&dir, &batches, limit);
 }
@@ -161,8 +202,9 @@ fn the_next_file_waits_for_a_first_record() {
 
 #[test]
 fn every_header_says_where_each_partition_was() {
-    let dir = dir("headers");
-    let limit = 500;
+    // A file reaches the limit with its second batch.
+    let (dir, unit) = made("headers");
+    let limit = 3 * unit;
     let mut sink = open(&dir, limit);
     let mut rng = Rng::new(0x4EAD);
     let mut next = [1u64; 4];
@@ -202,8 +244,9 @@ fn every_header_says_where_each_partition_was() {
 
 #[test]
 fn a_start_goes_on_from_the_newest_file() {
-    let dir = dir("newest");
-    let limit = 300;
+    // A file reaches the limit with its third batch of one record.
+    let (dir, unit) = made("newest");
+    let limit = 3 * unit + 1;
     let mut batches: Vec<Vec<Rec>> = (1..=7).map(|lsn| run(0, lsn..=lsn)).collect();
     let mut sink = open(&dir, limit);
     for batch in &batches {
@@ -361,8 +404,10 @@ fn a_file_that_holds_only_its_header_is_the_newest() {
     deliver(&mut sink, &run(2, 1..=1)).unwrap();
     assert_eq!(sink.file_number(), 2);
     drop(sink);
+    // The header padded to the write unit, as the sink writes it.
     let positions = BTreeMap::from([(0, 2), (2, 1)]);
-    fs::write(file(&dir, 3), common::header(&positions)).unwrap();
+    let header = common::padded(&common::header(&positions), 0, common::unit_in(&dir));
+    fs::write(file(&dir, 3), header).unwrap();
 
     let mut sink = open(&dir, limit);
     assert_eq!(sink.file_number(), 3);

@@ -26,8 +26,8 @@ fn accepting_gaps(dir: &Path) -> JsonlConfig {
 }
 
 /// Delivers the records to a new sink as one batch, and returns the text of
-/// its file after the header, with the checksum of each line checked and
-/// taken out.
+/// its file after the header, with the padding taken out and the checksum
+/// of each line checked and taken out.
 fn written(test: &str, records: &[Rec]) -> String {
     written_by(JsonlConfig::new(dir(test)), records)
 }
@@ -37,7 +37,7 @@ fn written_by(config: JsonlConfig, records: &[Rec]) -> String {
     let dir = config.dir.clone();
     let mut sink = JsonlSink::open(config).unwrap();
     deliver(&mut sink, records).unwrap();
-    let text = fs::read_to_string(dir.join("facts-000001.jsonl")).unwrap();
+    let text = common::text_of(&dir, "facts-000001.jsonl");
     text.strip_prefix(HEADER)
         .expect("the file begins with its header")
         .split_inclusive('\n')
@@ -65,10 +65,11 @@ fn a_new_sink_begins_its_first_file_with_an_empty_header() {
     assert_eq!(sink.position(0).unwrap(), Lsn::ZERO);
     assert_eq!(sink.position(u32::MAX).unwrap(), Lsn::ZERO);
     assert_eq!(common::names(&dir), ["facts-000001.jsonl", "facts.lock"]);
-    assert_eq!(
-        fs::read_to_string(dir.join("facts-000001.jsonl")).unwrap(),
-        HEADER
-    );
+    // The header, padded to the write unit.
+    let unit = common::unit_in(&dir);
+    let file = fs::read_to_string(dir.join("facts-000001.jsonl")).unwrap();
+    assert_eq!(file.len() as u64, unit);
+    assert_eq!(common::unpadded(file.as_bytes(), unit), HEADER);
     assert_eq!(sink.config(), &JsonlConfig::new(&dir));
 }
 
@@ -319,8 +320,9 @@ fn every_line_reads_back_as_what_was_delivered() {
     drop(sink);
 
     let path = dir.join("facts-000001.jsonl");
-    let text = fs::read_to_string(&path).expect("the file is text");
-    // The sink wrote what the slow and obvious writer writes.
+    let raw = fs::read(&path).unwrap();
+    let text = common::unpadded(&raw, common::unit_in(&dir));
+    // The sink wrote what the slow and obvious writer writes, and padding.
     assert_eq!(text, format!("{HEADER}{}", common::lines(&delivered)));
     // Lines end with a line feed and hold no other control character, nor a
     // separator that a reader of lines might break at.
@@ -349,7 +351,7 @@ fn every_line_reads_back_as_what_was_delivered() {
         assert!(last < *next);
         assert_eq!(sink.position(partition as u32).unwrap(), Lsn(last));
     }
-    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(fs::read(&path).unwrap(), raw);
 }
 
 #[test]
@@ -375,14 +377,17 @@ fn large_keys_and_facts_are_written_whole() {
     drop(sink);
 
     let path = dir.join("facts-000001.jsonl");
-    let written = fs::read_to_string(&path).unwrap();
-    assert_eq!(written, format!("{HEADER}{}", common::lines(&records)));
+    let written = fs::read(&path).unwrap();
+    assert_eq!(
+        common::unpadded(&written, common::unit_in(&dir)),
+        format!("{HEADER}{}", common::lines(&records))
+    );
     assert_eq!(common::read_file(&path).1, records);
 
     let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
     assert_eq!(sink.position(0).unwrap(), Lsn(2));
     assert_eq!(sink.position(1).unwrap(), Lsn(1));
-    assert_eq!(fs::read_to_string(&path).unwrap(), written);
+    assert_eq!(fs::read(&path).unwrap(), written);
 }
 
 #[test]

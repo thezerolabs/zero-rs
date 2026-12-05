@@ -79,7 +79,7 @@ fn the_position_survives_a_restart() {
     let all = [run(0, 1..=3), run(1, 1..=2), run(0, 4..=5), run(3, 1..=1)].concat();
     assert_eq!(common::read_sink(&dir, "facts"), all);
     assert_eq!(
-        fs::read_to_string(first(&dir)).unwrap(),
+        common::text_of(&dir, "facts-000001.jsonl"),
         format!("{HEADER}{}", common::lines(&all))
     );
 }
@@ -131,6 +131,50 @@ fn a_torn_final_line_is_cut_off() {
 }
 
 #[test]
+fn a_newest_file_written_without_padding_takes_no_more_and_the_next_file_is_begun() {
+    // A file as a sink wrote it before its batches were padded to the
+    // write unit: lines with checksums, and no spaces before a line feed.
+    // Its last unit holds acknowledged records, so nothing more goes into
+    // it (D498).
+    let dir = dir("unpadded");
+    fs::create_dir_all(&dir).unwrap();
+    let old = format!(
+        "{}{}",
+        common::header(&std::collections::BTreeMap::new()),
+        common::lines(&run(0, 1..=3))
+    );
+    fs::write(first(&dir), &old).unwrap();
+
+    let mut sink = open(&dir);
+    assert_eq!(sink.position(0).unwrap(), Lsn(3));
+    assert_eq!(sink.file_number(), 2);
+    assert_eq!((sink.cut_at_open(), sink.mended_at_open()), (0, false));
+    deliver(&mut sink, &run(0, 3..=5)).unwrap();
+    assert_eq!(sink.repeats(), 1);
+    drop(sink);
+    assert_eq!(fs::read_to_string(first(&dir)).unwrap(), old);
+    let positions = std::collections::BTreeMap::from([(0, 3)]);
+    assert_eq!(
+        common::text_of(&dir, "facts-000002.jsonl"),
+        format!(
+            "{}{}",
+            common::header(&positions),
+            common::lines(&run(0, 4..=5))
+        )
+    );
+    assert_eq!(common::read_sink(&dir, "facts"), run(0, 1..=5));
+
+    // Opened again, it goes on in the new file, which ends on the unit.
+    let sink = open(&dir);
+    assert_eq!(sink.file_number(), 2);
+    assert_eq!(fs::read_to_string(first(&dir)).unwrap(), old);
+    assert_eq!(
+        common::names(&dir),
+        ["facts-000001.jsonl", "facts-000002.jsonl", "facts.lock"]
+    );
+}
+
+#[test]
 fn whole_lines_found_at_a_start_count_as_delivered() {
     // The sink stopped after two lines of a batch of three had reached the
     // file and before it could say so.
@@ -143,9 +187,13 @@ fn whole_lines_found_at_a_start_count_as_delivered() {
     let mut sink = open(&dir);
     assert_eq!(sink.position(0).unwrap(), Lsn(5));
     assert_eq!(
-        fs::read_to_string(first(&dir)).unwrap(),
+        common::text_of(&dir, "facts-000001.jsonl"),
         format!("{HEADER}{}", common::lines(&run(0, 1..=5)))
     );
+    // The file now ends inside a write unit, where the next batch would go
+    // into the unit that holds the lines found: it takes no more, and the
+    // next file is begun.
+    assert_eq!(sink.file_number(), 2);
     // Given the whole batch again, it takes only the record it lacks.
     deliver(&mut sink, &run(0, 4..=6)).unwrap();
     assert_eq!(sink.repeats(), 2);
@@ -178,20 +226,46 @@ fn every_truncation_of_a_file_opens_at_its_last_whole_line() {
         },
     ];
     let source = holding("truncation-source", &records);
+    let unit = common::unit_in(&source) as usize;
     let bytes = fs::read(first(&source)).unwrap();
     assert_eq!(
-        bytes,
-        format!("{HEADER}{}", common::lines(&records)).as_bytes()
+        common::unpadded(&bytes, unit as u64),
+        format!("{HEADER}{}", common::lines(&records))
     );
+    // The header and the batch, each padded to the unit.
+    assert_eq!(bytes.len(), 2 * unit);
     let ends: Vec<usize> = (0..bytes.len())
         .filter(|at| bytes[*at] == b'\n')
         .map(|at| at + 1)
         .collect();
     assert_eq!(ends.len(), records.len() + 1);
+    assert_eq!((ends[0], ends[records.len()]), (unit, 2 * unit));
+    // Every cut but those inside the runs of spaces that pad the header and
+    // the last line, of which one in 61 and the last two of each.
+    let padding = |at: usize| bytes[at..].iter().take_while(|b| **b == b' ').count();
+    let cuts: Vec<usize> = (0..bytes.len())
+        .filter(|cut| {
+            let spaces = padding(*cut);
+            *cut == 0 || bytes[*cut - 1] != b' ' || spaces < 2 || cut % 61 == 0
+        })
+        .collect();
+    assert!(cuts.len() < bytes.len() / 4);
+    // Where the last record ends and the spaces that pad it begin.
+    let last = ends[records.len()] - 1;
+    let record_end = last
+        - bytes[..last]
+            .iter()
+            .rev()
+            .take_while(|b| **b == b' ')
+            .count();
 
     let dir = dir("truncation");
     fs::create_dir_all(&dir).unwrap();
-    for cut in 0..bytes.len() {
+    let second = dir.join("facts-000002.jsonl");
+    for cut in cuts {
+        if second.exists() {
+            fs::remove_file(&second).unwrap();
+        }
         fs::write(first(&dir), &bytes[..cut]).unwrap();
         let opened = JsonlSink::open(JsonlConfig::new(&dir));
         if cut < ends[0] {
@@ -203,34 +277,52 @@ fn every_truncation_of_a_file_opens_at_its_last_whole_line() {
         }
         let mut sink = opened.unwrap_or_else(|error| panic!("cut at {cut}: {error}"));
         // A last record that lacks only its line feed is kept, and its line
-        // feed put back.
-        let mended = ends[1..].contains(&(cut + 1));
-        let whole = ends
-            .iter()
-            .filter(|end| **end <= cut + usize::from(mended))
-            .count()
-            - 1;
+        // feed put back. So is the last of the batch cut where its padding
+        // begins, or one byte into it, which is then read as its line feed:
+        // the line ends where the record does.
+        let mended_last = cut == record_end || cut == record_end + 1;
+        let mended = mended_last || ends[1..].contains(&(cut + 1));
+        let whole = match mended_last {
+            true => records.len(),
+            false => {
+                ends.iter()
+                    .filter(|end| **end <= cut + usize::from(mended))
+                    .count()
+                    - 1
+            }
+        };
+        let kept = match mended_last {
+            true => [&bytes[..record_end], b"\n"].concat(),
+            false => bytes[..ends[whole]].to_vec(),
+        };
         let mut expected = [0u64; 4];
         for record in &records[..whole] {
             expected[record.partition as usize] = record.lsn;
         }
         assert_eq!(positions(&mut sink), expected, "cut at {cut}");
-        assert_eq!(
-            fs::read(first(&dir)).unwrap(),
-            &bytes[..ends[whole]],
-            "cut at {cut}"
-        );
+        assert_eq!(fs::read(first(&dir)).unwrap(), kept, "cut at {cut}");
         assert_eq!(sink.mended_at_open(), mended, "cut at {cut}");
         let cut_off = if mended { 0 } else { cut - ends[whole] };
         assert_eq!(sink.cut_at_open(), cut_off as u64, "cut at {cut}");
-        // Now and then the records that were lost come again, and the file
-        // comes out as it was.
+        // Kept to the end of a line inside a write unit, the file takes no
+        // more, and the next file is begun.
+        let on_unit = kept.len().is_multiple_of(unit);
+        let names: &[&str] = match on_unit {
+            true => &["facts-000001.jsonl", "facts.lock"],
+            false => &["facts-000001.jsonl", "facts-000002.jsonl", "facts.lock"],
+        };
+        assert_eq!(common::names(&dir), names, "cut at {cut}");
+        // Now and then the records that were lost come again, and the files
+        // hold every record; the first comes out as it was if it went on.
         if cut % 8 == 0 {
             deliver(&mut sink, &records[whole..]).unwrap();
             assert_eq!(sink.repeats(), 0);
-            assert_eq!(fs::read(first(&dir)).unwrap(), bytes, "cut at {cut}");
+            if on_unit {
+                assert_eq!(fs::read(first(&dir)).unwrap(), bytes, "cut at {cut}");
+            }
+            drop(sink);
+            assert_eq!(common::read_sink(&dir, "facts"), records, "cut at {cut}");
         }
-        assert_eq!(common::names(&dir), ["facts-000001.jsonl", "facts.lock"]);
     }
 }
 
@@ -330,17 +422,30 @@ fn a_file_that_does_not_begin_with_a_header_is_refused_and_left_alone() {
 /// Opens a sink over a file that holds `bytes`, and checks that the file
 /// was left alone if the sink refused it and cut at the end of a line if
 /// the sink took it. Returns whether it was taken.
+///
+/// A file taken that ends inside a write unit takes no more, and the next
+/// file is begun; it is removed before the next call.
 fn open_over(dir: &Path, bytes: &[u8]) -> bool {
+    let second = dir.join("facts-000002.jsonl");
+    if second.exists() {
+        fs::remove_file(&second).unwrap();
+    }
     fs::write(first(dir), bytes).unwrap();
     let opened = JsonlSink::open(JsonlConfig::new(dir));
     let after = fs::read(first(dir)).unwrap();
-    assert_eq!(common::names(dir), ["facts-000001.jsonl", "facts.lock"]);
     match opened {
         Err(_) => {
+            assert_eq!(common::names(dir), ["facts-000001.jsonl", "facts.lock"]);
             assert_eq!(after, bytes);
             false
         }
         Ok(mut sink) => {
+            let on_unit = (after.len() as u64).is_multiple_of(common::unit_in(dir));
+            let names: &[&str] = match on_unit {
+                true => &["facts-000001.jsonl", "facts.lock"],
+                false => &["facts-000001.jsonl", "facts-000002.jsonl", "facts.lock"],
+            };
+            assert_eq!(common::names(dir), names);
             // What it kept is the start of what it found, but for the line
             // feed of a last record that lost it, which it put back.
             assert_eq!(after.last(), Some(&b'\n'));
@@ -378,6 +483,8 @@ fn garbage_is_refused_or_cut_off_and_never_does_harm() {
     ];
     let source = holding("garbage-source", &records);
     let valid = fs::read(first(&source)).unwrap();
+    // The header, padded to the write unit.
+    let header = common::unit_in(&source) as usize;
     let dir = dir("garbage");
     fs::create_dir_all(&dir).unwrap();
     let mut rng = Rng::new(0x06A2_BA6E);
@@ -406,11 +513,7 @@ fn garbage_is_refused_or_cut_off_and_never_does_harm() {
             }
             noise.push(b'\n');
         }
-        let keep = if round % 2 == 0 {
-            HEADER.len()
-        } else {
-            valid.len()
-        };
+        let keep = if round % 2 == 0 { header } else { valid.len() };
         count(open_over(&dir, &[&valid[..keep], &noise[..]].concat()));
     }
     // A whole file with a few bytes of it overwritten by noise, taken out,
@@ -464,7 +567,7 @@ fn several_partitions_share_one_sink() {
     // in its own order among them.
     let all = batches.concat();
     assert_eq!(
-        fs::read_to_string(first(&dir)).unwrap(),
+        common::text_of(&dir, "facts-000001.jsonl"),
         format!("{HEADER}{}", common::lines(&all))
     );
     let found = common::read_sink(&dir, "facts");
@@ -544,7 +647,7 @@ fn an_empty_batch_changes_nothing() {
     let dir = dir("empty-batch");
     let mut sink = open(&dir);
     deliver(&mut sink, &[]).unwrap();
-    assert_eq!(fs::read_to_string(first(&dir)).unwrap(), HEADER);
+    assert_eq!(common::text_of(&dir, "facts-000001.jsonl"), HEADER);
     deliver(&mut sink, &run(0, 1..=1)).unwrap();
     let before = fs::read(first(&dir)).unwrap();
     deliver(&mut sink, &[]).unwrap();
