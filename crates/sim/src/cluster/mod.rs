@@ -150,8 +150,9 @@ impl ClusterConfig {
     /// suit simulated time. How the log is released and snapshots travel
     /// is drawn from the seed, the same for every replica: chunks of 64
     /// bytes to 1 MiB, windows of one to four chunks, release steps of one
-    /// batch to 4,096, and in a quarter of the seeds a log of a few hundred
-    /// batches at most, which a group outgrows only by releasing.
+    /// batch to 4,096, in a quarter of the seeds a log of a few hundred
+    /// batches at most, which a group outgrows only by releasing, and how long
+    /// a log stays short before its room is trimmed: never, or 5 or 50 ms.
     pub fn replica(&self, i: u16) -> Config {
         let mut c = Config::new(
             SIM_CLUSTER,
@@ -177,6 +178,7 @@ impl ClusterConfig {
             let every = self.snapshot_every as usize;
             c.max_batches = 3 * every + c.pipeline + 32;
         }
+        c.trim_after = [0, 5 * MS, 50 * MS][rng.below(3) as usize];
         (self.tune)(&mut c);
         // A batch must fit a segment of the store.
         if let Some(most) = self.store.max_batch_bytes() {
