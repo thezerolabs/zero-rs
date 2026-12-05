@@ -57,7 +57,7 @@ pub mod sealed;
 pub mod sink;
 
 pub use envelope::{Kind, OpenError, SealError};
-pub use keys::{Algorithm, KeyError, KeyRing};
+pub use keys::{Algorithm, KeyError, KeyRing, References, RetireError};
 pub use nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};
 pub use sealed::Sealed;
 pub use sink::OpeningSink;

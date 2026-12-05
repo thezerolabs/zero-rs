@@ -11,8 +11,9 @@
 //!
 //! [`CounterNonces`] is built from twelve random bytes, the seed, drawn from
 //! the operating system once each time the process starts:
-//! [`seeded_by_os`](CounterNonces::seeded_by_os) draws them, or the caller
-//! does and hands them to [`new`](CounterNonces::new). The first four bytes
+//! [`seeded_by_os`](CounterNonces::seeded_by_os) draws them. A test that
+//! must give the same nonces each time hands a seed of its own to
+//! [`Sealed::new`](crate::Sealed::new). The first four bytes
 //! of the seed are a prefix that stays the same for the life of the source.
 //! The last eight are where a 64-bit counter starts. Each nonce is the prefix
 //! followed by the counter, big-endian, and the counter then goes up by one,
@@ -91,14 +92,14 @@ pub struct CounterNonces {
 }
 
 impl CounterNonces {
-    /// A source that starts at `seed`.
-    ///
-    /// `seed` must be twelve bytes drawn from the operating system's random
-    /// number generator, drawn again every time the process starts and used
-    /// for one source only. [`seeded_by_os`](CounterNonces::seeded_by_os)
-    /// does all of that; `new` is for a seed that comes from elsewhere, such
-    /// as a test that must give the same nonces each time.
-    pub fn new(seed: [u8; NONCE_LEN]) -> CounterNonces {
+    /// A source that starts at `seed`: twelve bytes drawn from the
+    /// operating system's random number generator, drawn again every time
+    /// the process starts and used for one source only, or nonces repeat
+    /// under one key. Outside this crate a source is made by
+    /// [`seeded_by_os`](CounterNonces::seeded_by_os), which does all of
+    /// that, so that no program can give a seed of its own by mistake; a
+    /// test that must repeat gives one to [`Sealed::new`](crate::Sealed::new).
+    pub(crate) fn new(seed: [u8; NONCE_LEN]) -> CounterNonces {
         let [p0, p1, p2, p3, start @ ..] = seed;
         CounterNonces {
             prefix: [p0, p1, p2, p3],

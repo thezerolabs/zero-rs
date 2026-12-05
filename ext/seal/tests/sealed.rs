@@ -682,7 +682,7 @@ fn a_reply_can_be_opened_to_what_the_application_wrote() {
 
 #[test]
 fn two_applications_can_share_one_nonce_source() {
-    let nonces = Arc::new(CounterNonces::new(SEED));
+    let nonces = Arc::new(CounterNonces::seeded_by_os().unwrap());
     let first = Sealed::with_nonces(
         Ledger::new(),
         ring(Algorithm::Aes256Gcm),
