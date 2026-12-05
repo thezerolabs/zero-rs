@@ -12,7 +12,7 @@
 
 use bytes::Bytes;
 use zr_core::Nanos;
-use zr_gateway::{Dispatch, Outbound};
+use zr_gateway::{Budget, Charge, Dispatch, Outbound};
 
 use crate::model::{HttpRequest, HttpResponse};
 
@@ -138,4 +138,27 @@ pub trait HttpHandler: Send {
 
     /// When `tick` next needs calling, if at all.
     fn next_timeout(&self) -> Option<Nanos>;
+}
+
+/// The limit on a request body: the handler's `limit`, and no more than all
+/// of `budget`, which for a connection's share is its ceiling. A larger body
+/// could never be held, however long the client waited, so a framing layer
+/// answers it 413 as it does a body over the handler's limit.
+pub fn body_limit_within(limit: usize, budget: &Budget) -> usize {
+    budget.limit().map_or(limit, |most| limit.min(most))
+}
+
+/// Counts a request body of `bytes` turned away as too large in `budget`'s
+/// refusals ([`Budget::refused`]) when it is larger than all of `budget`, as
+/// a charge for it would have been: so a share's refusals show requests
+/// turned away for their size as well as for want of room. Nothing is held.
+pub fn count_too_large(budget: &Budget, bytes: u64) {
+    let Some(most) = budget.limit() else {
+        return;
+    };
+    if bytes > most as u64 {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        let refused = !Charge::new().hold(budget, bytes);
+        debug_assert!(refused, "a charge larger than its budget was held");
+    }
 }

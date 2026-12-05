@@ -375,21 +375,28 @@ enum Exchange {
 /// Charges the memory budget for what an exchange holds while the step
 /// whose state is `state` waits on the gateway: the request's body and what
 /// the binding says the state keeps. When that does not fit, the charge is
-/// left as it was and the step is refused: as too large, with no time to
-/// try again after, where the body alone is larger than the budget's limit
-/// (of a connection's share, its ceiling), which no wait would make room
-/// for; and otherwise as overloaded, to be tried again in a second.
+/// left as it was and the step is refused, as [`hold`] says.
 fn charge(
     binding: &dyn HttpBinding,
     state: &State,
     origin: &mut Origin,
     gateway: &dyn Dispatch,
 ) -> Result<(), Refusal> {
+    let bytes = origin.body.saturating_add(binding.held(state));
+    hold(origin, bytes, gateway)
+}
+
+/// Makes what an exchange has charged to the memory budget `bytes`. When
+/// that does not fit, the charge is left as it was, and the refusal is as
+/// too large, with no time to try again after, where `bytes` are more than
+/// all the budget allows (of a connection's share, its ceiling), which no
+/// wait would make room for; and otherwise as overloaded, to be tried again
+/// in a second.
+fn hold(origin: &mut Origin, bytes: usize, gateway: &dyn Dispatch) -> Result<(), Refusal> {
     let budget = gateway.budget();
-    let held = origin.body.saturating_add(binding.held(state));
-    if origin.charge.hold(budget, held) {
+    if origin.charge.hold(budget, bytes) {
         Ok(())
-    } else if budget.limit().is_some_and(|limit| origin.body > limit) {
+    } else if budget.limit().is_some_and(|limit| bytes > limit) {
         Err(Refusal {
             code: RefusalCode::TooLarge,
             retry_after_ms: 0,
@@ -1132,6 +1139,43 @@ impl GatewayHandler {
 }
 
 impl HttpHandler for GatewayHandler {
+    /// Turns a request away at its head, before any of its body is read,
+    /// for what the head alone decides: a host or an origin the listener
+    /// does not let in, a path no binding serves, and whatever the binding
+    /// makes of the head, which may have the gateway's checks judge the
+    /// caller. A `CONNECT` is left to `request`.
+    fn head(
+        &mut self,
+        _stream: u64,
+        head: &HttpRequest,
+        gateway: &mut dyn Dispatch,
+    ) -> Option<HttpResponse> {
+        if head.method.as_ref() == b"CONNECT" || !head.protocol.is_empty() {
+            return None;
+        }
+        if let Err(response) = self.policy().check(head) {
+            return Some(response);
+        }
+        let Some(binding) = self.router.route(head) else {
+            return Some(error_response(404, "notfound", "no such resource"));
+        };
+        match binding.head(head, &self.conn) {
+            Ok(None) => None,
+            Err(response) => Some(response),
+            Ok(Some(mut message)) => {
+                message.early |= head.early;
+                match gateway.judge(message) {
+                    Ok(()) => None,
+                    Err(refusal) => Some(
+                        binding
+                            .refused(head, &refusal)
+                            .unwrap_or_else(|| refusal_response(&refusal)),
+                    ),
+                }
+            }
+        }
+    }
+
     fn body_limit(&self, head: &HttpRequest) -> usize {
         self.router
             .route(head)
@@ -1177,7 +1221,20 @@ impl HttpHandler for GatewayHandler {
             out.push(HttpOut::Response { stream, response });
             return;
         };
-        let origin = Origin::of(&request);
+        // The body is held from here on, for as long as the request is in
+        // hand. A request whose body cannot be held is turned away as a
+        // whole, before the binding starts on it.
+        let mut origin = Origin::of(&request);
+        let body = origin.body;
+        if body > 0
+            && let Err(refusal) = hold(&mut origin, body, gateway)
+        {
+            let response = binding
+                .refused(&request, &refusal)
+                .unwrap_or_else(|| refusal_response(&refusal));
+            out.push(HttpOut::Response { stream, response });
+            return;
+        }
         let step = binding.start(request, &self.conn);
         self.advance(stream, binding, step, origin, gateway, out);
     }

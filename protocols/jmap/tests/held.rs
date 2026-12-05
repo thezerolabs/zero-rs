@@ -122,10 +122,9 @@ fn response(out: &[HttpOut]) -> (u16, String) {
 #[test]
 fn what_an_exchange_says_it_holds_is_each_reply_it_keeps_whole() {
     let binding = JmapBinding::new(JmapConfig::default());
-    let Step::Judge { state, .. } = binding.start(api(2), &ConnInfo::memory(1)) else {
-        panic!("the caller is judged first");
-    };
-    let Step::Submit { state, .. } = binding.resume(state, Reply::Signalled) else {
+    // The caller is judged at the head, and the request's first step is
+    // its first call.
+    let Step::Submit { state, .. } = binding.start(api(2), &ConnInfo::memory(1)) else {
         panic!("the first call goes to the engine");
     };
     assert_eq!(

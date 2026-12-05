@@ -116,6 +116,20 @@ fn h1_upload(addr: SocketAddr, body: usize, sent: usize) -> TcpStream {
     stream
 }
 
+/// Opens an upload over HTTP/1.1 whose body comes in chunks, with no length
+/// declared, and sends its first chunk, of `first` bytes.
+fn h1_chunked_upload(addr: SocketAddr, first: usize) -> TcpStream {
+    let mut stream = connect(addr);
+    let head = "POST /blobs HTTP/1.1\r\nhost: test\r\ntransfer-encoding: chunked\r\n\r\n";
+    stream.write_all(head.as_bytes()).unwrap();
+    stream
+        .write_all(format!("{first:x}\r\n").as_bytes())
+        .unwrap();
+    stream.write_all(&vec![b'x'; first]).unwrap();
+    stream.write_all(b"\r\n").unwrap();
+    stream
+}
+
 /// Asserts that a response says nothing about trying again.
 fn no_retry(response: &Response) {
     assert_eq!(response.header("retry-after"), None, "{response:?}");
@@ -140,11 +154,12 @@ fn over_http1_a_body_one_byte_larger_than_the_share_is_answered_413_with_no_retr
     let runtime = runtime();
     let (server, addr) = server(&runtime, 1 << 20, H1_SHARE);
 
-    // The carrier holds a whole share of the body. With its last byte the
-    // body is whole, and it could never be held while its blob is stored.
-    let mut upload = h1_upload(addr, H1_SHARE + 1, H1_SHARE);
+    // The body comes in chunks, with no length declared, so the carrier
+    // holds a whole share of it. Its last chunk, of one byte, makes it
+    // larger than could ever be held while its blob is stored.
+    let mut upload = h1_chunked_upload(addr, H1_SHARE);
     wait_for("a whole share held", || server.memory_held() == H1_SHARE);
-    upload.write_all(b"x").unwrap();
+    upload.write_all(b"1\r\nx\r\n0\r\n\r\n").unwrap();
     let refused = h1_response(&mut BufReader::new(&upload));
     assert_eq!(refused.status, 413, "{refused:?}");
     no_retry(&refused);
@@ -161,12 +176,15 @@ fn over_http1_a_body_past_the_share_while_it_arrives_is_answered_413_and_the_con
     let runtime = runtime();
     let (server, addr) = server(&runtime, 1 << 20, H1_SHARE);
 
-    // A byte more than a share of a body of two shares, which is still
-    // arriving: the carrier refuses it, and the rest of the body is not
-    // read, so the connection ends with the answer.
-    let mut upload = h1_upload(addr, 2 * H1_SHARE, H1_SHARE);
+    // A body in chunks, with no length declared, of which a whole share
+    // has come, and then a chunk that would take it past the share while
+    // more is still to come: the carrier refuses it, and the rest of the
+    // body is not read, so the connection ends with the answer.
+    let mut upload = h1_chunked_upload(addr, H1_SHARE);
     wait_for("a whole share held", || server.memory_held() == H1_SHARE);
-    upload.write_all(b"x").unwrap();
+    upload
+        .write_all(format!("{H1_SHARE:x}\r\nx").as_bytes())
+        .unwrap();
     let mut reader = BufReader::new(&upload);
     let refused = h1_response(&mut reader);
     assert_eq!(refused.status, 413, "{refused:?}");

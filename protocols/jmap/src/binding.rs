@@ -49,10 +49,11 @@ pub const EVENT_SOURCE_PATH: &str = "/jmap/eventsource/";
 pub const SESSION_QUERY: &str = "jmap.session";
 
 /// The name of the message the gateway's checks judge for each request to
-/// the API endpoint before its body is read: a query with the request's
+/// the API endpoint, and each upload, at its head, before any of its body is
+/// read or its length is held against a limit: a query with the request's
 /// bearer token as its credential, no key and no payload, which is never
 /// sent on. A check that judges by name sees one of these per request, as
-/// well as one message per method call.
+/// well as one message per method call or the blob stored.
 pub const REQUEST_NAME: &str = "zr.jmap.request";
 
 /// The header field that carries the id a client gives a request.
@@ -144,10 +145,6 @@ struct Exchange {
     held: usize,
 }
 
-/// A request to the API endpoint whose caller the gateway's checks are
-/// judging; its body is read once they let it through.
-struct Judging(HttpRequest);
-
 /// What a request other than one to the API endpoint waits for.
 enum Ask {
     /// The caller's part of the Session object.
@@ -226,6 +223,37 @@ impl JmapBinding {
         }
     }
 
+    /// Where a request goes, from its head alone: what [`HttpBinding::head`]
+    /// and [`HttpBinding::start`] both go by, so that they cannot differ. A
+    /// request the head alone settles is answered.
+    fn route(&self, head: &HttpRequest) -> Route {
+        let path = head.path_str();
+        let method = head.method_str();
+        match path {
+            WELL_KNOWN_PATH | SESSION_PATH => Route::Session,
+            API_PATH if method == "POST" => Route::Api,
+            API_PATH => Route::Respond(not_allowed("POST")),
+            EVENT_SOURCE_PATH if self.state_topic.is_empty() => {
+                let detail = "This server has no event source. Changes are found with the \
+                              /changes methods.";
+                Route::Respond(error::problem(501, error::PLAIN, detail))
+            }
+            EVENT_SOURCE_PATH if method == "GET" => Route::Events,
+            EVENT_SOURCE_PATH => Route::Respond(not_allowed("GET")),
+            _ if path.starts_with(UPLOAD_PATH) => {
+                if upload_account(path).is_none() {
+                    Route::Respond(no_resource())
+                } else if method != "POST" {
+                    Route::Respond(not_allowed("POST"))
+                } else {
+                    Route::Upload
+                }
+            }
+            _ if path.starts_with(DOWNLOAD_PATH) => Route::Download,
+            _ => Route::Respond(no_resource()),
+        }
+    }
+
     /// Starts on a request for the Session resource. The gateway's checks
     /// judge the caller, with the bearer token if there is one, or without,
     /// since they may know it by its connection: by the query alone, or,
@@ -284,9 +312,6 @@ impl JmapBinding {
         let Some(account) = upload_account(request.path_str()) else {
             return not_found();
         };
-        if request.method_str() != "POST" {
-            return Step::Respond(not_allowed("POST"));
-        }
         if request.body.len() > self.max_size_upload {
             let detail = "The upload is larger than the server is willing to store.";
             return Step::Respond(error::over_limit("maxSizeUpload", detail));
@@ -378,30 +403,24 @@ impl JmapBinding {
         }
     }
 
-    /// Starts on a request to the API endpoint: unless it came as early
-    /// data, its caller is judged by the gateway's checks, with its bearer
-    /// token, before anything in its body is looked at, so that a caller
-    /// they refuse learns nothing about how its body would have been read.
-    fn api(&self, http: HttpRequest) -> Step {
-        if http.early {
-            // A request may hold commands, and which of them could be sent
-            // again safely is not known before it is read: none is made.
-            let detail = "The request arrived as early data. Send it again once the \
-                          handshake is complete.";
-            return Step::Respond(error::problem(425, error::PLAIN, detail));
+    /// What to make of the head of a request to the API endpoint: unless it
+    /// came as early data, its caller is judged by the gateway's checks,
+    /// with its bearer token, before any of its body is read, so that a
+    /// caller they refuse learns nothing about how its body would have been
+    /// read, its length included.
+    fn api_head(head: &HttpRequest) -> Result<Option<Message>, HttpResponse> {
+        if head.early {
+            return Err(too_early());
         }
-        let mut message = Message::new(Kind::Query, 0);
-        message.name = Bytes::from_static(REQUEST_NAME.as_bytes());
-        message.credential = bearer_token(&http.headers);
-        Step::Judge {
-            message,
-            state: Box::new(Judging(http)),
-        }
+        Ok(Some(head_message(head)))
     }
 
-    /// Reads a request to the API endpoint whose caller the checks let
-    /// through, and makes its calls.
-    fn read(&self, http: HttpRequest) -> Step {
+    /// Reads a request to the API endpoint, whose caller the checks let
+    /// through at its head, and makes its calls.
+    fn api(&self, http: HttpRequest) -> Step {
+        if http.early {
+            return Step::Respond(too_early());
+        }
         let body = &http.body;
         if body.len() > self.max_size_request {
             let detail = "The request is larger than the server is willing to process.";
@@ -608,25 +627,30 @@ impl HttpBinding for JmapBinding {
         }
     }
 
+    fn head(&self, head: &HttpRequest, _conn: &ConnInfo) -> Result<Option<Message>, HttpResponse> {
+        match self.route(head) {
+            Route::Respond(response) => Err(response),
+            Route::Api => Self::api_head(head),
+            Route::Upload => Ok(Some(head_message(head))),
+            Route::Session | Route::Events | Route::Download => Ok(None),
+        }
+    }
+
+    fn refused(&self, _head: &HttpRequest, refusal: &Refusal) -> Option<HttpResponse> {
+        Some(refused(refusal))
+    }
+
     fn start(&self, request: HttpRequest, _conn: &ConnInfo) -> Step {
-        let path = request.path_str();
-        match path {
-            WELL_KNOWN_PATH | SESSION_PATH => self.session(&request),
-            API_PATH if request.method_str() == "POST" => self.api(request),
-            API_PATH => Step::Respond(not_allowed("POST")),
-            EVENT_SOURCE_PATH if self.state_topic.is_empty() => {
-                let detail = "This server has no event source. Changes are found with the \
-                              /changes methods.";
-                Step::Respond(error::problem(501, error::PLAIN, detail))
-            }
-            EVENT_SOURCE_PATH if request.method_str() == "GET" => {
+        match self.route(&request) {
+            Route::Respond(response) => Step::Respond(response),
+            Route::Session => self.session(&request),
+            Route::Api => self.api(request),
+            Route::Events => {
                 let credential = bearer_token(&request.headers);
                 events::open(&request, &self.state_topic, credential)
             }
-            EVENT_SOURCE_PATH => Step::Respond(not_allowed("GET")),
-            _ if path.starts_with(UPLOAD_PATH) => self.upload(request),
-            _ if path.starts_with(DOWNLOAD_PATH) => self.download(&request),
-            _ => not_found(),
+            Route::Upload => self.upload(request),
+            Route::Download => self.download(&request),
         }
     }
 
@@ -653,16 +677,6 @@ impl HttpBinding for JmapBinding {
             }
             Err(state) => state,
         };
-        let state = match state.downcast::<Judging>() {
-            Ok(judging) => {
-                return match reply {
-                    Reply::Signalled => self.read(judging.0),
-                    Reply::Refused(refusal) => Step::Respond(refused(&refusal)),
-                    _ => Step::Respond(lost()),
-                };
-            }
-            Err(state) => state,
-        };
         match state.downcast::<Ask>() {
             Ok(ask) => Step::Respond(self.finish(*ask, reply)),
             Err(_) => Step::Respond(lost()),
@@ -679,6 +693,15 @@ impl HttpBinding for JmapBinding {
     }
 }
 
+/// The answer to a request to the API endpoint that arrived as early data.
+/// A request may hold commands, and which of them could be sent again
+/// safely is not known before it is read: none is made.
+fn too_early() -> HttpResponse {
+    let detail = "The request arrived as early data. Send it again once the handshake is \
+                  complete.";
+    error::problem(425, error::PLAIN, detail)
+}
+
 /// The answer to a request the binding lost track of.
 fn lost() -> HttpResponse {
     let detail = "The server lost track of the request.";
@@ -687,8 +710,40 @@ fn lost() -> HttpResponse {
 
 /// The answer to a request for a path where the binding has nothing.
 fn not_found() -> Step {
+    Step::Respond(no_resource())
+}
+
+/// The answer to a request for a path where there is no JMAP resource.
+fn no_resource() -> HttpResponse {
     let detail = "There is no JMAP resource at this path.";
-    Step::Respond(error::problem(404, error::PLAIN, detail))
+    error::problem(404, error::PLAIN, detail)
+}
+
+/// Where a request goes, from its head alone: see [`JmapBinding::route`].
+enum Route {
+    /// The Session resource.
+    Session,
+    /// The API endpoint, with `POST`.
+    Api,
+    /// The event source, with `GET`, where there is one.
+    Events,
+    /// An upload to an account, with `POST`.
+    Upload,
+    /// A download.
+    Download,
+    /// Settled by the head: this is the answer.
+    Respond(HttpResponse),
+}
+
+/// The message by which the gateway's checks judge the caller of a request
+/// with a body, to the API endpoint or an upload, at its head: a query named
+/// [`REQUEST_NAME`] with the request's bearer token as its credential, no
+/// key and no payload, which is never sent on.
+fn head_message(head: &HttpRequest) -> Message {
+    let mut message = Message::new(Kind::Query, 0);
+    message.name = Bytes::from_static(REQUEST_NAME.as_bytes());
+    message.credential = bearer_token(&head.headers);
+    message
 }
 
 /// The answer to a request with a method the resource does not have.
@@ -711,7 +766,9 @@ fn refused(refusal: &Refusal) -> HttpResponse {
     let response = error::problem(status, error::PLAIN, &refusal.detail);
     match refusal.retry_after_ms {
         0 => response,
-        ms => response.header("retry-after", ms.div_ceil(1000).to_string()),
+        ms => response
+            .header("retry-after", ms.div_ceil(1000).to_string())
+            .header("zr-retry-after-ms", ms.to_string()),
     }
 }
 

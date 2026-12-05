@@ -12,7 +12,7 @@ use std::any::Any;
 use std::borrow::Cow;
 
 use bytes::Bytes;
-use zr_core::{BlobRef, Nanos};
+use zr_core::{BlobRef, Nanos, Refusal};
 use zr_gateway::{ConnInfo, Message, Outbound, Reply};
 
 use crate::model::{HttpRequest, HttpResponse};
@@ -172,6 +172,40 @@ pub trait HttpBinding: Send + Sync + 'static {
     /// The largest body this binding accepts for the request, or `None` for
     /// the server's default.
     fn body_limit(&self, _head: &HttpRequest) -> Option<usize> {
+        None
+    }
+
+    /// What to make of a request's head, before any of its body is read:
+    ///
+    /// * `Err(response)`: answer at once; none of the body is read.
+    /// * `Ok(Some(message))`: have the gateway's checks judge the caller by
+    ///   `message` first, as [`Step::Judge`] does. A caller they refuse gets
+    ///   [`HttpBinding::refused`]'s answer, and none of the body is read;
+    ///   one they let through goes on as for `Ok(None)`.
+    /// * `Ok(None)`: read the body, within the binding's limit, and start on
+    ///   the request once it is whole.
+    ///
+    /// `head` has an empty body, and says whether it came as early data.
+    /// The HTTP layer asks for every request the binding takes but a
+    /// `CONNECT`, before the limit on its body is applied and before a
+    /// client that waits is told to send the body, so a caller turned away
+    /// here learns nothing of how its body would have been read. A request
+    /// let through goes on to [`HttpBinding::start`] once its body is whole;
+    /// what was judged here need not be judged again there.
+    ///
+    /// The default reads the body.
+    fn head(&self, _head: &HttpRequest, _conn: &ConnInfo) -> Result<Option<Message>, HttpResponse> {
+        Ok(None)
+    }
+
+    /// The answer to a request turned away as a whole before its first
+    /// step: one whose caller the gateway's checks refused at its head, for
+    /// a message [`HttpBinding::head`] gave, or one whose body the memory
+    /// budget cannot hold. `None` gives the HTTP layer's own answer for the
+    /// refusal.
+    ///
+    /// The default is `None`.
+    fn refused(&self, _head: &HttpRequest, _refusal: &Refusal) -> Option<HttpResponse> {
         None
     }
 

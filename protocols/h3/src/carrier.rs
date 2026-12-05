@@ -10,7 +10,7 @@ use zr_gateway::{
 };
 use zr_hcodec::SlidingCount;
 use zr_hcodec::date::{DATE_LEN, http_date};
-use zr_http::{Headers, HttpHandler, HttpOut};
+use zr_http::{Headers, HttpHandler, HttpOut, HttpResponse, body_limit_within, count_too_large};
 
 use crate::config::H3Config;
 use crate::control::ControlStream;
@@ -1042,14 +1042,18 @@ impl<H: HttpHandler> H3Carrier<H> {
             self.apply_outs(conn, gateway);
             return Ok(());
         }
-        // No more than all of the budget, which for a connection's share is
-        // its ceiling: a larger body could never be held.
-        let body_limit = self.handler.body_limit(&head.request);
-        let body_limit = gateway
-            .budget()
-            .limit()
-            .map_or(body_limit, |most| body_limit.min(most));
-        if head.content_length.is_some_and(|n| n > body_limit as u64) {
+        // The handler may turn the request down at its head. Its answer is
+        // sent, and the client is asked to stop sending the rest.
+        let mut head = head;
+        head.request.early = conn.in_early_data();
+        if let Some(response) = self.handler.head(id, &head.request, gateway) {
+            self.turn_down(conn, gateway, id, response, head.head_method);
+            return Ok(());
+        }
+        let body_limit =
+            body_limit_within(self.handler.body_limit(&head.request), gateway.budget());
+        if let Some(length) = head.content_length.filter(|&n| n > body_limit as u64) {
+            count_too_large(gateway.budget(), length);
             self.refuse(conn, gateway, id, 413);
             return Ok(());
         }
@@ -1076,6 +1080,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                 let total = x.body.len() + data.len();
                 let declared = x.head.as_ref().and_then(|head| head.content_length);
                 if total > x.body_limit {
+                    count_too_large(gateway.budget(), total as u64);
                     self.refuse(conn, gateway, id, 413);
                 } else if declared.is_some_and(|n| total as u64 > n) {
                     self.abandon_for_client(conn, gateway, id, H3_MESSAGE_ERROR);
@@ -1599,6 +1604,40 @@ impl<H: HttpHandler> H3Carrier<H> {
         status: u16,
         headers: &Headers,
     ) {
+        self.answer_and_stop(conn, gateway, id, status, headers, Bytes::new());
+    }
+
+    /// Sends the handler's answer to a request it turned down at its head,
+    /// and stops reading the request, as [`H3Carrier::refuse`] does. The
+    /// answer to a HEAD request has no content.
+    fn turn_down(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        response: HttpResponse,
+        head_only: bool,
+    ) {
+        let HttpResponse {
+            status,
+            headers,
+            body,
+        } = response;
+        let body = if head_only { Bytes::new() } else { body };
+        self.answer_and_stop(conn, gateway, id, status, &headers, body);
+    }
+
+    /// Answers a request with `status`, `headers` and `body`, asks the client
+    /// to stop sending the request, and forgets what was read of it.
+    fn answer_and_stop(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        status: u16,
+        headers: &Headers,
+        body: Bytes,
+    ) {
         let date = self.date(gateway);
         let Some(x) = self.requests.get_mut(&id) else {
             return;
@@ -1612,8 +1651,8 @@ impl<H: HttpHandler> H3Carrier<H> {
         set_pace(x, id, &mut self.deadlines, None);
         x.forget_request();
         let mut head = Vec::with_capacity(64);
-        encode_response(status, headers, Length::Set(0), &date, &mut head);
-        x.queue(head, Bytes::new());
+        encode_response(status, headers, Length::Set(body.len()), &date, &mut head);
+        x.queue(head, body);
         x.send = Send::Closing;
         self.flush(conn, gateway, id);
     }

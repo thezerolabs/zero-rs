@@ -770,7 +770,31 @@ fn exchange(
         last: None,
         replied: 0,
     };
-    let mut step = binding.start(request, &ConnInfo::memory(1));
+    let conn = ConnInfo::memory(1);
+    // The head first, with none of the body, as the HTTP layer shows it.
+    let head = HttpRequest {
+        body: Bytes::new(),
+        ..request.clone()
+    };
+    match binding.head(&head, &conn) {
+        Ok(None) => {}
+        Err(response) => {
+            outcome.response = response;
+            return outcome;
+        }
+        Ok(Some(message)) => {
+            let verdict = judge(input, &message);
+            let refusal = verdict.clone().err();
+            outcome.judged = Some((message, verdict));
+            if let Some(refusal) = refusal {
+                outcome.response = binding
+                    .refused(&head, &refusal)
+                    .expect("the binding answers a refusal at the head itself");
+                return outcome;
+            }
+        }
+    }
+    let mut step = binding.start(request, &conn);
     loop {
         let (reply, state) = match step {
             Step::Respond(response) => {
@@ -804,7 +828,13 @@ fn exchange(
                 credential,
                 state,
             } => {
-                assert!(outcome.asked_nothing(), "a request stores one blob at most");
+                // An upload's caller is judged at its head, before this.
+                assert!(
+                    outcome.messages.is_empty()
+                        && outcome.stored.is_empty()
+                        && outcome.loaded.is_empty(),
+                    "a request stores one blob at most"
+                );
                 outcome.stored.push((data, credential));
                 (blob_reply(input, true), state)
             }
@@ -1142,6 +1172,22 @@ fn check_session(request: &HttpRequest, outcome: &Outcome) {
 fn check_upload(request: &HttpRequest, outcome: &Outcome, max_upload: usize) {
     let response = &outcome.response;
     assert!(outcome.messages.is_empty() && outcome.loaded.is_empty());
+    if let Some((judged, verdict)) = &outcome.judged {
+        // A POST to an account's URL: the caller is judged at the head, by
+        // its token alone, before the body is read.
+        assert_eq!(request.method_str(), "POST");
+        assert_eq!(judged.kind, Kind::Query);
+        assert_eq!(judged.name_str(), REQUEST_NAME);
+        assert!(judged.key.is_empty() && judged.payload.is_empty());
+        if no_credential(request) {
+            assert!(judged.credential.is_empty(), "a credential nobody sent");
+        }
+        if let Err(refusal) = verdict {
+            assert!(outcome.stored.is_empty(), "a blob of a refused caller");
+            check_refused(response, refusal);
+            return;
+        }
+    }
     let Some((data, credential)) = outcome.stored.first() else {
         assert!(matches!(response.status, 400 | 404 | 405), "{response:?}");
         problem(response);

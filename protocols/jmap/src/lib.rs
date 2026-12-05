@@ -14,8 +14,8 @@
 //! | Request | What it gets |
 //! |---|---|
 //! | `GET /.well-known/jmap`, `GET /jmap/session` | for a caller the gateway's checks let through, judged as the query [`SESSION_QUERY`], the Session object made from [`JmapConfig`], and with [`JmapConfig::session_per_caller`] from the application's answer to that query; for a caller they refuse, what the refusal calls for, 401 with a challenge for one unknown |
-//! | `POST /jmap/api` with a Request object | a Response object: one gateway message per method call, in order, once the checks have judged the caller by its bearer token as the message [`REQUEST_NAME`]; a caller they refuse gets what the refusal calls for, 401 with a challenge for one unknown, before the body is read |
-//! | `POST /jmap/upload/{accountId}/` | the body stored as a blob; 201 with `accountId`, `blobId`, `type` and `size` |
+//! | `POST /jmap/api` with a Request object | a Response object: one gateway message per method call, in order, once the checks have judged the caller by its bearer token as the message [`REQUEST_NAME`], at the head; a caller they refuse gets what the refusal calls for, 401 with a challenge for one unknown, before any of the body is read or its length held against a limit |
+//! | `POST /jmap/upload/{accountId}/` | the body stored as a blob; 201 with `accountId`, `blobId`, `type` and `size`; the caller is judged at the head as for the API endpoint |
 //! | `GET /jmap/download/{accountId}/{blobId}/{name}?accept={type}` | the blob, as an attachment of the type asked for |
 //! | `GET /jmap/eventsource/?types={types}&closeafter={closeafter}&ping={ping}` | an event stream: a `state` event with a StateChange object for each change the application publishes on [`JmapConfig::state_topic`] to a type the client asked for, and a `ping` event whenever the interval passes with nothing else sent; with an empty topic, 501 |
 //!

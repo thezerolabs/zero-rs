@@ -145,7 +145,37 @@ pub fn exchange_judged(
 ) -> Outcome {
     let mut messages = Vec::new();
     let mut judged = Vec::new();
-    let mut step = binding.start(request, &ConnInfo::memory(1));
+    let conn = ConnInfo::memory(1);
+    // The head first, with none of the body, as the HTTP layer shows it.
+    let head = HttpRequest {
+        body: Bytes::new(),
+        ..request.clone()
+    };
+    match binding.head(&head, &conn) {
+        Ok(None) => {}
+        Err(response) => {
+            return Outcome {
+                response,
+                messages,
+                judged,
+            };
+        }
+        Ok(Some(message)) => {
+            let verdict = judge(&message);
+            judged.push(message);
+            if let Err(refusal) = verdict {
+                let response = binding
+                    .refused(&head, &refusal)
+                    .expect("the binding answers a refusal at the head itself");
+                return Outcome {
+                    response,
+                    messages,
+                    judged,
+                };
+            }
+        }
+    }
+    let mut step = binding.start(request, &conn);
     loop {
         match step {
             Step::Respond(response) => {
@@ -174,9 +204,17 @@ pub fn exchange_judged(
 }
 
 /// Starts an exchange the way a handler does, with the gateway's checks
-/// letting through what they are given to judge: the first step that is
-/// not a judgement.
+/// letting through what they are given to judge, at the head and after:
+/// the first step that is not a judgement. An answer at the head is that
+/// step.
 pub fn start(binding: &JmapBinding, request: HttpRequest, conn: &ConnInfo) -> Step {
+    let head = HttpRequest {
+        body: Bytes::new(),
+        ..request.clone()
+    };
+    if let Err(response) = binding.head(&head, conn) {
+        return Step::Respond(response);
+    }
     let mut step = binding.start(request, conn);
     while let Step::Judge { state, .. } = step {
         step = binding.resume(state, Reply::Signalled);

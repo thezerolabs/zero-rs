@@ -4,7 +4,7 @@
 
 use bytes::{Bytes, BytesMut};
 use zr_gateway::Dispatch;
-use zr_http::{HttpHandler, HttpResponse};
+use zr_http::{HttpHandler, HttpResponse, body_limit_within, count_too_large};
 
 use super::{Action, H2Carrier, Incoming, PendingHead, Recv, SHORT_OF_MEMORY, Sending, Stream};
 use crate::frame::{self, error};
@@ -142,14 +142,19 @@ impl<H: HttpHandler> H2Carrier<H> {
                     self.stream_error(id, error::PROTOCOL_ERROR, gateway);
                     return;
                 }
-                // No more than all of the budget, which for a connection's
-                // share is its ceiling: a larger body could never be held.
-                let limit = self.handler.body_limit(&request);
-                let limit = gateway
-                    .budget()
-                    .limit()
-                    .map_or(limit, |most| limit.min(most));
-                if content_length.is_some_and(|length| length > limit as u64) {
+                // The handler may turn the request down at its head. Its
+                // answer is sent, and a stream whose request has not ended
+                // is then reset with NO_ERROR, which asks the client to send
+                // no more of it; none of what does come is kept.
+                request.early = self.early;
+                if let Some(response) = self.handler.head(u64::from(id), &request, gateway) {
+                    self.open_stream(id, stream);
+                    self.answer_at_once(id, response, gateway);
+                    return;
+                }
+                let limit = body_limit_within(self.handler.body_limit(&request), gateway.budget());
+                if let Some(length) = content_length.filter(|&length| length > limit as u64) {
+                    count_too_large(gateway.budget(), length);
                     self.open_stream(id, stream);
                     self.reject(id, 413, "request body too large", gateway);
                     return;
@@ -157,7 +162,6 @@ impl<H: HttpHandler> H2Carrier<H> {
                 if end_stream {
                     stream.active = true;
                     self.open_stream(id, stream);
-                    request.early = self.early;
                     self.dispatch(id, request, gateway);
                     return;
                 }
@@ -259,6 +263,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                     return;
                 }
                 if received > incoming.limit as u64 {
+                    count_too_large(gateway.budget(), received);
                     self.reject(id, 413, "request body too large", gateway);
                     if end_stream {
                         self.client_ended(id);
@@ -402,7 +407,7 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// of the request is thrown away.
     pub(super) fn reject(&mut self, id: u32, status: u16, detail: &str, gateway: &dyn Dispatch) {
         let response = HttpResponse::text(status, plain(detail));
-        self.answer_early(id, response, gateway);
+        self.answer_at_once(id, response, gateway);
     }
 
     /// Answers a request whose body has no room in the server's budget now
@@ -411,11 +416,12 @@ impl<H: HttpHandler> H2Carrier<H> {
         let response = HttpResponse::text(503, plain(SHORT_OF_MEMORY))
             .header("retry-after", "1")
             .header("zr-retry-after-ms", "1000");
-        self.answer_early(id, response, gateway);
+        self.answer_at_once(id, response, gateway);
     }
 
-    /// Queues the carrier's own answer to a request.
-    fn answer_early(&mut self, id: u32, response: HttpResponse, gateway: &dyn Dispatch) {
+    /// Queues an answer to a request that is not handed to the handler: the
+    /// carrier's own, or the handler's at the request's head.
+    fn answer_at_once(&mut self, id: u32, response: HttpResponse, gateway: &dyn Dispatch) {
         if let Some(stream) = self.streams.get_mut(&id) {
             // The wait for the request is over. The answer gets a wait of
             // its own, which starts when it is queued.

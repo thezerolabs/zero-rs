@@ -6,10 +6,13 @@ use std::io::Write as _;
 use bytes::{Buf, Bytes, BytesMut};
 use zr_core::Nanos;
 use zr_gateway::{
-    Budget, Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Pace, Read, StreamId,
+    Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Pace, Read, StreamId,
 };
 use zr_hcodec::date::{DATE_LEN, http_date};
-use zr_http::{Headers, HttpHandler, HttpOut, HttpRequest, HttpResponse, reason};
+use zr_http::{
+    Headers, HttpHandler, HttpOut, HttpRequest, HttpResponse, body_limit_within, count_too_large,
+    reason,
+};
 
 use crate::config::H1Config;
 use crate::parse::{self, Chunked, Framing, Head, Reject};
@@ -399,8 +402,9 @@ impl<H: HttpHandler> H1Carrier<H> {
         }
     }
 
-    /// Takes a parsed head: checks the body against the handler's limit and
-    /// either starts reading the body or hands the request over.
+    /// Takes a parsed head: shows it to the handler, which may turn the
+    /// request down at once, then checks the body against the handler's
+    /// limit and either starts reading the body or hands the request over.
     fn begin(
         &mut self,
         head: Head,
@@ -409,7 +413,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         now: Nanos,
     ) {
         let Head {
-            request,
+            mut request,
             framing,
             http10,
             close,
@@ -424,12 +428,19 @@ impl<H: HttpHandler> H1Carrier<H> {
             ..Exchange::default()
         };
         self.next_stream += 1;
-        let limit = within_budget(self.handler.body_limit(&request), gateway.budget());
         let (length, chunked) = match framing {
             Framing::Length(n) => (n, None),
             Framing::Chunked => (0, Some(Chunked::new())),
         };
+        request.early = conn.in_early_data();
+        if let Some(response) = self.handler.head(self.exchange.stream, &request, gateway) {
+            let body_follows = length > 0 || chunked.is_some();
+            self.turn_down(response, body_follows, conn, gateway, now);
+            return;
+        }
+        let limit = body_limit_within(self.handler.body_limit(&request), gateway.budget());
         if length > limit as u64 {
+            count_too_large(gateway.budget(), length);
             self.reject(
                 Reject::new(413, "request body too large"),
                 head_only,
@@ -455,6 +466,30 @@ impl<H: HttpHandler> H1Carrier<H> {
         self.phase = Phase::Body;
     }
 
+    /// Sends the handler's answer to a request it turned down at its head.
+    /// None of the body is read for it: where one may follow, the connection
+    /// is closed after the answer, so that what is left of the body is never
+    /// read, nor taken for the next request.
+    fn turn_down(
+        &mut self,
+        response: HttpResponse,
+        body_follows: bool,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        self.exchange.close |= body_follows;
+        self.deadline = None;
+        self.phase = Phase::Handling;
+        let mut outs = std::mem::take(&mut self.scratch);
+        outs.push(HttpOut::Response {
+            stream: self.exchange.stream,
+            response,
+        });
+        self.apply(&mut outs, conn, gateway, now);
+        self.scratch = outs;
+    }
+
     /// Makes progress on a request body, reading into `buf`, which is made
     /// if it is not there yet. Returns whether to go round again.
     fn advance_body(
@@ -476,6 +511,9 @@ impl<H: HttpHandler> H1Carrier<H> {
                 match chunked.decode(input, body, incoming.limit, max_bytes, max_fields) {
                     Ok(done) => done,
                     Err(reject) => {
+                        if reject.status == 413 {
+                            count_too_large(gateway.budget(), incoming.limit as u64 + 1);
+                        }
                         self.reject(reject, self.exchange.head_only, gateway);
                         return true;
                     }
@@ -1093,13 +1131,6 @@ impl<H: HttpHandler> Carrier for H1Carrier<H> {
     fn is_done(&self) -> bool {
         self.phase == Phase::Done
     }
-}
-
-/// The limit on a request body: the handler's `limit`, and no more than all
-/// of `budget`, which for a connection's share is its ceiling. A larger body
-/// could never be held, so it is too large, however long the client waited.
-fn within_budget(limit: usize, budget: &Budget) -> usize {
-    budget.limit().map_or(limit, |most| limit.min(most))
 }
 
 /// Whether a response with this status never carries content (RFC 9110
