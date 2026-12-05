@@ -78,8 +78,54 @@ impl DirectReader {
         buf: &mut [u8],
         counters: &Counters,
     ) -> io::Result<usize> {
-        let _ = (cached, offset, buf, counters);
-        todo!("a read past the page cache")
+        let opened = self.opened(cached)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let align = opened.align;
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a read past 2^64"))?;
+        counters.direct_reads.fetch_add(1, Relaxed);
+        if on(offset, align)
+            && on(buf.len() as u64, align)
+            && buf.as_ptr().addr().is_multiple_of(align)
+        {
+            return read_full(&opened.file, offset, buf, align);
+        }
+        counters.direct_reads_staged.fetch_add(1, Relaxed);
+        let first = offset - offset % align as u64;
+        let last = end
+            .checked_next_multiple_of(align as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a read past 2^64"))?;
+        let span = usize::try_from(last - first)
+            .unwrap_or(usize::MAX)
+            .min(STAGE);
+        let mut kept = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stage = match kept.take() {
+            Some(stage) if stage.len() >= span && stage.align() == align => stage,
+            _ => AlignedBuf::new(span, align),
+        };
+        let mut done = 0;
+        let mut at = first;
+        while at < end {
+            let want = usize::try_from(last - at).map_or(stage.len(), |w| w.min(stage.len()));
+            let got = read_full(&opened.file, at, &mut stage.as_mut_slice()[..want], align)?;
+            let (from, to) = (offset.max(at), end.min(at + got as u64));
+            if to > from {
+                buf[(from - offset) as usize..(to - offset) as usize]
+                    .copy_from_slice(&stage.as_slice()[(from - at) as usize..(to - at) as usize]);
+                done = (to - offset) as usize;
+            }
+            if got < want {
+                break;
+            }
+            at += want as u64;
+        }
+        if stage.len() <= KEEP_STAGE {
+            *kept = Some(stage);
+        }
+        Ok(done)
     }
 }
 

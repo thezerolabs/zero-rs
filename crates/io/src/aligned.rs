@@ -161,7 +161,8 @@ impl AlignedPool {
     /// A buffer of the pool's length and alignment: the one given back
     /// last, or a new one when the pool holds none.
     pub fn take(&self) -> AlignedBuf {
-        todo!("a buffer from the pool")
+        let kept = self.lock().pop();
+        kept.unwrap_or_else(|| AlignedBuf::new(self.buf_len, self.align))
     }
 
     /// Gives `buf` back, for a later [`AlignedPool::take`]. It is freed

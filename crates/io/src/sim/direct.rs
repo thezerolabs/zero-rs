@@ -126,8 +126,32 @@ impl Disk {
         offset: u64,
         buf: &mut [u8],
     ) -> io::Result<usize> {
-        let _ = (id, offset, buf);
-        todo!("a direct read of the simulated disk")
+        self.stall();
+        if self.read_fails(id) {
+            return Err(injected("read"));
+        }
+        self.rot(id, offset, buf.len());
+        let (n, d) = self.faults.drive_cache;
+        let cached = n > 0 && self.undisturbed == 0 && self.rng.chance(n, d);
+        let f = &self.files[&id];
+        let read = match cached {
+            true => {
+                let start = usize::try_from(offset)
+                    .unwrap_or(usize::MAX)
+                    .min(f.current.len());
+                let read = buf.len().min(f.current.len() - start);
+                buf[..read].copy_from_slice(&f.current[start..start + read]);
+                read
+            }
+            false => f.read_medium(offset, buf),
+        };
+        self.stats.direct_reads += 1;
+        self.stats.drive_cache_reads += u64::from(cached);
+        if let Some(d) = self.dir_of(id) {
+            d.stats.direct_reads += 1;
+            d.stats.drive_cache_reads += u64::from(cached);
+        }
+        Ok(read)
     }
 }
 
@@ -141,8 +165,7 @@ impl SimDisk {
     /// what was aimed at the directory before; zero disarms it. Nothing is aimed while the disk
     /// is [undisturbed](SimDisk::undisturbed), and nothing is drawn at random.
     pub fn lose_writes_in(&self, path: &str, skip: u64, n: u64) {
-        let _ = (path, skip, n);
-        todo!("writes lost in a directory")
+        self.lock().aims.aim(path, skip, n, false);
     }
 
     /// As [`SimDisk::lose_writes_in`], of writes that reach the medium at another place of
@@ -150,8 +173,7 @@ impl SimDisk {
     /// the place drawn at random; one with no other place to go is lost. Each is counted in
     /// [`SimStats::misdirected_writes`](super::SimStats::misdirected_writes), or as lost.
     pub fn misdirect_writes_in(&self, path: &str, skip: u64, n: u64) {
-        let _ = (path, skip, n);
-        todo!("writes put astray in a directory")
+        self.lock().aims.aim(path, skip, n, true);
     }
 }
 
