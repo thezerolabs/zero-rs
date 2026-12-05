@@ -309,12 +309,17 @@ impl Source {
         }
     }
 
-    /// Takes the first event out of what has been read, if one is whole.
+    /// Takes the first event out of what has been read, if one is whole,
+    /// with the chunk of the body it came in: each event comes in a chunk of
+    /// its own.
     fn take(&mut self) -> Option<(String, String)> {
         let start = self.text.find("event: ")?;
         let end = start + self.text[start..].find("\n\n")?;
         let block = self.text[start..end].to_string();
         self.text.drain(..end + 2);
+        if self.text.starts_with("\r\n") {
+            self.text.drain(..2);
+        }
         let mut lines = block.lines();
         let name = lines.next()?.strip_prefix("event: ")?.to_string();
         let data: Vec<&str> = lines.filter_map(|l| l.strip_prefix("data: ")).collect();

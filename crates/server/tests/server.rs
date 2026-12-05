@@ -1793,19 +1793,30 @@ fn one_connection_cannot_hold_more_than_its_share_while_another_still_gets_memor
     };
 
     // Two connections each hold a part of an upload, each within its own
-    // share, and together more than one share.
-    let mut first = start(150_000, 80_000);
+    // share, and together more than one share. The first sends its body in
+    // chunks, with no length declared, so that it is held until it outgrows
+    // the share: a length larger than the share would be refused at once.
+    let mut first = connect(addr);
+    let head = "POST /blobs HTTP/1.1\r\nhost: test\r\ntransfer-encoding: chunked\r\n\r\n";
+    first.write_all(head.as_bytes()).unwrap();
+    first
+        .write_all(format!("{:x}\r\n", 80_000).as_bytes())
+        .unwrap();
+    first.write_all(&vec![b'x'; 80_000]).unwrap();
+    first.write_all(b"\r\n").unwrap();
     wait_for("the first part held", || server.memory_held() == 80_000);
     let mut second = start(95_000, 90_000);
     wait_for("both parts held", || server.memory_held() == 170_000);
     assert_eq!(server.memory_refused(), Refused::default());
 
-    // 40,000 bytes more would take the first past its share. Its body is
-    // larger than a whole share and could never be held, so it is refused
-    // as too large, with nothing that says to try again, though the budget
-    // has room for it many times over; the refusal is counted as its
+    // A chunk of 40,000 bytes more would take the first past its share. Its
+    // body is larger than a whole share and could never be held, so it is
+    // refused as too large, with nothing that says to try again, though the
+    // budget has room for it many times over; the refusal is counted as its
     // share's.
-    first.write_all(&[b'x'; 40_000]).unwrap();
+    first
+        .write_all(format!("{:x}\r\nx", 40_000).as_bytes())
+        .unwrap();
     let refused = read_response(&mut BufReader::new(&first));
     assert_eq!(refused.status, 413, "{refused:?}");
     assert_eq!(refused.header("retry-after"), None, "{refused:?}");

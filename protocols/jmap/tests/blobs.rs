@@ -6,7 +6,7 @@ mod support;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use support::*;
-use zero_rs_jmap::{JmapBinding, JmapConfig};
+use zero_rs_jmap::{JmapBinding, JmapConfig, SESSION_QUERY};
 use zr_core::{BlobRef, RefusalCode};
 use zr_gateway::{ConnInfo, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, Step};
@@ -112,16 +112,14 @@ fn every_url_of_the_session_is_answered() {
         assert_ne!(response.status, 404, "{method} {url}: {response:?}");
     }
     // The event source is answered with a stream of events, which begins
-    // with a subscription rather than a response.
+    // with its caller judged rather than with a response: here, with no
+    // account to subscribe to, as the Session query.
     let request = request("GET", &events);
     assert!(binding.matches(&request), "GET {events}");
-    assert!(
-        matches!(
-            binding.start(request, &ConnInfo::memory(1)),
-            Step::Events { .. }
-        ),
-        "GET {events}"
-    );
+    match binding.start(request, &ConnInfo::memory(1)) {
+        Step::Judge { message, .. } => assert_eq!(message.name_str(), SESSION_QUERY),
+        _ => panic!("GET {events} is not judged first"),
+    }
 }
 
 #[test]
