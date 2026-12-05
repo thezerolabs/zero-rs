@@ -16,7 +16,7 @@ use zero_rs_io::rdma::buffers::{
     RNR_RETRY, SEND_MARKER, Shape, State, Stats, TIMEOUT, WorkId,
 };
 use zero_rs_io::rdma::net::{self, Sysfs};
-use zero_rs_io::rdma::verbs::{Context, GidKind, LibVerbs, LinkLayer, Route, Verbs};
+use zero_rs_io::rdma::verbs::{Context, GidKind, LibVerbs, LinkLayer, Refused, Route, Verbs};
 
 /// A device with an active port, and the way to that port.
 struct Device {
@@ -488,5 +488,56 @@ fn drain_and_teardown_on_the_device() {
     let stats = owner.stop();
     println!("fact: stop took {:?}: {stats:?}", started.elapsed());
     assert_eq!(stats.past_bound_recv, recv as u64, "{stats:?}");
+    assert_nothing_left(stats);
+}
+
+#[test]
+fn a_destroyed_pairs_queued_completions_hold_off_a_new_pair_on_the_device() {
+    let Some(device) =
+        device("a_destroyed_pairs_queued_completions_hold_off_a_new_pair_on_the_device")
+    else {
+        return;
+    };
+    let shape = Shape::LANES[0];
+    let mut owner = Owner::open(device.verbs, &device.name, 1).expect("opens the device");
+    let [a, _b] = connected_pairs(&mut owner, &device, shape);
+    assert_eq!(owner.post_receives(a.slot), Ok(usize::from(shape.recv)));
+    assert_eq!(owner.close(a.slot), Some(a));
+    let now = Instant::now();
+    assert_eq!(owner.hand_over(a.slot, a.generation, now), Ok(()));
+    // Destroyed at the bound, its flushes not polled: up to every receive
+    // and both markers may still be queued.
+    assert_eq!(owner.drain(now + BOUND).destroyed, 1);
+    let e = owner
+        .create_pair(a.slot)
+        .expect("a generation beside what is queued");
+    assert_eq!(owner.close(a.slot), Some(e));
+    let requests = shape.requests();
+    assert_eq!(
+        owner.create_pair(a.slot),
+        Err(Refused::NoRoom {
+            needed: requests,
+            left: requests - u32::from(shape.recv) - 2,
+        }),
+        "not a third beside them"
+    );
+    // Once the queue has been seen empty, nothing of the destroyed pair is
+    // left in it.
+    let mut stale = 0;
+    while let Some((completion, outcome)) = owner.poll().expect("polls") {
+        if completion.qp_num() == a.qp_num {
+            assert!(matches!(outcome, Outcome::Stale), "{outcome:?}");
+            stale += 1;
+        }
+    }
+    let f = owner
+        .create_pair(a.slot)
+        .expect("room once the queue was seen empty");
+    assert_eq!(f.generation, 3);
+    println!(
+        "fact: {stale} completions of a pair destroyed at the bound were still queued after \
+         its destroy"
+    );
+    let stats = owner.stop();
     assert_nothing_left(stats);
 }

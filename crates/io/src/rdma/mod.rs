@@ -144,8 +144,9 @@ pub mod verbs;
 pub use loader::Unavailable;
 
 /// Counts units of work of the data path: a request or scatter entry
-/// written for a post. The tests read the count to show that a post's work
-/// does not grow with what it does not use; outside the tests it is nothing.
+/// written for a post, or a look at or a take from a slot's list of free
+/// send buffers. The tests read the count to show that a post's work does
+/// not grow with what it does not use; outside the tests it is nothing.
 #[inline]
 pub(crate) fn step(count: usize) {
     #[cfg(test)]

@@ -30,6 +30,12 @@
 //! - A send queue completes in order, so a SEND's completion frees every
 //!   SEND before it on the same pair and generation, and only those.
 //!
+//! A post that fails keeps posted every request the binding counts posted:
+//! those before the one the provider named as failed, or all of them when it
+//! named none of the chain. A buffer the device may hold is never taken for
+//! free: it waits for its completion, or its pair's destroy, as a posted one
+//! does.
+//!
 //! # The drain
 //!
 //! A pair is drained before it is destroyed:
@@ -69,7 +75,12 @@
 //! for `B` + 9 ([`Shape::depths`]): `B` data SENDs, 8 others (credit-only
 //! fragments, probes and answers, posted with [`Owner::post_small`]), and one
 //! place that only the drain's marker uses. The completion queue holds two
-//! generations of every pair of every peer ([`cq_entries`]).
+//! generations of every pair of every peer ([`cq_entries`]); each slot
+//! reserves its room there when it is made ([`Owner::add_slot`]), and a new
+//! pair is made only within it ([`Owner::create_pair`]). A pair destroyed at
+//! its bound may leave completions queued; they keep their room until they
+//! are polled or a poll finds the queue empty, so that the queue never
+//! overflows, which would put it, and every pair on it, in error.
 //!
 //! # The self-test
 //!
@@ -427,17 +438,37 @@ impl Drain {
     }
 }
 
-/// One traffic lane of one peer: its buffers and its pairs.
+/// A pair destroyed before its drain was proven, whose completions may
+/// still be in the queue: they hold room there until the queue is seen
+/// empty.
+#[derive(Clone, Copy, Debug)]
+struct Gone {
+    generation: u32,
+    qp_num: u32,
+    /// Its completions that may still be queued: its receives and SENDs
+    /// outstanding at the destroy, and its markers posted and not yet in.
+    left: u32,
+    /// How many polls had found the queue empty at the destroy.
+    epoch: u64,
+}
+
+/// One traffic lane of one peer: its pairs and its buffers. The pairs are
+/// declared first, so that they are dropped before the regions they post
+/// to, whatever ends the slot, an unwinding panic included.
 struct Slot<V: Verbs> {
+    /// The pairs that hold requests, the newest last.
+    pairs: Vec<Pair<V>>,
+    /// Pairs destroyed whose completions may still be queued.
+    gone: Vec<Gone>,
     shape: Shape,
     recv: Option<V::Region>,
     send: Option<V::Region>,
     /// The receive buffers' states, then the send buffers'.
     states: Vec<State>,
+    /// The send buffers that are `Free`: a SEND takes the last.
+    free: Vec<u16>,
     /// The last generation made.
     made: u32,
-    /// The pairs that hold requests, the newest last.
-    pairs: Vec<Pair<V>>,
     /// A destroy failed: the slot is never used again.
     dead: bool,
 }
@@ -448,29 +479,50 @@ impl<V: Verbs> Slot<V> {
         self.pairs.last().filter(|pair| pair.open)
     }
 
-    fn free_sends(&self) -> usize {
-        self.states[usize::from(self.shape.recv)..]
-            .iter()
-            .filter(|state| **state == State::Free)
-            .count()
+    /// Marks a send buffer `Free`, and gives it back to the free list.
+    fn free_send(&mut self, buffer: u16) {
+        self.states[usize::from(buffer)] = State::Free;
+        self.free.push(buffer);
     }
 
     /// Frees every buffer still posted to `posting`, as after its pair's
     /// destroy has returned; how many receive and send buffers.
     fn free_posted(&mut self, posting: Posting) -> (u64, u64) {
-        let recv = usize::from(self.shape.recv);
+        let recv = self.shape.recv;
         let mut freed = (0, 0);
-        for (index, state) in self.states.iter_mut().enumerate() {
-            if *state == State::Posted(posting) {
-                *state = State::Free;
-                if index < recv {
-                    freed.0 += 1;
-                } else {
-                    freed.1 += 1;
-                }
+        for buffer in 0..recv + self.shape.send {
+            if self.states[usize::from(buffer)] != State::Posted(posting) {
+                continue;
+            }
+            if buffer < recv {
+                self.states[usize::from(buffer)] = State::Free;
+                freed.0 += 1;
+            } else {
+                self.free_send(buffer);
+                freed.1 += 1;
             }
         }
         freed
+    }
+
+    /// How many of the completions of the pair at `at` may still come: its
+    /// receives and SENDs outstanding, and its markers posted and not in.
+    /// None once its drain is proven, as each queue completes in order and
+    /// both markers, last on their queues, are in.
+    fn outstanding(&self, at: usize) -> u32 {
+        let pair = &self.pairs[at];
+        if pair.drain.proven() {
+            return 0;
+        }
+        let posting = pair.posting;
+        let receives = self.states[..usize::from(self.shape.recv)]
+            .iter()
+            .filter(|state| **state == State::Posted(posting))
+            .count();
+        let markers = u32::from(pair.drain.recv_marker == Mark::Posted)
+            + u32::from(pair.drain.send_marker == Mark::Posted);
+        // Both counts are below the queues' depths, which are `u32`.
+        receives as u32 + pair.sends.len() as u32 + markers
     }
 }
 
@@ -544,6 +596,13 @@ pub struct Owner<V: Verbs> {
     pd: Option<V::Pd>,
     context: Option<V::Context>,
     stats: Stats,
+    /// The completion queue's entries, and those of them reserved for the
+    /// slots: room for two generations of each.
+    entries: u32,
+    reserved: u32,
+    /// How many polls of the provider found the queue empty: after such a
+    /// poll, nothing of a pair destroyed before it is left in the queue.
+    empties: u64,
     /// Completions polled and not yet settled: `batch[taken..polled]`.
     batch: [Completion; BATCH],
     taken: usize,
@@ -553,6 +612,10 @@ pub struct Owner<V: Verbs> {
 /// Completions polled from the provider at once.
 const BATCH: usize = 16;
 
+/// Receives posted in one call by [`Owner::post_receives`]: as many as the
+/// binding chains in one call to the provider.
+const RECEIVES: usize = 8;
+
 impl<V: Verbs> Owner<V> {
     /// Opens `device` and makes the node's protection domain, completion
     /// channel and completion queue, sized for `max_peers`.
@@ -560,7 +623,8 @@ impl<V: Verbs> Owner<V> {
         let context = verbs.open(device)?;
         let pd = verbs.alloc_pd(&context)?;
         let channel = verbs.create_channel(&context)?;
-        let cq = verbs.create_cq(&context, &channel, cq_entries(max_peers))?;
+        let entries = cq_entries(max_peers);
+        let cq = verbs.create_cq(&context, &channel, entries)?;
         Ok(Self {
             verbs,
             slots: Vec::new(),
@@ -569,6 +633,9 @@ impl<V: Verbs> Owner<V> {
             pd: Some(pd),
             context: Some(context),
             stats: Stats::default(),
+            entries,
+            reserved: 0,
+            empties: 0,
             batch: [Completion::EMPTY; BATCH],
             taken: 0,
             polled: 0,
@@ -606,17 +673,26 @@ impl<V: Verbs> Owner<V> {
         self.stats
     }
 
-    /// Makes a slot: its buffers in two regions, all `Free`. Returns its
-    /// number.
+    /// Makes a slot: its buffers in two regions, all `Free`, and room in
+    /// the completion queue for two generations of its pairs. Returns its
+    /// number. Refused with `EINVAL` for a shape without receive or send
+    /// buffers or with as many as the reserved numbers, with `ENOSPC` past
+    /// the last slot number, and with [`Refused::NoRoom`] when the queue,
+    /// sized for `max_peers` peers of [`Shape::LANES`], has no room left for
+    /// it.
     pub fn add_slot(&mut self, shape: Shape) -> Result<u16, Refused> {
+        if shape.recv == 0 || shape.send == 0 || shape.buffers() >= usize::from(SEND_MARKER) {
+            return Err(Refused::Failed(Failed::new("a slot", libc::EINVAL)));
+        }
         let slot = u16::try_from(self.slots.len())
             .ok()
             .filter(|slot| *slot < u16::MAX)
             .ok_or(Refused::Failed(Failed::new("a slot", libc::ENOSPC)))?;
-        assert!(
-            shape.recv > 0 && shape.send > 0 && shape.buffers() < usize::from(SEND_MARKER),
-            "a slot has receive and send buffers, fewer than the reserved numbers"
-        );
+        let needed = 2 * shape.requests();
+        let left = self.entries - self.reserved;
+        if needed > left {
+            return Err(Refused::NoRoom { needed, left });
+        }
         let fragment = FRAGMENT as usize;
         let pd = self
             .pd
@@ -630,13 +706,17 @@ impl<V: Verbs> Owner<V> {
         };
         let recv = register(shape.recv, Access::LocalWrite)?;
         let send = register(shape.send, Access::Read)?;
+        self.reserved += needed;
         self.slots.push(Slot {
+            pairs: Vec::with_capacity(2),
+            gone: Vec::with_capacity(2),
             shape,
             recv: Some(recv),
             send: Some(send),
             states: vec![State::Free; shape.buffers()],
+            // Taken from the end: the first send buffer first.
+            free: (shape.recv..shape.recv + shape.send).rev().collect(),
             made: 0,
-            pairs: Vec::new(),
             dead: false,
         });
         Ok(slot)
@@ -675,7 +755,12 @@ impl<V: Verbs> Owner<V> {
     }
 
     /// Makes the slot's next pair, of the next generation, which takes
-    /// posts. The slot's previous pair must have been closed.
+    /// posts. The slot's previous pair must have been closed. Refused with
+    /// `EBUSY` while the slot holds an open pair or two closed ones, and
+    /// with [`Refused::NoRoom`] while the completions that a pair destroyed
+    /// at its bound may still have queued leave too little of the slot's
+    /// room in the completion queue: until a poll finds the queue empty, or
+    /// they come.
     pub fn create_pair(&mut self, slot: u16) -> Result<Posting, Refused> {
         let pd = self
             .pd
@@ -698,6 +783,23 @@ impl<V: Verbs> Owner<V> {
             .made
             .checked_add(1)
             .ok_or(Refused::Failed(Failed::new("a pair", libc::ENOSPC)))?;
+        // The slot's room is two generations' requests; each pair it holds
+        // takes one, and a pair destroyed at its bound what it may still
+        // have queued. A pair's completions never outnumber its requests.
+        let empties = self.empties;
+        entry
+            .gone
+            .retain(|gone| gone.left > 0 && gone.epoch >= empties);
+        let requests = entry.shape.requests();
+        let queued: u32 = entry.gone.iter().map(|gone| gone.left).sum();
+        let held = requests * entry.pairs.len() as u32 + queued;
+        let left = (2 * requests).saturating_sub(held);
+        if requests > left {
+            return Err(Refused::NoRoom {
+                needed: requests,
+                left,
+            });
+        }
         let qp = self.verbs.create_qp(pd, cq, entry.shape.depths())?;
         entry.made = generation;
         let posting = Posting {
@@ -705,11 +807,13 @@ impl<V: Verbs> Owner<V> {
             generation,
             qp_num: self.verbs.qp_num(&qp),
         };
+        // Room for every SEND the pair may hold, so that no post grows it.
+        let sends = usize::from(entry.shape.send) + OTHER_SENDS as usize;
         entry.pairs.push(Pair {
             qp,
             posting,
             open: true,
-            sends: VecDeque::new(),
+            sends: VecDeque::with_capacity(sends),
             since_signal: 0,
             drain: Drain::default(),
         });
@@ -755,12 +859,13 @@ impl<V: Verbs> Owner<V> {
     }
 
     /// Posts every `Free` receive buffer of the slot to its newest pair,
-    /// while that pair takes posts. Returns how many were posted. On a
-    /// failure those before the failed request stay posted and the rest
-    /// stay `Free`.
+    /// while that pair takes posts, eight to a call and with nothing
+    /// allocated. Returns how many were posted. On a failure those the
+    /// binding counts posted stay posted, the rest stay `Free`, and the
+    /// failure counts every request posted by the earlier calls too.
     pub fn post_receives(&mut self, slot: u16) -> Result<usize, PostFailed> {
         let entry = &mut self.slots[usize::from(slot)];
-        let Some(pair) = entry.open_pair() else {
+        let Some(pair) = entry.pairs.last().filter(|pair| pair.open) else {
             return Ok(0);
         };
         let posting = pair.posting;
@@ -768,27 +873,42 @@ impl<V: Verbs> Owner<V> {
             .recv
             .as_ref()
             .expect("a slot's regions live while it has pairs");
-        let free: Vec<u16> = (0..entry.shape.recv)
-            .filter(|&buffer| entry.states[usize::from(buffer)] == State::Free)
-            .collect();
-        let requests: Vec<RecvRequest<'_>> = free
-            .iter()
-            .map(|&buffer| receive_request(region, posting, buffer))
-            .collect();
-        let result = self.verbs.post_recv(&pair.qp, &requests);
-        drop(requests);
-        let posted = match result {
-            Ok(()) => free.len(),
-            Err(failed) => failed.posted,
-        };
-        for &buffer in &free[..posted] {
-            entry.states[usize::from(buffer)] = State::Posted(posting);
-        }
-        match result {
-            Ok(()) => Ok(posted),
-            Err(failed) => {
+        // A chunk at a time, on the stack: the buffers found `Free`, then
+        // their requests, posted in one call.
+        let mut posted = 0;
+        let mut next = 0;
+        loop {
+            let mut buffers = [0; RECEIVES];
+            let mut count = 0;
+            while count < RECEIVES && next < entry.shape.recv {
+                if entry.states[usize::from(next)] == State::Free {
+                    buffers[count] = next;
+                    count += 1;
+                }
+                next += 1;
+            }
+            if count == 0 {
+                return Ok(posted);
+            }
+            let mut requests = [RecvRequest::marker(0); RECEIVES];
+            for (request, &buffer) in requests.iter_mut().zip(&buffers[..count]) {
+                *request = receive_request(region, posting, buffer);
+            }
+            let result = self.verbs.post_recv(&pair.qp, &requests[..count]);
+            let reached = match result {
+                Ok(()) => count,
+                Err(failed) => failed.posted,
+            };
+            for &buffer in &buffers[..reached] {
+                entry.states[usize::from(buffer)] = State::Posted(posting);
+            }
+            posted += reached;
+            if let Err(failed) = result {
                 self.stats.post_failed += 1;
-                Err(failed)
+                return Err(PostFailed {
+                    posted,
+                    failed: failed.failed,
+                });
             }
         }
     }
@@ -802,9 +922,8 @@ impl<V: Verbs> Owner<V> {
         if pair.sends.len() >= room {
             return None;
         }
-        let first = entry.shape.recv;
-        let buffer = (first..first + entry.shape.send)
-            .find(|&buffer| entry.states[usize::from(buffer)] == State::Free)?;
+        let buffer = *entry.free.last()?;
+        super::step(1);
         Some(Writing {
             owner: self,
             slot,
@@ -828,7 +947,7 @@ impl<V: Verbs> Owner<V> {
             failed: Failed::new("ibv_post_send", errno),
         };
         let entry = &mut self.slots[usize::from(slot)];
-        let free = entry.free_sends();
+        let free = entry.free.len();
         let shape = entry.shape;
         let Some(pair) = entry.pairs.last_mut().filter(|pair| pair.open) else {
             return Err(refused(libc::EPIPE));
@@ -846,19 +965,17 @@ impl<V: Verbs> Owner<V> {
             buffer: NO_BUFFER,
         };
         let request = SendRequest::inline(id.pack(), bytes, immediate, signaled);
-        match self.verbs.post_send(&pair.qp, &[request]) {
-            Ok(()) => {
-                pair.sends.push_back(Sent {
-                    buffer: NO_BUFFER,
-                    signaled,
-                });
-                Ok(())
-            }
-            Err(failed) => {
-                self.stats.post_failed += 1;
-                Err(failed)
-            }
+        let result = self.verbs.post_send(&pair.qp, &[request]);
+        if reached(&result) {
+            pair.sends.push_back(Sent {
+                buffer: NO_BUFFER,
+                signaled,
+            });
         }
+        if result.is_err() {
+            self.stats.post_failed += 1;
+        }
+        result
     }
 
     /// Takes the next completion from the node's queue, polling the
@@ -873,6 +990,9 @@ impl<V: Verbs> Owner<V> {
                 .expect("the completion queue lives as long as its owner");
             self.polled = self.verbs.poll(cq, &mut self.batch)?;
             self.taken = 0;
+            if self.polled == 0 {
+                self.empties += 1;
+            }
         }
         if self.taken == self.polled {
             return Ok(None);
@@ -916,13 +1036,22 @@ impl<V: Verbs> Owner<V> {
         let Slot {
             shape,
             states,
+            free,
             pairs,
+            gone,
             ..
         } = entry;
         let Some(pair) = pairs
             .iter_mut()
             .find(|pair| pair.posting.generation == id.generation)
         else {
+            // One fewer of a destroyed pair's completions may be queued.
+            if let Some(gone) = gone
+                .iter_mut()
+                .find(|gone| gone.generation == id.generation && gone.qp_num == completion.qp_num())
+            {
+                gone.left = gone.left.saturating_sub(1);
+            }
             return Settled::Stale;
         };
         if pair.posting.qp_num != completion.qp_num() {
@@ -988,6 +1117,7 @@ impl<V: Verbs> Owner<V> {
             let state = &mut states[usize::from(sent.buffer)];
             if *state == State::Posted(posting) {
                 *state = State::Free;
+                free.push(sent.buffer);
                 freed += 1;
             }
         }
@@ -1019,11 +1149,12 @@ impl<V: Verbs> Owner<V> {
             .as_ref()
             .expect("a slot's regions live while it has pairs");
         let request = receive_request(region, posting, buffer);
-        match self.verbs.post_recv(&pair.qp, &[request]) {
-            Ok(()) => {
-                entry.states[index] = State::Posted(posting);
-                Ok(true)
-            }
+        let result = self.verbs.post_recv(&pair.qp, &[request]);
+        if reached(&result) {
+            entry.states[index] = State::Posted(posting);
+        }
+        match result {
+            Ok(()) => Ok(true),
             Err(failed) => {
                 self.stats.post_failed += 1;
                 Err(failed)
@@ -1050,15 +1181,16 @@ impl<V: Verbs> Owner<V> {
             slot,
             buffer: RECV_MARKER,
         };
-        match self
+        let result = self
             .verbs
-            .post_recv(&pair.qp, &[RecvRequest::marker(id.pack())])
-        {
-            Ok(()) => pair.drain.recv_marker = Mark::Posted,
-            Err(_) => {
-                pair.drain.marker_failed = true;
-                self.stats.marker_post_failed += 1;
-            }
+            .post_recv(&pair.qp, &[RecvRequest::marker(id.pack())]);
+        if reached(&result) {
+            pair.drain.recv_marker = Mark::Posted;
+        } else {
+            pair.drain.marker_failed = true;
+        }
+        if result.is_err() {
+            self.stats.marker_post_failed += 1;
         }
         if self.verbs.modify(&pair.qp, &Change::Error).is_err() {
             pair.drain.error_failed = true;
@@ -1104,20 +1236,18 @@ impl<V: Verbs> Owner<V> {
             slot,
             buffer: SEND_MARKER,
         };
-        match self
+        let result = self
             .verbs
-            .post_send(&pair.qp, &[SendRequest::marker(id.pack())])
-        {
-            Ok(()) => {
-                pair.drain.send_marker = Mark::Posted;
-                Ok(())
-            }
-            Err(failed) => {
-                pair.drain.poster_done = true;
-                self.stats.marker_post_failed += 1;
-                Err(failed)
-            }
+            .post_send(&pair.qp, &[SendRequest::marker(id.pack())]);
+        if reached(&result) {
+            pair.drain.send_marker = Mark::Posted;
+        } else {
+            pair.drain.poster_done = true;
         }
+        if result.is_err() {
+            self.stats.marker_post_failed += 1;
+        }
+        result
     }
 
     /// Destroys every closed pair that may be destroyed at `now` (see the
@@ -1175,10 +1305,23 @@ impl<V: Verbs> Owner<V> {
             .iter()
             .position(|pair| pair.posting.generation == generation && !pair.open)
             .expect("only a closed pair of the slot is destroyed");
+        let left = entry.outstanding(at);
         let pair = entry.pairs.remove(at);
         let posting = pair.posting;
         match self.verbs.destroy_qp(pair.qp) {
-            Ok(()) => Ok(entry.free_posted(posting)),
+            Ok(()) => {
+                // No completion of the pair is made after its destroy has
+                // returned, but those made before may still be queued.
+                if left > 0 {
+                    entry.gone.push(Gone {
+                        generation,
+                        qp_num: posting.qp_num,
+                        left,
+                        epoch: self.empties,
+                    });
+                }
+                Ok(entry.free_posted(posting))
+            }
             Err(kept) => {
                 self.stats.destroy_failed += 1;
                 entry.dead = true;
@@ -1323,6 +1466,18 @@ fn receive_request<R: Registered>(region: &R, posting: Posting, buffer: u16) -> 
     )
 }
 
+/// Whether a post may have reached the device: it succeeded, or it failed
+/// with requests counted posted. The binding counts a request posted unless
+/// the provider named it, or one before it, as the one that failed; one the
+/// device may hold keeps its buffer posted until its completion or its
+/// pair's destroy, and a marker it may hold is waited for.
+fn reached(result: &Result<(), PostFailed>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(failed) => failed.posted > 0,
+    }
+}
+
 /// Whether the next SEND on `pair` asks for a completion: every
 /// [`SIGNAL_EVERY`]th, and every one once fewer than that many send buffers
 /// are free.
@@ -1461,12 +1616,15 @@ impl<V: Verbs> Writing<'_, V> {
     }
 
     /// Posts the first `len` bytes as a SEND, with an immediate value if
-    /// given, to the slot's newest pair. On failure the buffer stays `Free`.
+    /// given, to the slot's newest pair. On a failure the buffer stays
+    /// `Free` if the provider did not take the request; if it may have, the
+    /// buffer stays posted until its completion or its pair's destroy, as
+    /// the device may still read it.
     pub fn post(self, len: u32, immediate: Option<u32>) -> Result<(), PostFailed> {
         assert!(len <= FRAGMENT, "a SEND fits its buffer");
         let owner = self.owner;
         let entry = &mut owner.slots[usize::from(self.slot)];
-        let free = entry.free_sends() - 1;
+        let free = entry.free.len() - 1;
         let shape = entry.shape;
         let region = entry
             .send
@@ -1493,20 +1651,21 @@ impl<V: Verbs> Writing<'_, V> {
             signaled,
             len <= shape.inline,
         );
-        match owner.verbs.post_send(&pair.qp, &[request]) {
-            Ok(()) => {
-                pair.sends.push_back(Sent {
-                    buffer: self.buffer,
-                    signaled,
-                });
-                entry.states[usize::from(self.buffer)] = State::Posted(pair.posting);
-                Ok(())
-            }
-            Err(failed) => {
-                owner.stats.post_failed += 1;
-                Err(failed)
-            }
+        let result = owner.verbs.post_send(&pair.qp, &[request]);
+        if reached(&result) {
+            pair.sends.push_back(Sent {
+                buffer: self.buffer,
+                signaled,
+            });
+            entry.states[usize::from(self.buffer)] = State::Posted(pair.posting);
+            let taken = entry.free.pop();
+            super::step(1);
+            debug_assert_eq!(taken, Some(self.buffer), "the buffer the writer gave");
         }
+        if result.is_err() {
+            owner.stats.post_failed += 1;
+        }
+        result
     }
 }
 
@@ -1706,11 +1865,15 @@ mod tests {
     use core::ptr::{self, NonNull};
     use std::collections::VecDeque;
     use std::os::fd::RawFd;
+    use std::panic::{self, AssertUnwindSafe};
     use std::rc::Rc;
 
     use std::time::{Duration, Instant};
 
-    use super::super::sys::{IBV_MTU_1024, IBV_PORT_ACTIVE, IBV_WC_SUCCESS, IBV_WC_WR_FLUSH_ERR};
+    use super::super::steps;
+    use super::super::sys::{
+        IBV_MTU_1024, IBV_PORT_ACTIVE, IBV_WC_LOC_LEN_ERR, IBV_WC_SUCCESS, IBV_WC_WR_FLUSH_ERR,
+    };
     use super::super::verbs::{
         Access, AsyncEvent, Change, Completion, Depths, DeviceFacts, Failed, Gid, Kept, LinkLayer,
         Memory, PortFacts, PostFailed, QpFacts, RecvRequest, Refused, Registered, Route,
@@ -1754,7 +1917,8 @@ mod tests {
     /// Faults a test asks of the fake.
     #[derive(Debug, Default)]
     pub(crate) struct Faults {
-        /// A post of receives fails at this request of the call.
+        /// A post of receives fails at the request that would make the
+        /// pair hold this many receives.
         pub(crate) recv_fails_at: Option<usize>,
         /// A post of SENDs fails at this request of the call.
         pub(crate) send_fails_at: Option<usize>,
@@ -1779,6 +1943,31 @@ mod tests {
         pub(crate) lose_sends: bool,
         /// The port is down.
         pub(crate) port_down: bool,
+        /// The next post holds every request it is given, then fails as one
+        /// whose `bad_wr` is outside the chain: all of them counted posted.
+        pub(crate) post_unknown: bool,
+        /// At a pair's move to the error state, the oldest SEND that its
+        /// peer holds arrives first, in the pair's oldest receive.
+        pub(crate) arrive_at_error: bool,
+        /// The move to the error state panics.
+        pub(crate) panic_at_error: bool,
+    }
+
+    /// The status a SEND completes with when it reaches a receive with no
+    /// room: `IBV_WC_REM_INV_REQ_ERR`.
+    const REM_INV_REQ_ERR: u32 = 9;
+
+    thread_local! {
+        /// The fake's pairs and regions, by kind, in the order dropped.
+        static DROPPED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn dropped() -> Vec<&'static str> {
+        DROPPED.take()
+    }
+
+    fn record_drop(what: &'static str) {
+        let _ = DROPPED.try_with(|dropped| dropped.borrow_mut().push(what));
     }
 
     #[derive(Default)]
@@ -1812,13 +2001,15 @@ mod tests {
     pub(crate) struct Object;
 
     pub(crate) struct FakeRegion {
-        memory: Memory,
+        memory: Option<Memory>,
         lkey: u32,
     }
 
     impl Registered for FakeRegion {
         fn memory(&self) -> &Memory {
-            &self.memory
+            self.memory
+                .as_ref()
+                .expect("a region holds its memory until it is deregistered")
         }
 
         fn lkey(&self) -> u32 {
@@ -1826,8 +2017,20 @@ mod tests {
         }
     }
 
+    impl Drop for FakeRegion {
+        fn drop(&mut self) {
+            record_drop("region");
+        }
+    }
+
     #[derive(Debug)]
     pub(crate) struct Pair(u32);
+
+    impl Drop for Pair {
+        fn drop(&mut self) {
+            record_drop("pair");
+        }
+    }
 
     fn failed(call: &'static str) -> Failed {
         Failed::new(call, libc::EIO)
@@ -1976,6 +2179,44 @@ mod tests {
         fn kept(&self, call: &str) -> bool {
             self.in_use.contains(&call)
         }
+
+        /// The oldest SEND that a pair connected to pair `to` holds arrives
+        /// first, in `to`'s oldest receive: the receive marker, which has no
+        /// room for it. The receive completes with `IBV_WC_LOC_LEN_ERR`, the
+        /// SEND with a remote error, and the sender goes to the error state.
+        fn arrive_at_marker(&mut self, to: u32) {
+            let Some(from) = self
+                .qps
+                .iter()
+                .position(|qp| qp.peer == Some(to) && !qp.send.is_empty())
+            else {
+                return;
+            };
+            let Some(received) = self.qps[to as usize - 1].recv.pop_front() else {
+                return;
+            };
+            assert!(received.at.is_none(), "the receive marker comes first");
+            let sent = self.qps[from].send.pop_front().expect("a SEND held");
+            let sender = &mut self.qps[from];
+            sender.ready = false;
+            sender.error = true;
+            self.completions.push_back(Completion::new(
+                received.wr_id,
+                IBV_WC_LOC_LEN_ERR,
+                to,
+                true,
+                0,
+                None,
+            ));
+            self.completions.push_back(Completion::new(
+                sent.wr_id,
+                REM_INV_REQ_ERR,
+                from as u32 + 1,
+                false,
+                0,
+                None,
+            ));
+        }
     }
 
     impl Verbs for Fake {
@@ -2045,7 +2286,7 @@ mod tests {
             world.calls.push("register");
             world.regions += 1;
             Ok(FakeRegion {
-                memory,
+                memory: Some(memory),
                 lkey: world.regions,
             })
         }
@@ -2084,8 +2325,15 @@ mod tests {
             if matches!(change, Change::Error) {
                 let mut world = self.world();
                 world.calls.push("to_error");
+                if world.faults.panic_at_error {
+                    drop(world);
+                    panic!("the fake panics at the move to the error state");
+                }
                 if world.faults.error_fails {
                     return Err(failed("ibv_modify_qp"));
+                }
+                if world.faults.arrive_at_error {
+                    world.arrive_at_marker(qp.0);
                 }
             }
             let mut fake = self.qp(qp.0);
@@ -2106,9 +2354,13 @@ mod tests {
         }
 
         fn post_recv(&self, qp: &Pair, requests: &[RecvRequest<'_>]) -> Result<(), PostFailed> {
-            let (fails_at, marker_fails) = {
-                let faults = &self.world().faults;
-                (faults.recv_fails_at, faults.recv_marker_fails)
+            let (fails_at, marker_fails, unknown) = {
+                let faults = &mut self.world().faults;
+                (
+                    faults.recv_fails_at,
+                    faults.recv_marker_fails,
+                    core::mem::take(&mut faults.post_unknown),
+                )
             };
             if requests.iter().any(|request| request.span().is_none()) {
                 self.world().calls.push("recv_marker");
@@ -2119,7 +2371,8 @@ mod tests {
                 assert!(!fake.recv_marker, "a receive posted after the marker");
                 let marker = request.span().is_none();
                 let room = fake.depths.expect("made").recv as usize;
-                if fails_at == Some(index) || fake.recv.len() == room || (marker && marker_fails) {
+                let full = fake.recv.len() == room;
+                if fails_at == Some(fake.recv.len()) || full || (marker && marker_fails) {
                     return Err(PostFailed {
                         posted: index,
                         failed: Failed::new("ibv_post_recv", libc::ENOMEM),
@@ -2132,16 +2385,23 @@ mod tests {
                     signaled: true,
                 });
             }
+            if unknown {
+                return Err(PostFailed {
+                    posted: requests.len(),
+                    failed: Failed::new("ibv_post_recv", libc::ENOMEM),
+                });
+            }
             Ok(())
         }
 
         fn post_send(&self, qp: &Pair, requests: &[SendRequest<'_>]) -> Result<(), PostFailed> {
-            let (fails_at, marker_fails, lose_sends) = {
-                let faults = &self.world().faults;
+            let (fails_at, marker_fails, lose_sends, unknown) = {
+                let faults = &mut self.world().faults;
                 (
                     faults.send_fails_at,
                     faults.send_marker_fails,
                     faults.lose_sends,
+                    core::mem::take(&mut faults.post_unknown),
                 )
             };
             if requests.iter().any(|request| request.span().is_none()) {
@@ -2178,6 +2438,12 @@ mod tests {
                 if let Some(peer) = peer {
                     self.deliver(qp.0, peer, request);
                 }
+            }
+            if unknown {
+                return Err(PostFailed {
+                    posted: requests.len(),
+                    failed: Failed::new("ibv_post_send", libc::ENOMEM),
+                });
             }
             Ok(())
         }
@@ -2224,7 +2490,7 @@ mod tests {
             self.destroy("destroy_channel", |world| world.kept("destroy_cq"))
         }
 
-        fn deregister(&self, region: FakeRegion) -> Result<Memory, Kept> {
+        fn deregister(&self, mut region: FakeRegion) -> Result<Memory, Kept> {
             let mut world = self.world();
             world.calls.push("deregister");
             if world.faults.dereg_fails {
@@ -2232,7 +2498,7 @@ mod tests {
                 return Err(Kept::Failed(failed("ibv_dereg_mr")));
             }
             world.deregistered += 1;
-            Ok(region.memory)
+            Ok(region.memory.take().expect("deregistered once"))
         }
 
         fn dealloc_pd(&self, _: Object) -> Result<(), Kept> {
@@ -2383,7 +2649,11 @@ mod tests {
             .create_pair(slot)
             .expect("a second while the first drains");
         owner.close(slot);
-        assert!(owner.create_pair(slot).is_err(), "no third");
+        assert_eq!(
+            owner.create_pair(slot),
+            Err(Refused::Failed(Failed::new("a pair", libc::EBUSY))),
+            "no third"
+        );
         let now = Instant::now();
         let (_, drained) = hand_over_and_drain(&mut owner, first, now);
         assert_eq!((drained.destroyed, drained.waiting), (1, 1));
@@ -2820,6 +3090,33 @@ mod tests {
     }
 
     #[test]
+    fn a_post_of_receives_that_fails_after_its_first_eight_keeps_them_posted() {
+        let shape = Shape { recv: 12, ..SMALL };
+        let (fake, mut owner, slot) = owner(shape);
+        let pair = owner.create_pair(slot).expect("a pair");
+        fake.world().faults.recv_fails_at = Some(10);
+        let failed = owner
+            .post_receives(slot)
+            .expect_err("fails at the eleventh");
+        assert_eq!(
+            failed.posted, 10,
+            "eight in the first call, two in the next"
+        );
+        for buffer in 0..shape.recv {
+            let state = if buffer < 10 {
+                State::Posted(pair)
+            } else {
+                State::Free
+            };
+            assert_eq!(owner.state(slot, buffer), state, "buffer {buffer}");
+        }
+        assert_eq!(owner.stats().post_failed, 1);
+        fake.world().faults.recv_fails_at = None;
+        assert_eq!(owner.post_receives(slot), Ok(2), "the rest");
+        assert_eq!(fake.held(pair.qp_num), (12, 0));
+    }
+
+    #[test]
     fn the_teardown_runs_in_order_and_frees_what_was_posted() {
         let (fake, mut owner, slot) = owner(SMALL);
         let _pair = owner.create_pair(slot).expect("a pair");
@@ -2863,21 +3160,26 @@ mod tests {
 
     #[test]
     fn a_receive_marker_fits_with_every_buffer_posted() {
-        for shape in Shape::LANES {
+        // The fake grants exactly the depths asked for, where a device such
+        // as rxe rounds them up, and refuses a post beyond them.
+        for shape in Shape::LANES.into_iter().chain([SMALL]) {
             let (fake, mut owner, slot) = owner(shape);
             let pair = owner.create_pair(slot).expect("a pair");
+            assert_eq!(fake.qp(pair.qp_num).depths, Some(shape.depths()));
             assert_eq!(owner.post_receives(slot), Ok(usize::from(shape.recv)));
             assert_eq!(owner.close(slot), Some(pair));
             assert_eq!(owner.stats().marker_post_failed, 0);
-            assert_eq!(fake.held(pair.qp_num), (usize::from(shape.recv) + 1, 0));
+            let depth = shape.depths().recv as usize;
+            assert_eq!(fake.held(pair.qp_num), (depth, 0), "the queue is full");
         }
     }
 
     #[test]
     fn a_send_marker_fits_with_every_data_slot_used() {
-        for shape in Shape::LANES {
+        for shape in Shape::LANES.into_iter().chain([SMALL]) {
             let (fake, mut owner, slot) = owner(shape);
             let pair = owner.create_pair(slot).expect("a pair");
+            assert_eq!(fake.qp(pair.qp_num).depths, Some(shape.depths()));
             for _ in 0..shape.send {
                 let writing = owner.writer(slot).expect("a free send buffer");
                 assert_eq!(writing.post(8, None), Ok(()));
@@ -2898,8 +3200,9 @@ mod tests {
                 Ok(())
             );
             assert_eq!(owner.stats().marker_post_failed, 0);
-            let sends = usize::from(shape.send) + 8 + 1;
-            assert_eq!(fake.held(pair.qp_num), (1, sends), "the queue is full");
+            let depth = shape.depths().send as usize;
+            assert_eq!(depth, usize::from(shape.send) + 8 + 1);
+            assert_eq!(fake.held(pair.qp_num), (1, depth), "the queue is full");
         }
     }
 
@@ -3281,5 +3584,282 @@ mod tests {
             self_test(fake, "fake0", 1, Route::Lid(1), within),
             Err(SelfTestFailed::TimedOut)
         );
+    }
+
+    #[test]
+    fn a_post_that_fails_outside_its_chain_keeps_what_it_may_have_posted() {
+        let (fake, mut owner, slot) = owner(SMALL);
+        let pair = owner.create_pair(slot).expect("a pair");
+        let unknown = || fake.world().faults.post_unknown = true;
+
+        // A SEND from a buffer: the buffer stays posted until its completion.
+        let first_send = SMALL.recv;
+        unknown();
+        let writing = owner.writer(slot).expect("a free send buffer");
+        assert!(writing.post(8, None).is_err());
+        assert_eq!(
+            owner.state(slot, first_send),
+            State::Posted(pair),
+            "the device may hold it"
+        );
+        fake.complete_sends(pair.qp_num, 1);
+        assert_eq!(settle_all(&mut owner), settles(0, 1, 0, 0));
+        assert_eq!(owner.state(slot, first_send), State::Free);
+
+        // A SEND inline: its completion is its own, not stale.
+        unknown();
+        assert!(owner.post_small(slot, b"small", None).is_err());
+        fake.complete_sends(pair.qp_num, 1);
+        assert_eq!(settle_all(&mut owner), settles(0, 0, 0, 0));
+
+        // A receive posted again at the end of its loan.
+        assert_eq!(owner.post_receives(slot), Ok(4));
+        fake.receive(pair.qp_num, b"lent");
+        let completion = next(&mut owner);
+        let buffer = WorkId::unpack(completion.wr_id()).buffer;
+        let Outcome::Filled(filled) = owner.complete(&completion) else {
+            panic!("lent");
+        };
+        unknown();
+        assert!(filled.repost().is_err());
+        assert_eq!(owner.state(slot, buffer), State::Posted(pair));
+
+        // Both markers: each is believed, and the drain waits for them.
+        unknown();
+        assert_eq!(owner.close(slot), Some(pair));
+        unknown();
+        let now = Instant::now();
+        assert!(owner.hand_over(slot, pair.generation, now).is_err());
+        assert_eq!(
+            settle_all(&mut owner),
+            settles(0, 4, 2, 0),
+            "four flushes and both markers"
+        );
+        assert_eq!(owner.drain(now), DESTROYED, "proven, before the bound");
+        let stats = owner.stats();
+        assert_eq!((stats.post_failed, stats.marker_post_failed), (3, 2));
+        assert_eq!((stats.past_bound_recv, stats.stale_completions), (0, 0));
+    }
+
+    #[test]
+    fn a_destroyed_pairs_queued_completions_hold_off_a_new_generation() {
+        let (fake, mut owner, slot) = owner(SMALL);
+        let first = owner.create_pair(slot).expect("a pair");
+        assert_eq!(owner.post_receives(slot), Ok(4));
+        owner.close(slot);
+        // The move to the error state flushed the receives and the marker
+        // into the queue, where they stay unpolled; the SEND marker is lost
+        // with the pair.
+        fake.world().flush();
+        let now = Instant::now();
+        assert_eq!(owner.hand_over(slot, first.generation, now), Ok(()));
+        assert_eq!(owner.drain(now + BOUND), DESTROYED, "at the bound");
+
+        // Up to six of its completions may be queued: four receives and two
+        // markers. A second generation fits beside them, not a third.
+        let second = owner
+            .create_pair(slot)
+            .expect("a generation beside what is queued");
+        assert_eq!(owner.close(slot), Some(second));
+        let requests = SMALL.requests();
+        assert_eq!(
+            owner.create_pair(slot),
+            Err(Refused::NoRoom {
+                needed: requests,
+                left: 2 * requests - requests - 6,
+            })
+        );
+        assert_eq!(
+            owner
+                .create_pair(slot)
+                .err()
+                .map(|why| why.to_string())
+                .as_deref(),
+            Some("the completion queue has room for 11 more entries, and this needs 17")
+        );
+        // Once the queue has been seen empty, nothing of the first is left.
+        assert_eq!(
+            settle_all(&mut owner),
+            settles(0, 0, 1, 5),
+            "the first's five, stale; the second's receive marker"
+        );
+        let third = owner.create_pair(slot).expect("room again");
+        assert_eq!(third.generation, 3);
+    }
+
+    #[test]
+    fn a_destroyed_pairs_completions_once_all_polled_hold_nothing() {
+        let (fake, mut owner, slot) = owner(SMALL);
+        let first = owner.create_pair(slot).expect("a pair");
+        assert_eq!(owner.post_receives(slot), Ok(4));
+        let writing = owner.writer(slot).expect("a free send buffer");
+        assert_eq!(writing.post(8, None), Ok(()));
+        owner.close(slot);
+        let now = Instant::now();
+        assert_eq!(owner.hand_over(slot, first.generation, now), Ok(()));
+        // All seven of its requests are flushed into the queue (four
+        // receives, a SEND and both markers), and the pair is destroyed at
+        // its bound before any of them is polled.
+        fake.world().flush();
+        assert_eq!(owner.drain(now + BOUND), DESTROYED, "at the bound");
+        let second = owner
+            .create_pair(slot)
+            .expect("a generation beside what is queued");
+        assert_eq!(owner.close(slot), Some(second));
+        // Each completion is taken without the queue being seen empty, and
+        // each one taken gives back its room.
+        let requests = SMALL.requests();
+        for left in (0..7).rev() {
+            let completion = next(&mut owner);
+            assert_eq!(completion.qp_num(), first.qp_num);
+            assert!(matches!(owner.complete(&completion), Outcome::Stale));
+            if left > 0 {
+                assert_eq!(
+                    owner.create_pair(slot),
+                    Err(Refused::NoRoom {
+                        needed: requests,
+                        left: requests - left,
+                    }),
+                    "{left} still queued"
+                );
+            }
+        }
+        let third = owner
+            .create_pair(slot)
+            .expect("nothing of the first is left in the queue");
+        assert_eq!(third.generation, 3);
+    }
+
+    #[test]
+    fn a_send_buffer_freed_by_its_completion_is_taken_again() {
+        let (fake, mut owner, slot) = owner(SMALL);
+        let pair = owner.create_pair(slot).expect("a pair");
+        for _ in 0..SMALL.send {
+            let writing = owner.writer(slot).expect("a free send buffer");
+            assert_eq!(writing.post(8, None), Ok(()));
+        }
+        assert!(owner.writer(slot).is_none(), "every send buffer is posted");
+        fake.complete_sends(pair.qp_num, 1);
+        assert_eq!(settle_all(&mut owner), settles(0, 1, 0, 0));
+        let writing = owner.writer(slot).expect("the buffer its completion freed");
+        assert_eq!(writing.buffer, SMALL.recv);
+    }
+
+    #[test]
+    fn a_slot_the_completion_queue_has_no_room_for_is_refused() {
+        let mut one_peer = Owner::open(Fake::default(), "fake0", 1).expect("opens");
+        for shape in Shape::LANES {
+            one_peer.add_slot(shape).expect("a lane of the one peer");
+        }
+        assert_eq!(
+            one_peer.add_slot(SMALL),
+            Err(Refused::NoRoom {
+                needed: 2 * SMALL.requests(),
+                left: 0,
+            })
+        );
+        let (_fake, mut owner, _) = owner(SMALL);
+        for shape in [
+            Shape { recv: 0, ..SMALL },
+            Shape { send: 0, ..SMALL },
+            Shape {
+                recv: 0x8000,
+                send: 0x7FFD,
+                inline: 64,
+            },
+        ] {
+            assert_eq!(
+                owner.add_slot(shape),
+                Err(Refused::Failed(Failed::new("a slot", libc::EINVAL))),
+                "{shape:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_teardown_drops_the_pairs_before_their_regions() {
+        let (fake, mut owner, slot) = owner(SMALL);
+        let _pair = owner.create_pair(slot).expect("a pair");
+        assert_eq!(owner.post_receives(slot), Ok(4));
+        fake.world().faults.panic_at_error = true;
+        dropped();
+        let unwound = panic::catch_unwind(AssertUnwindSafe(move || drop(owner)));
+        assert!(unwound.is_err(), "the teardown panicked");
+        assert_eq!(dropped(), ["pair", "region", "region"]);
+    }
+
+    #[test]
+    fn a_send_takes_its_buffer_in_steps_that_do_not_grow_with_the_slot() {
+        let steps_of = |send| {
+            let shape = Shape {
+                recv: 1,
+                send,
+                inline: 64,
+            };
+            let (_fake, mut owner, slot) = owner(shape);
+            owner.create_pair(slot).expect("a pair");
+            for _ in 0..2 {
+                let writing = owner.writer(slot).expect("a free send buffer");
+                assert_eq!(writing.post(8, None), Ok(()));
+            }
+            steps();
+            let writing = owner.writer(slot).expect("a free send buffer");
+            assert_eq!(writing.post(8, None), Ok(()));
+            assert_eq!(owner.post_small(slot, b"small", None), Ok(()));
+            steps()
+        };
+        let (few, many) = (steps_of(3), steps_of(300));
+        assert_eq!(few, many, "{few} steps with 3 buffers, {many} with 300");
+        assert!(few <= 2, "{few} steps");
+    }
+
+    #[test]
+    fn a_send_that_reaches_the_receive_marker_first_ends_it_all_the_same() {
+        let fake = Fake::default();
+        let mut owner = Owner::open(fake.clone(), "fake0", 2).expect("opens");
+        let slots = [
+            owner.add_slot(SMALL).expect("a slot"),
+            owner.add_slot(SMALL).expect("a slot"),
+        ];
+        let pairs = slots.map(|slot| owner.create_pair(slot).expect("a pair"));
+        for (at, slot) in slots.into_iter().enumerate() {
+            let peer = Peer {
+                qp_num: pairs[1 - at].qp_num,
+                psn: 1,
+                mtu: IBV_MTU_1024,
+                route: Route::Lid(1),
+            };
+            assert_eq!(owner.connect(slot, 1, 1, peer), Ok(()));
+        }
+        // A SEND on its way from the first pair; the second posts no
+        // receive, and closes: its receive marker is posted, and the SEND
+        // reaches it before the move to the error state.
+        fake.world().faults.lose_sends = true;
+        let writing = owner.writer(slots[0]).expect("a free send buffer");
+        assert_eq!(writing.post(8, None), Ok(()));
+        fake.world().faults.arrive_at_error = true;
+        assert_eq!(owner.close(slots[1]), Some(pairs[1]));
+        fake.world().faults.arrive_at_error = false;
+        let mut marker = None;
+        let mut freed = None;
+        while let Some((completion, outcome)) = owner.poll().expect("polls") {
+            match outcome {
+                Outcome::Marker => marker = Some(completion.status()),
+                Outcome::Freed(count) => freed = Some((completion.status(), count)),
+                other => panic!("{completion:?}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            marker,
+            Some(IBV_WC_LOC_LEN_ERR),
+            "the marker ends in error, its completion all the same"
+        );
+        assert_eq!(freed, Some((REM_INV_REQ_ERR, 1)), "the SEND fails");
+        assert_eq!(owner.state(slots[0], SMALL.recv), State::Free);
+        let now = Instant::now();
+        let (settled, drained) = hand_over_and_drain(&mut owner, pairs[1], now);
+        assert_eq!(settled, settles(0, 0, 1, 0), "the SEND marker");
+        assert_eq!(drained, DESTROYED, "proven, before the bound");
+        assert_eq!(owner.stats().stale_completions, 0);
     }
 }
