@@ -16,8 +16,12 @@
 //! **Reading.** [`Run::open`] reads a file's footer from its length alone and its range
 //! deletions. [`Run::get`] looks a key up through its filter part, its index block and one data
 //! block, each from the cache when it holds it; [`Run::cursor`] reads entries in key order. Both
-//! read blocks through [`Blocks`], which the file system's reader joins; each block read is
-//! checked by its frame and by the checksum its index or footer names.
+//! read blocks through [`Blocks`]: a file's ([`FileBlocks`]) or an image in memory ([`Image`]);
+//! each block read is checked by its frame and by the checksum its index or footer names.
+//!
+//! **Files.** [`RunWriter`] writes a run's file under a temporary name, reads it back from the
+//! device and checks it before it names it, while it writes the next; [`repair`] rebuilds a
+//! damaged file whole from its parity and renames it over the damaged one.
 
 use std::sync::Arc;
 
@@ -30,6 +34,10 @@ use crate::footer::{Counts, Footer, TableRange};
 use crate::format::{FileId, FormatError, KEY_MAX, Parity, Settings, table_of};
 use crate::index::{BlockEntry, DirEntry, IndexBlock, IndexBlockBuilder, PartEntry};
 use crate::parity::{self, Layout};
+
+mod file;
+
+pub use file::{Checked, FileBlocks, READ_TRIES, Reads, RunWriter, repair};
 
 /// The most data blocks one filter part covers.
 pub const PART_BLOCKS: u32 = 64;
@@ -570,6 +578,18 @@ pub enum RunError {
     Format(FormatError),
     /// The device or the file system failed.
     Io(std::io::Error),
+    /// A file read back from the device is not what was written: its blocks `damaged` are
+    /// not, or could not be read. It was not named, and was removed.
+    ReadBack {
+        /// The run.
+        file: FileId,
+        /// The blocks found damaged or not read, ascending; every block of a file whose length
+        /// is not its layout's.
+        damaged: Vec<u32>,
+    },
+    /// The device had no room for a write: a refusal, not damage. The temporary file was
+    /// removed, and nothing else changed.
+    Full(std::io::Error),
 }
 
 impl From<FormatError> for RunError {
@@ -583,6 +603,14 @@ impl std::fmt::Display for RunError {
         match self {
             RunError::Format(e) => write!(f, "{e}"),
             RunError::Io(e) => write!(f, "{e}"),
+            RunError::ReadBack { file, damaged } => write!(
+                f,
+                "run {:016x} read back from the device has {} damaged blocks, the first {}",
+                file.get(),
+                damaged.len(),
+                damaged.first().map_or(-1, |&s| i64::from(s))
+            ),
+            RunError::Full(e) => write!(f, "no room for a run's file: {e}"),
         }
     }
 }

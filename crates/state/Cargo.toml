@@ -9,4 +9,5 @@ repository.workspace = true
 
 [dependencies]
 zr-base.workspace = true
+zr-io.workspace = true
 sha2.workspace = true

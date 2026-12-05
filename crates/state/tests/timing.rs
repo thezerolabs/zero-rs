@@ -4,15 +4,23 @@
 //!
 //! XOR and CRC are also timed each alone over the same file, and beside them a plain read of
 //! it, the most any pass over the file in memory can go, so that a figure below its mark shows
-//! whether the work or the memory bounds it. The read-back's check (`verify_gb_s`) is XOR and
-//! CRC in one pass, each block checked and summed while it is in cache.
+//! whether the work or the memory bounds it. The XOR is timed as well with its block and its sum
+//! in cache, with its sum as wide as the parity's pass keeps, and over the file into a sum in
+//! cache, to find which of them costs it. The read-back's check (`verify_gb_s`) is XOR and CRC in
+//! one pass, each block checked and summed while it is in cache.
 //!
-//! Without `ZR_STATE_ROUNDS` the test builds a small run once and checks that what it measures
-//! is sound, so the gate runs it quickly. With `ZR_STATE_ROUNDS=<n>` (a timing turn, in release)
-//! it runs `n` rounds at full size, one after another, and prints each figure for each round and
-//! then their least, middle and most.
+//! A second test times the same run's file on the machine's own file system, in its temporary
+//! directory: written and synced, read back past the page cache and checked, read whole past the
+//! page cache alone (the device's rate), a block of 16 KiB read at random, the footer read by an
+//! open, and a repair of one block in every group.
+//!
+//! Without `ZR_STATE_ROUNDS` each test builds a small run once and checks that what it measures
+//! is sound, so the gate runs it quickly. With `ZR_STATE_ROUNDS=<n>` (a timing turn, in release,
+//! one test at a time) each runs `n` rounds at full size, one after another, and prints each
+//! figure for each round and then their least, middle and most.
 
 use std::hint::black_box;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,8 +29,11 @@ use zero_rs_state::cache::{BlockCache, Class};
 use zero_rs_state::filter::{self, FilterPart};
 use zero_rs_state::format::{FileId, Parity, Settings, TableSettings};
 use zero_rs_state::parity;
-use zero_rs_state::run::{RunBuilder, RunSpec};
+use zero_rs_state::run::{
+    BuiltRun, FileBlocks, Reads, Run, RunBuilder, RunSpec, RunWriter, repair,
+};
 use zr_base::crc32c;
+use zr_io::{AlignedBuf, Dir, File, StdDir, StdOptions};
 
 struct Rng(u64);
 
@@ -74,6 +85,14 @@ struct Round {
     crc_gb_s: f64,
     /// The CRC-32C of one block over and over, the block in cache, GB/s.
     crc_hot_gb_s: f64,
+    /// One block XORed into a sum of one block over and over, both in cache, GB/s.
+    xor_hot_gb_s: f64,
+    /// One block XORed into each block of a sum of 256 KiB in turn, as the parity's pass sums
+    /// several groups at once: the block in cache, the sum in the second-level cache, GB/s.
+    xor_hot_wide_gb_s: f64,
+    /// Every content block of the file, from memory in order, XORed into a sum of one block,
+    /// GB/s: the XOR's own pass with the sum in cache.
+    xor_stream_gb_s: f64,
     /// The read-back's check of the whole file, XOR and CRC in one pass and the trailer, GB/s.
     verify_gb_s: f64,
     /// A filter probe of an absent key, its hash included, ns.
@@ -93,10 +112,11 @@ struct Round {
     file_mib: f64,
 }
 
-fn round(entries: &[(Vec<u8>, Vec<u8>)], n: u32) -> Round {
+/// The run of `entries`, its id from `n`.
+fn build(entries: &[(Vec<u8>, Vec<u8>)], n: u64) -> BuiltRun {
     let s = settings();
     let spec = RunSpec {
-        id: FileId::new(100 + u64::from(n), 1, 0).unwrap(),
+        id: FileId::new(100 + n, 1, 0).unwrap(),
         level: 1,
         last_level: true,
         last: true,
@@ -104,16 +124,19 @@ fn round(entries: &[(Vec<u8>, Vec<u8>)], n: u32) -> Round {
         last_position: 2,
         inputs: Vec::new(),
     };
-    let id = spec.id;
-
-    // The build: blocks, filters, index, footer, parity and trailer, on this thread.
-    let t = Instant::now();
     let mut b = RunBuilder::new(spec, &s);
     for (k, v) in entries {
         b.add(Op::Put, k, v).unwrap();
     }
-    let built = b.finish().unwrap();
+    b.finish().unwrap()
+}
+
+fn round(entries: &[(Vec<u8>, Vec<u8>)], n: u32) -> Round {
+    // The build: blocks, filters, index, footer, parity and trailer, on this thread.
+    let t = Instant::now();
+    let built = build(entries, u64::from(n));
     let build = t.elapsed().as_secs_f64();
+    let id = built.footer.id;
     let mut image = built.image;
     let layout = built.layout;
     let file_bytes = image.len() as f64;
@@ -151,6 +174,31 @@ fn round(entries: &[(Vec<u8>, Vec<u8>)], n: u32) -> Round {
     black_box(sum);
     let crc_hot = t.elapsed().as_secs_f64();
     let crc_hot_rate = (times * one.len()) as f64 / crc_hot;
+
+    // XOR of one block into a sum in cache, into a sum of 256 KiB, and of the file from memory
+    // into one block.
+    let src = image[..BS].to_vec();
+    let mut sum = vec![0u8; BS];
+    let blocks = layout.content() as usize;
+    let t = Instant::now();
+    for _ in 0..blocks {
+        parity::xor_into(black_box(&mut sum), black_box(&src));
+    }
+    let xor_hot = t.elapsed().as_secs_f64();
+    let mut wide = vec![0u8; 256 << 10];
+    let slices = wide.len() / BS;
+    let t = Instant::now();
+    for i in 0..blocks {
+        let at = (i % slices) * BS;
+        parity::xor_into(black_box(&mut wide[at..at + BS]), black_box(&src));
+    }
+    let xor_hot_wide = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    for blk in image[..blocks * BS].chunks(BS) {
+        parity::xor_into(black_box(&mut sum), blk);
+    }
+    let xor_stream = t.elapsed().as_secs_f64();
+    black_box((&sum, &wide));
 
     // A filter probe: absent keys (another table's) against a full part.
     let part_block = built
@@ -243,6 +291,9 @@ fn round(entries: &[(Vec<u8>, Vec<u8>)], n: u32) -> Round {
         xor_gb_s: content_bytes / xor / 1e9,
         crc_gb_s: framed as f64 / crc / 1e9,
         crc_hot_gb_s: crc_hot_rate / 1e9,
+        xor_hot_gb_s: content_bytes / xor_hot / 1e9,
+        xor_hot_wide_gb_s: content_bytes / xor_hot_wide / 1e9,
+        xor_stream_gb_s: content_bytes / xor_stream / 1e9,
         verify_gb_s: file_bytes / verify / 1e9,
         probe_ns: probe * 1e9 / probes as f64,
         probe_bits_ns: probe_bits * 1e9 / probes as f64,
@@ -291,7 +342,8 @@ fn a_runs_build_and_reads_in_memory_timed() {
         println!(
             "zr-state-timing round {r} file_mib {:.1} build_mb_s {:.1} xor_crc_share {:.4} \
              xor_crc_share_built {:.4} read_gb_s {:.2} xor_gb_s {:.2} crc_gb_s {:.2} \
-             crc_hot_gb_s {:.2} verify_gb_s {:.2} \
+             crc_hot_gb_s {:.2} xor_hot_gb_s {:.2} xor_hot_wide_gb_s {:.2} \
+             xor_stream_gb_s {:.2} verify_gb_s {:.2} \
              probe_ns {:.1} probe_bits_ns {:.1} part_hit_ns {:.1} data_hit_ns {:.1} \
              verify_ms {:.2} rebuild_ms {:.2}",
             f.file_mib,
@@ -302,6 +354,9 @@ fn a_runs_build_and_reads_in_memory_timed() {
             f.xor_gb_s,
             f.crc_gb_s,
             f.crc_hot_gb_s,
+            f.xor_hot_gb_s,
+            f.xor_hot_wide_gb_s,
+            f.xor_stream_gb_s,
             f.verify_gb_s,
             f.probe_ns,
             f.probe_bits_ns,
@@ -311,7 +366,7 @@ fn a_runs_build_and_reads_in_memory_timed() {
             f.rebuild_ms
         );
     }
-    let fields: [Field; 14] = [
+    let fields: [Field; 17] = [
         ("build_mb_s", |f| f.build_mb_s),
         ("xor_crc_share", |f| f.xor_crc_share),
         ("xor_crc_share_built", |f| f.xor_crc_share_built),
@@ -319,6 +374,9 @@ fn a_runs_build_and_reads_in_memory_timed() {
         ("xor_gb_s", |f| f.xor_gb_s),
         ("crc_gb_s", |f| f.crc_gb_s),
         ("crc_hot_gb_s", |f| f.crc_hot_gb_s),
+        ("xor_hot_gb_s", |f| f.xor_hot_gb_s),
+        ("xor_hot_wide_gb_s", |f| f.xor_hot_wide_gb_s),
+        ("xor_stream_gb_s", |f| f.xor_stream_gb_s),
         ("verify_gb_s", |f| f.verify_gb_s),
         ("probe_ns", |f| f.probe_ns),
         ("probe_bits_ns", |f| f.probe_bits_ns),
@@ -339,4 +397,238 @@ fn a_runs_build_and_reads_in_memory_timed() {
         assert!(v.iter().all(|x| x.is_finite() && *x > 0.0), "{name}: {v:?}");
     }
     assert!(all.iter().all(|f| f.xor_crc_share < 1.0));
+}
+
+/// One round's figures of a run's file on the machine's own file system.
+#[derive(Clone, Copy, Debug, Default)]
+struct DiskRound {
+    /// The file written from start to end and synced, MB/s.
+    write_mb_s: f64,
+    /// Its read-back: read whole past the page cache and checked, then renamed and the
+    /// directory synced, s.
+    read_back_s: f64,
+    /// The file read whole past the page cache, nothing else, MB/s: the device's rate.
+    device_read_mb_s: f64,
+    /// A block of 16 KiB read past the page cache at a random place into memory on the
+    /// alignment (read in place), the middle of 2,000, us.
+    block_read_us: f64,
+    /// The same, the 99th of a hundred.
+    block_read_p99_us: f64,
+    /// The same into memory off the alignment (read into the file's own memory and copied), the
+    /// middle of 2,000, us.
+    block_read_staged_us: f64,
+    /// A run opened from its length: its last content block, its footer and its ranges read, us.
+    open_us: f64,
+    /// One block of every group damaged on disk, the file repaired whole: read, rebuilt, written
+    /// under its temporary name, read back and renamed, s.
+    repair_s: f64,
+    /// The file's length, MiB.
+    file_mib: f64,
+}
+
+/// Reads all of `buf` from `file` at `offset` past the page cache.
+fn read_direct_all(file: &dyn File, offset: u64, buf: &mut [u8]) {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = file
+            .read_direct(offset + done as u64, &mut buf[done..])
+            .unwrap();
+        assert!(n > 0, "the file ends early");
+        done += n;
+    }
+}
+
+fn disk_round(
+    dir: &Arc<dyn Dir>,
+    path: &Path,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    n: u32,
+) -> DiskRound {
+    let built = build(entries, 1_000 + u64::from(n));
+    let id = built.footer.id;
+    let name = id.file_name();
+    let len = built.image.len();
+    let layout = built.layout;
+
+    let mut w = RunWriter::new(dir.clone(), Reads::Direct);
+    let t = Instant::now();
+    w.write(&built).unwrap();
+    let write = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let done = w.finish();
+    let read_back = t.elapsed().as_secs_f64();
+    assert!(done.iter().all(|c| c.outcome.is_ok()), "{done:?}");
+
+    let file = dir.open(&name).unwrap();
+    let align = file.direct_read_align().unwrap();
+    let mut whole = AlignedBuf::new(len, align);
+    let t = Instant::now();
+    for (i, piece) in whole.as_mut_slice()[..len].chunks_mut(4 << 20).enumerate() {
+        read_direct_all(&*file, (i * (4 << 20)) as u64, piece);
+    }
+    let device = t.elapsed().as_secs_f64();
+    assert!(
+        whole.as_slice()[..len] == built.image[..],
+        "read as written"
+    );
+    drop(whole);
+
+    let blocks = FileBlocks::new(&*file, BS, Reads::Direct);
+    let mut rng = Rng(u64::from(n) + 77);
+    let mut aligned = AlignedBuf::new(BS, align);
+    let mut staged = vec![0u8; BS + 1];
+    let mut time_reads = |out: &mut [u8]| -> Vec<f64> {
+        let mut times: Vec<f64> = (0..2_000)
+            .map(|_| {
+                let slot = (rng.next() % u64::from(layout.blocks())) as u32;
+                let t = Instant::now();
+                zero_rs_state::run::Blocks::read(&blocks, slot, out).unwrap();
+                t.elapsed().as_secs_f64()
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        times
+    };
+    let times = time_reads(&mut aligned.as_mut_slice()[..BS]);
+    // One byte past an allocation's start is off any alignment past 1.
+    let staged_times = time_reads(&mut staged[1..]);
+    let opens = 20;
+    let t = Instant::now();
+    for _ in 0..opens {
+        black_box(Run::open(&blocks, id, len as u64, BS, layout.parity()).unwrap());
+    }
+    let open = t.elapsed().as_secs_f64() / f64::from(opens);
+    drop(file);
+
+    // One block of every group damaged on disk, each at a different row of the groups.
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join(&name))
+            .unwrap();
+        let groups = layout.groups();
+        for g in 0..groups {
+            let slot = Some(g + groups * (g % 15))
+                .filter(|&s| s < layout.content())
+                .unwrap_or(g);
+            let at = slot as u64 * BS as u64 + 100;
+            let mut b = [0u8; 1];
+            f.read_exact_at(&mut b, at).unwrap();
+            f.write_all_at(&[b[0] ^ 0x5a], at).unwrap();
+        }
+        f.sync_all().unwrap();
+    }
+    let t = Instant::now();
+    let rebuilt = repair(&**dir, id, BS, layout.parity(), None, Reads::Direct).unwrap();
+    let repair_s = t.elapsed().as_secs_f64();
+    assert_eq!(rebuilt.len(), layout.groups() as usize);
+    assert!(
+        std::fs::read(path.join(&name)).unwrap() == built.image,
+        "repaired byte for byte"
+    );
+    dir.remove(&name).unwrap();
+    dir.sync().unwrap();
+
+    DiskRound {
+        write_mb_s: len as f64 / write / 1e6,
+        read_back_s: read_back,
+        device_read_mb_s: len as f64 / device / 1e6,
+        block_read_us: times[times.len() / 2] * 1e6,
+        block_read_p99_us: times[times.len() * 99 / 100] * 1e6,
+        block_read_staged_us: staged_times[staged_times.len() / 2] * 1e6,
+        open_us: open * 1e6,
+        repair_s,
+        file_mib: len as f64 / f64::from(1 << 20),
+    }
+}
+
+/// A figure's name and how a round on disk gives it.
+type DiskField = (&'static str, fn(&DiskRound) -> f64);
+
+#[test]
+fn a_runs_file_on_disk_timed() {
+    let rounds: Option<u32> = std::env::var("ZR_STATE_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let n = if rounds.is_some() { 530_000 } else { 26_500 };
+    let mut rng = Rng(5);
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..n)
+        .map(|i| {
+            let v: Vec<u8> = (0..100).map(|_| rng.next() as u8).collect();
+            (key(2 * i), v)
+        })
+        .collect();
+    let path = std::env::temp_dir().join(format!("zr-state-timing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    let std_dir = StdDir::open(&path, StdOptions::default()).unwrap();
+    let dir: Arc<dyn Dir> = match std_dir.direct() {
+        Ok(direct) => direct,
+        Err(why) => {
+            println!("zr-state-disk written through the page cache: {why}");
+            std_dir.clone()
+        }
+    };
+    let probe = {
+        let mut f = dir.create("probe").unwrap();
+        f.write_at(0, &[1u8; 4096]).unwrap();
+        f.sync().unwrap();
+        let mut b = [0u8; 4096];
+        f.read_direct(0, &mut b)
+    };
+    dir.remove("probe").unwrap();
+    if let Err(why) = probe {
+        assert!(
+            std::env::var_os("ZR_EXPECT_URING").is_none() || !cfg!(target_os = "linux"),
+            "the temporary directory takes no read past the page cache: {why}"
+        );
+        println!("zr-state-disk skipped: {why}");
+        let _ = std::fs::remove_dir_all(&path);
+        return;
+    }
+    println!("zr-state-disk directory {}", path.display());
+    let all: Vec<DiskRound> = (0..rounds.unwrap_or(1))
+        .map(|r| disk_round(&dir, &path, &entries, r))
+        .collect();
+    drop(dir);
+    let _ = std::fs::remove_dir_all(&path);
+    for (r, f) in all.iter().enumerate() {
+        println!(
+            "zr-state-disk round {r} file_mib {:.1} write_mb_s {:.1} read_back_s {:.4} \
+             device_read_mb_s {:.1} block_read_us {:.1} block_read_p99_us {:.1} \
+             block_read_staged_us {:.1} open_us {:.1} repair_s {:.4}",
+            f.file_mib,
+            f.write_mb_s,
+            f.read_back_s,
+            f.device_read_mb_s,
+            f.block_read_us,
+            f.block_read_p99_us,
+            f.block_read_staged_us,
+            f.open_us,
+            f.repair_s
+        );
+    }
+    let fields: [DiskField; 8] = [
+        ("write_mb_s", |f| f.write_mb_s),
+        ("read_back_s", |f| f.read_back_s),
+        ("device_read_mb_s", |f| f.device_read_mb_s),
+        ("block_read_us", |f| f.block_read_us),
+        ("block_read_p99_us", |f| f.block_read_p99_us),
+        ("block_read_staged_us", |f| f.block_read_staged_us),
+        ("open_us", |f| f.open_us),
+        ("repair_s", |f| f.repair_s),
+    ];
+    for (name, get) in fields {
+        let mut v: Vec<f64> = all.iter().map(get).collect();
+        v.sort_by(f64::total_cmp);
+        println!(
+            "zr-state-disk {name} least {:.4} middle {:.4} most {:.4}",
+            v[0],
+            v[v.len() / 2],
+            v[v.len() - 1]
+        );
+        assert!(v.iter().all(|x| x.is_finite() && *x > 0.0), "{name}: {v:?}");
+    }
 }
