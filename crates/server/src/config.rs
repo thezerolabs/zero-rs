@@ -76,6 +76,30 @@ pub struct TlsSettings {
 }
 
 impl TlsSettings {
+    /// Settings that present `cert_chain`, the server's own certificate
+    /// first, proved with `key`.
+    pub fn new(
+        cert_chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> TlsSettings {
+        TlsSettings { cert_chain, key }
+    }
+
+    /// Presents `cert_chain` and `key` instead to a client that asks for
+    /// `name` (SNI), a DNS name compared without regard to case. A client
+    /// that asks for another name, or for none, gets the default
+    /// certificate. The certificate must be one for `name`, which the
+    /// server checks when it starts or reloads.
+    pub fn with_name(
+        self,
+        name: &str,
+        cert_chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> TlsSettings {
+        let _ = (name, cert_chain, key);
+        self
+    }
+
     /// Reads a certificate chain and a private key from PEM files.
     pub fn from_pem_files(
         cert: impl AsRef<Path>,

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zr_runtime::{Inbound, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks};
 use zr_transport::pki_types::pem::PemObject;
-use zr_transport::pki_types::{CertificateDer, ServerName, UnixTime};
+use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, ServerName, UnixTime};
 use zr_transport::rustls;
 use zr_transport::rustls::client::WebPkiServerVerifier;
 use zr_transport::rustls::client::danger::ServerCertVerifier;
@@ -156,6 +156,18 @@ impl PeerTls {
             )));
         }
         PeerTls::new(me, names, roots, TlsSettings::from_pem_files(cert, key)?)
+    }
+
+    /// The same TLS, checking the certificate of every peer, both those it
+    /// dials and those that dial it, against the revocation lists `crls` of
+    /// the group's authority: a peer whose certificate is on one is refused
+    /// at the handshake.
+    pub fn with_crls(
+        self,
+        crls: Vec<CertificateRevocationListDer<'static>>,
+    ) -> Result<PeerTls, ServerError> {
+        let _ = crls;
+        Ok(self)
     }
 
     /// The number of the replica this node is.

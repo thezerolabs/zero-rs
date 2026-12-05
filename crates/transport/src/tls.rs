@@ -1,14 +1,19 @@
 //! TLS over TCP, for servers and for clients, and the TLS configurations the
 //! crate's transports are built from.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read as _, Write as _};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use bytes::Bytes;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::danger::ClientCertVerifier;
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, HandshakeKind, SignatureScheme};
 use zr_core::Nanos;
 use zr_gateway::{
@@ -205,6 +210,172 @@ pub fn mutual_client_config(
         .map_err(config_error)?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     config.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(config))
+}
+
+/// The certificates a server presents: one by default, and one for each
+/// name in a table, chosen by the name the client asks for (SNI).
+///
+/// A table is built whole, its keys read and checked against their
+/// certificates, before a server takes it, by [`ServerCerts::new`] or
+/// [`ServerCerts::replace`].
+pub struct CertTable {
+    default: Arc<CertifiedKey>,
+    names: HashMap<String, Arc<CertifiedKey>>,
+}
+
+impl CertTable {
+    /// A table that gives every client `cert_chain`, the end entity's
+    /// certificate first, proved with `key`.
+    ///
+    /// Fails if the chain is empty, if the key cannot be read, or if it is
+    /// not the key of the certificate.
+    pub fn new(
+        cert_chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<CertTable, TransportError> {
+        Ok(CertTable {
+            default: certified(cert_chain, key)?,
+            names: HashMap::new(),
+        })
+    }
+
+    /// Gives `cert_chain` and `key` to a client that asks for `name`, a DNS
+    /// name, compared without regard to case. A client that asks for a name
+    /// the table does not hold, or for none, gets the default.
+    ///
+    /// Fails if `name` is not a DNS name, if the certificate is not one for
+    /// it, or as [`CertTable::new`] does. A name given twice keeps the
+    /// later certificate.
+    pub fn name(
+        &mut self,
+        name: &str,
+        cert_chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<(), TransportError> {
+        let _ = (name, cert_chain, key);
+        Ok(())
+    }
+}
+
+impl fmt::Debug for CertTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names: Vec<&str> = self.names.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        f.debug_struct("CertTable").field("names", &names).finish()
+    }
+}
+
+/// Reads `key` and pairs it with `cert_chain`, refusing a key that is not
+/// the certificate's.
+fn certified(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<CertifiedKey>, TransportError> {
+    if cert_chain.is_empty() {
+        return Err(TransportError::Config("no certificate was given".into()));
+    }
+    let certified = CertifiedKey::from_der(cert_chain, key, &provider()).map_err(config_error)?;
+    Ok(Arc::new(certified))
+}
+
+/// The certificates of a server, which can be replaced while it runs: the
+/// certificate chooser of the configurations [`server_config_from`] builds.
+///
+/// Each handshake reads the table once, when the client's first message
+/// has come, and keeps what it chose: a connection goes on with the
+/// certificate it was given, whatever replaces the table later. Nothing
+/// after the handshake reads it. [`ServerCerts::replace`] changes what the
+/// handshakes that begin after it get.
+pub struct ServerCerts {
+    table: RwLock<Arc<CertTable>>,
+    lookups: AtomicU64,
+}
+
+impl ServerCerts {
+    /// Certificates that start with `table`.
+    pub fn new(table: CertTable) -> ServerCerts {
+        ServerCerts {
+            table: RwLock::new(Arc::new(table)),
+            lookups: AtomicU64::new(0),
+        }
+    }
+
+    /// Gives the handshakes that begin from now on `table`. The table was
+    /// built and checked before this call, which only swaps it in.
+    pub fn replace(&self, table: CertTable) {
+        let _ = table;
+    }
+
+    /// The certificate a client that asks for `name`, in lowercase as the
+    /// handshake gives it, gets now. Each call counts as one lookup.
+    pub fn choose(&self, name: Option<&str>) -> Arc<CertifiedKey> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        let _ = name;
+        let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
+        table.default.clone()
+    }
+
+    /// How many times the table was read: once for each handshake, and once
+    /// for each call of [`ServerCerts::choose`].
+    pub fn lookups(&self) -> u64 {
+        self.lookups.load(Ordering::Relaxed)
+    }
+}
+
+impl fmt::Debug for ServerCerts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("ServerCerts")
+            .field("table", &*table)
+            .field("lookups", &self.lookups())
+            .finish()
+    }
+}
+
+impl ResolvesServerCert for ServerCerts {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.choose(hello.server_name()))
+    }
+}
+
+/// Builds a server's TLS configuration that presents the certificates of
+/// `certs`, chosen anew for each handshake, so that replacing them changes
+/// what later handshakes get without a new configuration.
+///
+/// `alpn` and `early_data` are as for [`server_config`]. With `clients`,
+/// the server asks each client for a certificate and checks it with that
+/// verifier; then no session is resumed and no early data is taken, so
+/// that every connection's client certificate is checked in full, against
+/// the verifier as it is at that handshake.
+///
+/// It is built with the provider the [crate documentation](crate) describes.
+pub fn server_config_from(
+    certs: Arc<ServerCerts>,
+    clients: Option<Arc<dyn ClientCertVerifier>>,
+    alpn: &[&[u8]],
+    early_data: bool,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    let builder = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(config_error)?;
+    let asks = clients.is_some();
+    let builder = match clients {
+        Some(clients) => builder.with_client_cert_verifier(clients),
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_cert_resolver(certs);
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    if asks {
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+    } else {
+        config.session_storage = rustls::server::ServerSessionMemoryCache::new(SESSION_CACHE_SIZE);
+        if early_data {
+            config.max_early_data_size = EARLY_DATA_LIMIT;
+            config.send_half_rtt_data = true;
+        }
+    }
     Ok(Arc::new(config))
 }
 

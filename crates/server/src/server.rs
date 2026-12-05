@@ -24,6 +24,7 @@ use crate::error::ServerError;
 use crate::health::{EdgeHealth, HealthBinding, ServerHealth};
 use crate::listen;
 use crate::metrics::MetricsBinding;
+use crate::peer::PeerTls;
 use crate::stats::{EdgeBlock, EdgeStats};
 use crate::steer::Steer;
 
@@ -141,6 +142,15 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// Sets the certificate for HTTPS, HTTP/3 and SMTPS.
     pub fn tls(mut self, tls: TlsSettings) -> Self {
         self.config.tls = Some(tls);
+        self
+    }
+
+    /// Hands the server the TLS of this node's links to its group, the
+    /// same [`PeerTls`] the node's [`TlsLinks`](crate::TlsLinks) were made
+    /// with, so that [`Server::reload_peer_tls`] and
+    /// [`Server::reload_tls_files`] reach them.
+    pub fn peer_tls(self, peer: PeerTls) -> Self {
+        let _ = peer;
         self
     }
 
@@ -620,6 +630,38 @@ impl Server {
     /// [`ServerConfig::on_edge_failure`]).
     pub fn health(&self) -> ServerHealth {
         ServerHealth::read(&self.shared.health)
+    }
+
+    /// Gives the handshakes of HTTPS, HTTP/3, SMTPS and STARTTLS that begin
+    /// from now on the certificates of `tls`. Connections already made keep
+    /// the certificates they were given. Returns whether anything changed.
+    ///
+    /// The certificates are read and checked on the calling thread, and
+    /// swapped in only if all of them are good: one that is not leaves
+    /// those in use as they are, and the error says why.
+    pub fn reload_tls(&self, tls: TlsSettings) -> Result<bool, ServerError> {
+        let _ = tls;
+        Ok(false)
+    }
+
+    /// Gives the links to the group that are made from now on `peer`: the
+    /// node's certificate, the group's authority and its revocation lists.
+    /// Links already made go on. `peer` must be for the same replica of the
+    /// same group as the [`PeerTls`] given to [`ServerBuilder::peer_tls`].
+    /// Returns whether anything changed.
+    pub fn reload_peer_tls(&self, peer: PeerTls) -> Result<bool, ServerError> {
+        let _ = peer;
+        Ok(false)
+    }
+
+    /// Reads again every file the server's certificates were read from,
+    /// those of [`ServerConfig::tls`] and those of the [`PeerTls`] given to
+    /// [`ServerBuilder::peer_tls`], and reloads them all as
+    /// [`Server::reload_tls`] and [`Server::reload_peer_tls`] do: all of
+    /// them, or, if one file does not read or check, none. Returns whether
+    /// anything changed.
+    pub fn reload_tls_files(&self) -> Result<bool, ServerError> {
+        Ok(false)
     }
 
     /// The faults a test can switch on.

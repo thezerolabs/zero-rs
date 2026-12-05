@@ -55,6 +55,6 @@ pub use rustls;
 pub use rustls::pki_types;
 pub use tcp::TcpLink;
 pub use tls::{
-    TlsClientLink, TlsLink, client_config, insecure_client_config, mutual_client_config,
-    mutual_server_config, server_config,
+    CertTable, ServerCerts, TlsClientLink, TlsLink, client_config, insecure_client_config,
+    mutual_client_config, mutual_server_config, server_config, server_config_from,
 };
