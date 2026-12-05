@@ -2,8 +2,11 @@
 //! running server over HTTP/1.1 and HTTP/2. The checks judge the caller as
 //! soon as the head has arrived: the answer is the binding's 401 with its
 //! challenge, before any of the body is read, with no `100 Continue`, and
-//! never a 413, whatever length the head declares. The same over HTTP/3 is
-//! in `h3.rs`, beside its QUIC client.
+//! never a 413, whatever length the head declares: for a request to the API
+//! endpoint and for an upload alike. What the head alone settles, such as a
+//! method the resource does not have, is answered as soon, before any limit
+//! on the body is applied. The same over HTTP/3 is in `h3.rs`, beside its
+//! QUIC client.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -14,12 +17,15 @@ use zero_rs_server::{Protocol, Server};
 use zr_core::{Refusal, RefusalCode};
 use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
 use zr_h2::hpack::{Decoder, Encoder};
-use zr_jmap::{API_PATH, JmapBinding, JmapConfig};
+use zr_jmap::{API_PATH, JmapBinding, JmapConfig, UPLOAD_PATH};
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
 
 /// More than the JMAP binding takes in one request by default.
 const OVER_MAX_SIZE_REQUEST: usize = 10_000_001;
+
+/// More than the JMAP binding takes in one upload by default.
+const OVER_MAX_SIZE_UPLOAD: usize = 50_000_001;
 
 /// A check that knows a caller only by a bearer token, and refuses one
 /// with none as unknown.
@@ -135,10 +141,21 @@ fn h1_response(reader: &mut impl BufRead) -> Response {
 /// The head of a request to the API endpoint over HTTP/1.1, with a body of
 /// `length` bytes and the fields in `extra`.
 fn h1_head(length: usize, extra: &str) -> String {
+    h1_head_of("POST", API_PATH, length, extra)
+}
+
+/// The head of a request over HTTP/1.1 with `method` and `path`, a body of
+/// `length` bytes and the fields in `extra`.
+fn h1_head_of(method: &str, path: &str, length: usize, extra: &str) -> String {
     format!(
-        "POST {API_PATH} HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
+        "{method} {path} HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
          content-length: {length}\r\n{extra}\r\n"
     )
+}
+
+/// The path of an upload to the account `A1`.
+fn upload_path() -> String {
+    format!("{UPLOAD_PATH}A1/")
 }
 
 #[test]
@@ -208,6 +225,79 @@ fn over_http1_a_caller_with_a_credential_still_meets_the_limit_on_requests() {
     runtime.shutdown();
 }
 
+#[test]
+fn over_http1_an_anonymous_upload_longer_than_the_server_takes_is_answered_401_not_413() {
+    let (runtime, server, addr) = start();
+    let mut stream = connect(addr);
+    let head = h1_head_of(
+        "POST",
+        &upload_path(),
+        OVER_MAX_SIZE_UPLOAD,
+        "expect: 100-continue\r\n",
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut reader = BufReader::new(&stream);
+    let refused = h1_response(&mut reader);
+    refused.assert_unauthorized();
+    assert_eq!(refused.header("connection"), Some("close"), "{refused:?}");
+    drop(reader);
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http1_a_caller_with_a_credential_still_meets_the_limit_on_uploads() {
+    let (runtime, server, addr) = start();
+    let mut stream = connect(addr);
+    let head = h1_head_of(
+        "POST",
+        &upload_path(),
+        OVER_MAX_SIZE_UPLOAD,
+        "authorization: Bearer alice\r\n",
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    let refused = h1_response(&mut BufReader::new(&stream));
+    assert_eq!(refused.status, 413, "{refused:?}");
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http1_a_method_the_api_endpoint_does_not_have_is_answered_405_before_any_limit() {
+    let (runtime, server, addr) = start();
+    let mut stream = connect(addr);
+    let head = h1_head_of("PUT", API_PATH, OVER_MAX_SIZE_REQUEST, "");
+    stream.write_all(head.as_bytes()).unwrap();
+    let refused = h1_response(&mut BufReader::new(&stream));
+    assert_eq!(refused.status, 405, "{refused:?}");
+    assert_eq!(refused.header("allow"), Some("POST"), "{refused:?}");
+    assert_eq!(refused.interim, Vec::<u16>::new(), "{refused:?}");
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http1_an_upload_with_a_method_or_an_account_the_endpoint_does_not_take_is_answered_before_any_limit()
+ {
+    let (runtime, server, addr) = start();
+    for (method, path, status) in [
+        ("PUT", upload_path(), 405),
+        ("POST", UPLOAD_PATH.to_string(), 404),
+    ] {
+        let mut stream = connect(addr);
+        let head = h1_head_of(method, &path, OVER_MAX_SIZE_UPLOAD, "");
+        stream.write_all(head.as_bytes()).unwrap();
+        let refused = h1_response(&mut BufReader::new(&stream));
+        assert_eq!(refused.status, status, "{method} {path}: {refused:?}");
+        assert_eq!(refused.interim, Vec::<u16>::new(), "{refused:?}");
+    }
+    server.shutdown();
+    runtime.shutdown();
+}
+
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const DATA: u8 = 0x0;
 const HEADERS: u8 = 0x1;
@@ -244,11 +334,17 @@ impl H2 {
     /// Opens `stream` with the head of a request to the API endpoint that
     /// declares `length` bytes of body, with the fields in `extra`.
     fn head(&mut self, stream: u32, length: usize, extra: &[(&[u8], &[u8])]) {
+        self.head_at(stream, API_PATH, length, extra);
+    }
+
+    /// Opens `stream` with the head of a `POST` to `path` that declares
+    /// `length` bytes of body, with the fields in `extra`.
+    fn head_at(&mut self, stream: u32, path: &str, length: usize, extra: &[(&[u8], &[u8])]) {
         let length = length.to_string();
         let mut fields: Vec<(&[u8], &[u8])> = vec![
             (b":method", b"POST"),
             (b":scheme", b"http"),
-            (b":path", API_PATH.as_bytes()),
+            (b":path", path.as_bytes()),
             (b":authority", b"test"),
             (b"content-type", b"application/json"),
             (b"content-length", length.as_bytes()),
@@ -381,6 +477,24 @@ fn over_http2_a_caller_with_a_credential_still_meets_the_limit_on_requests() {
     );
     let (refused, _) = h2.response(1, false);
     assert_eq!(refused.status, 413, "{refused:?}");
+    drop(h2);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http2_an_anonymous_upload_longer_than_the_server_takes_is_answered_401_not_413() {
+    let (runtime, server, addr) = start();
+    let mut h2 = H2::new(addr);
+    h2.head_at(
+        1,
+        &upload_path(),
+        OVER_MAX_SIZE_UPLOAD,
+        &[(b"expect", b"100-continue")],
+    );
+    let (refused, reset) = h2.response(1, true);
+    refused.assert_unauthorized();
+    assert_eq!(reset, Some(NO_ERROR));
     drop(h2);
     server.shutdown();
     runtime.shutdown();

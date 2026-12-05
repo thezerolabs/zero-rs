@@ -1155,8 +1155,12 @@ impl Check for Tokens {
     }
 }
 
-#[test]
-fn an_http3_anonymous_request_longer_than_the_server_takes_is_answered_401_not_413() {
+/// Sends an anonymous client's head of a `POST` to `path` of the JMAP
+/// binding, declaring `length` bytes of body and waiting to be told the body
+/// is wanted, through a running server whose checks know a caller only by a
+/// bearer token, and asserts that it is answered 401 with the binding's
+/// challenge, and nothing before it.
+fn assert_refused_at_the_head(path: &str, length: usize) {
     let runtime = runtime(1);
     let server = Server::builder(&runtime)
         .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
@@ -1169,15 +1173,14 @@ fn an_http3_anonymous_request_longer_than_the_server_takes_is_answered_401_not_4
         .unwrap();
     let addr = server.addr(Protocol::Http3).unwrap();
     let mut h3 = H3::connect(addr);
-    // More than the binding takes in one request, and a client that waits
-    // to be told the body is wanted.
+    let length = length.to_string();
     let fields: [(&[u8], &[u8]); 7] = [
         (b":method", b"POST"),
         (b":scheme", b"https"),
         (b":authority", b"localhost"),
-        (b":path", zr_jmap::API_PATH.as_bytes()),
+        (b":path", path.as_bytes()),
         (b"content-type", b"application/json"),
-        (b"content-length", b"10000001"),
+        (b"content-length", length.as_bytes()),
         (b"expect", b"100-continue"),
     ];
     let request = h3.open_with(&fields, b"", false);
@@ -1199,6 +1202,19 @@ fn an_http3_anonymous_request_longer_than_the_server_takes_is_answered_401_not_4
     h3.close();
     server.shutdown();
     runtime.shutdown();
+}
+
+#[test]
+fn an_http3_anonymous_request_longer_than_the_server_takes_is_answered_401_not_413() {
+    // More than the binding takes in one request.
+    assert_refused_at_the_head(zr_jmap::API_PATH, 10_000_001);
+}
+
+#[test]
+fn an_http3_anonymous_upload_longer_than_the_server_takes_is_answered_401_not_413() {
+    // More than the binding takes in one upload.
+    let path = format!("{}A1/", zr_jmap::UPLOAD_PATH);
+    assert_refused_at_the_head(&path, 50_000_001);
 }
 
 /// An authentication check that lets every message through and names

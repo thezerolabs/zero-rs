@@ -7,7 +7,7 @@ use bytes::Bytes;
 use zero_rs_jmap::{JmapBinding, JmapConfig};
 use zr_core::{Lsn, Position};
 use zr_gateway::testing::Recorder;
-use zr_gateway::{Budget, ConnInfo, Outbound, Reply};
+use zr_gateway::{Budget, Charge, ConnInfo, Outbound, Reply};
 use zr_http::{HttpBinding, HttpOut, Step};
 use zr_http::{HttpHandler, HttpRequest, Version};
 use zr_web::{GatewayHandler, Router, WebLimits};
@@ -203,5 +203,47 @@ fn calls_the_budget_has_no_room_for_are_answered_server_unavailable() {
         "{text}"
     );
     assert!(text.contains("the server is short of memory"), "{text}");
+    assert_eq!(gateway.budget.used(), 0);
+}
+
+/// The one response in `out`, whole.
+fn whole(out: &[HttpOut]) -> &zr_http::HttpResponse {
+    match out {
+        [HttpOut::Response { response, .. }] => response,
+        _ => panic!("one response, not {out:?}"),
+    }
+}
+
+#[test]
+fn a_request_whose_body_finds_no_room_is_answered_503_as_a_whole_with_a_retry() {
+    let request = api(3);
+    let body_len = request.body.len();
+    // Room for the body twice over, of which something else holds all but
+    // half of it.
+    let (mut handler, mut gateway) = handler(2 * body_len);
+    let mut other = Charge::new();
+    assert!(other.hold(&gateway.budget, body_len + body_len / 2));
+    let mut out = Vec::new();
+    handler.request(1, request, &mut gateway, &mut out);
+    assert!(gateway.messages.is_empty(), "no call is made");
+    let response = whole(&out);
+    assert_eq!(response.status, 503, "{response:?}");
+    assert_eq!(response.headers.get_str("retry-after"), Some("1"));
+    assert_eq!(response.headers.get_str("zr-retry-after-ms"), Some("1000"));
+    assert_eq!(gateway.budget.used(), other.bytes());
+}
+
+#[test]
+fn a_request_whose_body_is_larger_than_all_the_budget_is_answered_413_as_a_whole() {
+    let request = api(3);
+    let body_len = request.body.len();
+    let (mut handler, mut gateway) = handler(body_len - 1);
+    let mut out = Vec::new();
+    handler.request(1, request, &mut gateway, &mut out);
+    assert!(gateway.messages.is_empty(), "no call is made");
+    let response = whole(&out);
+    assert_eq!(response.status, 413, "{response:?}");
+    assert_eq!(response.headers.get_str("retry-after"), None);
+    assert_eq!(response.headers.get_str("zr-retry-after-ms"), None);
     assert_eq!(gateway.budget.used(), 0);
 }
