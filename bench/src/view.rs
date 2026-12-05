@@ -1846,9 +1846,11 @@ mod tests {
             .expect("read");
         assert_eq!(next, Lsn(2501));
         assert_eq!(seen.len(), 501);
+        let read = Arc::new(AtomicU64::new(0));
         let mut upto = Upto {
             inner: Box::new(log),
             last: 2100,
+            read: read.clone(),
         };
         assert_eq!(upto.last(), Lsn(2100));
         let next = upto
@@ -1859,5 +1861,6 @@ mod tests {
             .read(Lsn(2101), 1024, &mut |_, _| Ok(()))
             .expect("read");
         assert_eq!(next, Lsn(2101));
+        assert_eq!(read.load(Ordering::Relaxed), 51);
     }
 }
