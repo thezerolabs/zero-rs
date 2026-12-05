@@ -4650,4 +4650,61 @@ mod tests {
         );
         assert_eq!(r.log.head(), 3);
     }
+
+    /// A snapshot is installed whose base lies inside a batch without a
+    /// header, and nothing says that a batch starts right after the base.
+    /// That the store found no batch there is not shown divergence: a name
+    /// a failed sync of the directory left in doubt can be gone while the
+    /// batches after it are there. The batch is cut at the base, and the
+    /// part after it stays, faulty, with the batch after it.
+    #[test]
+    fn an_install_whose_base_lies_inside_a_batch_without_a_header_keeps_what_follows_the_base_where_nothing_says_a_batch_starts_after_it()
+     {
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        let h1 = header(1, 0);
+        let h2 = header(2, h1.hash());
+        let h6 = header(6, 0xd00d);
+        let found = |first, header: Option<BatchHeader>| Found {
+            first,
+            header,
+            intact: header.is_some(),
+        };
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                ..SuperblockState::default()
+            }),
+            batches: vec![
+                found(1, Some(h1)),
+                found(2, Some(h2)),
+                found(3, None),
+                found(6, Some(h6)),
+            ],
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        let i = r.log.index_holding(4).expect("the log holds 4");
+        assert_eq!((r.log.get(i).first, r.log.get(i).last), (3, 5));
+        out.clear();
+        let id = SnapId {
+            lsn: 4,
+            total: 0,
+            base: 4,
+            base_hash: 0xbeef,
+        };
+        r.installed(id, &mut out);
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { .. }))),
+            "nothing is cut: {out:?}"
+        );
+        assert_eq!((r.log.base(), r.log.head()), (4, 6));
+        assert_eq!(r.log.hash_at(4), Some(0xbeef));
+        let i = r.log.index_holding(5).expect("the log holds 5");
+        assert_eq!((r.log.get(i).first, r.log.get(i).last), (5, 5));
+        assert_eq!(r.log.hash_at(5), Some(0xd00d));
+        assert_eq!(r.log.faulty().iter().next(), Some(&5));
+        assert!(r.held <= 4);
+        assert_eq!(r.counters.anomalies, 0);
+    }
 }

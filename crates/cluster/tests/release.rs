@@ -1404,7 +1404,8 @@ fn a_snapshot_whose_base_lies_inside_a_run_without_headers_keeps_the_part_of_the
 }
 
 #[test]
-fn a_snapshot_whose_base_lies_inside_one_batch_without_a_header_cuts_the_log_after_its_base() {
+fn a_snapshot_whose_base_lies_inside_one_batch_without_a_header_keeps_the_log_after_its_base_until_a_primary_shows_it_differs()
+ {
     // After 4 the backup's disk holds one batch over 5 to 7, of a view that
     // is over, which only it wrote, and a batch at 8 that chains onto it;
     // the first lost its header. The committed batches end at 5, 6 and 7.
@@ -1428,12 +1429,79 @@ fn a_snapshot_whose_base_lies_inside_one_batch_without_a_header_cuts_the_log_aft
     store.damage_header(5);
     install_at_6(&mut g, b);
 
-    // The batch crosses 6, where a committed batch ends: it is shown to
-    // differ, and so is what chains onto it. The store holds no batch that
-    // starts at 7, and the log is cut after 6.
+    // The store holds no batch that starts at 7, but that shows nothing: a
+    // name a failed sync of the directory left in doubt can be gone while
+    // the batches after it are there. Only a header shows that a batch
+    // differs from the committed log, and neither the batch across 6 nor
+    // the part of it after 6 has one. So nothing is cut at the install: the
+    // part after 6 stays, faulty, and the batch at 8 with it.
+    assert_eq!(g.replica(b).head(), Lsn(8), "the batches after 6 stay");
+    assert_eq!(cuts(&g, b), Vec::<u64>::new());
+    assert_eq!(g.replica(b).first_faulty(), Some(Lsn(7)));
+    assert_eq!(g.replica(b).commit(), Lsn(6));
+    assert!(g.replica(b).held() <= Lsn(6));
+
+    // Cut off from its peers, it carries out what the install gave its
+    // store: the superblock that says its log starts after 6, and the
+    // release of the batches up to 6, which takes the one batch across 6.
+    // Then it stops. The next start finds the batch at 8 right after a base
+    // of 6: its disk does not hold what the log said it did, so it does not
+    // vouch for its log, and recovers.
+    g.isolate(b, true);
+    assert!(g.run_until(20, |g| g.nodes[b].store.released.contains(&6)));
+    assert_eq!(
+        g.nodes[b].store.batches.keys().copied().collect::<Vec<_>>(),
+        vec![8]
+    );
+    assert_eq!(cuts(&g, b), Vec::<u64>::new());
+    g.crash(b);
+    g.start(b);
+    assert_eq!(g.replica(b).role(), Role::Recovering);
     assert_eq!(g.replica(b).head(), Lsn(6));
-    assert_eq!(cuts(&g, b), vec![6]);
+
+    // Heard again, it recovers from its peers and follows the primary,
+    // whose log is the committed one.
+    g.isolate(b, false);
     assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in committed.iter().skip(6) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+/// As [`a_snapshot_whose_base_lies_inside_one_batch_without_a_header_keeps_the_log_after_its_base_until_a_primary_shows_it_differs`],
+/// with the backup up and heard: the catch-up from its primary, which
+/// shows the batch at 7 to differ, cuts the log after 6, and nothing else
+/// does.
+#[test]
+fn a_backup_whose_batch_across_a_snapshots_base_is_of_another_history_cuts_it_once_its_primary_shows_it_differs()
+ {
+    let (mut g, b, committed) = below_the_peers_base(96, &[], false);
+    let store = &mut g.nodes[b].store;
+    for first in 5..=8 {
+        store.batches.remove(&first);
+    }
+    let mut records = Records::new();
+    records.push(b"of another log");
+    records.push(b"never");
+    records.push(b"committed");
+    let mut frame = Vec::new();
+    let hash = encode_batch(&mut frame, Lsn(5), 1, committed[3].1, &records);
+    store.batches.insert(5, Bytes::from(frame));
+    let mut records = Records::new();
+    records.push(b"after it");
+    let mut frame = Vec::new();
+    encode_batch(&mut frame, Lsn(8), 1, hash, &records);
+    store.batches.insert(8, Bytes::from(frame));
+    store.damage_header(5);
+    install_at_6(&mut g, b);
+    assert_eq!(cuts(&g, b), Vec::<u64>::new());
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    let made = cuts(&g, b);
+    assert!(
+        !made.is_empty() && made.iter().all(|&after| after >= 6),
+        "cut after {made:?}"
+    );
     assert_eq!(g.replica(b).counters().anomalies, 0);
     for &(lsn, hash) in committed.iter().skip(6) {
         assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
