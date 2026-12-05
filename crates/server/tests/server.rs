@@ -1791,19 +1791,26 @@ fn one_connection_cannot_hold_more_than_its_share_while_another_still_gets_memor
         stream.write_all(&vec![b'x'; sent]).unwrap();
         stream
     };
+    // The head of an upload whose body comes in chunks, with no length
+    // declared, and its first chunk, of `sent` bytes. Such a body is held
+    // until it outgrows the share: a declared length larger than the share
+    // is refused at once.
+    let start_chunked = |sent: usize| {
+        let mut stream = connect(addr);
+        let head = "POST /blobs HTTP/1.1\r\nhost: test\r\ntransfer-encoding: chunked\r\n\r\n";
+        stream.write_all(head.as_bytes()).unwrap();
+        stream
+            .write_all(format!("{sent:x}\r\n").as_bytes())
+            .unwrap();
+        stream.write_all(&vec![b'x'; sent]).unwrap();
+        stream.write_all(b"\r\n").unwrap();
+        stream
+    };
 
     // Two connections each hold a part of an upload, each within its own
     // share, and together more than one share. The first sends its body in
-    // chunks, with no length declared, so that it is held until it outgrows
-    // the share: a length larger than the share would be refused at once.
-    let mut first = connect(addr);
-    let head = "POST /blobs HTTP/1.1\r\nhost: test\r\ntransfer-encoding: chunked\r\n\r\n";
-    first.write_all(head.as_bytes()).unwrap();
-    first
-        .write_all(format!("{:x}\r\n", 80_000).as_bytes())
-        .unwrap();
-    first.write_all(&vec![b'x'; 80_000]).unwrap();
-    first.write_all(b"\r\n").unwrap();
+    // chunks, so that it is held until it outgrows the share.
+    let mut first = start_chunked(80_000);
     wait_for("the first part held", || server.memory_held() == 80_000);
     let mut second = start(95_000, 90_000);
     wait_for("both parts held", || server.memory_held() == 170_000);
@@ -1852,12 +1859,13 @@ fn one_connection_cannot_hold_more_than_its_share_while_another_still_gets_memor
         server.memory_held() == 0
     });
 
-    // A body one byte longer: the carrier holds a whole share of it, and
-    // with its last byte it could never be held while its blob is stored.
-    // It is refused as too large, with nothing that says to try again.
-    let mut fourth = start(SHARE + 1, SHARE);
+    // A body one byte longer, in chunks: the carrier holds a whole share of
+    // it, and with its last byte it could never be held while its blob is
+    // stored. It is refused as too large, with nothing that says to try
+    // again.
+    let mut fourth = start_chunked(SHARE);
     wait_for("a whole share held", || server.memory_held() == SHARE);
-    fourth.write_all(b"x").unwrap();
+    fourth.write_all(b"1\r\nx\r\n0\r\n\r\n").unwrap();
     let refused = read_response(&mut BufReader::new(&fourth));
     assert_eq!(refused.status, 413, "{refused:?}");
     assert_eq!(refused.header("retry-after"), None, "{refused:?}");
