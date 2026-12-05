@@ -1,16 +1,36 @@
 //! The authentication check: a token in, a principal out.
 
-use zr_core::{Refusal, RefusalCode};
+use std::fmt;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use zr_core::{Refusal, RefusalCode, Timestamp};
 use zr_gateway::{Check, CheckCtx, Message, Verdict};
 
 use crate::failures::{DEFAULT_FAILURE_LIMIT, DEFAULT_MAX_SOURCES, FailureLimit, Failures, Source};
 use crate::keys::Keys;
-use crate::token::{self, TokenError};
+use crate::revoked::{RevokeError, Revoked};
+use crate::token::{self, MAX_AUDIENCE_LEN, MAX_RAW_LEN, TokenError, TokenId, View};
+
+/// The most listeners a [`TokenAuth`] keeps a name for.
+pub const MAX_AUDIENCES: usize = 64;
 
 /// What a client is told when it presented no credential.
 const DETAIL_MISSING: &str = "credential required";
 /// What a client is told when its credential was genuine and has expired.
 const DETAIL_EXPIRED: &str = "expired credential";
+/// What a client is told when its credential was genuine and its id has
+/// been revoked.
+const DETAIL_REVOKED: &str = "revoked credential";
+/// What a client is told when its credential was genuine and meant for
+/// another listener.
+const DETAIL_AUDIENCE: &str = "credential for another audience";
+/// What a client is told when its credential was genuine and lives longer
+/// than the cap allows.
+const DETAIL_TOO_LONG: &str = "credential lives too long";
+/// What a client is told when its credential was genuine and lacks a claim
+/// this check requires.
+const DETAIL_UNCLAIMED: &str = "credential without the required claims";
 /// What a client is told about every other failure.
 const DETAIL_INVALID: &str = "invalid credential";
 /// What a client is told when its credential was not read, because too many
@@ -33,6 +53,10 @@ const SCHEME: &[u8] = b"bearer ";
 ///   a genuine token past its expiry and "invalid credential" for everything
 ///   else, including a token that is not valid yet, so a client learns
 ///   nothing about why a forged or damaged token failed.
+/// * A genuine token is then held to the rules below: the claims it must
+///   carry, its audience, the revoked ids and the cap on its lifetime. Each
+///   refusal says which, since the signature has been checked by then and
+///   the claims are written in the token in the clear.
 /// * An empty credential is refused with the detail "credential required",
 ///   unless anonymous messages are allowed. Then it passes, and `principal`
 ///   is cleared so that an anonymous message always has an empty principal.
@@ -95,19 +119,42 @@ const SCHEME: &[u8] = b"bearer ";
 /// signature is checked first, so the detail is never given for a token that
 /// was not issued, and it tells a client that a new token will do.
 ///
-/// # Services
+/// # The claims a token must carry
 ///
-/// A token names no service: it is good wherever its key verifies tokens.
-/// Give each service its own secrets, and a token issued for one is refused
-/// by the others. A field naming the service would do less. With HMAC, a
-/// service that verifies tokens can also make them, so services that share
-/// a secret could each make tokens for the other, whatever the field said.
+/// By default ([`TokenAuth::require_claims`]) a token must carry an id
+/// ([`Claims::with_id`](crate::Claims::with_id)) and the time it was issued
+/// ([`Claims::with_issued_at`](crate::Claims::with_issued_at)), and, on a
+/// listener that has a name, an audience. A genuine token without them is
+/// refused with the detail "credential without the required claims". Without
+/// an id a token cannot be revoked short of removing its key, and without an
+/// issue time its lifetime cannot be capped. Tokens made by zero-rs 0.2 carry
+/// neither: a server that must take them until they expire sets
+/// `require_claims(false)`, and the claims a token does carry are still
+/// checked.
+///
+/// # Audiences
+///
+/// [`TokenAuth::audience`] names the listener at an address. A token that
+/// names an audience passes only on a listener of that name, and is refused
+/// with "credential for another audience" elsewhere, including on a listener
+/// with no name. The listener is found by the address the connection was
+/// made to ([`ConnInfo::local`](zr_gateway::ConnInfo::local)).
+///
+/// An audience keeps a token issued for one service from being taken by
+/// another that verifies with the same key. It does not keep services that
+/// share a secret apart from each other: with HMAC, whoever verifies tokens
+/// can also make them, for any audience. Give each service its own secrets
+/// for that.
 ///
 /// # Revoking tokens
 ///
-/// A token is good until it expires. A key removed from [`Keys`] no longer
-/// verifies any token it signed. To refuse a single token or principal
-/// before then, add a check of your own to
+/// [`TokenAuth::revoke`] refuses the token with an id, with the detail
+/// "revoked credential", until that token would have expired anyway. Up to
+/// [`MAX_REVOKED`](crate::MAX_REVOKED) ids are held. A key removed from
+/// [`Keys`] no longer verifies any token it signed. Each clone of the check
+/// holds its own set, so a revocation must reach every edge core's clone.
+///
+/// To refuse a principal rather than a token, add a check of your own to
 /// [`Slot::Authenticate`](zr_gateway::Slot::Authenticate) after this one.
 /// Checks in one slot run in the order they were added, so it sees the
 /// principal and tenant this check set, and the credential itself. Like
@@ -115,20 +162,21 @@ const SCHEME: &[u8] = b"bearer ";
 ///
 /// ```
 /// use zero_rs_auth::{Claims, Keys, TokenAuth, issue};
+/// use zero_rs_auth::token::TokenId;
 /// use zr_core::{Refusal, RefusalCode, Timestamp};
 /// use zr_gateway::{Check, CheckCtx, Checks, ConnInfo, Message, Slot, Verdict};
 ///
 /// /// Refuses the principals on a list.
-/// struct Revoked(Vec<&'static str>);
+/// struct Barred(Vec<&'static str>);
 ///
-/// impl Check for Revoked {
+/// impl Check for Barred {
 ///     fn name(&self) -> &'static str {
-///         "revoked"
+///         "barred"
 ///     }
 ///
 ///     fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
 ///         if self.0.iter().any(|p| p.as_bytes() == &message.principal[..]) {
-///             let refusal = Refusal::new(RefusalCode::Unauthorized, "revoked credential");
+///             let refusal = Refusal::new(RefusalCode::Unauthorized, "barred");
 ///             return Verdict::Refuse(refusal);
 ///         }
 ///         Verdict::Pass
@@ -138,34 +186,181 @@ const SCHEME: &[u8] = b"bearer ";
 /// let keys = Keys::new(1, &[7u8; 32]).unwrap();
 /// let mut checks = Checks::new()
 ///     .with(Slot::Authenticate, Box::new(TokenAuth::new(keys.clone())))
-///     .with(Slot::Authenticate, Box::new(Revoked(vec!["mallory"])));
+///     .with(Slot::Authenticate, Box::new(Barred(vec!["mallory"])));
 /// let conn = ConnInfo::memory(1);
 /// let ctx = CheckCtx { conn: &conn, now: 0, wall: Timestamp(1_000) };
 /// let mut send = |name: &str| {
-///     let token = issue(&keys, &Claims::new(name, Timestamp(2_000)).unwrap());
+///     let claims = Claims::new(name, Timestamp(2_000))
+///         .unwrap()
+///         .with_id(TokenId::new([name.len() as u8; 16]))
+///         .with_issued_at(Timestamp(900));
+///     let token = issue(&keys, &claims);
 ///     let mut message = Message::query(1, "q", "key", "").with_credential(token);
 ///     checks.run(&mut message, &ctx)
 /// };
 /// assert_eq!(send("alice"), Verdict::Pass);
 /// assert!(matches!(send("mallory"), Verdict::Refuse(_)));
 /// ```
+///
+/// # Lifetimes and clocks
+///
+/// [`TokenAuth::max_lifetime`] caps how long a token may live: from its issue
+/// time to its expiry, and from now to its expiry, so that a token which says
+/// it was issued later than it was gains nothing. [`TokenAuth::leeway`] lets
+/// a token be taken that long after its expiry and that long before its
+/// not-before time, for an issuer whose clock differs from the server's. Both
+/// are unset by default: times are compared exactly, and lifetimes are not
+/// capped.
+///
+/// # Cost
+///
+/// The rules read the token where it was decoded, on the stack, and the
+/// check's own memory: a few compares, a scan of the named listeners when
+/// the token names an audience or the listener's name is required, and one
+/// lookup in the revoked ids when the token has an id and some are revoked.
+/// Nothing is locked, nothing shared is read, and nothing is allocated
+/// beyond the principal and the tenant the message is given.
 #[derive(Clone, Debug)]
 pub struct TokenAuth {
     keys: Keys,
     anonymous: bool,
     failures: Failures,
+    require_claims: bool,
+    max_lifetime: Option<u64>,
+    leeway: u64,
+    audiences: Vec<(SocketAddr, Vec<u8>)>,
+    revoked: Revoked,
+}
+
+/// Why a listener could not be given a name.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AudienceError {
+    /// The name is empty or longer than
+    /// [`MAX_AUDIENCE_LEN`](crate::token::MAX_AUDIENCE_LEN).
+    Name,
+    /// [`MAX_AUDIENCES`] listeners have a name already.
+    Full,
+}
+
+impl fmt::Display for AudienceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AudienceError::Name => {
+                write!(
+                    f,
+                    "a listener's name must be 1 to {MAX_AUDIENCE_LEN} bytes long"
+                )
+            }
+            AudienceError::Full => write!(f, "{MAX_AUDIENCES} listeners have a name already"),
+        }
+    }
+}
+
+impl std::error::Error for AudienceError {}
+
+/// A duration in nanoseconds, as far as a `u64` holds it.
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl TokenAuth {
-    /// A check that requires a valid token on every message, and holds
-    /// [`DEFAULT_FAILURE_LIMIT`] against each of up to
-    /// [`DEFAULT_MAX_SOURCES`] hosts.
+    /// A check that requires a valid token on every message, with an id
+    /// and an issue time, and holds [`DEFAULT_FAILURE_LIMIT`] against each of
+    /// up to [`DEFAULT_MAX_SOURCES`] hosts.
     pub fn new(keys: Keys) -> TokenAuth {
         TokenAuth {
             keys,
             anonymous: false,
             failures: Failures::new(Some(DEFAULT_FAILURE_LIMIT), DEFAULT_MAX_SOURCES),
+            require_claims: true,
+            max_lifetime: None,
+            leeway: 0,
+            audiences: Vec::new(),
+            revoked: Revoked::default(),
         }
+    }
+
+    /// Sets whether a token must carry an id and an issue time, and an
+    /// audience on a listener that has a name. True by default; see "The
+    /// claims a token must carry" above. With `false`, a token without them
+    /// passes, and the claims a token does carry are still checked.
+    pub fn require_claims(mut self, require: bool) -> TokenAuth {
+        self.require_claims = require;
+        self
+    }
+
+    /// Caps how long a token may live: a token whose expiry is more than
+    /// `cap` after its issue time, or more than `cap` plus the leeway after
+    /// the time it is checked at, is refused with "credential lives too
+    /// long". `None`, the default, sets no cap.
+    pub fn max_lifetime(mut self, cap: Option<Duration>) -> TokenAuth {
+        self.max_lifetime = cap.map(nanos);
+        self
+    }
+
+    /// Lets a token pass for `leeway` after its expiry and from `leeway`
+    /// before its not-before time, for an issuer whose clock is not the
+    /// server's. Zero, the default, compares the times exactly. Revoked ids
+    /// are held for as much longer.
+    pub fn leeway(mut self, leeway: Duration) -> TokenAuth {
+        self.leeway = nanos(leeway);
+        self
+    }
+
+    /// Names the listener at `listener`: a token that names an audience
+    /// passes on it only if the audience is `name`. A listener whose address
+    /// has an unspecified IP (`0.0.0.0` or `::`) is every address with its
+    /// port, and one with an unspecified IP and port 0 is every listener;
+    /// the more exact name wins. Naming a listener again replaces its name.
+    ///
+    /// The address is the one a connection was made to, as the server sees
+    /// it. A listener that matches no name has none: a token that names an
+    /// audience is refused there, and one that names none is taken. To leave
+    /// no listener without a name, name every listener with port 0.
+    pub fn audience(
+        mut self,
+        listener: SocketAddr,
+        name: impl Into<Vec<u8>>,
+    ) -> Result<TokenAuth, AudienceError> {
+        let name = name.into();
+        if name.is_empty() || name.len() > MAX_AUDIENCE_LEN {
+            return Err(AudienceError::Name);
+        }
+        if let Some((_, held)) = self.audiences.iter_mut().find(|(at, _)| *at == listener) {
+            *held = name;
+            return Ok(self);
+        }
+        if self.audiences.len() >= MAX_AUDIENCES {
+            return Err(AudienceError::Full);
+        }
+        self.audiences.push((listener, name));
+        Ok(self)
+    }
+
+    /// Revokes the token with id `id`: it is refused from now on, with
+    /// "revoked credential", until it would have expired anyway. `until` is
+    /// that token's expiry; if it is not known, give the latest time a token
+    /// accepted now could expire at, which is `now` plus the cap on
+    /// lifetimes when there is one. The id is held until `until` plus the
+    /// leeway, and forgotten at a later call once `now` has passed that.
+    ///
+    /// # Errors
+    ///
+    /// [`RevokeError::Full`] when [`MAX_REVOKED`](crate::MAX_REVOKED) ids are
+    /// held and none of them has run out by `now`.
+    pub fn revoke(
+        &mut self,
+        id: TokenId,
+        until: Timestamp,
+        now: Timestamp,
+    ) -> Result<(), RevokeError> {
+        self.revoked.insert(id, until, now, self.leeway)
+    }
+
+    /// The number of revoked ids held.
+    pub fn revoked(&self) -> usize {
+        self.revoked.len()
     }
 
     /// Sets whether a message with an empty credential passes, with an empty
@@ -219,6 +414,63 @@ impl TokenAuth {
     pub fn keys_mut(&mut self) -> &mut Keys {
         &mut self.keys
     }
+
+    /// The name of the listener at `local`, if it has one: the listener at
+    /// exactly that address, or else one at every address with its port, or
+    /// else one at every address and every port. An IPv4 address that
+    /// arrives mapped into IPv6 is the IPv4 address.
+    fn audience_of(&self, local: SocketAddr) -> Option<&[u8]> {
+        let ip = local.ip().to_canonical();
+        let named = |matches: &dyn Fn(&SocketAddr) -> bool| {
+            self.audiences
+                .iter()
+                .find(|(at, _)| matches(at))
+                .map(|(_, name)| &name[..])
+        };
+        named(&|at| at.ip().to_canonical() == ip && at.port() == local.port())
+            .or_else(|| named(&|at| at.ip().is_unspecified() && at.port() == local.port()))
+            .or_else(|| named(&|at| at.ip().is_unspecified() && at.port() == 0))
+    }
+
+    /// Holds a genuine token to the rules of this check, in this order: its
+    /// times, the claims it must carry, its audience, the revoked ids and
+    /// the cap on its lifetime.
+    fn judge(&self, view: &View<'_>, ctx: &CheckCtx<'_>) -> Result<(), TokenError> {
+        view.check_times(ctx.wall, self.leeway)?;
+        let named =
+            if view.audience.is_some() || (self.require_claims && !self.audiences.is_empty()) {
+                self.audience_of(ctx.conn.local)
+            } else {
+                None
+            };
+        if self.require_claims
+            && (view.id.is_none()
+                || view.issued_at.is_none()
+                || (named.is_some() && view.audience.is_none()))
+        {
+            return Err(TokenError::MissingClaims);
+        }
+        if let Some(audience) = view.audience
+            && named != Some(audience)
+        {
+            return Err(TokenError::WrongAudience);
+        }
+        if let Some(id) = &view.id
+            && self.revoked.contains(id)
+        {
+            return Err(TokenError::Revoked);
+        }
+        if let Some(cap) = self.max_lifetime {
+            let lived = view
+                .issued_at
+                .is_some_and(|issued| view.expires.0.saturating_sub(issued.0) > cap);
+            let left = view.expires.0.saturating_sub(ctx.wall.0) > cap.saturating_add(self.leeway);
+            if lived || left {
+                return Err(TokenError::TooLongLived);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The token inside a credential: the credential without a leading
@@ -255,26 +507,33 @@ impl Check for TokenAuth {
             refusal.retry_after_ms = retry_after_ms;
             return Verdict::Refuse(refusal);
         }
-        let error = match token::verify(&self.keys, bare(&message.credential), ctx.wall) {
-            Ok(claims) => {
-                let (principal, tenant) = claims.into_identity();
-                message.principal = principal.into();
-                if let Some(tenant) = tenant {
-                    message.tenant = tenant.into();
+        let mut raw = [0u8; MAX_RAW_LEN];
+        let judged = token::open(&self.keys, bare(&message.credential), &mut raw)
+            .and_then(|view| self.judge(&view, ctx).map(|()| view));
+        let error = match judged {
+            Ok(view) => {
+                message.principal = view.principal.to_vec().into();
+                if let Some(tenant) = view.tenant {
+                    message.tenant = tenant.to_vec().into();
                 }
                 return Verdict::Pass;
             }
             Err(error) => error,
         };
         self.failures.count(source, ctx.now);
-        match error {
-            TokenError::Expired => refuse(DETAIL_EXPIRED),
-            _ => refuse(DETAIL_INVALID),
-        }
+        refuse(match error {
+            TokenError::Expired => DETAIL_EXPIRED,
+            TokenError::Revoked => DETAIL_REVOKED,
+            TokenError::WrongAudience => DETAIL_AUDIENCE,
+            TokenError::TooLongLived => DETAIL_TOO_LONG,
+            TokenError::MissingClaims => DETAIL_UNCLAIMED,
+            _ => DETAIL_INVALID,
+        })
     }
 
-    /// True: the check decides from the credential, the connection and the
-    /// two times, and sets nothing but the principal and the tenant, so the
+    /// True: the check decides from the credential, the connection (the
+    /// host it came from and the address it was made to) and the two times,
+    /// and sets nothing but the principal and the tenant, so the
     /// messages of a batch that share a credential have it checked once
     /// (D262). The count of failed credentials is the one thing kept between
     /// messages, and a batch's shared credential is counted as it is
@@ -423,7 +682,11 @@ mod tests {
     fn a_good_token_from_a_source_being_turned_away_is_not_read_either() {
         let mut auth = TokenAuth::new(keys());
         let forged = forged();
-        let good = issue(&keys(), &Claims::new("alice", LATER).unwrap());
+        let claims = Claims::new("alice", LATER)
+            .unwrap()
+            .with_id(TokenId::new([0xA1; 16]))
+            .with_issued_at(WALL);
+        let good = issue(&keys(), &claims);
         let turned_away = |verdict: Verdict| match verdict {
             Verdict::Refuse(refusal) if refusal.code == RefusalCode::RateLimited => {
                 Some(refusal.retry_after_ms)

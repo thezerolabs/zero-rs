@@ -1,6 +1,6 @@
 //! The two checks as the gateway runs them.
 
-use zero_rs_auth::{Acl, Claims, Keys, Kinds, Names, TokenAuth, Who, issue};
+use zero_rs_auth::{Acl, Claims, Keys, Kinds, Names, TokenAuth, TokenId, Who, issue};
 use zr_base::Rng;
 use zr_core::{Refusal, RefusalCode, Timestamp};
 use zr_gateway::{Check, CheckCtx, Checks, ConnInfo, Kind, Message, Slot, Verdict};
@@ -18,8 +18,18 @@ fn token(claims: &Claims) -> String {
     issue(&keys(), claims)
 }
 
+/// Claims for "alice", with the id and the issue time the token check
+/// requires by default.
 fn alice() -> Claims {
-    Claims::new("alice", LATER).unwrap()
+    claimed(Claims::new("alice", LATER).unwrap())
+}
+
+/// `claims` with an id and an issue time.
+fn claimed(claims: Claims) -> Claims {
+    let id = claims.principal().len() as u8;
+    claims
+        .with_id(TokenId::new([id; 16]))
+        .with_issued_at(Timestamp(0))
 }
 
 /// Runs `check` on `message` at wall-clock time `wall`.
@@ -264,7 +274,9 @@ fn rotation_through_the_check() {
 
 #[test]
 fn every_truncation_of_a_credential_is_refused() {
-    let mut auth = TokenAuth::new(keys());
+    // All of these come from one address, so failed credentials are not
+    // counted here: every one of them is to be read.
+    let mut auth = TokenAuth::new(keys()).failure_limit(None);
     let good = format!("Bearer {}", token(&alice().with_tenant("acme").unwrap()));
     for cut in 1..good.len() {
         let mut message = query(&good[..cut]);
@@ -550,7 +562,7 @@ fn both_checks_in_their_slots() {
     );
 
     // The named principal: shutdown.
-    let admin = token(&Claims::new("admin", LATER).unwrap());
+    let admin = token(&claimed(Claims::new("admin", LATER).unwrap()));
     let mut m = Message::command(5, "shutdown", "k", "").with_credential(admin);
     assert_eq!(checks.run(&mut m, &ctx), Verdict::Pass);
 

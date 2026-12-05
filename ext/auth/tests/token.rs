@@ -4,7 +4,8 @@
 use ring::hmac;
 use zero_rs_auth::keys::{MAX_KEYS, MIN_SECRET_LEN};
 use zero_rs_auth::token::{
-    MAX_PRINCIPAL_LEN, MAX_TENANT_LEN, MAX_TOKEN_LEN, MIN_TOKEN_LEN, TAG_LEN,
+    MAX_AUDIENCE_LEN, MAX_PRINCIPAL_LEN, MAX_TENANT_LEN, MAX_TOKEN_LEN, MIN_TOKEN_LEN, TAG_LEN,
+    TOKEN_ID_LEN, TokenId,
 };
 use zero_rs_auth::{Claims, KeyError, Keys, TokenError, issue, verify};
 use zr_base::Rng;
@@ -481,7 +482,11 @@ fn claims_at_the_size_limits_round_trip() {
         .unwrap()
         .with_tenant(vec![b't'; MAX_TENANT_LEN])
         .unwrap()
-        .with_not_before(NOW);
+        .with_not_before(NOW)
+        .with_issued_at(NOW)
+        .with_id(TokenId::new([b'i'; TOKEN_ID_LEN]))
+        .with_audience(vec![b'a'; MAX_AUDIENCE_LEN])
+        .unwrap();
     let token = issue(&keys, &claims);
     assert_eq!(token.len(), MAX_TOKEN_LEN);
     assert_eq!(verify(&keys, token.as_bytes(), NOW), Ok(claims));

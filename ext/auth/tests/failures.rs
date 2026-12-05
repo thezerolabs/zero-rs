@@ -2,7 +2,7 @@
 
 use zero_rs_auth::{
     Claims, DEFAULT_FAILURE_LIMIT, DEFAULT_MAX_SOURCES, FailureLimit, Keys, MAX_SOURCES, TokenAuth,
-    issue,
+    TokenId, issue,
 };
 use zr_core::{Nanos, Refusal, RefusalCode, Timestamp};
 use zr_gateway::{Check, CheckCtx, Checks, ConnInfo, Message, Slot, Verdict};
@@ -21,8 +21,13 @@ fn keys() -> Keys {
     Keys::new(1, &SECRET).unwrap()
 }
 
+/// Claims for "alice", with the id and the issue time the check requires by
+/// default.
 fn alice() -> Claims {
-    Claims::new("alice", LATER).unwrap()
+    Claims::new("alice", LATER)
+        .unwrap()
+        .with_id(TokenId::new([0xA1; 16]))
+        .with_issued_at(Timestamp(0))
 }
 
 /// A token the check accepts.
