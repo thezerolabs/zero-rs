@@ -148,11 +148,25 @@ fn give_back(old: &[libc::sigaction]) {
     }
 }
 
+/// Called by [`Stop`]'s drop once its thread has ended and before the old
+/// actions are put back, for tests: a signal can be raised there.
+#[cfg(test)]
+static IN_DROP: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
 impl Drop for Stop {
     fn drop(&mut self) {
         self.done.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        #[cfg(test)]
+        {
+            let hook = *IN_DROP
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         give_back(&self.old);
         TAKEN.store(false, Ordering::SeqCst);
@@ -163,6 +177,7 @@ impl Drop for Stop {
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::Instant;
 
     #[test]
@@ -173,35 +188,162 @@ mod tests {
         assert_eq!(missing.expect_err("no folder").kind(), ErrorKind::NotFound);
     }
 
+    /// The signal [`note`] was last called with, or 0.
     static GOT: AtomicI32 = AtomicI32::new(0);
 
     fn note(signal: i32) {
         GOT.store(signal, Ordering::SeqCst);
     }
 
-    #[test]
-    fn a_stop_signal_reaches_the_thread_and_the_default_is_back_after() {
-        let stop = on_stop(note).expect("the signals taken");
-        assert!(on_stop(note).is_err(), "one at a time");
-        // SAFETY: `raise` takes a signal's number and touches no memory.
-        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    /// The signal [`own`] last received, or 0.
+    static OWN: AtomicI32 = AtomicI32::new(0);
+
+    /// A handler of the test's own, as a program may have installed before
+    /// it takes the stop signals.
+    extern "C" fn own(signal: libc::c_int) {
+        OWN.store(signal, Ordering::SeqCst);
+    }
+
+    fn own_handler() -> libc::sighandler_t {
+        own as extern "C" fn(libc::c_int) as libc::sighandler_t
+    }
+
+    /// The actions of signals are the process's, and the tests run on
+    /// threads of one process: those that change them run one at a time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// The actions of SIGINT and SIGTERM as a test found them, put back when
+    /// it ends, however it ends; and the test's turn, held as long.
+    struct Actions {
+        found: [libc::sigaction; 2],
+        _turn: MutexGuard<'static, ()>,
+    }
+
+    impl Actions {
+        fn take_turn() -> Actions {
+            let turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+            GOT.store(0, Ordering::SeqCst);
+            OWN.store(0, Ordering::SeqCst);
+            Actions {
+                found: [action_of(libc::SIGINT), action_of(libc::SIGTERM)],
+                _turn: turn,
+            }
+        }
+    }
+
+    impl Drop for Actions {
+        fn drop(&mut self) {
+            *IN_DROP.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            for (signal, found) in SIGNALS.iter().zip(&self.found) {
+                // SAFETY: `sigaction` reads the action, which lives across
+                // the call, and is given no old one to fill.
+                unsafe { libc::sigaction(*signal, found, std::ptr::null_mut()) };
+            }
+        }
+    }
+
+    /// The action of `signal` now.
+    fn action_of(signal: libc::c_int) -> libc::sigaction {
+        // SAFETY: all zeros is a valid `sigaction`, which the call fills;
+        // with no new action given it changes nothing.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut now), 0);
+            now
+        }
+    }
+
+    /// Sets the action of `signal` to `handler`, which may be `SIG_DFL` or
+    /// `SIG_IGN`.
+    fn set_action(signal: libc::c_int, handler: libc::sighandler_t) {
+        // SAFETY: as in `on_stop`: all zeros is a valid `sigaction`, the set
+        // is filled by `sigemptyset`, and the action lives across the call;
+        // the handler of the test's own only stores to an atomic.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(libc::sigaction(signal, &action, std::ptr::null_mut()), 0);
+        }
+    }
+
+    fn raise(signal: libc::c_int) {
+        // SAFETY: `raise` takes a signal's number and touches no memory. The
+        // tests raise a signal only while its action is a handler or to
+        // ignore it, never the default, which would end them all.
+        assert_eq!(unsafe { libc::raise(signal) }, 0);
+    }
+
+    fn raise_sigterm() {
+        raise(libc::SIGTERM);
+    }
+
+    /// Waits up to `secs` for `seen` to hold a signal, and returns it.
+    fn wait_for(seen: &AtomicI32, secs: u64) -> i32 {
         let start = Instant::now();
-        while GOT.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(10) {
+        while seen.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(secs) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(GOT.load(Ordering::SeqCst), libc::SIGTERM);
+        seen.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_stop_signal_reaches_the_thread_and_the_actions_there_were_are_back_after() {
+        let _actions = Actions::take_turn();
+        // The default for SIGINT, and a handler of the program's own for
+        // SIGTERM.
+        set_action(libc::SIGINT, libc::SIG_DFL);
+        set_action(libc::SIGTERM, own_handler());
+        let stop = on_stop(note).expect("the signals taken");
+        assert!(on_stop(note).is_err(), "one at a time");
+        raise(libc::SIGTERM);
+        assert_eq!(wait_for(&GOT, 10), libc::SIGTERM);
+        assert_eq!(OWN.load(Ordering::SeqCst), 0, "taken from the handler");
         drop(stop);
-        for signal in [libc::SIGINT, libc::SIGTERM] {
-            // SAFETY: all zeros is a valid `sigaction`, which the call fills;
-            // with no new action given it changes nothing.
-            let now = unsafe {
-                let mut now: libc::sigaction = std::mem::zeroed();
-                assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut now), 0);
-                now
-            };
-            assert_eq!(now.sa_sigaction, libc::SIG_DFL, "signal {signal}");
-        }
+        assert_eq!(action_of(libc::SIGINT).sa_sigaction, libc::SIG_DFL);
+        assert_eq!(action_of(libc::SIGTERM).sa_sigaction, own_handler());
+        // The same handler, and it works.
+        raise(libc::SIGTERM);
+        assert_eq!(wait_for(&OWN, 10), libc::SIGTERM);
         let again = on_stop(note).expect("taken again once given back");
         drop(again);
+    }
+
+    #[test]
+    fn a_signal_ignored_when_the_signals_are_taken_stays_ignored() {
+        let _actions = Actions::take_turn();
+        // As a shell has a command it runs in the background ignore SIGINT.
+        set_action(libc::SIGINT, libc::SIG_IGN);
+        set_action(libc::SIGTERM, libc::SIG_DFL);
+        let stop = on_stop(note).expect("the signals taken");
+        assert_eq!(action_of(libc::SIGINT).sa_sigaction, libc::SIG_IGN);
+        raise(libc::SIGINT);
+        // Ten looks of the thread, and the run is not stopped.
+        std::thread::sleep(LOOK * 10);
+        assert_eq!(GOT.load(Ordering::SeqCst), 0, "SIGINT stopped the run");
+        // SIGTERM is taken still.
+        raise(libc::SIGTERM);
+        assert_eq!(wait_for(&GOT, 10), libc::SIGTERM);
+        drop(stop);
+        assert_eq!(action_of(libc::SIGINT).sa_sigaction, libc::SIG_IGN);
+        assert_eq!(action_of(libc::SIGTERM).sa_sigaction, libc::SIG_DFL);
+    }
+
+    #[test]
+    fn a_signal_received_as_the_signals_are_given_back_reaches_the_action_put_back() {
+        let _actions = Actions::take_turn();
+        set_action(libc::SIGINT, libc::SIG_DFL);
+        set_action(libc::SIGTERM, own_handler());
+        let stop = on_stop(note).expect("the signals taken");
+        // SIGTERM comes once the thread has ended, before the actions are
+        // put back: too late for the thread, and so for the action put back.
+        *IN_DROP.lock().unwrap_or_else(PoisonError::into_inner) = Some(raise_sigterm);
+        drop(stop);
+        assert_eq!(GOT.load(Ordering::SeqCst), 0, "the thread had ended");
+        assert_eq!(
+            OWN.load(Ordering::SeqCst),
+            libc::SIGTERM,
+            "the signal was lost"
+        );
     }
 }
