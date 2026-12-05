@@ -44,6 +44,19 @@ impl Records {
         self.bytes.len()
     }
 
+    /// The room the payloads' buffer holds, in bytes: what it takes before
+    /// it must grow.
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// Gives back the room of the payloads' buffer above `bytes`, keeping at
+    /// least what the records hold. A buffer with no more room than that is
+    /// left as it is.
+    pub fn shrink_to(&mut self, bytes: usize) {
+        self.bytes.shrink_to(bytes);
+    }
+
     /// The size of the batch once every record carries a four-byte length in
     /// front of it, which is how a log stores it. Logs state their limit in
     /// this measure; see [`Log::max_batch`].
@@ -339,5 +352,27 @@ mod tests {
         r.pop();
         assert!(r.is_empty());
         assert_eq!(r.byte_len(), 0);
+    }
+
+    #[test]
+    fn records_give_back_room_above_a_bound_and_keep_their_bytes() {
+        let mut r = Records::new();
+        r.push(&[7; 100]);
+        r.push(&[8; 4_000]);
+        assert!(r.capacity() >= 4_100, "{}", r.capacity());
+        r.pop();
+        r.shrink_to(1_000);
+        assert!((100..=1_000).contains(&r.capacity()), "{}", r.capacity());
+        assert_eq!(r.get(0), &[7; 100][..]);
+
+        // Less room than the bound is left as it is.
+        let room = r.capacity();
+        r.shrink_to(room + 1);
+        assert_eq!(r.capacity(), room);
+
+        // No bound takes the room the records hold.
+        r.shrink_to(0);
+        assert!(r.capacity() >= 100, "{}", r.capacity());
+        assert_eq!(r.iter().collect::<Vec<_>>(), vec![&[7; 100][..]]);
     }
 }
