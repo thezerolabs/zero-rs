@@ -1783,12 +1783,13 @@ impl SegmentStore {
     /// as an append writes them, and no whole record is written over: the
     /// mark at the head of its write in the unit before the frame, in one
     /// write with it, then the mark that covers it in the unit after it.
-    /// A repair of the open end of the log closes it: the whole
-    /// frames after it that chain on are kept, wherever they lie in its
-    /// file or the files after it, the files after the last of them go,
-    /// and its file is cleared after it as a start clears it. Where the
-    /// marks after the end name a later position than the batch's last,
-    /// they are written again first.
+    /// A repair of the open end of the log closes it: nothing after it is
+    /// kept, the files after its file go, and its file is cleared after
+    /// it as a start clears it. Whoever follows what the store holds is
+    /// told that the batches after it are removed, as a cut tells it.
+    /// Where the marks after the end name a later position than the
+    /// batch's last, they are written again first, so that a crash before
+    /// the frame leaves the log as the store knows it.
     ///
     /// `None` where the frame does not fit and what the store holds shows
     /// that the batch found there is another one: its header is known and
@@ -1943,8 +1944,10 @@ impl SegmentStore {
             // it: the start reported none of it, so the replica appends next
             // at the batch's last position plus one. A whole frame after an
             // open end kept the superblock back, so the replica counts on
-            // none of these batches. The files after the end's go, highest
-            // first, each emptied first.
+            // none of these batches. Removing a batch the store made
+            // durable is said, as a cut says it. The files after the end's
+            // go, highest first, each emptied first.
+            self.held.push(Held::Above { after: last });
             for &file in self.beyond.iter().rev() {
                 ios.push(Io::SetLen {
                     seq: file,
