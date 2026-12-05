@@ -6,7 +6,7 @@
 //!          [--entries 1000000 | --gib G] [--keys K] [--from P]
 //!          [--log memory|disk] [--dir PATH] [--sync full|os]
 //!          [--direct-io on|off] [--uring on|off]
-//!          [--lookups 100000] [--scan 1000000]
+//!          [--lookups 100000] [--busy-lookups 0] [--scan 1000000]
 //! ```
 //!
 //! Each record of the log is 300 bytes as the log frames it: a key of 32
@@ -28,13 +28,22 @@
 //! - `--from`: the position the view starts at, empty; the records after it
 //!   are fed.
 //! - `--log memory`: each record is made as the follower reads it, so the
-//!   figures are the follower's and the store's alone. `--log disk`: the
+//!   figures are the follower's and the store's, and the making of each
+//!   record, which the log alone shows the cost of. `--log disk`: the
 //!   log under `--dir`/log, written in batches of 1,024 records, as many as
 //!   the follower reads at a step; or the one there, if it was written for
 //!   the same keys, extended where it is shorter. Reading it is then part
 //!   of the figures: they are the rate at which a view is fed from a log.
 //! - `--sync`, `--direct-io` and `--uring`: how the files under `--dir` are
 //!   written.
+//! - `--busy-lookups`: lookups a second made while the view is fed, on a
+//!   thread of their own; none by default.
+//!
+//! A run that would write more than half the bytes free under `--dir` is
+//! refused before it writes. A run removes its view once it is measured. A
+//! run cut short, by a panic or by SIGINT or SIGTERM, also removes what else
+//! it wrote from nothing, its log too, and ends with 128 and the signal's
+//! number when a signal cut it short. A log it found, or extended, is kept.
 //!
 //! What it measures, in this order:
 //!
@@ -48,16 +57,22 @@
 //! - lookups of keys the view holds and of keys it lacks, spread among them,
 //!   each timed on its own, so each time includes about one read of the
 //!   clock, which is given;
+//! - with `--busy-lookups`, lookups of keys the view holds made while it is
+//!   fed, each timed from when it was due, so that a lookup which meets a
+//!   commit counts its wait, and so do those due while it waited;
 //! - a scan of the view from its first key, of `--scan` entries;
-//! - the time to open the view again from its files (the map view only);
+//! - the time to open the view again from its files (the map view only),
+//!   warm: the files were just written and are in the page cache;
 //! - the rate at which the same log gives the same records, parsed, with
-//!   no view: what take-in cannot pass.
+//!   no view: what take-in cannot pass. It is warm too: it reads again what
+//!   take-in has just read.
 //!
 //! The run ends with one line, `view name=value ...`, for scripts.
 
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -68,6 +83,7 @@ use zr_core::{
     QueryCtx, Records, StoreError, Timestamp, ViewBatch, ViewReader, ViewStore,
 };
 use zr_engine::{Follower, SharedView, ViewFollower, view_get, view_scan};
+use zr_io::system::{free_bytes, on_stop};
 use zr_io::{Dir, StdDir, StdOptions, SyncMode};
 use zr_runtime::{DirStorage, Storage};
 use zr_store::{FileViewStore, MemViewStore, ViewConfig};
@@ -88,6 +104,7 @@ const KNOWN: &[&str] = &[
     "direct-io",
     "uring",
     "lookups",
+    "busy-lookups",
     "scan",
 ];
 
@@ -102,6 +119,18 @@ const ENTRY: u64 = 8 + KEY as u64 + VALUE as u64;
 /// The records of a batch of the log on disk: as many as the follower reads
 /// at a step, so that each step reads whole batches.
 const LOG_BATCH: u64 = 1024;
+/// The bytes a record takes in the log on disk beyond its own, at most.
+const LOG_RECORD_EXTRA: u64 = 4;
+/// The bytes the log on disk may hold beyond its records: segments made
+/// ahead of the end.
+const LOG_SLACK: u64 = 128 << 20;
+/// The bytes an entry put takes in the map view's files, at most.
+const JOURNAL_ENTRY: u64 = ENTRY + 16;
+/// The bytes the map view's files may hold beyond its entries.
+const VIEW_SLACK: u64 = 2 << 20;
+/// Cuts a run short after take-in, for tests: `panic` panics, `wait` waits
+/// to be stopped by a signal.
+const FAIL: &str = "ZR_BENCH_VIEW_FAIL";
 /// Marks a key the view lacks. A key at random takes its first bytes from
 /// its index with this bit set, which no index of a key it holds has.
 const ABSENT: u64 = 1 << 63;
@@ -125,8 +154,77 @@ pub fn run(args: &Args) {
         &args.words[1..]
     );
     let options = ViewOptions::from_args(args);
+    // A run stopped by SIGINT or SIGTERM removes what it wrote first.
+    let stop = on_stop(stopped).unwrap_or_else(|e| panic!("the stop signals: {e}"));
     let figures = measure(&options);
+    drop(stop);
     print(&options, &figures);
+}
+
+/// What a run removes: its view (`at_end`), once it is measured or when it
+/// is cut short; and what else it wrote from nothing (`if_cut_short`: its
+/// log, the log's mark and the folder it made) only when it is cut short. A
+/// log it found or extended was there before it, and is kept.
+struct Leave {
+    at_end: Vec<PathBuf>,
+    if_cut_short: Vec<PathBuf>,
+}
+
+static LEAVE: Mutex<Leave> = Mutex::new(Leave {
+    at_end: Vec::new(),
+    if_cut_short: Vec::new(),
+});
+
+fn leave() -> std::sync::MutexGuard<'static, Leave> {
+    LEAVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Removes what the run is to remove, all of it when it is `cut_short`, and
+/// returns the list, emptied and still locked.
+fn remove_left(cut_short: bool) -> std::sync::MutexGuard<'static, Leave> {
+    let mut leave = leave();
+    let mut paths = std::mem::take(&mut leave.at_end);
+    let more = std::mem::take(&mut leave.if_cut_short);
+    if cut_short {
+        paths.extend(more);
+    }
+    // The latest first: what a folder holds before the folder.
+    for path in paths.iter().rev() {
+        let removed = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+            Ok(_) => fs::remove_file(path),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = removed
+            && e.kind() != ErrorKind::NotFound
+        {
+            eprintln!("{}: not removed: {e}", path.display());
+        }
+    }
+    leave
+}
+
+/// Removes what a run cut short leaves, on a panic, and what it leaves at
+/// its end otherwise.
+struct Cleanup;
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        drop(remove_left(std::thread::panicking()));
+    }
+}
+
+/// Called on the thread of [`on_stop`] when the run is sent SIGINT or
+/// SIGTERM: removes what the run wrote and ends it as a shell says a
+/// process the signal ended.
+fn stopped(signal: i32) {
+    // The list stays locked until the process ends, so that the run's own
+    // thread, which may fail as what it writes is removed, cannot end the
+    // process first with a code of its own.
+    let _held = remove_left(true);
+    eprintln!("stopped by signal {signal}; what the run wrote is removed");
+    let _ = std::io::stdout().flush();
+    std::process::exit(128 + signal);
 }
 
 /// Which view store is fed.
@@ -274,6 +372,8 @@ struct ViewOptions {
     dir: Option<PathBuf>,
     io: StdOptions,
     lookups: u64,
+    /// Lookups a second made while the view is fed; 0 for none.
+    busy_lookups: u64,
     scan: u64,
 }
 
@@ -346,6 +446,7 @@ impl ViewOptions {
             dir,
             io,
             lookups: args.num("lookups", 100_000u64),
+            busy_lookups: args.num("busy-lookups", 0u64),
             scan: args.num("scan", 1_000_000u64),
         }
     }
@@ -353,6 +454,12 @@ impl ViewOptions {
     /// Whether anything of the run is written to disk.
     fn on_disk(&self) -> bool {
         self.disk_log || self.store.keeps_files()
+    }
+
+    /// The entries of the view at its end.
+    fn view_entries(&self) -> u64 {
+        let fed = self.records - self.from;
+        self.shape.keys.map_or(fed, |keys| keys.min(fed))
     }
 
     /// The folder under `--dir` named `name`.
@@ -595,6 +702,7 @@ fn disk_log(options: &ViewOptions) -> DiskLog {
                 "{}: holds a log this load did not write",
                 path.display()
             );
+            leave().if_cut_short.extend([path.clone(), mark.clone()]);
             fs::create_dir_all(&path)
                 .and_then(|()| fs::write(&mark, format!("{asked}\n")))
                 .unwrap_or_else(|e| panic!("{}: {e}", mark.display()));
@@ -675,6 +783,61 @@ fn log_reader(disk: Option<&DiskLog>, shape: Shape, last: u64) -> Box<dyn LogRea
     }
 }
 
+/// The bytes free under `--dir`, and the most the run may write there.
+#[derive(Clone, Copy)]
+struct Room {
+    free: u64,
+    writes: u64,
+}
+
+/// Refuses a run that would write more than half the bytes free under
+/// `--dir`, before it writes, and returns the room there was.
+fn check_room(options: &ViewOptions) -> Option<Room> {
+    if !options.on_disk() {
+        return None;
+    }
+    let mut writes = 0u64;
+    if options.disk_log {
+        let records = options
+            .records
+            .saturating_mul(options.shape.record_bytes() + LOG_RECORD_EXTRA)
+            .saturating_add(LOG_SLACK);
+        writes = writes.saturating_add(records.saturating_sub(bytes_under(&options.under("log"))));
+    }
+    if options.store.keeps_files() {
+        // A journal is compacted once it holds twice the live entries, and
+        // its compaction writes them once more.
+        let fed = options.records - options.from;
+        let puts = fed.min(options.view_entries().saturating_mul(3));
+        writes = writes.saturating_add(
+            puts.saturating_mul(JOURNAL_ENTRY)
+                .saturating_add(VIEW_SLACK),
+        );
+    }
+    let dir = options.dir.as_ref().expect("--dir was checked for");
+    // The folder may not be there yet: the nearest one above it that is.
+    let mut at = dir.clone();
+    let free = loop {
+        match free_bytes(&at) {
+            Ok(free) => break free,
+            Err(e) if e.kind() == ErrorKind::NotFound && at != Path::new(".") => {
+                at = match at.parent() {
+                    Some(up) if !up.as_os_str().is_empty() => up.to_path_buf(),
+                    _ => PathBuf::from("."),
+                };
+            }
+            Err(e) => panic!("{}: the free disk could not be read: {e}", at.display()),
+        }
+    };
+    assert!(
+        writes <= free / 2,
+        "{}: not enough free disk: the run would write up to {writes} bytes there, more than \
+         half of the {free} free; ask for fewer with --entries or --gib",
+        dir.display()
+    );
+    Some(Room { free, writes })
+}
+
 /// Appends `records` and waits until they are durable.
 fn append(log: &mut dyn Log, records: &Records) -> Result<(), LogError> {
     log.begin_append(records)?;
@@ -738,6 +901,10 @@ struct Figures {
     entries: u64,
     open: Option<Duration>,
     source: Duration,
+    /// The lookups made while the view was fed, each timed from when it was
+    /// due, when they were asked for.
+    busy: Option<Histogram>,
+    room: Option<Room>,
 }
 
 /// Feeds the view and measures it.
@@ -747,7 +914,11 @@ fn measure(options: &ViewOptions) -> Figures {
     let from = options.from;
     let fed = records - from;
 
-    // Refuse a view folder that holds a view before anything is written.
+    // What the run wrote is removed as it ends, however it ends.
+    let _cleanup = Cleanup;
+
+    // Refuse a view folder that holds a view, and a run the disk has no room
+    // for, before anything is written.
     let view_path = options.store.keeps_files().then(|| options.under("view"));
     if let Some(path) = &view_path {
         assert!(
@@ -755,6 +926,15 @@ fn measure(options: &ViewOptions) -> Figures {
             "{}: holds a view already; remove it, or name another --dir",
             path.display()
         );
+    }
+    let room = check_room(options);
+    if let Some(dir) = options.dir.as_ref().filter(|_| options.on_disk())
+        && !dir.exists()
+    {
+        leave().if_cut_short.push(dir.clone());
+    }
+    if let Some(path) = &view_path {
+        leave().at_end.push(path.clone());
     }
 
     // The log.
@@ -785,6 +965,21 @@ fn measure(options: &ViewOptions) -> Figures {
         log_reader(disk.as_ref(), shape, records),
     );
 
+    // Lookups while the view is fed, on a thread of their own, when asked
+    // for.
+    let settled = Arc::new(AtomicU64::new(from));
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy = (options.busy_lookups > 0).then(|| {
+        let view = view.clone();
+        let settled = settled.clone();
+        let stop = stop.clone();
+        let rate = options.busy_lookups;
+        std::thread::Builder::new()
+            .name("zr-busy-lookups".to_string())
+            .spawn(move || busy_lookups(&view, shape, from, rate, &settled, &stop))
+            .unwrap_or_else(|e| panic!("the thread of lookups while fed: {e}"))
+    });
+
     // Take-in.
     let tenth = from + (fed * 9).div_ceil(10);
     let mut steps = Histogram::new();
@@ -802,6 +997,7 @@ fn measure(options: &ViewOptions) -> Figures {
         }
         end = Instant::now();
         steps.record(nanos(end - began));
+        settled.store(follower.settled().0, Ordering::Release);
         if last_tenth.is_none() && follower.settled().0 >= tenth {
             last_tenth = Some((began, at));
         }
@@ -812,6 +1008,22 @@ fn measure(options: &ViewOptions) -> Figures {
         "the follower stopped short of the end of the log"
     );
     let take_in = end - start;
+    stop.store(true, Ordering::Release);
+    let busy = busy.map(|thread| {
+        thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    });
+    match std::env::var(FAIL).as_deref() {
+        Ok("panic") => panic!("cut short after take-in, as {FAIL} asks"),
+        Ok("wait") => {
+            eprintln!("the run waits, as {FAIL} asks");
+            std::thread::sleep(Duration::from_secs(600));
+            panic!("no signal came in 600 s, as {FAIL} asks");
+        }
+        Ok(other) => panic!("{FAIL}={other}: panic or wait"),
+        Err(_) => {}
+    }
     let (tenth_start, tenth_at) = last_tenth.unwrap_or((start, from));
     let last_tenth = (records - tenth_at, end - tenth_start);
     let after = resident();
@@ -948,7 +1160,50 @@ fn measure(options: &ViewOptions) -> Figures {
         entries,
         open,
         source: source_time,
+        busy,
+        room,
     }
+}
+
+/// Looks up keys the view holds, `rate` a second, while it is fed, until
+/// `stop`. Each lookup is timed from when it was due, so a lookup that meets
+/// a commit counts its wait, and so do those due while it waited. The
+/// thread waits for a lookup's time by spinning, on a processor of its own.
+fn busy_lookups(
+    view: &SharedView,
+    shape: Shape,
+    from: u64,
+    rate: u64,
+    settled: &AtomicU64,
+    stop: &AtomicBool,
+) -> Histogram {
+    let every = Duration::from_secs_f64(1.0 / rate as f64);
+    let mut draw = Draw(0xb05e);
+    let mut times = Histogram::new();
+    // The first lookup is due once the first commit is in.
+    while settled.load(Ordering::Acquire) <= from {
+        if stop.load(Ordering::Acquire) {
+            return times;
+        }
+        std::thread::yield_now();
+    }
+    let mut due = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        while Instant::now() < due {
+            std::hint::spin_loop();
+        }
+        let held = settled.load(Ordering::Acquire);
+        let key = shape.key(shape.index(from + 1 + draw.below(held - from)), false);
+        let found = view_get(view, &key);
+        times.record(nanos(due.elapsed()));
+        let found = found.unwrap_or_else(|e| panic!("a lookup while the view was fed failed: {e}"));
+        assert!(
+            found.is_some(),
+            "a key the view holds was not found while it was fed"
+        );
+        due += every;
+    }
+    times
 }
 
 fn micros(nanos: u64) -> f64 {
@@ -958,6 +1213,11 @@ fn micros(nanos: u64) -> f64 {
 /// The time the store took over all its commits, in seconds.
 fn commit_total(commits: &Histogram) -> f64 {
     commits.mean() * commits.count() as f64 / 1e9
+}
+
+/// A figure of the lookups made while the view was fed, or `none`.
+fn busy_field(f: &Figures, figure: impl Fn(&Histogram) -> String) -> String {
+    f.busy.as_ref().map_or("none".to_string(), figure)
 }
 
 /// Prints the figures for a reader, then on one line for scripts.
@@ -989,6 +1249,14 @@ fn print(options: &ViewOptions, f: &Figures) {
             _ => "none".to_string(),
         }
     );
+    if let (Some(room), Some(dir)) = (f.room, &options.dir) {
+        println!(
+            "disk: the run writes up to {} B under {}, where {} B were free",
+            room.writes,
+            dir.display(),
+            room.free
+        );
+    }
     if options.disk_log {
         println!(
             "log: wrote {} records in {:.2} s; {} B on disk",
@@ -1029,6 +1297,17 @@ fn print(options: &ViewOptions, f: &Figures) {
         f.misses.quantile(0.99),
         f.clock_ns
     );
+    match &f.busy {
+        Some(busy) => println!(
+            "lookups while the view was fed: {}, {} a second, each timed from when it was due: p50 {} ns, p99 {} ns, max {} ns",
+            busy.count(),
+            options.busy_lookups,
+            busy.quantile(0.5),
+            busy.quantile(0.99),
+            busy.max()
+        ),
+        None => println!("lookups while the view was fed: none asked for"),
+    }
     println!(
         "scan: {} entries in {:.3} s, {:.0} a second",
         f.scanned,
@@ -1036,7 +1315,7 @@ fn print(options: &ViewOptions, f: &Figures) {
         rate(f.scanned, f.scan_time)
     );
     println!(
-        "the view holds {} entries of {ENTRY} B; resident memory {} an entry; open {}",
+        "the view holds {} entries of {ENTRY} B; resident memory {} an entry; open, warm, {}",
         f.entries,
         f.resident
             .map_or("not known here".to_string(), |b| format!("{b:.0} B")),
@@ -1047,7 +1326,7 @@ fn print(options: &ViewOptions, f: &Figures) {
             ))
     );
     println!(
-        "the log alone: {fed} records in {:.3} s, {:.0} a second",
+        "the log alone, read again, warm: {fed} records in {:.3} s, {:.0} a second",
         f.source.as_secs_f64(),
         rate(fed, f.source)
     );
@@ -1102,12 +1381,28 @@ fn print(options: &ViewOptions, f: &Figures) {
         ("get_p99_ns", f.hits.quantile(0.99).to_string()),
         ("miss_p50_ns", f.misses.quantile(0.5).to_string()),
         ("miss_p99_ns", f.misses.quantile(0.99).to_string()),
+        (
+            "busy_lookups",
+            busy_field(f, |busy| busy.count().to_string()),
+        ),
+        (
+            "busy_get_p50_ns",
+            busy_field(f, |busy| busy.quantile(0.5).to_string()),
+        ),
+        (
+            "busy_get_p99_ns",
+            busy_field(f, |busy| busy.quantile(0.99).to_string()),
+        ),
+        (
+            "busy_get_max_ns",
+            busy_field(f, |busy| busy.max().to_string()),
+        ),
         ("clock_ns", format!("{:.0}", f.clock_ns)),
         ("scanned", f.scanned.to_string()),
         ("scan_s", format!("{:.6}", f.scan_time.as_secs_f64())),
         ("scan_per_s", format!("{:.0}", rate(f.scanned, f.scan_time))),
         (
-            "open_s",
+            "open_warm_s",
             f.open
                 .map_or("none".to_string(), |t| format!("{:.6}", t.as_secs_f64())),
         ),
@@ -1115,7 +1410,7 @@ fn print(options: &ViewOptions, f: &Figures) {
             "rss_bytes_per_entry",
             f.resident.map_or("none".to_string(), |b| format!("{b:.0}")),
         ),
-        ("source_per_s", format!("{:.0}", rate(fed, f.source))),
+        ("source_warm_per_s", format!("{:.0}", rate(fed, f.source))),
     ];
     let line: Vec<String> = fields
         .into_iter()
@@ -1197,6 +1492,7 @@ mod tests {
                 ..StdOptions::default()
             },
             lookups: 0,
+            busy_lookups: 0,
             scan: 0,
         };
         let mut disk = disk_log(&options);
