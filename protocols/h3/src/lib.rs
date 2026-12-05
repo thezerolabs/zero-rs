@@ -90,10 +90,12 @@
 //!   tunnel the handler has not accepted and output the connection has not
 //!   taken, is charged to the server's budget that
 //!   [`Dispatch`](zr_gateway::Dispatch) gives. When there is no room, a
-//!   request that is still arriving is answered 503, and any other exchange
-//!   has its stream reset with `H3_REQUEST_CANCELLED`. A request that
-//!   arrives whole and a response the connection takes at once are never
-//!   charged.
+//!   request that is still arriving is answered, and any other exchange has
+//!   its stream reset with `H3_REQUEST_CANCELLED`. The answer is 413 where
+//!   the request's content is larger than all the budget allows (a
+//!   connection's share, as a server gives it), and 503 otherwise; neither
+//!   says when to try again. A request that arrives whole and a response
+//!   the connection takes at once are never charged.
 //! * No more than [`H3Config::max_request_streams`] request streams are
 //!   open at once, and no more than [`H3Config::max_partial_requests`] of
 //!   them may hold a request that is still arriving. A stream beyond either

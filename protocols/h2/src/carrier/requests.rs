@@ -6,7 +6,10 @@ use bytes::{Bytes, BytesMut};
 use zr_gateway::Dispatch;
 use zr_http::{HttpHandler, HttpResponse};
 
-use super::{Action, H2Carrier, Incoming, PendingHead, Recv, SHORT_OF_MEMORY, Sending, Stream};
+use super::{
+    Action, H2Carrier, Incoming, PendingHead, Recv, SHORT_OF_MEMORY, Sending, Stream,
+    TOO_LARGE_FOR_SHARE,
+};
 use crate::frame::{self, error};
 use crate::request::{self, Head, Kind};
 
@@ -263,10 +266,19 @@ impl<H: HttpHandler> H2Carrier<H> {
                 incoming.body.extend_from_slice(data);
                 if !end_stream {
                     // The part that has arrived is held until the rest
-                    // does, and it has to fit in the server's budget.
+                    // does, and it has to fit in the server's budget. A
+                    // body larger than all that budget allows, by its
+                    // declared length or by what has arrived, is refused as
+                    // too large: no wait would make room for it.
                     let holds = stream.holds();
-                    if !stream.charge.hold(gateway.budget(), holds) {
-                        self.reject(id, 503, SHORT_OF_MEMORY, gateway);
+                    let budget = gateway.budget();
+                    if !stream.charge.hold(budget, holds) {
+                        let whole = expected.unwrap_or(0).max(received);
+                        if budget.limit().is_some_and(|limit| whole > limit as u64) {
+                            self.reject(id, 413, TOO_LARGE_FOR_SHARE, gateway);
+                        } else {
+                            self.reject(id, 503, SHORT_OF_MEMORY, gateway);
+                        }
                         return;
                     }
                     self.credit_stream(id, length);

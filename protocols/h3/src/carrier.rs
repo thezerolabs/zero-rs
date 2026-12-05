@@ -924,17 +924,28 @@ impl<H: HttpHandler> H3Carrier<H> {
     /// Charges the server's budget for what a request stream holds until
     /// more arrives: the content of a request that is still arriving, and
     /// what was read for a tunnel the handler has not accepted. A request
-    /// that does not fit is answered 503, and a tunnel is given up.
+    /// that does not fit is answered, and a tunnel is given up. The answer
+    /// is 413 where the content, by its declared length or by what has
+    /// arrived, is larger than the budget's limit, which no wait would make
+    /// room for, and otherwise 503.
     fn charge_input(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, id: u64) {
         let Some(x) = self.requests.get_mut(&id) else {
             return;
         };
         let holds = x.holds();
-        if x.charge.hold(gateway.budget(), holds) {
+        let budget = gateway.budget();
+        if x.charge.hold(budget, holds) {
             return;
         }
         if x.is_partial() {
-            self.refuse(conn, gateway, id, 503);
+            let declared = x.head.as_ref().and_then(|head| head.content_length);
+            let whole = declared.unwrap_or(0).max(x.body.len() as u64);
+            let status = if budget.limit().is_some_and(|limit| whole > limit as u64) {
+                413
+            } else {
+                503
+            };
+            self.refuse(conn, gateway, id, status);
         } else {
             let more = holds.saturating_sub(x.charge.bytes());
             self.abandon_for_budget(conn, gateway, id, more);

@@ -50,9 +50,12 @@
 //! * What a connection holds when the carrier returns, the part of a request
 //!   body that has arrived and output the client has not taken, is charged
 //!   to the server's budget that [`Dispatch`](zr_gateway::Dispatch) gives.
-//!   When there is no room, a request whose body is arriving is answered
-//!   503, and otherwise the connection is given up. A request that arrives
-//!   whole and a response that is written at once are never charged.
+//!   When there is no room, a request whose body is arriving is answered,
+//!   and otherwise the connection is given up. The answer is 413, with
+//!   nothing that says to try again, where the body is larger than all the
+//!   budget allows (a connection's share, as a server gives it), and 503
+//!   otherwise. A request that arrives whole and a response that is written
+//!   at once are never charged.
 //!
 //! # Choices worth knowing
 //!
