@@ -18,7 +18,9 @@ use zr_http::{EventStream, HttpBinding, HttpOut, HttpRequest, HttpResponse, Lagg
 /// A binding whose event stream subscribes to each key in its path, in
 /// order: `/feeds/a,b@1:3` subscribes to `a` from now and to `b` after
 /// position 1:3. `?resume` has it resume rather than tell when a
-/// subscription falls behind, and `?once` end after the first event.
+/// subscription falls behind, `?once` end after the first event, and
+/// `?floors=0:5,1:50` rewind a subscription from now to the floor of its
+/// partition.
 struct Feeds;
 
 impl HttpBinding for Feeds {
@@ -46,6 +48,17 @@ impl HttpBinding for Feeds {
         }
         if request.query_param("once").is_some() {
             stream = stream.once();
+        }
+        if let Some(floors) = request.query_param("floors") {
+            let floors = std::str::from_utf8(&floors).unwrap().to_string();
+            let floors = floors
+                .split(',')
+                .map(|floor| {
+                    let (partition, lsn) = floor.split_once(':').expect("p:l");
+                    at(partition.parse().unwrap(), lsn.parse().unwrap())
+                })
+                .collect();
+            stream = stream.with_floors(floors);
         }
         Step::Events { messages, stream }
     }
@@ -525,5 +538,80 @@ fn a_stream_whose_subscription_cannot_be_made_again_ends_for_the_client_to_resum
     );
     assert_eq!(out[1], HttpOut::End { stream: 1 });
     assert_eq!(f.gateway.take(), vec![Message::unsubscribe(2, "b")]);
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_subscription_rewound_to_a_floor_the_log_no_longer_holds_goes_on_from_now_once() {
+    let mut f = feeds();
+    assert!(
+        f.request(1, get("/feeds/a,b?resume&floors=0:5,1:50"))
+            .is_empty()
+    );
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::subscribe(1, "a"), Message::subscribe(2, "b")]
+    );
+
+    // `a` starts after its floor: it is ended, to be subscribed again after
+    // the floor, and counts as answered; what the old subscription still
+    // pushes is dropped.
+    assert!(
+        f.reply(
+            1,
+            Reply::Subscribed {
+                position: at(0, 20)
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(1, "a")]);
+    assert!(f.reply(1, push("a", at(0, 21), b"late")).is_empty());
+
+    // `b` starts before its floor: nothing to rewind, and the response
+    // begins.
+    let response = head(
+        f.reply(
+            2,
+            Reply::Subscribed {
+                position: at(1, 40),
+            },
+        ),
+        1,
+    );
+    assert!(response.body.is_empty());
+    assert!(f.gateway.take().is_empty());
+
+    // Once the old subscription has ended, `a` is subscribed after the
+    // floor, as one that resumes.
+    assert!(f.reply(1, Reply::Unsubscribed).is_empty());
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::subscribe(3, "a").with_after(at(0, 5))]
+    );
+
+    // The log no longer holds what follows the floor: `a` goes on from
+    // now, and is not rewound again.
+    assert!(f.reply(3, lagged("a", at(0, 9))).is_empty());
+    assert_eq!(f.gateway.take(), vec![Message::subscribe(4, "a")]);
+    assert!(
+        f.reply(
+            4,
+            Reply::Subscribed {
+                position: at(0, 30)
+            }
+        )
+        .is_empty()
+    );
+    assert!(f.gateway.take().is_empty(), "rewound once");
+    assert_eq!(
+        events(f.reply(4, push("a", at(0, 31), b"x")), 1),
+        ("id: 0:31,1:40\nevent: push\ndata: x\n\n".to_string(), false)
+    );
+    f.closed(1);
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(4, "a"), Message::unsubscribe(2, "b")]
+    );
     assert!(f.is_idle());
 }
