@@ -1439,3 +1439,179 @@ fn a_snapshot_whose_base_lies_inside_one_batch_without_a_header_cuts_the_log_aft
         assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
     }
 }
+
+/// A group of three with a batch of one record committed at each of the
+/// positions 1 to 8. The primary `p` and `c`, the primary of the next view,
+/// saved a snapshot at 6 and released their logs up to there; `c` stopped
+/// before 7 and 8, which `b` acknowledged. Then every replica stops. On
+/// `b`'s disk the batch at 5 is damaged and the batches at 6 and 7 lost
+/// their headers, beside a superblock whose commit point is 3: the chain
+/// hash at 6 is not known. With `other`, the batches at 7 and 8 on its disk
+/// are of another history, which goes on from 6. Returns the group, `p`,
+/// `b` and `c`, the positions and chain hashes committed, and the chain
+/// hash at 8 on `b`'s disk.
+fn acknowledged_after_a_lost_header(
+    seed: u64,
+    runs: bool,
+    other: bool,
+) -> (Group, [usize; 3], Vec<(Lsn, u64)>, u64) {
+    let mut g = Group::tuned(3, seed, small_every);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let (c, b) = ((p + 1) % 3, (p + 2) % 3);
+    let mut committed = g.commit_batches(6);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    release_on(&mut g, &[p, c], 6);
+    g.crash(c);
+    committed.extend(g.commit_batches(2));
+    assert_eq!((committed[0].0, committed[7].0), (Lsn(1), Lsn(8)));
+    g.run(20);
+    g.crash(p);
+    g.crash(b);
+    let store = &mut g.nodes[b].store;
+    let mut head_hash = committed[7].1;
+    if other {
+        let mut records = Records::new();
+        records.push(b"of another history");
+        let mut frame = Vec::new();
+        let hash = encode_batch(&mut frame, Lsn(7), 1, committed[5].1, &records);
+        store.batches.insert(7, Bytes::from(frame));
+        let mut records = Records::new();
+        records.push(b"after it");
+        let mut frame = Vec::new();
+        head_hash = encode_batch(&mut frame, Lsn(8), 1, hash, &records);
+        store.batches.insert(8, Bytes::from(frame));
+    }
+    store.damage_body(5);
+    store.damage_header(6);
+    store.damage_header(7);
+    store.runs_as_one = runs;
+    let sb = store.superblock.expect("a superblock");
+    store.superblock = Some(SuperblockState {
+        commit_lsn: Lsn(3),
+        commit_chain_hash: committed[2].1,
+        ..sb
+    });
+    (g, [p, b, c], committed, head_hash)
+}
+
+/// Starts the replicas again with `p` cut off, so that `b` and `c` can form
+/// a view only with each other, and steps them until `b`, in a view
+/// change, has installed `c`'s snapshot at 6, which the repair of its
+/// damaged batch at 5 asked for. Then `p` and `b` hear each other again:
+/// `p` still holds 7 and 8, and what it says in a view change still does
+/// not reach `c`.
+fn install_in_a_view_change(g: &mut Group, [p, b, c]: [usize; 3]) {
+    g.isolate(p, true);
+    g.start(p);
+    g.start(c);
+    for i in [p, c] {
+        g.call(i, |r, _, _| r.snapshot_saved(Lsn(6)));
+    }
+    g.start(b);
+    assert_eq!(g.replica(b).commit(), Lsn(3));
+    assert_eq!(g.replica(b).hash_at(Lsn(6)), None);
+    g.recording = true;
+    assert!(
+        g.run_until(20_000, |g| !g.nodes[b].installed.is_empty()),
+        "it takes the snapshot"
+    );
+    assert_eq!(g.nodes[b].installed, vec![Lsn(6)]);
+    assert_eq!(g.replica(b).role(), Role::ViewChange);
+    g.cut(p, b, false);
+}
+
+/// The head and the chain hash there of every DoViewChange replica `i`
+/// sent while recording.
+fn offered(g: &Group, i: usize) -> Vec<(u64, u64)> {
+    g.sent
+        .iter()
+        .filter(|(from, ..)| *from as usize == i)
+        .filter_map(|(_, _, m, _)| match &m.body {
+            Body::DoViewChange {
+                head, head_hash, ..
+            } => Some((*head, *head_hash)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Checks that the batches `b` acknowledged after 6 reach every
+/// DoViewChange it sends and the view it forms with `c` while `p` is cut
+/// off from `c`, that nothing of its log after 6 was cut, and that the
+/// group then settles with them.
+fn acknowledged_reach_the_next_view(seed: u64, runs: bool) {
+    let (mut g, [p, b, c], committed, _) = acknowledged_after_a_lost_header(seed, runs, false);
+    install_in_a_view_change(&mut g, [p, b, c]);
+    assert!(
+        g.run_until(30_000, |g| g.settled_among(&[b, c])),
+        "a view forms without the primary of the last"
+    );
+    let heads = offered(&g, b);
+    assert!(
+        !heads.is_empty() || g.replica(b).role() == Role::Primary,
+        "it took part"
+    );
+    assert!(
+        heads
+            .iter()
+            .all(|&(head, hash)| (head, hash) == (8, committed[7].1)),
+        "it offered {heads:?}"
+    );
+    for &(lsn, hash) in &committed[6..] {
+        assert_eq!(g.replica(c).hash_at(lsn), Some(hash));
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+    assert_eq!(cuts(&g, b), Vec::<u64>::new());
+    g.cut(p, c, false);
+    assert!(g.run_until(30_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in &committed[6..] {
+        for i in 0..3 {
+            assert_eq!(g.replica(i).hash_at(lsn), Some(hash), "replica {i}");
+        }
+    }
+}
+
+#[test]
+fn a_backup_that_acknowledged_batches_after_a_lost_header_installs_a_snapshot_in_a_view_change_and_offers_them_to_the_next_view()
+ {
+    // The batch that ends at the snapshot's base lost its header, and so
+    // did the one after it: nothing tells the chain hash at the base, and
+    // nothing shows the batches after it to differ from the committed log.
+    acknowledged_reach_the_next_view(93, false);
+}
+
+#[test]
+fn a_backup_that_acknowledged_batches_after_a_run_without_headers_installs_a_snapshot_in_a_view_change_and_offers_them_to_the_next_view()
+ {
+    // The store reports the two batches without headers as one, across the
+    // snapshot's base, and tells that a batch starts right after it.
+    acknowledged_reach_the_next_view(94, true);
+}
+
+#[test]
+fn a_backup_whose_batches_after_a_lost_header_are_of_another_history_offers_them_to_no_view_change()
+{
+    // The batch at 7 lost its header and is not the committed one, nor is
+    // the batch at 8, which goes on from it. The install keeps them, faulty;
+    // no peer holds a batch at 7 with their chain hash, so no repair makes
+    // the log whole, and it is offered to no view change.
+    let (mut g, [p, b, c], committed, other) = acknowledged_after_a_lost_header(95, false, true);
+    assert_ne!(other, committed[7].1);
+    install_in_a_view_change(&mut g, [p, b, c]);
+    g.run(5_000);
+    g.cut(p, c, false);
+    assert!(g.run_until(30_000, |g| g.settled()), "the group settles");
+    let heads = offered(&g, b);
+    assert!(
+        heads.iter().all(|&(head, hash)| head < 7 || hash != other),
+        "it offered {heads:?}"
+    );
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in &committed[6..] {
+        for i in 0..3 {
+            assert_eq!(g.replica(i).hash_at(lsn), Some(hash), "replica {i}");
+        }
+    }
+}

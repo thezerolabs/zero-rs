@@ -5,7 +5,7 @@
 
 mod support;
 
-use support::{CLUSTER, Group};
+use support::{CLUSTER, Group, Store};
 use zero_rs_cluster::{
     Body, Boot, BootError, Config, DiskOp, Found, Message, Output, Replica, Role,
 };
@@ -181,6 +181,53 @@ fn a_replica_that_recovered_takes_no_part_in_a_view_change_until_it_has_followed
         .any(|&(_, role)| role == Role::Primary);
     assert!(!led, "a view started without the batches");
     g.isolate(p, false);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    for &(lsn, hash) in &committed {
+        for i in 0..3 {
+            assert_eq!(g.replica(i).hash_at(lsn), Some(hash), "replica {i}");
+        }
+    }
+}
+
+#[test]
+fn a_replica_that_lost_its_disk_takes_no_part_in_a_view_change_and_leads_none_until_it_has_recovered()
+ {
+    let mut g = Group::new(3, 15);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let (b, c) = ((p + 1) % 3, (p + 2) % 3);
+    let mut committed = g.commit_batches(2);
+    // `b` is away while the primary and `c` commit three more batches.
+    g.crash(b);
+    committed.extend(g.commit_batches(3));
+    // `c` loses its disk, and the primary stops: only the primary's disk
+    // holds the last three batches.
+    g.crash(c);
+    g.nodes[c].store = Store::default();
+    g.crash(p);
+    g.start(b);
+    g.start(c);
+    assert_eq!(g.replica(c).role(), Role::Recovering);
+    assert_eq!(g.replica(c).head(), Lsn(0));
+    let roles = (g.nodes[b].roles.len(), g.nodes[c].roles.len());
+    g.recording = true;
+    g.run(5_000);
+    // Offered as a log, `c`'s empty one would be the second of a view with
+    // `b`, whose log lacks the last three batches, and that view would
+    // start without them. It says nothing in a view change, and leads none.
+    let spoke = g.sent.iter().any(|(from, _, m, _)| {
+        *from as usize == c && matches!(m.body, Body::StartViewChange | Body::DoViewChange { .. })
+    });
+    assert!(
+        !spoke,
+        "the replica that lost its disk took part in a view change"
+    );
+    let led = g.nodes[b].roles[roles.0..]
+        .iter()
+        .chain(&g.nodes[c].roles[roles.1..])
+        .any(|&(_, role)| role == Role::Primary);
+    assert!(!led, "a view started without the batches");
+    g.start(p);
     assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
     for &(lsn, hash) in &committed {
         for i in 0..3 {
