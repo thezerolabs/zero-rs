@@ -402,6 +402,29 @@ fn a_shutdown_leaves_behind_a_partition_whose_disk_never_answers(group: bool) {
                 && reason.contains("left running at shutdown")),
         "{health:?}"
     );
+    // The thread told is the one that waits for the disk, and no other: a
+    // replica's own thread ends at its grace, and the followers are given
+    // their time even though a partition was left behind.
+    let waits = if group {
+        "its disk thread had not ended"
+    } else {
+        "its thread had not ended"
+    };
+    let told: Vec<_> = health
+        .stopped
+        .iter()
+        .flat_map(|(partition, reason)| {
+            reason
+                .split("; ")
+                .filter(|said| said.starts_with("left running at shutdown"))
+                .map(move |said| (*partition, said))
+        })
+        .collect();
+    assert!(
+        told.len() == 1 && told[0].1.contains(waits),
+        "expected one thread left, partition 0's that waits for the disk: {told:?}"
+    );
+    assert!(health.followers.is_empty(), "{health:?}");
     // And it is still stalled: its write is still outstanding.
     assert!(
         health.stalled.iter().any(|(partition, _)| *partition == 0),
