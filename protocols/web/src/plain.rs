@@ -388,7 +388,7 @@ impl HttpBinding for PlainBinding {
             },
             Route::Subscribe => match method {
                 "GET" => subscribe(&request).map(|message| Step::Events {
-                    message,
+                    messages: vec![message],
                     stream: EventStream::new(PUSH),
                 }),
                 _ => Err(not_allowed("GET")),
@@ -998,12 +998,12 @@ mod tests {
                 ("authorization", "Bearer t"),
             ],
         );
-        let Step::Events { message, stream } = start(get) else {
+        let Step::Events { messages, stream } = start(get) else {
             panic!("expected an event stream");
         };
         assert_eq!(
-            message,
-            Message::subscribe(0, "room-9").with_credential("t")
+            messages,
+            vec![Message::subscribe(0, "room-9").with_credential("t")]
         );
         // Each push is sent as it is, as an event called `push`, for as
         // long as the client stays.
@@ -1011,9 +1011,8 @@ mod tests {
         assert!(stream.ping.is_none() && stream.filter.is_none() && !stream.once);
 
         let by_header = with(request("GET", "/sub"), &[("zr-key", "k")]);
-        assert!(
-            matches!(start(by_header), Step::Events { message, .. } if &message.key[..] == b"k")
-        );
+        assert!(matches!(start(by_header), Step::Events { messages, .. }
+                if messages.len() == 1 && &messages[0].key[..] == b"k"));
         assert_eq!(responded(request("GET", "/sub")).status, 400);
         let wrong = with(
             request("GET", "/sub?key=k"),
@@ -1027,7 +1026,10 @@ mod tests {
     #[test]
     fn a_subscription_resumes_after_the_last_event_id_or_else_after_the_parameter() {
         let events = |request: HttpRequest| match start(request) {
-            Step::Events { message, .. } => message,
+            Step::Events { messages, .. } => match <[Message; 1]>::try_from(messages) {
+                Ok([message]) => message,
+                Err(messages) => panic!("expected one subscription, got {}", messages.len()),
+            },
             other => panic!("expected an event stream, got {}", describe(&other)),
         };
         let at = |partition, lsn| Position {

@@ -107,7 +107,10 @@ pub(crate) fn open(request: &HttpRequest, topic: &Bytes, credential: Bytes) -> S
     if asked.close_after {
         stream = stream.once();
     }
-    Step::Events { message, stream }
+    Step::Events {
+        messages: vec![message],
+        stream,
+    }
 }
 
 /// Reads what a request for the event source asks for.

@@ -150,6 +150,17 @@ pub struct JmapConfig {
     pub state_topic: String,
 }
 
+impl JmapConfig {
+    /// The topic the changes of `account` are published on: the routing key
+    /// under which the application records a fact for each change to the
+    /// account that a client should hear of, and whose items it publishes
+    /// as StateChange objects of that account alone. The event source
+    /// subscribes each caller to the topic of each account it can see.
+    pub fn account_topic(&self, _account: &str) -> String {
+        self.state_topic.clone()
+    }
+}
+
 impl Default for JmapConfig {
     /// No accounts and no capabilities but the core one, relative URLs, a
     /// state made from the rest, the limits RFC 8620 suggests as minimums

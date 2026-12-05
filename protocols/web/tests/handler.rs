@@ -82,11 +82,11 @@ impl Batch {
                 state,
             },
             "events" => Step::Events {
-                message: Message::subscribe(0, "k"),
+                messages: vec![Message::subscribe(0, "k")],
                 stream: EventStream::new("push"),
             },
             "bad-events" => Step::Events {
-                message: Message::query(0, "q", "k", ""),
+                messages: vec![Message::query(0, "q", "k", "")],
                 stream: EventStream::new("push"),
             },
             other => Step::Respond(HttpResponse::text(500, format!("unknown call {other}"))),

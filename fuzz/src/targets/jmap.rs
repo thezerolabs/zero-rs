@@ -847,14 +847,14 @@ fn exchange(
                 outcome.loaded.push((blob, credential));
                 (blob_reply(input, false), state)
             }
-            Step::Events { message, .. } => {
+            Step::Events { messages, .. } => {
                 assert!(
                     outcome.asked_nothing(),
                     "an event source subscribes before anything else"
                 );
                 // The stream has no response of its own: the handler sends
-                // its head once the subscription is in place.
-                outcome.messages.push(message);
+                // its head once the subscriptions are in place.
+                outcome.messages.extend(messages);
                 return outcome;
             }
             _ => panic!(

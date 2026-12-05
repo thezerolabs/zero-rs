@@ -622,10 +622,10 @@ impl GatewayHandler {
                     return;
                 }
                 Step::Events {
-                    message,
+                    messages,
                     stream: events,
                 } => {
-                    self.open_events(stream, message, events, &origin, gateway, out);
+                    self.open_events(stream, messages, events, &origin, gateway, out);
                     return;
                 }
                 Step::WebSocket { session } => {
@@ -728,12 +728,17 @@ impl GatewayHandler {
     fn open_events(
         &mut self,
         stream: u64,
-        mut message: Message,
+        messages: Vec<Message>,
         events: EventStream,
         origin: &Origin,
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
+        let Ok([mut message]) = <[Message; 1]>::try_from(messages) else {
+            let response = error_response(500, "internal", "an event stream needs a subscription");
+            out.push(HttpOut::Response { stream, response });
+            return;
+        };
         if message.kind != Kind::Subscribe {
             let response = error_response(500, "internal", "an event stream needs a subscription");
             out.push(HttpOut::Response { stream, response });

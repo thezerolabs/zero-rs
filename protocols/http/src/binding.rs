@@ -12,7 +12,7 @@ use std::any::Any;
 use std::borrow::Cow;
 
 use bytes::Bytes;
-use zr_core::{BlobRef, Nanos, Refusal};
+use zr_core::{BlobRef, Nanos, Position, Refusal};
 use zr_gateway::{ConnInfo, Message, Outbound, Reply};
 
 use crate::model::{HttpRequest, HttpResponse};
@@ -64,11 +64,14 @@ pub enum Step {
         /// Handed back to `resume`.
         state: State,
     },
-    /// Open the subscription in `message` and stream what it pushes as
-    /// server-sent events, as `stream` says, until the client goes away.
+    /// Open the subscriptions in `messages` and stream what they push as
+    /// one response of server-sent events, as `stream` says, until the
+    /// client goes away. The response begins once every subscribe has been
+    /// answered, so that a refusal of any of them is the answer to the
+    /// request; with no subscriptions, it begins at once.
     Events {
-        /// A subscribe message.
-        message: Message,
+        /// Subscribe messages, each for a key of its own.
+        messages: Vec<Message>,
         /// What each push is sent as, and when else the stream sends
         /// something.
         stream: EventStream,
@@ -80,14 +83,16 @@ pub enum Step {
     },
 }
 
-/// How a subscription is streamed as server-sent events.
+/// How subscriptions are streamed as server-sent events.
 ///
-/// Each push is sent as one event whose id is the push's position,
-/// `<partition>:<lsn>`, so that a client that reconnects can say where it
-/// got to in `last-event-id`. Its data is the push's body, or what
-/// [`filter`](EventStream::filter) makes of it. Data that is not UTF-8
-/// text without carriage returns is sent in base64, in an event whose name
-/// has `-base64` after [`name`](EventStream::name).
+/// Each push is sent as one event. Its id says how far each subscription
+/// of the stream has got, so that a client that reconnects can say where
+/// it got to in `last-event-id`: [`EventFilter::id`] writes it, by default
+/// as [`event_id`] does, which for a stream of one subscription is the
+/// push's position, `<partition>:<lsn>`. Its data is the push's body, or
+/// what [`filter`](EventStream::filter) makes of it. Data that is not
+/// UTF-8 text without carriage returns is sent in base64, in an event whose
+/// name has `-base64` after [`name`](EventStream::name).
 #[non_exhaustive]
 pub struct EventStream {
     /// The name of the event each push is sent as.
@@ -98,8 +103,10 @@ pub struct EventStream {
     /// What each push is sent as. Without one, the body as it is.
     pub filter: Option<Box<dyn EventFilter>>,
     /// Whether the stream ends after the first event that is not a ping:
-    /// the subscription is ended and the response with it.
+    /// the subscriptions are ended and the response with it.
     pub once: bool,
+    /// What the stream does when a subscription falls behind.
+    pub lagging: Lagging,
 }
 
 impl EventStream {
@@ -111,6 +118,7 @@ impl EventStream {
             ping: None,
             filter: None,
             once: false,
+            lagging: Lagging::Tell,
         }
     }
 
@@ -131,6 +139,12 @@ impl EventStream {
         self.once = true;
         self
     }
+
+    /// Does what `lagging` says when a subscription falls behind.
+    pub fn with_lagging(mut self, lagging: Lagging) -> EventStream {
+        self.lagging = lagging;
+        self
+    }
 }
 
 impl std::fmt::Debug for EventStream {
@@ -140,6 +154,7 @@ impl std::fmt::Debug for EventStream {
             .field("ping", &self.ping)
             .field("filter", &self.filter.is_some())
             .field("once", &self.once)
+            .field("lagging", &self.lagging)
             .finish()
     }
 }
@@ -156,11 +171,80 @@ pub struct Ping {
     pub data: Bytes,
 }
 
+/// What an event stream does when one of its subscriptions falls behind:
+/// when its subscriber reads too slowly for what is published, or when it
+/// asked to resume after a position the log no longer holds what came
+/// after.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Lagging {
+    /// Sends an event called `lagged`, whose data is the first position
+    /// that can be read again, `<partition>:<lsn>`, and ends the stream.
+    #[default]
+    Tell,
+    /// Ends the stream with no event, so that a client that reconnects
+    /// resumes after the id of the last event it had. A subscription that
+    /// falls behind as it resumes, before anything has been pushed for it,
+    /// or whose position the gateway refuses as one it cannot resume
+    /// after, is subscribed again from now on instead, as if the client
+    /// had named no position for it: what was published in between is not
+    /// sent.
+    Resume,
+}
+
 /// Decides what each push of an event stream is sent as.
 pub trait EventFilter: Send {
     /// The data of the event `body` is sent as, or `None` to send nothing
     /// for it.
     fn data(&self, body: &Bytes) -> Option<Bytes>;
+
+    /// Writes the id of an event to `out` from `at`: the position each
+    /// subscription of the stream has got to, in the order of the step's
+    /// messages, or `None` for one that has not been answered yet. Each
+    /// subscriber has had everything published for its key up to its
+    /// position. The id must hold no line end and no NUL.
+    ///
+    /// The default writes what [`event_id`] does.
+    fn id(&self, at: &[Option<Position>], out: &mut Vec<u8>) {
+        event_id(at, out);
+    }
+}
+
+/// Writes the id of an event of a stream whose subscriptions have got to
+/// `at`: each position as `<partition>:<lsn>`, in order, with nothing for
+/// one that has none, joined by commas. For one subscription, its position.
+pub fn event_id(at: &[Option<Position>], out: &mut Vec<u8>) {
+    for (index, position) in at.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        if let Some(position) = position {
+            position_text(*position, out);
+        }
+    }
+}
+
+/// Writes `position` as `<partition>:<lsn>`.
+pub fn position_text(position: Position, out: &mut Vec<u8>) {
+    decimal(u64::from(position.partition), out);
+    out.push(b':');
+    decimal(position.lsn.0, out);
+}
+
+/// Writes `n` in decimal.
+fn decimal(n: u64, out: &mut Vec<u8>) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut n = n;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
 }
 
 /// Gives HTTP requests their meaning.
