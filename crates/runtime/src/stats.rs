@@ -19,7 +19,7 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use zr_base::CachePadded;
 use zr_core::Lsn;
@@ -70,6 +70,11 @@ pub struct PartitionStats {
     /// [`stall_after`](crate::RuntimeConfig::stall_after). Each is counted
     /// once, however long it lasts. See [`Health::stalled`](crate::Health).
     pub stalls: u64,
+    /// The submissions of the partition's log that the kernel refused whole
+    /// and that were entered again, since the runtime started.
+    pub resubmits: u64,
+    /// The time the partition's thread paused before those, in all.
+    pub resubmit_pause: Duration,
 }
 
 /// How many buckets each power of two of a time is split into.

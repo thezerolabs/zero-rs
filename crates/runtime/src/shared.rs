@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
+use std::time::Duration;
 
 use zr_base::{CachePadded, mpsc};
 use zr_core::{App, PartitionId, Refusal, RefusalCode, partition_of};
@@ -112,6 +113,8 @@ impl<A: App> PartShared<A> {
             scrub_bytes: self.scrub.bytes.load(Ordering::Relaxed),
             scrub_damage: self.scrub.damage.load(Ordering::Relaxed),
             stalls: self.stall.stalls(),
+            resubmits: 0,
+            resubmit_pause: Duration::ZERO,
         }
     }
 

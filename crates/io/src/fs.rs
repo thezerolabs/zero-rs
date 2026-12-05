@@ -83,6 +83,37 @@ pub trait Dir: Send + Sync + 'static {
             "this directory's files cannot be written past the page cache",
         ))
     }
+
+    /// Takes the exclusive lock on the file `name` of this directory,
+    /// created empty if it is not there, without waiting: the lock is held
+    /// until what this returns is dropped. Fails with
+    /// [`io::ErrorKind::WouldBlock`] while it is held, by this process or
+    /// another.
+    ///
+    /// The default takes none and returns `None`: a directory that cannot
+    /// be locked excludes nothing.
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        let _ = name;
+        Ok(None)
+    }
+}
+
+/// A lock that [`Dir::lock`] took, held until this is dropped.
+pub struct DirLock {
+    _held: Box<dyn Send + Sync>,
+}
+
+impl DirLock {
+    /// A lock held for as long as `held` is: dropping it lets the lock go.
+    pub fn new(held: Box<dyn Send + Sync>) -> DirLock {
+        DirLock { _held: held }
+    }
+}
+
+impl std::fmt::Debug for DirLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirLock")
+    }
 }
 
 /// Work in progress on another thread.

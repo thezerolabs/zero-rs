@@ -56,6 +56,12 @@ pub enum RuntimeError {
         /// Why it could not be.
         reason: String,
     },
+    /// The storage is held by another runtime, in this process or another,
+    /// or by a thread a runtime left running at its shutdown that has not
+    /// ended yet ([`Runtime::shutdown`](crate::Runtime::shutdown)). It is
+    /// let go once the last of that runtime's threads has ended; until
+    /// then, nothing else may write it.
+    StorageInUse(String),
 }
 
 impl fmt::Display for RuntimeError {
@@ -92,6 +98,7 @@ impl fmt::Display for RuntimeError {
                 f,
                 "partition {partition} cannot be pinned to processor {core}: {reason}"
             ),
+            RuntimeError::StorageInUse(why) => write!(f, "the storage is in use: {why}"),
         }
     }
 }

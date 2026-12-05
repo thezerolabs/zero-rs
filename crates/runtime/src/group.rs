@@ -2267,4 +2267,195 @@ mod tests {
         assert_eq!((released.append_calls.lists, released.reader_lists), (0, 3));
         assert_eq!(released.lists(), 5);
     }
+
+    /// How long each write, sync and read of a [`SlowDir`] takes.
+    const SLOW: Duration = Duration::from_millis(30);
+
+    /// The watch, made to look at a stamp as each call of a [`SlowDir`]
+    /// ends, with a `stall_after` shorter than the call.
+    struct Watching {
+        stall: Stall,
+        marked: Mutex<u64>,
+    }
+
+    impl Watching {
+        fn slow(&self) {
+            std::thread::sleep(SLOW);
+            self.stall
+                .look(Instant::now(), SLOW / 3, &mut lock(&self.marked));
+        }
+    }
+
+    /// A directory whose files take [`SLOW`] over each write, sync and
+    /// read, as do its own syncs, and that has the watch look then.
+    struct SlowDir {
+        inner: Arc<dyn Dir>,
+        watching: Arc<Watching>,
+    }
+
+    impl SlowDir {
+        fn over(inner: Arc<dyn Dir>, watching: &Arc<Watching>) -> Arc<dyn Dir> {
+            Arc::new(SlowDir {
+                inner,
+                watching: watching.clone(),
+            })
+        }
+
+        fn file(&self, inner: Box<dyn File>) -> Box<dyn File> {
+            Box::new(SlowFile {
+                inner,
+                watching: self.watching.clone(),
+            })
+        }
+    }
+
+    impl Dir for SlowDir {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.inner.list()
+        }
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(self.file(self.inner.open(name)?))
+        }
+
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(self.file(self.inner.create(name)?))
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.inner.remove(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.watching.slow();
+            self.inner.sync()
+        }
+
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            Ok(SlowDir::over(self.inner.subdir(name)?, &self.watching))
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+            self.inner.begin_prepare(name, len)
+        }
+    }
+
+    struct SlowFile {
+        inner: Box<dyn File>,
+        watching: Arc<Watching>,
+    }
+
+    impl File for SlowFile {
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.watching.slow();
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.watching.slow();
+            self.inner.write_at(offset, data)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            self.watching.slow();
+            self.inner.sync()
+        }
+
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len)
+        }
+
+        fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+            self.inner.begin_write_sync(offset, buf)
+        }
+
+        fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+            self.inner.poll_write_sync()
+        }
+    }
+
+    /// A replica's stall is a write-and-sync of its log outstanding too
+    /// long: reading its log, and receiving and installing a snapshot, take
+    /// as long as they take, and are no stall however long that is.
+    #[test]
+    fn only_a_write_of_the_log_that_is_outstanding_too_long_is_a_stall() {
+        let disk = SimDisk::new(23, SimClock::new(0));
+        disk.set_faults(zr_io::Faults {
+            latency: (0, 0),
+            ..zr_io::Faults::default()
+        });
+        BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 9, 0).unwrap();
+        let watching = Arc::new(Watching {
+            stall: Stall::new(),
+            marked: Mutex::new(0),
+        });
+        let tally = AtomicDiskStats::default();
+        let (mut store, _, _) = BatchStore::boot(
+            SlowDir::over(disk.dir("log"), &watching),
+            SlowDir::over(disk.dir("meta"), &watching),
+        )
+        .unwrap();
+        store
+            .keep_snapshots(SlowDir::over(disk.dir("snapshots"), &watching))
+            .unwrap();
+        // A snapshot as a peer sends it: the file the store keeps.
+        let lsn = Lsn(5);
+        let made = disk.dir("made");
+        let mut snapshots = FileSnapshotStore::open(made.clone(), 1).unwrap();
+        zr_core::SnapshotStore::save(&mut snapshots, lsn, b"the state at 5").unwrap();
+        let file = made.open(&FileSnapshotStore::file_name(lsn)).unwrap();
+        let mut sent = vec![0; file.len().unwrap() as usize];
+        assert_eq!(file.read_at(0, &mut sent).unwrap(), sent.len());
+
+        let mut run =
+            |op: DiskOp| run_from(&mut store, &tally, op, Instant::now(), &watching.stall).0;
+        let len = sent.len() as u64;
+        let (first, _) = frame(1, 0);
+        let long = [
+            (
+                DiskOp::SnapWrite {
+                    offset: 0,
+                    bytes: Bytes::from(sent),
+                },
+                DiskDone::Done,
+            ),
+            (DiskOp::SnapInstall { lsn: lsn.0, len }, DiskDone::Done),
+        ];
+        for (op, done) in long {
+            let what = format!("{op:?}");
+            assert_eq!(run(op), done, "{what}");
+            assert_eq!(watching.stall.stalls(), 0, "{what} was taken for a stall");
+        }
+        assert!(
+            disk.dir("snapshots")
+                .exists(&FileSnapshotStore::file_name(lsn))
+                .unwrap()
+        );
+        // A write of the log as slow is one.
+        let op = DiskOp::Append {
+            first: 1,
+            frame: first,
+        };
+        assert_eq!(run(op), DiskDone::Done);
+        assert_eq!(watching.stall.stalls(), 1);
+        // Reading it back is none.
+        assert!(matches!(
+            run(DiskOp::Read { first: 1 }),
+            DiskDone::Read(Some(_))
+        ));
+        assert_eq!(watching.stall.stalls(), 1);
+        assert_eq!(watching.stall.stalled(Instant::now()), None);
+    }
 }

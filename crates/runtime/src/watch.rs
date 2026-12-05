@@ -135,7 +135,7 @@ impl Stall {
     /// that a look reads one line only. A write is counted once, however
     /// long it lasts; one that ends unmarks the partition, and the next
     /// that stalls counts again.
-    fn look(&self, now: Instant, stall_after: Duration, marked: &mut u64) {
+    pub(crate) fn look(&self, now: Instant, stall_after: Duration, marked: &mut u64) {
         let stamp = self.since.load(Ordering::Relaxed);
         let stalled = stamp != 0 && since(stamp, now) >= stall_after;
         let mark = if stalled { stamp } else { 0 };

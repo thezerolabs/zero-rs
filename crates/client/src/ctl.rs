@@ -589,7 +589,14 @@ fn health(options: &Options, link: &Link) -> Result<(String, i32), String> {
         out.push('\n');
         return Ok((out, code));
     }
-    let partitions = number_at(&report, "partitions");
+    describe(&report, status, &mut out);
+    Ok((out, code))
+}
+
+/// Says what a health report holds, one line for the whole and one for
+/// each partition or follower named.
+fn describe(report: &Json, status: &str, out: &mut String) {
+    let partitions = number_at(report, "partitions");
     let noun = if partitions == "1" {
         "partition"
     } else {
@@ -621,7 +628,6 @@ fn health(options: &Options, link: &Link) -> Result<(String, i32), String> {
             text_at(failing, "error")
         );
     }
-    Ok((out, code))
 }
 
 /// The number in field `key` of a report's item, as written, or `?`.
@@ -2341,5 +2347,21 @@ mod tests {
         }
         let deep = "[".repeat(MAX_DEPTH + 2) + &"]".repeat(MAX_DEPTH + 2);
         assert!(Json::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn a_health_report_names_each_stalled_partition_and_how_long_its_write_has_waited() {
+        let text = r#"{"status":"degraded","partitions":3,"stopped":[],
+            "stalled":[{"partition":1,"waited_ms":2345},{"partition":2,"waited_ms":7}],
+            "followers":[]}"#;
+        let report = Json::parse(text).unwrap();
+        let mut out = String::new();
+        describe(&report, "degraded", &mut out);
+        assert_eq!(
+            out,
+            "degraded: 3 partitions\n\
+             \x20 partition 1 is stalled: its write has waited 2345 ms\n\
+             \x20 partition 2 is stalled: its write has waited 7 ms\n"
+        );
     }
 }

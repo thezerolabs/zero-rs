@@ -281,6 +281,7 @@ mod tests {
             blob_damage: 0,
             last_blob_damage: Vec::new(),
             stalled: Vec::new(),
+            left_running: 0,
         }
     }
 

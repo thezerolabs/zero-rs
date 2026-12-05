@@ -1068,6 +1068,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         blob_damage,
         last_blob_damage,
         stalled,
+        left_running: 0,
     }
 }
 
@@ -1141,6 +1142,8 @@ pub struct Health {
     /// through a shutdown too. Each stall is counted once in
     /// [`PartitionStats::stalls`](crate::PartitionStats::stalls).
     pub stalled: Vec<(PartitionId, Duration)>,
+    /// The threads a shutdown left running that have not ended yet.
+    pub left_running: usize,
 }
 
 impl Health {

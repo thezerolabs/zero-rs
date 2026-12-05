@@ -1,20 +1,25 @@
 //! A disk that never answers: a partition whose write-and-sync never ends
 //! acknowledges nothing more, and a shutdown waits for it no longer than
 //! its grace and a margin. A thread that cannot end is left behind, and
-//! said to be.
+//! said to be; it does no more than the call it is held in, and holds the
+//! storage until it ends, so that no other runtime opens it meanwhile.
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_runtime::{
-    DirStorage, GroupConfig, Handle, Inbound, Outcome, PeerLinks, ReplicaConfig, Runtime,
+    DirStorage, GroupConfig, Handle, Health, Inbound, Outcome, PeerLinks, ReplicaConfig, Runtime,
     RuntimeConfig, RuntimeError,
 };
-use zr_core::{IdemKey, RefusalCode};
-use zr_io::{Dir, Doorbell, Faults, File, IoBuf, Pending, SimClock, SimDisk};
+use zr_core::{Committed, IdemKey, Lsn, PartitionId, RefusalCode, Sink, SinkError};
+use zr_io::{
+    Dir, DirLock, Doorbell, Faults, File, IoBuf, Pending, SimClock, SimDisk, StdDir, StdOptions,
+};
 use zr_testkit::ledger::{Balance, Command, Ledger};
 
 const MS: u64 = 1_000_000;
@@ -46,17 +51,43 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The calls that change the storage, made through a [`StuckDir`] and
+/// counted as they return.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Made {
+    /// Files created.
+    creates: usize,
+    /// Writes of files, and writes-and-syncs begun.
+    writes: usize,
+    /// Syncs of files and of directories.
+    syncs: usize,
+    /// Removals, renames and changes of length.
+    others: usize,
+}
+
 /// Holds the writes and syncs of the log's files while it is shut, as a
 /// device that never answers would, and lets them go when it opens. It
-/// counts the threads it holds.
+/// counts the threads it holds, and the calls made that change the
+/// storage.
 #[derive(Default)]
 struct Gate {
     shut: Mutex<bool>,
     opened: Condvar,
     holding: AtomicUsize,
+    made: Mutex<Made>,
 }
 
 impl Gate {
+    /// Counts a call that changed the storage.
+    fn count(&self, call: impl FnOnce(&mut Made)) {
+        call(&mut lock(&self.made));
+    }
+
+    /// The calls made so far that changed the storage.
+    fn made(&self) -> Made {
+        *lock(&self.made)
+    }
+
     fn shut(&self) {
         *lock(&self.shut) = true;
     }
@@ -115,19 +146,33 @@ impl Drop for Opens {
 /// partition's own) or `batches` (a replica's), hang while the gate is
 /// shut: a write-and-sync begun then neither ends nor fails, a sync does
 /// not return, and a file dropped with a write held waits for the gate, as
-/// a file that waits for the kernel does.
+/// a file that waits for the kernel does. Or, for a directory that
+/// `blocks`, a write-and-sync is not begun until the gate opens, as on a
+/// file that writes and syncs before it returns.
 struct StuckDir {
     inner: Arc<dyn Dir>,
     gate: Arc<Gate>,
     log: bool,
+    blocks: bool,
 }
 
 impl StuckDir {
     fn wrap(inner: Arc<dyn Dir>, gate: &Arc<Gate>, log: bool) -> Arc<dyn Dir> {
+        StuckDir::make(inner, gate, log, false)
+    }
+
+    /// A directory whose log files block in a write-and-sync while the
+    /// gate is shut.
+    fn blocking(inner: Arc<dyn Dir>, gate: &Arc<Gate>) -> Arc<dyn Dir> {
+        StuckDir::make(inner, gate, false, true)
+    }
+
+    fn make(inner: Arc<dyn Dir>, gate: &Arc<Gate>, log: bool, blocks: bool) -> Arc<dyn Dir> {
         Arc::new(StuckDir {
             inner,
             gate: gate.clone(),
             log,
+            blocks,
         })
     }
 
@@ -136,8 +181,15 @@ impl StuckDir {
             inner,
             gate: self.gate.clone(),
             log: self.log,
+            blocks: self.blocks,
             held: None,
         })
+    }
+
+    /// Counts the call that returned `done`.
+    fn made<T>(&self, done: io::Result<T>, call: impl FnOnce(&mut Made)) -> io::Result<T> {
+        self.gate.count(call);
+        done
     }
 }
 
@@ -155,28 +207,38 @@ impl Dir for StuckDir {
     }
 
     fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
-        Ok(self.file(self.inner.create(name)?))
+        let created = self.made(self.inner.create(name), |m| m.creates += 1);
+        Ok(self.file(created?))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
-        self.inner.remove(name)
+        self.made(self.inner.remove(name), |m| m.others += 1)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.inner.rename(from, to)
+        self.made(self.inner.rename(from, to), |m| m.others += 1)
     }
 
     fn sync(&self) -> io::Result<()> {
-        self.inner.sync()
+        self.made(self.inner.sync(), |m| m.syncs += 1)
     }
 
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
         let log = name == "log" || name == "batches";
-        Ok(StuckDir::wrap(self.inner.subdir(name)?, &self.gate, log))
+        Ok(StuckDir::make(
+            self.inner.subdir(name)?,
+            &self.gate,
+            log,
+            self.blocks,
+        ))
     }
 
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.inner.begin_prepare(name, len)
+    }
+
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
     }
 }
 
@@ -184,7 +246,16 @@ struct StuckFile {
     inner: Box<dyn File>,
     gate: Arc<Gate>,
     log: bool,
+    blocks: bool,
     held: Option<(u64, IoBuf)>,
+}
+
+impl StuckFile {
+    /// Counts the call that returned `done`.
+    fn made<T>(&self, done: io::Result<T>, call: impl FnOnce(&mut Made)) -> io::Result<T> {
+        self.gate.count(call);
+        done
+    }
 }
 
 impl File for StuckFile {
@@ -197,29 +268,35 @@ impl File for StuckFile {
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.inner.write_at(offset, data)
+        let done = self.inner.write_at(offset, data);
+        self.made(done, |m| m.writes += 1)
     }
 
     fn sync(&mut self) -> io::Result<()> {
         if self.log {
             self.gate.pass();
         }
-        self.inner.sync()
+        let done = self.inner.sync();
+        self.made(done, |m| m.syncs += 1)
     }
 
     fn set_len(&mut self, len: u64) -> io::Result<()> {
-        self.inner.set_len(len)
+        let done = self.inner.set_len(len);
+        self.made(done, |m| m.others += 1)
     }
 
     fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
         if self.held.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if self.log && self.gate.is_shut() {
+        if self.log && self.blocks {
+            self.gate.pass();
+        } else if self.log && self.gate.is_shut() {
             self.held = Some((offset, buf));
             return Ok(());
         }
-        self.inner.begin_write_sync(offset, buf)
+        let done = self.inner.begin_write_sync(offset, buf);
+        self.made(done, |m| m.writes += 1)
     }
 
     fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
@@ -234,6 +311,7 @@ impl File for StuckFile {
             .inner
             .write_at(offset, &buf)
             .and_then(|()| self.inner.sync());
+        self.gate.count(|m| m.writes += 1);
         Some((buf, result))
     }
 
@@ -301,13 +379,29 @@ fn quick(c: &mut ReplicaConfig) {
 /// One partition, alone or the only replica of a group of one, with its
 /// data in `root`.
 fn start(root: Arc<dyn Dir>, group: bool) -> Runtime<Ledger> {
-    let builder = Runtime::builder(Ledger)
+    start_with(root, group, |_| {}, None).unwrap()
+}
+
+/// As [`start`], with the settings changed by `change` after those of
+/// these tests, and a sink if one is given.
+fn start_with(
+    root: Arc<dyn Dir>,
+    group: bool,
+    change: impl FnOnce(&mut RuntimeConfig),
+    sink: Option<SlowSink>,
+) -> Result<Runtime<Ledger>, RuntimeError> {
+    let mut builder = Runtime::builder(Ledger)
         .partitions(1)
         .configure(|cfg| {
             cfg.shutdown_grace = GRACE;
             cfg.stall_after = STALL_AFTER;
+            change(cfg);
         })
         .storage(DirStorage::new(root));
+    if let Some(sink) = sink {
+        let mut sink = Some(sink);
+        builder = builder.sink(move |_| Box::new(sink.take().expect("one partition")));
+    }
     let builder = if group {
         let mut cfg = GroupConfig::new(9, 0, 1);
         cfg.new_group = true;
@@ -316,7 +410,28 @@ fn start(root: Arc<dyn Dir>, group: bool) -> Runtime<Ledger> {
     } else {
         builder
     };
-    builder.start().unwrap()
+    builder.start()
+}
+
+/// A directory of the system for the test `tag`, empty.
+fn system_dir(tag: &str) -> (PathBuf, Arc<dyn Dir>) {
+    let path = std::env::temp_dir().join(format!("zr-stalls-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    let dir: Arc<dyn Dir> = StdDir::open(&path, StdOptions::default()).unwrap();
+    (path, dir)
+}
+
+/// Waits until every thread the shutdown left running has ended.
+fn wait_left_ended(handle: &Handle<Ledger>) {
+    let start = Instant::now();
+    while handle.health().left_running > 0 {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "a thread left at shutdown never ended: {:?}",
+            handle.health()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// A deposit to `key` under `idem`, sent again while the partition is not
@@ -352,16 +467,17 @@ fn deposit(handle: &Handle<Ledger>, key: &str, idem: u128) -> u64 {
 /// and some slack. The gate is opened then either way, so that nothing is
 /// left waiting once the test is over.
 fn shut_down(runtime: Runtime<Ledger>, gate: &Arc<Gate>) -> Duration {
+    let grace = runtime.config().shutdown_grace;
     let (done, took) = mpsc::channel();
     let start = Instant::now();
     std::thread::spawn(move || {
         runtime.shutdown();
         let _ = done.send(start.elapsed());
     });
-    let bound = GRACE + MARGIN + SLACK;
+    let bound = grace + MARGIN + SLACK;
     match took.recv_timeout(bound) {
         Ok(took) => {
-            println!("the shutdown took {took:?}, for a grace of {GRACE:?}");
+            println!("the shutdown took {took:?}, for a grace of {grace:?}");
             took
         }
         Err(_) => {
@@ -428,6 +544,8 @@ fn a_shutdown_leaves_behind_a_partition_whose_disk_never_answers(group: bool) {
         "expected one thread left, partition 0's that waits for the disk: {told:?}"
     );
     assert!(health.followers.is_empty(), "{health:?}");
+    // It is counted as left running: checked last, below.
+    let while_left = health.clone();
     // And it is still stalled: its write is still outstanding.
     assert!(
         health.stalled.iter().any(|(partition, _)| *partition == 0),
@@ -440,9 +558,24 @@ fn a_shutdown_leaves_behind_a_partition_whose_disk_never_answers(group: bool) {
         );
     }
 
-    // Once the disk answers, the thread left behind ends.
+    // Once the disk answers, the thread left behind ends, and health says
+    // so: no thread is left running, and the partition is no longer
+    // stalled. That it was left is still told.
     gate.open();
     gate.wait_empty();
+    wait_left_ended(&handle);
+    let health = handle.health();
+    assert!(health.stalled.is_empty(), "still stalled: {health:?}");
+    assert!(
+        health
+            .stopped
+            .iter()
+            .any(|(partition, reason)| *partition == 0
+                && reason.contains("left running at shutdown")),
+        "{health:?}"
+    );
+    assert_eq!(while_left.left_running, 1, "{while_left:?}");
+    assert!(!while_left.is_ok(), "{while_left:?}");
 }
 
 #[test]
@@ -568,12 +701,21 @@ fn a_replica_whose_disk_thread_does_not_answer_is_stalled_until_it_does() {
 }
 
 /// Writes one after another for several times `stall_after`, each one
-/// shorter: no stall.
+/// far shorter: no stall. A `stall_after` of a second leaves a busy machine
+/// room for a slow sync; what is shown is that steady writes are not
+/// added up.
 #[test]
 fn writes_one_after_another_for_longer_than_stall_after_are_no_stall() {
+    const STALL_AFTER: Duration = Duration::from_secs(1);
     for group in [false, true] {
         let disk = disk();
-        let runtime = start(disk.dir("data"), group);
+        let runtime = start_with(
+            disk.dir("data"),
+            group,
+            |cfg| cfg.stall_after = STALL_AFTER,
+            None,
+        )
+        .unwrap();
         let handle = runtime.handle();
         assert_eq!(deposit(&handle, "warm", 1), 1);
         let start = Instant::now();
@@ -582,7 +724,7 @@ fn writes_one_after_another_for_longer_than_stall_after_are_no_stall() {
                 let handle = handle.clone();
                 std::thread::spawn(move || {
                     let mut n = 0;
-                    while start.elapsed() < 5 * STALL_AFTER {
+                    while start.elapsed() < 3 * STALL_AFTER {
                         n += 1;
                         let idem = (t << 32) + n;
                         deposit(&handle, &format!("k{t}"), idem);
@@ -608,4 +750,386 @@ fn stall_after_is_two_seconds_unless_set_and_never_zero() {
         .storage(DirStorage::new(disk().dir("data")))
         .start();
     assert!(matches!(refused, Err(RuntimeError::Config(_))));
+}
+
+#[test]
+fn a_stall_after_shorter_than_ten_milliseconds_is_refused() {
+    let with = |stall_after| {
+        Runtime::builder(Ledger)
+            .partitions(1)
+            .configure(|cfg| cfg.stall_after = stall_after)
+            .storage(DirStorage::new(disk().dir("data")))
+            .start()
+    };
+    for short in [Duration::from_nanos(1), Duration::from_micros(9_999)] {
+        match with(short) {
+            Err(RuntimeError::Config(why)) => assert!(why.contains("stall_after"), "{why}"),
+            Err(other) => panic!("expected a bad setting, got {other}"),
+            Ok(_) => panic!("a stall_after of {short:?} was taken"),
+        }
+    }
+    with(Duration::from_millis(10)).unwrap().shutdown();
+}
+
+/// A second runtime is refused the storage of one that runs, in the same
+/// process, and given it once that one has shut down.
+#[test]
+fn a_runtime_cannot_open_the_storage_of_one_that_runs() {
+    let (path, root) = system_dir("in-use");
+    let first = start(root, false);
+    assert_eq!(deposit(&first.handle(), "a", 1), 1);
+    for group in [false, true] {
+        let again: Arc<dyn Dir> = StdDir::open(&path, StdOptions::default()).unwrap();
+        match start_with(again, group, |_| {}, None) {
+            Err(RuntimeError::StorageInUse(why)) => println!("refused: {why}"),
+            Err(other) => panic!("expected the storage to be in use, got {other}"),
+            Ok(_) => panic!("a second runtime opened the storage of one that runs"),
+        }
+    }
+    first.shutdown();
+    let again = start(StdDir::open(&path, StdOptions::default()).unwrap(), false);
+    assert_eq!(deposit(&again.handle(), "a", 2), 2);
+    again.shutdown();
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+/// A thread a shutdown left running holds the storage until it ends: no
+/// runtime opens it meanwhile, and one does once it has ended.
+#[test]
+fn the_storage_stays_held_until_a_thread_left_at_shutdown_ends() {
+    for group in [false, true] {
+        let (path, root) = system_dir(if group { "held-group" } else { "held" });
+        let gate = Arc::new(Gate::default());
+        let _opens = Opens(gate.clone());
+        let runtime = start(StuckDir::wrap(root, &gate, false), group);
+        let handle = runtime.handle();
+        assert_eq!(deposit(&handle, "a", 1), 1);
+        gate.shut();
+        let _call = handle.command_once("a", IdemKey(2), Command::Deposit(1));
+        std::thread::sleep(Duration::from_millis(100));
+        shut_down(runtime, &gate);
+        let health = handle.health();
+
+        let again = || -> Arc<dyn Dir> { StdDir::open(&path, StdOptions::default()).unwrap() };
+        match start_with(again(), group, |_| {}, None) {
+            Err(RuntimeError::StorageInUse(why)) => println!("refused: {why}"),
+            Err(other) => panic!("expected the storage to be in use, got {other}"),
+            Ok(_) => panic!("a runtime opened storage that a thread left at shutdown holds"),
+        }
+        assert_eq!(health.left_running, 1, "{health:?}");
+
+        gate.open();
+        gate.wait_empty();
+        wait_left_ended(&handle);
+        let runtime = start(again(), group);
+        assert!(deposit(&runtime.handle(), "a", 3) >= 2);
+        runtime.shutdown();
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+}
+
+/// A replica's disk thread left at shutdown runs the operation it is held
+/// in to its end, and none of those queued behind it.
+///
+/// The engine has one append on its way at a time, so what waits behind
+/// the append held is what else the replica gives its disk thread
+/// meanwhile; each operation is counted as it ends.
+#[test]
+fn a_disk_thread_left_at_shutdown_runs_only_the_operation_it_is_held_in() {
+    let disk = disk();
+    let gate = Arc::new(Gate::default());
+    let _opens = Opens(gate.clone());
+    let runtime = start(StuckDir::wrap(disk.dir("data"), &gate, false), true);
+    let handle = runtime.handle();
+    assert_eq!(deposit(&handle, "a", 1), 1);
+    let group = || {
+        let stats = handle.stats_snapshot(0).unwrap();
+        stats.group.expect("a replica")
+    };
+    let given = || group().hand.disk_given;
+    // The operations the disk thread has run to their end.
+    let done = || {
+        let disk = group().disk;
+        disk.appends + disk.others
+    };
+
+    gate.shut();
+    let before = given();
+    let mut calls = Vec::new();
+    for n in 0..4u64 {
+        let key = format!("k{n}");
+        calls.push(handle.command_once(
+            key.as_str(),
+            IdemKey(10 + u128::from(n)),
+            Command::Deposit(1),
+        ));
+        let start = Instant::now();
+        while given() <= before + n {
+            assert!(start.elapsed() < PATIENCE, "the replica gave no operation");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    // The first append holds the disk thread, and others wait behind it.
+    assert_eq!(gate.holding(), 1, "the disk thread is not the one waiting");
+    // Given, and neither done nor the one held.
+    let waiting = given().saturating_sub(done() + 1);
+    assert!(
+        waiting >= 2,
+        "{waiting} operations wait behind the one held: {:?}",
+        group()
+    );
+
+    shut_down(runtime, &gate);
+    let at_shutdown = gate.made();
+    let done_at_shutdown = done();
+    gate.open();
+    gate.wait_empty();
+    wait_left_ended(&handle);
+    // Time for anything queued to have been run, were it to be.
+    std::thread::sleep(Duration::from_millis(200));
+    let made = gate.made();
+    println!(
+        "at the shutdown {at_shutdown:?}, once the thread ended {made:?}; \
+         {waiting} waiting, done {done_at_shutdown} then {}; {:?}",
+        done(),
+        group().disk
+    );
+    // The one held ends, and no other is run.
+    assert_eq!(
+        done(),
+        done_at_shutdown + 1,
+        "an operation queued behind the one held was run after the shutdown gave up"
+    );
+    // A batch queued would have its own file made and written; the one
+    // held writes once more as it ends, the record that says it is whole.
+    assert!(
+        made.creates == at_shutdown.creates && made.writes <= at_shutdown.writes + 1,
+        "an operation queued behind the one held was run after the shutdown gave up"
+    );
+    assert!(
+        made.syncs > at_shutdown.syncs,
+        "the operation held did not end"
+    );
+}
+
+/// A partition's thread left at shutdown in a write-and-sync that blocks,
+/// with a command queued behind the one it writes: what the storage was
+/// asked before the thread was left and once it had ended, and what health
+/// said while it was left and once it had ended.
+struct LeftInAWrite {
+    disk: SimDisk,
+    at_shutdown: Made,
+    made: Made,
+    while_left: Health,
+    ended: Health,
+}
+
+fn leave_a_partition_in_a_write() -> LeftInAWrite {
+    let disk = disk();
+    let gate = Arc::new(Gate::default());
+    let _opens = Opens(gate.clone());
+    let runtime = start(StuckDir::blocking(disk.dir("data"), &gate), false);
+    let handle = runtime.handle();
+    assert_eq!(deposit(&handle, "a", 1), 1);
+
+    gate.shut();
+    let _held = handle.command_once("a", IdemKey(2), Command::Deposit(1));
+    let start = Instant::now();
+    while gate.holding() == 0 {
+        assert!(start.elapsed() < PATIENCE, "the write never began");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _queued = handle.command_once("b", IdemKey(3), Command::Deposit(1));
+
+    shut_down(runtime, &gate);
+    let at_shutdown = gate.made();
+    let while_left = handle.health();
+    gate.open();
+    gate.wait_empty();
+    wait_left_ended(&handle);
+    std::thread::sleep(Duration::from_millis(200));
+    let made = gate.made();
+    println!("at the shutdown {at_shutdown:?}, once the thread ended {made:?}");
+    LeftInAWrite {
+        disk,
+        at_shutdown,
+        made,
+        while_left,
+        ended: handle.health(),
+    }
+}
+
+/// A partition's thread left at shutdown in a write-and-sync that blocks
+/// makes that write once the disk answers, and nothing after it: not the
+/// mark that says the log was closed in order.
+#[test]
+fn a_partition_left_at_shutdown_makes_only_the_write_it_is_held_in() {
+    let left = leave_a_partition_in_a_write();
+    assert_eq!(
+        left.made,
+        Made {
+            writes: left.at_shutdown.writes + 1,
+            ..left.at_shutdown
+        },
+        "the thread left did more than the write it was held in"
+    );
+    assert!(!left.disk.dir("data/p0000/log").exists("closed").unwrap());
+}
+
+/// A thread left at shutdown is counted while it runs, and no longer once
+/// it has ended.
+#[test]
+fn a_thread_left_at_shutdown_is_counted_until_it_ends() {
+    let left = leave_a_partition_in_a_write();
+    assert_eq!(left.while_left.left_running, 1, "{:?}", left.while_left);
+    assert!(!left.while_left.is_ok(), "{:?}", left.while_left);
+    assert_eq!(left.ended.left_running, 0, "{:?}", left.ended);
+}
+
+/// What a partition left at shutdown says as it ends is told beside that
+/// it was left, and does not take its place.
+#[test]
+fn what_a_partition_left_at_shutdown_says_as_it_ends_is_told_beside_that_it_was_left() {
+    let left = leave_a_partition_in_a_write();
+    let reason = left
+        .ended
+        .stopped
+        .iter()
+        .find(|(partition, _)| *partition == 0)
+        .map(|(_, reason)| reason.as_str())
+        .unwrap_or_default();
+    assert!(
+        reason.contains("left running at shutdown") && reason.contains("gave up"),
+        "{:?}",
+        left.ended
+    );
+}
+
+/// A grace too long to be added to a time is waited for as long as it
+/// takes, without a panic, whether the runtime is shut down or dropped.
+#[test]
+fn a_grace_too_long_to_count_is_no_panic() {
+    for group in [false, true] {
+        for dropped in [false, true] {
+            let disk = disk();
+            let runtime = start_with(
+                disk.dir("data"),
+                group,
+                |cfg| cfg.shutdown_grace = Duration::MAX,
+                None,
+            )
+            .unwrap();
+            let handle = runtime.handle();
+            assert_eq!(deposit(&handle, "a", 1), 1);
+            let ended = catch_unwind(AssertUnwindSafe(move || {
+                if dropped {
+                    drop(runtime);
+                } else {
+                    runtime.shutdown();
+                }
+            }));
+            assert!(
+                ended.is_ok(),
+                "group {group}, dropped {dropped}: it panicked"
+            );
+            let health = handle.health();
+            assert!(
+                health.followers.is_empty() && health.left_running == 0,
+                "{health:?}"
+            );
+        }
+    }
+}
+
+/// A sink that takes nothing until it is told to go, then takes its time
+/// over each record.
+struct SlowSink {
+    go: Arc<AtomicBool>,
+    per_record: Duration,
+    at: Lsn,
+}
+
+impl Sink for SlowSink {
+    fn name(&self) -> &str {
+        "slow"
+    }
+
+    fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+        Ok(self.at)
+    }
+
+    fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        while !self.go.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(self.per_record * batch.len() as u32);
+        if let Some(last) = batch.last() {
+            self.at = last.lsn;
+        }
+        Ok(())
+    }
+}
+
+/// A follower that keeps making progress after partitions that took most
+/// of the grace to end is stopped within the shutdown's bound, and so is
+/// neither cut loose nor said to be failing.
+#[test]
+fn a_follower_still_catching_up_ends_within_the_shutdown() {
+    const GRACE: Duration = Duration::from_secs(2);
+    const DEPOSITS: u64 = 64_000;
+    let disk = disk();
+    let gate = Arc::new(Gate::default());
+    let _opens = Opens(gate.clone());
+    let go = Arc::new(AtomicBool::new(false));
+    let sink = SlowSink {
+        go: go.clone(),
+        per_record: Duration::from_micros(60),
+        at: Lsn::ZERO,
+    };
+    let runtime = start_with(
+        StuckDir::wrap(disk.dir("data"), &gate, false),
+        false,
+        |cfg| {
+            cfg.shutdown_grace = GRACE;
+            cfg.stall_after = Duration::from_secs(10);
+        },
+        Some(sink),
+    )
+    .unwrap();
+    let handle = runtime.handle();
+    let senders: Vec<_> = (0..8u64)
+        .map(|t| {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                for n in 0..DEPOSITS / 8 {
+                    deposit(&handle, &format!("k{t}"), u128::from((t << 32) + n + 1));
+                }
+            })
+        })
+        .collect();
+    for sender in senders {
+        sender.join().unwrap();
+    }
+
+    // The partition takes most of the grace to end: its last write is held
+    // that long. The sink then has more to take than the rest of it.
+    gate.shut();
+    let _held = handle.command_once("a", IdemKey(1), Command::Deposit(1));
+    std::thread::sleep(Duration::from_millis(100));
+    let opener = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(GRACE * 7 / 10);
+            gate.open();
+        })
+    };
+    go.store(true, Ordering::SeqCst);
+    shut_down(runtime, &gate);
+    opener.join().unwrap();
+    let health = handle.health();
+    assert!(
+        health.followers.is_empty(),
+        "a follower that was catching up was cut loose: {health:?}"
+    );
+    assert_eq!(health.left_running, 0, "{health:?}");
 }

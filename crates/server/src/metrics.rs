@@ -516,6 +516,7 @@ pub(crate) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use zr_core::Lsn;
     use zr_runtime::EngineStats;
 
@@ -563,6 +564,8 @@ mod tests {
             scrub_bytes: base + 26,
             scrub_damage: base + 27,
             stalls: base + 28,
+            resubmits: base + 29,
+            resubmit_pause: Duration::from_micros(base + 30),
         }
     }
 
@@ -633,6 +636,8 @@ mod tests {
             ("zr_partition_queue_refused_total", 22),
             ("zr_partition_scrub_damage_total", 27),
             ("zr_partition_stalls_total", 28),
+            ("zr_partition_resubmits_total", 29),
+            ("zr_partition_resubmit_pause_microseconds_total", 30),
         ];
         assert_eq!(expected.len() + 1, PARTITION.len());
         for (name, value) in expected {

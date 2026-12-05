@@ -121,6 +121,33 @@ thread_local! {
     /// Where the kernel's threads that work for this thread's rings are
     /// kept, if anywhere ([`keep_ring_workers_on`]).
     static RING_WORKERS: Cell<Option<CoreSet>> = const { Cell::new(None) };
+    /// What this thread's rings entered again ([`resubmits`]).
+    static RESUBMITS: Cell<Resubmits> = const {
+        Cell::new(Resubmits {
+            count: 0,
+            paused: Duration::ZERO,
+        })
+    };
+}
+
+/// The submissions that the io_uring rings of a thread entered again after
+/// the kernel refused them whole, for want of memory (`EAGAIN`) or of room
+/// for completions (`EBUSY`), since the thread started ([`resubmits`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resubmits {
+    /// The submissions entered again.
+    pub count: u64,
+    /// The time the thread paused before them, in all: only a refusal for
+    /// want of memory is paused for.
+    pub paused: Duration,
+}
+
+/// What the io_uring rings of the calling thread entered again, since the
+/// thread started. A ring is used by the thread that made it, so a thread
+/// that writes a log alone sees what its log's rings did. Always none
+/// elsewhere than on Linux, and for files not written through io_uring.
+pub fn resubmits() -> Resubmits {
+    RESUBMITS.get()
 }
 
 /// Keeps the kernel's threads that work for the io_uring rings the calling
@@ -1267,6 +1294,36 @@ mod tests {
             );
             std::thread::park_timeout(Duration::from_millis(1));
         }
+    }
+
+    /// The lock of a directory's file is held by one at a time, in this
+    /// process as in any other: a second open of the same directory cannot
+    /// take it until the first lets it go, and the file is kept.
+    #[test]
+    fn a_file_of_a_directory_is_locked_by_one_holder_at_a_time() {
+        let root = temp_dir("lock");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        let again = StdDir::open(&root, opts()).unwrap();
+        let held = dir.lock("lock").unwrap();
+        assert!(held.is_some(), "a directory of the system takes the lock");
+        for second in [&dir, &again] {
+            match second.lock("lock") {
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}"),
+                Ok(_) => panic!("the lock was taken twice"),
+            }
+        }
+        // Held from another thread: a lock goes with what holds it.
+        let held = std::thread::spawn(move || held).join().unwrap();
+        assert!(again.lock("lock").is_err());
+        drop(held);
+        let taken = again.lock("lock").unwrap();
+        assert!(taken.is_some());
+        assert!(dir.lock("lock").is_err());
+        drop(taken);
+        assert_eq!(dir.list().unwrap(), vec!["lock".to_string()]);
+        assert!(dir.lock("../lock").is_err());
+        drop((dir, again));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

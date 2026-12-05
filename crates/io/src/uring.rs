@@ -1944,7 +1944,7 @@ mod tests {
     }
 
     #[test]
-    fn a_submission_the_kernel_refuses_is_not_made_again() {
+    fn a_submission_the_kernel_refuses_past_the_bound_is_not_made_again() {
         let Some((dir, mut f)) = file("refused") else {
             return;
         };
@@ -1974,9 +1974,26 @@ mod tests {
                 let (dir, mut f) = file("refused-again").unwrap();
                 f.refuse.extend(std::iter::repeat_n(errno, k as usize));
                 let data = vec![k as u8; 4096];
+                let before = crate::resubmits();
                 f.begin_write_sync(0, data.clone())
                     .unwrap_or_else(|e| panic!("errno {errno}, {k} refusals: {e}"));
                 assert!(f.refuse.is_empty(), "errno {errno}, {k} refusals");
+                // The thread counts each submission entered again, and the
+                // time it paused before them: only for want of memory.
+                let after = crate::resubmits();
+                assert_eq!(
+                    after.count - before.count,
+                    u64::from(k),
+                    "errno {errno}, {k} refusals"
+                );
+                let paused = after.paused - before.paused;
+                if errno == libc::EAGAIN {
+                    let least = RESUBMIT_PAUSE * ((1 << k) - 1);
+                    assert!(paused >= least, "{k} refusals paused {paused:?}");
+                    assert!(paused < least + Duration::from_secs(1), "{paused:?}");
+                } else {
+                    assert_eq!(paused, Duration::ZERO, "{k} refusals");
+                }
                 assert_eq!(
                     finish(&mut f).expect("done within five seconds").ok(),
                     Some(()),
@@ -2063,6 +2080,22 @@ mod tests {
             // write; the caller does not.
             std::thread::sleep(Duration::from_millis(200));
             assert!(!left.is_finished(), "{setup:?}: the drop did not wait");
+            // Meanwhile another thread writes and syncs a file of its own,
+            // on a ring of its own, and is not held up.
+            let other = std::thread::spawn(|| {
+                let (dir, mut f) = file("left-behind-other").unwrap();
+                f.begin_write_sync(0, vec![2; 4096]).unwrap();
+                let done = finish(&mut f);
+                drop(f);
+                fs::remove_dir_all(dir).unwrap();
+                done
+            });
+            let done = other.join().unwrap();
+            assert!(
+                matches!(done, Some(Ok(()))),
+                "{setup:?}: another file's write: {done:?}"
+            );
+            assert!(!left.is_finished(), "{setup:?}: the write was let go");
             // Room in the pipe: the write ends, and so does the thread.
             let mut room = vec![0u8; full];
             std::io::Read::read_exact(&mut read, &mut room).unwrap();
