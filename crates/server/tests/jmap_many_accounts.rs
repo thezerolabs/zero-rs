@@ -317,13 +317,12 @@ fn a_client_of_the_most_accounts_reconnects_with_its_last_event_id_and_resumes_e
     let (runtime, server, addr) = start();
     let mut source = Source::open(addr, "ada", None).expect("the stream");
 
-    // A change to each account, and its event.
-    for i in 0..ACCOUNTS {
-        change(addr, &account(i), "s1");
-    }
+    // A change to each account, and its event, read as it comes so that
+    // nothing waits unsent.
     let mut had = std::collections::BTreeSet::new();
     let mut last = String::new();
-    for _ in 0..ACCOUNTS {
+    for i in 0..ACCOUNTS {
+        change(addr, &account(i), "s1");
         let event = source.next();
         let (account, state) = changed(&event);
         assert_eq!(state, "s1");
