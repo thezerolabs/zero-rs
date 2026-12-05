@@ -157,6 +157,10 @@ fn a_backup_names_the_primary_to_a_client_that_reads_it_and_tells_an_older_one_i
 /// choose a new primary at any time. Returns the reply, and the code of
 /// each such refusal with the node it named as the primary, if it named
 /// one.
+///
+/// What is sent is safe to send again, so the client sends it on to the
+/// primary a refusal names, if that is another node than the one it sent
+/// to: such a refusal reaches the caller only after a hop.
 fn until_taken(
     group: &mut GroupClient,
     mut send: impl FnMut(&mut GroupClient) -> std::io::Result<Reply>,
@@ -164,6 +168,7 @@ fn until_taken(
     let deadline = Instant::now() + PATIENCE;
     let mut refusals = Vec::new();
     loop {
+        let (node, hops) = (group.node(), group.hops());
         match send(group).unwrap() {
             Reply::Refused(refusal)
                 if matches!(
@@ -171,6 +176,15 @@ fn until_taken(
                     RefusalCode::NotLeader | RefusalCode::Overloaded
                 ) =>
             {
+                if refusal.code == RefusalCode::NotLeader
+                    && let Some(leader) = refusal.leader
+                {
+                    assert!(
+                        group.hops() > hops || usize::from(leader) == node,
+                        "the client handed back a refusal from node {node} naming the primary \
+                         {leader} without sending on there"
+                    );
+                }
                 refusals.push((refusal.code, refusal.leader));
                 assert!(
                     Instant::now() < deadline,
@@ -184,15 +198,21 @@ fn until_taken(
 }
 
 /// The rounds each node has committed as the primary of `partition`. A
-/// node counts a round only while it is the primary.
+/// node counts a round only while it is the primary. A node that has
+/// stopped has none.
 fn rounds(nodes: &[Option<Node>], partition: u32) -> Vec<u64> {
     nodes
         .iter()
         .map(|node| {
-            node.as_ref()
-                .and_then(|node| node.runtime.handle().stats_snapshot(partition))
-                .and_then(|stats| stats.group)
-                .map_or(0, |group| group.hand.rounds)
+            node.as_ref().map_or(0, |node| {
+                node.runtime
+                    .handle()
+                    .stats_snapshot(partition)
+                    .and_then(|stats| stats.group)
+                    .expect("a node counts what its replica of each partition does")
+                    .hand
+                    .rounds
+            })
         })
         .collect()
 }
@@ -249,6 +269,13 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
         let during = rounds(&nodes, partition);
         let elsewhere = (0..3).any(|node| node != primary && during[node] != before[node]);
         if refused.is_empty() && !elsewhere && after == primary {
+            // The primary took the deposits, so the rounds read are those
+            // that move.
+            assert!(
+                during[primary] > before[primary],
+                "the primary {primary} took ten deposits but counted no round: \
+                 {before:?} then {during:?}"
+            );
             break (group, primary);
         }
         last = format!(
