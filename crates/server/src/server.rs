@@ -4,8 +4,9 @@ use std::any::Any;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
@@ -59,6 +60,8 @@ pub(crate) struct Shared {
     pub(crate) share: usize,
     /// What each edge says of itself, by edge.
     pub(crate) health: Arc<[Mutex<EdgeHealth>]>,
+    /// The changes sent to each edge's checks, by edge.
+    pub(crate) inboxes: Box<[CachePadded<Inbox>]>,
     /// What a test of this crate has switched on.
     #[cfg(test)]
     pub(crate) faults: Faults,
@@ -143,6 +146,76 @@ impl fmt::Display for ChangeError {
 }
 
 impl std::error::Error for ChangeError {}
+
+/// How long [`Server::change_checks`] waits for every edge to take a change
+/// in.
+const CHANGE_WAIT: Duration = Duration::from_secs(5);
+
+/// A change on its way to the checks of one edge.
+pub(crate) struct Change {
+    /// The change, shared by every edge it is sent to.
+    pub(crate) what: Arc<dyn Any + Send + Sync>,
+    /// Where the edge says how many of its checks applied it, with its
+    /// place among the edges.
+    pub(crate) done: mpsc::Sender<(usize, usize)>,
+}
+
+/// The changes waiting for one edge's checks. The edge reads `waiting`
+/// once a round, a load that is all a round with no change pays, and takes
+/// the lock only when it is set.
+#[derive(Default)]
+pub(crate) struct Inbox {
+    waiting: AtomicBool,
+    queue: Mutex<Queue>,
+}
+
+#[derive(Default)]
+struct Queue {
+    changes: Vec<Change>,
+    /// The edge has ended and takes nothing more.
+    closed: bool,
+}
+
+impl Inbox {
+    /// Puts `change` in, unless the edge has ended, and says which.
+    fn put(&self, change: Change) -> bool {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.closed {
+            return false;
+        }
+        queue.changes.push(change);
+        self.waiting.store(true, Ordering::Release);
+        true
+    }
+
+    /// Whether a change waits.
+    pub(crate) fn waiting(&self) -> bool {
+        self.waiting.load(Ordering::Acquire)
+    }
+
+    /// Moves the changes that wait into `into`.
+    pub(crate) fn take(&self, into: &mut Vec<Change>) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.waiting.store(false, Ordering::Relaxed);
+        into.append(&mut queue.changes);
+    }
+
+    /// Takes nothing more, for the edge has ended, and lets go of what
+    /// waits, so that a call waiting for the edge learns of it.
+    pub(crate) fn close(&self) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.closed = true;
+        queue.changes.clear();
+        self.waiting.store(false, Ordering::Relaxed);
+    }
+
+    fn closed(&self) -> bool {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
+    }
+}
 
 impl Shared {
     /// The bindings for a connection made through listener `listener`, by
@@ -393,6 +466,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             budget,
             share: config.share(),
             health: edge_health,
+            inboxes: (0..config.edges)
+                .map(|_| CachePadded::new(Inbox::default()))
+                .collect(),
             #[cfg(test)]
             faults: Faults::default(),
             config,
@@ -653,8 +729,58 @@ impl Server {
     /// it in after the wait; [`ChangeError::NoEdge`] when every edge has
     /// ended.
     pub fn change_checks(&self, change: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
-        let _ = change;
-        Err(ChangeError::NoEdge)
+        let what: Arc<dyn Any + Send + Sync> = Arc::new(change);
+        let inboxes = &self.shared.inboxes;
+        let (done, acks) = mpsc::channel();
+        let mut sent = vec![false; inboxes.len()];
+        for (index, inbox) in inboxes.iter().enumerate() {
+            let change = Change {
+                what: what.clone(),
+                done: done.clone(),
+            };
+            if inbox.put(change) {
+                sent[index] = true;
+                if let Some(waker) = self.wakers.get(index) {
+                    let _ = waker.wake();
+                }
+            }
+        }
+        // The edges hold the only senders left: once each has applied the
+        // change or ended, the wait is over.
+        drop(done);
+        let mut took: Vec<Option<usize>> = vec![None; inboxes.len()];
+        let mut left = sent.iter().filter(|&&sent| sent).count();
+        let deadline = Instant::now() + CHANGE_WAIT;
+        while left > 0 {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let Ok((index, checks)) = acks.recv_timeout(wait) else {
+                break;
+            };
+            if took[index].replace(checks).is_none() {
+                left -= 1;
+            }
+        }
+        let mut applied = Applied::default();
+        let mut waiting = 0;
+        for (index, took) in took.iter().enumerate() {
+            match took {
+                Some(checks) => {
+                    applied.edges += 1;
+                    applied.checks += checks;
+                }
+                None if sent[index] && !inboxes[index].closed() => waiting += 1,
+                None => applied.dead += 1,
+            }
+        }
+        if let Some(edge) = took.iter().position(|&took| took == Some(0)) {
+            Err(ChangeError::NotApplied { edge })
+        } else if waiting > 0 {
+            Err(ChangeError::NotEverywhere { applied, waiting })
+        } else if applied.edges == 0 {
+            Err(ChangeError::NoEdge)
+        } else {
+            Ok(applied)
+        }
     }
 
     /// Gives the token checks of every edge `keys`, the keys of the

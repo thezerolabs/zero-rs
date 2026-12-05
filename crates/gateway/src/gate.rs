@@ -32,14 +32,14 @@
 //! the carrier, and nothing is queued.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use zr_core::{BlobRef, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
 
 use crate::budget::{Budget, Charge};
 use crate::carrier::{Dispatch, SharedCredential};
-use crate::check::{CheckCtx, Checks, Verdict};
+use crate::check::{CheckCtx, Checks, Grant, Revoke, Verdict};
 use crate::conn::ConnInfo;
 use crate::message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};
 
@@ -161,15 +161,28 @@ struct Sub {
     changed: Option<Bytes>,
     /// An unsubscribe for it has been queued and not answered yet.
     ending: bool,
+    /// What the checks knew of the credential it was made under, if it
+    /// runs out: see [`Gateway::lapsed`].
+    grant: Option<Grant>,
+    /// Its subscribe has been answered.
+    answered: bool,
+    /// Its credential has run out or been revoked while it could not be
+    /// ended at once: no push for it is let through, and the answer to its
+    /// subscribe, if that has yet to come, becomes the refusal.
+    cut: bool,
 }
 
 impl Sub {
-    /// A subscription made with `key`, by a client that sent `sent`.
-    fn new(key: &[u8], sent: &[u8]) -> Sub {
+    /// A subscription made with `key`, by a client that sent `sent`, under
+    /// a credential the checks granted `grant`.
+    fn new(key: &[u8], sent: &[u8], grant: Option<Grant>) -> Sub {
         Sub {
             key: Bytes::copy_from_slice(key),
             changed: (sent != key).then(|| Bytes::copy_from_slice(sent)),
             ending: false,
+            grant,
+            answered: false,
+            cut: false,
         }
     }
 
@@ -211,6 +224,99 @@ fn id_not_new() -> Refusal {
         RefusalCode::BadMessage,
         "the request id of a subscribe must be greater than every request id sent before it",
     )
+}
+
+/// The refusal that ends a subscription whose credential has run out by
+/// `wall`, or else been revoked.
+fn lapsed_refusal(grant: Grant, wall: Timestamp) -> Refusal {
+    let detail = if wall >= grant.expires {
+        "the credential this subscription was made under has expired"
+    } else {
+        "the credential this subscription was made under has been revoked"
+    };
+    Refusal::new(RefusalCode::Unauthorized, detail)
+}
+
+/// The subscriptions the connections of one edge core hold under a
+/// credential that runs out, by when it does and by its id, so that a round
+/// asks one question of them all: see [`Gateway::lapsing`].
+///
+/// An entry is added when such a subscription is made and taken away when
+/// it ends, in whatever way, so the table holds no more than the
+/// subscriptions do.
+#[derive(Debug)]
+struct Lapses {
+    /// By the time the credential is refused from.
+    by_time: BTreeSet<(Timestamp, u64, RequestId)>,
+    /// By the credential's id, for those that have one.
+    by_id: BTreeSet<([u8; 16], u64, RequestId)>,
+    /// Those made under an id revoked since the owner last took what has
+    /// lapsed.
+    revoked: Vec<(u64, RequestId)>,
+    /// From when the owner has something to take: the start of time while
+    /// `revoked` holds any, or else the earliest time in `by_time`, or the
+    /// end of time when that is empty.
+    due: Timestamp,
+}
+
+impl Lapses {
+    fn new() -> Lapses {
+        Lapses {
+            by_time: BTreeSet::new(),
+            by_id: BTreeSet::new(),
+            revoked: Vec::new(),
+            due: Timestamp(u64::MAX),
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.due = if self.revoked.is_empty() {
+            self.by_time
+                .first()
+                .map_or(Timestamp(u64::MAX), |&(at, _, _)| at)
+        } else {
+            Timestamp(0)
+        };
+    }
+
+    fn add(&mut self, conn: u64, request: RequestId, grant: Grant) {
+        self.by_time.insert((grant.expires, conn, request));
+        if let Some(id) = grant.id {
+            self.by_id.insert((id, conn, request));
+        }
+        self.due = self.due.min(grant.expires);
+    }
+
+    fn remove(&mut self, conn: u64, request: RequestId, grant: Grant) {
+        let removed = self.by_time.remove(&(grant.expires, conn, request));
+        if let Some(id) = grant.id {
+            self.by_id.remove(&(id, conn, request));
+        }
+        if removed && grant.expires == self.due {
+            self.refresh();
+        }
+    }
+
+    fn revoke(&mut self, id: [u8; 16]) {
+        let under = self
+            .by_id
+            .range((id, 0, 0)..=(id, u64::MAX, RequestId::MAX))
+            .map(|&(_, conn, request)| (conn, request));
+        self.revoked.extend(under);
+        self.refresh();
+    }
+
+    fn take(&mut self, wall: Timestamp, out: &mut Vec<(u64, RequestId)>) {
+        out.append(&mut self.revoked);
+        while let Some(&(at, conn, request)) = self.by_time.first() {
+            if at > wall {
+                break;
+            }
+            self.by_time.pop_first();
+            out.push((conn, request));
+        }
+        self.refresh();
+    }
 }
 
 /// What the gateway keeps for one connection.
@@ -313,6 +419,7 @@ pub struct Gateway<B: Backend> {
     now: Nanos,
     wall: Timestamp,
     stats: GatewayStats,
+    lapses: Lapses,
 }
 
 impl<B: Backend> Gateway<B> {
@@ -327,6 +434,7 @@ impl<B: Backend> Gateway<B> {
             now: 0,
             wall: Timestamp::default(),
             stats: GatewayStats::default(),
+            lapses: Lapses::new(),
         }
     }
 
@@ -377,8 +485,11 @@ impl<B: Backend> Gateway<B> {
     /// [`Check::change`]: crate::Check::change
     /// [`Revoke`]: crate::Revoke
     pub fn change(&mut self, change: &dyn Any) -> usize {
-        let _ = change;
-        0
+        let applied = self.checks.change(change, self.wall);
+        if let Some(revoke) = change.downcast_ref::<Revoke>() {
+            self.lapses.revoke(revoke.id);
+        }
+        applied
     }
 
     /// Whether a subscription's credential has run out by the time set
@@ -386,14 +497,14 @@ impl<B: Backend> Gateway<B> {
     /// owner asks once a round, after [`Gateway::set_time`]: it is one
     /// compare, and a round with nothing due does no other work for it.
     pub fn lapsing(&self) -> bool {
-        false
+        self.wall >= self.lapses.due
     }
 
     /// The earliest time at which the credential of a subscription the
     /// connections hold runs out, if any does: an owner that sleeps
     /// between rounds wakes for it.
     pub fn next_lapse(&self) -> Option<Timestamp> {
-        None
+        self.lapses.by_time.first().map(|&(at, _, _)| at)
     }
 
     /// Adds to `out` the subscriptions whose credential has run out by the
@@ -401,7 +512,7 @@ impl<B: Backend> Gateway<B> {
     /// request id, and forgets them here. The owner ends each one with
     /// [`Gateway::lapse`].
     pub fn lapsed(&mut self, out: &mut Vec<(u64, RequestId)>) {
-        let _ = out;
+        self.lapses.take(self.wall, out);
     }
 
     /// Ends the subscription `request` of `state`, which
@@ -413,11 +524,35 @@ impl<B: Backend> Gateway<B> {
     /// While an unsubscribe for it waits for its answer, nothing is
     /// returned and the subscription stays until that answer, as with
     /// [`Gateway::ended`], but no push for it reaches the carrier from now
-    /// on. Nothing is returned for a subscription the connection does not
-    /// hold.
+    /// on. While its subscribe waits for its answer, nothing is returned
+    /// either: that answer, when it comes, is turned into the refusal, so
+    /// that the client is told once. Nothing is returned for a subscription
+    /// the connection does not hold, or one made under nothing that runs
+    /// out.
     pub fn lapse(&mut self, state: &mut ConnState, request: RequestId) -> Option<Outbound> {
-        let _ = (state, request);
-        None
+        let sub = state.subs.get_mut(&request)?;
+        let grant = sub.grant?;
+        if sub.ending || !sub.answered {
+            sub.cut = true;
+            return None;
+        }
+        let sub = self.end(state, request)?;
+        self.backend
+            .drop_subscription(state.info.id, request, sub.key);
+        Some(Outbound {
+            request,
+            reply: Reply::Refused(lapsed_refusal(grant, self.wall)),
+        })
+    }
+
+    /// Ends a subscription, if the connection holds it, and forgets it in
+    /// the table of credentials that run out.
+    fn end(&mut self, state: &mut ConnState, request: RequestId) -> Option<Sub> {
+        let sub = state.end(request)?;
+        if let Some(grant) = sub.grant {
+            self.lapses.remove(state.info.id, request, grant);
+        }
+        Some(sub)
     }
 
     /// The gateway as one connection's carrier sees it.
@@ -453,12 +588,28 @@ impl<B: Backend> Gateway<B> {
         if is_answer {
             state.in_flight = state.in_flight.saturating_sub(1);
         }
-        let Some(sub) = state.subs.get(&out.request) else {
+        let Some(sub) = state.subs.get_mut(&out.request) else {
             if !is_answer {
                 self.stats.dropped += 1;
             }
             return is_answer;
         };
+        if sub.cut {
+            // Its credential has run out or been revoked: nothing more
+            // reaches the client but what ends it.
+            match &out.reply {
+                Reply::Push { .. } => {
+                    self.stats.dropped += 1;
+                    return false;
+                }
+                Reply::Subscribed { .. } if !sub.ending => {
+                    if let Some(grant) = sub.grant {
+                        out.reply = Reply::Refused(lapsed_refusal(grant, self.wall));
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Reply::Push { topic, .. } | Reply::Lagged { topic, .. } = &mut out.reply
             && *topic == sub.key
         {
@@ -467,8 +618,11 @@ impl<B: Backend> Gateway<B> {
         let ends = match &out.reply {
             Reply::Lagged { .. } | Reply::Refused(_) => true,
             Reply::Unsubscribed => sub.ending,
+            Reply::Subscribed { .. } => {
+                sub.answered = true;
+                false
+            }
             Reply::Push { .. }
-            | Reply::Subscribed { .. }
             | Reply::Accepted { .. }
             | Reply::Rejected { .. }
             | Reply::Answer { .. }
@@ -477,7 +631,7 @@ impl<B: Backend> Gateway<B> {
             | Reply::Blob { .. } => false,
         };
         if ends
-            && let Some(sub) = state.end(out.request)
+            && let Some(sub) = self.end(state, out.request)
             && matches!(out.reply, Reply::Refused(_))
             && !sub.ending
         {
@@ -507,7 +661,7 @@ impl<B: Backend> Gateway<B> {
         match state.subs.get(&request) {
             Some(sub) if sub.ending => None,
             Some(_) => {
-                state.end(request);
+                self.end(state, request);
                 Some(Outbound {
                     request,
                     reply: Reply::Refused(refusal),
@@ -528,6 +682,9 @@ impl<B: Backend> Gateway<B> {
         state.closed = true;
         let id = state.info.id;
         for (request, sub) in std::mem::take(&mut state.subs) {
+            if let Some(grant) = sub.grant {
+                self.lapses.remove(id, request, grant);
+            }
             self.backend.drop_subscription(id, request, sub.key);
         }
         state.held.shrink(0);
@@ -687,6 +844,9 @@ impl<B: Backend> Gateway<B> {
         // the connection has shown it holds the subscription.
         message.principal = Bytes::new();
         message.tenant = Bytes::new();
+        // What the checks know of the credential a subscription is made
+        // under, if it runs out.
+        let mut grant = None;
         if let Some(key) = ending {
             // The unsubscribe goes under the key the subscription was made
             // with.
@@ -697,9 +857,22 @@ impl<B: Backend> Gateway<B> {
                 now: self.now,
                 wall: self.wall,
             };
+            let subscribe = message.kind == Kind::Subscribe;
             let verdict = match shared {
-                Some(shared) => self.checks.run_shared(&mut message, &ctx, shared),
-                None => self.checks.run(&mut message, &ctx),
+                Some(shared) => {
+                    let verdict = self.checks.run_shared(&mut message, &ctx, shared);
+                    if subscribe && verdict == Verdict::Pass {
+                        grant = self.checks.grant_shared(shared);
+                    }
+                    verdict
+                }
+                None => {
+                    let verdict = self.checks.run(&mut message, &ctx);
+                    if subscribe && verdict == Verdict::Pass {
+                        grant = self.checks.grant();
+                    }
+                    verdict
+                }
             };
             if let Verdict::Refuse(refusal) = verdict {
                 self.stats.checks += 1;
@@ -750,7 +923,10 @@ impl<B: Backend> Gateway<B> {
         state.in_flight += 1;
         match kind {
             Kind::Subscribe => {
-                state.subs.insert(request, Sub::new(&key, &sent));
+                state.subs.insert(request, Sub::new(&key, &sent, grant));
+                if let Some(grant) = grant {
+                    self.lapses.add(state.info.id, request, grant);
+                }
             }
             Kind::Unsubscribe => {
                 if let Some(sub) = state.subs.get_mut(&request) {
@@ -935,7 +1111,7 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
     }
 
     fn drop_subscription(&mut self, request: RequestId) {
-        if let Some(sub) = self.state.end(request) {
+        if let Some(sub) = self.gateway.end(self.state, request) {
             let id = self.state.info.id;
             self.gateway.backend.drop_subscription(id, request, sub.key);
         }

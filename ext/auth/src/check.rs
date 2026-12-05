@@ -1,11 +1,12 @@
 //! The authentication check: a token in, a principal out.
 
+use std::any::Any;
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use zr_core::{Refusal, RefusalCode, Timestamp};
-use zr_gateway::{Check, CheckCtx, Message, Verdict};
+use zr_gateway::{Check, CheckCtx, Grant, Message, Revoke, Verdict};
 
 use crate::failures::{DEFAULT_FAILURE_LIMIT, DEFAULT_MAX_SOURCES, FailureLimit, Failures, Source};
 use crate::keys::Keys;
@@ -154,6 +155,22 @@ const SCHEME: &[u8] = b"bearer ";
 /// [`Keys`] no longer verifies any token it signed. Each clone of the check
 /// holds its own set, so a revocation must reach every edge core's clone.
 ///
+/// # Changes while the server runs
+///
+/// Every edge core holds a clone of the check, so new keys and revoked ids
+/// are sent to each as a change ([`Check::change`]), which an edge core
+/// applies between its rounds of work: the check takes [`Keys`], which
+/// replace the keys it holds, and a [`Revoke`], which it holds as
+/// [`TokenAuth::revoke`] would. The server sends them to every edge core
+/// and waits for each to apply them. Verifying a token takes no lock for
+/// it, and reads nothing another thread writes.
+///
+/// A subscription lives on after the message that made it, so the check
+/// also says what it granted that message ([`Check::grant`]): the time from
+/// which the token is refused, which is its expiry plus the leeway, and its
+/// id. A subscription made under a token ends when the token expires or its
+/// id is revoked.
+///
 /// To refuse a principal rather than a token, add a check of your own to
 /// [`Slot::Authenticate`](zr_gateway::Slot::Authenticate) after this one.
 /// Checks in one slot run in the order they were added, so it sees the
@@ -230,6 +247,9 @@ pub struct TokenAuth {
     leeway: u64,
     audiences: Vec<(SocketAddr, Vec<u8>)>,
     revoked: Revoked,
+    /// What the last message checked was granted, if it passed with a
+    /// token.
+    last: Option<Grant>,
 }
 
 /// Why a listener could not be given a name.
@@ -278,6 +298,7 @@ impl TokenAuth {
             leeway: 0,
             audiences: Vec::new(),
             revoked: Revoked::default(),
+            last: None,
         }
     }
 
@@ -492,6 +513,7 @@ impl Check for TokenAuth {
     }
 
     fn check(&mut self, message: &mut Message, ctx: &CheckCtx<'_>) -> Verdict {
+        self.last = None;
         if message.credential.is_empty() {
             if !self.anonymous {
                 return refuse(DETAIL_MISSING);
@@ -516,6 +538,10 @@ impl Check for TokenAuth {
                 if let Some(tenant) = view.tenant {
                     message.tenant = tenant.to_vec().into();
                 }
+                self.last = Some(Grant::new(
+                    Timestamp(view.expires.0.saturating_add(self.leeway)),
+                    view.id.map(|id| *id.as_bytes()),
+                ));
                 return Verdict::Pass;
             }
             Err(error) => error,
@@ -547,6 +573,31 @@ impl Check for TokenAuth {
     /// the tenant check may give one the tenant of its server name.
     fn allows_anonymous(&self) -> bool {
         self.anonymous
+    }
+
+    /// For the last message that passed with a token: the time from which
+    /// the token is refused as expired, its expiry plus the leeway, and its
+    /// id if it has one. Nothing for one that passed without a credential.
+    fn grant(&self) -> Option<Grant> {
+        self.last
+    }
+
+    /// Takes [`Keys`], which replace the keys tokens are verified against,
+    /// and a [`Revoke`], whose id is refused from `wall` on as
+    /// [`TokenAuth::revoke`] would refuse it. A revoke that cannot be held,
+    /// because [`MAX_REVOKED`](crate::MAX_REVOKED) ids are held and none has
+    /// run out, is not applied.
+    fn change(&mut self, change: &dyn Any, wall: Timestamp) -> bool {
+        if let Some(keys) = change.downcast_ref::<Keys>() {
+            self.keys = keys.clone();
+            return true;
+        }
+        if let Some(revoke) = change.downcast_ref::<Revoke>() {
+            return self
+                .revoke(TokenId::new(revoke.id), revoke.until, wall)
+                .is_ok();
+        }
+        false
     }
 }
 
