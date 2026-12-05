@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The fields of the line a run ends with, in the order it prints them.
-const FIELDS: [&str; 42] = [
+const FIELDS: [&str; 45] = [
     "store",
     "order",
     "log",
@@ -51,6 +51,9 @@ const FIELDS: [&str; 42] = [
     "busy_get_p50_ns",
     "busy_get_p99_ns",
     "busy_get_max_ns",
+    "busy_call_p50_ns",
+    "busy_call_p99_ns",
+    "busy_call_max_ns",
     "clock_ns",
     "scanned",
     "scan_s",
@@ -199,6 +202,9 @@ fn check_counts(f: &HashMap<String, String>, records: u64, from: u64, view_entri
         "busy_get_p50_ns",
         "busy_get_p99_ns",
         "busy_get_max_ns",
+        "busy_call_p50_ns",
+        "busy_call_p99_ns",
+        "busy_call_max_ns",
     ] {
         assert!(
             f[name] == "none" || f[name].parse::<u64>().is_ok(),
@@ -657,5 +663,14 @@ fn lookups_made_while_the_view_is_fed_are_timed_beside_those_of_a_still_view() {
     assert!(count(&f, "busy_lookups") > 0);
     assert!(count(&f, "busy_get_p99_ns") >= count(&f, "busy_get_p50_ns"));
     assert!(count(&f, "busy_get_max_ns") >= count(&f, "busy_get_p99_ns"));
+    // The time in the call is part of the time from when the lookup was
+    // due, lookup by lookup, so each of its figures is at most the other's.
+    assert!(count(&f, "busy_call_max_ns") >= count(&f, "busy_call_p99_ns"));
+    assert!(count(&f, "busy_call_p99_ns") >= count(&f, "busy_call_p50_ns"));
+    for figure in ["p50", "p99", "max"] {
+        let call = count(&f, &format!("busy_call_{figure}_ns"));
+        let due = count(&f, &format!("busy_get_{figure}_ns"));
+        assert!(call <= due, "{figure}: {call} in the call, {due} from due");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
