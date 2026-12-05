@@ -30,6 +30,11 @@ const FORMAT_LIMIT: usize = (1 << 28) - 1;
 /// buffer and in the record's, until the engine stops.
 const ENCODED_KEEP: usize = 1 << 20;
 
+/// The fewest bytes a command's record takes besides its key, with its
+/// frame: its version and flags, its time, the lengths of its key and its
+/// reply, its fact count, and the four bytes of the frame.
+const BARE_RECORD: usize = 20;
+
 /// When an outcome is released to the caller.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Durability {
@@ -459,6 +464,15 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
     } else {
         "no message".to_string()
     }
+}
+
+/// The refusal of a record that would be at least `framed` bytes, more than
+/// the `hard` that one append holds.
+fn too_large(framed: usize, hard: usize) -> Refusal {
+    Refusal::new(
+        RefusalCode::TooLarge,
+        format!("the record would be at least {framed} bytes and the most is {hard}"),
+    )
 }
 
 /// What one append of `log` may hold, as the engine counts it, or the
@@ -2182,6 +2196,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 ),
             ));
         }
+        // The key's length is known before anything is written: a key that
+        // takes its record past what one append holds, whatever else the
+        // record has, is refused before a byte of it is copied.
+        let least = key.len().saturating_add(BARE_RECORD);
+        if least > self.hard {
+            return Err((Cause::Record, too_large(least, self.hard)));
+        }
         // The record is written straight into the batch being built, after
         // the records already there, and taken out again if it is refused.
         let start = self.building.byte_len();
@@ -2236,16 +2257,14 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let framed = over.unwrap_or(self.building.byte_len() - start + 4);
         if framed > self.hard {
             self.building.pop();
-            return Err((
-                Cause::Record,
-                Refusal::new(
-                    RefusalCode::TooLarge,
-                    format!(
-                        "the record would be at least {framed} bytes and the most is {}",
-                        self.hard
-                    ),
-                ),
-            ));
+            // What was written of the record, a reply longer than one append
+            // for one, may have grown the batch buffer past what one append
+            // holds. That room is given back here, and not kept until the
+            // engine stops. A record refused for want of room below wrote no
+            // more than one append, so the batch buffer it grew is bounded by
+            // the log, not by the command, and keeps its room for the next.
+            self.building.shrink_to(self.hard);
+            return Err((Cause::Record, too_large(framed, self.hard)));
         }
         // The batch holds the record already: it had room if it holds no
         // more records than it may, and no more bytes.
@@ -2868,6 +2887,13 @@ mod tests {
         e.command(3, &Caller::key(b"a"), None, Command::Deposit(5));
         assert_eq!(settle(&mut e), 1);
         assert_eq!(e.assigned(), Lsn(2));
+    }
+
+    #[test]
+    fn a_bare_record_takes_what_the_key_check_counts_beside_the_key() {
+        let mut bare = Vec::new();
+        RecordWriter::begin(&mut bare, Timestamp(0), None, None, b"", b"").finish();
+        assert_eq!(bare.len() + 4, BARE_RECORD);
     }
 
     /// A key that makes its record longer than one append is refused before
