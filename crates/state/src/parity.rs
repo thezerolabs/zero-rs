@@ -212,13 +212,6 @@ impl Layout {
         (group..self.content).step_by(self.groups as usize)
     }
 
-    /// The content blocks of group `group`, from the last: Q is summed from its highest index
-    /// down, by Horner's rule.
-    fn content_of_from_last(&self, group: u32) -> impl Iterator<Item = u32> + '_ {
-        let count = (self.content - group).div_ceil(self.groups);
-        (0..count).rev().map(move |i| group + i * self.groups)
-    }
-
     /// The parity blocks of group `group`: P, and Q for 14+2.
     pub fn parity_of(&self, group: u32) -> (u32, Option<u32>) {
         let p = self.content + group_slot(self.content, group, self.groups);
@@ -587,17 +580,28 @@ fn group_parity(image: &[u8], layout: &Layout, group: u32) -> (Vec<u8>, Option<V
     let bs = layout.block_size;
     let mut p = vec![0u8; bs];
     let mut q = (layout.parity == Parity::FourteenPlusTwo).then(|| vec![0u8; bs]);
-    sum_group(image, layout, group, &mut p, q.as_deref_mut(), |_, _| {});
+    sum_groups(image, layout, group, 1, &mut p, q.as_deref_mut(), |_, _| {});
     (p, q)
 }
 
-/// Sums group `group` of `image` into `p`, and into `q` when the file has Q, in one pass over
-/// its content blocks: each is handed to `visit` with its place and then summed, into P and
-/// into Q, while it is in cache.
-fn sum_group(
+/// How many groups are summed in one pass: in each row of the groups their blocks lie side by
+/// side, so the file is read in stretches of that many blocks, and their sums, P and Q, take
+/// about 256 KiB, which a processor's second-level cache holds.
+fn groups_at_once(layout: &Layout) -> u32 {
+    let sums = layout.parity.parity_blocks() as usize * layout.block_size;
+    ((256 << 10) / sums).max(1) as u32
+}
+
+/// Sums the `count` groups from group `first` of `image` into `p`, a block for each, and into
+/// `q` as well when the file has Q, in one pass over their content blocks: each is handed to
+/// `visit` with its place and then summed, into P and into Q, while it is in cache. The rows of
+/// the groups are taken from the last, and in each row the groups' blocks, side by side, in
+/// order, so each group's blocks come from its last, as Q's sum by Horner's rule asks.
+fn sum_groups(
     image: &[u8],
     layout: &Layout,
-    group: u32,
+    first: u32,
+    count: u32,
     p: &mut [u8],
     mut q: Option<&mut [u8]>,
     mut visit: impl FnMut(u32, &[u8]),
@@ -607,13 +611,20 @@ fn sum_group(
     if let Some(q) = q.as_deref_mut() {
         q.fill(0);
     }
-    for s in layout.content_of_from_last(group) {
-        let b = block_at(image, bs, s);
-        visit(s, b);
-        xor_into(p, b);
-        if let Some(q) = q.as_deref_mut() {
-            times_two(q);
-            xor_into(q, b);
+    // The first group has the most rows: a group's last row is shorter by the ones after it.
+    let rows = (layout.content - first).div_ceil(layout.groups);
+    for row in (0..rows).rev() {
+        let start = first + row * layout.groups;
+        for s in start..(start + count).min(layout.content) {
+            let at = (s - start) as usize * bs;
+            let b = block_at(image, bs, s);
+            visit(s, b);
+            xor_into(&mut p[at..at + bs], b);
+            if let Some(q) = q.as_deref_mut() {
+                let q = &mut q[at..at + bs];
+                times_two(q);
+                xor_into(q, b);
+            }
         }
     }
 }
@@ -629,17 +640,27 @@ pub fn compute(image: &mut [u8], layout: &Layout) {
 /// the block is in cache, for the trailer.
 fn fill_parity(image: &mut [u8], layout: &Layout, mut crcs: Option<&mut [u32]>) {
     let bs = layout.block_size;
-    let mut p = vec![0u8; bs];
-    let mut q = (layout.parity == Parity::FourteenPlusTwo).then(|| vec![0u8; bs]);
-    for g in 0..layout.groups {
-        sum_group(image, layout, g, &mut p, q.as_deref_mut(), |_, _| {});
-        let (ps, qs) = layout.parity_of(g);
-        for (s, sum) in std::iter::once((ps, &p)).chain(qs.zip(q.as_ref())) {
-            if let Some(crcs) = crcs.as_deref_mut() {
-                crcs[(s - layout.content) as usize] = parity_crc(sum);
+    let most = groups_at_once(layout);
+    let mut p = vec![0u8; most as usize * bs];
+    let mut q = (layout.parity == Parity::FourteenPlusTwo).then(|| p.clone());
+    let mut first = 0;
+    while first < layout.groups {
+        let count = most.min(layout.groups - first);
+        let n = count as usize * bs;
+        let q_n = q.as_deref_mut().map(|q| &mut q[..n]);
+        sum_groups(image, layout, first, count, &mut p[..n], q_n, |_, _| {});
+        for i in 0..count as usize {
+            let (ps, qs) = layout.parity_of(first + i as u32);
+            let sum_p = &p[i * bs..(i + 1) * bs];
+            let sum_q = q.as_deref().map(|q| &q[i * bs..(i + 1) * bs]);
+            for (s, sum) in std::iter::once((ps, sum_p)).chain(qs.zip(sum_q)) {
+                if let Some(crcs) = crcs.as_deref_mut() {
+                    crcs[(s - layout.content) as usize] = parity_crc(sum);
+                }
+                image[s as usize * bs..(s as usize + 1) * bs].copy_from_slice(sum);
             }
-            image[s as usize * bs..(s as usize + 1) * bs].copy_from_slice(sum);
         }
+        first += count;
     }
 }
 
@@ -700,33 +721,43 @@ pub fn find_damage(image: &[u8], layout: &Layout, run: FileId) -> Vec<u32> {
     .ok();
     let mut out = Vec::new();
     let mut parity_crcs = vec![0u32; layout.parity_blocks() as usize];
-    let mut p = vec![0u8; bs];
-    let mut q = (layout.parity == Parity::FourteenPlusTwo).then(|| vec![0u8; bs]);
-    for g in 0..layout.groups {
-        let mut whole = true;
-        sum_group(image, layout, g, &mut p, q.as_deref_mut(), |s, b| {
+    let most = groups_at_once(layout);
+    let mut p = vec![0u8; most as usize * bs];
+    let mut q = (layout.parity == Parity::FourteenPlusTwo).then(|| p.clone());
+    let mut whole = vec![true; most as usize];
+    let mut first = 0;
+    while first < layout.groups {
+        let count = most.min(layout.groups - first);
+        let n = count as usize * bs;
+        whole.fill(true);
+        let q_n = q.as_deref_mut().map(|q| &mut q[..n]);
+        sum_groups(image, layout, first, count, &mut p[..n], q_n, |s, b| {
             if block::check(b, run, s).is_err() {
                 out.push(s);
-                whole = false;
+                whole[(layout.group_of(s) - first) as usize] = false;
             }
         });
-        let (ps, qs) = layout.parity_of(g);
-        let sums = std::iter::once((ps, &p)).chain(qs.zip(q.as_ref()));
-        for (s, sum) in sums {
-            let b = block_at(image, bs, s);
-            let crc = parity_crc(b);
-            parity_crcs[(s - layout.content) as usize] = crc;
-            // A group whose content is not whole cannot check its parity; the trailer's list
-            // can.
-            let damaged = match (&trailer, whole) {
-                (_, true) => b != sum.as_slice(),
-                (Some(t), false) => crc != t.parity_crcs[(s - layout.content) as usize],
-                (None, false) => false,
-            };
-            if damaged {
-                out.push(s);
+        for (i, &whole) in whole[..count as usize].iter().enumerate() {
+            let (ps, qs) = layout.parity_of(first + i as u32);
+            let sum_p = &p[i * bs..(i + 1) * bs];
+            let sum_q = q.as_deref().map(|q| &q[i * bs..(i + 1) * bs]);
+            for (s, sum) in std::iter::once((ps, sum_p)).chain(qs.zip(sum_q)) {
+                let b = block_at(image, bs, s);
+                let crc = parity_crc(b);
+                parity_crcs[(s - layout.content) as usize] = crc;
+                // A group whose content is not whole cannot check its parity; the trailer's
+                // list can.
+                let damaged = match (&trailer, whole) {
+                    (_, true) => b != sum,
+                    (Some(t), false) => crc != t.parity_crcs[(s - layout.content) as usize],
+                    (None, false) => false,
+                };
+                if damaged {
+                    out.push(s);
+                }
             }
         }
+        first += count;
     }
     out.sort_unstable();
     if !trailer.is_some_and(|t| t.agrees(image, layout, run, &out, &parity_crcs)) {
