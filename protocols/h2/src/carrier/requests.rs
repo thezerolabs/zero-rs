@@ -3,7 +3,7 @@
 //! tunnel.
 
 use bytes::{Bytes, BytesMut};
-use zr_gateway::Dispatch;
+use zr_gateway::{Charge, Dispatch};
 use zr_http::{HttpHandler, HttpResponse, body_limit_within, count_too_large};
 
 use super::{Action, H2Carrier, Incoming, PendingHead, Recv, SHORT_OF_MEMORY, Sending, Stream};
@@ -131,7 +131,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                 stream.active = true;
                 self.open_stream(id, stream);
                 request.early = self.early;
-                self.dispatch(id, request, gateway);
+                self.dispatch(id, request, Charge::new(), gateway);
                 if end_stream {
                     self.tunnel_ended(id, gateway);
                 }
@@ -162,7 +162,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                 if end_stream {
                     stream.active = true;
                     self.open_stream(id, stream);
-                    self.dispatch(id, request, gateway);
+                    self.dispatch(id, request, Charge::new(), gateway);
                     return;
                 }
                 stream.incoming = Some(Box::new(Incoming {
@@ -358,8 +358,15 @@ impl<H: HttpHandler> H2Carrier<H> {
         let Some(incoming) = stream.incoming.take() else {
             return;
         };
-        // The body goes to the handler now, so the stream holds it no more.
-        stream.charge.shrink(stream.holds());
+        // The body goes to the handler now, so the stream holds it no more:
+        // its charge goes with the body, unless the stream keeps charging
+        // output of its own.
+        let charge = if stream.holds() == 0 {
+            std::mem::take(&mut stream.charge)
+        } else {
+            stream.charge.shrink(stream.holds());
+            Charge::new()
+        };
         stream.recv = Recv::Ended;
         stream.active = true;
         let Incoming {
@@ -368,7 +375,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         request.body = body.freeze();
         request.early = self.early;
         self.progress(id);
-        self.dispatch(id, request, gateway);
+        self.dispatch(id, request, charge, gateway);
     }
 
     /// The client ended its side of a tunnel. The handler is told that the

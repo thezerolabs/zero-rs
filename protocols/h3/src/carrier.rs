@@ -10,7 +10,9 @@ use zr_gateway::{
 };
 use zr_hcodec::SlidingCount;
 use zr_hcodec::date::{DATE_LEN, http_date};
-use zr_http::{Headers, HttpHandler, HttpOut, HttpResponse, body_limit_within, count_too_large};
+use zr_http::{
+    Headers, HttpHandler, HttpOut, HttpResponse, body_limit_within, count_too_large, hand_over,
+};
 
 use crate::config::H3Config;
 use crate::control::ControlStream;
@@ -1129,8 +1131,14 @@ impl<H: HttpHandler> H3Carrier<H> {
                 };
                 let body = std::mem::take(&mut x.body);
                 // The content goes to the handler now, so the stream holds
-                // it no more.
-                x.charge.shrink(x.holds());
+                // it no more: its charge goes with the content, unless the
+                // stream keeps charging output of its own.
+                let charge = if x.holds() == 0 {
+                    std::mem::take(&mut x.charge)
+                } else {
+                    x.charge.shrink(x.holds());
+                    Charge::new()
+                };
                 if head.content_length.is_some_and(|n| n != body.len() as u64) {
                     self.abandon_for_client(conn, gateway, id, H3_MESSAGE_ERROR);
                     return Ok(());
@@ -1139,7 +1147,14 @@ impl<H: HttpHandler> H3Carrier<H> {
                 let mut request = head.request;
                 request.body = Bytes::from(body);
                 request.early = conn.in_early_data();
-                self.handler.request(id, request, gateway, &mut self.outs);
+                hand_over(
+                    &mut self.handler,
+                    id,
+                    request,
+                    charge,
+                    gateway,
+                    &mut self.outs,
+                );
                 self.apply_outs(conn, gateway);
             }
             Recv::Tunnel => {

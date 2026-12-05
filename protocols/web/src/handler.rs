@@ -1143,6 +1143,67 @@ impl GatewayHandler {
         self.add_to_tally(|t| &t.requests, ended);
         self.add_to_tally(|t| &t.closed, 1);
     }
+
+    /// Takes a complete request, whose body `charge` may already hold, as
+    /// the framing layer handed it over with the charge for it.
+    fn take_request(
+        &mut self,
+        stream: u64,
+        request: HttpRequest,
+        charge: Charge,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        // A stream names one exchange. If a framing layer uses a name again,
+        // the exchange that had it is over.
+        if self.exchanges.contains_key(&stream) {
+            self.stream_closed(stream, gateway);
+        }
+        let connect = request.method.as_ref() == b"CONNECT" || !request.protocol.is_empty();
+        if connect && !request.wants_websocket() {
+            // A CONNECT to another host, or an extended CONNECT for a
+            // protocol other than WebSocket. No binding can serve either, so
+            // both are turned away here, with the status RFC 9220 section 3
+            // asks for.
+            let response = error_response(
+                501,
+                refusal_name(RefusalCode::Unsupported),
+                "CONNECT can open only a WebSocket here",
+            );
+            out.push(HttpOut::Response { stream, response });
+            return;
+        }
+        // A host the listener does not answer for, or a page of an origin it
+        // does not let in, is turned away before any binding sees the
+        // request.
+        if let Err(response) = self.policy().check(&request) {
+            out.push(HttpOut::Response { stream, response });
+            return;
+        }
+        let Some(binding) = self.router.route(&request).cloned() else {
+            let response = error_response(404, "notfound", "no such resource");
+            out.push(HttpOut::Response { stream, response });
+            return;
+        };
+        // The body is held from here on, for as long as the request is in
+        // hand, by the charge the framing layer handed over with it where
+        // there is one. A request whose body cannot be held is turned away
+        // as a whole, before the binding starts on it.
+        let mut origin = Origin::of(&request);
+        origin.charge = charge;
+        let body = origin.body;
+        if body > 0
+            && let Err(refusal) = hold(&mut origin, body, gateway)
+        {
+            let response = binding
+                .refused(&request, &refusal)
+                .unwrap_or_else(|| refusal_response(&refusal));
+            out.push(HttpOut::Response { stream, response });
+            return;
+        }
+        let step = binding.start(request, &self.conn);
+        self.advance(stream, binding, step, origin, gateway, out);
+    }
 }
 
 impl HttpHandler for GatewayHandler {
@@ -1197,53 +1258,18 @@ impl HttpHandler for GatewayHandler {
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
-        // A stream names one exchange. If a framing layer uses a name again,
-        // the exchange that had it is over.
-        if self.exchanges.contains_key(&stream) {
-            self.stream_closed(stream, gateway);
-        }
-        let connect = request.method.as_ref() == b"CONNECT" || !request.protocol.is_empty();
-        if connect && !request.wants_websocket() {
-            // A CONNECT to another host, or an extended CONNECT for a
-            // protocol other than WebSocket. No binding can serve either, so
-            // both are turned away here, with the status RFC 9220 section 3
-            // asks for.
-            let response = error_response(
-                501,
-                refusal_name(RefusalCode::Unsupported),
-                "CONNECT can open only a WebSocket here",
-            );
-            out.push(HttpOut::Response { stream, response });
-            return;
-        }
-        // A host the listener does not answer for, or a page of an origin it
-        // does not let in, is turned away before any binding sees the
-        // request.
-        if let Err(response) = self.policy().check(&request) {
-            out.push(HttpOut::Response { stream, response });
-            return;
-        }
-        let Some(binding) = self.router.route(&request).cloned() else {
-            let response = error_response(404, "notfound", "no such resource");
-            out.push(HttpOut::Response { stream, response });
-            return;
-        };
-        // The body is held from here on, for as long as the request is in
-        // hand. A request whose body cannot be held is turned away as a
-        // whole, before the binding starts on it.
-        let mut origin = Origin::of(&request);
-        let body = origin.body;
-        if body > 0
-            && let Err(refusal) = hold(&mut origin, body, gateway)
-        {
-            let response = binding
-                .refused(&request, &refusal)
-                .unwrap_or_else(|| refusal_response(&refusal));
-            out.push(HttpOut::Response { stream, response });
-            return;
-        }
-        let step = binding.start(request, &self.conn);
-        self.advance(stream, binding, step, origin, gateway, out);
+        self.take_request(stream, request, Charge::new(), gateway, out);
+    }
+
+    fn request_held(
+        &mut self,
+        stream: u64,
+        request: HttpRequest,
+        charge: Charge,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        self.take_request(stream, request, charge, gateway, out);
     }
 
     fn tunnel_data(

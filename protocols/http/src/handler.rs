@@ -161,6 +161,29 @@ pub trait HttpHandler: Send {
     fn next_timeout(&self) -> Option<Nanos>;
 }
 
+/// Hands `request`, whose body has arrived in full, to `handler` on
+/// `stream`, with `charge` made to hold the body: the bytes a framing layer
+/// charged for the body go over with it rather than back to the budget, to
+/// be taken again at once. Where the budget has no room for the part of the
+/// body not charged yet, or there is no body, the charge is let go and the
+/// request is handed over alone, for the handler to charge as it can.
+pub fn hand_over<H: HttpHandler + ?Sized>(
+    handler: &mut H,
+    stream: u64,
+    request: HttpRequest,
+    mut charge: Charge,
+    gateway: &mut dyn Dispatch,
+    out: &mut Vec<HttpOut>,
+) {
+    let body = request.body.len();
+    if body > 0 && charge.hold(gateway.budget(), body) {
+        handler.request_held(stream, request, charge, gateway, out);
+    } else {
+        drop(charge);
+        handler.request(stream, request, gateway, out);
+    }
+}
+
 /// The limit on a request body: the handler's `limit`, and no more than all
 /// of `budget`, which for a connection's share is its ceiling. A larger body
 /// could never be held, however long the client waited, so a framing layer

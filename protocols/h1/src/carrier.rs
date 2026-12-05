@@ -11,7 +11,7 @@ use zr_gateway::{
 use zr_hcodec::date::{DATE_LEN, http_date};
 use zr_http::{
     Headers, HttpHandler, HttpOut, HttpRequest, HttpResponse, body_limit_within, count_too_large,
-    reason,
+    hand_over, reason,
 };
 
 use crate::config::H1Config;
@@ -668,13 +668,27 @@ impl<H: HttpHandler> H1Carrier<H> {
         request.body = body;
         request.early = conn.in_early_data();
         // The body goes to the handler now, which charges it for as long as
-        // the request is in hand, so the connection holds it no more.
-        self.charge.shrink(self.pending);
+        // the request is in hand, so the connection holds it no more: it
+        // hands over its charge with the body, unless it keeps charging
+        // output that waits.
+        let charge = if self.pending == 0 {
+            std::mem::take(&mut self.charge)
+        } else {
+            self.charge.shrink(self.pending);
+            Charge::new()
+        };
         self.deadline = None;
         self.phase = Phase::Handling;
         let mut outs = std::mem::take(&mut self.scratch);
-        self.handler
-            .request(self.exchange.stream, request, gateway, &mut outs);
+        let stream = self.exchange.stream;
+        hand_over(
+            &mut self.handler,
+            stream,
+            request,
+            charge,
+            gateway,
+            &mut outs,
+        );
         self.apply(&mut outs, conn, gateway, now);
         self.scratch = outs;
     }

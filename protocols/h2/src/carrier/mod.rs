@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use bytes::{Bytes, BytesMut};
 use zr_core::Nanos;
 use zr_gateway::{Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Pace, StreamId};
-use zr_http::{HttpHandler, HttpOut, HttpRequest};
+use zr_http::{HttpHandler, HttpOut, HttpRequest, hand_over};
 
 use crate::config::H2Config;
 use crate::frame::{self, DEFAULT_WINDOW, MAX_FRAME_SIZE, MAX_WINDOW, error, setting};
@@ -891,10 +891,22 @@ impl<H: HttpHandler> H2Carrier<H> {
 
     /// Hands a request, or the first of a tunnel, to the handler and does
     /// what it asks.
-    fn dispatch(&mut self, id: u32, request: HttpRequest, gateway: &mut dyn Dispatch) {
+    fn dispatch(
+        &mut self,
+        id: u32,
+        request: HttpRequest,
+        charge: Charge,
+        gateway: &mut dyn Dispatch,
+    ) {
         let mut outs = std::mem::take(&mut self.scratch);
-        self.handler
-            .request(u64::from(id), request, gateway, &mut outs);
+        hand_over(
+            &mut self.handler,
+            u64::from(id),
+            request,
+            charge,
+            gateway,
+            &mut outs,
+        );
         self.apply(&mut outs, gateway);
         self.scratch = outs;
     }
