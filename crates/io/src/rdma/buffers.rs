@@ -3778,6 +3778,35 @@ mod tests {
     }
 
     #[test]
+    fn a_poll_that_emptied_the_queue_before_a_destroy_frees_none_of_the_destroyed_pairs_room() {
+        let (fake, mut owner, slot) = owner(SMALL);
+        let first = owner.create_pair(slot).expect("a pair");
+        assert_eq!(owner.post_receives(slot), Ok(4));
+        // A poll that finds the queue empty, before the close: the fake's
+        // poll flushes a pair in the error state first.
+        assert!(owner.poll().expect("polls").is_none(), "nothing completed");
+        owner.close(slot);
+        fake.world().flush();
+        let now = Instant::now();
+        assert_eq!(owner.hand_over(slot, first.generation, now), Ok(()));
+        assert_eq!(owner.drain(now + BOUND), DESTROYED, "at the bound");
+        // Its six completions are still queued, and no poll has run since
+        // the destroy: their room is held.
+        let second = owner
+            .create_pair(slot)
+            .expect("a generation beside what is queued");
+        assert_eq!(owner.close(slot), Some(second));
+        let requests = SMALL.requests();
+        assert_eq!(
+            owner.create_pair(slot),
+            Err(Refused::NoRoom {
+                needed: requests,
+                left: 2 * requests - requests - 6,
+            })
+        );
+    }
+
+    #[test]
     fn a_pairs_sends_at_full_depth_fit_the_room_made_for_them_with_the_pair() {
         let (_fake, mut owner, slot) = owner(SMALL);
         owner.create_pair(slot).expect("a pair");
