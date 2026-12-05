@@ -269,6 +269,27 @@ fn a_first_unit_of_the_newest_segment_left_as_noise_is_a_segment_never_written()
     goes_on(&disk, &clock, model, "the newest segment");
 }
 
+/// On a unit larger than the blocks a disk writes, as a page of 16 KiB
+/// over blocks of 4 KiB, a crash can leave a block that holds nothing but a
+/// batch's padding as noise, the batch before it whole: the end of the log
+/// is before that batch too.
+#[test]
+fn padding_a_torn_write_left_as_noise_is_the_torn_end_of_the_log() {
+    let (disk, clock) = sim(14, Some(16 * 1024));
+    let mut wal = open(&disk).unwrap();
+    // Two batches of one unit each, the first after the segment's header:
+    // the third starts at 32 KiB, and its last block is padding.
+    let model = appended(&mut wal, &clock, &[700, 700]);
+    append(&mut wal, &clock, &[vec![9u8; 900]]).unwrap();
+    drop(wal);
+    let bytes = disk.read_file("wal", &segment(1)).unwrap();
+    assert_eq!(&bytes[8 * 4096..8 * 4096 + 4], b"ZRB3");
+    assert!(bytes[9 * 4096..12 * 4096].iter().all(|b| *b == 0));
+    noise(&disk, 1, 11 * 4096..12 * 4096);
+    disk.crash();
+    goes_on(&disk, &clock, model, "noise in the padding");
+}
+
 /// Noise is told from damage: a header damaged in its magic alone, a unit
 /// of noise that a whole batch follows, and noise after a close in order,
 /// when nothing was being written, are reported as they were.
@@ -431,6 +452,23 @@ fn acknowledged_records_survive_crashes_that_tear_whole_blocks_on_the_default_un
         ..Faults::default()
     };
     let failed = failures(0..400, None, &faults);
+    assert!(
+        failed.is_empty(),
+        "{} seeds failed: {failed:?}",
+        failed.len()
+    );
+}
+
+/// The same on a unit of 16 KiB, the page of Apple Silicon, over blocks of
+/// 4 KiB: a crash can leave any block of a batch as noise, its header's,
+/// its body's or its padding's.
+#[test]
+fn acknowledged_records_survive_crashes_that_tear_whole_blocks_on_a_unit_of_16_kib() {
+    let faults = Faults {
+        crash_tear_block: (1, 1),
+        ..Faults::default()
+    };
+    let failed = failures(0..400, Some(16 * 1024), &faults);
     assert!(
         failed.is_empty(),
         "{} seeds failed: {failed:?}",
