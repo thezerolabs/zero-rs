@@ -551,6 +551,20 @@ fn end_with(h: &mut Harness, stream: StreamId, bytes: &[u8]) {
 }
 
 #[test]
+fn a_body_is_handed_to_the_handler_with_the_charge_that_holds_it() {
+    // The charge for the content goes to the handler with it, so its bytes
+    // are not given back to the budget only to be taken again at once.
+    let budget = Budget::new(1 << 20);
+    let mut h = Harness::new();
+    h.gateway.budget = budget.clone();
+    let mut bytes = request("POST", "/echo", &[("content-length", "5")]);
+    bytes.extend(data(b"hello"));
+    assert_eq!(h.roundtrip(&bytes).text(), "hello");
+    assert_eq!(h.script().handed, vec![(5, 5)]);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn bodies_past_the_memory_budget_are_refused_until_others_end() {
     // Eight connections with bodies arriving, and room for four of them.
     let budget = Budget::new(4 * 40_000 + 1000);

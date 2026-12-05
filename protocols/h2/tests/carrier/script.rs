@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use bytes::Bytes;
 use zero_rs_h2::H2Carrier;
 use zr_core::Nanos;
-use zr_gateway::{Dispatch, Outbound};
+use zr_gateway::{Charge, Dispatch, Outbound};
 use zr_http::{HttpHandler, HttpOut, HttpRequest, HttpResponse};
 
 /// The name of the carrier under test.
@@ -53,6 +53,9 @@ pub struct Script {
     pub at_tick: Vec<HttpOut>,
     /// The stream of every head looked at.
     pub heads: Vec<u64>,
+    /// For each request handed over with the charge that holds its body:
+    /// what the charge held, and what the budget had charged, then.
+    pub handed: Vec<(usize, usize)>,
     /// The exchanges the handler holds: handed over and not ended.
     held: HashSet<u64>,
 }
@@ -84,6 +87,7 @@ impl Script {
             timer: None,
             at_tick: Vec::new(),
             heads: Vec::new(),
+            handed: Vec::new(),
             held: HashSet::new(),
         }
     }
@@ -152,6 +156,19 @@ impl HttpHandler for Script {
             .iter()
             .find(|(path, _)| path.as_bytes() == &head.path[..])
             .map_or(self.limit, |(_, limit)| *limit)
+    }
+
+    fn request_held(
+        &mut self,
+        stream: u64,
+        request: HttpRequest,
+        charge: Charge,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        self.handed.push((charge.bytes(), gateway.budget().used()));
+        drop(charge);
+        self.request(stream, request, gateway, out);
     }
 
     fn request(

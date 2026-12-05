@@ -10,7 +10,7 @@ use zero_rs_h3::{H3Carrier, H3Config, frame, qpack, varint};
 use zr_core::{Nanos, Timestamp};
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
-    Carrier, CloseReason, ConnEvent, ConnInfo, Connection, Dispatch, Outbound, Read, Reply,
+    Carrier, Charge, CloseReason, ConnEvent, ConnInfo, Connection, Dispatch, Outbound, Read, Reply,
     StreamError, StreamId, StreamKind,
 };
 use zr_http::{HttpHandler, HttpOut, HttpRequest, HttpResponse};
@@ -63,6 +63,9 @@ pub struct Script {
     pub ended: BTreeSet<u64>,
     /// The stream of every head looked at.
     pub heads: Vec<u64>,
+    /// For each request handed over with the charge that holds its body:
+    /// what the charge held, and what the budget had charged, then.
+    pub handed: Vec<(usize, usize)>,
 }
 
 /// Whether a request is turned down at its head: one for a path under
@@ -124,6 +127,19 @@ impl HttpHandler for Script {
         } else {
             1 << 20
         }
+    }
+
+    fn request_held(
+        &mut self,
+        stream: u64,
+        request: HttpRequest,
+        charge: Charge,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        self.handed.push((charge.bytes(), gateway.budget().used()));
+        drop(charge);
+        self.request(stream, request, gateway, out);
     }
 
     fn request(

@@ -525,6 +525,21 @@ fn output_that_finds_the_whole_budget_full_and_not_its_own_share_does_not_count(
 }
 
 #[test]
+fn a_body_is_handed_to_the_handler_with_the_charge_that_holds_it() {
+    // The stream's charge for the body goes to the handler with it, so its
+    // bytes are not given back to the budget only to be taken again at once.
+    let mut s = Session::open(H2Config::default());
+    let budget = Budget::new(1 << 20);
+    s.gateway.budget = budget.clone();
+    s.post(1, "/", b"hello");
+    let got = s.exchange(1);
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.body, b"hello");
+    assert_eq!(s.script().handed, vec![(5, 5)]);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn resets_after_an_answer_of_the_carriers_own_and_for_a_handlers_fault_do_not_count() {
     let mut s = Session::open_with(
         H2Config {

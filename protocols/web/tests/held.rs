@@ -9,8 +9,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use support::*;
 use zero_rs_web::{Router, WebLimits};
-use zr_gateway::{Budget, ConnInfo, Message, Reply};
-use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
+use zr_gateway::{Budget, Charge, ConnInfo, Message, Reply};
+use zr_http::{HttpBinding, HttpHandler, HttpRequest, HttpResponse, State, Step};
 
 /// A body of a thousand bytes.
 static BODY: [u8; 1000] = [b'b'; 1000];
@@ -123,6 +123,34 @@ fn the_body_and_what_the_binding_keeps_are_charged_until_the_response_is_queued(
     let response = only_response(f.reply(third, answer(100)), 1);
     assert_eq!((response.status, text(&response)), (200, "600"));
     assert_eq!(f.gateway.budget.used(), 0, "all of it back once answered");
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_body_handed_over_with_its_charge_is_held_by_that_charge_and_not_taken_again() {
+    // The framing layer charged the body to its own budget. The handler
+    // keeps that charge, and what it holds later is added to it, so the
+    // budget it was given itself is never touched.
+    let mut f = keeper(1 << 20);
+    let carrier = Budget::new(1 << 20);
+    let mut charge = Charge::new();
+    assert!(charge.hold(&carrier, BODY.len()));
+    let mut out = Vec::new();
+    f.handler
+        .request_held(1, post("/2", &BODY), charge, &mut f.gateway, &mut out);
+    assert!(out.is_empty());
+    assert_eq!(carrier.used(), 1000, "the body, while the first call waits");
+    assert_eq!(f.gateway.budget.used(), 0);
+
+    let first = asked(&mut f);
+    assert!(f.reply(first, answer(300)).is_empty());
+    assert_eq!(carrier.used(), 1300, "and the reply kept");
+    assert_eq!(f.gateway.budget.used(), 0);
+
+    let second = asked(&mut f);
+    let response = only_response(f.reply(second, answer(200)), 1);
+    assert_eq!((response.status, text(&response)), (200, "500"));
+    assert_eq!(carrier.used(), 0, "all of it back once answered");
     assert!(f.is_idle());
 }
 

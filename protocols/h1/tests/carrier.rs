@@ -1035,6 +1035,18 @@ fn abandoned_for(h: &mut Harness, why: &str) -> bool {
 }
 
 #[test]
+fn a_body_is_handed_to_the_handler_with_the_charge_that_holds_it() {
+    // The charge for the body goes to the handler with it, so its bytes are
+    // not given back to the budget only to be taken again at once.
+    let budget = Budget::new(1 << 20);
+    let mut h = part_upload(&budget);
+    h.send([b'x'; 10_000]);
+    assert_eq!(String::from_utf8(h.recv()).unwrap(), ok("hello"));
+    assert_eq!(h.script().handed, vec![(50_000, 50_000)]);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn a_body_is_charged_by_the_carrier_only_until_the_handler_has_it() {
     // The handler charges the body of a request it has been handed, against
     // the same budget, for as long as the request is in hand. The carrier's
