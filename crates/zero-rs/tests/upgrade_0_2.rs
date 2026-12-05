@@ -379,10 +379,13 @@ fn segments(data: &Path, p: PartitionId) -> Vec<u64> {
         .collect()
 }
 
+fn segment_bytes(data: &Path, p: PartitionId, seq: u64) -> Vec<u8> {
+    fs::read(log_dir(data, p).join(format!("{seq:010}.seg"))).unwrap()
+}
+
 /// The first eight bytes of a log segment: its magic and its format.
 fn segment_magic(data: &Path, p: PartitionId, seq: u64) -> [u8; 8] {
-    let bytes = fs::read(log_dir(data, p).join(format!("{seq:010}.seg"))).unwrap();
-    bytes[..8].try_into().unwrap()
+    segment_bytes(data, p, seq)[..8].try_into().unwrap()
 }
 
 /// Every record of a partition's log, read with this build's log alone.
@@ -689,8 +692,9 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
     let scratch = Scratch::new("open");
 
     // What 0.2.0 left: logs of format 1 in several segments, released from
-    // their start, and in each partition a snapshot within what its log
-    // holds, so that a balance comes from the snapshot and the records after.
+    // their start, with a segment made ahead, and in each partition a
+    // snapshot within what its log holds, so that a balance comes from the
+    // snapshot and the records after.
     let data = scratch.copy("data");
     for p in 0..x.partitions {
         let (log, segs) = (&x.logs[&p], &x.segments[&p]);
@@ -712,13 +716,20 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
             x.sinks[&p], log.last,
             "p{p}: the sink of 0.2.0 had followed"
         );
-        for seq in segs {
+        // Each segment is of format 1 but the last, which 0.2.0 made ahead
+        // of need and left as it made it: zeros, with no header.
+        let (ahead, written) = segs.split_last().unwrap();
+        for seq in written {
             assert_eq!(
                 &segment_magic(&data, p, *seq),
                 FORMAT_1,
                 "p{p}: segment {seq}"
             );
         }
+        assert!(
+            segment_bytes(&data, p, *ahead).iter().all(|&b| b == 0),
+            "p{p}: segment {ahead}, made ahead, holds only zeros"
+        );
     }
     for key in &x.early {
         assert!(x.holds.accounts.contains_key(key), "{key}");
