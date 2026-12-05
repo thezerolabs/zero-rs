@@ -716,6 +716,44 @@ pub(crate) fn torn_header(h: &[u8], offset: u64, format: Format) -> Torn {
     Torn::No
 }
 
+/// What the magic of every batch header starts with: the byte after it is
+/// the number of the batch's format.
+const FRAME_MAGIC_STEM: [u8; 3] = *b"ZRB";
+
+/// Whether `h`, the bytes where a batch header of `seal`'s format goes,
+/// which are not zero and not a valid header, are noise: what a disk that
+/// writes in blocks can leave of a unit it was writing when the power went
+/// (D507), rather than a header that was written whole and damaged since.
+/// They do not start as the magic of a batch of any format does, a later
+/// one's too, and with the magic of this one put back their checksum still
+/// fails: a header whose magic alone was damaged is not noise.
+pub(crate) fn noise(h: &[u8], seal: Seal) -> bool {
+    let len = seal.format.frame_header();
+    if h.len() < len || h[..FRAME_MAGIC_STEM.len()] == FRAME_MAGIC_STEM {
+        return false;
+    }
+    let mut mended = h[..len].to_vec();
+    mended[..4].copy_from_slice(&seal.format.frame_magic());
+    seal.check(&mended[..len - 4])
+        .is_some_and(|check| check != u32_at(&mended, len - 4))
+}
+
+/// Whether `b`, the bytes where a segment header goes, which are not zero
+/// and do not decode as one, are noise, as [`noise`] has it for a batch
+/// header: they do not start as the magic of a segment of any format does,
+/// a later one's too, and with the magic of no format put back do they
+/// decode.
+pub(crate) fn segment_noise(b: &[u8]) -> bool {
+    if b.len() < SEG_HEADER || b[..SEGMENT_MAGIC_STEM.len()] == SEGMENT_MAGIC_STEM {
+        return false;
+    }
+    let mut mended = b[..SEG_HEADER].to_vec();
+    !Format::ALL.into_iter().any(|format| {
+        mended[..8].copy_from_slice(&format.segment_magic());
+        SegHeader::decode(&mended).is_some()
+    })
+}
+
 /// Whether a valid batch header for a batch at `next` or later lies
 /// anywhere from `from` to `size`, at any byte offset. `seals` is the seal
 /// of the segment, or, if its header is lost, each seal its batches may be
@@ -928,12 +966,17 @@ impl SegReader {
             });
         }
         // The padding was zeros before the batch was written and the batch
-        // wrote zeros over it, so no crash leaves anything else there
-        // (D401).
+        // wrote zeros over it (D401). A crash can still leave a block of it
+        // as noise on a disk that writes in blocks, where the padding takes
+        // a whole block of a unit larger than the blocks: torn, as a body
+        // that fails its checksum is (D507).
         if !zero(&self.buf[start + body_len..start + whole]) {
             return Ok(Scan::Bad {
                 why: "batch padding is not zero",
-                torn: DAMAGED,
+                torn: Torn::Maybe {
+                    zeros_from: Some(end),
+                    batch_from: None,
+                },
             });
         }
         self.body = (start, body_len);
@@ -2734,17 +2777,24 @@ mod tests {
     }
 
     #[test]
-    fn padding_that_is_not_zero_is_damage_and_never_a_torn_write() {
+    fn padding_that_is_not_zero_is_torn_only_where_nothing_but_zeros_follows() {
         let records = three_records();
         let mut b = Vec::new();
         encode_frame(&mut b, Lsn(1), 0, 0, &records, 40);
         let last = b.len() - 1;
         b[last] = 1;
+        let end = SEG_HEADER as u64 + b.len() as u64;
         let mut r = segment_of(&[b], 4096);
         match r.scan(SEG_HEADER as u64, 4096).unwrap() {
             Scan::Bad { why, torn } => {
                 assert_eq!(why, "batch padding is not zero");
-                assert_eq!(torn, Torn::No);
+                assert_eq!(
+                    torn,
+                    Torn::Maybe {
+                        zeros_from: Some(end),
+                        batch_from: None
+                    }
+                );
             }
             _ => panic!("padding that is not zero was taken"),
         }

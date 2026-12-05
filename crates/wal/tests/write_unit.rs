@@ -290,9 +290,9 @@ fn padding_a_torn_write_left_as_noise_is_the_torn_end_of_the_log() {
     goes_on(&disk, &clock, model, "noise in the padding");
 }
 
-/// Noise is told from damage: a header damaged in its magic alone, a unit
-/// of noise that a whole batch follows, and noise after a close in order,
-/// when nothing was being written, are reported as they were.
+/// Noise is told from damage: a header damaged in its magic alone, padding
+/// or a unit of noise that a whole batch follows, and noise after a close
+/// in order, when nothing was being written, are reported as they were.
 #[test]
 fn damage_that_a_torn_write_does_not_explain_is_reported_as_before() {
     let corrupt = |what: &str, harm: &dyn Fn(&SimDisk)| {
@@ -322,6 +322,9 @@ fn damage_that_a_torn_write_does_not_explain_is_reported_as_before() {
     });
     corrupt("a bit of the newest segment's magic", &|disk| {
         assert!(disk.corrupt("wal", &segment(2), 1, 0x10));
+    });
+    corrupt("a byte of padding before a whole batch", &|disk| {
+        assert!(disk.corrupt("wal", &segment(2), 4096 + 900, 0x01));
     });
     corrupt("noise before a whole batch", &|disk| {
         noise(disk, 2, 4096..2 * 4096);

@@ -10,8 +10,8 @@ use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
     CLOSED_LEN, CLOSED_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD, SEG_HEADER, Scan,
-    Seal, SegHeader, SegReader, Torn, batch_after, encode_frame, formats_read, frame_len,
-    parse_segment_name, segment_name, unknown_format,
+    Seal, SegHeader, SegReader, Torn, batch_after, encode_frame, formats_read, frame_len, noise,
+    parse_segment_name, segment_name, segment_noise, unknown_format,
 };
 use crate::reader::WalReader;
 
@@ -664,6 +664,21 @@ fn overlay(buf: &mut [u8], at: u64, bytes: &[u8], bytes_at: u64) -> bool {
     true
 }
 
+/// Whether the bytes where a batch header of `seal`'s format goes at
+/// `offset` in `file` are noise (D507).
+fn noise_at(file: &dyn File, offset: u64, seal: Seal) -> io::Result<bool> {
+    let mut h = vec![0u8; seal.format.frame_header()];
+    let mut got = 0;
+    while got < h.len() {
+        let n = file.read_at(offset + got as u64, &mut h[got..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        got += n;
+    }
+    Ok(noise(&h, seal))
+}
+
 /// Where the last segment ends.
 struct End {
     file: Box<dyn File>,
@@ -690,6 +705,14 @@ struct End {
 /// What lies after the last whole batch is searched for a batch that goes on
 /// from it, under the segment's seal: in a keyed segment, bytes that a
 /// record of the torn batch holds are not one (DX11310).
+///
+/// In a segment whose batches all end on its files' write unit, the next
+/// batch starts on the unit, and a crash while it was being written can have
+/// left each unit it was going into as noise, with no sector of it written
+/// or kept whole, on a disk that writes in blocks. Noise where its header
+/// goes is the end of the log, as long as no batch that goes on from it
+/// follows, whatever follows it, and no close in order says the log ended
+/// there (D507).
 fn find_end(
     dir: &dyn Dir,
     info: SegInfo,
@@ -705,6 +728,9 @@ fn find_end(
     // segment's first batch: they were one write.
     let mut last_start = 0;
     let mut trusted = false;
+    // The write unit, while every batch so far ends on it.
+    let unit = unit_of(reader.file())?;
+    let mut on_unit = unit > 1;
     loop {
         match reader.scan(offset, info.size)? {
             Scan::Frame(batch) => {
@@ -721,6 +747,7 @@ fn find_end(
                 offset = batch.end;
                 next = Lsn(next.0 + batch.count as u64);
                 chain = batch.hash;
+                on_unit &= offset.is_multiple_of(unit);
             }
             Scan::End => {
                 // A record naming the last position there is names no
@@ -766,6 +793,14 @@ fn find_end(
                         };
                         zeros && no_batch
                     }
+                };
+                let is_tail = is_tail || {
+                    let file = reader.file();
+                    on_unit
+                        && closed.is_none()
+                        && offset.is_multiple_of(unit)
+                        && noise_at(file, offset, seal)?
+                        && !batch_after(file, offset, info.size, next, &[seal])?
                 };
                 if !is_tail {
                     return Err(corrupt(next, why));
@@ -912,6 +947,14 @@ impl Wal {
                 } else {
                     check_headless(&*file, seq, got as u64, keyed.map(|(_, s)| s))?;
                 }
+                true
+            } else if got == SEG_HEADER && closed.is_none() && segment_noise(&head) {
+                // A first write that a crash left as noise from the start of
+                // the segment, on a disk that writes in blocks: the header
+                // and the batch that went with it in one write. As where the
+                // header is zeros, a batch later in the file shows that the
+                // segment was in use (D507).
+                check_headless(&*file, seq, SEG_HEADER as u64, keyed.map(|(_, s)| s))?;
                 true
             } else {
                 // A first write that stopped inside the header.
