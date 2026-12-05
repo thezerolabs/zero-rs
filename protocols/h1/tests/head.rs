@@ -5,7 +5,7 @@
 mod support;
 
 use support::{Harness, Tail, ok};
-use zr_gateway::{Connection, StreamId};
+use zr_gateway::{Carrier, Connection, StreamId};
 
 /// The most the carrier reads at once, and so the most of a body that can
 /// have come in with a head.
