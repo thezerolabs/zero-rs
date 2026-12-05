@@ -91,12 +91,14 @@ pub struct Config {
     /// the removal of their files.
     pub release_step: usize,
     /// How long the log must hold at most a quarter of the batches its room
-    /// has space for, at every tick, before it gives back the room it no
-    /// longer needs, at the first tick after that when every batch is
-    /// committed, no read waits and no write or release is under way. It
-    /// keeps room for twice its length, up to a power of two, and never less
-    /// than a release step or a pipeline of batches. Zero turns trimming
-    /// off.
+    /// has space for, at every tick, before it hands the room it no longer
+    /// needs back to the allocator, at the first tick after that when every
+    /// batch is committed, no read waits and no write or release is under
+    /// way. It keeps room for twice its length, up to a power of two, and
+    /// never less than a release step or a pipeline of batches. The
+    /// allocator returns the room to the system only when it is a mapping
+    /// of its own; room in a larger heap stays resident, for the process's
+    /// later allocations. Zero turns trimming off.
     pub trim_after: Nanos,
     /// The most bytes of a snapshot in one message. It must leave room for
     /// the rest of the message within the largest message the links carry.

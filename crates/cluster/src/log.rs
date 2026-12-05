@@ -40,8 +40,9 @@ pub(crate) struct Entry {
 /// The batches are a ring, so that a release, which takes them from the
 /// front while the replica's thread waits, moves none of those that stay:
 /// it costs what goes, never what stays. The ring keeps its room once it
-/// has grown, as a release or a rebase leaves it, until a trim gives back
-/// what a log that stayed short no longer needs ([`Log::trim`]); it grows
+/// has grown, as a release or a rebase leaves it, until a trim hands back
+/// to the allocator what a log that stayed short no longer needs
+/// ([`Log::trim`]); it grows
 /// only when the log is longer than its room, so its room is what the
 /// log's longest held, as with a plain vector. Unlike a plain vector, which
 /// touched only the longest length it held, a ring that runs round its end
@@ -371,10 +372,13 @@ impl Log {
     /// load, whose shortest length is at least half its longest, is thus
     /// never trimmed, however long it is quiet, and one whose length swings
     /// wider than that is trimmed at most once each `after`. A trim moves
-    /// the batches the log holds, at most a quarter of its room, and gives
-    /// the rest of the room back to the system; its time is mostly the
-    /// latter, up to 96 MiB at the default bound, for a full log that a
-    /// rebase emptied.
+    /// the batches the log holds, at most a quarter of its room, and hands
+    /// the rest of the room back to the allocator. The allocator returns it
+    /// to the system when the room is a mapping of its own; when the room
+    /// lies in a larger heap it keeps it for the process's later
+    /// allocations, and the process's resident bytes do not fall. The
+    /// trim's time is mostly that return to the system, up to 96 MiB at the
+    /// default bound, for a full log that a rebase emptied.
     pub fn trim(&mut self, now: Nanos, after: Nanos, floor: usize, quiet: bool) -> bool {
         let target = (2 * self.entries.len()).max(floor).next_power_of_two();
         if after == 0 || target >= self.entries.capacity() {

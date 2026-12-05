@@ -1489,7 +1489,8 @@ impl Replica {
 
     /// How many batches its log has room for before it grows: the room of
     /// the buffer that holds one entry of a fixed size per batch. The room
-    /// stays as the longest log left it, until a trim gives it back.
+    /// stays as the longest log left it, until a trim hands it back to the
+    /// allocator.
     pub fn log_room(&self) -> usize {
         self.log.room()
     }
