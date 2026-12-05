@@ -154,8 +154,9 @@ fn a_request_and_a_push_allocate_little() {
     let every = per_push("*");
     let some = per_push("Email");
     println!("allocations per push: {every:.2} with every type, {some:.2} with some types");
-    // A change sent as it came is copied once, into the buffer the event
-    // goes out in. One that is written anew needs its own buffer too.
+    // A change is copied once, into the buffer the event goes out in, as it
+    // came or as it is written anew: what it is written into is kept from
+    // one push to the next.
     assert!(every <= 1.0, "{every} allocations for each push");
-    assert!(some <= 3.0, "{some} allocations for each push");
+    assert!(some <= 1.0, "{some} allocations for each push");
 }
