@@ -656,6 +656,25 @@ fn disk_log(options: &ViewOptions) -> DiskLog {
     }
 }
 
+/// A reader of the log that ends at `last`: of the log on disk when there
+/// is one, or else of a log made as it is read, in `shape`.
+fn log_reader(disk: Option<&DiskLog>, shape: Shape, last: u64) -> Box<dyn LogReader> {
+    match disk {
+        Some(disk) => {
+            let inner = disk
+                .log
+                .reader()
+                .unwrap_or_else(|e| panic!("the log gave no reader: {e}"));
+            Box::new(Upto { inner, last })
+        }
+        None => Box::new(MadeLog {
+            shape,
+            last,
+            record: Vec::new(),
+        }),
+    }
+}
+
 /// Appends `records` and waits until they are durable.
 fn append(log: &mut dyn Log, records: &Records) -> Result<(), LogError> {
     log.begin_append(records)?;
@@ -740,25 +759,6 @@ fn measure(options: &ViewOptions) -> Figures {
 
     // The log.
     let mut disk = options.disk_log.then(|| disk_log(options));
-    let reader = |disk: &Option<DiskLog>| -> Box<dyn LogReader> {
-        match disk {
-            Some(disk) => {
-                let inner = disk
-                    .log
-                    .reader()
-                    .unwrap_or_else(|e| panic!("the log gave no reader: {e}"));
-                Box::new(Upto {
-                    inner,
-                    last: records,
-                })
-            }
-            None => Box::new(MadeLog {
-                shape,
-                last: records,
-                record: Vec::new(),
-            }),
-        }
-    };
 
     // The view, empty at `from`.
     let before = resident();
@@ -782,7 +782,7 @@ fn measure(options: &ViewOptions) -> Figures {
         Arc::new(Feed),
         Box::new(Latest),
         view.clone(),
-        reader(&disk),
+        log_reader(disk.as_ref(), shape, records),
     );
 
     // Take-in.
@@ -888,7 +888,7 @@ fn measure(options: &ViewOptions) -> Figures {
     });
 
     // The log alone.
-    let mut source = reader(&disk);
+    let mut source = log_reader(disk.as_ref(), shape, records);
     let mut at = Lsn(from + 1);
     let mut facts = 0usize;
     let start = Instant::now();
