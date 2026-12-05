@@ -858,6 +858,41 @@ mod tests {
         assert!(blobs.lock_by_tenant().is_empty());
     }
 
+    #[test]
+    fn the_embedding_programs_blobs_that_wait_count_with_the_ports_blobs_that_name_no_tenant() {
+        // One worker and blobs of at most 1,000 bytes: once the ports carry
+        // tenants, 3,000 may wait, and a tenant may hold half of what the
+        // others leave.
+        let blobs = BlobShared::new(mpsc::channel(16), 1, 1_000);
+        let none = Bytes::new();
+        let a = Bytes::from_static(b"a");
+        assert!(blobs.admit_from_port(&a, 0, false).is_ok());
+        // A blob of the embedding program's, of a tenant's or not, waits.
+        assert!(blobs.admit(1_000));
+        // A port's blob that names no tenant counts with it: 1,000 held and
+        // 1,000 more would be more than half of the 1,000 the others leave.
+        assert!(matches!(
+            blobs.admit_from_port(&none, 1_000, false),
+            Err(PastBytes::Tenant)
+        ));
+        // A tenant's own part does not count it: it holds none, and 1,000 is
+        // half of the 2,000 the others leave.
+        assert!(blobs.admit_from_port(&a, 1_000, false).is_ok());
+        let embedded = BlobJob::Store {
+            to: StoreTo::Slot(crate::slot::pair().0),
+            tenant: Bytes::from_static(b"a"),
+            data: Bytes::from(vec![0; 1_000]),
+        };
+        blobs.taken(&embedded);
+        blobs.taken(&store(b"a", 1_000));
+        assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
+        // With the embedding program's blob gone, the same blob that names no
+        // tenant is let in.
+        assert!(blobs.admit_from_port(&none, 1_000, false).is_ok());
+        blobs.taken(&store(b"", 1_000));
+        assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
+    }
+
     /// One blob counted in and out of the bytes that wait, as a row of
     /// [`what_counting_a_ports_blob_costs`] does it.
     type Step = fn(&BlobShared, &Bytes, &BlobJob);
