@@ -238,16 +238,24 @@ fn a_refusal_before_the_stream_began_is_an_ordinary_response() {
 }
 
 #[test]
-fn a_refusal_after_the_stream_began_is_an_event_and_the_end() {
+fn a_refusal_after_the_stream_began_ends_it_with_no_event() {
+    // No event type tells of a refusal: the stream ends, and the client
+    // that reconnects is given the refusal as the status of its request.
     let mut f = Fixture::plain();
     streaming(&mut f, 1, 1);
     let refusal = Refusal::new(RefusalCode::ShuttingDown, "bye");
     assert_eq!(
-        events(f.reply(1, Reply::Refused(refusal)), 1),
-        (
-            "event: refused\ndata: {\"error\":\"shuttingdown\",\"detail\":\"bye\"}\n\n".to_string(),
-            true
-        )
+        events(f.reply(1, Reply::Refused(refusal.clone())), 1),
+        (String::new(), true)
+    );
+    assert!(f.is_idle());
+
+    assert!(f.request(3, subscribe_to("room")).is_empty());
+    let response = only_response(f.reply(2, Reply::Refused(refusal)), 3);
+    assert_eq!(response.status, 503);
+    assert_eq!(
+        text(&response),
+        "{\"error\":\"shuttingdown\",\"detail\":\"bye\"}"
     );
     assert!(f.is_idle());
 }
