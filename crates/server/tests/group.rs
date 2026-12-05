@@ -152,19 +152,26 @@ fn a_backup_names_the_primary_to_a_client_that_reads_it_and_tells_an_older_one_i
 }
 
 /// Sends a message that is safe to send again until no node refuses it for
-/// want of a primary, for `PATIENCE` at the most: a slow machine can have
-/// the group choose a new primary at any time. Returns the reply, and the
-/// node each such refusal named as the primary, if it named one.
+/// want of a primary, or because it is the new primary and still taking
+/// over, for `PATIENCE` at the most: a slow machine can have the group
+/// choose a new primary at any time. Returns the reply, and the code of
+/// each such refusal with the node it named as the primary, if it named
+/// one.
 fn until_taken(
     group: &mut GroupClient,
     mut send: impl FnMut(&mut GroupClient) -> std::io::Result<Reply>,
-) -> (Reply, Vec<Option<u16>>) {
+) -> (Reply, Vec<(RefusalCode, Option<u16>)>) {
     let deadline = Instant::now() + PATIENCE;
     let mut refusals = Vec::new();
     loop {
         match send(group).unwrap() {
-            Reply::Refused(refusal) if refusal.code == RefusalCode::NotLeader => {
-                refusals.push(refusal.leader);
+            Reply::Refused(refusal)
+                if matches!(
+                    refusal.code,
+                    RefusalCode::NotLeader | RefusalCode::Overloaded
+                ) =>
+            {
+                refusals.push((refusal.code, refusal.leader));
                 assert!(
                     Instant::now() < deadline,
                     "the group found no primary: {refusals:?}"
@@ -176,6 +183,20 @@ fn until_taken(
     }
 }
 
+/// The rounds each node has committed as the primary of `partition`. A
+/// node counts a round only while it is the primary.
+fn rounds(nodes: &[Option<Node>], partition: u32) -> Vec<u64> {
+    nodes
+        .iter()
+        .map(|node| {
+            node.as_ref()
+                .and_then(|node| node.runtime.handle().stats_snapshot(partition))
+                .and_then(|stats| stats.group)
+                .map_or(0, |group| group.hand.rounds)
+        })
+        .collect()
+}
+
 #[test]
 fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
     let (mut nodes, addrs) = group();
@@ -183,14 +204,24 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
     // primary in one hop, and from then on sends straight there. That is
     // so while every node knows the primary and keeps it, which a slow
     // machine need not let them: a backup may not yet have heard from the
-    // primary the group chose first, or, left unrun for an election
-    // timeout, may start choosing another. A try in which that happened
-    // shows it without asking the client under test: a refusal for want of
-    // a primary reaches the caller, or the node that answers queries for
-    // the key after the try is not the one that did before it. Such a try
-    // proves nothing about the hops, and is made again with a new client.
-    // Every deposit is checked in every try, each sent again with its key
-    // until a node takes it, which carries it out once.
+    // primary the group chose, or, left unrun for an election timeout, may
+    // start choosing another, and the group may choose its first primary
+    // again after others. A try in which any of that happened shows it
+    // without asking the client under test: a refusal for want of a
+    // primary, from a new primary still taking over, or naming a primary
+    // that a node no longer is, reaches the caller; another node commits a
+    // round as the primary of the key's partition, which only a primary
+    // counts; or the node that answers queries for the key after the try
+    // is not the one that did before it. Such a try proves nothing about
+    // the hops, and is made again with a new client. Every deposit is
+    // checked in every try, each sent again with its key until a node
+    // takes it, which carries it out once.
+    let partition = nodes[0]
+        .as_ref()
+        .unwrap()
+        .runtime
+        .handle()
+        .partition_of(b"bob");
     let deadline = Instant::now() + PATIENCE;
     let mut sum = 0;
     let mut last = String::new();
@@ -200,6 +231,7 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
             "the group changed its primary in every try; the last: {last}"
         );
         let primary = primary_of(&addrs, "bob");
+        let before = rounds(&nodes, partition);
         let mut group = GroupClient::new(addrs.clone());
         group.set_read_timeout(Some(PATIENCE)).unwrap();
         group.set_node((primary + 1) % 3);
@@ -214,17 +246,14 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
             refused.extend(refusals);
         }
         let after = primary_of(&addrs, "bob");
-        // A refusal that names the primary the group kept is one the
-        // client should have sent on to it, not handed back.
-        assert!(
-            after != primary || !refused.contains(&u16::try_from(primary).ok()),
-            "the client handed back a refusal naming the primary {primary}: {refused:?}"
-        );
-        if refused.is_empty() && after == primary {
+        let during = rounds(&nodes, partition);
+        let elsewhere = (0..3).any(|node| node != primary && during[node] != before[node]);
+        if refused.is_empty() && !elsewhere && after == primary {
             break (group, primary);
         }
         last = format!(
-            "primary {primary} then {after}, refusals naming {refused:?}, {} hops",
+            "primary {primary} then {after}, refusals {refused:?}, rounds as the primary \
+             {before:?} then {during:?}, {} hops",
             group.hops()
         );
     };
