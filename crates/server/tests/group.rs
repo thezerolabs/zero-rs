@@ -92,6 +92,7 @@ fn primary_of(addrs: &[SocketAddr], key: &str) -> usize {
             let Ok(mut client) = Client::connect(addr) else {
                 continue;
             };
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
             if let Ok(Reply::Answer { .. }) = client.query("balance", key.to_owned(), "") {
                 return at;
             }
@@ -158,12 +159,15 @@ fn a_backup_names_the_primary_to_a_client_that_reads_it_and_tells_an_older_one_i
     }
 }
 
-/// Sends a message that is safe to send again until no node refuses it for
-/// want of a primary, or because it is the new primary and still taking
-/// over, for `SETTLE` at the most: a slow machine can have the group
-/// choose a new primary at any time. Returns the reply, and the code of
-/// each such refusal with the node it named as the primary, if it named
-/// one.
+/// Sends a message that is safe to send again until a node takes it, for
+/// `SETTLE` at the most. It is sent again while a node refuses it for want
+/// of a primary, or because it is the new primary and still taking over,
+/// and after an error, which a slow machine brings about when it leaves a
+/// request unanswered while the group chooses a new primary: a slow
+/// machine can have the group choose a new primary at any time. Returns
+/// the reply, and what kept the message from being taken each time before:
+/// each refusal, with the node it named as the primary if it named one,
+/// and each error, after which nobody knows whether the message was taken.
 ///
 /// What is sent is safe to send again, so the client sends it on to the
 /// primary a refusal names, if that is another node than the one it sent
@@ -171,13 +175,13 @@ fn a_backup_names_the_primary_to_a_client_that_reads_it_and_tells_an_older_one_i
 fn until_taken(
     group: &mut GroupClient,
     mut send: impl FnMut(&mut GroupClient) -> std::io::Result<Reply>,
-) -> (Reply, Vec<(RefusalCode, Option<u16>)>) {
+) -> (Reply, Vec<String>) {
     let deadline = Instant::now() + SETTLE;
-    let mut refusals = Vec::new();
+    let mut untaken = Vec::new();
     loop {
         let (node, hops) = (group.node(), group.hops());
-        match send(group).unwrap() {
-            Reply::Refused(refusal)
+        match send(group) {
+            Ok(Reply::Refused(refusal))
                 if matches!(
                     refusal.code,
                     RefusalCode::NotLeader | RefusalCode::Overloaded
@@ -192,15 +196,16 @@ fn until_taken(
                          {leader} without sending on there"
                     );
                 }
-                refusals.push((refusal.code, refusal.leader));
-                assert!(
-                    Instant::now() < deadline,
-                    "the group found no primary: {refusals:?}"
-                );
-                std::thread::sleep(Duration::from_millis(10));
+                untaken.push(format!("{:?} naming {:?}", refusal.code, refusal.leader));
             }
-            reply => return (reply, refusals),
+            Ok(reply) => return (reply, untaken),
+            Err(error) => untaken.push(format!("{:?}", error.kind())),
         }
+        assert!(
+            Instant::now() < deadline,
+            "no node took the message: {untaken:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -236,13 +241,13 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
     // again after others. A try in which any of that happened shows it
     // without asking the client under test: a refusal for want of a
     // primary, from a new primary still taking over, or naming a primary
-    // that a node no longer is, reaches the caller; another node commits a
-    // round as the primary of the key's partition, which only a primary
-    // counts; or the node that answers queries for the key after the try
-    // is not the one that did before it. Such a try proves nothing about
-    // the hops, and is made again with a new client. Every deposit is
-    // checked in every try, each sent again with its key until a node
-    // takes it, which carries it out once.
+    // that a node no longer is, reaches the caller, or a request goes
+    // unanswered; another node commits a round as the primary of the key's
+    // partition, which only a primary counts; or the node that answers
+    // queries for the key after the try is not the one that did before it.
+    // Such a try proves nothing about the hops, and is made again with a
+    // new client. Every deposit is checked in every try, each sent again
+    // with its key until a node takes it, which carries it out once.
     let partition = nodes[0]
         .as_ref()
         .unwrap()
@@ -264,20 +269,20 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
         let mut group = GroupClient::new(addrs.clone());
         group.set_read_timeout(Some(PATIENCE)).unwrap();
         group.set_node((primary + 1) % 3);
-        let mut refused = Vec::new();
+        let mut untaken = Vec::new();
         for i in 1..=10u64 {
             sum += i;
             let key = group.new_key();
-            let (reply, refusals) = until_taken(&mut group, |group| {
+            let (reply, before_taken) = until_taken(&mut group, |group| {
                 group.command_idem("deposit", "bob", i.to_string(), key)
             });
             assert_eq!(balance(&reply), Some(sum), "{reply:?}");
-            refused.extend(refusals);
+            untaken.extend(before_taken);
         }
         let after = primary_of(&addrs, "bob");
         let during = rounds(&nodes, partition);
         let elsewhere = (0..3).any(|node| node != primary && during[node] != before[node]);
-        if refused.is_empty() && !elsewhere && after == primary {
+        if untaken.is_empty() && !elsewhere && after == primary {
             // The primary took the deposits, so the rounds read are those
             // that move.
             assert!(
@@ -288,7 +293,7 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
             break (group, primary);
         }
         last = format!(
-            "primary {primary} then {after}, refusals {refused:?}, rounds as the primary \
+            "primary {primary} then {after}, not taken at once {untaken:?}, rounds as the primary \
              {before:?} then {during:?}, {} hops",
             group.hops()
         );
