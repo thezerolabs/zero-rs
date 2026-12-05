@@ -15,6 +15,7 @@ use crate::config::RuntimeConfig;
 use crate::edge::{EdgeShared, no_blobs};
 use crate::group::GroupInbox;
 use crate::request::Request;
+use crate::scrub::ScrubCounts;
 use crate::stats::{AtomicEngineStats, PartitionStats};
 
 /// A partition's thread is awake, or about to look at its queue.
@@ -52,6 +53,9 @@ pub(crate) struct PartShared<A: App> {
     /// The settings the system refused, each with why, for health. Written
     /// at start; read by health only.
     pub(crate) refused: Mutex<Vec<(&'static str, String)>>,
+    /// What the scrub of the partition's log has done and found. Its
+    /// follower thread writes it.
+    pub(crate) scrub: ScrubCounts,
 }
 
 impl<A: App> PartShared<A> {
@@ -69,6 +73,7 @@ impl<A: App> PartShared<A> {
             catch_up: CatchUpLink::new(),
             group: OnceLock::new(),
             refused: Mutex::new(Vec::new()),
+            scrub: ScrubCounts::default(),
         }
     }
 
@@ -91,6 +96,9 @@ impl<A: App> PartShared<A> {
                 let sleeps = self.sleeps.parked.load(Ordering::Relaxed);
                 Box::new(inbox.stats(sleeps))
             }),
+            scrub_passes: self.scrub.passes.load(Ordering::Relaxed),
+            scrub_bytes: self.scrub.bytes.load(Ordering::Relaxed),
+            scrub_damage: self.scrub.damage.load(Ordering::Relaxed),
         }
     }
 

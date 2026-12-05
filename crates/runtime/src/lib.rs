@@ -152,6 +152,7 @@ mod links;
 mod partition;
 mod request;
 mod runtime;
+mod scrub;
 mod shared;
 mod slot;
 mod stats;

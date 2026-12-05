@@ -2,6 +2,7 @@
 
 use crate::error::LogError;
 use crate::ids::Lsn;
+use crate::scrub::Scrub;
 use std::time::Duration;
 
 /// A batch of record payloads laid end to end in one buffer.
@@ -192,6 +193,14 @@ pub trait Log: Send + 'static {
     /// its next open can tell. The default does nothing.
     fn close(&mut self) -> Result<(), LogError> {
         Ok(())
+    }
+
+    /// A scrubber of the log's sealed parts, for another thread to step: one
+    /// that reads them back at a rate the caller sets and checks them as an
+    /// open would, without touching the writer. `None`, the default, for a
+    /// log that has none; then nothing is read back.
+    fn scrubber(&self) -> Option<Box<dyn Scrub>> {
+        None
     }
 }
 

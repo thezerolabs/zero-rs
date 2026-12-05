@@ -240,6 +240,12 @@ const PARTITION: &[Family<PartitionStats>] = &[
         help: "Requests refused as overloaded because the partition's queue was full.",
         value: |p| p.queue_refused,
     },
+    Family {
+        name: "zr_partition_scrub_damage_total",
+        kind: COUNTER,
+        help: "Damage the scrub found in the partition's log, each counted once. Health lists the latest.",
+        value: |p| p.scrub_damage,
+    },
 ];
 
 /// A reason the gateway refuses, as `zr_gateway_refused_total` labels it,
@@ -440,6 +446,9 @@ mod tests {
             queue_capacity: base as usize + 21,
             queue_refused: base + 22,
             group: None,
+            scrub_passes: base + 25,
+            scrub_bytes: base + 26,
+            scrub_damage: base + 27,
         }
     }
 
@@ -507,6 +516,7 @@ mod tests {
             ("zr_partition_queued", 20),
             ("zr_partition_queue_capacity", 21),
             ("zr_partition_queue_refused_total", 22),
+            ("zr_partition_scrub_damage_total", 27),
         ];
         assert_eq!(expected.len() + 1, PARTITION.len());
         for (name, value) in expected {

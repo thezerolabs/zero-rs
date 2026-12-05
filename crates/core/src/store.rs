@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::app::App;
 use crate::error::{SinkError, StoreError};
 use crate::ids::{Lsn, PartitionId, Timestamp};
+use crate::scrub::Scrub;
 
 /// Holds snapshots of one partition's state, so a restart does not have to
 /// replay the whole log.
@@ -390,6 +391,14 @@ pub trait BlobStore: Send + 'static {
     fn save_pinned(&mut self, partition: PartitionId, upto: Lsn) -> Result<(), StoreError> {
         let _ = (partition, upto);
         Ok(())
+    }
+
+    /// A scrubber of the blobs the store keeps for good, for another thread
+    /// to step: one that reads each back at a rate the caller sets and
+    /// checks it against its name. `None`, the default, for a store that has
+    /// none; then nothing is read back.
+    fn scrubber(&self) -> Option<Box<dyn Scrub>> {
+        None
     }
 }
 

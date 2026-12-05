@@ -13,6 +13,7 @@ mod ids;
 mod log;
 pub mod placement;
 pub mod record;
+mod scrub;
 mod store;
 
 pub use app::{App, ApplyCtx, DecideCtx, Hooks, QueryCtx, Timer, TimerOps};
@@ -20,6 +21,7 @@ pub use error::{CodecError, LogError, Refusal, RefusalCode, SinkError, StoreErro
 pub use ids::{IdemKey, Lsn, Nanos, PartitionId, Position, Timestamp, hash64, partition_of};
 pub use log::{Log, LogReader, Records};
 pub use placement::NodeId;
+pub use scrub::{Scrub, ScrubDamage, ScrubStep};
 pub use store::{
     BlobPin, BlobRef, BlobStore, BlobWriteId, Committed, Projection, Sink, SnapshotStore,
     ViewBatch, ViewReader, ViewStore,

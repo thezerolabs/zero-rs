@@ -56,6 +56,15 @@ pub struct PartitionStats {
     /// snapshot is taken. `None` for a partition that is not a replica of a
     /// group.
     pub group: Option<Box<GroupStats>>,
+    /// The passes the scrub has made over the partition's log since the
+    /// start, each of which read back every segment that was sealed when it
+    /// began ([`RuntimeConfig::scrub_interval`](crate::RuntimeConfig::scrub_interval)).
+    pub scrub_passes: u64,
+    /// The bytes of the log the scrub has read back and checked.
+    pub scrub_bytes: u64,
+    /// The damage the scrub has found in the log: each a segment that failed
+    /// a check, counted once. Runtime health lists the latest.
+    pub scrub_damage: u64,
 }
 
 /// How many buckets each power of two of a time is split into.

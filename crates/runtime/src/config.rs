@@ -242,6 +242,27 @@ pub struct RuntimeConfig {
     /// Requests that name no tenant are not counted. `None`, the default,
     /// sets no limit.
     pub tenant_in_flight: Option<std::num::NonZeroUsize>,
+    /// How often the scrub reads back what each partition's log and the
+    /// blob store hold at rest, to find damage while a snapshot can still
+    /// cover it. A pass reads every sealed segment of a log, or every blob
+    /// kept for good, and the next pass begins this long after it began, or
+    /// as soon as it ends if it took longer. One hour by default.
+    ///
+    /// A log that has no scrubber, as the log of a replica of a group, and
+    /// a blob store that has none, are not read back.
+    pub scrub_interval: Duration,
+    /// The most bytes a second the scrub reads, for the partitions' logs
+    /// and the blob store together. Each of them reads an even share: with
+    /// the default of 32 MiB a second, four partitions and a blob store
+    /// read 6.4 MiB a second each. A pass of a log or a blob store takes
+    /// its size divided by its share. 0 turns the scrub off.
+    pub scrub_rate: u64,
+    /// The bytes one step of the scrub reads before it gives its thread
+    /// back: at most this, and one batch of the log or one 64 KiB chunk of
+    /// a blob more. A partition's log is read on its follower thread, which
+    /// serves its views, sinks and snapshots too, so this bounds how long
+    /// they wait for a step. 1 MiB by default.
+    pub scrub_step: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -278,6 +299,9 @@ impl Default for RuntimeConfig {
             shutdown_grace: Duration::from_secs(5),
             edge_share: None,
             tenant_in_flight: None,
+            scrub_interval: Duration::from_secs(3600),
+            scrub_rate: 32 << 20,
+            scrub_step: 1 << 20,
         }
     }
 }

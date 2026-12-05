@@ -31,6 +31,7 @@ use zr_core::{App, BlobRef, BlobStore, Nanos, Refusal, RefusalCode, StoreError, 
 
 use crate::edge::EdgeEvent;
 use crate::partition::panic_text;
+use crate::scrub::ScrubCounts;
 use crate::shared::Shared;
 use crate::slot::SlotTx;
 
@@ -98,6 +99,9 @@ pub(crate) struct BlobShared {
     /// The most bytes that may wait so: one blob of the largest size for
     /// each worker (DX11657).
     may_wait: u64,
+    /// What the scrub of the store has done and found. The first worker
+    /// writes it.
+    pub(crate) scrub: ScrubCounts,
 }
 
 impl BlobShared {
@@ -116,6 +120,7 @@ impl BlobShared {
             max_blob,
             waiting: AtomicU64::new(0),
             may_wait: max_blob.saturating_mul(workers.max(1) as u64),
+            scrub: ScrubCounts::default(),
         }
     }
 

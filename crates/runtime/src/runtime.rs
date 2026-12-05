@@ -9,7 +9,7 @@ use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
 use zr_core::{
     App, BlobRef, BlobStore, Hooks, IdemKey, Lsn, PartitionId, Position, Projection, Refusal,
-    RefusalCode, Sink, StoreError, Timestamp, ViewStore,
+    RefusalCode, ScrubDamage, Sink, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Engine, EngineConfig, EngineStats,
@@ -909,6 +909,22 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
                 .clone()
         })
         .collect();
+    let log_damage = shared
+        .parts
+        .iter()
+        .enumerate()
+        .flat_map(|(partition, part)| {
+            let partition = partition as PartitionId;
+            part.scrub.recent().into_iter().map(move |d| (partition, d))
+        })
+        .collect();
+    let (blob_damage, last_blob_damage) = match &shared.blobs {
+        Some(blobs) => (
+            blobs.scrub.damage.load(Ordering::Relaxed),
+            blobs.scrub.recent(),
+        ),
+        None => (0, Vec::new()),
+    };
     Health {
         partitions: shared.parts.len() as u32,
         stopped,
@@ -918,6 +934,9 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         sweep_error,
         blob_workers,
         refused,
+        log_damage,
+        blob_damage,
+        last_blob_damage,
     }
 }
 
@@ -967,17 +986,33 @@ pub struct Health {
     /// way of running faster, and a setting the runtime cannot run without
     /// refuses the start instead.
     pub refused: Vec<(&'static str, String)>,
+    /// The damage the scrub has found in the partitions' logs since the
+    /// start ([`RuntimeConfig::scrub_interval`]), oldest first, the latest
+    /// 16 of each partition: the segment, where in it, and what failed. The
+    /// scrub reports damage and changes nothing; each partition's
+    /// [`PartitionStats::scrub_damage`](crate::PartitionStats::scrub_damage)
+    /// counts it all.
+    pub log_damage: Vec<(PartitionId, ScrubDamage)>,
+    /// How many blobs the scrub has found damaged since the start: blobs
+    /// whose bytes no longer match their name.
+    pub blob_damage: u64,
+    /// The latest of those, oldest first, up to 16. A blob's name may be all
+    /// it takes to read it, so whoever shows these to others shows them with
+    /// care.
+    pub last_blob_damage: Vec<ScrubDamage>,
 }
 
 impl Health {
     /// Whether every partition is running, no follower is failing, the last
-    /// sweep of staged blobs did not fail and no blob worker has lost its
-    /// store.
+    /// sweep of staged blobs did not fail, no blob worker has lost its store
+    /// and the scrub has found no damage.
     pub fn is_ok(&self) -> bool {
         self.stopped.is_empty()
             && self.followers.is_empty()
             && self.sweep_error.is_none()
             && self.blob_workers.is_empty()
+            && self.log_damage.is_empty()
+            && self.blob_damage == 0
     }
 }
 
