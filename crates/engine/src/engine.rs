@@ -641,10 +641,9 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// from then on (DX11230).
     inside: bool,
     facts: Vec<A::Fact>,
-    record: Vec<u8>,
     /// One fact as the application encodes it, into this buffer emptied
-    /// first, before it is appended to `record`. It keeps at most
-    /// [`ENCODED_KEEP`] of room from one record to the next.
+    /// first, before it is appended to its record in the batch being built.
+    /// It keeps at most [`ENCODED_KEEP`] of room from one record to the next.
     encoded: Vec<u8>,
     reply: Vec<u8>,
     /// The scope of the command being decided, if it has an idempotency key
@@ -794,7 +793,6 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             stopped: None,
             inside: false,
             facts: Vec::new(),
-            record: Vec::new(),
             encoded: Vec::new(),
             reply: Vec::new(),
             scope: Vec::new(),
@@ -2163,10 +2161,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         });
     }
 
-    /// Encodes the record for `self.facts` and `self.reply`, and only if it
-    /// fits applies the facts and adds the record to the batch being built.
-    /// On a refusal nothing has changed, and the `Cause` says whether the
-    /// record can never be written or there is no room for it.
+    /// Encodes the record for `self.facts` and `self.reply` into the batch
+    /// being built, and only if it fits applies the facts and keeps the
+    /// record there. On a refusal nothing has changed, and the `Cause` says
+    /// whether the record can never be written or there is no room for it.
     fn write_record(
         &mut self,
         key: &[u8],
@@ -2184,68 +2182,60 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 ),
             ));
         }
-        self.record.clear();
-        let scoped = idem.map(|place| (place.key(), &self.scope[..]));
-        let mut writer = match scoped {
-            Some(_) if self.cfg.idem_scope => RecordWriter::begin_scoped(
-                &mut self.record,
-                self.now,
-                scoped,
-                timer,
-                key,
-                &self.reply,
-            ),
-            _ => RecordWriter::begin(
-                &mut self.record,
-                self.now,
-                idem.map(Place::key),
-                timer,
-                key,
-                &self.reply,
-            ),
-        };
-        // Each fact is encoded into a buffer of its own, emptied first, and
-        // only then appended to the record. Whatever the encoder does to the
-        // buffer it is handed, it reaches no byte of the record: an encoder
-        // written as if its buffer were empty is right, and none can cut or
-        // overwrite the facts before its own or the record's head. A fact
-        // that would take the record past what one append holds is not
-        // appended at all, so a fact too large to write is held once, in
-        // `encoded`, and never copied.
+        // The record is written straight into the batch being built, after
+        // the records already there, and taken out again if it is refused.
+        let start = self.building.byte_len();
         let hard = self.hard;
         let mut over = None;
-        for fact in &self.facts {
-            self.encoded.clear();
-            self.core.app.encode_fact(fact, &mut self.encoded);
-            let encoded = &self.encoded;
-            writer.fact(|out| {
-                // `out` holds the fact's length already, and finishing the
-                // record adds nothing to it.
-                let framed = out.len().saturating_add(encoded.len()).saturating_add(4);
-                if framed > hard {
-                    over = Some(framed);
-                } else {
-                    out.extend_from_slice(encoded);
+        let scoped = idem.map(|place| (place.key(), &self.scope[..]));
+        let (idem_scope, now, reply) = (self.cfg.idem_scope, self.now, &self.reply[..]);
+        let (facts, app, encoded) = (&self.facts, &self.core.app, &mut self.encoded);
+        self.building.push_with(|out| {
+            let mut writer = match scoped {
+                Some(_) if idem_scope => {
+                    RecordWriter::begin_scoped(out, now, scoped, timer, key, reply)
                 }
-            });
-            if over.is_some() {
-                break;
+                _ => RecordWriter::begin(out, now, idem.map(Place::key), timer, key, reply),
+            };
+            // Each fact is encoded into a buffer of its own, emptied first,
+            // and only then appended to the record. Whatever the encoder does
+            // to the buffer it is handed, it reaches no byte of the batch: an
+            // encoder written as if its buffer were empty is right, and none
+            // can cut or overwrite the facts before its own, the record's head
+            // or the records before it. A fact that would take the record past
+            // what one append holds is not appended at all, so a fact too
+            // large to write is held once, in `encoded`, and never copied.
+            for fact in facts {
+                encoded.clear();
+                app.encode_fact(fact, encoded);
+                let encoded = &encoded[..];
+                writer.fact(|out| {
+                    // The record so far holds the fact's length already, and
+                    // finishing the record adds nothing to it.
+                    let framed = (out.len() - start)
+                        .saturating_add(encoded.len())
+                        .saturating_add(4);
+                    if framed > hard {
+                        over = Some(framed);
+                    } else {
+                        out.extend_from_slice(encoded);
+                    }
+                });
+                if over.is_some() {
+                    break;
+                }
             }
-        }
-        writer.finish();
+            writer.finish();
+        });
         if self.encoded.capacity() > ENCODED_KEEP {
             // The room of one rare large fact is not kept for every record
             // after it.
             self.encoded = Vec::new();
         }
 
-        let framed = over.unwrap_or(self.record.len() + 4);
+        let framed = over.unwrap_or(self.building.byte_len() - start + 4);
         if framed > self.hard {
-            // The record buffer does not keep the room of a record that is
-            // never written.
-            if self.record.capacity() > self.hard {
-                self.record = Vec::new();
-            }
+            self.building.pop();
             return Err((
                 Cause::Record,
                 Refusal::new(
@@ -2257,9 +2247,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 ),
             ));
         }
-        if self.building.len() >= self.cfg.max_batch_records
-            || self.building.framed_len() + framed > self.hard
+        // The batch holds the record already: it had room if it holds no
+        // more records than it may, and no more bytes.
+        if self.building.len() > self.cfg.max_batch_records
+            || self.building.framed_len() > self.hard
         {
+            self.building.pop();
             return Err((Cause::Room, Refusal::overloaded(self.cfg.retry_after_ms)));
         }
         let lsn = self.assigned.next();
@@ -2273,7 +2266,6 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             &self.facts,
             false,
         );
-        self.building.push(&self.record);
         self.assigned = lsn;
         self.stats.records += 1;
         Ok(lsn)
@@ -2851,17 +2843,16 @@ mod tests {
         let mut e = engine(1 << 20, false).unwrap();
         e.command(1, &Caller::key(b"a"), None, Command::Deposit(5));
         assert_eq!(settle(&mut e), 1);
-        let room = e.record.capacity();
 
-        // The fact is four times what one append takes. Had it been copied
-        // into the record, the record would have grown past what one append
-        // takes, and been let go after the refusal.
+        // The fact is four times what one append takes. It is refused, and
+        // the record begun for it is taken out of the batch again.
         e.command(2, &Caller::key(b"a"), None, Command::Pad(4 << 20));
         let (token, outcome) = e.next_outcome().expect("the command is answered at once");
         assert_eq!(token, 2);
         let refusal = outcome.refusal().expect("the command is refused");
         assert_eq!(refusal.code, RefusalCode::TooLarge, "{refusal:?}");
-        assert_eq!(e.record.capacity(), room, "the record buffer did not grow");
+        assert!(e.building.is_empty());
+        assert_eq!(e.building.byte_len(), 0);
         assert!(e.encoded.capacity() <= ENCODED_KEEP);
         assert_eq!(e.assigned(), Lsn(1));
 
