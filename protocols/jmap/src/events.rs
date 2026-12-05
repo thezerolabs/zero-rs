@@ -374,17 +374,28 @@ mod tests {
                 after: None,
             })
         );
-        assert_eq!(read("/jmap/eventsource/?ping=4").unwrap().ping, LEAST_PING);
-        assert_eq!(read("/jmap/eventsource/?ping=301").unwrap().ping, MOST_PING);
-        let huge = "/jmap/eventsource/?ping=99999999999999999999999";
-        assert_eq!(read(huge).unwrap().ping, MOST_PING);
+        let ping = |ping: &str| {
+            read(&format!(
+                "/jmap/eventsource/?types=*&closeafter=no&ping={ping}"
+            ))
+            .unwrap()
+            .ping
+        };
+        assert_eq!(ping("4"), LEAST_PING);
+        assert_eq!(ping("301"), MOST_PING);
+        assert_eq!(ping("99999999999999999999999"), MOST_PING);
         for bad in [
-            "types=",
-            "types=a,",
-            "closeafter=",
-            "ping=",
-            "ping=+5",
-            "ping=1.5",
+            "types=&closeafter=no&ping=0",
+            "types=a,&closeafter=no&ping=0",
+            "types=*&closeafter=&ping=0",
+            "types=*&closeafter=no&ping=",
+            "types=*&closeafter=no&ping=+5",
+            "types=*&closeafter=no&ping=1.5",
+            // Each parameter is required.
+            "",
+            "closeafter=no&ping=0",
+            "types=*&ping=0",
+            "types=*&closeafter=no",
         ] {
             assert!(read(&format!("/jmap/eventsource/?{bad}")).is_err(), "{bad}");
         }

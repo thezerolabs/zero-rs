@@ -1,7 +1,8 @@
 //! The event source (RFC 8620 section 7.3), through the HTTP layer: `state`
 //! events for the changes an application publishes, only of the types a
-//! client asks for, pings when nothing else has been sent, and the end of
-//! the stream after the first change when a client asks for that.
+//! client asks for and of the accounts it can see, pings when nothing else
+//! has been sent, and the end of the stream after the first change when a
+//! client asks for that.
 //!
 //! The handler here has no keep-alive of its own, so that the times it asks
 //! to be called at are those of the pings alone.
@@ -10,7 +11,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use serde_json::{Value, json};
-use zero_rs_jmap::{JmapBinding, JmapConfig};
+use zero_rs_jmap::{Account, JmapBinding, JmapConfig, SESSION_QUERY};
 use zr_core::{Lsn, Nanos, Position, Refusal, RefusalCode};
 use zr_gateway::testing::Recorder;
 use zr_gateway::{ConnInfo, Kind, Message, Outbound, Reply};
@@ -19,12 +20,30 @@ use zr_web::{GatewayHandler, Router, WebLimits};
 
 const SECOND: Nanos = 1_000_000_000;
 
-/// The topic the event source subscribes to, which an application
-/// publishes its StateChange objects on.
-const TOPIC: &str = "jmap.state";
+/// The accounts of the server under test, which every caller sees.
+const ACCOUNTS: [&str; 2] = ["A1", "A2"];
 
 /// A change to two types of one account, and one type of another.
 const CHANGE: &str = r#"{"@type":"StateChange","changed":{"A1":{"Email":"e7","Mailbox":"m3"},"A2":{"Mailbox":"m9"}}}"#;
+
+/// The settings of the server under test: the defaults and [`ACCOUNTS`].
+fn config() -> JmapConfig {
+    let mut config = JmapConfig::default();
+    for id in ACCOUNTS {
+        let account = Account {
+            name: format!("{id}@example.com"),
+            ..Account::default()
+        };
+        config.accounts.insert(id.to_string(), account);
+    }
+    config
+}
+
+/// The topic the changes of `account` are published on, which the event
+/// source subscribes to for a caller that can see it.
+fn topic(account: &str) -> String {
+    config().account_topic(account)
+}
 
 /// A connection's handler for the JMAP binding, and its gateway.
 struct Fixture {
@@ -34,7 +53,19 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let binding = Arc::new(JmapBinding::new(JmapConfig::default()));
+        Fixture::with(config())
+    }
+
+    /// A server that asks the application for each caller's accounts.
+    fn per_caller() -> Fixture {
+        Fixture::with(JmapConfig {
+            session_per_caller: true,
+            ..config()
+        })
+    }
+
+    fn with(config: JmapConfig) -> Fixture {
+        let binding = Arc::new(JmapBinding::new(config));
         let router = Arc::new(Router::new().mount(binding));
         let limits = WebLimits {
             keep_alive: 0,
@@ -64,27 +95,37 @@ impl Fixture {
         self.send_with(method, target, &[])
     }
 
-    /// Opens the event source with `query` and returns its subscribe, which
-    /// must be to [`TOPIC`] with the bearer token, before it is answered.
-    fn subscribe(&mut self, query: &str, fields: &[(&str, &str)]) -> Message {
+    /// Opens the event source with `query` and returns its subscribes, one
+    /// to the topic of each of [`ACCOUNTS`] in order, with the bearer token,
+    /// before they are answered.
+    fn subscribe(&mut self, query: &str, fields: &[(&str, &str)]) -> [Message; 2] {
         let out = self.send_with("GET", &format!("/jmap/eventsource/?{query}"), fields);
         assert!(
             out.is_empty(),
-            "nothing is sent before the subscription is in place"
+            "nothing is sent before the subscriptions are in place"
         );
-        let subscribe = self.gateway.messages.pop().expect("a subscription");
-        assert!(self.gateway.messages.is_empty());
-        assert_eq!(subscribe.kind, Kind::Subscribe);
-        assert_eq!(&subscribe.key[..], TOPIC.as_bytes());
-        assert_eq!(&subscribe.credential[..], b"t0ken");
-        subscribe
+        let subscribes = self.gateway.take();
+        let keys: Vec<&[u8]> = subscribes.iter().map(|m| &m.key[..]).collect();
+        assert_eq!(keys, [topic("A1").as_bytes(), topic("A2").as_bytes()]);
+        for subscribe in &subscribes {
+            assert_eq!(subscribe.kind, Kind::Subscribe);
+            assert_eq!(&subscribe.credential[..], b"t0ken");
+        }
+        <[Message; 2]>::try_from(subscribes).unwrap()
     }
 
-    /// Opens the event source with `query` and answers its subscription.
-    /// Returns the subscription's request id.
-    fn open(&mut self, query: &str) -> u64 {
-        let request = self.subscribe(query, &[]).request;
-        let out = self.reply(request, Reply::Subscribed { position: at(1) });
+    /// Opens the event source with `query` and answers its subscriptions,
+    /// each at 0:1. Returns their request ids, A1's first.
+    fn open(&mut self, query: &str) -> [u64; 2] {
+        let [a1, a2] = self
+            .subscribe(query, &[])
+            .map(|subscribe| subscribe.request);
+        assert!(
+            self.reply(a1, Reply::Subscribed { position: at(1) })
+                .is_empty(),
+            "the response waits for every subscription"
+        );
+        let out = self.reply(a2, Reply::Subscribed { position: at(1) });
         match out.as_slice() {
             [
                 HttpOut::Head {
@@ -97,7 +138,7 @@ impl Fixture {
             }
             _ => panic!("the head of an event stream, not {out:?}"),
         }
-        request
+        [a1, a2]
     }
 
     fn reply(&mut self, request: u64, reply: Reply) -> Vec<HttpOut> {
@@ -107,10 +148,10 @@ impl Fixture {
         out
     }
 
-    /// Publishes `body` on the topic, at `lsn`.
+    /// Publishes `body` to the subscription of `request`, at `lsn`.
     fn publish(&mut self, request: u64, lsn: u64, body: &str) -> Vec<HttpOut> {
         let push = Reply::Push {
-            topic: Bytes::from_static(TOPIC.as_bytes()),
+            topic: Bytes::new(),
             position: at(lsn),
             body: Bytes::copy_from_slice(body.as_bytes()),
         };
@@ -125,8 +166,12 @@ impl Fixture {
 }
 
 fn at(lsn: u64) -> Position {
+    on(0, lsn)
+}
+
+fn on(partition: u32, lsn: u64) -> Position {
     Position {
-        partition: 0,
+        partition,
         lsn: Lsn(lsn),
     }
 }
@@ -176,7 +221,7 @@ fn json(text: &str) -> Value {
 #[test]
 fn a_client_that_asks_for_every_type_gets_a_state_event_after_a_change_and_pings() {
     let mut f = Fixture::new();
-    let request = f.open("types=*&closeafter=no&ping=30");
+    let [request, _] = f.open("types=*&closeafter=no&ping=30");
 
     // The handler is not told the time when the stream starts, so it asks
     // to be called at once to learn it, and then when the ping is due.
@@ -191,12 +236,17 @@ fn a_client_that_asks_for_every_type_gets_a_state_event_after_a_change_and_pings
     assert_eq!(json(&sent[0].2), json!({ "interval": 30 }));
     assert_eq!(f.handler.next_timeout(), Some(61 * SECOND));
 
-    // A change, as the application published it.
+    // A change, as the application published it. Its id says where the
+    // subscription of each account has got to.
     let (sent, ended) = events(&f.publish(request, 7, CHANGE));
     assert!(!ended);
     assert_eq!(
         sent,
-        vec![("0:7".to_string(), "state".to_string(), CHANGE.to_string())]
+        vec![(
+            "A1:0:7,A2:0:1".to_string(),
+            "state".to_string(),
+            CHANGE.to_string()
+        )]
     );
 
     // The next ping comes thirty seconds after the change, not after the
@@ -209,6 +259,9 @@ fn a_client_that_asks_for_every_type_gets_a_state_event_after_a_change_and_pings
     let (sent, _) = events(&f.tick(70 * SECOND));
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].1, "ping");
+    // A ping has no id (RFC 8620 section 7.3), so a client that reconnects
+    // after it still names the last change it had.
+    assert_eq!(sent[0].0, "");
     assert!(
         f.gateway.messages.is_empty(),
         "nothing more is asked of the gateway"
@@ -218,7 +271,7 @@ fn a_client_that_asks_for_every_type_gets_a_state_event_after_a_change_and_pings
 #[test]
 fn only_the_types_a_client_asks_for_are_sent() {
     let mut f = Fixture::new();
-    let request = f.open("types=Email,Thread&closeafter=no&ping=0");
+    let [request, _] = f.open("types=Email,Thread&closeafter=no&ping=0");
     let (sent, _) = events(&f.publish(request, 7, CHANGE));
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].1, "state");
@@ -256,7 +309,7 @@ fn only_the_types_a_client_asks_for_are_sent() {
 #[test]
 fn a_state_change_written_with_carriage_returns_is_still_a_state_event() {
     let mut f = Fixture::new();
-    let request = f.open("types=*&closeafter=no&ping=0");
+    let [request, _] = f.open("types=*&closeafter=no&ping=0");
     let written =
         "{\r\n \"@type\": \"StateChange\",\r\n \"changed\": {\"A1\": {\"Email\": \"e7\"}}\r\n}";
     let (sent, _) = events(&f.publish(request, 7, written));
@@ -267,27 +320,34 @@ fn a_state_change_written_with_carriage_returns_is_still_a_state_event() {
 
 #[test]
 fn a_reconnecting_client_resumes_after_the_last_event_it_had() {
-    let mut f = Fixture::new();
-    let subscribe = f.subscribe("types=*&closeafter=no&ping=0", &[("last-event-id", "0:6")]);
-    assert_eq!(subscribe.after, Some(at(6)));
-
-    let mut f = Fixture::new();
-    let out = f.send_with(
-        "GET",
-        "/jmap/eventsource/?types=*&closeafter=no&ping=0",
-        &[("last-event-id", "six")],
-    );
-    match out.as_slice() {
-        [HttpOut::Response { response, .. }] => assert_eq!(response.status, 400),
-        _ => panic!("one response, not {out:?}"),
+    // Each account resumes after the position the id names for it, in any
+    // order; an account it does not name, or that the caller cannot see,
+    // starts from now.
+    for (id, a1, a2) in [
+        ("A1:0:6", Some(at(6)), None),
+        ("A2:1:9,A1:0:6", Some(at(6)), Some(on(1, 9))),
+        (" A1:0:6,A9:3:3 ", Some(at(6)), None),
+        ("A1:0:6,A2:", Some(at(6)), None),
+    ] {
+        let mut f = Fixture::new();
+        let [first, second] = f.subscribe("types=*&closeafter=no&ping=0", &[("last-event-id", id)]);
+        assert_eq!((first.after, second.after), (a1, a2), "{id}");
     }
-    assert!(f.gateway.messages.is_empty());
+
+    // An id it cannot read is taken as no id at all: the stream starts
+    // from now, rather than turning the client away, which an EventSource
+    // would not try again.
+    for id in ["six", "0:6", "A1:0:x", "A1:-1:6", "A1", ",", ""] {
+        let mut f = Fixture::new();
+        let [first, second] = f.subscribe("types=*&closeafter=no&ping=0", &[("last-event-id", id)]);
+        assert_eq!((first.after, second.after), (None, None), "{id}");
+    }
 }
 
 #[test]
 fn a_caller_the_checks_refuse_gets_the_refusal_and_no_stream() {
     let mut f = Fixture::new();
-    let subscribe = f.subscribe("types=*&closeafter=no&ping=30", &[]);
+    let [subscribe, other] = f.subscribe("types=*&closeafter=no&ping=30", &[]);
     let refusal = Refusal {
         code: RefusalCode::Unauthorized,
         retry_after_ms: 0,
@@ -307,6 +367,11 @@ fn a_caller_the_checks_refuse_gets_the_refusal_and_no_stream() {
         }
         _ => panic!("one response, not {out:?}"),
     }
+    // The other account's subscription is ended again.
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(other.request, topic("A2")).with_credential("t0ken")]
+    );
     assert_eq!(f.handler.open_exchanges(), 0);
     assert_eq!(f.handler.open_requests(), 0);
     assert_eq!(f.handler.next_timeout(), None);
@@ -315,7 +380,7 @@ fn a_caller_the_checks_refuse_gets_the_refusal_and_no_stream() {
 #[test]
 fn with_closeafter_state_the_stream_ends_after_the_first_state_event() {
     let mut f = Fixture::new();
-    let request = f.open("types=Email&closeafter=state&ping=0");
+    let [request, other] = f.open("types=Email&closeafter=state&ping=0");
     // A change of no type asked for is not sent and does not end the
     // stream.
     let only_mailboxes = r#"{"@type":"StateChange","changed":{"A1":{"Mailbox":"m4"}}}"#;
@@ -328,11 +393,14 @@ fn with_closeafter_state_the_stream_ends_after_the_first_state_event() {
     let (sent, ended) = events(&f.publish(request, 7, CHANGE));
     assert_eq!(sent.len(), 1);
     assert!(ended, "the response ends after the state event");
-    // The subscription is ended too.
-    let unsubscribe: Vec<Message> = f.gateway.take();
-    assert_eq!(unsubscribe.len(), 1, "{unsubscribe:?}");
-    assert_eq!(unsubscribe[0].kind, Kind::Unsubscribe);
-    assert_eq!(&unsubscribe[0].key[..], TOPIC.as_bytes());
+    // The subscriptions are ended too.
+    assert_eq!(
+        f.gateway.take(),
+        vec![
+            Message::unsubscribe(request, topic("A1")).with_credential("t0ken"),
+            Message::unsubscribe(other, topic("A2")).with_credential("t0ken"),
+        ]
+    );
     assert_eq!(f.handler.open_exchanges(), 0);
     assert_eq!(f.handler.open_requests(), 0);
 }
@@ -358,6 +426,12 @@ fn a_ping_interval_is_kept_within_bounds_and_said_in_each_ping() {
 #[test]
 fn an_event_source_request_it_cannot_read_is_answered_400_and_asks_nothing() {
     for query in [
+        // Each parameter is required (RFC 8620 section 7.3): the URL
+        // template has all three, so a client sends them.
+        "",
+        "closeafter=no&ping=0",
+        "types=*&ping=0",
+        "types=*&closeafter=no",
         "types=&closeafter=no&ping=0",
         "types=*&closeafter=maybe&ping=0",
         "types=*&closeafter=no&ping=soon",
@@ -384,11 +458,252 @@ fn an_event_source_request_it_cannot_read_is_answered_400_and_asks_nothing() {
 }
 
 #[test]
-fn without_parameters_every_type_is_sent_and_the_stream_stays_open() {
+fn each_account_a_caller_can_see_has_a_topic_of_its_own() {
+    // What an application records each account's changes under.
+    assert_eq!(JmapConfig::default().account_topic("A1"), "jmap.state/A1");
+    let config = JmapConfig {
+        state_topic: "mail.changes".to_string(),
+        ..JmapConfig::default()
+    };
+    assert_eq!(config.account_topic("x-9_Z"), "mail.changes/x-9_Z");
+    assert_ne!(topic("A1"), topic("A2"));
+}
+
+#[test]
+fn a_change_to_an_account_the_caller_cannot_see_is_not_sent() {
     let mut f = Fixture::new();
-    let request = f.open("");
-    let (sent, ended) = events(&f.publish(request, 7, CHANGE));
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].2, CHANGE);
+    let [request, _] = f.open("types=*&closeafter=no&ping=0");
+    let mixed = r#"{"@type":"StateChange","changed":{"A1":{"Email":"e1"},"B7":{"Email":"x"}}}"#;
+    let (sent, _) = events(&f.publish(request, 7, mixed));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        json(&sent[0].2),
+        json!({ "@type": "StateChange", "changed": { "A1": { "Email": "e1" } } })
+    );
+    let others = r#"{"@type":"StateChange","changed":{"B7":{"Email":"x"}}}"#;
+    assert_eq!(events(&f.publish(request, 8, others)), (vec![], false));
+}
+
+#[test]
+fn an_event_id_writes_an_account_id_so_that_it_reads_back() {
+    let mut config = JmapConfig::default();
+    for id in ["a:b", "c,d"] {
+        config.accounts.insert(id.to_string(), Account::default());
+    }
+    let mut f = Fixture::with(config.clone());
+    let out = f.send("GET", "/jmap/eventsource/?types=*&closeafter=no&ping=0");
+    assert!(out.is_empty());
+    let subscribes = f.gateway.take();
+    let keys: Vec<&[u8]> = subscribes.iter().map(|m| &m.key[..]).collect();
+    let topics = [config.account_topic("a:b"), config.account_topic("c,d")];
+    assert_eq!(keys, [topics[0].as_bytes(), topics[1].as_bytes()]);
+    assert!(
+        f.reply(subscribes[0].request, Reply::Subscribed { position: at(3) })
+            .is_empty()
+    );
+    assert!(
+        !f.reply(subscribes[1].request, Reply::Subscribed { position: at(4) })
+            .is_empty()
+    );
+    let change = r#"{"@type":"StateChange","changed":{"a:b":{"Email":"e1"}}}"#;
+    let (sent, _) = events(&f.publish(subscribes[0].request, 9, change));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "a%3Ab:0:9,c%2Cd:0:4");
+
+    let mut f = Fixture::with(config);
+    let out = f.send_with(
+        "GET",
+        "/jmap/eventsource/?types=*&closeafter=no&ping=0",
+        &[("last-event-id", "c%2Cd:0:4,a%3Ab:0:9")],
+    );
+    assert!(out.is_empty());
+    let after: Vec<_> = f.gateway.take().iter().map(|m| m.after).collect();
+    assert_eq!(after, [Some(at(9)), Some(at(4))]);
+}
+
+#[test]
+fn a_stream_that_falls_behind_ends_with_no_event_for_the_client_to_resume() {
+    let mut f = Fixture::new();
+    let [a1, a2] = f.open("types=*&closeafter=no&ping=0");
+    let (sent, _) = events(&f.publish(a1, 7, CHANGE));
+    assert_eq!(sent[0].0, "A1:0:7,A2:0:1");
+    // RFC 8620 section 7.3 has no event for this: the stream ends, and the
+    // client reconnects with the id of the last event it had.
+    let lagged = Reply::Lagged {
+        topic: Bytes::new(),
+        position: at(40),
+    };
+    assert_eq!(events(&f.reply(a2, lagged)), (vec![], true));
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(a1, topic("A1")).with_credential("t0ken")]
+    );
+    assert_eq!(f.handler.open_exchanges(), 0);
+    assert_eq!(f.handler.open_requests(), 0);
+}
+
+#[test]
+fn an_account_that_cannot_resume_where_the_client_was_starts_from_now() {
+    // The log no longer holds what came after the position.
+    let mut f = Fixture::new();
+    let [a1, a2] = f.subscribe(
+        "types=*&closeafter=no&ping=0",
+        &[("last-event-id", "A1:0:6,A2:0:2")],
+    );
+    assert!(
+        f.reply(a1.request, Reply::Subscribed { position: at(6) })
+            .is_empty()
+    );
+    assert!(
+        !f.reply(a2.request, Reply::Subscribed { position: at(2) })
+            .is_empty()
+    );
+    let lagged = Reply::Lagged {
+        topic: Bytes::new(),
+        position: at(40),
+    };
+    assert_eq!(events(&f.reply(a1.request, lagged)), (vec![], false));
+    let again = f.gateway.take();
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].kind, Kind::Subscribe);
+    assert_eq!(&again[0].key[..], topic("A1").as_bytes());
+    assert_eq!(&again[0].credential[..], b"t0ken");
+    assert_eq!(again[0].after, None);
+    assert!(
+        f.reply(again[0].request, Reply::Subscribed { position: at(50) })
+            .is_empty()
+    );
+    let (sent, ended) = events(&f.publish(a2.request, 3, CHANGE));
     assert!(!ended);
+    assert_eq!(sent[0].0, "A1:0:50,A2:0:3");
+
+    // A position the gateway cannot resume after, such as one on another
+    // partition than the account's topic is now.
+    let mut f = Fixture::new();
+    let [a1, _] = f.subscribe(
+        "types=*&closeafter=no&ping=0",
+        &[("last-event-id", "A1:9:6")],
+    );
+    let refusal = Refusal::new(RefusalCode::BadMessage, "no such position");
+    assert!(f.reply(a1.request, Reply::Refused(refusal)).is_empty());
+    let again = f.gateway.take();
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(&again[0].key[..], topic("A1").as_bytes());
+    assert_eq!(again[0].after, None);
+}
+
+/// An answer to the session query that gives the caller these accounts.
+fn accounts_answer(accounts: &[&str]) -> Reply {
+    let accounts: serde_json::Map<String, Value> = accounts
+        .iter()
+        .map(|id| (id.to_string(), json!({ "name": id })))
+        .collect();
+    let body = json!({ "accounts": accounts, "username": "bob" }).to_string();
+    Reply::Answer {
+        position: at(1),
+        body: Bytes::from(body),
+    }
+}
+
+/// Opens the event source of a server that asks the application for each
+/// caller's accounts, and returns the session query it asks first.
+fn ask_for_accounts(f: &mut Fixture, query: &str) -> Message {
+    let out = f.send("GET", &format!("/jmap/eventsource/?{query}"));
+    assert!(out.is_empty(), "{out:?}");
+    let asked = f.gateway.take();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let ask = asked.into_iter().next().unwrap();
+    assert_eq!(ask.kind, Kind::Query);
+    assert_eq!(ask.name_str(), SESSION_QUERY);
+    assert_eq!(&ask.credential[..], b"t0ken");
+    ask
+}
+
+#[test]
+fn a_caller_is_subscribed_to_the_accounts_the_application_gives_it_alone() {
+    let mut f = Fixture::per_caller();
+    let ask = ask_for_accounts(&mut f, "types=*&closeafter=no&ping=0");
+    assert!(
+        f.reply(ask.request, accounts_answer(&["B1", "B2"]))
+            .is_empty()
+    );
+    let subscribes = f.gateway.take();
+    let keys: Vec<&[u8]> = subscribes.iter().map(|m| &m.key[..]).collect();
+    assert_eq!(keys, [topic("B1").as_bytes(), topic("B2").as_bytes()]);
+    for subscribe in &subscribes {
+        assert_eq!(subscribe.kind, Kind::Subscribe);
+        assert_eq!(&subscribe.credential[..], b"t0ken");
+    }
+    assert!(
+        f.reply(subscribes[0].request, Reply::Subscribed { position: at(1) })
+            .is_empty()
+    );
+    assert!(
+        !f.reply(subscribes[1].request, Reply::Subscribed { position: at(1) })
+            .is_empty()
+    );
+    // The accounts of the settings are not the caller's.
+    let mixed = r#"{"@type":"StateChange","changed":{"A1":{"Email":"x"},"B2":{"Email":"e2"}}}"#;
+    let (sent, _) = events(&f.publish(subscribes[1].request, 5, mixed));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "B1:0:1,B2:0:5");
+    assert_eq!(
+        json(&sent[0].2),
+        json!({ "@type": "StateChange", "changed": { "B2": { "Email": "e2" } } })
+    );
+}
+
+#[test]
+fn a_caller_with_no_accounts_gets_a_stream_of_pings_alone() {
+    let mut f = Fixture::per_caller();
+    let ask = ask_for_accounts(&mut f, "types=*&closeafter=no&ping=30");
+    let out = f.reply(ask.request, accounts_answer(&[]));
+    match out.as_slice() {
+        [
+            HttpOut::Head {
+                stream: 1,
+                response,
+            },
+        ] => assert_eq!(response.status, 200),
+        _ => panic!("the head of an event stream, not {out:?}"),
+    }
+    assert!(f.gateway.messages.is_empty());
+    assert_eq!(f.handler.open_requests(), 0);
+    assert_eq!(f.handler.next_timeout(), Some(0));
+    f.tick(SECOND);
+    let (sent, _) = events(&f.tick(31 * SECOND));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].1, "ping");
+}
+
+#[test]
+fn a_caller_the_application_does_not_describe_gets_no_stream() {
+    let refusal = Reply::Refused(Refusal::new(RefusalCode::Unauthorized, "who are you"));
+    let rejection = Reply::Rejected {
+        body: Bytes::from_static(b"no"),
+    };
+    let wrong = Reply::Answer {
+        position: at(1),
+        body: Bytes::from_static(b"[]"),
+    };
+    for (reply, status) in [(refusal, 401), (rejection, 403), (wrong, 500)] {
+        let mut f = Fixture::per_caller();
+        let ask = ask_for_accounts(&mut f, "types=*&closeafter=no&ping=0");
+        let out = f.reply(ask.request, reply);
+        match out.as_slice() {
+            [HttpOut::Response { response, .. }] => assert_eq!(response.status, status),
+            _ => panic!("one response, not {out:?}"),
+        }
+        assert!(f.gateway.messages.is_empty());
+        assert_eq!(f.handler.open_exchanges(), 0);
+    }
+
+    // A request it cannot read asks nothing.
+    let mut f = Fixture::per_caller();
+    let out = f.send("GET", "/jmap/eventsource/?types=*&closeafter=maybe&ping=0");
+    match out.as_slice() {
+        [HttpOut::Response { response, .. }] => assert_eq!(response.status, 400),
+        _ => panic!("one response, not {out:?}"),
+    }
+    assert!(f.gateway.messages.is_empty());
 }

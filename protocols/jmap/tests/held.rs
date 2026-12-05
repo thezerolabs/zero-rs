@@ -127,11 +127,11 @@ fn what_an_exchange_says_it_holds_is_each_reply_it_keeps_whole() {
     let Step::Submit { state, .. } = binding.start(api(2), &ConnInfo::memory(1)) else {
         panic!("the first call goes to the engine");
     };
-    assert_eq!(
-        binding.held(&state),
-        0,
-        "the body is for the HTTP layer to count"
-    );
+    // The body is for the HTTP layer to count, and the arguments of each
+    // call are a part of it; the name and id of each call that is still to
+    // be answered are not.
+    let call = "Foo/set".len() + "c0".len();
+    assert_eq!(binding.held(&state), 2 * call);
 
     // The response is a part of the reply, so all of the reply stays, the
     // white space around its object too.
@@ -147,8 +147,8 @@ fn what_an_exchange_says_it_holds_is_each_reply_it_keeps_whole() {
     let Step::Submit { state, .. } = binding.resume(state, answer) else {
         panic!("the second call goes to the engine");
     };
-    let first = reply.len() + "Foo/set".len() + "c0".len();
-    assert_eq!(binding.held(&state), first);
+    let first = reply.len() + call;
+    assert_eq!(binding.held(&state), first + call);
 
     // A reply that is not an object is not kept: the error in its place is.
     let answer = Reply::Answer {
@@ -169,12 +169,14 @@ fn once_the_response_is_queued_the_budget_has_all_of_it_back() {
     let body_len = request.body.len();
     let mut out = Vec::new();
     handler.request(1, request, &mut gateway, &mut out);
-    assert_eq!(gateway.budget.used(), body_len);
+    // The name and id of each call still to be answered.
+    let call = "Foo/set".len() + "c0".len();
+    assert_eq!(gateway.budget.used(), body_len + 3 * call);
     let reply = Bytes::from_static(b"{\"done\":true}");
     assert!(answer(&mut handler, &mut gateway, &reply).is_empty());
     assert!(answer(&mut handler, &mut gateway, &reply).is_empty());
-    let kept = 2 * (reply.len() + "Foo/set".len() + "c0".len());
-    assert_eq!(gateway.budget.used(), body_len + kept);
+    let kept = 2 * (reply.len() + call);
+    assert_eq!(gateway.budget.used(), body_len + kept + call);
     let (status, _) = response(&answer(&mut handler, &mut gateway, &reply));
     assert_eq!(status, 200);
     assert_eq!(gateway.budget.used(), 0);

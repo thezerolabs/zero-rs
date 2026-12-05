@@ -17,7 +17,10 @@ use zero_rs_server::{Protocol, Server};
 use zr_core::{Refusal, RefusalCode};
 use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
 use zr_h2::hpack::{Decoder, Encoder};
-use zr_jmap::{API_PATH, JmapBinding, JmapConfig, UPLOAD_PATH};
+use zr_jmap::{
+    API_PATH, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, JmapConfig, SESSION_PATH, UPLOAD_PATH,
+    WELL_KNOWN_PATH,
+};
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
 
@@ -221,6 +224,31 @@ fn over_http1_a_caller_with_a_credential_still_meets_the_limit_on_requests() {
     let refused = h1_response(&mut BufReader::new(&stream));
     assert_eq!(refused.status, 413, "{refused:?}");
     drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http1_an_anonymous_request_with_a_body_where_none_is_taken_is_answered_401_not_413() {
+    let (runtime, server, addr) = start();
+    for path in [
+        SESSION_PATH.to_string(),
+        WELL_KNOWN_PATH.to_string(),
+        format!("{EVENT_SOURCE_PATH}?types=*&closeafter=no&ping=0"),
+        format!("{DOWNLOAD_PATH}A1/b1/name?accept=text/plain"),
+    ] {
+        let mut stream = connect(addr);
+        stream
+            .write_all(h1_head_of("GET", &path, 10, "").as_bytes())
+            .unwrap();
+        let refused = h1_response(&mut BufReader::new(&stream));
+        refused.assert_unauthorized();
+        assert_eq!(
+            refused.header("connection"),
+            Some("close"),
+            "{path}: {refused:?}"
+        );
+    }
     server.shutdown();
     runtime.shutdown();
 }

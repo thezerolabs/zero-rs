@@ -1,0 +1,367 @@
+//! Event streams of several subscriptions through the handler: the response
+//! begins once each subscribe is answered, each event's id says how far
+//! each subscription has got, a refusal of any of them is the answer to the
+//! request, and a stream whose subscription falls behind either says so and
+//! ends, or ends for the client to resume, or subscribes again from now.
+
+mod support;
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use support::*;
+use zero_rs_web::{Router, WebLimits};
+use zr_core::{Position, Refusal, RefusalCode};
+use zr_gateway::{ConnInfo, Message, Reply};
+use zr_http::{EventStream, HttpBinding, HttpOut, HttpRequest, HttpResponse, Lagging, State, Step};
+
+/// A binding whose event stream subscribes to each key in its path, in
+/// order: `/feeds/a,b@1:3` subscribes to `a` from now and to `b` after
+/// position 1:3. `?resume` has it resume rather than tell when a
+/// subscription falls behind, and `?once` end after the first event.
+struct Feeds;
+
+impl HttpBinding for Feeds {
+    fn matches(&self, head: &HttpRequest) -> bool {
+        head.path_str().starts_with("/feeds/")
+    }
+
+    fn start(&self, request: HttpRequest, _conn: &ConnInfo) -> Step {
+        let keys = &request.path_str()["/feeds/".len()..];
+        let messages = keys
+            .split(',')
+            .filter(|key| !key.is_empty())
+            .map(|key| match key.split_once('@') {
+                None => Message::subscribe(0, key.to_string()),
+                Some((key, after)) => {
+                    let (partition, lsn) = after.split_once(':').expect("p:l");
+                    let after = at(partition.parse().unwrap(), lsn.parse().unwrap());
+                    Message::subscribe(0, key.to_string()).with_after(after)
+                }
+            })
+            .collect();
+        let mut stream = EventStream::new("push");
+        if request.query_param("resume").is_some() {
+            stream = stream.with_lagging(Lagging::Resume);
+        }
+        if request.query_param("once").is_some() {
+            stream = stream.once();
+        }
+        Step::Events { messages, stream }
+    }
+
+    fn resume(&self, _state: State, _reply: Reply) -> Step {
+        panic!("an event stream is not resumed")
+    }
+}
+
+fn feeds() -> Fixture {
+    Fixture::with(Router::new().mount(Arc::new(Feeds)), WebLimits::default())
+}
+
+fn push(key: &'static str, position: Position, body: &'static [u8]) -> Reply {
+    Reply::Push {
+        topic: Bytes::from_static(key.as_bytes()),
+        position,
+        body: Bytes::from_static(body),
+    }
+}
+
+fn lagged(key: &'static str, position: Position) -> Reply {
+    Reply::Lagged {
+        topic: Bytes::from_static(key.as_bytes()),
+        position,
+    }
+}
+
+/// The start of a streamed response, which must be the only thing in `out`.
+fn head(out: Vec<HttpOut>, stream: u64) -> HttpResponse {
+    match <[HttpOut; 1]>::try_from(out) {
+        Ok(
+            [
+                HttpOut::Head {
+                    stream: s,
+                    response,
+                },
+            ],
+        ) if s == stream => response,
+        Ok(other) => panic!("expected the start of a stream, got {other:?}"),
+        Err(other) => panic!("expected the start of a stream, got {other:?}"),
+    }
+}
+
+/// What was sent on an open stream, as text, and whether it ended.
+fn events(out: Vec<HttpOut>, stream: u64) -> (String, bool) {
+    let (bytes, ended) = sent(&out, stream);
+    (String::from_utf8(bytes).expect("events are text"), ended)
+}
+
+/// Opens `/feeds/a,b` on exchange 1 and answers both subscribes, `a` at
+/// 0:4 and `b` at 1:9.
+fn streaming(f: &mut Fixture, query: &str) {
+    assert!(f.request(1, get(&format!("/feeds/a,b{query}"))).is_empty());
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::subscribe(1, "a"), Message::subscribe(2, "b")]
+    );
+    assert!(
+        f.reply(1, Reply::Subscribed { position: at(0, 4) })
+            .is_empty()
+    );
+    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 9) }), 1);
+    assert_eq!(response.status, 200);
+    assert_eq!(field(&response, "content-type"), Some("text/event-stream"));
+    assert!(response.body.is_empty());
+}
+
+#[test]
+fn the_response_of_several_subscriptions_begins_once_each_is_answered() {
+    let mut f = feeds();
+    streaming(&mut f, "");
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 2)
+    );
+
+    // Each event's id says where every subscription has got to.
+    assert_eq!(
+        events(f.reply(2, push("b", at(1, 10), b"x")), 1),
+        ("id: 0:4,1:10\nevent: push\ndata: x\n\n".to_string(), false)
+    );
+    assert_eq!(
+        events(f.reply(1, push("a", at(0, 5), b"y")), 1),
+        ("id: 0:5,1:10\nevent: push\ndata: y\n\n".to_string(), false)
+    );
+    assert!(f.gateway.messages.is_empty());
+
+    // A client that goes away ends every subscription of the stream.
+    f.closed(1);
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(1, "a"), Message::unsubscribe(2, "b")]
+    );
+    assert!(f.is_idle());
+    assert!(f.reply(1, push("a", at(0, 6), b"late")).is_empty());
+    assert!(f.gateway.messages.is_empty());
+}
+
+#[test]
+fn what_is_pushed_before_every_subscribe_is_answered_waits_for_the_response() {
+    let mut f = feeds();
+    assert!(f.request(1, get("/feeds/a,b")).is_empty());
+    f.gateway.take();
+    // A push answers its subscribe, but the other is still unanswered.
+    assert!(f.reply(1, push("a", at(0, 5), b"early")).is_empty());
+    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 9) }), 1);
+    assert_eq!(response.status, 200);
+    assert_eq!(text(&response), "id: 0:5,\nevent: push\ndata: early\n\n");
+    // The confirmation that follows the push adds nothing, and does not
+    // take the subscription back to where it was confirmed.
+    assert!(
+        f.reply(1, Reply::Subscribed { position: at(0, 4) })
+            .is_empty()
+    );
+    assert_eq!(
+        events(f.reply(2, push("b", at(1, 10), b"z")), 1).0,
+        "id: 0:5,1:10\nevent: push\ndata: z\n\n"
+    );
+}
+
+#[test]
+fn a_stream_that_resumes_names_where_each_subscription_was_until_it_moves() {
+    let mut f = feeds();
+    assert!(f.request(1, get("/feeds/a@0:7,b@1:3")).is_empty());
+    assert_eq!(
+        f.gateway.take(),
+        vec![
+            Message::subscribe(1, "a").with_after(at(0, 7)),
+            Message::subscribe(2, "b").with_after(at(1, 3)),
+        ]
+    );
+    // What `a` missed comes before `b` is answered: the id still says where
+    // `b` resumes from.
+    assert!(f.reply(1, push("a", at(0, 8), b"missed")).is_empty());
+    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 3) }), 1);
+    assert_eq!(
+        text(&response),
+        "id: 0:8,1:3\nevent: push\ndata: missed\n\n"
+    );
+}
+
+#[test]
+fn a_refusal_of_any_subscription_before_the_response_is_the_answer() {
+    let mut f = feeds();
+    assert!(f.request(1, get("/feeds/a,b")).is_empty());
+    f.gateway.take();
+    assert!(
+        f.reply(1, Reply::Subscribed { position: at(0, 4) })
+            .is_empty()
+    );
+    let refusal = Refusal::new(RefusalCode::Forbidden, "not yours");
+    let response = only_response(f.reply(2, Reply::Refused(refusal)), 1);
+    assert_eq!(response.status, 403);
+    // The subscription that was in place is ended again.
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(1, "a")]);
+    assert!(f.is_idle());
+
+    // Also one refused as it is asked for: the stream does not begin, and
+    // nothing more is asked.
+    let mut f = feeds();
+    f.gateway
+        .refuse
+        .push_back(Refusal::new(RefusalCode::RateLimited, "too many"));
+    let response = only_response(f.request(1, get("/feeds/a,b")), 1);
+    assert_eq!(response.status, 429);
+    assert!(f.gateway.take().is_empty());
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_stream_of_no_subscriptions_begins_at_once() {
+    let mut f = feeds();
+    let response = head(f.request(1, get("/feeds/")), 1);
+    assert_eq!(response.status, 200);
+    assert_eq!(field(&response, "content-type"), Some("text/event-stream"));
+    assert!(f.gateway.messages.is_empty());
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 0)
+    );
+    f.closed(1);
+    assert!(f.gateway.messages.is_empty());
+    assert!(f.is_idle());
+}
+
+#[test]
+fn once_ends_every_subscription_after_the_first_event() {
+    let mut f = feeds();
+    streaming(&mut f, "?once");
+    assert_eq!(
+        events(f.reply(2, push("b", at(1, 10), b"x")), 1),
+        ("id: 0:4,1:10\nevent: push\ndata: x\n\n".to_string(), true)
+    );
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(1, "a"), Message::unsubscribe(2, "b")]
+    );
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_stream_that_tells_says_which_fell_behind_and_ends_the_rest() {
+    let mut f = feeds();
+    streaming(&mut f, "");
+    assert_eq!(
+        events(f.reply(2, lagged("b", at(1, 50))), 1),
+        ("event: lagged\ndata: 1:50\n\n".to_string(), true)
+    );
+    // The gateway let `b` go itself; `a` is ended.
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(1, "a")]);
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_stream_that_resumes_ends_with_no_event_when_it_falls_behind() {
+    let mut f = feeds();
+    streaming(&mut f, "?resume");
+    assert_eq!(
+        events(f.reply(1, push("a", at(0, 5), b"y")), 1).0,
+        "id: 0:5,1:9\nevent: push\ndata: y\n\n"
+    );
+    // The client reconnects with the id of the last event it had.
+    assert_eq!(
+        events(f.reply(2, lagged("b", at(1, 50))), 1),
+        (String::new(), true)
+    );
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(1, "a")]);
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_subscription_that_falls_behind_as_it_resumes_is_subscribed_again_from_now() {
+    let mut f = feeds();
+    assert!(f.request(1, get("/feeds/a@0:7,b@1:3?resume")).is_empty());
+    f.gateway.take();
+    assert!(
+        f.reply(1, Reply::Subscribed { position: at(0, 7) })
+            .is_empty()
+    );
+    head(f.reply(2, Reply::Subscribed { position: at(1, 3) }), 1);
+
+    // The log no longer holds what came after 1:3: `b` starts again from
+    // now, with no event, and the stream goes on.
+    assert!(f.reply(2, lagged("b", at(1, 50))).is_empty());
+    assert_eq!(f.gateway.take(), vec![Message::subscribe(3, "b")]);
+    assert!(
+        f.reply(
+            3,
+            Reply::Subscribed {
+                position: at(1, 60)
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        events(f.reply(1, push("a", at(0, 8), b"y")), 1),
+        ("id: 0:8,1:60\nevent: push\ndata: y\n\n".to_string(), false)
+    );
+    // What was on its way under the old request goes nowhere.
+    assert!(f.reply(2, push("b", at(1, 4), b"old")).is_empty());
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 2)
+    );
+
+    // Once a subscription has moved, falling behind ends the stream.
+    assert_eq!(
+        events(f.reply(1, lagged("a", at(0, 90))), 1),
+        (String::new(), true)
+    );
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(3, "b")]);
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_position_the_gateway_cannot_resume_after_is_subscribed_again_from_now() {
+    let mut f = feeds();
+    assert!(f.request(1, get("/feeds/a@7:7?resume")).is_empty());
+    f.gateway.take();
+    let refusal = Refusal::new(RefusalCode::BadMessage, "no such position");
+    assert!(f.reply(1, Reply::Refused(refusal)).is_empty());
+    assert_eq!(f.gateway.take(), vec![Message::subscribe(2, "a")]);
+    let response = head(
+        f.reply(
+            2,
+            Reply::Subscribed {
+                position: at(0, 20),
+            },
+        ),
+        1,
+    );
+    assert!(response.body.is_empty());
+    assert_eq!(
+        events(f.reply(2, push("a", at(0, 21), b"y")), 1).0,
+        "id: 0:21\nevent: push\ndata: y\n\n"
+    );
+
+    // Any other refusal is the answer, and so is this one for a stream
+    // that tells.
+    let mut f = feeds();
+    assert!(f.request(1, get("/feeds/a@0:7?resume")).is_empty());
+    f.gateway.take();
+    let refusal = Refusal::new(RefusalCode::Unauthorized, "who are you");
+    assert_eq!(
+        only_response(f.reply(1, Reply::Refused(refusal)), 1).status,
+        401
+    );
+    assert!(f.is_idle());
+    let mut f = feeds();
+    assert!(f.request(1, get("/feeds/a@7:7")).is_empty());
+    f.gateway.take();
+    let refusal = Refusal::new(RefusalCode::BadMessage, "no such position");
+    assert_eq!(
+        only_response(f.reply(1, Reply::Refused(refusal)), 1).status,
+        400
+    );
+    assert!(f.is_idle());
+}

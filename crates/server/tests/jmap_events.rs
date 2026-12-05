@@ -3,10 +3,11 @@
 //! source open as a `state` event, pings come when nothing else has been
 //! sent, and with `closeafter=state` the response ends after the change.
 //!
-//! The application here records each change as a fact under the key
-//! `jmap.state`, the binding's default topic, and publishes it to the
-//! topic's subscribers as a StateChange object: what an application must do
-//! for its clients to be told of changes.
+//! The server has one account, `A1`, which every caller sees. The
+//! application here records each change as a fact under the topic of its
+//! account, `jmap.state/A1` with the binding's default settings, and
+//! publishes it to the topic's subscribers as a StateChange object: what an
+//! application must do for its clients to be told of changes.
 
 use std::convert::Infallible;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,11 +18,15 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use zero_rs_server::{Protocol, Server};
 use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx};
-use zr_jmap::{EVENT_SOURCE_PATH, JmapBinding, JmapConfig};
+use zr_jmap::{Account, EVENT_SOURCE_PATH, JmapBinding, JmapConfig};
 use zr_runtime::Runtime;
 
-/// The topic the event source subscribes to by default.
-const TOPIC: &str = "jmap.state";
+/// The settings of the server: the defaults and the account `A1`.
+fn config() -> JmapConfig {
+    let mut config = JmapConfig::default();
+    config.accounts.insert("A1".to_string(), Account::default());
+    config
+}
 
 /// A change: the new state of one type of one account.
 #[derive(Clone, Debug)]
@@ -134,7 +139,7 @@ fn start() -> (Runtime<Changes>, Server, SocketAddr) {
         .unwrap();
     let server = Server::builder(&runtime)
         .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
-        .binding(Arc::new(JmapBinding::new(JmapConfig::default())))
+        .binding(Arc::new(JmapBinding::new(config())))
         .start()
         .unwrap();
     let addr = server.addr(Protocol::Http).unwrap();
@@ -142,15 +147,16 @@ fn start() -> (Runtime<Changes>, Server, SocketAddr) {
 }
 
 /// Records a change on a fresh connection, through the plain binding's
-/// command route, under the topic's key.
+/// command route, under the key of its account's topic.
 fn change(addr: SocketAddr, account: &str, kind: &str, state: &str) {
     let body = json!({ "account": account, "type": kind, "state": state }).to_string();
+    let topic = config().account_topic(account);
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let request = format!(
-        "POST /c/changed?key={TOPIC} HTTP/1.1\r\nhost: test\r\n\
+        "POST /c/changed?key={topic} HTTP/1.1\r\nhost: test\r\n\
          content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     );
