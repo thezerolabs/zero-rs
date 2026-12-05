@@ -82,13 +82,20 @@ pub struct Sealed<A: App, N: NonceSource = CounterNonces> {
 }
 
 impl<A: App> Sealed<A> {
-    /// Wraps `inner`, sealing with the current key of `keys` and taking
-    /// nonces from a new [`CounterNonces`] started at `seed`.
+    /// For tests only: wraps `inner` with nonces started at a seed the
+    /// caller chooses. A running application uses
+    /// [`seeded_by_os`](Sealed::seeded_by_os).
     ///
-    /// `seed` must be twelve bytes drawn from the operating system's random
-    /// number generator, drawn again every time the process starts. See the
-    /// [`nonce`](crate::nonce) module for why.
-    /// [`seeded_by_os`](Sealed::seeded_by_os) draws them itself.
+    /// Seals with the current key of `keys` and takes nonces from a new
+    /// [`CounterNonces`] started at `seed`, so that a test can repeat what it
+    /// sealed byte for byte.
+    ///
+    /// Outside a test, `seed` would have to be twelve bytes drawn from the
+    /// operating system's random number generator, drawn again every time the
+    /// process starts, or nonces repeat under the same key and both secrecy
+    /// and authenticity are lost. See the [`nonce`](crate::nonce) module for
+    /// why. [`seeded_by_os`](Sealed::seeded_by_os) draws them itself, and
+    /// reports when it cannot.
     pub fn new(inner: A, keys: KeyRing, seed: [u8; NONCE_LEN]) -> Sealed<A> {
         Sealed::with_nonces(inner, keys, CounterNonces::new(seed))
     }

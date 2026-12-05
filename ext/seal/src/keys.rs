@@ -3,6 +3,9 @@
 use std::fmt;
 
 use ring::aead;
+use zr_base::wipe::Wiped;
+
+use crate::envelope;
 
 /// The most keys a [`KeyRing`] holds.
 pub const MAX_KEYS: usize = 64;
@@ -57,11 +60,51 @@ impl fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
+/// Why a key was not retired by [`KeyRing::retire`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RetireError {
+    /// No key has this id.
+    Unknown(u32),
+    /// The key is the current one: items are still being sealed with it.
+    Current(u32),
+    /// The references were counted while this key was current, or before it
+    /// was in the ring, so items sealed with it since are not in the count.
+    Uncounted(u32),
+    /// This many of the items counted are sealed with the key.
+    Referenced {
+        /// The key.
+        id: u32,
+        /// The items sealed with it.
+        count: u64,
+    },
+}
+
+impl fmt::Display for RetireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RetireError::Unknown(id) => write!(f, "no key has id {id}"),
+            RetireError::Current(id) => write!(f, "key {id} is the current key"),
+            RetireError::Uncounted(id) => write!(
+                f,
+                "the references were counted while key {id} could still seal: count them again"
+            ),
+            RetireError::Referenced { id, count } => {
+                write!(f, "key {id} still seals {count} stored items")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RetireError {}
+
+/// Each key is boxed so that the ring's list moves a pointer, never the key,
+/// and wiped when it is dropped.
 #[derive(Clone)]
 struct Entry {
     id: u32,
     algorithm: Algorithm,
-    key: aead::LessSafeKey,
+    key: Box<Wiped<aead::LessSafeKey>>,
 }
 
 /// A small set of encryption keys, each with a numeric id and a cipher.
@@ -85,6 +128,30 @@ struct Entry {
 /// A ring is handed to [`Sealed`](crate::Sealed) when the application is
 /// built and does not change while it runs, so rotation takes effect at the
 /// next start.
+///
+/// # Retiring a key
+///
+/// [`retire`](KeyRing::retire) removes a key only when nothing stored is
+/// sealed with it. Once a node has started with another key current, items
+/// sealed with the old key can only grow fewer, as the log releases its
+/// records, snapshots are replaced and remembered replies are forgotten. So:
+///
+/// 1. start the node with the new key current;
+/// 2. take [`references`](KeyRing::references) from the ring it runs with
+///    ([`Sealed::keys`](crate::Sealed::keys)) and
+///    [`count`](References::count) every item it stores: the log's records,
+///    its snapshots and its remembered replies;
+/// 3. [`retire`](KeyRing::retire) the old key with that count, in the ring
+///    the next start will use. It is refused, with the number of items, while
+///    any item counted is sealed with it.
+///
+/// # Wiping
+///
+/// Each key is wiped when the ring that holds it is dropped: its bytes are
+/// overwritten with zeros where the ring keeps them. A clone holds keys of
+/// its own and wipes them when it is dropped. Copies made while a key was
+/// built, and the caller's own bytes of it, are not the ring's to wipe
+/// ([`Wiped`] says more).
 #[derive(Clone)]
 pub struct KeyRing {
     keys: Vec<Entry>,
@@ -170,13 +237,55 @@ impl KeyRing {
         self.keys.iter().map(|entry| entry.id)
     }
 
+    /// A count of what refers to each key of this ring, with nothing
+    /// counted yet. Count items into it with [`References::count`], and give
+    /// it to [`retire`](KeyRing::retire).
+    pub fn references(&self) -> References {
+        References {
+            counts: self.keys.iter().map(|entry| (entry.id, 0)).collect(),
+            sealing: self.current(),
+            other: 0,
+        }
+    }
+
+    /// Removes the key `id` if none of the items counted in `references` is
+    /// sealed with it. See "Retiring a key" above.
+    ///
+    /// # Errors
+    ///
+    /// * [`RetireError::Unknown`] if no key has this id.
+    /// * [`RetireError::Current`] if it is the current key.
+    /// * [`RetireError::Uncounted`] if `references` were taken from a ring in
+    ///   which it was the current key, or did not hold it.
+    /// * [`RetireError::Referenced`], with the number of items, if any item
+    ///   counted is sealed with it.
+    pub fn retire(&mut self, id: u32, references: &References) -> Result<(), RetireError> {
+        let at = self.index(id).ok_or(RetireError::Unknown(id))?;
+        if at == self.current {
+            return Err(RetireError::Current(id));
+        }
+        let counted = references.counts.iter().find(|(held, _)| *held == id);
+        let count = match counted {
+            Some((_, count)) if references.sealing != id => *count,
+            _ => return Err(RetireError::Uncounted(id)),
+        };
+        if count > 0 {
+            return Err(RetireError::Referenced { id, count });
+        }
+        self.keys.remove(at);
+        if at < self.current {
+            self.current -= 1;
+        }
+        Ok(())
+    }
+
     pub(crate) fn current_key(&self) -> (u32, &aead::LessSafeKey) {
         let entry = &self.keys[self.current];
-        (entry.id, &entry.key)
+        (entry.id, &**entry.key)
     }
 
     pub(crate) fn get(&self, id: u32) -> Option<&aead::LessSafeKey> {
-        self.index(id).map(|at| &self.keys[at].key)
+        self.index(id).map(|at| &**self.keys[at].key)
     }
 
     fn index(&self, id: u32) -> Option<usize> {
@@ -199,6 +308,50 @@ impl fmt::Debug for KeyRing {
     }
 }
 
+/// The number of stored items sealed with each key of a ring, as
+/// [`KeyRing::retire`] needs it. Made by [`KeyRing::references`]: it has a
+/// count for each key that ring held, and remembers which key was current.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct References {
+    counts: Vec<(u32, u64)>,
+    sealing: u32,
+    other: u64,
+}
+
+impl References {
+    /// Counts one stored item, by the key id in its header
+    /// ([`envelope::key_id`]). Nothing is opened, so this does not tell
+    /// whether the item is genuine.
+    pub fn count(&mut self, sealed: &[u8]) {
+        let held = envelope::key_id(sealed)
+            .and_then(|id| self.counts.iter_mut().find(|(held, _)| *held == id));
+        match held {
+            Some((_, count)) => *count += 1,
+            None => self.other += 1,
+        }
+    }
+
+    /// The number of items counted that are sealed with the key `id`.
+    pub fn of(&self, id: u32) -> u64 {
+        self.counts
+            .iter()
+            .find(|(held, _)| *held == id)
+            .map_or(0, |(_, count)| *count)
+    }
+
+    /// Each key of the ring with the number of items sealed with it, in the
+    /// order the keys were added.
+    pub fn counts(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.counts.iter().copied()
+    }
+
+    /// The number of items counted that name a key the ring did not hold, or
+    /// whose header could not be read. They are not opened by this ring.
+    pub fn other(&self) -> u64 {
+        self.other
+    }
+}
+
 fn entry(id: u32, algorithm: Algorithm, key: &[u8]) -> Result<Entry, KeyError> {
     if key.len() != KEY_LEN {
         return Err(KeyError::KeyLength);
@@ -207,7 +360,7 @@ fn entry(id: u32, algorithm: Algorithm, key: &[u8]) -> Result<Entry, KeyError> {
     Ok(Entry {
         id,
         algorithm,
-        key: aead::LessSafeKey::new(unbound),
+        key: Box::new(Wiped::new(aead::LessSafeKey::new(unbound))),
     })
 }
 

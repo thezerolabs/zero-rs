@@ -3,6 +3,7 @@
 use std::fmt;
 
 use ring::hmac;
+use zr_base::wipe::Wiped;
 
 /// The most keys a [`Keys`] holds.
 pub const MAX_KEYS: usize = 16;
@@ -61,9 +62,16 @@ impl std::error::Error for KeyError {}
 /// Key ids are not secret; they travel in the clear inside every token. Each
 /// secret should be used for this purpose only, and by one service only: a
 /// token is good wherever its key is held.
+///
+/// Each key is wiped when the set that holds it is dropped: its bytes are
+/// overwritten with zeros where the set keeps them. A clone holds keys of its
+/// own and wipes them when it is dropped. Copies made while a key was built,
+/// and the caller's own bytes of the secret, are not the set's to wipe
+/// ([`Wiped`] says more).
 #[derive(Clone)]
 pub struct Keys {
-    keys: Vec<(u32, hmac::Key)>,
+    /// Each key is boxed, so that the list moves a pointer and never a key.
+    keys: Vec<(u32, Box<Wiped<hmac::Key>>)>,
     current: usize,
 }
 
@@ -144,11 +152,11 @@ impl Keys {
 
     pub(crate) fn current_key(&self) -> (u32, &hmac::Key) {
         let (id, key) = &self.keys[self.current];
-        (*id, key)
+        (*id, &***key)
     }
 
     pub(crate) fn get(&self, id: u32) -> Option<&hmac::Key> {
-        self.index(id).map(|at| &self.keys[at].1)
+        self.index(id).map(|at| &**self.keys[at].1)
     }
 
     fn index(&self, id: u32) -> Option<usize> {
@@ -166,11 +174,14 @@ impl fmt::Debug for Keys {
     }
 }
 
-fn make_key(secret: &[u8]) -> Result<hmac::Key, KeyError> {
+fn make_key(secret: &[u8]) -> Result<Box<Wiped<hmac::Key>>, KeyError> {
     if secret.len() < MIN_SECRET_LEN || secret.len() > MAX_SECRET_LEN {
         return Err(KeyError::SecretLength);
     }
-    Ok(hmac::Key::new(hmac::HMAC_SHA256, secret))
+    Ok(Box::new(Wiped::new(hmac::Key::new(
+        hmac::HMAC_SHA256,
+        secret,
+    ))))
 }
 
 #[cfg(test)]
