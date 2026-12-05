@@ -374,7 +374,7 @@ fn a_step_reads_and_checks_at_most_its_bytes_and_one_batch_more() {
     let mut n = 0u64;
     while wal.segments() < 5 {
         n += 1;
-        let records = if n % 3 == 0 { 1 } else { 12 };
+        let records = if n.is_multiple_of(3) { 1 } else { 12 };
         let payloads: Vec<Vec<u8>> = (0..records).map(|_| vec![n as u8; 4000]).collect();
         biggest = biggest.max(FRAME_HEADER + records as u64 * 4016);
         append(&mut wal, &clock, &payloads);
