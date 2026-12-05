@@ -237,7 +237,7 @@ pub struct TokenAuth {
 #[non_exhaustive]
 pub enum AudienceError {
     /// The name is empty or longer than
-    /// [`MAX_AUDIENCE_LEN`](crate::token::MAX_AUDIENCE_LEN).
+    /// [`MAX_AUDIENCE_LEN`].
     Name,
     /// [`MAX_AUDIENCES`] listeners have a name already.
     Full,
