@@ -72,12 +72,31 @@ fn pass(
     (allocations as f64 / n as f64, added / n as f64)
 }
 
+/// The allocations of one write of a record already there, the first
+/// after a publish, into a table of `n` records: those of the nodes it
+/// copies.
+fn first_after_a_publish(n: usize) -> u64 {
+    let ks = keys(5, n);
+    let (mut store, lsn) = warmed(&ks);
+    ALLOCATOR.start();
+    store
+        .record(Lsn(lsn + 1))
+        .expect("a new position")
+        .put(A, &ks[n / 2], &[9u8; 32]);
+    ALLOCATOR.stop()
+}
+
 /// Writes of records already there and of new keys, published every
 /// thousand writes and never, into a table of a million records in a
 /// release build (20,000 in a debug one): printed, for what a write
 /// allocates and keeps.
 #[test]
 fn what_a_write_allocates() {
+    // A node copied is two allocations: itself, with what a search reads
+    // in it, and the bytes of its keys and values. A table of 16 records
+    // is one leaf; one of 200 a node above a few leaves.
+    assert_eq!(first_after_a_publish(16), 2, "a leaf copied");
+    assert_eq!(first_after_a_publish(200), 4, "a leaf and the node above");
     let release = !cfg!(debug_assertions);
     let (warm, n) = if release {
         (1_000_000, 100_000)

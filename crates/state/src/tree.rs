@@ -161,6 +161,8 @@ impl Leaf {
         let (mut lo, mut hi) = (0, self.len());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
+            #[cfg(test)]
+            tally::probe();
             if before(self.key(mid)) {
                 lo = mid + 1;
             } else {
@@ -172,6 +174,10 @@ impl Leaf {
 
     fn search(&self, key: &[u8]) -> Result<usize, usize> {
         let i = self.partition_point(|k| k < key);
+        #[cfg(test)]
+        if i < self.len() {
+            tally::probe();
+        }
         if i < self.len() && self.key(i) == key {
             Ok(i)
         } else {
@@ -356,7 +362,11 @@ impl Node {
 }
 
 fn child(keys: &[SmallBytes], key: &[u8]) -> usize {
-    keys.partition_point(|k| k.as_slice() <= key)
+    keys.partition_point(|k| {
+        #[cfg(test)]
+        tally::probe();
+        k.as_slice() <= key
+    })
 }
 
 /// A table's tree. Cloning it is a snapshot.
@@ -608,15 +618,15 @@ fn write(node: &mut Arc<Node>) -> &mut Node {
     Arc::make_mut(node)
 }
 
-/// The copies writes make, counted on this thread, for the tests that
-/// bound what a write costs.
+/// What searches read and writes copied, counted on this thread, for the
+/// tests that bound what a read and a write cost.
 #[cfg(test)]
 pub(crate) mod tally {
     use std::cell::Cell;
 
     use super::Node;
 
-    /// What writes copied since the tally was last taken.
+    /// What searches read and writes copied since the tally was last taken.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Tally {
         /// Leaves copied.
@@ -629,6 +639,11 @@ pub(crate) mod tally {
         pub counts: u64,
         /// Bytes of keys and values the leaves copied held.
         pub bytes: u64,
+        /// Children whose counts were read, all together, before an inner
+        /// node's copy raised them or its drop lowered them.
+        pub touched: u64,
+        /// Keys whose own bytes a search compared with the key it looks for.
+        pub probes: u64,
     }
 
     thread_local! {
@@ -638,6 +653,8 @@ pub(crate) mod tally {
                 inners: 0,
                 counts: 0,
                 bytes: 0,
+                touched: 0,
+                probes: 0,
             })
         };
     }
@@ -660,6 +677,12 @@ pub(crate) mod tally {
                 t.counts += kids.len() as u64;
             }
         }
+        TALLY.set(t);
+    }
+
+    pub(super) fn probe() {
+        let mut t = TALLY.get();
+        t.probes += 1;
         TALLY.set(t);
     }
 }
@@ -1138,5 +1161,63 @@ mod tests {
         }
         check(&snap);
         assert_eq!(all(&snap), before.into_iter().collect::<Vec<_>>());
+    }
+
+    /// Keys of 16 random bytes, and keys of a name and a number, as tables
+    /// hold them.
+    fn shapes(n: usize) -> [Vec<Vec<u8>>; 2] {
+        let mut rng = Rng::new(5);
+        let random = (0..n)
+            .map(|_| {
+                let mut k = vec![0u8; 16];
+                rng.fill(&mut k);
+                k
+            })
+            .collect();
+        let named = (0..n)
+            .map(|i| format!("item-{i:08}").into_bytes())
+            .collect();
+        [random, named]
+    }
+
+    /// A read compares the key it looks for with about one key held: the
+    /// heads place it in each node, and the leaf's entry is read whole only
+    /// to know that it is the key. A walk that compared keys in each node
+    /// would wait on a line of memory for each comparison.
+    #[test]
+    fn a_read_compares_about_one_key() {
+        for keys in shapes(62_500) {
+            let mut tree = Tree::default();
+            for k in &keys {
+                tree.put(k, b"v");
+            }
+            tally::take();
+            for k in &keys {
+                assert!(tree.get(k).is_some());
+            }
+            let probes = tally::take().probes as f64 / keys.len() as f64;
+            assert!(probes <= 1.5, "{probes:.2} keys compared a read");
+        }
+    }
+
+    /// A copy of an inner node reads every child's count before it raises
+    /// any, and its drop reads them before it lowers any: the counts' lines
+    /// come in together instead of one locked operation after another
+    /// waiting on memory.
+    #[test]
+    fn an_inner_node_reads_its_childrens_counts_first() {
+        let mut tree = Tree::default();
+        for n in 0..10_000u32 {
+            tree.put(format!("{n:08}").as_bytes(), b"v");
+        }
+        let snap = tree.clone();
+        tally::take();
+        tree.put(b"00005000", b"w");
+        let copied = tally::take();
+        assert!(copied.inners >= 1, "{copied:?}");
+        assert_eq!(copied.touched, copied.counts, "{copied:?}");
+        drop(snap);
+        let dropped = tally::take();
+        assert_eq!(dropped.touched, copied.counts, "{dropped:?}");
     }
 }

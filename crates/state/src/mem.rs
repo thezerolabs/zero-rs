@@ -94,6 +94,9 @@ struct Slot {
     published: Condvar,
     /// The highest position a reader waits for.
     wanted: AtomicU64,
+    /// The wakes of readers, for the tests.
+    #[cfg(test)]
+    wakes: AtomicU64,
 }
 
 /// A handle on the newest version a store published, for other threads:
@@ -180,6 +183,8 @@ impl MemStore {
             newest: Mutex::new(newest.clone()),
             published: Condvar::new(),
             wanted: AtomicU64::new(0),
+            #[cfg(test)]
+            wakes: AtomicU64::new(0),
         });
         MemStore {
             specs,
@@ -225,9 +230,15 @@ impl MemStore {
     fn place(&mut self) {
         match self.slot.newest.try_lock() {
             Ok(mut newest) => {
+                #[cfg(test)]
+                tally::LOCKED.set(true);
                 *newest = self.newest.clone();
+                #[cfg(test)]
+                tally::LOCKED.set(false);
                 drop(newest);
                 self.pending = false;
+                #[cfg(test)]
+                self.slot.wakes.fetch_add(1, Ordering::Relaxed);
                 self.slot.published.notify_all();
             }
             Err(_) => self.pending = true,
@@ -394,6 +405,30 @@ impl StateStore for MemStore {
     }
 }
 
+/// What the tests count of versions: those dropped, and of them those
+/// dropped while the slot's lock was held, on this thread.
+#[cfg(test)]
+pub(crate) mod tally {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Whether this thread holds the slot's lock.
+        pub(super) static LOCKED: Cell<bool> = const { Cell::new(false) };
+        static DROPPED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(crate) fn dropped() {
+        let (all, locked) = DROPPED.get();
+        DROPPED.set((all + 1, locked + u64::from(LOCKED.get())));
+    }
+
+    /// The versions dropped since it was last taken, and of them those
+    /// dropped under the slot's lock.
+    pub(super) fn take() -> (u64, u64) {
+        DROPPED.replace((0, 0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;
@@ -547,6 +582,43 @@ mod tests {
             late.is_err(),
             "a position not reached is told at the timeout"
         );
+    }
+
+    /// A publish wakes readers only when one waits for a position the
+    /// version before it did not hold: with none waiting, it makes no call
+    /// to wake them.
+    #[test]
+    fn a_publish_with_no_reader_waiting_wakes_no_one() {
+        let mut store = MemStore::new(&tables());
+        let watch = store.watch();
+        for lsn in 1..=1000 {
+            store
+                .record(Lsn(lsn))
+                .unwrap()
+                .put(A, b"k", &lsn.to_le_bytes());
+            store.publish();
+        }
+        assert_eq!(watch.latest().position(), Lsn(1000));
+        assert_eq!(store.slot.wakes.load(Ordering::Relaxed), 0);
+    }
+
+    /// The version a publish takes the place of is let go after the slot's
+    /// lock: a reader taking the newest never waits on a drop of the nodes
+    /// the writes since copied.
+    #[test]
+    fn a_publish_lets_the_version_before_go_outside_the_lock() {
+        let mut store = MemStore::new(&tables());
+        tally::take();
+        for lsn in 1..=100 {
+            store
+                .record(Lsn(lsn))
+                .unwrap()
+                .put(A, b"k", &lsn.to_le_bytes());
+            drop(store.publish());
+        }
+        let (dropped, locked) = tally::take();
+        assert!(dropped >= 99, "{dropped} versions dropped");
+        assert_eq!(locked, 0, "{locked} of {dropped} dropped under the lock");
     }
 
     #[test]

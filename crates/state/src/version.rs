@@ -19,6 +19,14 @@ pub struct Version {
     pub(crate) trees: Box<[Tree]>,
 }
 
+/// Counted for the tests, which bound where a version is let go.
+#[cfg(test)]
+impl Drop for Version {
+    fn drop(&mut self) {
+        crate::mem::tally::dropped();
+    }
+}
+
 impl Version {
     pub(crate) fn tree(&self, table: TableId) -> Option<&Tree> {
         let at = self.ids.binary_search(&table).ok()?;
