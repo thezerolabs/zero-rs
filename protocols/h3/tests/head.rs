@@ -7,6 +7,17 @@ mod support;
 use support::*;
 use zero_rs_h3::error::H3_NO_ERROR;
 use zero_rs_h3::frame;
+use zr_gateway::{Connection, StreamId};
+
+/// Sends a request with its end, as one packet brings a request with no
+/// content, and only then drives the carrier.
+fn whole(h: &mut Harness, bytes: &[u8]) -> StreamId {
+    let stream = h.open();
+    assert_eq!(h.client.write(stream, bytes), Ok(bytes.len()));
+    h.client.finish(stream).unwrap();
+    h.drive();
+    stream
+}
 
 #[test]
 fn a_request_turned_down_at_its_head_is_answered_and_the_client_asked_to_stop() {
@@ -51,7 +62,7 @@ fn a_request_let_through_at_its_head_is_handed_over() {
 #[test]
 fn a_request_with_no_body_turned_down_at_its_head_is_answered() {
     let mut h = Harness::new();
-    let stream = h.send(&request("GET", "/private", &[]));
+    let stream = whole(&mut h, &request("GET", "/private", &[]));
     let got = h.reply(stream);
     assert_eq!(got.status, 401);
     assert_eq!(got.text(), "who are you?\n");
@@ -63,7 +74,8 @@ fn a_request_with_no_body_turned_down_at_its_head_is_answered() {
 #[test]
 fn a_head_request_turned_down_at_its_head_is_answered_with_no_content() {
     let mut h = Harness::new();
-    let got = h.roundtrip(&request("HEAD", "/private", &[]));
+    let stream = whole(&mut h, &request("HEAD", "/private", &[]));
+    let got = h.reply(stream);
     assert_eq!(got.status, 401);
     assert_eq!(got.text(), "");
     h.expect_open();
