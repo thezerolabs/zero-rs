@@ -63,8 +63,8 @@ use zr_core::{LogError, LogReader, Lsn};
 use zr_io::{Dir, File};
 use zr_wal::batch::{BatchHeader, batch_records, decode_batch_header};
 use zr_wal::segments::{
-    HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, MIN_UNIT, Mark, ReplicaSegment, Step,
-    check_replica_frame, class_log, encode_replica_frame, frame_fits, replica_frame_batch,
+    Anchor, HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, MIN_UNIT, Mark, ReplicaSegment, Step,
+    check_replica_frame, class_log_with, encode_replica_frame, frame_fits, replica_frame_batch,
     scan_segment,
 };
 use zr_wal::{LogSecret, SUPERBLOCK_NAME, Superblock, SuperblockState};
@@ -118,8 +118,10 @@ impl Shape {
     }
 
     /// The size of a unit for files whose write unit, or the alignment
-    /// their direct writes need, is `align` bytes: the larger of 4096 and
-    /// that. It is fixed when the store is made.
+    /// their direct writes need, is `align` bytes ([`Dir::write_unit`]):
+    /// the larger of 4096 and that, so that no write rewrites a unit it does
+    /// not cover. It is fixed when the store is made; where it is more than
+    /// 65,536, [`Shape::new`] makes no shape.
     pub fn unit_for(align: usize) -> u32 {
         u32::try_from(align).unwrap_or(u32::MAX).max(MIN_UNIT)
     }
@@ -593,7 +595,16 @@ enum After {
         /// Whether the frame is another batch written over one that could
         /// not be read, not a damaged batch written again.
         over: bool,
+        /// Where the repair that closes the open end leaves the log's end.
+        cleared: Option<Cleared>,
     },
+}
+
+/// Where the log ends once the repair that closes its open end has cleared
+/// what followed the batch it writes.
+struct Cleared {
+    /// The unit of the last segment the next write goes to.
+    tail: Option<u32>,
 }
 
 enum Job {
@@ -656,6 +667,28 @@ fn refuse(why: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why.to_string())
 }
 
+/// Why a start was refused where the files of the log's directory may
+/// rewrite more than a unit of the log at a write.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct WriteUnitTooLarge {
+    /// The write unit of the directory's files, in bytes.
+    pub write_unit: usize,
+    /// The log's unit, in bytes.
+    pub unit: usize,
+}
+
+impl std::fmt::Display for WriteUnitTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the files of the log may rewrite {} bytes at a write, more than its unit of {} bytes",
+            self.write_unit, self.unit
+        )
+    }
+}
+
+impl std::error::Error for WriteUnitTooLarge {}
+
 /// The error for files a start does not take for this replica's log.
 fn unsound(why: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.to_string())
@@ -715,6 +748,10 @@ pub struct SegmentStore {
     /// A sequence number above every one this store has seen, for a
     /// segment that follows none.
     fresh_from: u64,
+    /// The files after the open end that hold anything, lowest first: no
+    /// batch of theirs is in the index, and they stay until the repair that
+    /// closes the end, or a cut, takes them.
+    beyond: Vec<u64>,
 }
 
 impl SegmentStore {
@@ -759,7 +796,7 @@ impl SegmentStore {
     /// before it is read: a replica that started after its process died,
     /// with the machine still up, may find writes that were never synced,
     /// and acts on them. The rule for the end of the log is applied
-    /// ([`zr_wal::segments::class_log`]) and what it asks for is done,
+    /// ([`zr_wal::segments::class_log_with`]) and what it asks for is done,
     /// each step durable before the next. Then the segments that hold
     /// nothing above the base of a superblock that can be trusted are
     /// removed. Everything reported is durable when this returns, and the
@@ -772,7 +809,10 @@ impl SegmentStore {
     /// A start is refused, with nothing changed, by files that no crash
     /// leaves behind, such as a gap in the sequence numbers, and by a
     /// segment whose header names another log, another size of unit or of
-    /// segment, or another cluster.
+    /// segment, or another cluster. It is refused too, with nothing changed,
+    /// where the log's directory says its files may rewrite more than a
+    /// unit of the log at a write ([`Dir::write_unit`]): the error then
+    /// holds a [`WriteUnitTooLarge`].
     pub fn boot(
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
@@ -792,6 +832,19 @@ impl SegmentStore {
         shape: Shape,
         stop: Option<u64>,
     ) -> io::Result<Option<Started>> {
+        // The log's unit is fixed when it is made: where a write may rewrite
+        // more, no append can keep out of the units of acknowledged batches,
+        // and nothing is done.
+        let write_unit = log.write_unit();
+        if write_unit > shape.unit() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                WriteUnitTooLarge {
+                    write_unit,
+                    unit: shape.unit(),
+                },
+            ));
+        }
         let mut stats = BootStats::default();
         let superblock = match Superblock::open(meta.clone()) {
             Ok(sb) => sb,
@@ -877,7 +930,16 @@ impl SegmentStore {
         // follows them.
         let empty = scans.iter().take_while(|s| s.units == 0).count();
         let passed: Vec<u64> = scans.drain(..empty).map(|s| s.seq).collect();
-        let classed = class_log(layout, n, &scans).map_err(unsound)?;
+        // What the superblock says of the log, where it can be trusted: where
+        // the log starts, and, unless it is recovering, the point it was
+        // committed through.
+        let anchor = Anchor {
+            base,
+            base_hash: trusted.then_some(state.base_chain_hash),
+            commit: (trusted && !state.recovering)
+                .then_some((state.commit_lsn.0, state.commit_chain_hash)),
+        };
+        let classed = class_log_with(layout, n, &scans, &anchor).map_err(unsound)?;
 
         let mut disk = Disk {
             dir: log.clone(),
@@ -964,7 +1026,7 @@ impl SegmentStore {
         let mut next = 0;
         let mut floor = 0;
         for (i, scan) in scans.iter().enumerate() {
-            if gone[i] || classed.prepared == Some(i) {
+            if gone[i] || classed.prepared == Some(i) || classed.beyond.contains(&i) {
                 continue;
             }
             let mut batches = Vec::new();
@@ -1048,6 +1110,7 @@ impl SegmentStore {
             open,
             tail,
             fresh_from: seqs.last().map_or(1, |seq| seq.saturating_add(1)),
+            beyond: classed.beyond.iter().map(|i| scans[*i].seq).collect(),
         };
         store.publish();
 
@@ -1083,8 +1146,10 @@ impl SegmentStore {
                 intact: kept.intact,
             });
         }
+        // Where the units do not show the last batch to be one batch at its
+        // own first position, the superblock is not reported.
         let boot = Boot {
-            superblock: trusted.then_some(state),
+            superblock: (trusted && classed.shown).then_some(state),
             batches,
         };
         Ok(Some((store, boot, stats)))
@@ -1240,6 +1305,31 @@ impl SegmentStore {
             (Some(seg), _) => seg.seq.saturating_add(1),
             (None, Some(seq)) => seq,
             (None, None) => self.fresh_from,
+        }
+    }
+
+    /// Whether `first`, which no batch the store holds starts at, lies
+    /// inside one without a header that it has not released.
+    fn inside_lost(&self, first: u64) -> bool {
+        if first <= self.base {
+            return false;
+        }
+        let mut batches = self.segs.iter().flat_map(|seg| &seg.batches);
+        let mut before = None;
+        let mut next = None;
+        for batch in batches.by_ref() {
+            if batch.first < first {
+                before = Some(batch);
+            } else {
+                next = Some(batch.first);
+                break;
+            }
+        }
+        match (before, next) {
+            (Some(b), _) if b.header.is_some() => false,
+            (Some(_), Some(next)) => first < next,
+            (Some(_), None) => self.open || self.last.is_some_and(|last| first <= last),
+            (None, _) => false,
         }
     }
 
@@ -1479,6 +1569,16 @@ impl SegmentStore {
             (Some(kept), None) => (Some(kept.first), None, true),
         };
         let mut ios = Vec::new();
+        // The files after an open end go first, highest first: they follow
+        // every segment.
+        for seq in self.beyond.drain(..).rev() {
+            ios.push(Io::SetLen {
+                seq,
+                units: 0,
+                spare: false,
+            });
+            ios.push(Io::Unlink { seq, spare: false });
+        }
         let keeps_spare = stays && si + 1 == self.segs.len();
         if !keeps_spare && let Some(seq) = self.disk.spare.seq() {
             ios.push(Io::Quiet);
@@ -1568,6 +1668,7 @@ impl SegmentStore {
         self.shared
             .start
             .store(base.saturating_add(1), Ordering::Release);
+        let relabelled = self.relabel(base);
         let (mut hidden, mut above, mut any) = (0, false, false);
         for batch in self.segs.iter().flat_map(|seg| &seg.batches) {
             any = true;
@@ -1597,38 +1698,97 @@ impl SegmentStore {
         // doubt can come back at a crash after later syncs succeeded, and
         // what comes back then holds nothing a start could take, before
         // the first segment kept. So one sync of the directory after all
-        // the removals is enough.
-        let mut ios: Vec<Io> = removed
+        // the removals is enough. Where every segment goes, the files after
+        // an open end are emptied first, highest first.
+        let beyond: Vec<u64> = if all {
+            self.beyond.drain(..).rev().collect()
+        } else {
+            Vec::new()
+        };
+        let seqs: Vec<u64> = beyond
+            .into_iter()
+            .chain(removed.iter().map(|seg| seg.seq))
+            .collect();
+        let mut ios: Vec<Io> = seqs
             .iter()
-            .map(|seg| Io::SetLen {
-                seq: seg.seq,
+            .map(|&seq| Io::SetLen {
+                seq,
                 units: 0,
                 spare: false,
             })
             .collect();
-        if !removed.is_empty() {
-            ios.push(Io::Remove {
-                seqs: removed.iter().map(|seg| seg.seq).collect(),
-            });
+        if !seqs.is_empty() {
+            ios.push(Io::Remove { seqs });
         }
         let leftovers = removed.iter().map(|seg| seg.batches.len() as u64).sum();
         if all {
             (self.last, self.hash, self.open, self.tail) = (None, None, false, None);
         }
-        if gone > 0 {
+        if gone > 0 || relabelled {
             self.publish();
         }
         (ios, hidden, leftovers)
     }
 
-    /// A repair: one write of the frame in the units the batch
-    /// was found in. For a batch whose header is known the frame must be
-    /// that batch. For one whose header is lost it must fit the units and
-    /// the positions the batch was found to take; if it ends before those
-    /// positions do, what is left of the units is a batch without a header
-    /// that starts after it, and a repair of the open end of the
-    /// log closes it, on the disk too: marks after the end that name a
-    /// later position are written again first.
+    /// A batch without a header that starts at or before `upto` and holds
+    /// positions after it is kept from the position after it.
+    /// Returns whether one was.
+    fn relabel(&mut self, upto: u64) -> bool {
+        let n = self.disk.shape.segment_units as usize;
+        let count = self.segs.len();
+        let places: Vec<(usize, usize)> = self
+            .segs
+            .iter()
+            .enumerate()
+            .flat_map(|(si, seg)| (0..seg.batches.len()).map(move |bi| (si, bi)))
+            .collect();
+        for (k, &(si, bi)) in places.iter().enumerate() {
+            let batch = self.segs[si].batches[bi];
+            if batch.header.is_some() || batch.first > upto {
+                continue;
+            }
+            let last = k + 1 == places.len();
+            let end = match places.get(k + 1) {
+                Some(&(sj, bj)) => self.segs[sj].batches[bj].first - 1,
+                None if self.open => u64::MAX,
+                None => self.last.unwrap_or(0),
+            };
+            if end <= upto {
+                continue;
+            }
+            let seg = &mut self.segs[si];
+            seg.batches[bi].first = upto + 1;
+            let room = if si + 1 == count {
+                n
+            } else {
+                seg.batches.len()
+            };
+            seg.index = SegIndex::of(seg.seq, seg.first, &seg.batches, room);
+            if last && self.open {
+                self.last = Some(upto + 1);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// A repair: the frame written in the units the batch was found in.
+    /// For a batch whose header is known the frame must be that batch. For
+    /// one whose header is lost it must fit the units and the positions the
+    /// batch was found to take; if it ends before those positions do, what
+    /// is left of the units is a batch without a header that starts after
+    /// it.
+    ///
+    /// The marks of the batch are written again where they are not whole,
+    /// as an append writes them, and no whole record is written over: the
+    /// mark at the head of its write in the unit before the frame, in one
+    /// write with it, then the mark that covers it in the unit after it.
+    /// A repair of the open end of the log closes it: the whole
+    /// frames after it that chain on are kept, wherever they lie in its
+    /// file or the files after it, the files after the last of them go,
+    /// and its file is cleared after it as a start clears it. Where the
+    /// marks after the end name a later position than the batch's last,
+    /// they are written again first.
     ///
     /// `None` where the frame does not fit and what the store holds shows
     /// that the batch found there is another one: its header is known and
@@ -1643,9 +1803,10 @@ impl SegmentStore {
         frame: &[u8],
         over: bool,
     ) -> io::Result<Option<(Vec<Io>, After)>> {
-        let layout = self.disk.shape.layout;
-        let mut bytes = Vec::new();
-        let header = encode_replica_frame(&mut bytes, layout, frame).map_err(refuse)?;
+        let shape = self.disk.shape;
+        let (layout, n) = (shape.layout, shape.segment_units);
+        let mut encoded = Vec::new();
+        let header = encode_replica_frame(&mut encoded, layout, frame).map_err(refuse)?;
         let units = layout.frame_units(header.len());
         let Some((si, bi)) = self.find(first) else {
             return Err(refuse("a repair of a batch the store does not hold"));
@@ -1721,7 +1882,6 @@ impl SegmentStore {
                     "an open end of the log in a segment before the last",
                 ));
             }
-            let shape = self.disk.shape;
             let from = batch.at + batch.units;
             let to = self.tail.unwrap_or(shape.segment_units);
             let room = to.saturating_sub(from) as usize * layout.copies();
@@ -1751,14 +1911,110 @@ impl SegmentStore {
                 });
             }
         }
+        let at = batch.at;
+        let cover = at + units;
+        // The first write: the frame, with the mark at the head of its
+        // write in the unit before it where that unit is no other batch's
+        // and holds no whole record. The unit before the first of a
+        // segment's is its header's.
+        let head = at >= 2 && self.free(si, bi, at - 1) && !self.whole(seq, at - 1)?;
+        let mut bytes = Vec::with_capacity(encoded.len() + shape.unit());
+        if head {
+            mark(shape, seq, at - 1, cover, first - 1, header.parent, false)
+                .encode(layout, &mut bytes);
+        }
+        bytes.extend_from_slice(&encoded);
+        ios.push(Io::Write {
+            seq,
+            at: if head { at - 1 } else { at },
+            bytes,
+        });
+        let copy = HeaderCopy { unit: at, header };
+        let covers = |at: u32| {
+            let mut covers = mark(shape, seq, at, at + 1, last, header.hash(), false);
+            covers.copies.push(copy);
+            let mut bytes = Vec::with_capacity(shape.unit());
+            covers.encode(layout, &mut bytes);
+            Io::Write { seq, at, bytes }
+        };
+        let mut cleared = None;
+        if closes {
+            // What follows the batch goes, whole frames that chain on among
+            // it: the start reported none of it, so the replica appends next
+            // at the batch's last position plus one. A whole frame after an
+            // open end kept the superblock back, so the replica counts on
+            // none of these batches. The files after the end's go, highest
+            // first, each emptied first.
+            for &file in self.beyond.iter().rev() {
+                ios.push(Io::SetLen {
+                    seq: file,
+                    units: 0,
+                    spare: false,
+                });
+                ios.push(Io::Unlink {
+                    seq: file,
+                    spare: false,
+                });
+            }
+            // The file of the end is cleared after the batch: shortened
+            // there, the marks of the end written, and filled with zeros.
+            // The first mark holds the copy of its header; the second, the
+            // copies of the headers of the file's batches before it too, as
+            // the marks written again before the frame held them, the
+            // latest where they do not all fit.
+            let end = cover;
+            let count = n.saturating_sub(end).min(2);
+            let mut copies: Vec<HeaderCopy> = self.segs[si].batches[..bi]
+                .iter()
+                .rev()
+                .filter_map(|b| b.header.map(|header| HeaderCopy { unit: b.at, header }))
+                .take(layout.copies().saturating_sub(1))
+                .collect();
+            // A mark holds its copies in the order of their frames.
+            copies.reverse();
+            copies.push(copy);
+            let mut bytes = Vec::with_capacity(count as usize * shape.unit());
+            for i in 0..count {
+                let mut end_mark =
+                    mark(shape, seq, end + i, end + i + 1, last, header.hash(), false);
+                end_mark.copies = if i == 0 { vec![copy] } else { copies.clone() };
+                end_mark.encode(layout, &mut bytes);
+            }
+            ios.push(Io::SetLen {
+                seq,
+                units: end,
+                spare: false,
+            });
+            if count > 0 {
+                self.disk.counters.marks_alone += u64::from(count);
+                ios.push(Io::Write {
+                    seq,
+                    at: end,
+                    bytes,
+                });
+            }
+            let tail = end + count;
+            ios.push(Io::Fill { seq, from: tail });
+            cleared = Some(Cleared {
+                tail: (tail < n).then_some(tail),
+            });
+        } else {
+            // The second write, once the first is durable: the mark that
+            // covers the frame, in the unit after it where that unit is no
+            // other batch's and holds no whole record. What is left of the
+            // batch then starts after it, if a unit is left for it.
+            let room = rest.is_none_or(|r: Batch| r.units >= 2);
+            if cover < n && room && self.free(si, bi, cover) && !self.whole(seq, cover)? {
+                ios.push(covers(cover));
+                if let Some(r) = rest.as_mut() {
+                    r.at += 1;
+                    r.units -= 1;
+                }
+            }
+        }
         self.held.push(Held::Writing {
             first,
             hash: header.hash(),
-        });
-        ios.push(Io::Write {
-            seq,
-            at: batch.at,
-            bytes,
         });
         let after = After::Repair {
             si,
@@ -1769,8 +2025,46 @@ impl SegmentStore {
             closes,
             ends,
             over,
+            cleared,
         };
         Ok(Some((ios, after)))
+    }
+
+    /// Whether unit `unit` of segment `si` lies outside the units of every
+    /// batch of it but its batch `bi`. A batch without a header whose units
+    /// are not known reaches the next batch.
+    fn free(&self, si: usize, bi: usize, unit: u32) -> bool {
+        let batches = &self.segs[si].batches;
+        batches.iter().enumerate().all(|(i, b)| {
+            let end = match b.units {
+                0 => batches.get(i + 1).map_or(u32::MAX, |next| next.at),
+                units => b.at + units,
+            };
+            i == bi || unit < b.at || unit >= end
+        })
+    }
+
+    /// Whether unit `unit` of segment `seq` holds a whole record: a mark,
+    /// or the start of a frame whose header is whole.
+    fn whole(&mut self, seq: u64, unit: u32) -> io::Result<bool> {
+        let shape = self.disk.shape;
+        let layout = shape.layout;
+        let mut bytes = vec![0u8; shape.unit()];
+        let file = self.disk.file(seq)?;
+        if !read_full(&**file, shape.at(unit), &mut bytes)? {
+            return Ok(false);
+        }
+        Ok(Mark::decode(&bytes, layout, seq, shape.at(unit)).is_some()
+            || check_replica_frame(&bytes, layout).is_some())
+    }
+
+    /// Takes note of the end the repair that closed the open end left: the
+    /// files after its file are gone, and the next write goes after the
+    /// marks of the end.
+    fn closed(&mut self, cleared: Cleared) {
+        self.beyond.clear();
+        self.tail = cleared.tail;
+        self.publish();
     }
 
     /// Takes note of what a list of steps did, now that all are durable.
@@ -1843,6 +2137,7 @@ impl SegmentStore {
                 closes,
                 ends,
                 over,
+                cleared,
             } => {
                 let count = self.segs.len();
                 let mut list = false;
@@ -1883,6 +2178,9 @@ impl SegmentStore {
                     first: header.first.0,
                     hash: header.hash(),
                 });
+                if let Some(cleared) = cleared {
+                    self.closed(cleared);
+                }
             }
         }
         // Only the last segment's file stays open between operations.
@@ -2020,7 +2318,11 @@ impl SegmentStore {
     fn read(&mut self, first: u64) -> io::Result<DiskDone> {
         self.stats.read += 1;
         let Some((si, bi)) = self.find(first) else {
-            return Ok(DiskDone::Read(None));
+            // Inside a batch without a header a batch may start: the store
+            // has no bytes it can vouch for, and does not say none starts
+            // there.
+            let inside = self.inside_lost(first);
+            return Ok(DiskDone::Read(inside.then(Bytes::new)));
         };
         let shape = self.disk.shape;
         let batch = self.segs[si].batches[bi];
@@ -3231,6 +3533,54 @@ mod tests {
     }
 
     #[test]
+    fn a_start_where_a_write_may_rewrite_more_than_a_unit_is_refused_and_writes_nothing() {
+        // A unit is at least the write unit of the files it is made for,
+        // and no unit is made for one over 64 KiB.
+        for write_unit in [1, 512, 4096, 16384, 65536] {
+            assert!(Shape::unit_for(write_unit) as usize >= write_unit);
+            assert!(Shape::new(Shape::unit_for(write_unit), 12, SECRET, 9).is_some());
+        }
+        assert!(Shape::new(Shape::unit_for(1 << 17), 12, SECRET, 9).is_none());
+        // The first start, with the write unit not known, goes on as it
+        // always has.
+        let disk = formatted(19);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 3, b"unit");
+        drop(store);
+        let log = file_bytes(&disk, 1);
+        let meta = disk.read_file(META, SUPERBLOCK_NAME).unwrap();
+        let stats = disk.stats();
+        disk.set_write_unit(16384);
+        let Err(e) = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(16)) else {
+            panic!("a start went on where a write may rewrite four units");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let why = e
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<WriteUnitTooLarge>());
+        assert_eq!(
+            why,
+            Some(&WriteUnitTooLarge {
+                write_unit: 16384,
+                unit: 4096
+            })
+        );
+        let after = disk.stats();
+        assert_eq!(
+            (after.writes, after.syncs, after.dir_syncs),
+            (stats.writes, stats.syncs, stats.dir_syncs)
+        );
+        assert_eq!(file_bytes(&disk, 1), log);
+        assert_eq!(disk.read_file(META, SUPERBLOCK_NAME).unwrap(), meta);
+        // At the unit and below it, the start goes on as before.
+        for write_unit in [4096, 512] {
+            disk.set_write_unit(write_unit);
+            let (_, found, _) = boot(&disk);
+            assert_eq!(report(&found), want(&frames));
+        }
+    }
+
+    #[test]
     fn appends_fill_segment_after_segment_and_a_start_finds_what_the_store_knew() {
         let disk = formatted(11);
         let (mut store, _, _) = boot_n(&disk, 12);
@@ -3434,19 +3784,23 @@ mod tests {
     #[test]
     fn a_first_segment_that_lost_its_header_and_its_first_batch_reports_that_batch_and_has_it_written_again()
      {
-        let disk = formatted(30);
-        let (mut store, _, _) = boot_n(&disk, 12);
-        let frames = append(&mut store, 3, b"start");
-        assert_eq!(place(&store, 1), (1, 2, 1));
-        assert_eq!(place(&store, 2), (1, 5, 1));
-        drop(store);
-        // The header of the log's first segment, the mark at the head of
-        // the first write, its frame and the mark that covers it: only the
-        // superblock still says where the log starts, after 0.
-        assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
-        for unit in 1..=3 {
-            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
-        }
+        let damaged = || {
+            let disk = formatted(30);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 3, b"start");
+            assert_eq!(place(&store, 1), (1, 2, 1));
+            assert_eq!(place(&store, 2), (1, 5, 1));
+            drop(store);
+            // The header of the log's first segment, the mark at the head of
+            // the first write, its frame and the mark that covers it: only
+            // the superblock still says where the log starts, after 0.
+            assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
+            for unit in 1..=3 {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            (disk, frames)
+        };
+        let (disk, frames) = damaged();
         let (mut store, found, _) = boot_n(&disk, 12);
         assert!(found.superblock.is_some());
         assert_eq!(
@@ -3464,6 +3818,86 @@ mod tests {
         let (_, found, _) = boot_n(&disk, 12);
         assert_eq!(report(&found), want(&frames));
         assert!(found.batches.iter().all(|b| b.intact));
+        // The machine stops right after each step of the first start,
+        // before the step is durable: the next start reports the same.
+        for stop in 1.. {
+            let (disk, _) = damaged();
+            let first = SegmentStore::start(disk.dir(LOG), disk.dir(META), shape(12), Some(stop));
+            if first.unwrap().is_some() {
+                break;
+            }
+            disk.crash();
+            let (_, found, _) = boot_n(&disk, 12);
+            assert!(found.superblock.is_some(), "stop {stop}");
+            assert_eq!(
+                found_as(&found),
+                vec![(1, false, false), (2, true, true), (3, true, true)],
+                "stop {stop}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_first_file_that_lost_its_header_and_every_record_holds_the_positions_from_the_floor_to_the_next_files_first()
+     {
+        let damaged = || {
+            let disk = formatted(60);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 5, b"start");
+            assert_eq!(place(&store, 3), (1, 8, 1));
+            assert_eq!(place(&store, 4), (2, 2, 1));
+            drop(store);
+            // The header of the log's first segment and every record in it
+            // rot: no whole item lies before the second segment's header,
+            // which says the log reaches 4 there. Only the superblock says
+            // where the log starts, after 0.
+            assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
+            for unit in 1..=10 {
+                lose(&disk, 1, unit, Loss::Rot);
+            }
+            (disk, frames)
+        };
+        let want_found = vec![(1, false, false), (4, true, true), (5, true, true)];
+        let (disk, frames) = damaged();
+        for start in 0..2 {
+            let (store, found, _) = boot_n(&disk, 12);
+            assert!(found.superblock.is_some(), "start {start}");
+            assert_eq!(
+                found_as(&found),
+                want_found,
+                "start {start}: the batches at 1 to 3, which the store had answered, left out"
+            );
+            drop(store);
+            disk.crash();
+        }
+        // The replica writes 1, 2 and 3 again from its peers.
+        let (mut store, _, _) = boot_n(&disk, 12);
+        for frame in &frames[..3] {
+            let first = check_batch(frame).unwrap().first.0;
+            let op = DiskOp::Replace {
+                first,
+                frame: frame.clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done, "the repair of {first}");
+        }
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+        // The machine stops right after each step of the first start: the
+        // next start reports the same.
+        for stop in 1.. {
+            let (disk, _) = damaged();
+            let first = SegmentStore::start(disk.dir(LOG), disk.dir(META), shape(12), Some(stop));
+            if first.unwrap().is_some() {
+                break;
+            }
+            disk.crash();
+            let (_, found, _) = boot_n(&disk, 12);
+            assert!(found.superblock.is_some(), "stop {stop}");
+            assert_eq!(found_as(&found), want_found, "stop {stop}");
+        }
     }
 
     #[test]
@@ -3498,33 +3932,48 @@ mod tests {
     #[test]
     fn a_segment_that_lost_its_header_after_one_that_lost_its_last_batch_and_its_end_still_starts_and_reports_that_batch()
      {
-        let disk = formatted(31);
-        let (mut store, _, _) = boot_n(&disk, 12);
-        let frames = append(&mut store, 5, b"across");
-        assert_eq!(place(&store, 3), (1, 8, 1));
-        assert_eq!(place(&store, 4), (2, 2, 1));
-        drop(store);
-        // In the first segment, the mark at the head of the write of 3, its
-        // frame, the mark that covers it and the mark that ends the segment;
-        // then the second segment's header. The mark at the head of the
-        // second segment's first write still says that 3 ended there.
-        for unit in 7..=10 {
-            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        let damaged = || {
+            let disk = formatted(31);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 5, b"across");
+            assert_eq!(place(&store, 3), (1, 8, 1));
+            assert_eq!(place(&store, 4), (2, 2, 1));
+            drop(store);
+            // In the first segment, the mark at the head of the write of 3,
+            // its frame, the mark that covers it and the mark that ends the
+            // segment; then the second segment's header. The mark at the
+            // head of the second segment's first write still says that 3
+            // ended there.
+            for unit in 7..=10 {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            assert!(disk.corrupt(LOG, &segment_file(2), 2000, 0x01));
+            (disk, frames)
+        };
+        let want_found = vec![
+            (1, true, true),
+            (2, true, true),
+            (3, false, false),
+            (4, true, true),
+            (5, true, true),
+        ];
+        // The machine stops right after each step of a start, before the
+        // step is durable: the next start reports the same.
+        for stop in 1.. {
+            let (disk, _) = damaged();
+            let first = SegmentStore::start(disk.dir(LOG), disk.dir(META), shape(12), Some(stop));
+            if first.unwrap().is_some() {
+                break;
+            }
+            disk.crash();
+            let (_, found, _) = boot_n(&disk, 12);
+            assert_eq!(found_as(&found), want_found, "stop {stop}");
         }
-        assert!(disk.corrupt(LOG, &segment_file(2), 2000, 0x01));
+        let (disk, frames) = damaged();
         let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(12));
         let (mut store, found, _) =
             started.unwrap_or_else(|e| panic!("the start was refused: {e}"));
-        assert_eq!(
-            found_as(&found),
-            vec![
-                (1, true, true),
-                (2, true, true),
-                (3, false, false),
-                (4, true, true),
-                (5, true, true)
-            ]
-        );
+        assert_eq!(found_as(&found), want_found);
         let op = DiskOp::Replace {
             first: 3,
             frame: frames[2].clone(),
@@ -3605,12 +4054,15 @@ mod tests {
         drop(SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(12)));
         disk.fail_next_writes_in(LOG, 0);
         disk.crash();
+        let before = file_bytes(&disk, 1);
         let (mut store, found, _) = boot_n(&disk, 12);
         assert_eq!(
             found_as(&found),
             vec![(1, true, true), (2, false, false)],
             "the start dropped the open batch an earlier start kept"
         );
+        // A start at an open end writes nothing: the file is as it was.
+        assert_eq!(file_bytes(&disk, 1), before);
         let op = DiskOp::Replace {
             first: 2,
             frame: frames[1].clone(),
@@ -3803,6 +4255,10 @@ mod tests {
             matches!(read, DiskDone::Read(Some(_))),
             "the store said no batch starts where it cannot tell: {read:?}"
         );
+        // It gives no bytes: none it has can be vouched for as 3's.
+        assert_eq!(read, DiskDone::Read(Some(Bytes::new())));
+        // Past the log's last position no batch starts.
+        assert_eq!(store.run(DiskOp::Read { first: 5 }), DiskDone::Read(None));
     }
 
     #[test]
@@ -4317,6 +4773,24 @@ mod tests {
             (!ok).then(|| format!("{:?}, the superblock {superblock}", found_as(&found)))
         }
 
+        /// Whether the fourth append, never answered, left its frame whole
+        /// at its own unit after a third batch that lost its header and the
+        /// copy of it. The units are then those of the last case below, a
+        /// whole frame after an open end, where the fourth was answered and
+        /// both its marks were lost; a mark read back as zeros is a loss the
+        /// store counts, so no start can tell the two apart, and none can
+        /// show that the third is the last batch answered.
+        fn stray(disk: &SimDisk, answered: &[Bytes]) -> bool {
+            let bytes = file_bytes(disk, 1);
+            let layout = shape(16).layout;
+            let unit = |u: u64| &bytes[(u * UNIT) as usize..((u + 1) * UNIT) as usize];
+            let fourth = check_replica_frame(unit(11), layout).is_some_and(|h| h.first.0 == 4);
+            let header = check_replica_frame(unit(8), layout).is_some();
+            let copy =
+                Mark::decode(unit(9), layout, 1, 9 * UNIT).is_some_and(|m| !m.copies.is_empty());
+            answered.len() == 3 && fourth && !header && !copy
+        }
+
         /// One case, then a crash after each step of its start and a start
         /// after that. Whether the fourth batch was answered.
         fn case(
@@ -4329,6 +4803,7 @@ mod tests {
             alone: bool,
         ) -> bool {
             let (disk, answered, fourth) = layout(seed, stop, kind, damage);
+            let alone = alone && !stray(&disk, &answered);
             if let Some(what) = judge(&disk, &answered, &fourth, alone) {
                 failures.push(format!("{told}: {what}"));
             }
@@ -4523,6 +4998,43 @@ mod tests {
                 disk.read_file(LOG, &segment_file(2)).as_ref() == Some(&before.1),
                 "start {start} changed or removed the file that holds the fourth frame"
             );
+            drop(store);
+            disk.crash();
+        }
+    }
+
+    #[test]
+    fn a_torn_append_whose_frame_landed_whole_after_an_open_end_withholds_the_superblock_and_the_start_writes_nothing()
+     {
+        // Four batches in a segment of sixteen. The header of the third and
+        // its copy rot, so the log ends open at 3. The fourth's write was
+        // torn by a crash: its frame landed whole, the mark at the head of
+        // it did not, and the mark that covers it was never written. Both
+        // marks read as zeros, as they would had the fourth been answered
+        // and lost them: nothing shows that the third is the last batch
+        // answered.
+        let disk = formatted(53);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 4, b"torn");
+        assert_eq!(place(&store, 4), (1, 11, 1));
+        drop(store);
+        for unit in [8, 9] {
+            lose(&disk, 1, unit, Loss::Rot);
+        }
+        for unit in [10, 12] {
+            lose(&disk, 1, unit, Loss::Gone);
+        }
+        let before = file_bytes(&disk, 1);
+        for start in 0..2 {
+            let (store, found, _) = boot(&disk);
+            assert_eq!(
+                found_as(&found),
+                vec![(1, true, true), (2, true, true), (3, false, false)],
+                "start {start}"
+            );
+            assert!(found.superblock.is_none(), "start {start}");
+            assert_eq!(store.counters().start_steps, 0, "start {start}");
+            assert!(file_bytes(&disk, 1) == before, "start {start} wrote");
             drop(store);
             disk.crash();
         }
@@ -4866,6 +5378,136 @@ mod tests {
     }
 
     #[test]
+    fn a_repair_that_closes_the_open_end_clears_what_follows_it_in_later_files_and_the_next_append_follows_it()
+     {
+        // Three batches to a segment: 1, 2 and 3 in the first, after them
+        // the mark that closes it, then 4 and 5 in the second.
+        let disk = formatted(57);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 5, b"onward");
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        assert_eq!(place(&store, 4), (2, 2, 1));
+        assert_eq!(place(&store, 5), (2, 5, 1));
+        drop(store);
+        // 3's frame and the marks after it in the first segment rot, and
+        // so do the second's header and all its marks: the log ends open
+        // at 3, and 4 and 5 lie whole in a file that says nothing of where
+        // it starts.
+        for unit in [8, 9, 10] {
+            lose(&disk, 1, unit, Loss::Rot);
+        }
+        for unit in [0, 1, 3, 4, 6] {
+            lose(&disk, 2, unit, Loss::Rot);
+        }
+        let (store, found, _) = boot_n(&disk, 12);
+        assert_eq!(firsts(&found), [1, 2, 3]);
+        assert!(found.superblock.is_none());
+        assert_eq!(store.counters().start_steps, 0);
+        drop(store);
+        // The second file stays, and a second start writes nothing.
+        let bytes = (file_bytes(&disk, 1), file_bytes(&disk, 2));
+        let (mut store, found, _) = boot_n(&disk, 12);
+        assert_eq!(firsts(&found), [1, 2, 3]);
+        assert_eq!((file_bytes(&disk, 1), file_bytes(&disk, 2)), bytes);
+        // 3 written again closes the end. The replica knows the log up to 3
+        // and appends 4 next, so 4 and 5, which chain on, go with the file
+        // they lie in, and the log ends after 3.
+        let op = DiskOp::Replace {
+            first: 3,
+            frame: frames[2].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        assert!(disk.read_file(LOG, &segment_file(2)).is_none());
+        let found = agrees(&disk, 12, &store);
+        assert_eq!(report(&found), want(&frames[..3]));
+        assert!(found.batches.iter().all(|b| b.intact));
+        let mut reader = store.reader();
+        assert_eq!(
+            read(&mut reader, 1, 9).unwrap(),
+            (records_of(&frames[..3]), 4)
+        );
+        // The next append follows 3: the replica's 4, which the primary
+        // sends again.
+        let op = DiskOp::Append {
+            first: 4,
+            frame: frames[3].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames[..4]));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
+    #[test]
+    fn units_after_the_mark_that_closes_a_segment_never_hold_what_the_next_segment_lost() {
+        let disk = formatted(58);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 5, b"closed");
+        assert_eq!(place(&store, 4), (2, 2, 1));
+        assert_eq!(place(&store, 5), (2, 5, 1));
+        drop(store);
+        // The unit after the mark that closes the first segment rots, and
+        // so do the second segment's header and the three units of 4's
+        // write: 4's positions are held by those three units, and by no
+        // unit of the first segment.
+        lose(&disk, 1, 11, Loss::Rot);
+        assert!(disk.corrupt(LOG, &segment_file(2), 2000, 0x01));
+        for unit in 1..=3 {
+            lose(&disk, 2, unit, Loss::Rot);
+        }
+        let (mut store, found, _) = boot_n(&disk, 12);
+        assert_eq!(
+            found_as(&found),
+            vec![
+                (1, true, true),
+                (2, true, true),
+                (3, true, true),
+                (4, false, false),
+                (5, true, true)
+            ]
+        );
+        assert_eq!(place(&store, 4), (2, 1, 3));
+        let op = DiskOp::Replace {
+            first: 4,
+            frame: frames[3].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        let found = agrees(&disk, 12, &store);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
+    #[test]
+    fn beside_a_superblock_it_cannot_trust_a_released_log_whose_first_file_lost_its_header_starts_after_its_first_mark()
+     {
+        let disk = formatted(59);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 9, b"released");
+        let state = released(&check_batch(&frames[2]).unwrap());
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        assert_eq!(store.run(DiskOp::Release { upto: 3 }), DiskDone::Done);
+        assert_eq!(place(&store, 4), (2, 2, 1));
+        drop(store);
+        // The superblock cannot be trusted, and the first file left has lost
+        // its header alone: the mark at the head of its first write says
+        // the log reached 3 before it.
+        let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+        sb.write_at(100, &[0xa5; 8]).unwrap();
+        sb.sync().unwrap();
+        assert!(disk.corrupt(LOG, &segment_file(2), 2000, 0x01));
+        let (store, found, _) = boot_n(&disk, 12);
+        assert!(found.superblock.is_none());
+        assert_eq!(firsts(&found), (4..=9).collect::<Vec<_>>());
+        assert!(found.batches.iter().all(|b| b.intact));
+        drop(store);
+        // The next start finds the same.
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(firsts(&found), (4..=9).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
         let disk = formatted(16);
         let (mut store, _, _) = boot_n(&disk, 12);
@@ -4924,13 +5566,17 @@ mod tests {
         );
         assert_eq!(stats.faulty, 1);
         assert_eq!(place(&store, 2), (1, 5, 5));
-        assert_eq!(store.run(DiskOp::Read { first: 3 }), DiskDone::Read(None));
+        assert_eq!(
+            store.run(DiskOp::Read { first: 3 }),
+            DiskDone::Read(Some(Bytes::new()))
+        );
         let mut reader = store.reader();
         assert!(matches!(
             read(&mut reader, 1, 9),
             Err(LogError::Corrupt { lsn: Lsn(2), .. })
         ));
-        // 2 written again: what is left of the units is a batch that
+        // 2 written again, with the mark that covers it in the unit after
+        // it: what is left of the units after that mark is a batch that
         // starts at 3.
         let op = |k: usize| DiskOp::Replace {
             first: k as u64 + 1,
@@ -4938,7 +5584,7 @@ mod tests {
         };
         assert_eq!(store.run(op(1)), DiskDone::Done);
         assert_eq!(place(&store, 2), (1, 5, 1));
-        assert_eq!(place(&store, 3), (1, 6, 4));
+        assert_eq!(place(&store, 3), (1, 7, 3));
         let found = agrees(&disk, 16, &store);
         assert_eq!(
             found_as(&found),
@@ -4951,7 +5597,7 @@ mod tests {
         );
         // 3 written again, where the units that were left start.
         assert_eq!(store.run(op(2)), DiskDone::Done);
-        assert_eq!(place(&store, 3), (1, 6, 1));
+        assert_eq!(place(&store, 3), (1, 7, 1));
         let found = agrees(&disk, 16, &store);
         assert_eq!(report(&found), want(&frames));
         assert!(found.batches.iter().all(|b| b.intact));
@@ -5200,12 +5846,14 @@ mod tests {
         for unit in [5, 6] {
             assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
         }
+        let before = file_bytes(&disk, 1);
         let (mut store, found, stats) = boot_n(&disk, 12);
         assert_eq!(found_as(&found), vec![(1, true, true), (2, false, false)]);
-        // The start cleared what followed the frame, and wrote the mark of
-        // an end that is open, in two units.
-        assert_eq!(stats.recorded, 2);
-        assert_eq!(store.counters().start_steps, 3);
+        // The start writes nothing at an end that is open: every later
+        // start reads the same units and keeps the same batch.
+        assert_eq!(stats.recorded, 0);
+        assert_eq!(store.counters().start_steps, 0);
+        assert_eq!(file_bytes(&disk, 1), before);
         assert!(store.open);
         // Nothing is appended to a log whose end is not known.
         let (third, _) = frame(3, 0, b"three");

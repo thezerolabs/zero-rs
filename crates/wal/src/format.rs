@@ -1790,6 +1790,29 @@ pub struct Classed {
     pub tail: Option<(usize, u32)>,
     /// The file of zeros after the log that is kept for the next segment.
     pub prepared: Option<usize>,
+    /// The files after the file of an open end that hold anything. They
+    /// stay as they are, and no batch of theirs is kept: the repair that
+    /// closes the end looks at them again.
+    pub beyond: Vec<usize>,
+    /// Whether the units show that the last batch kept past the floor is
+    /// one batch at its own first position, and that no batch answered
+    /// is missing after it. Where they do not, a start reports no
+    /// superblock.
+    pub shown: bool,
+}
+
+/// What a start knows of a replica's log beside its files: what the
+/// superblock it trusts says, if it trusts one.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Anchor {
+    /// The last position released: the log starts after it. 0 beside a
+    /// superblock that is not trusted.
+    pub base: u64,
+    /// The chain hash at `base`, beside a superblock that is trusted.
+    pub base_hash: Option<u64>,
+    /// The position the log was committed through, and the chain hash
+    /// there, beside a superblock that is trusted and not recovering.
+    pub commit: Option<(u64, u64)>,
 }
 
 /// Files that no crash and no single fault leave behind: a start that
@@ -1804,7 +1827,7 @@ impl fmt::Display for Unsound {
 }
 
 /// The log as a start gathers it, file by file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Walk {
     batches: Vec<Kept>,
     /// The last position held so far, and the chain hash there.
@@ -1815,14 +1838,50 @@ struct Walk {
     loose: Option<(usize, u32, u32)>,
     /// Whether those units are more than one run.
     split: bool,
+    /// How many of those units are not zero.
+    stray: u32,
     /// Whether the last batch kept has lost its header and nothing after
     /// it says where it ends: `pos` is then its first position.
     open: bool,
+    /// The length of a segment, in bytes.
+    size: u64,
+    /// The position the log starts after, and the chain hash there where
+    /// the superblock that says so is trusted.
+    floor: u64,
+    floor_hash: Option<u64>,
+    /// The file in which the walk took its position from the floor.
+    floored: Option<usize>,
+    /// Whether the last whole mark ended its segment: what follows it in
+    /// its file is not of the log.
+    closed: bool,
+    /// Whether the last thing taken was a whole mark.
+    marked: bool,
+    /// Whether an open mark joined the positions before the batch it names
+    /// to that batch, the last kept: it is then not one batch at its own
+    /// first position.
+    merged: bool,
 }
 
 impl Walk {
-    /// Takes note of units that hold no frame and no mark.
-    fn pass(&mut self, seg: usize, at: u32, units: u32) {
+    fn new(size: u64, anchor: &Anchor) -> Self {
+        Walk {
+            size,
+            floor: anchor.base,
+            floor_hash: anchor.base_hash,
+            ..Walk::default()
+        }
+    }
+
+    /// Takes note of units that hold no frame and no mark; `stray` if they
+    /// are not zero.
+    fn pass(&mut self, seg: usize, at: u32, units: u32, stray: bool) {
+        self.marked = false;
+        if self.closed {
+            return;
+        }
+        if stray {
+            self.stray = self.stray.saturating_add(units);
+        }
         match self.loose {
             Some((s, a, n)) if s == seg && a + n == at => self.loose = Some((s, a, n + units)),
             Some(_) => self.split = true,
@@ -1833,10 +1892,12 @@ impl Walk {
     fn settle(&mut self) {
         self.loose = None;
         self.split = false;
+        self.stray = 0;
     }
 
     /// The positions up to `upto` that nothing kept so far holds are those
     /// of frames whose headers are lost: one batch is kept for them.
+    /// Positions at or below the floor were released, and need no unit.
     fn lost(&mut self, upto: u64) -> Result<(), Unsound> {
         let Some(pos) = self.pos else {
             return Ok(());
@@ -1846,21 +1907,27 @@ impl Walk {
         }
         // An open batch reaches as far as what follows it says.
         if !self.open {
-            let Some((seg, at, units)) = self.loose else {
-                return Err(Unsound("positions are missing where no unit holds them"));
-            };
-            self.batches.push(Kept {
-                first: pos + 1,
-                header: None,
-                intact: false,
-                seg,
-                at,
-                units: if self.split { 0 } else { units },
-            });
+            match self.loose {
+                Some((seg, at, units)) => self.batches.push(Kept {
+                    first: pos + 1,
+                    header: None,
+                    intact: false,
+                    seg,
+                    at,
+                    units: if self.split { 0 } else { units },
+                }),
+                None if upto <= self.floor => {}
+                None => return Err(Unsound("positions are missing where no unit holds them")),
+            }
         }
         self.pos = Some(upto);
-        self.hash = None;
+        self.hash = if upto == self.floor {
+            self.floor_hash
+        } else {
+            None
+        };
         self.open = false;
+        self.merged = false;
         self.settle();
         Ok(())
     }
@@ -1879,6 +1946,18 @@ impl Walk {
         Ok(())
     }
 
+    /// Before the first whole item of a log whose start no header says,
+    /// units that are not zero hold the positions from the floor to the
+    /// one that item tells, `p`, where `p` is past the position after the
+    /// floor: the walk takes its position from the floor.
+    fn floor(&mut self, p: u64) {
+        if self.pos.is_none() && self.stray > 0 && p.saturating_sub(1) > self.floor {
+            self.pos = Some(self.floor);
+            self.hash = self.floor_hash;
+            self.floored = self.loose.map(|(seg, ..)| seg);
+        }
+    }
+
     /// Keeps a frame whose header is known.
     fn frame(
         &mut self,
@@ -1888,6 +1967,20 @@ impl Walk {
         whole: bool,
     ) -> Result<(), Unsound> {
         let first = header.first.0;
+        // A whole mark says where the next write starts. A frame right
+        // after it that does not start there lies where another batch
+        // does: its units are loose. Positions at or below the
+        // floor need not be held.
+        if self.marked
+            && !self.open
+            && let Some(pos) = self.pos
+            && (first <= pos || first > pos.max(self.floor).saturating_add(1))
+        {
+            self.pass(seg, item.at, item.units, true);
+            return Ok(());
+        }
+        self.marked = false;
+        self.floor(first);
         if self.pos.is_some_and(|pos| first <= pos) {
             return Err(Unsound("a frame lies after one of a later position"));
         }
@@ -1903,18 +1996,22 @@ impl Walk {
         self.pos = Some(header.last().0);
         self.hash = Some(header.hash());
         self.open = false;
+        self.merged = false;
         self.settle();
         Ok(())
     }
 
     /// Takes what a whole mark says of the log before it.
     fn mark(&mut self, mark: &Mark) -> Result<(), Unsound> {
+        self.floor(mark.through.saturating_add(1));
         match self.pos {
             Some(pos) if mark.open => {
                 // The batch at `through` has no header and is the last.
                 if mark.through > pos {
+                    let first = if self.open { pos } else { pos + 1 };
                     self.lost(mark.through)?;
                     self.open = true;
+                    self.merged = mark.through > first;
                 }
             }
             Some(pos) if mark.through > pos => {
@@ -1924,6 +2021,7 @@ impl Walk {
             Some(pos) if mark.through == pos => {
                 self.hash = self.hash.or(Some(mark.hash));
                 self.open = false;
+                self.merged = false;
             }
             Some(_) => {}
             None if mark.open => {}
@@ -1933,27 +2031,39 @@ impl Walk {
             }
         }
         self.settle();
+        if mark.end >= self.size {
+            self.closed = true;
+        }
+        self.marked = true;
         Ok(())
     }
 
     /// Enters a file whose header, if it has one, says where it starts.
+    /// Without one, the units at its start may hold what the file before
+    /// left loose.
     fn enter(&mut self, header: Option<&ReplicaSegment>) -> Result<(), Unsound> {
-        if let Some(h) = header {
-            let before = h.first.0 - 1;
-            match self.pos {
-                Some(pos) if before < pos => {
-                    return Err(Unsound("a segment starts before the one before it ends"));
-                }
-                Some(pos) if before > pos || self.open => {
-                    self.lost(before)?;
-                    self.open = false;
-                    self.hash = Some(h.prev_chain_hash);
-                }
-                Some(_) => self.hash = self.hash.or(Some(h.prev_chain_hash)),
-                None => {
-                    self.pos = Some(before);
-                    self.hash = Some(h.prev_chain_hash);
-                }
+        self.closed = false;
+        self.marked = false;
+        let Some(h) = header else {
+            return Ok(());
+        };
+        // A header is a whole item too: before the first, units that are
+        // not zero in the files before hold the positions from the floor.
+        self.floor(h.first.0);
+        let before = h.first.0 - 1;
+        match self.pos {
+            Some(pos) if before < pos => {
+                return Err(Unsound("a segment starts before the one before it ends"));
+            }
+            Some(pos) if before > pos || self.open => {
+                self.lost(before)?;
+                self.open = false;
+                self.hash = Some(h.prev_chain_hash);
+            }
+            Some(_) => self.hash = self.hash.or(Some(h.prev_chain_hash)),
+            None => {
+                self.pos = Some(before);
+                self.hash = Some(h.prev_chain_hash);
             }
         }
         self.settle();
@@ -1968,6 +2078,14 @@ impl Walk {
             && self.hash.is_none_or(|hash| header.parent == hash)
     }
 
+    /// Whether a file whose header says `header` starts where the log
+    /// reaches.
+    fn follows(&self, header: &ReplicaSegment) -> bool {
+        self.pos
+            .is_some_and(|pos| header.first.0.checked_sub(1) == Some(pos))
+            && self.hash.is_none_or(|hash| hash == header.prev_chain_hash)
+    }
+
     /// Keeps everything in `items`: they lie before a whole mark, or in a
     /// segment found short, and every frame among them had completed or
     /// was whole when a start kept it (points 1 of DX15011, DX15013).
@@ -1976,10 +2094,36 @@ impl Walk {
             match &item.kind {
                 ItemKind::Frame { header, whole } => self.frame(seg, item, header, *whole)?,
                 ItemKind::Mark(mark) => self.mark(mark)?,
-                ItemKind::Zero | ItemKind::Other => self.pass(seg, item.at, item.units),
+                ItemKind::Zero | ItemKind::Other => {
+                    self.pass(seg, item.at, item.units, item.kind == ItemKind::Other);
+                }
             }
         }
         Ok(())
+    }
+
+    /// A batch without a header whose first position is at or below the
+    /// floor and whose end is above it is kept from the position after the
+    /// floor.
+    fn relabel(&mut self) {
+        let count = self.batches.len();
+        for i in 0..count {
+            let b = &self.batches[i];
+            if b.header.is_some() || b.first > self.floor {
+                continue;
+            }
+            let end = match self.batches.get(i + 1) {
+                Some(next) => next.first - 1,
+                None if self.open => u64::MAX,
+                None => self.pos.unwrap_or(0),
+            };
+            if end > self.floor {
+                self.batches[i].first = self.floor + 1;
+                if self.open && i + 1 == count {
+                    self.pos = Some(self.floor + 1);
+                }
+            }
+        }
     }
 }
 
@@ -2160,7 +2304,41 @@ fn lost_headers(
 /// Where no whole mark is left, the start of the log stands for M, and U
 /// is the unit after the first file's header (DX15208). Files after the
 /// one that holds U are removed unless they are zero (DX15209).
+///
+/// This is the rule beside no superblock a start can trust: see
+/// [`class_log_with`].
 pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result<Classed, Unsound> {
+    class_log_with(layout, segment_units, segs, &Anchor::default())
+}
+
+/// [`class_log`] beside what the superblock a start trusts says of the log
+/// (`anchor`), with the rules that need it:
+///
+/// - Before the first whole item of a log whose first header is lost,
+///   units that are not zero hold the positions from the base to that
+///   item, as one batch without a header. A batch without a header that
+///   reaches past the base is kept from the position after it.
+/// - A run of units without a header goes on across a file whose header
+///   is lost.
+/// - Point 3 goes on into the files after U's, and runs from the file
+///   after U's where U is zero.
+/// - Where what is kept ends before the commit point, a whole frame at
+///   the commit point, with its chain hash, is kept with the whole frames
+///   that chain into it, and the positions before them are one batch
+///   without a header; the walk goes on after it as point 3 does. Without
+///   such a frame, the units after what is kept are one batch without a
+///   header, open.
+/// - Where the log ends open, nothing is cleared and no file after it is
+///   removed: a start writes nothing but a lost segment header.
+/// - `shown` says whether the units show the last batch kept to be one
+///   batch at its own first position, and no batch answered to be missing
+///   after it.
+pub fn class_log_with(
+    layout: Layout,
+    segment_units: u32,
+    segs: &[Scanned],
+    anchor: &Anchor,
+) -> Result<Classed, Unsound> {
     let unit = layout.unit() as u64;
     let size = u64::from(segment_units) * unit;
     if segs
@@ -2178,7 +2356,7 @@ pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result
     // The file after the log's last is kept for the next segment if it is
     // a whole segment of zeros (DX15215).
     let ready = |i: usize| segs.get(i).is_some_and(|s| s.len == size && s.is_zero());
-    let mut walk = Walk::default();
+    let mut walk = Walk::new(size, anchor);
     let mut entered = vec![(None, None); segs.len()];
 
     if let Some(short) = (0..segs.len()).find(|i| live(*i) && segs[*i].len < size) {
@@ -2190,7 +2368,7 @@ pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result
         let Some(end) = items.iter().rev().find(sealed).map(|i| i.at + i.units) else {
             // Nothing of the log is in it: it goes, and the files before
             // it are the log.
-            let mut classed = class_log(layout, segment_units, &segs[..short])?;
+            let mut classed = class_log_with(layout, segment_units, &segs[..short], anchor)?;
             let mut steps: Vec<Step> = (short..segs.len())
                 .rev()
                 .map(|seg| Step::Remove { seg })
@@ -2215,6 +2393,9 @@ pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result
                 }
             }
         }
+        walk.relabel();
+        let shown = !walk.merged && shown_last(&walk, segs, None);
+        floored(&walk, &mut entered);
         let prepared = ready(short + 1).then_some(short + 1);
         removed.extend((short + 1..segs.len()).filter(|i| live(*i) && Some(*i) != prepared));
         removed.sort_unstable();
@@ -2260,6 +2441,8 @@ pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result
             open: walk.open,
             tail: (tail < segment_units).then_some((short, tail)),
             prepared,
+            beyond: Vec::new(),
+            shown,
         });
     }
 
@@ -2284,6 +2467,8 @@ pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result
             open: false,
             tail: None,
             prepared: None,
+            beyond: Vec::new(),
+            shown: true,
         });
     };
     let (ms, m_at, mark) = match last_mark {
@@ -2318,6 +2503,8 @@ pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result
         .filter(|i| mark.is_some() && !closes && i.at > m_at && i.at < uu);
     // Where what is kept ends: a file and a unit.
     let mut end = (ms, m_at + 1);
+    // The batch point 2 keeps open from the units of the write M heads.
+    let mut by_head = None;
     if u_zero {
         // Point 2, U zero: nothing between M and U was acknowledged.
         for item in between {
@@ -2342,36 +2529,105 @@ pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result
         if frames {
             // What is left unsealed there is a frame whose header is lost.
             if walk.loose.is_some() {
+                let count = walk.batches.len();
                 walk.lost_open()?;
+                if walk.batches.len() > count {
+                    by_head = Some(count);
+                }
             }
             end = (ms, uu);
         }
         walk.settle();
-        // Point 3: whole frames that chain on, wherever they lie from U.
-        let from_u = segs.get(us).map_or(&[][..], |s| &s.items[..]);
-        for item in from_u.iter().filter(|i| i.at >= uu) {
-            match &item.kind {
-                ItemKind::Frame {
-                    header,
-                    whole: true,
-                } if walk.chains(header) => {
-                    if us != ms && end.0 == ms {
-                        walk.enter(segs[us].header.as_ref())?;
-                        entered[us] = (walk.pos, walk.hash);
-                    }
-                    walk.frame(us, item, header, true)?;
-                    end = (us, item.at + item.units);
-                }
-                ItemKind::Frame { .. } | ItemKind::Mark(_) => break,
-                ItemKind::Zero | ItemKind::Other => {}
-            }
+    }
+    // Point 3: whole frames that chain on, wherever they lie from U, or
+    // from the file after U's where U is zero.
+    if !walk.open {
+        let (from_seg, from_unit) = if u_zero { (us + 1, 1) } else { (us, uu) };
+        if let Some(kept) = chain_on(&mut walk, segs, &mut entered, ms, from_seg, from_unit)? {
+            end = kept;
         }
     }
+    // The commit point of a superblock that is trusted and not recovering
+    // is a sealed statement.
+    if let Some((c, hc)) = anchor.commit
+        && c > walk.pos.unwrap_or(walk.floor).max(walk.floor)
+    {
+        let inside = end.0.max(ms);
+        let mut trial = walk.clone();
+        let mut tried = entered.clone();
+        match commit_claim(&mut trial, segs, &mut tried, inside, end, (c, hc)) {
+            Ok(Some(kept)) => {
+                walk = trial;
+                entered = tried;
+                end = kept;
+            }
+            Ok(None) if !walk.open => {
+                if let Some(open) = open_after(&mut walk, segs, end, false) {
+                    end = open;
+                }
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
+    // An open mark at or below a trusted base, with units that are not
+    // zero after it: the log's end is the base, cleared from that mark's
+    // unit.
+    if let Some(m) = mark
+        && m.open
+        && m.through <= walk.floor
+        && anchor.commit.is_some()
+        && !walk.open
+        && walk.pos.is_none_or(|pos| pos <= walk.floor)
+        && segs[ms].holds_from(m_at + 1)
+    {
+        walk.pos = Some(walk.floor);
+        walk.hash = walk.floor_hash;
+        end = (ms, m_at);
+    }
+    walk.relabel();
+    // A whole frame after what is kept that cannot be the next append
+    // shows that a batch answered is missing: the superblock is not
+    // reported, and nothing past what is kept is written.
+    let withheld = stray_frame(&walk, segs, end);
+    if withheld
+        && !walk.open
+        && let Some(open) = open_after(&mut walk, segs, end, true)
+    {
+        end = open;
+    }
+    let shown = !withheld && !walk.merged && shown_last(&walk, segs, by_head.map(|b| (b, ms, uu)));
+    floored(&walk, &mut entered);
     let (ks, ke) = end;
+    if walk.open {
+        // The log ends open: nothing is cleared, and the files after it
+        // stay for the repair that closes it.
+        let after = ks + 1;
+        let prepared = ready(after).then_some(after);
+        let beyond: Vec<usize> = (after..segs.len())
+            .filter(|i| live(*i) && Some(*i) != prepared)
+            .collect();
+        let mut steps: Vec<Step> = removed
+            .iter()
+            .rev()
+            .map(|seg| Step::Remove { seg: *seg })
+            .collect();
+        steps.extend(lost_headers(segs, ks, &walk, &entered));
+        return Ok(Classed {
+            batches: walk.batches,
+            steps,
+            last: walk.pos,
+            hash: walk.hash,
+            open: true,
+            tail: None,
+            prepared,
+            beyond,
+            shown,
+        });
+    }
     let uncovered = walk.batches.len() > covered;
     // The log ends in the mark that ends its segment: what lies after that
     // mark in its file is left alone, and the next write starts a segment.
-    let closed = closes && !uncovered;
+    let closed = closes && !uncovered && ks == ms;
     let nothing = mark.is_none() && walk.batches.is_empty();
     // What is not kept is cleared: whatever is not zero after the end of
     // what is kept, and the rest of the write M heads where not all of it
@@ -2399,6 +2655,8 @@ pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result
             open: false,
             tail: None,
             prepared,
+            beyond: Vec::new(),
+            shown,
         });
     }
     let need = match (clear, uncovered) {
@@ -2441,7 +2699,300 @@ pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result
         open: walk.open,
         tail: (!closed && tail < segment_units).then_some((ks, tail)),
         prepared,
+        beyond: Vec::new(),
+        shown,
     })
+}
+
+/// Where the walk took its position from a trusted floor, the file's lost
+/// header can be written again: it starts after the floor.
+fn floored(walk: &Walk, entered: &mut [(Option<u64>, Option<u64>)]) {
+    if let (Some(seg), Some(hash)) = (walk.floored, walk.floor_hash)
+        && let Some(at) = entered.get_mut(seg)
+    {
+        *at = (Some(walk.floor), Some(hash));
+    }
+}
+
+/// Point 3: keeps the whole frames that chain on, from unit `from` of file
+/// `seg`, and on into each later file whose header, if it has one, starts
+/// where the log reaches, up to a frame that does not chain on or a whole
+/// mark. The walk has entered the files up to `inside`. What lies between
+/// the frames is taken as loose, and what lies after the last of them is
+/// left alone. Returns where the last frame kept ends.
+fn chain_on(
+    walk: &mut Walk,
+    segs: &[Scanned],
+    entered: &mut [(Option<u64>, Option<u64>)],
+    inside: usize,
+    seg: usize,
+    from: u32,
+) -> Result<Option<(usize, u32)>, Unsound> {
+    let mut end = None;
+    // What the walk takes before the next frame it keeps: a file it
+    // enters, or an item it passes over.
+    let mut waiting: Vec<(usize, Option<&Item>)> = Vec::new();
+    for s in seg.min(inside + 1)..segs.len() {
+        let scan = &segs[s];
+        if scan.units == 0 {
+            continue;
+        }
+        if s > inside {
+            if scan.header.as_ref().is_some_and(|h| !walk.follows(h)) {
+                break;
+            }
+            waiting.push((s, None));
+        }
+        if s < seg {
+            continue;
+        }
+        let start = if s == seg { from } else { 1 };
+        for item in scan.items.iter().filter(|i| i.at >= start) {
+            match &item.kind {
+                ItemKind::Frame {
+                    header,
+                    whole: true,
+                } if walk.chains(header) => {
+                    for (t, taken) in waiting.drain(..) {
+                        match taken {
+                            None => {
+                                walk.enter(segs[t].header.as_ref())?;
+                                entered[t] = (walk.pos, walk.hash);
+                            }
+                            Some(i) => walk.pass(t, i.at, i.units, i.kind != ItemKind::Zero),
+                        }
+                    }
+                    walk.frame(s, item, header, true)?;
+                    end = Some((s, item.at + item.units));
+                }
+                ItemKind::Frame { .. } | ItemKind::Mark(_) => return Ok(end),
+                ItemKind::Zero | ItemKind::Other => waiting.push((s, Some(item))),
+            }
+        }
+    }
+    Ok(end)
+}
+
+/// The commit point `commit` of a trusted superblock lies past what is
+/// kept, which ends at `end`: finds the whole frame there with the commit
+/// point's chain hash after `end`, and keeps it with the whole frames that
+/// chain into it. The positions before them are one batch without a
+/// header. Returns where what is kept now ends, `None` where no such frame
+/// lies, and an error where the walk cannot keep them.
+fn commit_claim(
+    walk: &mut Walk,
+    segs: &[Scanned],
+    entered: &mut [(Option<u64>, Option<u64>)],
+    inside: usize,
+    end: (usize, u32),
+    commit: (u64, u64),
+) -> Result<Option<(usize, u32)>, Unsound> {
+    let (c, hc) = commit;
+    let (ks, ke) = end;
+    let after: Vec<(usize, &Item)> = (ks..segs.len())
+        .filter(|s| segs[*s].units > 0)
+        .flat_map(|s| {
+            segs[s]
+                .items
+                .iter()
+                .filter(move |i| s > ks || i.at >= ke)
+                .map(move |i| (s, i))
+        })
+        .collect();
+    let whole = |i: &Item| match &i.kind {
+        ItemKind::Frame {
+            header,
+            whole: true,
+        } => Some(*header),
+        _ => None,
+    };
+    let at_commit = |h: BatchHeader| h.last().0 == c && h.hash() == hc;
+    let Some(found) = after
+        .iter()
+        .position(|(_, i)| whole(i).is_some_and(at_commit))
+    else {
+        return Ok(None);
+    };
+    // The whole frames before it that chain into it, each the parent of
+    // the next, back to the first past what is kept.
+    let above = walk.pos.unwrap_or(walk.floor);
+    let mut chain = vec![found];
+    let mut next = whole(after[found].1).ok_or(Unsound("a frame at the commit point"))?;
+    for j in (0..found).rev() {
+        let Some(h) = whole(after[j].1) else {
+            continue;
+        };
+        if h.hash() != next.parent
+            || h.last().0.checked_add(1) != Some(next.first.0)
+            || h.first.0 <= above
+        {
+            break;
+        }
+        chain.push(j);
+        next = h;
+    }
+    chain.reverse();
+    let mut inside = inside;
+    for (j, (s, item)) in after.iter().enumerate().take(found + 1) {
+        for t in inside + 1..=*s {
+            if segs[t].units > 0 {
+                walk.enter(segs[t].header.as_ref())?;
+                entered[t] = (walk.pos, walk.hash);
+            }
+        }
+        inside = inside.max(*s);
+        match (&item.kind, chain.contains(&j)) {
+            (ItemKind::Frame { header, .. }, true) => walk.frame(*s, item, header, true)?,
+            _ => walk.pass(*s, item.at, item.units, item.kind != ItemKind::Zero),
+        }
+    }
+    if walk.pos != Some(c) || walk.open {
+        return Err(Unsound("the frames at the commit point are not the log's"));
+    }
+    // The walk goes on from the frame at the commit point: batches answered
+    // after the superblock was written may follow it.
+    let (fs, f) = after[found];
+    chain_on(walk, segs, entered, inside, fs, f.at + f.units)?;
+    let Some((seg, cover)) = walk.batches.last().map(|b| (b.seg, b.at + b.units)) else {
+        return Ok(Some((fs, f.at + f.units)));
+    };
+    // The unit right after the last frame kept is where the append put the
+    // mark that covers it: a loose unit there is that mark, lost, and holds
+    // no position. Units that are not zero past it hold a batch without a
+    // header, open.
+    if let Some(open) = open_after(walk, segs, (seg, cover + 1), false) {
+        return Ok(Some(open));
+    }
+    Ok(Some((seg, cover)))
+}
+
+/// The units that are not zero after `from`, in its file or the first
+/// later one that holds any and whose header, if it has one, starts where
+/// the log reaches (any header where `any`), hold a batch without a header
+/// after the log's last position: it is kept, open, over those units in
+/// that file. Returns where they end.
+fn open_after(
+    walk: &mut Walk,
+    segs: &[Scanned],
+    from: (usize, u32),
+    any: bool,
+) -> Option<(usize, u32)> {
+    let pos = walk.pos.unwrap_or(walk.floor);
+    let first = pos.checked_add(1)?;
+    for (s, scan) in segs.iter().enumerate().skip(from.0) {
+        if scan.units == 0 {
+            continue;
+        }
+        if s > from.0 && !any && scan.header.as_ref().is_some_and(|h| !walk.follows(h)) {
+            return None;
+        }
+        let start = if s == from.0 { from.1 } else { 1 };
+        // A run of units that starts before `start` counts from it.
+        let mut held = scan
+            .items
+            .iter()
+            .filter(|i| i.at + i.units > start && i.kind != ItemKind::Zero);
+        let Some(head) = held.next() else {
+            continue;
+        };
+        let at = head.at.max(start);
+        let tail = held.next_back().unwrap_or(head);
+        let units = tail.at + tail.units - at;
+        walk.batches.push(Kept {
+            first,
+            header: None,
+            intact: false,
+            seg: s,
+            at,
+            units,
+        });
+        walk.pos = Some(first);
+        walk.hash = None;
+        walk.open = true;
+        walk.merged = false;
+        walk.settle();
+        return Some((s, at + units));
+    }
+    None
+}
+
+/// Whether a whole frame lies after what is kept, which ends at `end`,
+/// that cannot be the next append: any after an open end, and after a
+/// closed one any that does not start at the position after its end or
+/// does not name its chain hash as parent. Every file found is looked at.
+fn stray_frame(walk: &Walk, segs: &[Scanned], end: (usize, u32)) -> bool {
+    let (fs, fu) = match walk.batches.last() {
+        Some(b) if walk.open => (b.seg, b.at + 1),
+        _ => end,
+    };
+    let next = walk.pos.unwrap_or(walk.floor).checked_add(1);
+    let bad = |h: &BatchHeader| {
+        walk.open || next != Some(h.first.0) || walk.hash.is_some_and(|hash| hash != h.parent)
+    };
+    (fs..segs.len()).any(|s| {
+        segs[s]
+            .items
+            .iter()
+            .filter(|i| s > fs || i.at >= fu)
+            .any(|i| matches!(&i.kind, ItemKind::Frame { header, whole: true } if bad(header)))
+    })
+}
+
+/// Whether the units show the last batch kept past the floor to be one
+/// batch at its own first position: it has a header; it is
+/// closed and holds one position; it is the frame of the write a whole
+/// head mark heads (`by_head`: its place among the batches, the mark's
+/// file and its `end`) and nothing that is not zero lies after that mark's
+/// `end`; or fewer than five units that are not zero and hold no whole
+/// item lie after the last whole item before it.
+fn shown_last(walk: &Walk, segs: &[Scanned], by_head: Option<(usize, usize, u32)>) -> bool {
+    let Some(b) = walk.batches.last().filter(|b| b.first > walk.floor) else {
+        return true;
+    };
+    if b.header.is_some() || (!walk.open && walk.pos == Some(b.first)) {
+        return true;
+    }
+    let later = |s: usize| (s + 1..segs.len()).filter(|t| segs[*t].units > 0);
+    if let Some((index, ms, uu)) = by_head
+        && index + 1 == walk.batches.len()
+    {
+        let past = segs[ms]
+            .items
+            .iter()
+            .any(|i| i.kind != ItemKind::Zero && i.at + i.units > uu + 1);
+        if !past && later(ms).all(|t| segs[t].is_zero()) {
+            return true;
+        }
+    }
+    let whole = |i: &Item| {
+        matches!(
+            i.kind,
+            ItemKind::Mark(_) | ItemKind::Frame { whole: true, .. }
+        )
+    };
+    let loose = |i: &Item| {
+        matches!(
+            i.kind,
+            ItemKind::Other | ItemKind::Frame { whole: false, .. }
+        )
+    };
+    let items = &segs[b.seg].items;
+    let from = items
+        .iter()
+        .filter(|i| i.at < b.at && whole(i))
+        .map(|i| i.at + i.units)
+        .next_back()
+        .unwrap_or(1);
+    let here: u32 = items
+        .iter()
+        .filter(|i| i.at >= from && loose(i))
+        .map(|i| i.units)
+        .sum();
+    let there: u32 = later(b.seg)
+        .flat_map(|t| segs[t].items.iter().filter(|i| loose(i)))
+        .map(|i| i.units)
+        .sum();
+    here.saturating_add(there) < 5
 }
 
 /// The copies a mark holds for `batches`, those of them that lie in file
