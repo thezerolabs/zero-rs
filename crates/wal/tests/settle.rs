@@ -3,7 +3,9 @@
 //! that which fails part way, after any number of its bytes, leaves a log
 //! the next open reads as it did, with every acknowledged record, a crash
 //! in between or not (D506). So does one after a crash that left the unit
-//! the torn batch was going into as noise (D507).
+//! the torn batch was going into as noise (D507). A crash while it writes
+//! the last batch again, which leaves a block of that write as noise, loses
+//! no acknowledged record unseen.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -19,6 +21,9 @@ const SEGMENT: u64 = 64 * 1024;
 /// A batch of one record this long fills a unit of 4 KiB, its header and
 /// padding included, and its body crosses the first sector of the unit.
 const RECORD: usize = 1200;
+/// What a disk that writes in blocks can leave as noise when a crash
+/// interrupts a write, as the simulated disk does.
+const BLOCK: u64 = 4096;
 
 /// Which write the files of a [`CutDir`] fail, and how many of its bytes
 /// land first.
@@ -28,6 +33,11 @@ struct Plan {
     made: usize,
     /// The write that fails, counted from 0, and the bytes of it that land.
     cut: Option<(usize, usize)>,
+    /// A file and an offset in it: the first write to the file that covers
+    /// the offset leaves the block that holds it as noise, durable, and
+    /// nothing else of itself, and fails, as a crash in the middle of the
+    /// write leaves it on a disk that writes in blocks.
+    noise: Option<(String, u64)>,
 }
 
 /// A directory whose files fail one write of all they are given, after
@@ -39,8 +49,34 @@ struct CutDir {
 }
 
 struct CutFile {
+    name: String,
     inner: Box<dyn File>,
     plan: Arc<Mutex<Plan>>,
+}
+
+impl CutFile {
+    /// Leaves the block that holds `at` as noise, durable, and fails.
+    fn leave_noise(&mut self, at: u64) -> io::Result<()> {
+        let block = at - at % BLOCK;
+        let mut bytes = vec![0u8; BLOCK as usize];
+        let mut got = 0;
+        while got < bytes.len() {
+            let n = self.inner.read_at(block + got as u64, &mut bytes[got..])?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        let mut rng = Rng::new(at);
+        for b in &mut bytes[..got] {
+            *b ^= rng.below(255) as u8 + 1;
+        }
+        self.inner.write_at(block, &bytes[..got])?;
+        self.inner.sync()?;
+        Err(io::Error::other(
+            "a crash left a block of the write as noise",
+        ))
+    }
 }
 
 impl File for CutFile {
@@ -52,6 +88,13 @@ impl File for CutFile {
     }
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut plan = self.plan.lock().unwrap();
+        let hit = plan.noise.as_ref().is_some_and(|(name, at)| {
+            *name == self.name && (offset..offset + data.len() as u64).contains(at)
+        });
+        if let Some((_, at)) = plan.noise.take_if(|_| hit) {
+            drop(plan);
+            return self.leave_noise(at);
+        }
         let this = plan.made;
         plan.made += 1;
         match plan.cut {
@@ -101,8 +144,9 @@ impl File for CutFile {
 }
 
 impl CutDir {
-    fn wrap(&self, file: io::Result<Box<dyn File>>) -> io::Result<Box<dyn File>> {
+    fn wrap(&self, name: &str, file: io::Result<Box<dyn File>>) -> io::Result<Box<dyn File>> {
         Ok(Box::new(CutFile {
+            name: name.to_string(),
             inner: file?,
             plan: self.plan.clone(),
         }))
@@ -117,10 +161,10 @@ impl Dir for CutDir {
         self.inner.exists(name)
     }
     fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
-        self.wrap(self.inner.open(name))
+        self.wrap(name, self.inner.open(name))
     }
     fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
-        self.wrap(self.inner.create(name))
+        self.wrap(name, self.inner.create(name))
     }
     fn remove(&self, name: &str) -> io::Result<()> {
         self.inner.remove(name)
@@ -203,19 +247,7 @@ fn torn_log(whole: usize, noise: bool) -> (SimDisk, Vec<Vec<u8>>) {
     drop(wal);
     let torn = model.pop().unwrap();
     // The torn batch is the last in the last segment there is.
-    let last = disk
-        .dir("wal")
-        .list()
-        .unwrap()
-        .into_iter()
-        .filter(|n| n.ends_with(".seg"))
-        .filter(|n| {
-            disk.read_file("wal", n)
-                .is_some_and(|b| b.iter().any(|x| *x != 0))
-        })
-        .max()
-        .unwrap();
-    let bytes = disk.read_file("wal", &last).unwrap();
+    let (last, bytes) = last_segment(&disk);
     let at = bytes
         .windows(RECORD)
         .rposition(|w| w == torn.as_slice())
@@ -241,10 +273,32 @@ fn torn_log(whole: usize, noise: bool) -> (SimDisk, Vec<Vec<u8>>) {
     (disk, model)
 }
 
+/// The name and the bytes of the last segment that holds anything.
+fn last_segment(disk: &SimDisk) -> (String, Vec<u8>) {
+    let last = disk
+        .dir("wal")
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.ends_with(".seg"))
+        .filter(|n| {
+            disk.read_file("wal", n)
+                .is_some_and(|b| b.iter().any(|x| *x != 0))
+        })
+        .max()
+        .unwrap();
+    let bytes = disk.read_file("wal", &last).unwrap();
+    (last, bytes)
+}
+
 /// Opens the log on `disk` through a [`CutDir`] that fails the write
 /// `cut` names, if any, and says how many writes the open made.
 fn open_cut(disk: &SimDisk, cut: Option<(usize, usize)>) -> (Result<Wal, LogError>, usize) {
-    let plan = Arc::new(Mutex::new(Plan { made: 0, cut }));
+    let plan = Arc::new(Mutex::new(Plan {
+        made: 0,
+        cut,
+        noise: None,
+    }));
     let dir = CutDir {
         inner: disk.dir("wal"),
         plan: plan.clone(),
@@ -313,4 +367,93 @@ fn a_write_at_open_that_fails_part_way_leaves_a_log_the_next_open_reads() {
         failed.len(),
         &failed[..failed.len().min(8)]
     );
+}
+
+/// An open after a crash writes the last batch again where it is, so that
+/// its sync covers the batch whatever the cache showed (D133). A crash in
+/// the middle of that write can leave a block of it as noise on a disk that
+/// writes in blocks, though every byte written is one that was there. The
+/// batch was acknowledged: the next open holds it, or reports the damage,
+/// and never opens short.
+#[test]
+fn a_block_of_the_last_batch_left_as_noise_while_an_open_writes_it_again_is_never_cut_off() {
+    // What is left as noise; how many batches, each of one record of how
+    // many bytes; the write unit; and the block left as noise, counted from
+    // the block that holds the start of the last record.
+    let cases = [
+        ("the unit of the last batch's header", 18, RECORD, 4096, 0),
+        (
+            "the first unit of a segment whose one batch is the last",
+            17,
+            RECORD,
+            4096,
+            0,
+        ),
+        ("a block of nothing but padding", 6, RECORD, 16384, 2),
+        ("a block of nothing but body", 3, 10_000, 4096, 1),
+    ];
+    let mut failed = Vec::new();
+    for (what, count, len, unit, blocks) in cases {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(count as u64, clock.clone());
+        disk.set_write_unit(unit);
+        let mut wal = Wal::open(disk.dir("wal"), config()).unwrap();
+        let mut model = Vec::new();
+        for i in 0..count {
+            let payload = vec![i as u8 + 1; len];
+            append(&mut wal, &clock, &payload);
+            model.push(payload);
+        }
+        // A crash after the last was acknowledged, with no close in order:
+        // the next open writes the last batch again.
+        drop(wal);
+        disk.crash();
+        let (name, bytes) = last_segment(&disk);
+        let at = bytes
+            .windows(len)
+            .rposition(|w| w == model[count - 1].as_slice())
+            .unwrap() as u64;
+        let noise = at + blocks * BLOCK;
+        let block = noise - noise % BLOCK;
+        // Past the header, a block of nothing but the record, or of nothing
+        // but the padding of the batch's unit.
+        let end = at + len as u64;
+        let unit_end = at - at % unit as u64 + unit as u64;
+        let own = blocks == 0
+            || (block >= at && block + BLOCK <= end)
+            || (block >= end
+                && block + BLOCK <= unit_end
+                && bytes[block as usize..(block + BLOCK) as usize]
+                    .iter()
+                    .all(|b| *b == 0));
+        assert!(
+            own,
+            "{what}: the block at {block} is not one the batch holds"
+        );
+        let plan = Arc::new(Mutex::new(Plan {
+            made: 0,
+            cut: None,
+            noise: Some((name, noise)),
+        }));
+        let dir = CutDir {
+            inner: disk.dir("wal"),
+            plan: plan.clone(),
+        };
+        let _ = Wal::open(Arc::new(dir), config());
+        assert!(
+            plan.lock().unwrap().noise.is_none(),
+            "{what}: the open did not write the block at {block} again"
+        );
+        disk.crash();
+        match Wal::open(disk.dir("wal"), config()) {
+            Ok(mut wal) => {
+                if let Err(e) = holds(&mut wal, &model) {
+                    failed.push(format!("{what}: the open took a log of {e}"));
+                }
+            }
+            Err(LogError::Corrupt { .. }) => {}
+            Err(e) => failed.push(format!("{what}: the open failed: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
 }
