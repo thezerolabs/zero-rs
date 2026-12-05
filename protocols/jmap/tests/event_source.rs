@@ -979,3 +979,23 @@ fn an_event_id_of_the_most_accounts_fits_and_never_skips_a_change() {
         assert!(resumed.lsn <= written.lsn, "{resumed:?} after {written:?}");
     }
 }
+
+#[test]
+fn a_caller_who_sees_more_accounts_than_one_stream_follows_is_told_so() {
+    let mut f = Fixture::with(many(1025));
+    let out = f.send("GET", "/jmap/eventsource/?types=*&closeafter=no&ping=0");
+    assert_eq!(out.len(), 1, "{out:?}");
+    let HttpOut::Response { response, .. } = &out[0] else {
+        panic!("{out:?}")
+    };
+    assert_eq!(response.status, 400);
+    let problem = json(std::str::from_utf8(&response.body).unwrap());
+    assert_eq!(problem["type"], "urn:ietf:params:jmap:error:limit");
+    assert_eq!(problem["limit"], "maxEventSourceAccounts");
+    assert!(f.gateway.take().is_empty(), "nothing is subscribed");
+    assert_eq!(f.handler.open_exchanges(), 0);
+
+    // As many as it follows are followed.
+    let mut f = Fixture::with(many(1024));
+    assert_eq!(subscribes(&mut f, None).len(), 1024);
+}
