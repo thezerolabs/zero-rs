@@ -534,7 +534,11 @@ fn resets_after_an_answer_of_the_carriers_own_and_for_a_handlers_fault_do_not_co
         Script::new(Answer::Hold),
         &[],
     );
-    s.gateway.budget = Budget::new(1_000);
+    // The server's budget has 1,000 bytes. The connection's share of it has
+    // room for more than any body here, so a body that does not fit is
+    // refused for want of room, not as larger than the share.
+    let pool = Budget::new(1_000);
+    s.gateway.budget = pool.share(1 << 20);
     // A handler that asks for what its exchange does not allow: a second
     // head.
     for n in 0..5 {
