@@ -248,3 +248,57 @@ fn a_request_whose_body_is_larger_than_all_the_budget_is_answered_413_as_a_whole
     assert_eq!(response.headers.get_str("zr-retry-after-ms"), None);
     assert_eq!(gateway.budget.used(), 0);
 }
+
+#[test]
+fn a_request_whose_calls_could_never_fit_the_share_is_too_large_and_one_that_could_waits() {
+    // What the first call holds: the body and what the exchange keeps.
+    let binding = JmapBinding::new(JmapConfig::default());
+    let Step::Submit { state, .. } = binding.start(api(4), &ConnInfo::memory(1)) else {
+        panic!("the first call is submitted");
+    };
+    let need = api(4).body.len() + binding.held(&state);
+    assert!(binding.held(&state) > 0);
+
+    // A share of exactly that much takes it.
+    let (mut h, mut g) = handler(need);
+    let mut out = Vec::new();
+    h.request(1, api(4), &mut g, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(g.messages.len(), 1, "the first call waits");
+    assert_eq!(g.budget.used(), need);
+
+    // One byte less could never hold it: 413, with no time to try again.
+    let (mut h, mut g) = handler(need - 1);
+    let mut out = Vec::new();
+    h.request(1, api(4), &mut g, &mut out);
+    let (status, _) = response(&out);
+    assert_eq!(status, 413, "{out:?}");
+    let HttpOut::Response {
+        response: whole, ..
+    } = &out[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(whole.headers.get_str("retry-after"), None);
+    assert!(g.messages.is_empty());
+    assert_eq!(g.budget.used(), 0);
+
+    // A share that could hold it but has not the room now: 503, and a
+    // second to wait.
+    let (mut h, mut g) = handler(need);
+    let mut other = Charge::new();
+    assert!(other.hold(&g.budget, 1));
+    let mut out = Vec::new();
+    h.request(1, api(4), &mut g, &mut out);
+    let (status, _) = response(&out);
+    assert_eq!(status, 503, "{out:?}");
+    let HttpOut::Response {
+        response: whole, ..
+    } = &out[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(whole.headers.get_str("retry-after"), Some("1"));
+    assert!(g.messages.is_empty());
+    assert_eq!(g.budget.used(), 1);
+}

@@ -49,12 +49,18 @@ impl HttpBinding for Keeper {
     }
 
     fn start(&self, request: HttpRequest, _conn: &ConnInfo) -> Step {
-        let want = request.path_str()[1..]
+        let want: usize = request.path_str()[1..]
             .parse()
             .expect("a number of replies");
+        // `?keep=<n>`: the exchange holds a reply of n bytes from the start.
+        let kept = request.query_param("keep").map(|n| {
+            let n = std::str::from_utf8(&n).unwrap().parse().unwrap();
+            Bytes::from(vec![b'k'; n])
+        });
+        let replies: Vec<Bytes> = kept.into_iter().collect();
         Keeper::next(Kept {
-            want,
-            replies: Vec::new(),
+            want: want + replies.len(),
+            replies,
         })
     }
 
@@ -169,8 +175,11 @@ fn what_an_exchange_holds_is_given_back_when_the_client_goes_away() {
 
 #[test]
 fn a_step_that_does_not_fit_the_budget_is_turned_down_and_nothing_is_sent() {
-    // Room for the body and one reply, not two.
-    let mut f = keeper(1500);
+    // Room left for the body and one reply, not two, in a budget that
+    // could hold all three: another holder has the rest.
+    let mut f = keeper(2000);
+    let mut other = Charge::new();
+    assert!(other.hold(&f.gateway.budget, 500));
     assert!(f.request(1, post("/3", &BODY)).is_empty());
     let first = asked(&mut f);
     assert!(f.reply(first, answer(300)).is_empty());
@@ -183,9 +192,11 @@ fn a_step_that_does_not_fit_the_budget_is_turned_down_and_nothing_is_sent() {
         "refused:Overloaded:the server is short of memory"
     );
     assert!(f.gateway.take().is_empty(), "the third command is not sent");
-    assert_eq!(f.gateway.budget.used(), 0);
+    assert_eq!(f.gateway.budget.used(), 500, "the other holder's alone");
     assert_eq!(f.gateway.budget.refused().full, 1);
     assert!(f.is_idle());
+    drop(other);
+    assert_eq!(f.gateway.budget.used(), 0);
 
     // A body larger than all the budget is turned down as too large, with
     // no time to try again after, before the binding starts on it and
@@ -195,6 +206,57 @@ fn a_step_that_does_not_fit_the_budget_is_turned_down_and_nothing_is_sent() {
     assert_eq!(response.status, 413, "{response:?}");
     assert_eq!(response.headers.get_str("retry-after"), None);
     assert_eq!(response.headers.get_str("zr-retry-after-ms"), None);
+    assert!(f.gateway.take().is_empty());
+    assert_eq!(f.gateway.budget.used(), 0);
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_step_that_could_never_fit_the_budget_is_too_large_and_one_that_could_waits() {
+    // The body and what the first step keeps make 1600 bytes. A budget of
+    // that much takes them.
+    let mut f = keeper(1600);
+    assert!(f.request(1, post("/1?keep=600", &BODY)).is_empty());
+    assert_eq!(f.gateway.budget.used(), 1600);
+    let first = asked(&mut f);
+    let response = only_response(f.reply(first, answer(0)), 1);
+    assert_eq!((response.status, text(&response)), (200, "600"));
+    assert!(f.is_idle());
+
+    // One byte less could never hold them: the request is too large, with
+    // no time to try again after, and nothing is asked of the gateway.
+    let mut f = keeper(1599);
+    let response = only_response(f.request(1, post("/1?keep=600", &BODY)), 1);
+    assert_eq!(response.status, 413, "{response:?}");
+    assert_eq!(response.headers.get_str("retry-after"), None);
+    assert_eq!(response.headers.get_str("zr-retry-after-ms"), None);
+    assert!(f.gateway.take().is_empty());
+    assert_eq!(f.gateway.budget.used(), 0);
+    assert!(f.is_idle());
+
+    // A budget that could hold them but has not the room now: try again.
+    let mut f = keeper(1600);
+    let mut other = Charge::new();
+    assert!(other.hold(&f.gateway.budget, 1));
+    let response = only_response(f.request(1, post("/1?keep=600", &BODY)), 1);
+    assert_eq!(response.status, 503, "{response:?}");
+    assert_eq!(response.headers.get_str("retry-after"), Some("1"));
+    assert_eq!(response.headers.get_str("zr-retry-after-ms"), Some("1000"));
+    assert!(f.gateway.take().is_empty());
+    assert_eq!(f.gateway.budget.used(), 1);
+    assert!(f.is_idle());
+
+    // A later step that could never fit is the binding's to answer: it may
+    // have done something already.
+    let mut f = keeper(1599);
+    assert!(f.request(1, post("/2", &BODY)).is_empty());
+    let first = asked(&mut f);
+    let response = only_response(f.reply(first, answer(600)), 1);
+    assert_eq!(response.status, 503);
+    assert_eq!(
+        text(&response),
+        "refused:TooLarge:the request is larger than its connection may hold"
+    );
     assert!(f.gateway.take().is_empty());
     assert_eq!(f.gateway.budget.used(), 0);
     assert!(f.is_idle());
