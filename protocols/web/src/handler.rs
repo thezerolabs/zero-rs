@@ -388,15 +388,17 @@ fn charge(
 
 /// Makes what an exchange has charged to the memory budget `bytes`. When
 /// that does not fit, the charge is left as it was, and the refusal is as
-/// too large, with no time to try again after, where `bytes` are more than
-/// all the budget allows (of a connection's share, its ceiling), which no
-/// wait would make room for; and otherwise as overloaded, to be tried again
-/// in a second.
+/// too large, with no time to try again after, where the request's body
+/// alone is more than all the budget allows (of a connection's share, its
+/// ceiling), which no wait would make room for; and otherwise as
+/// overloaded, to be tried again in a second. What a binding keeps beyond
+/// the body is the server's to hold, so its want of room is never the
+/// request's size.
 fn hold(origin: &mut Origin, bytes: usize, gateway: &dyn Dispatch) -> Result<(), Refusal> {
     let budget = gateway.budget();
     if origin.charge.hold(budget, bytes) {
         Ok(())
-    } else if budget.limit().is_some_and(|limit| bytes > limit) {
+    } else if budget.limit().is_some_and(|limit| origin.body > limit) {
         Err(Refusal {
             code: RefusalCode::TooLarge,
             retry_after_ms: 0,
