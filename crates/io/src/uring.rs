@@ -70,6 +70,17 @@ const MAX_DIRECT: usize = 1 << 30;
 /// to read it back, are durable.
 const DSYNC: i32 = libc::RWF_DSYNC;
 
+/// How many times a submission the kernel refused whole, for want of memory
+/// (`EAGAIN`) or of room for completions (`EBUSY`), is entered again before
+/// the ring is given up. Such a refusal takes nothing from the queue, so
+/// the same entries go again, each once.
+const RESUBMITS: u32 = 4;
+
+/// The pause before a submission refused for want of memory is entered
+/// again; each pause after it is twice the one before, so that the four
+/// take 15 ms in all.
+const RESUBMIT_PAUSE: Duration = Duration::from_millis(1);
+
 /// Whether this process may create an io_uring. Containers often forbid it.
 pub(crate) fn available() -> bool {
     IoUring::new(ENTRIES).is_ok()
@@ -554,7 +565,8 @@ impl UringFile {
     }
 
     /// Queues a write of what is left of the buffer, linked to a data sync,
-    /// and hands both to the kernel.
+    /// and hands both to the kernel; again, a few times, if it refuses them
+    /// whole for want of resources ([`UringFile::submit_queued`]).
     ///
     /// On an error nothing is in flight. What the kernel did not take stays
     /// in the queue and must never run, so the ring takes nothing more. If
@@ -607,14 +619,11 @@ impl UringFile {
         {
             self.pushed += 2;
         }
-        let taken = loop {
-            match self.submit() {
-                Ok(taken) => break taken,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.spoiled = true;
-                    return Err(e);
-                }
+        let taken = match self.submit_queued() {
+            Ok(taken) => taken,
+            Err(e) => {
+                self.spoiled = true;
+                return Err(e);
             }
         };
         let op = self
@@ -645,7 +654,8 @@ impl UringFile {
     }
 
     /// Copies the buffer into the staging memory and hands the kernel one
-    /// write of it, past the page cache, that is its own sync (`RWF_DSYNC`).
+    /// write of it, past the page cache, that is its own sync (`RWF_DSYNC`);
+    /// again, a few times, if it refuses it for want of resources.
     ///
     /// On an error nothing is in flight. What the kernel did not take stays
     /// in the queue and must never run, so the ring takes nothing more.
@@ -728,14 +738,11 @@ impl UringFile {
         {
             self.pushed += 1;
         }
-        let taken = loop {
-            match self.submit() {
-                Ok(taken) => break taken,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.spoiled = true;
-                    return Err(e);
-                }
+        let taken = match self.submit_queued() {
+            Ok(taken) => taken,
+            Err(e) => {
+                self.spoiled = true;
+                return Err(e);
             }
         };
         if taken == 0 {
@@ -748,6 +755,40 @@ impl UringFile {
             .expect("called with an operation in flight");
         op.write_done = false;
         Ok(())
+    }
+
+    /// Hands the queued entries to the kernel, and returns how many it took.
+    /// A call the kernel refuses for want of memory (`EAGAIN`) or of room
+    /// for completions (`EBUSY`) takes none, and the entries stay queued:
+    /// the completions there are collected and, for want of memory, the
+    /// thread pauses, and the same entries are entered again, up to
+    /// [`RESUBMITS`] times, each pause twice the one before. Nothing is
+    /// queued again, so nothing can run twice. A call that takes some
+    /// entries and not all is not made again: what is left is no longer
+    /// linked to what was taken. Any other error, or a refusal past the
+    /// bound, is returned, and the ring is given up.
+    fn submit_queued(&mut self) -> io::Result<usize> {
+        let mut refused = 0;
+        let mut pause = RESUBMIT_PAUSE;
+        loop {
+            match self.submit() {
+                Ok(taken) => return Ok(taken),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if refused < RESUBMITS => {
+                    let errno = e.raw_os_error();
+                    if errno != Some(libc::EAGAIN) && errno != Some(libc::EBUSY) {
+                        return Err(e);
+                    }
+                    refused += 1;
+                    self.collect();
+                    if errno == Some(libc::EAGAIN) {
+                        std::thread::sleep(pause);
+                        pause *= 2;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Hands the queued entries to the kernel. Returns how many it took.
@@ -1917,12 +1958,6 @@ mod tests {
         assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
-
-    /// How many times a submission refused for want of resources is
-    /// entered again, and the pause before the first time; each pause
-    /// after it is twice the one before.
-    const RESUBMITS: u32 = 4;
-    const RESUBMIT_PAUSE: Duration = Duration::from_millis(1);
 
     /// The pauses of a submission refused past the bound, in all.
     fn paused() -> Duration {
