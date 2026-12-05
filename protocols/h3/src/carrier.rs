@@ -940,7 +940,7 @@ impl<H: HttpHandler> H3Carrier<H> {
             let mut headers = Headers::new();
             headers.push("retry-after", "1");
             headers.push("zr-retry-after-ms", "1000");
-            self.refuse_with(conn, gateway, id, 503, &headers);
+            self.refuse_with(conn, gateway, id, 503, headers);
         } else {
             let more = holds.saturating_sub(x.charge.bytes());
             self.abandon_for_budget(conn, gateway, id, more);
@@ -1047,7 +1047,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         let mut head = head;
         head.request.early = conn.in_early_data();
         if let Some(response) = self.handler.head(id, &head.request, gateway) {
-            self.turn_down(conn, gateway, id, response, head.head_method);
+            self.answer_and_stop(conn, gateway, id, response, head.head_method);
             return Ok(());
         }
         let body_limit =
@@ -1591,7 +1591,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         id: u64,
         status: u16,
     ) {
-        self.refuse_with(conn, gateway, id, status, &Headers::new());
+        self.refuse_with(conn, gateway, id, status, Headers::new());
     }
 
     /// Answers a request with `status`, `headers` and no content, as
@@ -1602,15 +1602,18 @@ impl<H: HttpHandler> H3Carrier<H> {
         gateway: &mut dyn Dispatch,
         id: u64,
         status: u16,
-        headers: &Headers,
+        headers: Headers,
     ) {
-        self.answer_and_stop(conn, gateway, id, status, headers, Bytes::new());
+        let mut response = HttpResponse::new(status);
+        response.headers = headers;
+        self.answer_and_stop(conn, gateway, id, response, false);
     }
 
-    /// Sends the handler's answer to a request it turned down at its head,
-    /// and stops reading the request, as [`H3Carrier::refuse`] does. The
-    /// answer to a HEAD request has no content.
-    fn turn_down(
+    /// Answers a request with `response`, asks the client to stop sending
+    /// the request, and forgets what was read of it. The answer to a HEAD
+    /// request (`head_only`) says the length of the content a GET would
+    /// have been sent, and sends none of it.
+    fn answer_and_stop(
         &mut self,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
@@ -1623,21 +1626,8 @@ impl<H: HttpHandler> H3Carrier<H> {
             headers,
             body,
         } = response;
+        let length = Length::Set(body.len());
         let body = if head_only { Bytes::new() } else { body };
-        self.answer_and_stop(conn, gateway, id, status, &headers, body);
-    }
-
-    /// Answers a request with `status`, `headers` and `body`, asks the client
-    /// to stop sending the request, and forgets what was read of it.
-    fn answer_and_stop(
-        &mut self,
-        conn: &mut dyn Connection,
-        gateway: &mut dyn Dispatch,
-        id: u64,
-        status: u16,
-        headers: &Headers,
-        body: Bytes,
-    ) {
         let date = self.date(gateway);
         let Some(x) = self.requests.get_mut(&id) else {
             return;
@@ -1651,7 +1641,10 @@ impl<H: HttpHandler> H3Carrier<H> {
         set_pace(x, id, &mut self.deadlines, None);
         x.forget_request();
         let mut head = Vec::with_capacity(64);
-        encode_response(status, headers, Length::Set(body.len()), &date, &mut head);
+        encode_response(status, &headers, length, &date, &mut head);
+        if !body.is_empty() {
+            frame::encode_header(frame::DATA, body.len() as u64, &mut head);
+        }
         x.queue(head, body);
         x.send = Send::Closing;
         self.flush(conn, gateway, id);
