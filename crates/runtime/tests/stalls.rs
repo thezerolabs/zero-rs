@@ -551,7 +551,8 @@ fn a_replica_whose_disk_thread_does_not_answer_is_stalled_until_it_does() {
         Ok(Outcome::Accepted {
             reply: Balance(2), ..
         }) => {}
-        other => panic!("expected the deposit to be accepted, got {other:?}"),
+        Ok(other) => panic!("expected the deposit to be accepted, got {other:?}"),
+        Err(_) => panic!("no answer within {PATIENCE:?} once the disk answered"),
     }
     let start = Instant::now();
     while !handle.health().stalled.is_empty() {

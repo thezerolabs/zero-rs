@@ -106,7 +106,9 @@ impl Stall {
     }
 
     /// How long the write-and-sync outstanding has been waited for at
-    /// `now`, if one is, stalled or not yet.
+    /// `now`, if one is, stalled or not yet. Tests only, until something
+    /// outside them reads it.
+    #[cfg(test)]
     pub(crate) fn waiting(&self, now: Instant) -> Option<Duration> {
         match self.since.load(Ordering::Relaxed) {
             0 => None,
