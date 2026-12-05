@@ -924,28 +924,23 @@ impl<H: HttpHandler> H3Carrier<H> {
     /// Charges the server's budget for what a request stream holds until
     /// more arrives: the content of a request that is still arriving, and
     /// what was read for a tunnel the handler has not accepted. A request
-    /// that does not fit is answered, and a tunnel is given up. The answer
-    /// is 413 where the content, by its declared length or by what has
-    /// arrived, is larger than the budget's limit, which no wait would make
-    /// room for, and otherwise 503.
+    /// that does not fit is answered 503, with a second to wait before it is
+    /// sent again: its content is within the budget's limit, which caps the
+    /// limit on bodies, so a wait may make room for it. A tunnel is given
+    /// up.
     fn charge_input(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, id: u64) {
         let Some(x) = self.requests.get_mut(&id) else {
             return;
         };
         let holds = x.holds();
-        let budget = gateway.budget();
-        if x.charge.hold(budget, holds) {
+        if x.charge.hold(gateway.budget(), holds) {
             return;
         }
         if x.is_partial() {
-            let declared = x.head.as_ref().and_then(|head| head.content_length);
-            let whole = declared.unwrap_or(0).max(x.body.len() as u64);
-            let status = if budget.limit().is_some_and(|limit| whole > limit as u64) {
-                413
-            } else {
-                503
-            };
-            self.refuse(conn, gateway, id, status);
+            let mut headers = Headers::new();
+            headers.push("retry-after", "1");
+            headers.push("zr-retry-after-ms", "1000");
+            self.refuse_with(conn, gateway, id, 503, &headers);
         } else {
             let more = holds.saturating_sub(x.charge.bytes());
             self.abandon_for_budget(conn, gateway, id, more);
@@ -1047,7 +1042,13 @@ impl<H: HttpHandler> H3Carrier<H> {
             self.apply_outs(conn, gateway);
             return Ok(());
         }
+        // No more than all of the budget, which for a connection's share is
+        // its ceiling: a larger body could never be held.
         let body_limit = self.handler.body_limit(&head.request);
+        let body_limit = gateway
+            .budget()
+            .limit()
+            .map_or(body_limit, |most| body_limit.min(most));
         if head.content_length.is_some_and(|n| n > body_limit as u64) {
             self.refuse(conn, gateway, id, 413);
             return Ok(());
@@ -1585,6 +1586,19 @@ impl<H: HttpHandler> H3Carrier<H> {
         id: u64,
         status: u16,
     ) {
+        self.refuse_with(conn, gateway, id, status, &Headers::new());
+    }
+
+    /// Answers a request with `status`, `headers` and no content, as
+    /// [`H3Carrier::refuse`] does.
+    fn refuse_with(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        status: u16,
+        headers: &Headers,
+    ) {
         let date = self.date(gateway);
         let Some(x) = self.requests.get_mut(&id) else {
             return;
@@ -1598,7 +1612,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         set_pace(x, id, &mut self.deadlines, None);
         x.forget_request();
         let mut head = Vec::with_capacity(64);
-        encode_response(status, &Headers::new(), Length::Set(0), &date, &mut head);
+        encode_response(status, headers, Length::Set(0), &date, &mut head);
         x.queue(head, Bytes::new());
         x.send = Send::Closing;
         self.flush(conn, gateway, id);

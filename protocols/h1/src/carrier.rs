@@ -30,10 +30,6 @@ const ABANDONED: u64 = 1;
 /// for what connections hold has no room.
 const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
-/// Why a request is turned away whose body is larger than all the budget the
-/// carrier was given allows, a connection's share as a server gives it.
-const TOO_LARGE_FOR_SHARE: &str = "the request is larger than its connection may hold";
-
 /// What the carrier is doing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Phase {
@@ -242,11 +238,11 @@ impl<H: HttpHandler> H1Carrier<H> {
     /// Charges the server's budget for what the connection holds until the
     /// client or the handler acts again: the part of a request body that has
     /// arrived, and output the client has not taken. Returns whether that
-    /// fits. If it does not, a request whose body is arriving is answered and
-    /// the connection closed after it, and otherwise the connection is given
-    /// up; the caller goes round again. The answer is 413 where the body, by
-    /// its declared length or by what has arrived, is larger than the
-    /// budget's limit, which no wait would make room for, and otherwise 503.
+    /// fits. If it does not, a request whose body is arriving is answered 503,
+    /// with a second to wait before trying again, and the connection closed
+    /// after it, and otherwise the connection is given up; the caller goes
+    /// round again. The body fits the budget's limit, which caps the limit
+    /// on bodies, so a wait may make room for it.
     fn charge_held(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) -> bool {
         let body = self
             .incoming
@@ -257,15 +253,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         }
         if self.phase == Phase::Body {
             let head_only = self.exchange.head_only;
-            let whole = self.incoming.as_ref().map_or(0, |incoming| {
-                (incoming.body.len() as u64).saturating_add(incoming.remaining)
-            });
-            let reject = if more_than_the_budget_allows(gateway.budget(), whole) {
-                Reject::new(413, TOO_LARGE_FOR_SHARE)
-            } else {
-                Reject::new(503, SHORT_OF_MEMORY)
-            };
-            self.reject(reject, head_only, gateway);
+            self.reject(Reject::for_now(503, SHORT_OF_MEMORY), head_only, gateway);
         } else {
             self.abandon(conn, gateway, SHORT_OF_MEMORY.as_bytes());
         }
@@ -436,7 +424,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             ..Exchange::default()
         };
         self.next_stream += 1;
-        let limit = self.handler.body_limit(&request);
+        let limit = within_budget(self.handler.body_limit(&request), gateway.budget());
         let (length, chunked) = match framing {
             Framing::Length(n) => (n, None),
             Framing::Chunked => (0, Some(Chunked::new())),
@@ -832,6 +820,9 @@ impl<H: HttpHandler> H1Carrier<H> {
         let mut head = Vec::with_capacity(256);
         let _ = self.write_head(&mut head, reject.status, &Headers::new(), gateway);
         head.extend_from_slice(b"content-type: text/plain; charset=utf-8\r\n");
+        if reject.for_now {
+            head.extend_from_slice(b"retry-after: 1\r\nzr-retry-after-ms: 1000\r\n");
+        }
         let _ = write!(head, "content-length: {}\r\n", reject.detail.len() + 1);
         head.extend_from_slice(b"connection: close\r\n\r\n");
         if !head_only {
@@ -1104,10 +1095,11 @@ impl<H: HttpHandler> Carrier for H1Carrier<H> {
     }
 }
 
-/// Whether a request body of `bytes` is larger than all `budget` allows: of
-/// a connection's share, its ceiling. No wait would make room for it.
-fn more_than_the_budget_allows(budget: &Budget, bytes: u64) -> bool {
-    budget.limit().is_some_and(|limit| bytes > limit as u64)
+/// The limit on a request body: the handler's `limit`, and no more than all
+/// of `budget`, which for a connection's share is its ceiling. A larger body
+/// could never be held, so it is too large, however long the client waited.
+fn within_budget(limit: usize, budget: &Budget) -> usize {
+    budget.limit().map_or(limit, |most| limit.min(most))
 }
 
 /// Whether a response with this status never carries content (RFC 9110

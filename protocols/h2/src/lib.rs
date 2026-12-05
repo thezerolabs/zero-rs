@@ -67,11 +67,12 @@
 //!   that [`Dispatch`](zr_gateway::Dispatch) gives: the part of a request
 //!   body that has arrived and tunnel data the handler has not taken, as
 //!   each DATA frame comes, and output, after each attempt to send it. When
-//!   there is no room, a request whose body is arriving is answered, and a
-//!   stream whose output or tunnel data does not fit is reset with CANCEL.
-//!   The answer is 413, with nothing that says to try again, where the body
-//!   is larger than all the budget allows (a connection's share, as a
-//!   server gives it), and 503 otherwise.
+//!   there is no room, a request whose body is arriving is answered 503,
+//!   with `retry-after: 1` and `zr-retry-after-ms: 1000`, and a stream whose
+//!   output or tunnel data does not fit is reset with CANCEL. The limit on a
+//!   body is never more than all of that budget (a connection's share, as a
+//!   server gives it): a larger body could never be held, so it is answered
+//!   413, as soon as its declared length says so.
 //!   A body that comes whole in the DATA frame that ends its stream, and
 //!   output that is sent at once, are never charged.
 //! * Clients that are out to waste the server's work are cut off with

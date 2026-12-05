@@ -51,10 +51,6 @@ const ABANDONED: u64 = 1;
 /// connections hold has no room for its body.
 const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
-/// Why a request is answered 413 whose body is larger than all the budget
-/// the carrier was given allows, a connection's share as a server gives it.
-const TOO_LARGE_FOR_SHARE: &str = "the request is larger than its connection may hold";
-
 /// The highest stream id there can be, which the first GOAWAY of a shutdown
 /// names.
 const LAST_STREAM_ID: u32 = 0x7fff_ffff;

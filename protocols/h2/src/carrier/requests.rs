@@ -6,10 +6,7 @@ use bytes::{Bytes, BytesMut};
 use zr_gateway::Dispatch;
 use zr_http::{HttpHandler, HttpResponse};
 
-use super::{
-    Action, H2Carrier, Incoming, PendingHead, Recv, SHORT_OF_MEMORY, Sending, Stream,
-    TOO_LARGE_FOR_SHARE,
-};
+use super::{Action, H2Carrier, Incoming, PendingHead, Recv, SHORT_OF_MEMORY, Sending, Stream};
 use crate::frame::{self, error};
 use crate::request::{self, Head, Kind};
 
@@ -145,7 +142,13 @@ impl<H: HttpHandler> H2Carrier<H> {
                     self.stream_error(id, error::PROTOCOL_ERROR, gateway);
                     return;
                 }
+                // No more than all of the budget, which for a connection's
+                // share is its ceiling: a larger body could never be held.
                 let limit = self.handler.body_limit(&request);
+                let limit = gateway
+                    .budget()
+                    .limit()
+                    .map_or(limit, |most| limit.min(most));
                 if content_length.is_some_and(|length| length > limit as u64) {
                     self.open_stream(id, stream);
                     self.reject(id, 413, "request body too large", gateway);
@@ -266,19 +269,12 @@ impl<H: HttpHandler> H2Carrier<H> {
                 incoming.body.extend_from_slice(data);
                 if !end_stream {
                     // The part that has arrived is held until the rest
-                    // does, and it has to fit in the server's budget. A
-                    // body larger than all that budget allows, by its
-                    // declared length or by what has arrived, is refused as
-                    // too large: no wait would make room for it.
+                    // does, and it has to fit in the server's budget. It is
+                    // within the budget's limit, which caps the limit on
+                    // bodies, so a wait may make room for it.
                     let holds = stream.holds();
-                    let budget = gateway.budget();
-                    if !stream.charge.hold(budget, holds) {
-                        let whole = expected.unwrap_or(0).max(received);
-                        if budget.limit().is_some_and(|limit| whole > limit as u64) {
-                            self.reject(id, 413, TOO_LARGE_FOR_SHARE, gateway);
-                        } else {
-                            self.reject(id, 503, SHORT_OF_MEMORY, gateway);
-                        }
+                    if !stream.charge.hold(gateway.budget(), holds) {
+                        self.reject_for_now(id, gateway);
                         return;
                     }
                     self.credit_stream(id, length);
@@ -405,14 +401,34 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// Answers a request with a response of the carrier's own. What is left
     /// of the request is thrown away.
     pub(super) fn reject(&mut self, id: u32, status: u16, detail: &str, gateway: &dyn Dispatch) {
-        let mut body = Vec::with_capacity(detail.len() + 1);
-        body.extend_from_slice(detail.as_bytes());
-        body.push(b'\n');
+        let response = HttpResponse::text(status, plain(detail));
+        self.answer_early(id, response, gateway);
+    }
+
+    /// Answers a request whose body has no room in the server's budget now
+    /// with 503, and a second to wait before it is sent again.
+    fn reject_for_now(&mut self, id: u32, gateway: &dyn Dispatch) {
+        let response = HttpResponse::text(503, plain(SHORT_OF_MEMORY))
+            .header("retry-after", "1")
+            .header("zr-retry-after-ms", "1000");
+        self.answer_early(id, response, gateway);
+    }
+
+    /// Queues the carrier's own answer to a request.
+    fn answer_early(&mut self, id: u32, response: HttpResponse, gateway: &dyn Dispatch) {
         if let Some(stream) = self.streams.get_mut(&id) {
             // The wait for the request is over. The answer gets a wait of
             // its own, which starts when it is queued.
             stream.pace = None;
         }
-        self.queue_response(id, HttpResponse::text(status, body), gateway);
+        self.queue_response(id, response, gateway);
     }
+}
+
+/// A short explanation as the body of an answer: the text and a newline.
+fn plain(detail: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(detail.len() + 1);
+    body.extend_from_slice(detail.as_bytes());
+    body.push(b'\n');
+    body
 }

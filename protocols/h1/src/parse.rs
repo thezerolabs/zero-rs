@@ -21,12 +21,28 @@ pub(crate) struct Reject {
     pub status: u16,
     /// A short explanation, sent as the body.
     pub detail: &'static str,
+    /// The request may succeed if sent again in a second: the answer says
+    /// so in `retry-after`, and in milliseconds in `zr-retry-after-ms`.
+    pub for_now: bool,
 }
 
 impl Reject {
     /// A rejection with a status and an explanation.
     pub(crate) const fn new(status: u16, detail: &'static str) -> Reject {
-        Reject { status, detail }
+        Reject {
+            status,
+            detail,
+            for_now: false,
+        }
+    }
+
+    /// A rejection of a request that may succeed if sent again in a second.
+    pub(crate) const fn for_now(status: u16, detail: &'static str) -> Reject {
+        Reject {
+            status,
+            detail,
+            for_now: true,
+        }
     }
 }
 
