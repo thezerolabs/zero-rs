@@ -111,11 +111,15 @@ impl Store {
                 DiskDone::Done
             }
             DiskOp::Overwrite { first, frame } => {
-                // A replica asks this only for a batch its store holds,
-                // with a batch that starts there. The batch after it, if
-                // one follows, must start right after its last position:
-                // otherwise the batch that was there held other positions.
-                assert!(self.batches.contains_key(&first), "no batch at {first}");
+                // Where no batch starts there, as after an install that kept
+                // the part after its base of a batch across it, the store
+                // cannot tell what is there, and fails as the file store
+                // does. The batch after it, if one follows, must start
+                // right after its last position: otherwise the batch that
+                // was there held other positions.
+                if !self.batches.contains_key(&first) {
+                    return Some(DiskDone::Failed);
+                }
                 let h = decode_batch_header(&frame).expect("a batch");
                 assert_eq!(h.first.0, first);
                 let next = self.batches.range(first + 1..).next().map(|(&at, _)| at);

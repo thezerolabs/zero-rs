@@ -1654,7 +1654,7 @@ fn a_backup_that_acknowledged_batches_after_a_lost_header_installs_a_snapshot_in
 fn a_backup_that_acknowledged_batches_after_a_run_without_headers_installs_a_snapshot_in_a_view_change_and_offers_them_to_the_next_view()
  {
     // The store reports the two batches without headers as one, across the
-    // snapshot's base, and tells that a batch starts right after it.
+    // snapshot's base.
     acknowledged_reach_the_next_view(94, true);
 }
 

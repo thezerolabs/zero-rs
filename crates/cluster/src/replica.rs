@@ -234,11 +234,6 @@ enum Pending {
         first: u64,
         serve: Option<(u16, u64)>,
     },
-    /// A read asking whether a batch starts at `first`, the position after
-    /// the base of a snapshot given to the store to install next.
-    Starts {
-        first: u64,
-    },
     Superblock(SuperblockState),
     /// The removal of released batches.
     Release,
@@ -719,10 +714,6 @@ pub struct Replica {
     sending: Option<(u64, Nanos)>,
     /// The snapshot being received.
     transfer: Option<Transfer>,
-    /// The position after the base of the snapshot last given to the store
-    /// to install, where the store said a batch starts: asked only where
-    /// that base lies inside a batch without a header.
-    starts: Option<u64>,
     counters: Counters,
 }
 
@@ -830,7 +821,6 @@ impl Replica {
             releasing: false,
             sending: None,
             transfer: None,
-            starts: None,
             counters: Counters::default(),
             cfg: config,
         };
@@ -1214,11 +1204,6 @@ impl Replica {
                     _ => None,
                 };
                 self.read_done(seq, first, serve, bytes, out);
-            }
-            Pending::Starts { first } => {
-                if matches!(done, DiskDone::Read(Some(_))) {
-                    self.starts = Some(first);
-                }
             }
             Pending::Release => self.releasing = false,
             Pending::SnapRead { to, lsn, offset } => {
@@ -4095,14 +4080,6 @@ impl Replica {
             self.issue(op, Pending::SnapWrite, out);
         }
         if let Some(id) = install {
-            // Where the base lies inside a batch without a header, only the
-            // store can tell whether a batch of it ends there: it is asked
-            // first, and answers before it installs.
-            self.starts = None;
-            if self.across(id.base).is_some() {
-                let first = id.base + 1;
-                self.issue(DiskOp::Read { first }, Pending::Starts { first }, out);
-            }
             let op = DiskOp::SnapInstall {
                 lsn: id.lsn,
                 len: id.total,
@@ -4304,10 +4281,12 @@ impl Replica {
     /// The batch of this log without a header that holds position `base`
     /// and goes on past it, where `base` is not released and the commit
     /// point is at or below it, as a snapshot taken at `base` is installed.
-    /// It is one batch across `base`, which is then shown to differ from
-    /// the committed log, where a batch ends at `base`; or several that the
-    /// store reports as one, a batch of which may end there. Only the store
-    /// can tell which.
+    /// It may be one batch across `base`, which would differ from the
+    /// committed log, where a batch ends at `base`; or several that the
+    /// store reports as one, a batch of which ends there; or one whose end
+    /// the store took from the next name it found, where a failed sync of
+    /// the directory left the name of the batch after `base` in doubt and
+    /// the disk forgot it. Nothing tells which (DX16947).
     fn across(&self, base: u64) -> Option<usize> {
         if base <= self.log.base() || self.commit > base {
             return None;
@@ -4318,29 +4297,26 @@ impl Replica {
     }
 
     /// Where a snapshot taken at `base`, whose chain hash there is `hash`,
-    /// is installed over batches after `base` and this log does not know
-    /// its chain hash at `base`, keeps those batches if nothing shows that
-    /// they differ from the committed log (D316): a batch without
-    /// a header ends at `base`, and the batch after it has none either or
-    /// follows `hash`; or `base` lies inside a batch without a header and
-    /// the store said a batch starts right after `base` (`starts`), so that
-    /// the batch is several, and is cut there. The batch that ends at
-    /// `base` takes `hash`. A batch kept without a header stays faulty, and
-    /// is judged as it is when a replica starts beside it: it is not
-    /// acknowledged, committed, read or served until a catch-up shows what
-    /// it is. Returns whether the batches are kept.
-    fn keep_after(&mut self, base: u64, hash: u64, starts: Option<u64>) -> bool {
-        if base <= self.log.base()
-            || base >= self.log.head()
-            || self.commit > base
-            || self.log.hash_at(base).is_some()
-        {
+    /// is installed over batches after `base` that do not follow `hash` in
+    /// this log, keeps those batches unless they are shown to differ from
+    /// the committed log (D316, DX16947). What lies at and below `base`
+    /// goes with the install, so the chain hash this log holds there shows
+    /// nothing; only the batch after `base` does, by a header that names a
+    /// parent other than `hash`. A batch after `base` that has no header is
+    /// not known to differ, and stays. Where `base` lies inside a batch, a
+    /// batch that has its header holds positions on both sides of a
+    /// committed batch's end, and differs. One without a header is not
+    /// known to (`across`): it is cut at `base`, and the part after `base`
+    /// stays. The batch that ends at `base` takes `hash`. A batch kept
+    /// without a header stays faulty, and is judged as it is when a replica
+    /// starts beside it: it is not acknowledged, committed, read, served or
+    /// offered to a view change until a catch-up or a repair shows what it
+    /// is. Returns whether the batches are kept.
+    fn keep_after(&mut self, base: u64, hash: u64) -> bool {
+        if base <= self.log.base() || base >= self.log.head() || self.commit > base {
             return false;
         }
         if let Some(i) = self.across(base) {
-            if starts != Some(base + 1) {
-                return false;
-            }
             self.log.cut(i, base);
             self.log.learn(i, hash, None);
             return true;
@@ -4348,8 +4324,7 @@ impl Replica {
         let Some(i) = self.log.index_holding(base) else {
             return false;
         };
-        let e = self.log.get(i);
-        if e.last != base || e.header.is_some() || e.intact {
+        if self.log.get(i).last != base {
             return false;
         }
         if let Some(h) = self.log.entries().get(i + 1).and_then(|n| n.header)
@@ -4368,7 +4343,6 @@ impl Replica {
     fn installed(&mut self, id: SnapId, out: &mut Vec<Output>) {
         self.transfer = None;
         self.snapshot = self.snapshot.max(id.lsn);
-        let starts = self.starts.take();
         if id.base <= self.log.base() {
             // Released this far since: the log needs nothing of it, and
             // the standby is already past it.
@@ -4384,7 +4358,7 @@ impl Replica {
         }
         // Batches after the base that nothing shows to differ stay, and
         // then follow it.
-        let follows = follows || self.keep_after(id.base, id.base_hash, starts);
+        let kept = !follows && self.keep_after(id.base, id.base_hash);
         let gone = self.log.rebase(id.base, id.base_hash);
         if !follows {
             self.held = self.held.min(id.base);
@@ -4393,8 +4367,9 @@ impl Replica {
         self.counters.installed += 1;
         self.forget_released();
         if !follows {
-            // Nothing of the log is kept: what it held after the base, if
-            // anything, was not committed, and is not the peer's.
+            // What was judged against the chain this log held at the base
+            // is dropped: what it held after the base, if anything, is cut,
+            // or kept to be judged again from the base.
             self.fetch.clear();
             self.arrived.clear();
             self.early.clear();
@@ -4406,7 +4381,7 @@ impl Replica {
         // old one, with the batches up to the base, or a new one, which says
         // the log starts after it.
         let upto = id.base;
-        if !follows && head > upto {
+        if !follows && !kept && head > upto {
             self.issue(DiskOp::Truncate { after: upto }, Pending::Truncate, out);
         }
         if self.commit < upto {
