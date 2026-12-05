@@ -61,6 +61,7 @@ zr-sim = { workspace = true, optional = true }
 zr-testkit = { workspace = true, optional = true }
 
 [dev-dependencies]
+zr-sinks.workspace = true
 zr-testkit.workspace = true
 
 [package.metadata.docs.rs]

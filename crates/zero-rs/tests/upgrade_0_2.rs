@@ -1,0 +1,1001 @@
+//! Data directories that zero-rs 0.2.0 wrote, opened by this build.
+//!
+//! `fixtures/0.2.0/data` beside this file is a data directory written by the
+//! release 0.2.0: the partitions file, two partitions' logs in segments of
+//! the smallest size, released from their start, with their snapshots, a map
+//! view in a directory per partition, a file blob store and a JSON Lines
+//! sink. `generator.rs` there is the program that wrote it, and `make.sh`
+//! there builds it against 0.2.0 and runs it: they say how. `commands.txt`
+//! holds the commands it sent, and `expected.txt` what 0.2.0 answered for
+//! the directory before it stopped.
+//!
+//! Each test opens a copy. The first reads everything 0.2.0 recorded back
+//! with this build, sends new commands, opens the directory again and reads
+//! the old and the new back. The others change one file of a copy to a later
+//! version of its format than this build reads, and check that this build
+//! refuses it and names the version.
+//!
+//! Run alone with `cargo test -p zero-rs --test upgrade_0_2`.
+//!
+//! With `ZR_UPGRADE_KEEP` set to a directory, the first test also leaves
+//! there, for the release before to read with `make.sh read`: `upgraded`,
+//! the copy as this build left it; `fresh`, a directory of the same layout
+//! that this build wrote from nothing; and for each, what this build reads
+//! from it (`upgraded.txt`, `fresh.txt`).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use zero_rs::base::crc32c;
+use zero_rs::blob::{BlobConfig, FileBlobStore};
+use zero_rs::io::{Dir, StdDir, StdOptions};
+use zero_rs::store::{FileViewStore, ViewConfig};
+use zero_rs::wal::{Wal, WalConfig};
+use zero_rs::{
+    App, BlobRef, BlobStore, DirStorage, Handle, IdemKey, Log, Lsn, Outcome, PartitionId, Position,
+    Projection, Runtime, RuntimeError, Sink, Timestamp, ViewBatch, ViewStore, hash64,
+};
+use zr_sinks::{JsonlConfig, JsonlSink, Shared};
+use zr_testkit::Ledger;
+use zr_testkit::ledger::{Answer, Balance, Fact, Query};
+
+/// The name of the view, and of its files. As the generator names it.
+const VIEW: &str = "balances";
+/// The size at which the view's journal is compacted. As the generator has it.
+const VIEW_COMPACT_BYTES: u64 = 4096;
+/// The name of the sink, which begins its files' names. As the generator has it.
+const SINK: &str = "facts";
+/// The size at which a file of the sink is closed. As the generator has it.
+const SINK_FILE_BYTES: u64 = 8192;
+/// The longest the view and the sink may take to follow.
+const WAIT: Duration = Duration::from_secs(30);
+/// The first bytes of a log segment of format 1, which 0.2.0 writes.
+const FORMAT_1: &[u8; 8] = b"ZRWAL\0\0\x01";
+/// The first bytes of a log segment of format 3, which this build writes.
+const FORMAT_3: &[u8; 8] = b"ZRWAL\0\0\x03";
+
+/// The view of the fixtures: for each account, its last deposit or
+/// withdrawal and the position of its record. A withdrawal of nothing
+/// removes the account. The generator has the same projection.
+struct Balances;
+
+impl Projection<Ledger> for Balances {
+    fn name(&self) -> &str {
+        VIEW
+    }
+
+    fn project(&mut self, lsn: Lsn, _at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        match fact {
+            Fact::Deposited(amount) => out.put(key, format!("deposited {amount} at {}", lsn.0)),
+            Fact::Withdrawn(0) => out.delete(key),
+            Fact::Withdrawn(amount) => out.put(key, format!("withdrew {amount} at {}", lsn.0)),
+            _ => {}
+        }
+    }
+}
+
+/// The bytes of a blob: a xorshift sequence from `seed`, as the generator
+/// makes them.
+fn pattern(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// A digest of a run of records, chained as the generator chains it.
+fn digest(records: &[(Lsn, Vec<u8>)]) -> u64 {
+    let mut d = 0u64;
+    for (lsn, payload) in records {
+        let mut buf = Vec::with_capacity(16 + payload.len());
+        buf.extend_from_slice(&d.to_le_bytes());
+        buf.extend_from_slice(&lsn.0.to_le_bytes());
+        buf.extend_from_slice(payload);
+        d = hash64(&buf);
+    }
+    d
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/0.2.0")
+}
+
+fn number<T: FromStr>(word: &str, line: &str) -> T {
+    word.parse()
+        .unwrap_or_else(|_| panic!("expected.txt: {word:?} is not a number, in {line:?}"))
+}
+
+/// A command whose answer 0.2.0 remembered under an idempotency key.
+#[derive(Clone, Debug)]
+struct Once {
+    key: String,
+    idem: u128,
+    name: String,
+    body: String,
+    reply: u64,
+    position: Position,
+}
+
+/// What a directory holds that a runtime answers for.
+#[derive(Clone, Debug, Default)]
+struct Holds {
+    /// Each account's partition and balance.
+    accounts: BTreeMap<String, (PartitionId, u64)>,
+    totals: BTreeMap<PartitionId, u64>,
+    last: BTreeMap<PartitionId, Lsn>,
+    entries: BTreeMap<PartitionId, BTreeMap<String, String>>,
+    /// Each blob, and the seed of its bytes.
+    blobs: Vec<(BlobRef, u64)>,
+    once: Vec<Once>,
+}
+
+impl Holds {
+    fn empty(partitions: u32) -> Holds {
+        let mut holds = Holds::default();
+        for p in 0..partitions {
+            holds.totals.insert(p, 0);
+            holds.last.insert(p, Lsn(0));
+            holds.entries.insert(p, BTreeMap::new());
+        }
+        holds
+    }
+
+    /// The lines of what this holds, which `make.sh read` is compared with.
+    fn lines(&self) -> String {
+        let mut out = String::new();
+        for (p, last) in &self.last {
+            let _ = writeln!(out, "last {p} {}", last.0);
+            let _ = writeln!(out, "total {p} {}", self.totals[p]);
+        }
+        for (key, (p, balance)) in &self.accounts {
+            let _ = writeln!(out, "account {key} {p} {balance}");
+        }
+        for (p, entries) in &self.entries {
+            for (key, value) in entries {
+                let _ = writeln!(out, "entry {p} {key} {value}");
+            }
+        }
+        for (blob, seed) in &self.blobs {
+            let bytes = pattern(blob.len as usize, *seed);
+            let _ = writeln!(
+                out,
+                "blob {} {} digest {:016x}",
+                blob.hex(),
+                blob.len,
+                hash64(&bytes)
+            );
+        }
+        out
+    }
+}
+
+/// One partition's log, as 0.2.0 read it back.
+#[derive(Debug)]
+struct LogLine {
+    first: Lsn,
+    last: Lsn,
+    records: usize,
+    digest: u64,
+}
+
+/// What `expected.txt` says.
+#[derive(Debug, Default)]
+struct Expected {
+    partitions: u32,
+    segment_size: u64,
+    holds: Holds,
+    views: BTreeMap<PartitionId, Lsn>,
+    sinks: BTreeMap<PartitionId, Lsn>,
+    logs: BTreeMap<PartitionId, LogLine>,
+    snapshots: BTreeMap<PartitionId, Lsn>,
+    segments: BTreeMap<PartitionId, Vec<u64>>,
+    early: Vec<String>,
+}
+
+impl Expected {
+    fn load() -> Expected {
+        let path = fixtures().join("expected.txt");
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!("{}: {e}; the fixtures of 0.2.0 are missing", path.display())
+        });
+        let mut x = Expected::default();
+        for line in text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let w: Vec<&str> = line.split(' ').collect();
+            let p = |i: usize| -> PartitionId { number(w[i], line) };
+            let lsn = |i: usize| Lsn(number(w[i], line));
+            match w[0] {
+                "partitions" => x.partitions = number(w[1], line),
+                "segment-size" => x.segment_size = number(w[1], line),
+                "account" => {
+                    x.holds
+                        .accounts
+                        .insert(w[1].to_string(), (p(2), number(w[3], line)));
+                }
+                "total" => {
+                    x.holds.totals.insert(p(1), number(w[2], line));
+                }
+                "last" => {
+                    x.holds.last.insert(p(1), lsn(2));
+                }
+                "view" => {
+                    x.views.insert(p(1), lsn(2));
+                    x.holds.entries.entry(p(1)).or_default();
+                }
+                "entry" => {
+                    let mut parts = line.splitn(4, ' ').skip(1);
+                    let (Some(at), Some(key), Some(value)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        panic!("expected.txt: {line:?}");
+                    };
+                    x.holds
+                        .entries
+                        .entry(number(at, line))
+                        .or_default()
+                        .insert(key.to_string(), value.to_string());
+                }
+                "blob" => {
+                    let blob = BlobRef::from_hex(w[1], number(w[2], line))
+                        .unwrap_or_else(|| panic!("expected.txt: {line:?}"));
+                    x.holds.blobs.push((blob, number(w[3], line)));
+                }
+                "sink" => {
+                    x.sinks.insert(p(1), lsn(2));
+                }
+                "early" => x.early.push(w[1].to_string()),
+                "once" => x.holds.once.push(Once {
+                    key: w[1].to_string(),
+                    idem: u128::from_str_radix(w[2], 16)
+                        .unwrap_or_else(|_| panic!("expected.txt: {line:?}")),
+                    name: w[3].to_string(),
+                    body: w[4].to_string(),
+                    reply: number(w[5], line),
+                    position: Position {
+                        partition: p(6),
+                        lsn: lsn(7),
+                    },
+                }),
+                "log" => {
+                    x.logs.insert(
+                        p(1),
+                        LogLine {
+                            first: lsn(3),
+                            last: lsn(5),
+                            records: number(w[7], line),
+                            digest: u64::from_str_radix(w[9], 16)
+                                .unwrap_or_else(|_| panic!("expected.txt: {line:?}")),
+                        },
+                    );
+                }
+                "snapshot" => {
+                    x.snapshots.insert(p(1), lsn(2));
+                }
+                "segments" => {
+                    let numbers = w[2..].iter().map(|s| number(s, line)).collect();
+                    x.segments.insert(p(1), numbers);
+                }
+                other => {
+                    panic!("expected.txt: a line of a kind this test does not know, {other:?}")
+                }
+            }
+        }
+        assert_eq!(x.partitions, 2, "expected.txt names two partitions");
+        for p in 0..x.partitions {
+            for (what, has) in [
+                ("total", x.holds.totals.contains_key(&p)),
+                ("last", x.holds.last.contains_key(&p)),
+                ("view", x.views.contains_key(&p)),
+                ("sink", x.sinks.contains_key(&p)),
+                ("log", x.logs.contains_key(&p)),
+                ("snapshot", x.snapshots.contains_key(&p)),
+                ("segments", x.segments.contains_key(&p)),
+            ] {
+                assert!(has, "expected.txt has no line {what} for partition {p}");
+            }
+        }
+        x
+    }
+}
+
+/// A directory of the test's own, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let path =
+            std::env::temp_dir().join(format!("zr-upgrade-0-2-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Scratch(path)
+    }
+
+    /// A copy of the fixture's data directory, at `name` in this directory,
+    /// as 0.2.0 left it: with the 256 directories of the blob store, the
+    /// empty ones too, which the repository does not keep.
+    fn copy(&self, name: &str) -> PathBuf {
+        let to = self.0.join(name);
+        copy_dir(&fixtures().join("data"), &to);
+        for shard in 0..=255u8 {
+            fs::create_dir_all(to.join("blobs").join(format!("{shard:02x}"))).unwrap();
+        }
+        to
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap_or_else(|e| panic!("{}: {e}", from.display())) {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+fn std_dir(path: &Path) -> Arc<dyn Dir> {
+    StdDir::open(path, StdOptions::default()).unwrap()
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn log_dir(data: &Path, p: PartitionId) -> PathBuf {
+    data.join(format!("p{p:04}")).join("log")
+}
+
+/// The numbers of a partition's log segments, in order.
+fn segments(data: &Path, p: PartitionId) -> Vec<u64> {
+    names_in(&log_dir(data, p))
+        .iter()
+        .filter_map(|n| n.strip_suffix(".seg")?.parse().ok())
+        .collect()
+}
+
+/// The first eight bytes of a log segment: its magic and its format.
+fn segment_magic(data: &Path, p: PartitionId, seq: u64) -> [u8; 8] {
+    let bytes = fs::read(log_dir(data, p).join(format!("{seq:010}.seg"))).unwrap();
+    bytes[..8].try_into().unwrap()
+}
+
+/// Every record of a partition's log, read with this build's log alone.
+fn read_log(data: &Path, p: PartitionId, segment_size: u64) -> (Lsn, Lsn, Vec<(Lsn, Vec<u8>)>) {
+    let wal = Wal::open(std_dir(&log_dir(data, p)), WalConfig { segment_size })
+        .unwrap_or_else(|e| panic!("p{p}: this build does not open the log: {e}"));
+    let (first, last) = (wal.first(), wal.last());
+    let mut reader = wal.reader().unwrap();
+    let mut records = Vec::new();
+    let mut from = first;
+    while from <= last {
+        let next = reader
+            .read(from, 256, &mut |lsn, payload| {
+                records.push((lsn, payload.to_vec()));
+                Ok(())
+            })
+            .unwrap_or_else(|e| {
+                panic!("p{p}: this build does not read the log at {}: {e}", from.0)
+            });
+        assert!(
+            next > from,
+            "p{p}: the log stops at {} before its last, {}",
+            from.0,
+            last.0
+        );
+        from = next;
+    }
+    (first, last, records)
+}
+
+/// When a runtime takes snapshots.
+#[derive(Clone, Copy)]
+enum Snapshots {
+    /// Never, so that it opens from 0.2.0's snapshot and replays what follows.
+    Never,
+    /// When it stops.
+    OnShutdown,
+    /// Every this many records, and when it stops.
+    Every(u64),
+}
+
+/// A runtime of this build over a data directory, with the stores and the
+/// settings of the generator.
+struct Open {
+    runtime: Runtime<Ledger>,
+    handle: Handle<Ledger>,
+    sink: Shared<JsonlSink>,
+    partitions: u32,
+}
+
+fn sink_config(dir: &Path) -> JsonlConfig {
+    let mut config = JsonlConfig::new(dir.join("sink"));
+    config.name = SINK.to_string();
+    config.max_file_bytes = SINK_FILE_BYTES;
+    config
+}
+
+impl Open {
+    fn start(dir: &Path, x: &Expected, snapshots: Snapshots) -> Result<Open, RuntimeError> {
+        let storage = DirStorage::open(dir).unwrap().segment_size(x.segment_size);
+        let sink = Shared::new(JsonlSink::open(sink_config(dir)).unwrap());
+        let blobs =
+            FileBlobStore::open(std_dir(&dir.join("blobs")), BlobConfig::default()).unwrap();
+        let views = dir.join("views");
+        let shared = sink.clone();
+        let runtime = Runtime::builder(Ledger)
+            .partitions(x.partitions)
+            .configure(|c| {
+                (c.snapshot_every, c.snapshot_on_shutdown) = match snapshots {
+                    Snapshots::Never => (0, false),
+                    Snapshots::OnShutdown => (100_000, true),
+                    Snapshots::Every(n) => (n, true),
+                };
+            })
+            .storage(storage)
+            .blobs(blobs)
+            .view(move |p| {
+                let config = ViewConfig {
+                    compact_min_bytes: VIEW_COMPACT_BYTES,
+                    ..ViewConfig::default()
+                };
+                let dir = StdDir::open(views.join(format!("p{p:04}")), StdOptions::default())
+                    .map_err(zero_rs::StoreError::Io)?;
+                let store: Box<dyn ViewStore> = Box::new(FileViewStore::open(dir, config)?);
+                let projection: Box<dyn Projection<Ledger>> = Box::new(Balances);
+                Ok((projection, store))
+            })
+            .sink(move |_| Box::new(shared.clone()))
+            .start()?;
+        let handle = runtime.handle();
+        Ok(Open {
+            runtime,
+            handle,
+            sink,
+            partitions: x.partitions,
+        })
+    }
+
+    fn stop(self) {
+        drop(self.handle);
+        self.runtime.shutdown();
+    }
+
+    fn answer(&self, key: &str, query: Query) -> (u64, Position) {
+        match self.handle.query(key.as_bytes(), query).wait() {
+            Outcome::Answer {
+                answer: Answer(n),
+                position,
+            } => (n, position),
+            outcome => panic!("{key}: {query:?} answered {outcome:?}"),
+        }
+    }
+
+    fn sink_at(&self, p: PartitionId) -> Lsn {
+        self.sink
+            .with(|s| s.position(p))
+            .unwrap()
+            .unwrap_or_else(|e| panic!("the sink's position in p{p}: {e}"))
+    }
+
+    /// Waits for the view and the sink to reach the last record of each
+    /// partition.
+    fn follow(&self, holds: &Holds, when: &str) {
+        let view = self.handle.view(VIEW).expect("the runtime has the view");
+        let start = Instant::now();
+        loop {
+            let behind: Vec<String> = holds
+                .last
+                .iter()
+                .filter_map(|(&p, &last)| {
+                    let (seen, sunk) = (view.checkpoint(p).unwrap(), self.sink_at(p));
+                    (seen < last || sunk < last)
+                        .then(|| format!("p{p}: last {}, view {}, sink {}", last.0, seen.0, sunk.0))
+                })
+                .collect();
+            if behind.is_empty() {
+                return;
+            }
+            assert!(
+                start.elapsed() < WAIT,
+                "{when}: the view or the sink did not follow within {WAIT:?}: {behind:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Checks everything the runtime answers for against `holds`.
+    fn check(&self, holds: &Holds, when: &str) {
+        for (key, &(p, balance)) in &holds.accounts {
+            assert_eq!(
+                self.handle.partition_of(key.as_bytes()),
+                p,
+                "{when}: the partition of {key}"
+            );
+            let (found, at) = self.answer(key, Query::Balance);
+            assert_eq!(found, balance, "{when}: the balance of {key}");
+            assert_eq!(
+                at,
+                Position {
+                    partition: p,
+                    lsn: holds.last[&p]
+                },
+                "{when}: {key}"
+            );
+        }
+        for (&p, &total) in &holds.totals {
+            let Some((key, _)) = holds.accounts.iter().find(|(_, (q, _))| *q == p) else {
+                continue;
+            };
+            assert_eq!(
+                self.answer(key, Query::Total).0,
+                total,
+                "{when}: the total of p{p}"
+            );
+        }
+        self.follow(holds, when);
+        let view = self.handle.view(VIEW).expect("the runtime has the view");
+        for (&p, entries) in &holds.entries {
+            assert_eq!(
+                view.checkpoint(p).unwrap(),
+                holds.last[&p],
+                "{when}: the view's checkpoint in p{p}"
+            );
+            let mut found = BTreeMap::new();
+            view.scan(p, b"", |key, value| {
+                found.insert(
+                    String::from_utf8_lossy(key).into_owned(),
+                    String::from_utf8_lossy(value).into_owned(),
+                );
+                true
+            })
+            .unwrap();
+            assert_eq!(&found, entries, "{when}: the view's entries in p{p}");
+        }
+        for (&p, &last) in &holds.last {
+            assert_eq!(self.sink_at(p), last, "{when}: the sink's position in p{p}");
+        }
+        for (blob, seed) in &holds.blobs {
+            let bytes = self
+                .handle
+                .load_blob(*blob)
+                .wait()
+                .unwrap_or_else(|r| panic!("{when}: blob {}: {r}", blob.hex()));
+            assert!(
+                bytes[..] == pattern(blob.len as usize, *seed)[..],
+                "{when}: blob {} reads back other bytes",
+                blob.hex()
+            );
+        }
+        for once in &holds.once {
+            let command = Ledger
+                .decode_command(&once.name, once.body.as_bytes())
+                .unwrap();
+            let outcome = self
+                .handle
+                .command_once(once.key.as_bytes(), IdemKey(once.idem), command)
+                .wait();
+            match outcome {
+                Outcome::Accepted {
+                    position,
+                    reply: Balance(reply),
+                    duplicate: true,
+                } => assert_eq!(
+                    (position, reply),
+                    (once.position, once.reply),
+                    "{when}: the repeat of {once:?}"
+                ),
+                outcome => panic!("{when}: the repeat of {once:?} was answered {outcome:?}"),
+            }
+        }
+    }
+
+    /// Sends a command that is to be accepted, and keeps in `holds` what it
+    /// changes.
+    fn send(&self, holds: &mut Holds, key: &str, name: &str, body: &str, idem: Option<u128>) {
+        let command = Ledger.decode_command(name, body.as_bytes()).unwrap();
+        let outcome = match idem {
+            Some(idem) => self
+                .handle
+                .command_once(key.as_bytes(), IdemKey(idem), command),
+            None => self.handle.command(key.as_bytes(), command),
+        }
+        .wait();
+        let Outcome::Accepted {
+            position,
+            reply: Balance(balance),
+            duplicate: false,
+        } = outcome
+        else {
+            panic!("{key} {name} {body}: answered {outcome:?}");
+        };
+        let p = position.partition;
+        assert!(p < self.partitions);
+        assert!(
+            position.lsn > holds.last[&p],
+            "{key} {name} {body}: at {} after {}",
+            position.lsn.0,
+            holds.last[&p].0
+        );
+        holds.last.insert(p, position.lsn);
+        let before = holds.accounts.get(key).map_or(0, |(_, b)| *b);
+        holds.accounts.insert(key.to_string(), (p, balance));
+        let total = holds.totals.entry(p).or_insert(0);
+        *total = *total - before + balance;
+        let entries = holds.entries.entry(p).or_default();
+        let lsn = position.lsn.0;
+        match (name, body) {
+            ("deposit", n) => {
+                entries.insert(key.to_string(), format!("deposited {n} at {lsn}"));
+            }
+            ("withdraw", "0") => {
+                entries.remove(key);
+            }
+            ("withdraw", n) => {
+                entries.insert(key.to_string(), format!("withdrew {n} at {lsn}"));
+            }
+            _ => {}
+        }
+        if let Some(idem) = idem {
+            holds.once.push(Once {
+                key: key.to_string(),
+                idem,
+                name: name.to_string(),
+                body: body.to_string(),
+                reply: balance,
+                position,
+            });
+        }
+    }
+
+    fn store_blob(&self, holds: &mut Holds, len: usize, seed: u64) {
+        let blob = self
+            .handle
+            .store_blob(pattern(len, seed))
+            .wait()
+            .unwrap_or_else(|r| panic!("a blob of {len} bytes: {r}"));
+        holds.blobs.push((blob, seed));
+    }
+}
+
+#[test]
+fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again() {
+    let x = Expected::load();
+    let scratch = Scratch::new("open");
+
+    // What 0.2.0 left: logs of format 1 in several segments, released from
+    // their start, and in each partition a snapshot within what its log
+    // holds, so that a balance comes from the snapshot and the records after.
+    let data = scratch.copy("data");
+    for p in 0..x.partitions {
+        let (log, segs) = (&x.logs[&p], &x.segments[&p]);
+        assert_eq!(&segments(&data, p), segs, "the segments of p{p}");
+        assert!(
+            segs.len() >= 3 && segs[0] > 1 && log.first > Lsn(1),
+            "p{p}: {log:?} in {segs:?}"
+        );
+        assert!(
+            x.snapshots[&p] >= log.first && x.snapshots[&p] < log.last,
+            "p{p}: {log:?}"
+        );
+        assert_eq!(log.last, x.holds.last[&p], "p{p}");
+        assert_eq!(
+            x.views[&p], log.last,
+            "p{p}: the view of 0.2.0 had followed"
+        );
+        assert_eq!(
+            x.sinks[&p], log.last,
+            "p{p}: the sink of 0.2.0 had followed"
+        );
+        for seq in segs {
+            assert_eq!(
+                &segment_magic(&data, p, *seq),
+                FORMAT_1,
+                "p{p}: segment {seq}"
+            );
+        }
+    }
+    for key in &x.early {
+        assert!(x.holds.accounts.contains_key(key), "{key}");
+    }
+
+    // This build's log reads every record 0.2.0 wrote, byte for byte.
+    let raw = scratch.copy("raw");
+    for p in 0..x.partitions {
+        let (first, last, records) = read_log(&raw, p, x.segment_size);
+        let log = &x.logs[&p];
+        assert_eq!(
+            (first, last, records.len()),
+            (log.first, log.last, log.records),
+            "p{p}"
+        );
+        assert_eq!(digest(&records), log.digest, "p{p}: the records read back");
+    }
+
+    // A runtime of this build answers what 0.2.0 answered.
+    let mut holds = x.holds.clone();
+    let open = Open::start(&data, &x, Snapshots::Never)
+        .unwrap_or_else(|e| panic!("this build does not open the directory of 0.2.0: {e}"));
+    open.check(&holds, "opened");
+
+    // New commands. The last of each partition changes the view, so that
+    // the view's checkpoint reaches it.
+    let old: Vec<String> = holds.accounts.keys().cloned().collect();
+    open.send(&mut holds, "acct-00", "pad", "150", None);
+    open.send(&mut holds, "acct-01", "deposit", "3", Some(3 << 120));
+    open.send(&mut holds, "late-0", "deposit", "11", None);
+    open.send(&mut holds, "late-0", "withdraw", "0", None);
+    open.store_blob(&mut holds, 5000, 5);
+    for key in &old {
+        open.send(&mut holds, key, "deposit", "7", None);
+    }
+    open.check(&holds, "after new commands");
+    open.stop();
+
+    // The log: the records 0.2.0 wrote are read as they were, followed by
+    // the new ones, which are in segments of this build's format.
+    let mixed = scratch.0.join("mixed");
+    copy_dir(&data, &mixed);
+    for p in 0..x.partitions {
+        let (first, last, records) = read_log(&mixed, p, x.segment_size);
+        let log = &x.logs[&p];
+        assert_eq!((first, last), (log.first, holds.last[&p]), "p{p}");
+        assert_eq!(
+            digest(&records[..log.records]),
+            log.digest,
+            "p{p}: the records of 0.2.0"
+        );
+        let now = segments(&data, p);
+        let old = &x.segments[&p];
+        for seq in &old[..old.len() - 1] {
+            assert_eq!(
+                &segment_magic(&data, p, *seq),
+                FORMAT_1,
+                "p{p}: segment {seq}"
+            );
+        }
+        assert!(
+            now.iter()
+                .any(|seq| segment_magic(&data, p, *seq) == *FORMAT_3),
+            "p{p}: no segment of format 3 in {now:?}"
+        );
+    }
+
+    // Opened again, it answers for the old and the new.
+    let open = Open::start(&data, &x, Snapshots::OnShutdown)
+        .unwrap_or_else(|e| panic!("this build does not open the directory again: {e}"));
+    open.check(&holds, "opened again");
+    open.stop();
+
+    keep(&data, &holds, &x);
+}
+
+/// Leaves, for the release before to read, the directory this build has
+/// upgraded and one it writes from nothing, if `ZR_UPGRADE_KEEP` names a
+/// directory.
+fn keep(upgraded: &Path, holds: &Holds, x: &Expected) {
+    let Some(to) = std::env::var_os("ZR_UPGRADE_KEEP") else {
+        return;
+    };
+    let to = PathBuf::from(to);
+    fs::create_dir_all(&to).unwrap();
+    let _ = fs::remove_dir_all(to.join("upgraded"));
+    copy_dir(upgraded, &to.join("upgraded"));
+    fs::write(to.join("upgraded.txt"), holds.lines()).unwrap();
+
+    // A directory of the same layout, written by this build alone: several
+    // segments, snapshots, a view compacted at least once, blobs and a sink
+    // of several files.
+    let fresh = to.join("fresh");
+    let _ = fs::remove_dir_all(&fresh);
+    let open = Open::start(&fresh, x, Snapshots::Every(40)).unwrap();
+    let mut holds = Holds::empty(x.partitions);
+    for i in 0..300u64 {
+        let key = format!("acct-{:02}", i % 12);
+        let amount = (i % 97 + 1).to_string();
+        match i % 10 {
+            3 => open.send(
+                &mut holds,
+                &key,
+                "deposit",
+                &amount,
+                Some((4 << 120) + u128::from(i)),
+            ),
+            8 => open.send(
+                &mut holds,
+                &key,
+                "pad",
+                &(1 + i * 37 % 200).to_string(),
+                None,
+            ),
+            _ => open.send(&mut holds, &key, "deposit", &amount, None),
+        }
+    }
+    open.send(&mut holds, "gone-0", "deposit", "5", None);
+    open.send(&mut holds, "gone-0", "withdraw", "0", None);
+    for (len, seed) in [(1, 1), (4096, 2), (70_000, 3)] {
+        open.store_blob(&mut holds, len, seed);
+    }
+    for a in 0..12 {
+        open.send(&mut holds, &format!("acct-{a:02}"), "deposit", "1", None);
+    }
+    open.check(&holds, "a directory of this build");
+    open.stop();
+    fs::write(to.join("fresh.txt"), holds.lines()).unwrap();
+}
+
+/// Copies the fixture to a directory of its own, `name`, changes it with
+/// `change`, and opens it with this build: returns what the open refused
+/// with.
+fn refused(name: &str, change: impl FnOnce(&Path)) -> String {
+    let x = Expected::load();
+    let scratch = Scratch::new(name);
+    let data = scratch.copy("data");
+    change(&data);
+    match Open::start(&data, &x, Snapshots::Never) {
+        Ok(open) => {
+            open.stop();
+            panic!("this build opened a directory that holds a later version of a format");
+        }
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The newest file in `dir` whose name ends with `suffix`.
+fn newest(dir: &Path, suffix: &str) -> PathBuf {
+    let name = names_in(dir)
+        .into_iter()
+        .rfind(|n| n.ends_with(suffix))
+        .unwrap_or_else(|| panic!("{}: no file {suffix}", dir.display()));
+    dir.join(name)
+}
+
+/// Changes the file at `path` with `change`.
+fn patch(path: &Path, change: impl FnOnce(&mut Vec<u8>)) {
+    let mut bytes = fs::read(path).unwrap();
+    change(&mut bytes);
+    fs::write(path, bytes).unwrap();
+}
+
+fn set_u32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Writes at `upto` the CRC-32C of the bytes before it, as each header has
+/// one.
+fn seal(bytes: &mut [u8], upto: usize) {
+    let crc = crc32c(&bytes[..upto]);
+    set_u32(bytes, upto, crc);
+}
+
+// The log's segments of a later format are refused, with the format named,
+// by `crates/wal/tests/unknown_format.rs`, and a record of a later version by
+// `crates/core/tests/record_scope.rs`. A close record of another version is
+// not taken for one, and the log is then read as after a crash.
+
+#[test]
+fn a_view_journal_of_a_later_version_is_refused_and_named() {
+    let said = refused("refused-journal", |data| {
+        let journal = newest(&data.join("views/p0000"), ".journal");
+        patch(&journal, |b| {
+            set_u32(b, 4, 2);
+            seal(b, 16);
+        });
+    });
+    assert!(
+        said.contains("format version 2; this code reads version 1"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_view_base_of_a_later_version_is_refused_and_named() {
+    let said = refused("refused-base", |data| {
+        let base = newest(&data.join("views/p0001"), ".base");
+        patch(&base, |b| {
+            set_u32(b, 4, 3);
+            seal(b, 44);
+        });
+    });
+    assert!(
+        said.contains("format version 3; this code reads versions 1 and 2"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_snapshot_file_of_a_later_version_is_refused_and_named() {
+    let said = refused("refused-snapshot", |data| {
+        let snap = newest(&data.join("p0000/snap"), ".snap");
+        patch(&snap, |b| {
+            set_u32(b, 4, 2);
+            seal(b, 28);
+        });
+    });
+    assert!(
+        said.contains("has format version 2; this code reads version 1"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_partition_snapshot_of_a_later_version_is_refused() {
+    let said = refused("refused-payload", |data| {
+        let snap = newest(&data.join("p0001/snap"), ".snap");
+        patch(&snap, |b| {
+            // The payload after the file's header of 32 bytes: its magic
+            // ends with its version, and its own CRC-32C ends it.
+            assert_eq!(
+                &b[32..40],
+                b"ZRSNAP\0\x02",
+                "a partition's snapshot of version 2"
+            );
+            b[39] = 4;
+            let end = b.len() - 4;
+            let crc = crc32c(&b[32..end]);
+            set_u32(b, end, crc);
+            let crc = crc32c(&b[32..]);
+            set_u32(b, 24, crc);
+            seal(b, 28);
+        });
+    });
+    // It does not name the version.
+    assert!(said.contains("not a snapshot of this version"), "{said}");
+}
+
+#[test]
+fn a_blob_file_of_a_later_version_is_refused_and_named() {
+    let x = Expected::load();
+    let scratch = Scratch::new("refused-blob");
+    let data = scratch.copy("data");
+    let (blob, _) = *x
+        .holds
+        .blobs
+        .iter()
+        .find(|(blob, _)| blob.len == 4096)
+        .expect("a blob of 4096 bytes");
+    let hex = blob.hex();
+    let file = data
+        .join("blobs")
+        .join(&hex[..2])
+        .join(format!("{hex}-{}.blob", blob.len));
+    patch(&file, |b| {
+        set_u32(b, 4, 2);
+        seal(b, 48);
+    });
+    let store = FileBlobStore::open(std_dir(&data.join("blobs")), BlobConfig::default()).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let said = match store.read(&blob, 0, &mut buf) {
+        Ok(n) => panic!("this build read {n} bytes of a blob file of a later version"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        said.contains("has format version 2; this code reads version 1"),
+        "{said}"
+    );
+}
