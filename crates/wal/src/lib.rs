@@ -241,6 +241,7 @@ mod format;
 #[doc(hidden)]
 pub mod fuzzing;
 mod reader;
+mod scrub;
 mod superblock;
 mod wal;
 

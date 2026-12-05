@@ -243,7 +243,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLock
 use sha2::{Digest, Sha256};
 use zr_base::crc::crc32c_append;
 use zr_base::crc32c;
-use zr_core::{BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, PartitionId, StoreError, Timestamp};
+use zr_core::{
+    BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, PartitionId, Scrub, ScrubDamage, ScrubStep,
+    StoreError, Timestamp,
+};
 use zr_io::{Dir, File};
 
 use crate::crc::Zeros;
@@ -668,6 +671,87 @@ fn chunk_crc(header_crc: u32, index: u64, data: &[u8]) -> u32 {
     crc32c_append(crc32c(&prefix), data)
 }
 
+/// What the header `found` of the file of the blob named `name` says the
+/// content is, and the header the file should have; or what is wrong with
+/// it, and the header it should have.
+///
+/// The header holds the content's own hash, which a tenant's name is
+/// derived from: with the tenant's `namer`, the name is checked against it.
+/// Without a namer, under tenant keying, only that the header is whole and
+/// is one for a blob of the name's length.
+fn check_header(
+    found: &[u8; HEADER],
+    name: &BlobRef,
+    namer: Option<&Namer>,
+) -> Result<(BlobRef, [u8; HEADER]), (String, [u8; HEADER])> {
+    let content = match namer {
+        Some(Namer::Shared) => *name,
+        Some(Namer::Keyed(_)) | None => {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&found[16..48]);
+            BlobRef {
+                hash,
+                len: name.len,
+            }
+        }
+    };
+    let expected = header(&content);
+    if *found != expected || namer.is_some_and(|namer| namer.name(&content) != *name) {
+        let what = if found[0..4] != MAGIC || le_u32(found, 48) != crc32c(&found[..48]) {
+            "is damaged".to_string()
+        } else if le_u32(found, 4) != VERSION {
+            format!(
+                "has format version {}; this code reads version {VERSION}",
+                le_u32(found, 4)
+            )
+        } else {
+            "does not match the file's name".to_string()
+        };
+        return Err((what, expected));
+    }
+    Ok((content, expected))
+}
+
+/// What a chunk read from a blob file was.
+enum Chunk {
+    Whole,
+    /// The file ends inside it.
+    Short,
+    /// It fails its checksum: the one stored after it, and the one it has.
+    Bad {
+        stored: u32,
+        found: u32,
+    },
+}
+
+/// Reads chunk `index` of the file `file` of a blob of `len` bytes, whose
+/// header has the checksum `header_crc`, into `frame`, followed by its
+/// checksum, and checks it. `frame` is resized to fit, and allocates only
+/// if it is shorter than a chunk and its checksum.
+fn read_chunk(
+    file: &dyn File,
+    len: u64,
+    header_crc: u32,
+    index: u64,
+    frame: &mut Vec<u8>,
+) -> io::Result<Chunk> {
+    let start = index * CHUNK as u64;
+    let size = (len - start).min(CHUNK as u64) as usize;
+    frame.resize(size + 4, 0);
+    let at = HEADER as u64 + index * (CHUNK as u64 + 4);
+    if !read_full(file, at, frame)? {
+        return Ok(Chunk::Short);
+    }
+    let (data, stored) = frame.split_at(size);
+    let stored = le_u32(stored, 0);
+    let found = chunk_crc(header_crc, index, data);
+    Ok(if stored == found {
+        Chunk::Whole
+    } else {
+        Chunk::Bad { stored, found }
+    })
+}
+
 /// What is kept of the content given to `write`, for the finish to
 /// complete the file with.
 enum Written {
@@ -744,22 +828,27 @@ impl OpenBlob {
             return Ok(());
         }
         self.loaded = None;
-        let start = index * CHUNK as u64;
-        let size = (self.blob.len - start).min(CHUNK as u64) as usize;
-        self.frame.resize(size + 4, 0);
-        let at = HEADER as u64 + index * (CHUNK as u64 + 4);
-        if !read_full(&*self.file, at, &mut self.frame)? {
-            return Err(StoreError::Corrupt(format!(
-                "the file of blob {} ends inside chunk {index}",
-                self.blob
-            )));
-        }
-        let (data, stored) = self.frame.split_at(size);
-        if le_u32(stored, 0) != chunk_crc(self.header_crc, index, data) {
-            return Err(StoreError::Corrupt(format!(
-                "chunk {index} of blob {} fails its checksum",
-                self.blob
-            )));
+        let chunk = read_chunk(
+            &*self.file,
+            self.blob.len,
+            self.header_crc,
+            index,
+            &mut self.frame,
+        )?;
+        match chunk {
+            Chunk::Whole => {}
+            Chunk::Short => {
+                return Err(StoreError::Corrupt(format!(
+                    "the file of blob {} ends inside chunk {index}",
+                    self.blob
+                )));
+            }
+            Chunk::Bad { .. } => {
+                return Err(StoreError::Corrupt(format!(
+                    "chunk {index} of blob {} fails its checksum",
+                    self.blob
+                )));
+            }
         }
         self.loaded = Some(index);
         Ok(())
@@ -1940,35 +2029,10 @@ impl FileBlobStore {
                 "blob file {file_name} ends inside its header"
             )));
         }
-        // The header holds the content's own hash, which a tenant's name
-        // is derived from.
-        let content = match namer {
-            Namer::Shared => *name,
-            Namer::Keyed(_) => {
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(&found[16..48]);
-                BlobRef {
-                    hash,
-                    len: name.len,
-                }
-            }
-        };
-        let expected = header(&content);
-        if found != expected || namer.name(&content) != *name {
-            let what = if found[0..4] != MAGIC || le_u32(&found, 48) != crc32c(&found[..48]) {
-                "is damaged".to_string()
-            } else if le_u32(&found, 4) != VERSION {
-                format!(
-                    "has format version {}; this code reads version {VERSION}",
-                    le_u32(&found, 4)
-                )
-            } else {
-                "does not match the file's name".to_string()
-            };
-            return Err(StoreError::Corrupt(format!(
-                "the header of blob file {file_name} {what}"
-            )));
-        }
+        let (content, expected) =
+            check_header(&found, name, Some(namer)).map_err(|(what, _)| {
+                StoreError::Corrupt(format!("the header of blob file {file_name} {what}"))
+            })?;
         Ok(OpenBlob {
             blob: *name,
             file,
@@ -2229,6 +2293,13 @@ impl BlobStore for FileBlobStore {
     /// Another handle, from [`FileBlobStore::handle`].
     fn share(&self) -> Option<Box<dyn BlobStore>> {
         Some(Box::new(self.handle()?))
+    }
+
+    /// A scrub of every blob file in the store's subdirectories, which
+    /// reads through handles of its own and takes none of the store's
+    /// locks. Staged blobs are not read.
+    fn scrubber(&self) -> Option<Box<dyn Scrub>> {
+        Some(Box::new(BlobScrub::new(self.shared.clone())))
     }
 
     /// Starts a new blob, to be named in `tenant`'s space under tenant
@@ -2573,6 +2644,373 @@ impl BlobStore for FileBlobStore {
     fn swept(&self) -> Result<Timestamp, StoreError> {
         Ok(Timestamp(*self.shared.swept()))
     }
+}
+
+/// The blob of a file name [`blob_name`] gives, found in subdirectory
+/// `shard`: `None` for any other name, and for a blob that does not belong
+/// in that subdirectory.
+fn parse_blob_name(name: &str, shard: usize) -> Option<BlobRef> {
+    let (hex, len) = name.strip_suffix(".blob")?.split_at_checked(64)?;
+    let len = len.strip_prefix('-')?;
+    if !len.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let blob = BlobRef::from_hex(hex, len.parse().ok()?)?;
+    (blob.len <= MAX_BLOB_BYTES && usize::from(blob.hash[0]) == shard && blob_name(&blob) == name)
+        .then_some(blob)
+}
+
+/// How many damaged blob files a scrub remembers, so as not to report them
+/// again. One more forgets the earliest found.
+const REMEMBERED: usize = 64;
+
+/// The scrub of a [`FileBlobStore`]: each blob file in the subdirectories,
+/// in the order of their names, read from end to end a step at a time and
+/// checked as a read checks it: its length, its header against its name,
+/// each chunk against its checksum, and the content against its SHA-256.
+///
+/// It takes none of the store's locks and opens the files itself. A file
+/// removed or replaced while it reads is passed over, not reported: a
+/// damaged chunk is read again from the file under the name before it is.
+struct BlobScrub {
+    shared: Arc<Shared>,
+    /// The namer the names are checked with: none under tenant keying,
+    /// where a scrub knows no tenant.
+    namer: Option<Namer>,
+    /// The subdirectory being walked.
+    shard: usize,
+    /// Its blob files, in the order of their names.
+    names: Vec<String>,
+    /// The next of `names` to read.
+    next: usize,
+    /// Whether `names` holds what is left of `shard`.
+    listed: bool,
+    /// The blob being read.
+    at: Option<Scrubbing>,
+    /// A chunk and its checksum: made with the scrubber.
+    frame: Vec<u8>,
+    /// Blob files found damaged, by subdirectory and name, with the count of
+    /// replaced files when each was: not reported again, and not read again
+    /// until a file is replaced.
+    damaged: Vec<(usize, String, u64)>,
+}
+
+/// A blob file being read.
+struct Scrubbing {
+    name: String,
+    blob: BlobRef,
+    file: Box<dyn File>,
+    header_crc: u32,
+    /// The SHA-256 of the content, from the header.
+    hash: [u8; 32],
+    /// The next chunk.
+    index: u64,
+    hasher: Sha256,
+    /// How many files had been replaced when it was opened.
+    replaced: u64,
+}
+
+/// What a step found when it looked for the next blob file.
+enum NextBlob {
+    Opened(Scrubbing),
+    /// A pass has ended.
+    End,
+    /// The file is gone, or was found damaged before.
+    Passed,
+    /// Removed before it could be opened.
+    Gone,
+    Damaged(ScrubDamage),
+}
+
+impl BlobScrub {
+    fn new(shared: Arc<Shared>) -> BlobScrub {
+        let namer = match shared.config.scope {
+            BlobScope::Shared => Some(Namer::Shared),
+            BlobScope::TenantKeyed { .. } => None,
+        };
+        BlobScrub {
+            shared,
+            namer,
+            shard: 0,
+            names: Vec::new(),
+            next: 0,
+            listed: false,
+            at: None,
+            frame: Vec::with_capacity(CHUNK + 4),
+            damaged: Vec::with_capacity(REMEMBERED),
+        }
+    }
+
+    fn unit(&self, name: &str) -> String {
+        format!("{:02x}/{name}", self.shard)
+    }
+
+    fn damage(
+        &mut self,
+        name: &str,
+        offset: u64,
+        why: String,
+        expected: String,
+        found: String,
+    ) -> Option<ScrubDamage> {
+        let replaced = self.shared.replaced.load(Ordering::SeqCst);
+        let shard = self.shard;
+        if let Some(known) = self
+            .damaged
+            .iter_mut()
+            .find(|(at, known, _)| *at == shard && known == name)
+        {
+            known.2 = replaced;
+            return None;
+        }
+        if self.damaged.len() == REMEMBERED {
+            self.damaged.remove(0);
+        }
+        self.damaged.push((shard, name.to_string(), replaced));
+        Some(ScrubDamage {
+            unit: self.unit(name),
+            offset,
+            why,
+            expected,
+            found,
+        })
+    }
+
+    /// Opens the next blob file and checks its length and its header.
+    fn next_blob(&mut self, out: &mut ScrubStep) -> NextBlob {
+        while self.next == self.names.len() {
+            if self.listed {
+                self.shard += 1;
+                self.listed = false;
+            }
+            if self.shard == SHARDS {
+                self.shard = 0;
+                return NextBlob::End;
+            }
+            let shard = self.shard;
+            self.listed = true;
+            match self.shared.shards[shard].list() {
+                Ok(mut names) => {
+                    names.retain(|name| parse_blob_name(name, shard).is_some());
+                    names.sort_unstable();
+                    self.names = names;
+                    self.next = 0;
+                }
+                Err(e) => {
+                    return NextBlob::Damaged(ScrubDamage {
+                        unit: format!("{shard:02x}"),
+                        offset: 0,
+                        why: format!("the directory could not be listed: {e}"),
+                        expected: String::new(),
+                        found: String::new(),
+                    });
+                }
+            }
+        }
+        let name = std::mem::take(&mut self.names[self.next]);
+        self.next += 1;
+        let Some(blob) = parse_blob_name(&name, self.shard) else {
+            return NextBlob::Passed;
+        };
+        let replaced = self.shared.replaced.load(Ordering::SeqCst);
+        let shard = self.shard;
+        if self
+            .damaged
+            .iter()
+            .any(|(at, known, when)| *at == shard && *known == name && *when == replaced)
+        {
+            return NextBlob::Passed;
+        }
+        let file = match self.shared.shards[shard].open(&name) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return NextBlob::Gone,
+            Err(e) => return self.unreadable(&name, 0, &e),
+        };
+        let len = match file.len() {
+            Ok(len) => len,
+            Err(e) => return self.unreadable(&name, 0, &e),
+        };
+        let expected_len = file_len(blob.len);
+        if len != expected_len {
+            let how = if len < expected_len {
+                "shorter"
+            } else {
+                "longer"
+            };
+            let why = format!(
+                "the file is {len} bytes, {how} than the {expected_len} bytes its name stands for"
+            );
+            return self.damaged(&name, 0, why, String::new(), String::new());
+        }
+        let mut found = [0u8; HEADER];
+        match read_full(&*file, 0, &mut found) {
+            Ok(true) => {}
+            Ok(false) => {
+                let why = "the file ends inside its header".to_string();
+                return self.damaged(&name, 0, why, String::new(), String::new());
+            }
+            Err(e) => return self.unreadable(&name, 0, &e),
+        }
+        let (content, expected) = match check_header(&found, &blob, self.namer.as_ref()) {
+            Ok(checked) => checked,
+            Err((what, expected)) => {
+                let why = format!("the header {what}");
+                return self.damaged(&name, 0, why, hex(&expected), hex(&found));
+            }
+        };
+        out.checked += HEADER as u64;
+        NextBlob::Opened(Scrubbing {
+            name,
+            blob,
+            file,
+            header_crc: le_u32(&expected, 48),
+            hash: content.hash,
+            index: 0,
+            hasher: Sha256::new(),
+            replaced,
+        })
+    }
+
+    fn damaged(
+        &mut self,
+        name: &str,
+        offset: u64,
+        why: String,
+        expected: String,
+        found: String,
+    ) -> NextBlob {
+        match self.damage(name, offset, why, expected, found) {
+            Some(damage) => NextBlob::Damaged(damage),
+            None => NextBlob::Passed,
+        }
+    }
+
+    fn unreadable(&mut self, name: &str, offset: u64, e: &io::Error) -> NextBlob {
+        let why = format!("the file could not be read: {e}");
+        self.damaged(name, offset, why, String::new(), String::new())
+    }
+
+    /// Whether chunk `index` of the file under `name` now is whole, or the
+    /// file is gone: whether what was read was a file replaced or removed
+    /// since.
+    fn changed(&mut self, name: &str, blob: &BlobRef, header_crc: u32, index: u64) -> bool {
+        let file = match self.shared.shards[self.shard].open(name) {
+            Ok(file) => file,
+            Err(e) => return e.kind() == io::ErrorKind::NotFound,
+        };
+        matches!(
+            read_chunk(&*file, blob.len, header_crc, index, &mut self.frame),
+            Ok(Chunk::Whole)
+        )
+    }
+
+    /// Reads and checks the next chunk of the blob being read, or its hash
+    /// once every chunk is read.
+    fn next_chunk(&mut self, out: &mut ScrubStep) -> Option<ScrubDamage> {
+        let at = self.at.as_mut()?;
+        let index = at.index;
+        if index == chunk_count(at.blob.len) {
+            let found: [u8; 32] = at.hasher.finalize_reset().into();
+            let at = self.at.take()?;
+            if found == at.hash {
+                let shard = self.shard;
+                self.damaged
+                    .retain(|(known_at, known, _)| *known_at != shard || *known != at.name);
+                return None;
+            }
+            // Read through one file from end to end: unless it was replaced
+            // or removed since, the file under the name is damaged.
+            let gone = !matches!(self.shared.shards[self.shard].exists(&at.name), Ok(true));
+            if gone || self.shared.replaced.load(Ordering::SeqCst) != at.replaced {
+                out.skipped += 1;
+                return None;
+            }
+            return self.damage(
+                &at.name,
+                HEADER as u64,
+                "the content does not hash to its name".to_string(),
+                hex(&at.hash),
+                hex(&found),
+            );
+        }
+        let read = read_chunk(
+            &*at.file,
+            at.blob.len,
+            at.header_crc,
+            index,
+            &mut self.frame,
+        );
+        let offset = HEADER as u64 + index * (CHUNK as u64 + 4);
+        let (why, expected, found) = match read {
+            Ok(Chunk::Whole) => {
+                let size = self.frame.len() - 4;
+                at.hasher.update(&self.frame[..size]);
+                at.index += 1;
+                out.checked += self.frame.len() as u64;
+                return None;
+            }
+            Ok(Chunk::Short) => (
+                format!("the file ends inside chunk {index}"),
+                String::new(),
+                String::new(),
+            ),
+            Ok(Chunk::Bad { stored, found }) => (
+                format!("chunk {index} fails its checksum"),
+                format!("{stored:08x}"),
+                format!("{found:08x}"),
+            ),
+            Err(e) => (
+                format!("the file could not be read: {e}"),
+                String::new(),
+                String::new(),
+            ),
+        };
+        let at = self.at.take()?;
+        if self.changed(&at.name, &at.blob, at.header_crc, index) {
+            out.skipped += 1;
+            return None;
+        }
+        self.damage(&at.name, offset, why, expected, found)
+    }
+}
+
+impl Scrub for BlobScrub {
+    fn step(&mut self, max_bytes: u64) -> ScrubStep {
+        let mut out = ScrubStep::default();
+        loop {
+            if self.at.is_none() {
+                match self.next_blob(&mut out) {
+                    NextBlob::Opened(blob) => self.at = Some(blob),
+                    NextBlob::End => {
+                        out.passed = true;
+                        return out;
+                    }
+                    NextBlob::Passed => {}
+                    NextBlob::Gone => out.skipped += 1,
+                    NextBlob::Damaged(damage) => {
+                        out.damage = Some(damage);
+                        return out;
+                    }
+                }
+            } else if let Some(damage) = self.next_chunk(&mut out) {
+                out.damage = Some(damage);
+                return out;
+            }
+            if out.checked >= max_bytes {
+                return out;
+            }
+        }
+    }
+}
+
+/// `bytes` in hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(2 * bytes.len());
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 #[cfg(test)]

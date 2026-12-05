@@ -7,7 +7,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use zr_base::crc32c;
 use zr_core::{Log, LogError, Lsn, Records, Scrub, ScrubDamage, ScrubStep};
@@ -415,4 +415,50 @@ fn a_step_reads_and_checks_at_most_its_bytes_and_one_batch_more() {
         steps >= checked / (STEP + biggest + 2 * SEG_HEADER),
         "{steps} steps for {checked} bytes"
     );
+}
+
+#[test]
+fn a_scrub_on_another_thread_while_the_log_is_written_sealed_and_released_finds_no_damage() {
+    let (disk, clock) = sim(12);
+    let mut wal = open_in(disk.dir("wal"), 4096).unwrap();
+    fill(&mut wal, &clock, 3, 3, 200);
+    let mut scrub = wal.scrubber().expect("a log in segments has a scrubber");
+    let stop = Arc::new(AtomicBool::new(false));
+    let scrubbing = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut total = ScrubStep::default();
+            let mut passes = 0u64;
+            let mut damage = Vec::new();
+            // Small steps, so that the scrub and the writer cross often; and
+            // at least one pass that ends after the writing does.
+            let mut last = false;
+            loop {
+                let step = scrub.step(512);
+                total.checked += step.checked;
+                total.skipped += step.skipped;
+                passes += u64::from(step.passed);
+                damage.extend(step.damage);
+                if step.passed && last {
+                    return (passes, total, damage);
+                }
+                last |= stop.load(Ordering::Acquire);
+            }
+        })
+    };
+    // Batches written, segments sealed and the oldest released, over and
+    // over, while the scrub reads.
+    for round in 0..600u64 {
+        let payloads: Vec<Vec<u8>> = (0..3u8).map(|i| vec![(round as u8) ^ i; 300]).collect();
+        append(&mut wal, &clock, &payloads);
+        if round % 25 == 24 {
+            let keep = Lsn(wal.last().0.saturating_sub(20));
+            wal.release_before(keep).unwrap();
+        }
+    }
+    stop.store(true, Ordering::Release);
+    let (passes, total, damage) = scrubbing.join().unwrap();
+    assert_eq!(damage, [], "{passes} passes, {total:?}");
+    assert!(passes >= 2, "{passes} passes, {total:?}");
+    assert!(total.checked > 0, "{total:?}");
 }

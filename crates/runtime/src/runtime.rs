@@ -361,6 +361,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             }
         }
 
+        // The scrub's rate is shared evenly by the partitions' logs and the
+        // blob store.
+        let scrub_shares = u64::from(cfg.partitions) + u64::from(blobs.is_some());
         let mut engines = Vec::new();
         let mut followers = Vec::new();
         let mut senders = Vec::new();
@@ -385,6 +388,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             // Views and sinks have to start from where the log still
             // reaches back to.
             let first = log.first();
+            // Made before the engine takes the log; run on the follower
+            // thread.
+            let scrub = log.scrubber();
             let mut snapshots = storage.snapshots(partition)?;
             let snapshot = match &mut snapshots {
                 Some(store) => store.latest()?,
@@ -420,6 +426,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 .map(|_| reader())
                 .collect::<Result<Vec<_>, _>>()?;
             let mut part = PartFollowers::new(partition, CatchUpFollower::new(catch_up));
+            part.scrub = scrub.and_then(|scrub| {
+                crate::scrub::Paced::new(scrub, &cfg, scrub_shares, std::time::Instant::now())
+            });
             if let Some(store) = snapshots.filter(|_| cfg.snapshot_every > 0) {
                 // The copy that snapshots are taken from starts from what is
                 // on disk, never from the live partition: a copy of the live

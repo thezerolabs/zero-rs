@@ -23,7 +23,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zr_base::mpsc;
@@ -31,7 +31,7 @@ use zr_core::{App, BlobRef, BlobStore, Nanos, Refusal, RefusalCode, StoreError, 
 
 use crate::edge::EdgeEvent;
 use crate::partition::panic_text;
-use crate::scrub::ScrubCounts;
+use crate::scrub::{Paced, ScrubCounts};
 use crate::shared::Shared;
 use crate::slot::SlotTx;
 
@@ -168,6 +168,18 @@ impl BlobShared {
             .unwrap_or_else(|e| e.into_inner())
             .push((index, text));
         self.working.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Worker `index`'s scrub of the store panicked: health says so, and
+    /// the worker goes on with its jobs.
+    fn scrub_failed(&self, index: usize, text: String) {
+        self.failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((
+                index,
+                format!("the scrub panicked: {text}; the store is no longer scrubbed"),
+            ));
     }
 
     /// Wakes a sleeping worker, if there is one, for a job just queued. The
@@ -453,6 +465,24 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
     // What the store's panic said, once this worker's handle onto the store
     // is no longer used.
     let mut failed: Option<String> = None;
+    // The first worker scrubs the store, between jobs and while it has none,
+    // at the store's share of the rate.
+    let mut scrub = if index == 0 {
+        let shares = u64::from(shared.cfg.partitions) + 1;
+        blobs
+            .scrubber()
+            .and_then(|scrub| Paced::new(scrub, &shared.cfg, shares, Instant::now()))
+    } else {
+        None
+    };
+    let scrub_step = |scrub: &mut Option<Paced>| {
+        if let Some(paced) = scrub.as_mut()
+            && let Err(text) = guarded(|| paced.run(Instant::now(), &pool.scrub))
+        {
+            *scrub = None;
+            pool.scrub_failed(index, text);
+        }
+    };
     let give_up = |failed: &mut Option<String>, text: String| {
         let said = if sweeps {
             format!("{text}; staged blobs are no longer swept")
@@ -487,6 +517,9 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
             if sweeps && let Err(text) = guarded(|| sweep(&shared, blobs.as_mut(), &mut due)) {
                 give_up(&mut failed, text);
             }
+            if failed.is_none() {
+                scrub_step(&mut scrub);
+            }
         }
         if shared.workers_stop.load(Ordering::SeqCst) {
             break;
@@ -497,6 +530,11 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
         {
             give_up(&mut failed, text);
         }
+        // A store that panicked is not read again.
+        if failed.is_some() {
+            scrub = None;
+        }
+        scrub_step(&mut scrub);
         let serves = failed.is_none() || pool.working.load(Ordering::SeqCst) == 0;
         if serves {
             me.sleeping.store(true, Ordering::SeqCst);
@@ -509,6 +547,9 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
             let mut nap = Duration::from_millis(100);
             if sweeps && failed.is_none() {
                 nap = nap.min(Duration::from_nanos(due.saturating_sub(shared.clock.now())));
+            }
+            if let Some(paced) = &scrub {
+                nap = nap.min(paced.due().saturating_duration_since(Instant::now()));
             }
             std::thread::park_timeout(nap);
         }

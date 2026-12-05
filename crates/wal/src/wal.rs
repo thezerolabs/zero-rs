@@ -1623,6 +1623,12 @@ impl Log for Wal {
         dir.sync()?;
         Ok(())
     }
+
+    /// A scrub of the segments below the one being written, which reads
+    /// through handles of its own and takes none of the log's locks.
+    fn scrubber(&self) -> Option<Box<dyn zr_core::Scrub>> {
+        Some(Box::new(crate::scrub::WalScrub::new(self.shared.clone())))
+    }
 }
 
 #[cfg(test)]

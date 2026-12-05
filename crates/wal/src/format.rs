@@ -29,7 +29,7 @@ pub(crate) const SEG_HEADER: usize = 64;
 /// 2.
 pub(crate) const FRAME_HEADER: usize = 48;
 /// How much is read at a time when scanning a segment.
-const READ_AHEAD: usize = 256 * 1024;
+pub(crate) const READ_AHEAD: usize = 256 * 1024;
 /// Where in the flags of a batch header of formats 2 and 3 the length of its
 /// padding starts: the high 16 bits are the number of zero bytes that follow
 /// the body, and the low 16 bits are not defined (D401).
@@ -788,6 +788,9 @@ pub(crate) struct SegReader {
     /// follower woken for one batch at the tail reads little, and doubles
     /// up to [`READ_AHEAD`] while reading goes on.
     ahead: usize,
+    /// The checksum the header of the batch found last to fail its body
+    /// checksum stored, and the one the body had, until taken.
+    crcs: Option<(u32, u32)>,
 }
 
 /// The read-ahead of a reader that has just started or been invalidated.
@@ -804,7 +807,30 @@ impl SegReader {
             at: 0,
             body: (0, 0),
             ahead: READ_AHEAD_MIN,
+            crcs: None,
         }
+    }
+
+    /// A reader that reads into `buf`, which an earlier reader gave back,
+    /// and reads [`READ_AHEAD`] ahead from its first read: for one that reads
+    /// segments from end to end, such as the scrub's.
+    pub(crate) fn with_buffer(file: Box<dyn File>, seal: Seal, buf: Vec<u8>) -> SegReader {
+        SegReader {
+            ahead: READ_AHEAD,
+            buf,
+            ..SegReader::new(file, seal)
+        }
+    }
+
+    /// The buffer, for the next reader to read into, and the file.
+    pub(crate) fn into_parts(self) -> (Box<dyn File>, Vec<u8>) {
+        (self.file, self.buf)
+    }
+
+    /// The checksum stored for the body of the batch that a scan found to
+    /// fail its checksum, and the checksum the body has; `None` once taken.
+    pub(crate) fn take_body_crcs(&mut self) -> Option<(u32, u32)> {
+        self.crcs.take()
     }
 
     /// Forgets what has been read, so the next read goes to the file.
@@ -884,7 +910,9 @@ impl SegReader {
             });
         }
         let body = &self.buf[start..start + body_len];
-        if crc32c(body) != header.body_crc {
+        let found = crc32c(body);
+        if found != header.body_crc {
+            self.crcs = Some((header.body_crc, found));
             return Ok(Scan::Bad {
                 why: "batch body fails its checksum",
                 torn: Torn::Maybe {

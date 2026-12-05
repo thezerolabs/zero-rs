@@ -27,6 +27,7 @@ use crate::catchup::deliver;
 use crate::group::{self, StandbyStart};
 use crate::partition::panic_text;
 use crate::request::Token;
+use crate::scrub::Paced;
 use crate::shared::Shared;
 
 /// How long a follower that failed waits before it tries again.
@@ -51,6 +52,9 @@ const CATCH_UP: &str = "catch-up";
 /// What health calls the follower thread's own work for a partition, as
 /// opposed to the step of one follower.
 const THREAD: &str = "follower thread";
+
+/// What health calls the scrub of a partition's log.
+const SCRUB: &str = "scrub";
 
 /// Runs `work`, and returns what a panic in it said.
 fn guarded<R>(work: impl FnOnce() -> R) -> Result<R, String> {
@@ -126,6 +130,8 @@ pub(crate) struct PartFollowers<A: App> {
     /// application panicked in it. Its replica leaves the group, and nobody
     /// is handed a copy of it.
     left: bool,
+    /// The scrub of the partition's log, if it has one and the scrub is on.
+    pub(crate) scrub: Option<Paced>,
 }
 
 impl<A: App> PartFollowers<A> {
@@ -147,6 +153,7 @@ impl<A: App> PartFollowers<A> {
             waits: Vec::new(),
             broken: Backoff::default(),
             left: false,
+            scrub: None,
         }
     }
 
@@ -432,6 +439,7 @@ impl<A: App> PartFollowers<A> {
         // subscriber.
         let mut progress = self.catch_up(shared);
         if !stopping && self.retry_at.is_some_and(|at| now < at) {
+            self.scrub(shared, stopping);
             return progress;
         }
         if !self.left {
@@ -445,7 +453,33 @@ impl<A: App> PartFollowers<A> {
             }
         }
         progress |= self.step(shared, now);
+        // Last, so that the followers' work never waits for a step of it.
+        // It is not counted as progress: the thread sleeps until it is due.
+        self.scrub(shared, stopping);
         progress
+    }
+
+    /// A step of the scrub of the partition's log, if one is due. A scrub
+    /// that panics is given up, and health says so. The step is timed from
+    /// when it begins, not from when the round did, so that the time it is
+    /// paid for is not cut short.
+    fn scrub(&mut self, shared: &Shared<A>, stopping: bool) {
+        if stopping {
+            return;
+        }
+        let Some(scrub) = self.scrub.as_mut() else {
+            return;
+        };
+        let counts = &shared.parts[self.partition as usize].scrub;
+        if let Err(text) = guarded(|| scrub.run(Instant::now(), counts)) {
+            self.scrub = None;
+            self.set_note(shared, SCRUB, Some(format!("panicked: {text}")));
+        }
+    }
+
+    /// When the scrub's next step is due, if it has one.
+    fn scrub_due(&self) -> Option<Instant> {
+        self.scrub.as_ref().map(Paced::due)
     }
 
     /// The round panicked where no follower's own guard caught it. The
@@ -493,6 +527,8 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
         for part in &mut parts {
             if part.broken.waits(now) {
                 part.drop_catch_ups(&shared);
+                // The scrub has a guard of its own, and goes on.
+                part.scrub(&shared, stopping);
                 continue;
             }
             match guarded(|| part.round(&shared, now, stopping)) {
@@ -513,12 +549,22 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             let looking = parts
                 .iter()
                 .any(|part| part.has_followers() || !part.catch_up.is_empty());
-            if looking {
-                std::thread::park_timeout(shared.cfg.follower_idle);
-            } else {
+            // The sleep ends when a scrub's next step is due, if not before.
+            let scrub = parts
+                .iter()
+                .filter_map(PartFollowers::scrub_due)
+                .min()
+                .map(|due| due.saturating_duration_since(Instant::now()));
+            match (looking, scrub) {
+                (true, scrub) => {
+                    std::thread::park_timeout(scrub.map_or(shared.cfg.follower_idle, |due| {
+                        due.min(shared.cfg.follower_idle)
+                    }))
+                }
+                (false, Some(due)) => std::thread::park_timeout(due),
                 // Nothing reads the log until a partition hands over a part
                 // of a catch-up, and it wakes this thread when it does.
-                std::thread::park();
+                (false, None) => std::thread::park(),
             }
         }
     }
