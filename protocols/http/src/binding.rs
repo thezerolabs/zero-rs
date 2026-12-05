@@ -194,9 +194,11 @@ pub enum Lagging {
 
 /// Decides what each push of an event stream is sent as.
 pub trait EventFilter: Send {
-    /// The data of the event `body` is sent as, or `None` to send nothing
-    /// for it.
-    fn data(&self, body: &Bytes) -> Option<Bytes>;
+    /// The data of the event `body` is sent as: `body` itself, or what the
+    /// filter wrote to `out`; or `None` to send nothing for it. `out` is
+    /// empty when the filter is called, and is kept from one push to the
+    /// next, so that a filter that writes the data anew need not allocate.
+    fn data<'a>(&self, body: &'a [u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]>;
 
     /// Writes the id of an event to `out` from `at`: the position each
     /// subscription of the stream has got to, in the order of the step's
@@ -282,11 +284,24 @@ pub trait HttpBinding: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The message by which the gateway's checks judge the caller of a
+    /// request whose body is larger than the limit on it, before it is told
+    /// so, where [`HttpBinding::head`] gave none: so that a caller they
+    /// refuse learns nothing of the limit, and is answered as
+    /// [`HttpBinding::refused`] says. `None` tells every caller of the
+    /// limit. `head` has an empty body.
+    ///
+    /// The default is `None`.
+    fn too_large(&self, _head: &HttpRequest) -> Option<Message> {
+        None
+    }
+
     /// The answer to a request turned away as a whole before its first
     /// step: one whose caller the gateway's checks refused at its head, for
-    /// a message [`HttpBinding::head`] gave, or one whose body the memory
-    /// budget cannot hold. `None` gives the HTTP layer's own answer for the
-    /// refusal.
+    /// a message [`HttpBinding::head`] gave, or before it was told its body
+    /// is too large, for one [`HttpBinding::too_large`] gave; or one whose
+    /// body the memory budget cannot hold. `None` gives the HTTP layer's own
+    /// answer for the refusal.
     ///
     /// The default is `None`.
     fn refused(&self, _head: &HttpRequest, _refusal: &Refusal) -> Option<HttpResponse> {

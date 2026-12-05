@@ -849,8 +849,10 @@ fn exchange(
             }
             Step::Events { messages, .. } => {
                 assert!(
-                    outcome.asked_nothing(),
-                    "an event source subscribes before anything else"
+                    outcome.messages.is_empty()
+                        && outcome.stored.is_empty()
+                        && outcome.loaded.is_empty(),
+                    "an event source subscribes before anything else, once its caller is judged"
                 );
                 // The stream has no response of its own: the handler sends
                 // its head once the subscriptions are in place.
@@ -1058,11 +1060,12 @@ fn check(
         }
         EVENT_SOURCE_PATH if method == "GET" => {
             // What the request asks for, read here apart from the binding:
-            // `types` is `*` or names, `closeafter` is `state` or `no`,
-            // `ping` is digits, and `last-event-id` is an event's id; each
-            // may be left out.
+            // `types` is `*` or names, `closeafter` is `state` or `no`, and
+            // `ping` is digits; none may be left out (RFC 8620 section
+            // 7.3). A `last-event-id` is no reason to refuse: one that
+            // cannot be read is taken for none.
             let fits = |name: &str, fits: fn(&[u8]) -> bool| {
-                request.query_param(name).is_none_or(|value| fits(&value))
+                request.query_param(name).is_some_and(|value| fits(&value))
             };
             let types = fits("types", |value| {
                 value == b"*"
@@ -1073,31 +1076,32 @@ fn check(
             let ping = fits("ping", |value| {
                 !value.is_empty() && value.iter().all(u8::is_ascii_digit)
             });
-            let id = request.headers.get("last-event-id").is_none_or(|id| {
-                std::str::from_utf8(id.trim_ascii())
-                    .ok()
-                    .and_then(|id| id.split_once(':'))
-                    .is_some_and(|(partition, lsn)| {
-                        let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
-                        digits(partition)
-                            && digits(lsn)
-                            && partition.parse::<u32>().is_ok()
-                            && lsn.parse::<u64>().is_ok()
-                    })
-            });
-            if types && close_after && ping && id {
-                assert_eq!(response.status, 0, "an event stream, not a response");
-                let [subscribe] = outcome.messages.as_slice() else {
-                    panic!("an event source subscribes once, and asks nothing else");
-                };
-                assert_eq!(subscribe.kind, Kind::Subscribe);
-                assert_eq!(
-                    &subscribe.key[..],
-                    b"jmap.state",
-                    "the topic of the default"
+            if types && close_after && ping {
+                // The settings here name no account, so there is nothing to
+                // subscribe to: the caller is judged once, by the query for
+                // the Session, and one the checks let through is sent pings
+                // alone.
+                assert!(
+                    outcome.messages.is_empty()
+                        && outcome.stored.is_empty()
+                        && outcome.loaded.is_empty(),
+                    "an event source with no account to subscribe to asks nothing more"
                 );
+                let Some((judged, verdict)) = &outcome.judged else {
+                    panic!("the caller of an event source is judged");
+                };
+                assert_eq!(judged.kind, Kind::Query);
+                assert_eq!(judged.name_str(), SESSION_QUERY);
+                assert_eq!(judged.early, request.early);
                 if no_credential(request) {
-                    assert!(subscribe.credential.is_empty(), "a credential nobody sent");
+                    assert!(judged.credential.is_empty(), "a credential nobody sent");
+                }
+                match verdict {
+                    Ok(()) => assert_eq!(response.status, 0, "an event stream, not a response"),
+                    Err(refusal) if refusal.code == RefusalCode::Unsupported => {
+                        assert_eq!(response.status, 0, "an event stream, not a response");
+                    }
+                    Err(refusal) => check_refused(response, refusal),
                 }
             } else {
                 nothing_asked();

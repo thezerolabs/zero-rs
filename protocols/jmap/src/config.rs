@@ -128,20 +128,20 @@ pub struct JmapConfig {
     /// Either way, a check that refuses the caller as unsupported lets it
     /// see the Session that is the same for everyone.
     pub session_per_caller: bool,
-    /// The topic the event source subscribes to, with the caller's bearer
-    /// token: the routing key under which the application records a fact
-    /// for each change a client should hear of, and whose items it
-    /// publishes (`App::publish`) as StateChange objects, `@type`
-    /// `StateChange` with the new state of each type that changed in each
-    /// account. The binding sends each client only the types it asked for.
-    ///
-    /// Every caller the gateway's checks let subscribe hears of every change
-    /// published on the topic, the ids of other callers' accounts among
-    /// them. A tenant check that keeps keys apart gives each tenant a topic
-    /// of its own; to keep callers apart within a tenant, a check must
-    /// rewrite the key of a subscribe to the topic into one of the caller's
-    /// own, and the application record each caller's changes under that
-    /// key.
+    /// Where the topics of the event source begin: the topic of each
+    /// account is this, a slash and the account id
+    /// ([`account_topic`](JmapConfig::account_topic)). The event source
+    /// subscribes, with the caller's bearer token, to the topic of each
+    /// account the caller can see: those above, or, when the application is
+    /// asked for each caller's accounts, those it gives the caller. The
+    /// application records a fact for each change a client should hear of
+    /// under the topic of the account it changed, and publishes its items
+    /// (`App::publish`) as StateChange objects, `@type` `StateChange`, with
+    /// the new state of each type that changed in that account. The binding
+    /// sends each client only the types it asked for, of the accounts it
+    /// can see, so that a caller hears of the accounts it can see alone and
+    /// a change wakes only the event sources of the callers who see its
+    /// account. The gateway's checks judge each subscribe.
     ///
     /// Empty: the binding has no event source, and answers it 501, which
     /// is right for an application that publishes no changes. The Session
@@ -156,9 +156,19 @@ impl JmapConfig {
     /// account that a client should hear of, and whose items it publishes
     /// as StateChange objects of that account alone. The event source
     /// subscribes each caller to the topic of each account it can see.
-    pub fn account_topic(&self, _account: &str) -> String {
-        self.state_topic.clone()
+    pub fn account_topic(&self, account: &str) -> String {
+        topic_of(&self.state_topic, account)
     }
+}
+
+/// The topic the changes of `account` are published on, where the
+/// event source's topic is `state_topic`: the two with a slash between.
+pub(crate) fn topic_of(state_topic: &str, account: &str) -> String {
+    let mut topic = String::with_capacity(state_topic.len() + 1 + account.len());
+    topic.push_str(state_topic);
+    topic.push('/');
+    topic.push_str(account);
+    topic
 }
 
 impl Default for JmapConfig {
@@ -168,7 +178,7 @@ impl Default for JmapConfig {
     /// 500 objects in a get or a set), no collations, no methods out of the
     /// ordinary, nesting up to 64 deep, the Session served to each caller
     /// the gateway's checks let through, without asking the application, and
-    /// the event source subscribed to the topic `jmap.state`.
+    /// the topic of each account under `jmap.state`.
     fn default() -> JmapConfig {
         JmapConfig {
             capabilities: BTreeMap::new(),

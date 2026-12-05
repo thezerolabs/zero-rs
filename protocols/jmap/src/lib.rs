@@ -17,7 +17,7 @@
 //! | `POST /jmap/api` with a Request object | a Response object: one gateway message per method call, in order, once the checks have judged the caller by its bearer token as the message [`REQUEST_NAME`], at the head; a caller they refuse gets what the refusal calls for, 401 with a challenge for one unknown, before any of the body is read or its length held against a limit |
 //! | `POST /jmap/upload/{accountId}/` | the body stored as a blob; 201 with `accountId`, `blobId`, `type` and `size`; the caller is judged at the head as for the API endpoint |
 //! | `GET /jmap/download/{accountId}/{blobId}/{name}?accept={type}` | the blob, as an attachment of the type asked for |
-//! | `GET /jmap/eventsource/?types={types}&closeafter={closeafter}&ping={ping}` | an event stream: a `state` event with a StateChange object for each change the application publishes on [`JmapConfig::state_topic`] to a type the client asked for, and a `ping` event whenever the interval passes with nothing else sent; with an empty topic, 501 |
+//! | `GET /jmap/eventsource/?types={types}&closeafter={closeafter}&ping={ping}` | an event stream: a `state` event with a StateChange object for each change the application publishes on the topic of an account the caller can see ([`JmapConfig::account_topic`]) to a type the client asked for, and a `ping` event whenever the interval passes with nothing else sent; with an empty topic, 501 |
 //!
 //! | Of a method call | In the gateway message |
 //! |---|---|
@@ -69,8 +69,9 @@
 //! calls by `maxCallsInRequest`, and what all its result references together
 //! may read and copy out of earlier responses by `maxSizeRequest` once more.
 //! While a call waits on the engine, the binding tells the HTTP layer what
-//! the request's responses hold so far: each reply kept whole, since the
-//! response is a part of it. The HTTP layer charges that, with the body, to
+//! the request holds so far: each reply kept whole, since the response is a
+//! part of it, and the name and id of each call still to be answered. The
+//! HTTP layer charges that, with the body, to
 //! the connection's share of the server's memory budget. A call the budget
 //! has no room for is not made but answered `serverUnavailable`, and the
 //! response still says what every other call came to, so a client knows
@@ -126,26 +127,36 @@
 //! * The upload and download URLs of the Session object are served where
 //!   the default templates put them. A template that points elsewhere is
 //!   for the server there to answer.
-//! * The event source subscribes, with the caller's bearer token, to one
-//!   topic, [`JmapConfig::state_topic`], on which the application publishes
-//!   a StateChange object for each change. The gateway's checks judge the
-//!   subscribe; one they refuse is answered as the refusal calls for, 401
-//!   with a challenge for a caller they do not know. Each change goes out as
-//!   it was published when every type was asked for, and is otherwise
-//!   written anew with the types asked for alone, or not sent when none of
-//!   them changed. What is published that is not a StateChange object is
-//!   not sent at all. The id of each event is the change's position, and a
-//!   client that comes back with it in `last-event-id` is sent the changes
-//!   after it. A ping interval is kept between 5 and 300 seconds.
-//! * Every caller let subscribe to the topic hears of every change published
-//!   on it, including the ids of accounts that are not its own: callers are
-//!   kept apart only by a check that rewrites the topic for each tenant or
-//!   each caller, and changes published under each such key (see
-//!   [`JmapConfig::state_topic`]).
+//! * The event source subscribes, with the caller's bearer token, to the
+//!   topic of each account the caller can see
+//!   ([`JmapConfig::account_topic`]), on which the application publishes a
+//!   StateChange object for each change to the account: the accounts of
+//!   the settings, or those the application gives the caller when it is
+//!   asked for each caller's accounts. The gateway's checks judge each
+//!   subscribe, or, where there is no account to subscribe to, the query
+//!   [`SESSION_QUERY`]; a caller they refuse is answered as the refusal
+//!   calls for, 401 with a challenge for one they do not know. The
+//!   parameters `types`, `closeafter` and `ping` are required: a request
+//!   without one, or with one it cannot read, is answered 400 and asks
+//!   nothing. Each change goes out as
+//!   it was published when every type was asked for and it names only
+//!   accounts the caller can see, and is otherwise written anew with the
+//!   types asked for of those accounts alone, or not sent when none of them
+//!   changed. What is published that is not a StateChange object is not
+//!   sent at all. The id of each event names where the subscription of
+//!   each account has got to, and a client that comes back with it in
+//!   `last-event-id` is sent the changes after it; an id it cannot read
+//!   starts from now. A ping interval is kept between 5 and 300 seconds.
 //! * Because the binding reports `maxSizeRequest` as its body limit, an HTTP
 //!   layer that honours body limits answers a longer body with 413 before
 //!   the binding sees it. The `limit` problem is what a longer body gets
 //!   that is handed over all the same.
+//! * The Session resource, the event source and downloads take no body. A
+//!   request to one of them with a body is told so with 413 once the body
+//!   shows itself, by its declared length or its first bytes, but only
+//!   after the gateway's checks have judged its caller as the query
+//!   [`REQUEST_NAME`]: a caller they refuse is answered with the refusal,
+//!   and learns nothing of any limit.
 //! * An API request without a content type, or with one other than
 //!   `application/json`, is `notJSON`. An upload may have any.
 //! * A number too large for a double, a byte order mark and a member name

@@ -57,9 +57,10 @@
 //!   and discarded.
 //! * A request is handed over when all of it has arrived, with `early` set
 //!   if the connection says its bytes may still be early data. The limit for
-//!   each body comes from the handler; a larger body is answered 413. A
-//!   field section larger than the limit is answered 431. A request that
-//!   does not arrive at the minimum rate is answered 408: it is given
+//!   each body comes from the handler; a larger body is answered 413, or as
+//!   the handler, asked first, answers it instead. A field section larger
+//!   than the limit is answered 431. A request that does not arrive at the
+//!   minimum rate is answered 408: it is given
 //!   [`H3Config::request_idle_timeout`] to start with, and the content of
 //!   its field sections and DATA frames buys more of that time at the rate
 //!   set with [`H3Carrier::with_min_rate`], 1,024 bytes a second unless
@@ -199,8 +200,9 @@
 //!   nothing more to read with none of the content there yet, so that a
 //!   client that waits for it sends its body. A request that arrived whole,
 //!   one refused at its head (413 for a `content-length` past the handler's
-//!   limit) and a `CONNECT` are not. The handler interface has no call for
-//!   other interim (1xx) responses, and none are sent.
+//!   limit), one for which the handler takes no body, whose body is answered
+//!   without being asked for, and a `CONNECT` are not. The handler interface
+//!   has no call for other interim (1xx) responses, and none are sent.
 //! * No server push, no dynamic table, no prioritisation (PRIORITY_UPDATE
 //!   frames are skipped as unknown: priorities are hints a server may
 //!   ignore), and no datagrams.

@@ -154,9 +154,14 @@ impl<H: HttpHandler> H2Carrier<H> {
                 }
                 let limit = body_limit_within(self.handler.body_limit(&request), gateway.budget());
                 if let Some(length) = content_length.filter(|&length| length > limit as u64) {
-                    count_too_large(gateway.budget(), length);
                     self.open_stream(id, stream);
-                    self.reject(id, 413, "request body too large", gateway);
+                    match self.handler.too_large(u64::from(id), &request, gateway) {
+                        Some(response) => self.answer_at_once(id, response, gateway),
+                        None => {
+                            count_too_large(gateway.budget(), length);
+                            self.reject(id, 413, "request body too large", gateway);
+                        }
+                    }
                     return;
                 }
                 if end_stream {
@@ -172,8 +177,10 @@ impl<H: HttpHandler> H2Carrier<H> {
                     expected: content_length,
                     received: 0,
                 }));
-                if expect_continue {
-                    // The client waits to be told that the body is wanted.
+                if expect_continue && limit > 0 {
+                    // The client waits to be told that the body is wanted,
+                    // and it is told only where a body is taken: where none
+                    // is, any it sends is answered without being asked for.
                     stream.head = Some(PendingHead {
                         fields: vec![(Bytes::from_static(b":status"), Bytes::from_static(b"100"))],
                         interim: true,
@@ -263,8 +270,14 @@ impl<H: HttpHandler> H2Carrier<H> {
                     return;
                 }
                 if received > incoming.limit as u64 {
-                    count_too_large(gateway.budget(), received);
-                    self.reject(id, 413, "request body too large", gateway);
+                    let head = &incoming.request;
+                    match self.handler.too_large(u64::from(id), head, gateway) {
+                        Some(response) => self.answer_at_once(id, response, gateway),
+                        None => {
+                            count_too_large(gateway.budget(), received);
+                            self.reject(id, 413, "request body too large", gateway);
+                        }
+                    }
                     if end_stream {
                         self.client_ended(id);
                     }

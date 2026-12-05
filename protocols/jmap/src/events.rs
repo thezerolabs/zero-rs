@@ -2,39 +2,55 @@
 //! publishes, pushed to a client as `state` events while it holds a `GET`
 //! of the event source open.
 //!
-//! What this follows of the specification is written from memory of its
-//! text, not checked against it:
+//! What it follows of section 7.3, as the text has it:
 //!
+//! * `types`, `closeafter` and `ping` are variables the URL template must
+//!   have, so a client sends all three: a request without one, or with one
+//!   it cannot read, is answered 400 and asks for nothing;
 //! * `types` is `*` for every type, or a comma-separated list of type
-//!   names: only changes to those types are pushed;
+//!   names, and only changes to those types are pushed;
 //! * `closeafter` is `state`, to end the response after the first `state`
 //!   event, or `no`, to keep it open;
 //! * `ping` is a number of seconds: when that long passes with no event
-//!   sent, an event called `ping` is sent, whose data is an object with the
-//!   interval the server keeps in `interval`; `0` asks for no pings. A
-//!   server may keep the interval within bounds, with a minimum of no more
-//!   than 30 seconds and a maximum of no less than 300;
-//! * each `state` event holds a StateChange object: `@type` is
-//!   `StateChange` and `changed` maps each account id to an object of the
-//!   new state string of each type that changed.
+//!   sent, an event called `ping` is sent, which sets no new event id and
+//!   whose data is an object with the interval the server keeps in
+//!   `interval`; `0` asks for no pings. The interval is kept within 5 and
+//!   300 seconds: the section lets a server keep it within bounds, with a
+//!   minimum of no more than 30 and a maximum of no less than 300;
+//! * each `state` event holds a StateChange object (section 7.1): `@type`
+//!   is `StateChange`, and `changed` maps each account the user can see
+//!   that changed to an object of the new state of each of its types that
+//!   changed.
 //!
-//! Beyond that: a parameter that is not there is taken as `*`, `no` and `0`
-//! (the URL template has all three, so a client sends them); the id of
-//! each event is the position of the change, so that a client that
-//! reconnects resumes after the last change it had, by sending that id in
-//! `last-event-id`; a request with a parameter or an id it cannot read is
-//! answered 400 and asks for nothing.
+//! The section has the id of a `state` event encode the whole state the
+//! user can see, and lets a server use the `last-event-id` of a client that
+//! reconnects to send at once what it missed. Here each account has a topic
+//! of its own ([`JmapConfig::account_topic`](crate::JmapConfig::account_topic)),
+//! and the event source subscribes to the topic of each account the caller
+//! can see: those of the settings, or those the application gives when it
+//! is asked for each caller's accounts. The id of each event names where
+//! the subscription of each account has got to, as
+//! `<account>:<partition>:<lsn>` with the account percent-encoded, joined
+//! by commas. A client that reconnects with it resumes each account after
+//! its position, and is pushed what it missed at once. An id it cannot
+//! read, or the part of one for an account the caller does not see, is
+//! taken as no position, and the account starts from now, as one does that
+//! cannot resume where the client was because the log no longer holds what
+//! came after. The section has no event for a stream that falls too far
+//! behind: the stream ends, and the client reconnects with the id of the
+//! last event it had.
 
 use std::fmt;
 
 use bytes::Bytes;
-use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
-use serde_json::value::RawValue;
+use serde::de::{DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
 use zr_core::{Lsn, Nanos, Position};
 use zr_gateway::Message;
-use zr_http::{EventFilter, EventStream, HttpRequest, Ping, Step};
+use zr_http::{
+    EventFilter, EventStream, HttpRequest, Lagging, Ping, Step, percent_decode, position_text,
+};
 
-use crate::error;
+use crate::config::topic_of;
 use crate::json::{self, Str};
 
 /// The name of the event each change is sent as.
@@ -76,27 +92,69 @@ impl Types {
 
 /// What a client asked the event source for.
 #[derive(Debug, PartialEq, Eq)]
-struct Asked {
+pub(crate) struct Asked {
     types: Types,
     close_after: bool,
     /// The ping interval in seconds, within bounds; zero for no pings.
     ping: u64,
-    /// The position of the last change the client had, if it says.
-    after: Option<Position>,
+    /// The id of the last event the client had, from `last-event-id`, as
+    /// it came: read for each account once the accounts are known.
+    after: Option<Bytes>,
 }
 
-/// The step that opens the event source for `request`: a subscription to
-/// `topic` with `credential`, streamed as `state` events, or a 400 for a
-/// request it cannot read.
-pub(crate) fn open(request: &HttpRequest, topic: &Bytes, credential: Bytes) -> Step {
-    let asked = match asked(request) {
-        Ok(asked) => asked,
-        Err(detail) => return Step::Respond(error::problem(400, error::PLAIN, detail)),
+/// Reads what a request for the event source asks for, or says why it
+/// cannot.
+pub(crate) fn asked(request: &HttpRequest) -> Result<Asked, &'static str> {
+    let types = request
+        .query_param("types")
+        .ok_or("types is required: * or a comma-separated list of type names")?;
+    let types =
+        types_of(&types).ok_or("types must be * or a comma-separated list of type names")?;
+    let close_after = match request.query_param("closeafter").as_deref() {
+        Some(b"no") => false,
+        Some(b"state") => true,
+        _ => return Err("closeafter is required: state or no"),
     };
-    let mut message = Message::subscribe(0, topic.clone()).with_credential(credential);
-    message.after = asked.after;
-    let mut stream =
-        EventStream::new(STATE).with_filter(Box::new(StateFilter { types: asked.types }));
+    let ping = request
+        .query_param("ping")
+        .ok_or("ping is required: a whole number of seconds")?;
+    let ping = seconds(&ping).ok_or("ping must be a whole number of seconds")?;
+    let after = request.headers.get("last-event-id").cloned();
+    Ok(Asked {
+        types,
+        close_after,
+        ping,
+        after,
+    })
+}
+
+/// The step that opens the event source as `asked` says for a caller who
+/// can see `accounts`: a subscription to the topic of each, under
+/// `state_topic`, with `credential`, streamed as `state` events.
+pub(crate) fn open(
+    asked: Asked,
+    accounts: Vec<String>,
+    state_topic: &str,
+    credential: &Bytes,
+) -> Step {
+    let after = match &asked.after {
+        Some(id) => resumed(id, &accounts),
+        None => vec![None; accounts.len()],
+    };
+    let messages = accounts
+        .iter()
+        .zip(after)
+        .map(|(account, after)| {
+            let mut message = Message::subscribe(0, topic_of(state_topic, account))
+                .with_credential(credential.clone());
+            message.after = after;
+            message
+        })
+        .collect();
+    let filter = StateFilter::new(asked.types, accounts);
+    let mut stream = EventStream::new(STATE)
+        .with_filter(Box::new(filter))
+        .with_lagging(Lagging::Resume);
     if asked.ping > 0 {
         stream = stream.with_ping(Ping {
             every: asked.ping * SECOND,
@@ -107,42 +165,7 @@ pub(crate) fn open(request: &HttpRequest, topic: &Bytes, credential: Bytes) -> S
     if asked.close_after {
         stream = stream.once();
     }
-    Step::Events {
-        messages: vec![message],
-        stream,
-    }
-}
-
-/// Reads what a request for the event source asks for.
-fn asked(request: &HttpRequest) -> Result<Asked, &'static str> {
-    let types = match request.query_param("types") {
-        None => Types::All,
-        Some(types) => {
-            types_of(&types).ok_or("types must be * or a comma-separated list of type names")?
-        }
-    };
-    let close_after = match request.query_param("closeafter").as_deref() {
-        None | Some(b"no") => false,
-        Some(b"state") => true,
-        Some(_) => return Err("closeafter must be state or no"),
-    };
-    let ping = match request.query_param("ping") {
-        None => 0,
-        Some(ping) => seconds(&ping).ok_or("ping must be a whole number of seconds")?,
-    };
-    let after = match request.headers.get("last-event-id") {
-        None => None,
-        Some(id) => Some(
-            position(id.trim_ascii())
-                .ok_or("last-event-id must be the id of an event: <partition>:<lsn>")?,
-        ),
-    };
-    Ok(Asked {
-        types,
-        close_after,
-        ping,
-        after,
-    })
+    Step::Events { messages, stream }
 }
 
 /// The types in the `types` parameter, if it is `*` or a list of names.
@@ -175,7 +198,28 @@ fn seconds(text: &[u8]) -> Option<u64> {
     })
 }
 
-/// A position written as the id of an event: `<partition>:<lsn>`.
+/// The position after which each of `accounts` resumes, from the id of an
+/// event: each part `<account>:<partition>:<lsn>` that names one of them
+/// and a position it can read. Any other part is passed over, and an
+/// account no part names starts from now.
+fn resumed(id: &[u8], accounts: &[String]) -> Vec<Option<Position>> {
+    let mut after = vec![None; accounts.len()];
+    for part in id.trim_ascii().split(|&b| b == b',') {
+        let Some(colon) = part.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let Some(at) = position(&part[colon + 1..]) else {
+            continue;
+        };
+        let account = percent_decode(&part[..colon], false);
+        if let Some(index) = accounts.iter().position(|a| a.as_bytes() == &account[..]) {
+            after[index] = Some(at);
+        }
+    }
+    after
+}
+
+/// A position as an event id writes it: `<partition>:<lsn>`.
 fn position(text: &[u8]) -> Option<Position> {
     let text = std::str::from_utf8(text).ok()?;
     let (partition, lsn) = text.split_once(':')?;
@@ -189,150 +233,251 @@ fn position(text: &[u8]) -> Option<Position> {
     })
 }
 
+/// Writes `account` as an event id names it: each byte other than an ASCII
+/// letter, a digit, `-` and `_` as `%` and two upper-case hex digits, so
+/// that the id holds no `:` or `,` of the account's own, and no line end.
+fn encoded(account: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(account.len());
+    for &b in account.as_bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 15)]));
+        }
+    }
+    out
+}
+
 /// Makes each push the StateChange object a client asked for: only the
-/// types it wants, or nothing if the push is not a StateChange object or
-/// changed none of them.
+/// types it wants of the accounts it can see, or nothing if the push is
+/// not a StateChange object or changed none of them; and names each event
+/// by where the subscription of each account has got to.
 struct StateFilter {
     types: Types,
+    /// The accounts the caller can see, in order, for the changes kept.
+    accounts: Vec<String>,
+    /// Each account as the id of an event names it, in the order of the
+    /// stream's subscriptions.
+    names: Vec<String>,
+}
+
+impl StateFilter {
+    /// A filter for `types` of `accounts`, which are in the order of the
+    /// stream's subscriptions.
+    fn new(types: Types, accounts: Vec<String>) -> StateFilter {
+        let names = accounts.iter().map(|account| encoded(account)).collect();
+        let mut accounts = accounts;
+        accounts.sort_unstable();
+        StateFilter {
+            types,
+            accounts,
+            names,
+        }
+    }
+
+    fn sees(&self, account: &str) -> bool {
+        self.accounts
+            .binary_search_by(|seen| seen.as_str().cmp(account))
+            .is_ok()
+    }
 }
 
 impl EventFilter for StateFilter {
-    fn data(&self, body: &Bytes) -> Option<Bytes> {
+    fn data<'a>(&self, body: &'a [u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
         let text = std::str::from_utf8(body).ok()?;
-        let changed = changed(text)?;
-        let mut out = Vec::with_capacity(text.len());
-        out.extend_from_slice(BEGIN);
-        let (kept, left_out) = keep(changed, &self.types, &mut out)?;
+        // A carriage return, which JSON allows between values, would be
+        // taken for a line end in an event: such a body is written anew.
+        let returns = body.contains(&b'\r');
+        // Where every type is wanted, a push is first read without being
+        // written: most go out as they came. Only one with an account the
+        // caller cannot see is read a second time, to be written.
+        let write = self.types != Types::All || returns;
+        let (kept, left_out) = read(text, self, write.then_some(&mut *out))?;
         if kept == 0 {
             return None;
         }
-        // A carriage return, which JSON allows between values, would be
-        // taken for a line end in an event: such a body is written anew.
-        if !left_out && !body.contains(&b'\r') {
-            return Some(body.clone());
+        if !left_out && !returns {
+            return Some(body);
+        }
+        if !write {
+            read(text, self, Some(&mut *out))?;
         }
         out.extend_from_slice(b"}}");
-        Some(out.into())
+        let out: &'a [u8] = out;
+        Some(out)
+    }
+
+    fn id(&self, at: &[Option<Position>], out: &mut Vec<u8>) {
+        let mut first = true;
+        for (name, position) in self.names.iter().zip(at) {
+            let Some(position) = position else {
+                continue;
+            };
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            out.extend_from_slice(name.as_bytes());
+            out.push(b':');
+            position_text(*position, out);
+        }
     }
 }
 
-/// The text of the `changed` member of `text`, if `text` is a StateChange
-/// object and nothing else.
-fn changed(text: &str) -> Option<&str> {
-    struct Change;
-
-    impl<'de> Visitor<'de> for Change {
-        type Value = Option<&'de RawValue>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a StateChange object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let (mut kind, mut changed) = (false, None);
-            while let Some(Str(name)) = map.next_key()? {
-                match &*name {
-                    "@type" => {
-                        let Str(value) = map.next_value()?;
-                        kind = value == "StateChange";
-                    }
-                    "changed" => changed = Some(map.next_value()?),
-                    _ => {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-            }
-            Ok(changed.filter(|_| kind))
-        }
-    }
-
+/// Reads `text` as a StateChange object and nothing else, in one pass.
+/// With `out`, writes to it how the object begins and the members of
+/// `changed` that `filter` keeps, but not how it ends. Returns how many
+/// accounts it keeps and whether it leaves anything out, or `None` if
+/// `text` is not such an object.
+fn read(text: &str, filter: &StateFilter, out: Option<&mut Vec<u8>>) -> Option<(usize, bool)> {
     let mut reader = serde_json::Deserializer::from_str(text);
-    let changed = reader.deserialize_map(Change).ok().flatten()?;
+    let read = reader.deserialize_map(Change { filter, out }).ok()?;
     reader.end().ok()?;
-    Some(changed.get())
+    read
 }
 
-/// The state of each type that changed in one account, in order.
-struct TypeStates<'de>(Vec<(Str<'de>, Str<'de>)>);
+/// Reads a StateChange object: its `@type` and its `changed`, once each.
+struct Change<'a> {
+    filter: &'a StateFilter,
+    out: Option<&'a mut Vec<u8>>,
+}
 
-impl<'de> Deserialize<'de> for TypeStates<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Read;
+impl<'de> Visitor<'de> for Change<'_> {
+    type Value = Option<(usize, bool)>;
 
-        impl<'de> Visitor<'de> for Read {
-            type Value = TypeStates<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a StateChange object")
+    }
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an object of state strings")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut states = Vec::new();
-                while let Some(name) = map.next_key()? {
-                    states.push((name, map.next_value()?));
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
+        if let Some(out) = self.out.as_deref_mut() {
+            out.extend_from_slice(BEGIN);
+        }
+        let (mut kind, mut changed) = (None, None);
+        while let Some(Str(name)) = map.next_key()? {
+            match &*name {
+                "@type" if kind.is_none() => {
+                    let Str(value) = map.next_value()?;
+                    kind = Some(value == "StateChange");
                 }
-                Ok(TypeStates(states))
+                "changed" if changed.is_none() => {
+                    let accounts = Accounts {
+                        filter: self.filter,
+                        out: self.out.as_deref_mut(),
+                    };
+                    changed = Some(map.next_value_seed(accounts)?);
+                }
+                "@type" | "changed" => return Err(A::Error::custom("a member twice")),
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
             }
         }
-
-        deserializer.deserialize_map(Read)
+        Ok(changed.filter(|_| kind == Some(true)))
     }
 }
 
-/// Appends to `out` the members of `changed` for each account that changed
-/// a type `types` wants, with only those types. Returns how many accounts
-/// it wrote and whether it left anything out, or `None` if `changed` is not
-/// an object of objects of strings.
-fn keep(changed: &str, types: &Types, out: &mut Vec<u8>) -> Option<(usize, bool)> {
-    struct Accounts<'a> {
-        types: &'a Types,
-        out: &'a mut Vec<u8>,
+/// Reads the `changed` of a StateChange object: an object of the accounts
+/// that changed. Gives how many accounts it keeps and whether it leaves
+/// anything out.
+struct Accounts<'a> {
+    filter: &'a StateFilter,
+    out: Option<&'a mut Vec<u8>>,
+}
+
+impl<'de> DeserializeSeed<'de> for Accounts<'_> {
+    type Value = (usize, bool);
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Accounts<'_> {
+    type Value = (usize, bool);
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object of accounts")
     }
 
-    impl<'de> Visitor<'de> for Accounts<'_> {
-        type Value = (usize, bool);
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("an object of accounts")
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut kept, mut left_out) = (0, false);
+        while let Some(Str(account)) = map.next_key()? {
+            let states = States {
+                filter: self.filter,
+                account: &account,
+                seen: self.filter.sees(&account),
+                first: kept == 0,
+                out: self.out.as_deref_mut(),
+            };
+            let (wrote, left) = map.next_value_seed(states)?;
+            kept += usize::from(wrote);
+            left_out |= left || !wrote;
         }
+        Ok((kept, left_out))
+    }
+}
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let (mut kept, mut left_out) = (0, false);
-            while let Some(Str(account)) = map.next_key()? {
-                let TypeStates(states) = map.next_value()?;
-                let mut wrote = false;
-                for (Str(name), Str(state)) in &states {
-                    if !self.types.wants(name) {
-                        left_out = true;
-                        continue;
-                    }
-                    if !wrote {
-                        if kept > 0 {
-                            self.out.push(b',');
-                        }
-                        json::quote(self.out, &account);
-                        self.out.extend_from_slice(b":{");
-                        kept += 1;
-                        wrote = true;
-                    } else {
-                        self.out.push(b',');
-                    }
-                    json::quote(self.out, name);
-                    self.out.push(b':');
-                    json::quote(self.out, state);
-                }
+/// Reads the states of the types that changed in one account, an object
+/// of strings, and writes the account with those the filter keeps, if it
+/// keeps any. Gives whether it kept any and whether it left any out.
+struct States<'a> {
+    filter: &'a StateFilter,
+    account: &'a str,
+    /// Whether the caller can see the account.
+    seen: bool,
+    /// Whether no account has been kept before this one.
+    first: bool,
+    out: Option<&'a mut Vec<u8>>,
+}
+
+impl<'de> DeserializeSeed<'de> for States<'_> {
+    type Value = (bool, bool);
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for States<'_> {
+    type Value = (bool, bool);
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object of state strings")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut wrote, mut left_out) = (false, false);
+        while let Some(Str(name)) = map.next_key()? {
+            let Str(state) = map.next_value()?;
+            if !self.seen || !self.filter.types.wants(&name) {
+                left_out = true;
+                continue;
+            }
+            if let Some(out) = self.out.as_deref_mut() {
                 if wrote {
-                    self.out.push(b'}');
+                    out.push(b',');
                 } else {
-                    left_out = true;
+                    if !self.first {
+                        out.push(b',');
+                    }
+                    json::quote(out, self.account);
+                    out.extend_from_slice(b":{");
                 }
+                json::quote(out, &name);
+                out.push(b':');
+                json::quote(out, &state);
             }
-            Ok((kept, left_out))
+            wrote = true;
         }
+        if let Some(out) = self.out.as_deref_mut().filter(|_| wrote) {
+            out.push(b'}');
+        }
+        Ok((wrote, left_out))
     }
-
-    let mut reader = serde_json::Deserializer::from_str(changed);
-    reader.deserialize_map(Accounts { types, out }).ok()
 }
 
 #[cfg(test)]
@@ -346,11 +491,16 @@ mod tests {
         HttpRequest::new(Version::H2, "GET", target)
     }
 
+    /// The accounts the filters here let through.
+    fn seen() -> Vec<String> {
+        vec!["A".to_string(), "B".to_string()]
+    }
+
     fn filter(types: Types, body: &str) -> Option<Value> {
-        let body = Bytes::copy_from_slice(body.as_bytes());
-        StateFilter { types }
-            .data(&body)
-            .map(|data| serde_json::from_slice(&data).expect("JSON"))
+        let mut out = Vec::new();
+        StateFilter::new(types, seen())
+            .data(body.as_bytes(), &mut out)
+            .map(|data| serde_json::from_slice(data).expect("JSON"))
     }
 
     #[test]
@@ -429,14 +579,12 @@ mod tests {
         let change = r#"{"@type":"StateChange","changed":{"B":{"Email":"e1","Thread":"t\"1"},"A":{"Mailbox":"m1"}}}"#;
         let only = |names: &[&str]| Types::Only(names.iter().map(|n| n.to_string()).collect());
 
-        let body = Bytes::from_static(change.as_bytes());
-        let kept = StateFilter {
-            types: only(&["Thread", "Mailbox"]),
-        }
-        .data(&body)
-        .unwrap();
+        let mut out = Vec::new();
+        let kept = StateFilter::new(only(&["Thread", "Mailbox"]), seen())
+            .data(change.as_bytes(), &mut out)
+            .unwrap();
         assert_eq!(
-            std::str::from_utf8(&kept).unwrap(),
+            std::str::from_utf8(kept).unwrap(),
             r#"{"@type":"StateChange","changed":{"B":{"Thread":"t\"1"},"A":{"Mailbox":"m1"}}}"#
         );
         assert_eq!(
@@ -446,8 +594,11 @@ mod tests {
         assert_eq!(filter(only(&["Calendar"]), change), None);
 
         // Every type: the body as it came, not a copy.
-        let all = StateFilter { types: Types::All }.data(&body).unwrap();
-        assert_eq!(all.as_ptr(), body.as_ptr());
+        let mut out = Vec::new();
+        let all = StateFilter::new(Types::All, seen())
+            .data(change.as_bytes(), &mut out)
+            .unwrap();
+        assert_eq!(all.as_ptr(), change.as_ptr());
     }
 
     #[test]

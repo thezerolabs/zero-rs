@@ -872,7 +872,9 @@ impl<H: HttpHandler> H3Carrier<H> {
     /// header section has been taken and none of whose content has arrived
     /// by the time the stream has nothing more to read (RFC 9110, section
     /// 10.1.1). It is sent once, and not at all for a request that arrived
-    /// whole, one that was refused at its head, or a `CONNECT`.
+    /// whole, one that was refused at its head, one to which the handler
+    /// takes no body, whose body is answered without being asked for, or a
+    /// `CONNECT`.
     fn continue_if_waiting(
         &mut self,
         conn: &mut dyn Connection,
@@ -883,6 +885,7 @@ impl<H: HttpHandler> H3Carrier<H> {
             x.recv == Recv::Content
                 && !x.continued
                 && x.body.is_empty()
+                && x.body_limit > 0
                 && x.head.as_ref().is_some_and(|head| head.expect_continue)
         });
         if !waiting {
@@ -1055,8 +1058,15 @@ impl<H: HttpHandler> H3Carrier<H> {
         let body_limit =
             body_limit_within(self.handler.body_limit(&head.request), gateway.budget());
         if let Some(length) = head.content_length.filter(|&n| n > body_limit as u64) {
-            count_too_large(gateway.budget(), length);
-            self.refuse(conn, gateway, id, 413);
+            match self.handler.too_large(id, &head.request, gateway) {
+                Some(response) => {
+                    self.answer_and_stop(conn, gateway, id, response, head.head_method);
+                }
+                None => {
+                    count_too_large(gateway.budget(), length);
+                    self.refuse(conn, gateway, id, 413);
+                }
+            }
             return Ok(());
         }
         x.body_limit = body_limit;
@@ -1082,8 +1092,20 @@ impl<H: HttpHandler> H3Carrier<H> {
                 let total = x.body.len() + data.len();
                 let declared = x.head.as_ref().and_then(|head| head.content_length);
                 if total > x.body_limit {
-                    count_too_large(gateway.budget(), total as u64);
-                    self.refuse(conn, gateway, id, 413);
+                    let head_only = x.head_method;
+                    let answer = match x.head.as_ref() {
+                        Some(head) => self.handler.too_large(id, &head.request, gateway),
+                        None => None,
+                    };
+                    match answer {
+                        Some(response) => {
+                            self.answer_and_stop(conn, gateway, id, response, head_only);
+                        }
+                        None => {
+                            count_too_large(gateway.budget(), total as u64);
+                            self.refuse(conn, gateway, id, 413);
+                        }
+                    }
                 } else if declared.is_some_and(|n| total as u64 > n) {
                     self.abandon_for_client(conn, gateway, id, H3_MESSAGE_ERROR);
                 } else {

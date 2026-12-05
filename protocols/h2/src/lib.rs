@@ -37,9 +37,10 @@
 //!   checked and discarded.
 //! * A request is handed over when all of it has arrived, with `early` set
 //!   if the connection says its bytes may still be early data. The limit for
-//!   each body comes from the handler; a larger body is answered 413. A
-//!   header list larger than the limit is answered 431, and a request that
-//!   stops arriving is answered 408. The handler sees none of these three.
+//!   each body comes from the handler; a larger body is answered 413, or as
+//!   the handler, asked first, answers it instead. A header list larger
+//!   than the limit is answered 431, and a request that stops arriving is
+//!   answered 408; the handler sees neither of these two.
 //! * A `CONNECT` request with `:protocol` is handed over as soon as its
 //!   header block has arrived, with `protocol` set. If the handler answers
 //!   `HttpOut::Tunnel`, DATA frames carry the tunnel's bytes both ways from
@@ -146,7 +147,8 @@
 //!   than sent. `date` is added unless the handler gave one, and `alt-svc`
 //!   if [`H2Config::alt_svc`] is set.
 //! * `Expect: 100-continue` on a request whose body is still to come is
-//!   answered with a 100 response.
+//!   answered with a 100 response, unless the handler takes no body for it,
+//!   whose body is then answered without being asked for.
 //! * The end of the client's side of the connection ends the connection:
 //!   every open exchange is closed, what is already in frames is written,
 //!   and the stream is finished. The carrier does not linger to read what a

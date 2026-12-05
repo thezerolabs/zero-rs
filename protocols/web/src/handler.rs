@@ -554,6 +554,9 @@ pub struct GatewayHandler {
     scratch: Vec<u8>,
     /// Where the id of an event is written, kept the same way.
     ids: Vec<u8>,
+    /// Where a stream's filter writes the data of an event anew, kept the
+    /// same way.
+    filtered: Vec<u8>,
 }
 
 /// The origin policy of a handler that was given none.
@@ -580,6 +583,7 @@ impl GatewayHandler {
             policy: None,
             scratch: Vec::new(),
             ids: Vec::new(),
+            filtered: Vec::new(),
         }
     }
 
@@ -1010,9 +1014,11 @@ impl GatewayHandler {
                 events.answered(index);
                 events.at[index] = Some(position);
                 events.feeds[index].resuming = false;
+                let mut filtered = std::mem::take(&mut self.filtered);
+                filtered.clear();
                 let sent = match &events.stream.filter {
-                    Some(filter) => filter.data(&body),
-                    None => Some(body),
+                    Some(filter) => filter.data(&body, &mut filtered),
+                    None => Some(&body[..]),
                 };
                 if let Some(sent) = sent {
                     let mut id = std::mem::take(&mut self.ids);
@@ -1021,11 +1027,12 @@ impl GatewayHandler {
                         Some(filter) => filter.id(&events.at, &mut id),
                         None => event_id(&events.at, &mut id),
                     }
-                    sse::push_with_id(&mut data, &id, &events.stream.name, &sent);
+                    sse::push_with_id(&mut data, &id, &events.stream.name, sent);
                     self.ids = id;
                     fresh = true;
                     over = events.stream.once;
                 }
+                self.filtered = filtered;
             }
             Reply::Lagged { position, .. } => {
                 // The gateway has let the subscription go.
@@ -1435,6 +1442,23 @@ impl HttpHandler for GatewayHandler {
                 }
             }
         }
+    }
+
+    fn too_large(
+        &mut self,
+        _stream: u64,
+        head: &HttpRequest,
+        gateway: &mut dyn Dispatch,
+    ) -> Option<HttpResponse> {
+        let binding = self.router.route(head)?;
+        let mut message = binding.too_large(head)?;
+        message.early |= head.early;
+        let refusal = gateway.judge(message).err()?;
+        Some(
+            binding
+                .refused(head, &refusal)
+                .unwrap_or_else(|| refusal_response(&refusal)),
+        )
     }
 
     fn body_limit(&self, head: &HttpRequest) -> usize {

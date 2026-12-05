@@ -76,8 +76,10 @@ pub enum HttpOut {
 /// rather than buffered without limit.
 pub trait HttpHandler: Send {
     /// The largest body accepted for a request with this head, in bytes. The
-    /// framing layer answers 413 to anything larger without calling
-    /// `request`. `head` has an empty body.
+    /// framing layer answers anything larger without calling `request`:
+    /// with 413, or as [`HttpHandler::too_large`] says. Where it is 0, a
+    /// client that expects `100 Continue` is never sent one. `head` has an
+    /// empty body.
     fn body_limit(&self, head: &HttpRequest) -> usize;
 
     /// The head of a request arrived, and none of its body has been looked
@@ -95,6 +97,25 @@ pub trait HttpHandler: Send {
     ///
     /// The default lets every request go on.
     fn head(
+        &mut self,
+        stream: u64,
+        head: &HttpRequest,
+        gateway: &mut dyn Dispatch,
+    ) -> Option<HttpResponse> {
+        let _ = (stream, head, gateway);
+        None
+    }
+
+    /// The body of a request let through at its head is larger than the
+    /// limit on it: the length the head declares, or what has arrived of
+    /// it, is more than the framing layer takes. An answer takes the place
+    /// of the 413 the framing layer would send, and goes out as an answer
+    /// from [`HttpHandler::head`] does, with no more of the body read; a
+    /// caller the gateway's checks refuse is told so rather than told of a
+    /// limit. `None` lets the 413 go out. `head` has an empty body.
+    ///
+    /// The default lets the 413 go out.
+    fn too_large(
         &mut self,
         stream: u64,
         head: &HttpRequest,

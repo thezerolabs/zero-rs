@@ -39,20 +39,23 @@ pub const UPLOAD_PATH: &str = "/jmap/upload/";
 pub const DOWNLOAD_PATH: &str = "/jmap/download/";
 
 /// The path of the event source: a `GET` of it with the parameters `types`,
-/// `closeafter` and `ping` is answered with `state` events for as long as
-/// the client stays, or 501 when [`JmapConfig::state_topic`] is empty.
+/// `closeafter` and `ping` is answered with `state` events of the accounts
+/// the caller can see for as long as the client stays, or 501 when
+/// [`JmapConfig::state_topic`] is empty.
 pub const EVENT_SOURCE_PATH: &str = "/jmap/eventsource/";
 
 /// The name of the query by which the gateway's checks judge each request for
 /// the Session resource, and which asks the application for the caller's
-/// accounts when [`JmapConfig::session_per_caller`] is set.
+/// accounts when [`JmapConfig::session_per_caller`] is set: for the Session
+/// resource and for the event source alike.
 pub const SESSION_QUERY: &str = "jmap.session";
 
 /// The name of the message the gateway's checks judge for each request to
 /// the API endpoint, and each upload, at its head, before any of its body is
-/// read or its length is held against a limit: a query with the request's
-/// bearer token as its credential, no key and no payload, which is never
-/// sent on. A check that judges by name sees one of these per request, as
+/// read or its length is held against a limit, and for a request with a
+/// body where none is taken, before it is told so: a query with the
+/// request's bearer token as its credential, no key and no payload, which is
+/// never sent on. A check that judges by name sees one of these per request, as
 /// well as one message per method call or the blob stored.
 pub const REQUEST_NAME: &str = "zr.jmap.request";
 
@@ -106,8 +109,10 @@ pub struct JmapBinding {
     max_calls_in_request: usize,
     max_depth: usize,
     max_size_upload: usize,
-    /// The topic the event source subscribes to; empty for none.
-    state_topic: Bytes,
+    /// Where the topics of the event source begin; empty for none.
+    state_topic: String,
+    /// The ids of the accounts of the settings, in order.
+    accounts: Vec<String>,
 }
 
 /// How a Response object begins.
@@ -140,8 +145,9 @@ struct Exchange {
     /// The bytes the responses hold: of each, its name and its id, and the
     /// whole of the reply its arguments are a part of, which stays in memory
     /// as long as a part does, or else the arguments' own bytes. The request
-    /// body, which the calls and arguments that are not resolved anew are
-    /// parts of, is for the HTTP layer to count.
+    /// body, which the arguments of calls not resolved anew are parts of, is
+    /// for the HTTP layer to count; the names and ids of the calls still to
+    /// be answered, which are not, [`Exchange::holds`] counts.
     held: usize,
 }
 
@@ -163,9 +169,31 @@ enum Ask {
         /// The file name the URL names.
         name: String,
     },
+    /// The caller's accounts, for the event source to subscribe to.
+    Events {
+        /// What the client asked the event source for.
+        asked: events::Asked,
+        /// The bearer token of the request.
+        credential: Bytes,
+    },
 }
 
 impl Exchange {
+    /// What the exchange holds beyond the request body: the bytes its
+    /// responses hold, and the name and id of each call still to be
+    /// answered, which are copies rather than parts of the body.
+    fn holds(&self) -> usize {
+        let call = |name: &String, id: &String| name.len() + id.len();
+        let waiting = self.waiting.as_ref().map_or(0, |(name, id)| call(name, id));
+        let calls: usize = self
+            .calls
+            .as_slice()
+            .iter()
+            .map(|c| call(&c.name, &c.id))
+            .sum();
+        self.held + waiting + calls
+    }
+
     /// Records that the call with the id `id` failed.
     fn fail(&mut self, id: String, error: &MethodError) {
         let response = failure(id, error);
@@ -219,7 +247,8 @@ impl JmapBinding {
             max_calls_in_request: config.max_calls_in_request,
             max_depth: config.max_depth.clamp(LEAST_DEPTH, DEPTH_CEILING),
             max_size_upload: usize::try_from(config.max_size_upload).unwrap_or(usize::MAX),
-            state_topic: Bytes::from(config.state_topic),
+            state_topic: config.state_topic,
+            accounts: config.accounts.into_keys().collect(),
         }
     }
 
@@ -264,16 +293,65 @@ impl JmapBinding {
         if method != "GET" && method != "HEAD" {
             return Step::Respond(not_allowed("GET, HEAD"));
         }
-        let mut message = Message::new(Kind::Query, 0);
-        message.name = Bytes::from_static(SESSION_QUERY.as_bytes());
-        message.payload = Bytes::from_static(b"{}");
-        message.credential = bearer_token(&request.headers);
-        message.early = request.early;
+        let message = session_query(request, bearer_token(&request.headers));
         let state = Box::new(Ask::Session);
         if self.per_caller.is_none() {
             return Step::Judge { message, state };
         }
         Step::Submit { message, state }
+    }
+
+    /// Starts on a request for the event source: it subscribes to the
+    /// topic of each account the caller can see, which, when the
+    /// application is asked for each caller's accounts, are those its
+    /// answer to [`SESSION_QUERY`] gives. The gateway's checks judge the
+    /// caller by each subscription; where there is none to make, by the
+    /// query for the Session, as for the Session resource. A request it
+    /// cannot read is answered 400 and asks nothing.
+    fn events(&self, request: &HttpRequest) -> Step {
+        let asked = match events::asked(request) {
+            Ok(asked) => asked,
+            Err(detail) => return Step::Respond(error::problem(400, error::PLAIN, detail)),
+        };
+        let credential = bearer_token(&request.headers);
+        let per_caller = self.per_caller.is_some();
+        if !per_caller && !self.accounts.is_empty() {
+            return events::open(asked, self.accounts.clone(), &self.state_topic, &credential);
+        }
+        let message = session_query(request, credential.clone());
+        let state = Box::new(Ask::Events { asked, credential });
+        if per_caller {
+            Step::Submit { message, state }
+        } else {
+            Step::Judge { message, state }
+        }
+    }
+
+    /// Opens the event source for a caller who was judged, or whose
+    /// accounts the application was asked for, from the reply: as the
+    /// Session resource would be served, the accounts the application
+    /// gives, or those of the settings where it gives none or the query is
+    /// refused as unsupported.
+    fn caller_events(&self, asked: events::Asked, credential: Bytes, reply: Reply) -> Step {
+        let accounts = match reply {
+            Reply::Refused(refusal) if refusal.code == RefusalCode::Unsupported => {
+                self.accounts.clone()
+            }
+            Reply::Refused(refusal) => return Step::Respond(refused(&refusal)),
+            // A caller the checks let through, where the application is
+            // not asked.
+            Reply::Signalled if self.per_caller.is_none() => self.accounts.clone(),
+            Reply::Answer { body, .. } => match caller_part(&body) {
+                Some(part) => match part.get("accounts") {
+                    Some(Value::Object(accounts)) => accounts.keys().cloned().collect(),
+                    _ => self.accounts.clone(),
+                },
+                None => return Step::Respond(not_described()),
+            },
+            Reply::Rejected { body } => return Step::Respond(rejected(&body)),
+            _ => return Step::Respond(no_answer()),
+        };
+        events::open(asked, accounts, &self.state_topic, &credential)
     }
 
     /// The Session object for a caller, from the application's answer to
@@ -289,21 +367,10 @@ impl JmapBinding {
                     session.extend(part);
                     session_response(Bytes::from(Value::Object(session).to_string()))
                 }
-                None => {
-                    let detail = "The application described the caller's accounts with \
-                                  something other than a JSON object of accounts, \
-                                  primaryAccounts and username.";
-                    error::problem(500, error::PLAIN, detail)
-                }
+                None => not_described(),
             },
-            Reply::Rejected { body } => {
-                let text = String::from_utf8_lossy(&body);
-                error::problem(403, error::PLAIN, json::clip(&text, FAULT_SHOWN))
-            }
-            _ => {
-                let detail = "The application gave a reply that is no answer to a query.";
-                error::problem(500, error::PLAIN, detail)
-            }
+            Reply::Rejected { body } => rejected(&body),
+            _ => no_answer(),
         }
     }
 
@@ -636,6 +703,18 @@ impl HttpBinding for JmapBinding {
         }
     }
 
+    /// A request for the Session resource, the event source or a download
+    /// with a body, which they do not take: the caller is judged as at the
+    /// head of a request to the API endpoint, so that one the checks refuse
+    /// is answered 401 rather than told of the limit. The API endpoint and
+    /// uploads judged the caller at the head already.
+    fn too_large(&self, head: &HttpRequest) -> Option<Message> {
+        match self.route(head) {
+            Route::Session | Route::Events | Route::Download => Some(head_message(head)),
+            _ => None,
+        }
+    }
+
     fn refused(&self, _head: &HttpRequest, refusal: &Refusal) -> Option<HttpResponse> {
         Some(refused(refusal))
     }
@@ -645,10 +724,7 @@ impl HttpBinding for JmapBinding {
             Route::Respond(response) => Step::Respond(response),
             Route::Session => self.session(&request),
             Route::Api => self.api(request),
-            Route::Events => {
-                let credential = bearer_token(&request.headers);
-                events::open(&request, &self.state_topic, credential)
-            }
+            Route::Events => self.events(&request),
             Route::Upload => self.upload(request),
             Route::Download => self.download(&request),
         }
@@ -678,18 +754,20 @@ impl HttpBinding for JmapBinding {
             Err(state) => state,
         };
         match state.downcast::<Ask>() {
-            Ok(ask) => Step::Respond(self.finish(*ask, reply)),
+            Ok(ask) => match *ask {
+                Ask::Events { asked, credential } => self.caller_events(asked, credential, reply),
+                ask => Step::Respond(self.finish(ask, reply)),
+            },
             Err(_) => Step::Respond(lost()),
         }
     }
 
-    /// What the responses of a request to the API endpoint hold while a
-    /// call waits on the engine. Nothing else the binding waits with keeps
-    /// more than a few names.
+    /// What a request to the API endpoint holds while a call waits on the
+    /// engine: its responses so far, and the name and id of each call still
+    /// to be answered. Nothing else the binding waits with keeps more than a
+    /// few names.
     fn held(&self, state: &State) -> usize {
-        state
-            .downcast_ref::<Exchange>()
-            .map_or(0, |exchange| exchange.held)
+        state.downcast_ref::<Exchange>().map_or(0, Exchange::holds)
     }
 }
 
@@ -700,6 +778,39 @@ fn too_early() -> HttpResponse {
     let detail = "The request arrived as early data. Send it again once the handshake is \
                   complete.";
     error::problem(425, error::PLAIN, detail)
+}
+
+/// The answer to a request for which the application described the
+/// caller's accounts with something it should not have.
+fn not_described() -> HttpResponse {
+    let detail = "The application described the caller's accounts with something other than \
+                  a JSON object of accounts, primaryAccounts and username.";
+    error::problem(500, error::PLAIN, detail)
+}
+
+/// The answer to a request for which the application rejected the query
+/// for the caller's accounts, with what it said.
+fn rejected(body: &[u8]) -> HttpResponse {
+    let text = String::from_utf8_lossy(body);
+    error::problem(403, error::PLAIN, json::clip(&text, FAULT_SHOWN))
+}
+
+/// The answer to a request for which the application gave a reply that is
+/// no answer to the query for the caller's accounts.
+fn no_answer() -> HttpResponse {
+    let detail = "The application gave a reply that is no answer to a query.";
+    error::problem(500, error::PLAIN, detail)
+}
+
+/// The query for the caller's accounts that a request for the Session
+/// resource or the event source asks, with `credential`.
+fn session_query(request: &HttpRequest, credential: Bytes) -> Message {
+    let mut message = Message::new(Kind::Query, 0);
+    message.name = Bytes::from_static(SESSION_QUERY.as_bytes());
+    message.payload = Bytes::from_static(b"{}");
+    message.credential = credential;
+    message.early = request.early;
+    message
 }
 
 /// The answer to a request the binding lost track of.
@@ -736,7 +847,8 @@ enum Route {
 }
 
 /// The message by which the gateway's checks judge the caller of a request
-/// with a body, to the API endpoint or an upload, at its head: a query named
+/// with a body: one to the API endpoint or an upload at its head, and one
+/// where no body is taken once its body shows itself. A query named
 /// [`REQUEST_NAME`] with the request's bearer token as its credential, no
 /// key and no payload, which is never sent on.
 fn head_message(head: &HttpRequest) -> Message {

@@ -17,7 +17,9 @@
 //!   stream closed, and the connection closes once what is queued is sent.
 //! * Request bodies are framed by `Content-Length` or by the chunked transfer
 //!   coding. Trailers are checked and discarded. The limit for each body
-//!   comes from the handler; a larger body is answered 413.
+//!   comes from the handler; a larger body is answered 413, or as the
+//!   handler, asked first, answers it instead, and the connection closes
+//!   after the answer.
 //! * Framing that could be read two ways is refused (RFC 9112 section 6.3):
 //!   `Content-Length` together with `Transfer-Encoding`, differing or
 //!   malformed `Content-Length` values, a `Transfer-Encoding` that does not
@@ -75,7 +77,9 @@
 //! * A response to an HTTP/1.0 request closes the connection. A streamed
 //!   response to an HTTP/1.0 request is not chunked; its end is the close.
 //! * Unknown expectations in `Expect` are ignored. Only `100-continue` is
-//!   acted on.
+//!   acted on: a request whose body is still to come is sent a 100 response,
+//!   unless the handler takes no body for it, whose body is then answered
+//!   without being asked for.
 //! * Framing fields belong to the carrier. `content-length`,
 //!   `transfer-encoding` and `keep-alive` fields from a handler are left out
 //!   and the carrier writes its own. Of a handler's `connection` field,

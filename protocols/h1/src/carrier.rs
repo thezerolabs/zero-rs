@@ -440,6 +440,11 @@ impl<H: HttpHandler> H1Carrier<H> {
         }
         let limit = body_limit_within(self.handler.body_limit(&request), gateway.budget());
         if length > limit as u64 {
+            let stream = self.exchange.stream;
+            if let Some(response) = self.handler.too_large(stream, &request, gateway) {
+                self.turn_down(response, true, conn, gateway, now);
+                return;
+            }
             count_too_large(gateway.budget(), length);
             self.reject(
                 Reject::new(413, "request body too large"),
@@ -452,7 +457,10 @@ impl<H: HttpHandler> H1Carrier<H> {
             self.dispatch(request, Bytes::new(), conn, gateway, now);
             return;
         }
-        if expect_continue {
+        // A client that waits to be told the body is wanted is told so only
+        // where a body is taken: where none is, any it sends is answered
+        // without being asked for.
+        if expect_continue && limit > 0 {
             self.queue(Bytes::from_static(b"HTTP/1.1 100 Continue\r\n\r\n"));
         }
         self.deadline = Some(Pace::start(now, self.config.body_timeout));
@@ -512,6 +520,11 @@ impl<H: HttpHandler> H1Carrier<H> {
                     Ok(done) => done,
                     Err(reject) => {
                         if reject.status == 413 {
+                            let (stream, head) = (self.exchange.stream, &incoming.request);
+                            if let Some(response) = self.handler.too_large(stream, head, gateway) {
+                                self.turn_down(response, true, conn, gateway, now);
+                                return true;
+                            }
                             count_too_large(gateway.budget(), incoming.limit as u64 + 1);
                         }
                         self.reject(reject, self.exchange.head_only, gateway);
