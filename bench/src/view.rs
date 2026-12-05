@@ -58,8 +58,11 @@
 //!   each timed on its own, so each time includes about one read of the
 //!   clock, which is given;
 //! - with `--busy-lookups`, lookups of keys the view holds made while it is
-//!   fed, each timed from when it was due, so that a lookup which meets a
-//!   commit counts its wait, and so do those due while it waited;
+//!   fed, each timed twice: from when it was due, so that a lookup which
+//!   meets a commit counts its wait, and so do those due while it waited,
+//!   which is what a caller sees; and in the call alone, which leaves out
+//!   the time the lookup thread was late, as on a loaded machine where it
+//!   waits for a processor;
 //! - a scan of the view from its first key, of `--scan` entries;
 //! - the time to open the view again from its files (the map view only),
 //!   warm: the files were just written and are in the page cache;
@@ -914,9 +917,8 @@ struct Figures {
     entries: u64,
     open: Option<Duration>,
     source: Duration,
-    /// The lookups made while the view was fed, each timed from when it was
-    /// due, when they were asked for.
-    busy: Option<Histogram>,
+    /// The lookups made while the view was fed, when they were asked for.
+    busy: Option<Busy>,
     room: Option<Room>,
 }
 
@@ -1178,10 +1180,20 @@ fn measure(options: &ViewOptions) -> Figures {
     }
 }
 
+/// The lookups made while the view was fed, each timed twice.
+struct Busy {
+    /// From when the lookup was due to its end.
+    due: Histogram,
+    /// From the start of the call to its end.
+    call: Histogram,
+}
+
 /// Looks up keys the view holds, `rate` a second, while it is fed, until
 /// `stop`. Each lookup is timed from when it was due, so a lookup that meets
-/// a commit counts its wait, and so do those due while it waited. The
-/// thread waits for a lookup's time by spinning, on a processor of its own.
+/// a commit counts its wait, and so do those due while it waited; and in
+/// the call alone, from the last read of the clock before it, which leaves
+/// out how late the thread was. The thread waits for a lookup's time by
+/// spinning, on a processor of its own.
 fn busy_lookups(
     view: &SharedView,
     shape: Shape,
@@ -1189,26 +1201,34 @@ fn busy_lookups(
     rate: u64,
     settled: &AtomicU64,
     stop: &AtomicBool,
-) -> Histogram {
+) -> Busy {
     let every = Duration::from_secs_f64(1.0 / rate as f64);
     let mut draw = Draw(0xb05e);
-    let mut times = Histogram::new();
+    let mut busy = Busy {
+        due: Histogram::new(),
+        call: Histogram::new(),
+    };
     // The first lookup is due once the first commit is in.
     while settled.load(Ordering::Acquire) <= from {
         if stop.load(Ordering::Acquire) {
-            return times;
+            return busy;
         }
         std::thread::yield_now();
     }
     let mut due = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        while Instant::now() < due {
-            std::hint::spin_loop();
-        }
+        // A key of a position the follower has settled, so the view holds it.
         let held = settled.load(Ordering::Acquire);
         let key = shape.key(shape.index(from + 1 + draw.below(held - from)), false);
+        let mut began = Instant::now();
+        while began < due {
+            std::hint::spin_loop();
+            began = Instant::now();
+        }
         let found = view_get(view, &key);
-        times.record(nanos(due.elapsed()));
+        let end = Instant::now();
+        busy.due.record(nanos(end - due));
+        busy.call.record(nanos(end - began));
         let found = found.unwrap_or_else(|e| panic!("a lookup while the view was fed failed: {e}"));
         assert!(
             found.is_some(),
@@ -1216,7 +1236,7 @@ fn busy_lookups(
         );
         due += every;
     }
-    times
+    busy
 }
 
 fn micros(nanos: u64) -> f64 {
@@ -1229,7 +1249,7 @@ fn commit_total(commits: &Histogram) -> f64 {
 }
 
 /// A figure of the lookups made while the view was fed, or `none`.
-fn busy_field(f: &Figures, figure: impl Fn(&Histogram) -> String) -> String {
+fn busy_field(f: &Figures, figure: impl Fn(&Busy) -> String) -> String {
     f.busy.as_ref().map_or("none".to_string(), figure)
 }
 
@@ -1312,12 +1332,15 @@ fn print(options: &ViewOptions, f: &Figures) {
     );
     match &f.busy {
         Some(busy) => println!(
-            "lookups while the view was fed: {}, {} a second, each timed from when it was due: p50 {} ns, p99 {} ns, max {} ns",
-            busy.count(),
+            "lookups while the view was fed: {}, {} a second; from when each was due: p50 {} ns, p99 {} ns, max {} ns; in the call: p50 {} ns, p99 {} ns, max {} ns",
+            busy.due.count(),
             options.busy_lookups,
-            busy.quantile(0.5),
-            busy.quantile(0.99),
-            busy.max()
+            busy.due.quantile(0.5),
+            busy.due.quantile(0.99),
+            busy.due.max(),
+            busy.call.quantile(0.5),
+            busy.call.quantile(0.99),
+            busy.call.max()
         ),
         None => println!("lookups while the view was fed: none asked for"),
     }
@@ -1396,19 +1419,31 @@ fn print(options: &ViewOptions, f: &Figures) {
         ("miss_p99_ns", f.misses.quantile(0.99).to_string()),
         (
             "busy_lookups",
-            busy_field(f, |busy| busy.count().to_string()),
+            busy_field(f, |busy| busy.due.count().to_string()),
         ),
         (
             "busy_get_p50_ns",
-            busy_field(f, |busy| busy.quantile(0.5).to_string()),
+            busy_field(f, |busy| busy.due.quantile(0.5).to_string()),
         ),
         (
             "busy_get_p99_ns",
-            busy_field(f, |busy| busy.quantile(0.99).to_string()),
+            busy_field(f, |busy| busy.due.quantile(0.99).to_string()),
         ),
         (
             "busy_get_max_ns",
-            busy_field(f, |busy| busy.max().to_string()),
+            busy_field(f, |busy| busy.due.max().to_string()),
+        ),
+        (
+            "busy_call_p50_ns",
+            busy_field(f, |busy| busy.call.quantile(0.5).to_string()),
+        ),
+        (
+            "busy_call_p99_ns",
+            busy_field(f, |busy| busy.call.quantile(0.99).to_string()),
+        ),
+        (
+            "busy_call_max_ns",
+            busy_field(f, |busy| busy.call.max().to_string()),
         ),
         ("clock_ns", format!("{:.0}", f.clock_ns)),
         ("scanned", f.scanned.to_string()),
