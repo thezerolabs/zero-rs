@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
+use zr_core::Nanos;
 use zr_wal::batch::BatchHeader;
 
 /// One batch of the log.
@@ -39,16 +40,19 @@ pub(crate) struct Entry {
 /// The batches are a ring, so that a release, which takes them from the
 /// front while the replica's thread waits, moves none of those that stay:
 /// it costs what goes, never what stays. The ring keeps its room once it
-/// has grown, as a release or a rebase leaves it; it grows only when the
-/// log is longer than it has ever been, so its room is what the log's
-/// longest held, as with a plain vector. Unlike a plain vector, which
+/// has grown, as a release or a rebase leaves it, until a trim gives back
+/// what a log that stayed short no longer needs ([`Log::trim`]); it grows
+/// only when the log is longer than its room, so its room is what the
+/// log's longest held, as with a plain vector. Unlike a plain vector, which
 /// touched only the longest length it held, a ring that runs round its end
-/// touches all of its room: up to twice that length is resident (24 MiB
-/// against 20 MiB for a log that peaks near 220,000 batches, as one with a
-/// snapshot every 100,000 does). It grows by doubling, as a vector does:
-/// growing it closer to its length would, once it runs round its end, move
-/// batches on the replica's thread each time the longest log grows, and
-/// sizing it once to the bound would make all of the bound resident.
+/// touches all of its room: up to twice that length is resident. A log with
+/// a snapshot every 100,000 batches peaks near 200,000 when its snapshots
+/// lag nothing and near 220,000 when they lag up to 20,000 positions: a
+/// plain vector kept about 18 MiB and about 20 MiB resident, the ring keeps
+/// 24 MiB in both. It grows by doubling, as a vector does: growing it
+/// closer to its length would, once it runs round its end, move batches on
+/// the replica's thread each time the longest log grows, and sizing it once
+/// to the bound would make all of the bound resident.
 #[derive(Clone, Debug)]
 pub(crate) struct Log {
     base: u64,
@@ -56,6 +60,9 @@ pub(crate) struct Log {
     entries: VecDeque<Entry>,
     faulty: BTreeSet<u64>,
     unknown: BTreeSet<u64>,
+    /// Since when the log has held at most a quarter of its room, at every
+    /// look [`Log::trim`] took: `None` while it holds more.
+    low_since: Option<Nanos>,
 }
 
 impl Default for Log {
@@ -81,6 +88,7 @@ impl Log {
             entries: VecDeque::new(),
             faulty: BTreeSet::new(),
             unknown: BTreeSet::new(),
+            low_since: None,
         }
     }
 
@@ -101,6 +109,11 @@ impl Log {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// How many batches the ring has room for before it grows.
+    pub fn room(&self) -> usize {
+        self.entries.capacity()
     }
 
     /// The batches, in order. A run of them from index `i` is
@@ -343,6 +356,38 @@ impl Log {
         let _ = self.faulty.split_off(&(after + 1));
         let _ = self.unknown.split_off(&(after + 1));
         removed
+    }
+
+    /// Gives back the room the log no longer needs, keeping room for twice
+    /// its length, up to a power of two and never less than `floor`, once
+    /// that has been less than its room at every look for `after` and the
+    /// look is `quiet`: when nothing waits on the log, so that no command is
+    /// waiting when the copy is made. Returns whether it trimmed. Zero
+    /// `after` never trims.
+    ///
+    /// A room that doubling left is a power of two, so the log counts as
+    /// short while it holds at most a quarter of its room, and the trim
+    /// leaves it room to double before it grows again. A log under steady
+    /// load, whose shortest length is at least half its longest, is thus
+    /// never trimmed, however long it is quiet, and one whose length swings
+    /// wider than that is trimmed at most once each `after`. A trim moves
+    /// the batches the log holds, at most a quarter of its room, and gives
+    /// the rest of the room back to the system; its time is mostly the
+    /// latter, up to 96 MiB at the default bound, for a full log that a
+    /// rebase emptied.
+    pub fn trim(&mut self, now: Nanos, after: Nanos, floor: usize, quiet: bool) -> bool {
+        let target = (2 * self.entries.len()).max(floor).next_power_of_two();
+        if after == 0 || target >= self.entries.capacity() {
+            self.low_since = None;
+            return false;
+        }
+        let since = *self.low_since.get_or_insert(now);
+        if !quiet || now < since.saturating_add(after) {
+            return false;
+        }
+        self.entries.shrink_to(target);
+        self.low_since = None;
+        true
     }
 
     /// Fills in chain hashes that follow from what is known: the hash of a
@@ -687,6 +732,130 @@ mod tests {
         assert_eq!((log.len(), log.base(), log.base_hash()), (0, 500, Some(7)));
         assert!(log.faulty().is_empty() && log.unknown().is_empty());
         assert_eq!(log.entries.capacity(), room);
+    }
+
+    /// A log that held at most a quarter of its room at every look for the
+    /// period is trimmed, at a look when it is quiet, to twice its length up
+    /// to a power of two, never below the floor, and keeps every batch.
+    #[test]
+    fn a_log_at_most_a_quarter_of_its_room_for_the_period_is_trimmed_to_twice_its_length() {
+        let mut log = Log::default();
+        for first in 1..=1000 {
+            log.push(entry(first, first, Some(first), first % 7 != 0));
+        }
+        assert_eq!(log.room(), 1024);
+        assert_eq!(log.release_to(900), Some(900));
+        let kept: Vec<(u64, u64)> = log.entries.iter().map(|e| (e.first, e.last)).collect();
+        let faulty = log.faulty().clone();
+        // Off when the period is zero.
+        assert!(!log.trim(0, 0, 4, true));
+        assert!(!log.trim(1_000, 0, 4, true));
+        // The period starts at the first look under a quarter.
+        assert!(!log.trim(100, 10, 4, true));
+        assert!(!log.trim(109, 10, 4, true));
+        // A look at a quarter or more starts it again.
+        for first in 1001..=1200 {
+            log.push(entry(first, first, Some(first), true));
+        }
+        assert!(!log.trim(110, 10, 4, true));
+        assert_eq!(log.truncate_after(1000), 200);
+        assert!(!log.trim(111, 10, 4, true));
+        assert!(!log.trim(120, 10, 4, true));
+        // Not while something waits on the log.
+        assert!(!log.trim(121, 10, 4, false));
+        assert_eq!(log.room(), 1024);
+        assert!(log.trim(122, 10, 4, true));
+        assert_eq!(log.room(), 256);
+        assert_eq!(
+            log.entries
+                .iter()
+                .map(|e| (e.first, e.last))
+                .collect::<Vec<_>>(),
+            kept
+        );
+        assert_eq!(log.faulty(), &faulty);
+        // Now over a quarter: no other trim, however long.
+        assert!(!log.trim(1_000, 10, 4, true));
+        assert!(!log.trim(1_000_000, 10, 4, true));
+        // Emptied, it keeps the floor, up to a power of two.
+        assert_eq!(log.rebase(5_000, 9), 100);
+        assert!(!log.trim(2_000_000, 10, 100, true));
+        assert!(log.trim(2_000_010, 10, 100, true));
+        assert_eq!(log.room(), 128);
+        assert!(!log.trim(3_000_000, 10, 100, true));
+        assert!(!log.trim(4_000_000, 10, 100, true));
+    }
+
+    /// A log emptied by a rebase that fills again slowly is trimmed once,
+    /// part way, then grows by doubling and is not trimmed again: at each
+    /// size twice its length is more than the room doubling gave it. One that
+    /// passes a quarter of its room within the period is not trimmed.
+    #[test]
+    fn a_log_that_fills_again_after_it_was_emptied_is_trimmed_at_most_once() {
+        for (per_look, trims) in [(1, 1), (100, 0)] {
+            let mut log = Log::default();
+            for first in 1..=1000 {
+                log.push(entry(first, first, Some(first), true));
+            }
+            assert_eq!(log.rebase(2_000, 1), 1000);
+            assert_eq!((log.len(), log.room()), (0, 1024));
+            let (mut done, mut next) = (0, 2_001);
+            for look in 0..10_000 {
+                for _ in 0..per_look {
+                    log.push(entry(next, next, Some(next), true));
+                    next += 1;
+                }
+                done += u32::from(log.trim(look, 10, 4, true));
+                if log.len() >= 5_000 {
+                    break;
+                }
+            }
+            assert_eq!(done, trims, "{per_look} batches a look");
+            assert_eq!(log.len(), 5_000);
+        }
+    }
+
+    /// The cost of one trim at the default bound, in its two worst
+    /// arrangements: a full log released to a quarter of its room, the most
+    /// batches a trim moves, its batches at the end of the buffer, past the
+    /// room it is trimmed to, so every one is moved, and three quarters of
+    /// the room given back; and a full log emptied by a rebase, nothing
+    /// moved and all but the floor given back. The times are printed and not
+    /// judged. Run it in release mode with `--nocapture` to read them.
+    #[test]
+    fn a_trim_of_a_full_log_released_to_a_quarter_or_emptied_prints_how_long_it_took() {
+        let cfg = crate::Config::new(1, 0, 0, 3, 0);
+        let max = cfg.max_batches;
+        let floor = cfg.release_step.max(cfg.pipeline);
+        for len in [max / 4, 0] {
+            let mut log = Log::default();
+            for first in 1..=max as u64 {
+                log.push(entry(first, first, Some(first), true));
+            }
+            assert_eq!(log.room(), max);
+            if len == 0 {
+                assert_eq!(log.rebase(2 * max as u64, 1), max);
+            } else {
+                assert_eq!(log.release_to((max - len) as u64), Some(max - len));
+            }
+            assert!(!log.trim(0, 1, floor, true));
+            let started = std::time::Instant::now();
+            let trimmed = std::hint::black_box(&mut log).trim(1, 1, floor, true);
+            let took = started.elapsed();
+            assert!(trimmed);
+            assert_eq!(log.room(), (2 * len).max(floor));
+            assert_eq!(log.len(), len);
+            if len > 0 {
+                assert_eq!(log.get(0).first, (max - len + 1) as u64);
+                assert_eq!(log.get(len - 1).last, max as u64);
+            }
+            println!(
+                "trim of a full log of {max} holding {len}: {} ns (room {} entries of {} bytes after it)",
+                took.as_nanos(),
+                log.room(),
+                size_of::<Entry>(),
+            );
+        }
     }
 
     /// The log as it was kept before its batches became a ring: a plain

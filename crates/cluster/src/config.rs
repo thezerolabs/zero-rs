@@ -90,6 +90,14 @@ pub struct Config {
     /// The most batches released in one step: one superblock write, then
     /// the removal of their files.
     pub release_step: usize,
+    /// How long the log must hold at most a quarter of the batches its room
+    /// has space for, at every tick, before it gives back the room it no
+    /// longer needs, at the first tick after that when every batch is
+    /// committed, no read waits and no write or release is under way. It
+    /// keeps room for twice its length, up to a power of two, and never less
+    /// than a release step or a pipeline of batches. Zero turns trimming
+    /// off.
+    pub trim_after: Nanos,
     /// The most bytes of a snapshot in one message. It must leave room for
     /// the rest of the message within the largest message the links carry.
     pub snapshot_chunk: usize,
@@ -128,6 +136,7 @@ impl Config {
             reads_waiting: 1024,
             commit_every: 16,
             release_step: 4096,
+            trim_after: 60_000_000_000,
             snapshot_chunk: 1 << 20,
             snapshot_window: 4,
             query_mode: QueryMode::Quorum,

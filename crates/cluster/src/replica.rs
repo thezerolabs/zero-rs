@@ -190,6 +190,9 @@ pub struct Counters {
     /// went missing, failed its checks, would be refused once installed, or
     /// its sender stopped answering.
     pub transfers_restarted: u64,
+    /// Times its log gave back room it no longer needed, after holding at
+    /// most a quarter of it for [`Config::trim_after`].
+    pub trims: u64,
 }
 
 /// One batch of a replica's log, as the replica sees it.
@@ -1030,6 +1033,23 @@ impl Replica {
         self.retry_fetches(now, out);
         self.scrub(now, out);
         self.progress(now, out);
+        self.trim(now);
+    }
+
+    /// Gives back the room of a log that has held at most a quarter of it
+    /// for `trim_after`, at a tick when nothing waits on the log: every batch
+    /// committed, no read waiting for its barrier, no write or release under
+    /// way. The trim starts only while no command waits on the log; one that
+    /// arrives meanwhile waits for it to end.
+    fn trim(&mut self, now: Nanos) {
+        let quiet = self.log.len() == self.log.index_after(self.commit)
+            && self.reads.is_empty()
+            && self.writes == 0
+            && !self.releasing;
+        let floor = self.cfg.release_step.max(self.cfg.pipeline);
+        if self.log.trim(now, self.cfg.trim_after, floor, quiet) {
+            self.counters.trims += 1;
+        }
     }
 
     /// Takes a message from a peer.
@@ -1465,6 +1485,13 @@ impl Replica {
     /// What it has done since it started.
     pub fn counters(&self) -> &Counters {
         &self.counters
+    }
+
+    /// How many batches its log has room for before it grows: the room of
+    /// the buffer that holds one entry of a fixed size per batch. The room
+    /// stays as the longest log left it, until a trim gives it back.
+    pub fn log_room(&self) -> usize {
+        self.log.room()
     }
 
     /// The last position its log can be read up to from its store: every
