@@ -343,6 +343,11 @@ pub(crate) struct UringFile {
     /// what it says of it is replaced.
     #[cfg(test)]
     fed: std::collections::VecDeque<(u64, i32)>,
+    /// Tests only: errors to refuse the next submissions with, each for
+    /// one, as the kernel does when it is short of memory (`EAGAIN`) or of
+    /// room for completions (`EBUSY`); the kernel takes nothing then.
+    #[cfg(test)]
+    refuse: std::collections::VecDeque<i32>,
 }
 
 impl UringFile {
@@ -380,6 +385,8 @@ impl UringFile {
             misalign: false,
             #[cfg(test)]
             fed: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            refuse: std::collections::VecDeque::new(),
         }
     }
 
@@ -751,6 +758,9 @@ impl UringFile {
 
     #[cfg(test)]
     fn submit(&mut self) -> io::Result<usize> {
+        if let Some(errno) = self.refuse.pop_front() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
         match self.take_at_most.take() {
             None => self.ring().submit(),
             Some(0) => Err(io::Error::from_raw_os_error(libc::EAGAIN)),
@@ -1897,7 +1907,8 @@ mod tests {
         let Some((dir, mut f)) = file("refused") else {
             return;
         };
-        f.take_at_most = Some(0);
+        // Refused each time it is entered, up to the bound and once more.
+        f.refuse.extend([libc::EAGAIN; RESUBMITS as usize + 1]);
         assert!(f.begin_write_sync(0, vec![7; 4096]).is_err());
         assert!(f.poll_write_sync().is_none(), "nothing is in flight");
         // Nothing is written, and nothing waited for a write or a sync.
@@ -1905,6 +1916,123 @@ mod tests {
         drop(f);
         assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), 0);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// How many times a submission refused for want of resources is
+    /// entered again, and the pause before the first time; each pause
+    /// after it is twice the one before.
+    const RESUBMITS: u32 = 4;
+    const RESUBMIT_PAUSE: Duration = Duration::from_millis(1);
+
+    /// The pauses of a submission refused past the bound, in all.
+    fn paused() -> Duration {
+        RESUBMIT_PAUSE * ((1 << RESUBMITS) - 1)
+    }
+
+    #[test]
+    fn a_submission_refused_for_want_of_resources_is_entered_again_and_writes_once() {
+        if file("refused-again").is_none() {
+            return;
+        }
+        for errno in [libc::EAGAIN, libc::EBUSY] {
+            for k in 1..=RESUBMITS {
+                let (dir, mut f) = file("refused-again").unwrap();
+                f.refuse.extend(std::iter::repeat_n(errno, k as usize));
+                let data = vec![k as u8; 4096];
+                f.begin_write_sync(0, data.clone())
+                    .unwrap_or_else(|e| panic!("errno {errno}, {k} refusals: {e}"));
+                assert!(f.refuse.is_empty(), "errno {errno}, {k} refusals");
+                assert_eq!(
+                    finish(&mut f).expect("done within five seconds").ok(),
+                    Some(()),
+                    "errno {errno}, {k} refusals"
+                );
+                // The write and its sync were queued once, and the write
+                // was made once.
+                assert_eq!(f.pushed, 2, "errno {errno}, {k} refusals");
+                assert_eq!(f.len().unwrap(), 4096, "errno {errno}, {k} refusals");
+                assert_reads(&f, &data);
+                // And the ring takes the next write as before.
+                f.begin_write_sync(4096, vec![9; 512]).unwrap();
+                assert_eq!(finish(&mut f).and_then(Result::ok), Some(()));
+                assert_eq!(f.len().unwrap(), 4096 + 512);
+                drop(f);
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_submission_refused_past_the_bound_gives_the_ring_up_within_its_pauses() {
+        let Some((dir, mut f)) = file("refused-past") else {
+            return;
+        };
+        f.refuse.extend([libc::EAGAIN; RESUBMITS as usize + 1]);
+        let start = Instant::now();
+        assert!(f.begin_write_sync(0, vec![7; 4096]).is_err());
+        let took = start.elapsed();
+        assert!(
+            f.refuse.is_empty(),
+            "entered {} times too few",
+            f.refuse.len()
+        );
+        assert!(took >= paused(), "it gave up after {took:?}");
+        assert!(took < paused() + Duration::from_secs(1), "{took:?}");
+        // Nothing is in flight or written, and the ring takes nothing more.
+        assert!(f.poll_write_sync().is_none());
+        assert!(f.begin_write_sync(0, vec![7; 4096]).is_err());
+        assert_eq!(f.pushed, 2);
+        assert_eq!(f.len().unwrap(), 0);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_direct_write_refused_for_want_of_resources_is_entered_again_and_writes_once() {
+        let base = std::env::temp_dir();
+        let Some((dir, mut f)) = file_under(&base, "direct-refused", true) else {
+            return;
+        };
+        let Some(align) = f.direct().map(|d| d.align) else {
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        f.refuse.extend([libc::EAGAIN; RESUBMITS as usize]);
+        let data = vec![3; align];
+        f.begin_write_sync(0, data.clone()).unwrap();
+        assert!(f.refuse.is_empty());
+        wait_done(&mut f).unwrap();
+        assert_eq!(f.pushed, 1);
+        assert_reads(&f, &data);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_dropped_with_a_write_the_kernel_never_ends_holds_up_its_own_thread_only() {
+        if file("left-behind").is_none() {
+            return;
+        }
+        for setup in SETUPS {
+            let (sent, got) = std::sync::mpsc::channel();
+            // The ring is made, and owned, by the thread that writes first:
+            // here, the one that drops the file.
+            let left = std::thread::spawn(move || {
+                let (mut f, read, full) = stuck_pipe(setup);
+                f.begin_write_sync(0, vec![1; 4096]).unwrap();
+                sent.send((read, full)).unwrap();
+                drop(f);
+            });
+            let (mut read, full) = got.recv_timeout(Duration::from_secs(10)).unwrap();
+            // The thread waits in the drop for as long as the kernel has the
+            // write; the caller does not.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!left.is_finished(), "{setup:?}: the drop did not wait");
+            // Room in the pipe: the write ends, and so does the thread.
+            let mut room = vec![0u8; full];
+            std::io::Read::read_exact(&mut read, &mut room).unwrap();
+            left.join().unwrap();
+        }
     }
 
     #[test]
