@@ -126,7 +126,9 @@ start of the unit the last batch starts in to the end of that batch. An
 open that finds a whole copy puts it back where it was, and syncs it,
 before it reads the log; one that is not whole is a copy whose write did
 not finish, made before anything was written again, and is removed (D508).
-0.2 ignores the file.
+0.2 ignores the file, so after a crash open the log once with this version
+before 0.2 runs on it: 0.2 can cut the batch the copy holds and write over
+it, and this version would put the copy back over what 0.2 wrote.
 
 ## What an open refuses, and what to do
 

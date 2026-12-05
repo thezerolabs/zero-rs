@@ -374,7 +374,9 @@ fn a_write_at_open_that_fails_part_way_leaves_a_log_the_next_open_reads() {
 /// the middle of that write can leave a block of it as noise on a disk that
 /// writes in blocks, though every byte written is one that was there. The
 /// batch was acknowledged: the next open puts back the copy the open kept
-/// of what it was writing, holds the batch, and leaves no copy (D508).
+/// of what it was writing, holds the batch, and leaves no copy (D508). So
+/// does an open after a crash that left the same block as noise while the
+/// open before it put the copy back.
 #[test]
 fn a_block_of_the_last_batch_left_as_noise_while_an_open_writes_it_again_is_never_cut_off() {
     // What is left as noise; how many batches, each of one record of how
@@ -430,21 +432,29 @@ fn a_block_of_the_last_batch_left_as_noise_while_an_open_writes_it_again_is_neve
             own,
             "{what}: the block at {block} is not one the batch holds"
         );
-        let plan = Arc::new(Mutex::new(Plan {
-            made: 0,
-            cut: None,
-            noise: Some((name, noise)),
-        }));
-        let dir = CutDir {
-            inner: disk.dir("wal"),
-            plan: plan.clone(),
-        };
-        let _ = Wal::open(Arc::new(dir), config());
-        assert!(
-            plan.lock().unwrap().noise.is_none(),
-            "{what}: the open did not write the block at {block} again"
-        );
-        disk.crash();
+        // The open that writes the batch again, and the one after it, which
+        // puts back the copy: each is stopped by a crash that leaves the
+        // block as noise.
+        for which in ["writes the batch again", "puts back the copy"] {
+            let plan = Arc::new(Mutex::new(Plan {
+                made: 0,
+                cut: None,
+                noise: Some((name.clone(), noise)),
+            }));
+            let dir = CutDir {
+                inner: disk.dir("wal"),
+                plan: plan.clone(),
+            };
+            assert!(
+                Wal::open(Arc::new(dir), config()).is_err(),
+                "{what}: the open that {which} went on"
+            );
+            assert!(
+                plan.lock().unwrap().noise.is_none(),
+                "{what}: the open that {which} did not write the block at {block}"
+            );
+            disk.crash();
+        }
         match Wal::open(disk.dir("wal"), config()) {
             Ok(mut wal) => {
                 if let Err(e) = holds(&mut wal, &model) {

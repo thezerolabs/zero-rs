@@ -500,33 +500,28 @@ fn read_full(file: &dyn File, at: u64, buf: &mut [u8]) -> io::Result<usize> {
     Ok(got)
 }
 
-/// The copy an open left of what it was writing again at the end of the
-/// log, if the file holds a whole one (D508).
-fn read_copy(dir: &dyn Dir) -> io::Result<Option<Rewrite>> {
+/// What the file of the copy an open left of what it was writing again at
+/// the end of the log holds (D508).
+fn read_copy(dir: &dyn Dir) -> io::Result<Vec<u8>> {
     let file = dir.open(COPY_NAME)?;
     let mut b = vec![0u8; file.len()? as usize];
     let got = read_full(&*file, 0, &mut b)?;
-    Ok(Rewrite::decode(&b[..got]))
+    b.truncate(got);
+    Ok(b)
 }
 
 /// Keeps a copy of the bytes from `start` to `stop` of segment `seq`, and
 /// of its header, in a file of its own, durable under its name, before an
 /// open writes them again in place (D508).
 fn keep_copy(dir: &dyn Dir, file: &dyn File, seq: u64, start: u64, stop: u64) -> io::Result<()> {
-    let mut header = vec![0u8; SEG_HEADER];
-    let mut bytes = vec![0u8; (stop - start) as usize];
-    if read_full(file, 0, &mut header)? < header.len()
-        || read_full(file, start, &mut bytes)? < bytes.len()
-    {
+    let mut record = Rewrite::buffer((stop - start) as usize);
+    let header = Rewrite::header_mut(&mut record);
+    let short = read_full(file, 0, header)? < header.len();
+    let bytes = Rewrite::bytes_mut(&mut record);
+    if short || read_full(file, start, bytes)? < bytes.len() {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    let record = Rewrite {
-        seq,
-        offset: start,
-        header,
-        bytes,
-    }
-    .encode();
+    Rewrite::seal(&mut record, seq, start);
     let mut copy = if dir.exists(COPY_NAME)? {
         dir.open(COPY_NAME)?
     } else {
@@ -544,7 +539,7 @@ fn keep_copy(dir: &dyn Dir, file: &dyn File, seq: u64, start: u64, stop: u64) ->
 /// holds what was copied, but for blocks a crash left as noise. A segment
 /// whose header is neither the one copied nor noise is not the one copied:
 /// segment files were put back beside the copy, and the open refuses.
-fn put_back(dir: &dyn Dir, names: &[String], copy: &Rewrite) -> Result<(), LogError> {
+fn put_back(dir: &dyn Dir, names: &[String], copy: &Rewrite<'_>) -> Result<(), LogError> {
     let name = segment_name(copy.seq);
     let refuse = || {
         corrupt(
@@ -566,7 +561,7 @@ fn put_back(dir: &dyn Dir, names: &[String], copy: &Rewrite) -> Result<(), LogEr
     if !fits || (head != copy.header && !segment_noise(&head)) {
         return Err(refuse());
     }
-    file.write_at(copy.offset, &copy.bytes)?;
+    file.write_at(copy.offset, copy.bytes)?;
     file.sync()?;
     Ok(())
 }
@@ -993,14 +988,14 @@ impl Wal {
         // The copy goes back where it was before anything reads the log. A
         // copy that is not whole was cut short before anything was written
         // again, and is only removed (D508).
-        let put_back_copy = if names.iter().any(|n| n == COPY_NAME)
-            && let Some(copy) = read_copy(&*dir)?
-        {
-            put_back(&*dir, &names, &copy)?;
-            true
-        } else {
-            false
-        };
+        let mut put_back_copy = false;
+        if names.iter().any(|n| n == COPY_NAME) {
+            let record = read_copy(&*dir)?;
+            if let Some(copy) = Rewrite::decode(&record) {
+                put_back(&*dir, &names, &copy)?;
+                put_back_copy = true;
+            }
+        }
         // What a close in order recorded. It is trusted only if the log ends
         // exactly where it says, and it is gone before anything is written.
         let marked = names.iter().any(|n| n == CLOSED_NAME);

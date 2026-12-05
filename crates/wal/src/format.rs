@@ -423,43 +423,59 @@ impl Closed {
 /// the end of the log, while it writes it (D508).
 pub(crate) const COPY_NAME: &str = "settle";
 const COPY_MAGIC: [u8; 8] = *b"ZRWALS\0\x01";
+/// The bytes of a copy before the segment's header and the bytes copied.
 const COPY_HEADER: usize = 40;
 
 /// What an open was writing again at the end of the log: `bytes`, at
 /// `offset` in segment `seq`, as they were before it wrote them, and the
 /// segment's header as it was then (D508).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Rewrite {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rewrite<'a> {
     /// The segment.
     pub seq: u64,
     /// Where in it the bytes go.
     pub offset: u64,
     /// The segment's header, [`SEG_HEADER`] bytes.
-    pub header: Vec<u8>,
+    pub header: &'a [u8],
     /// The bytes.
-    pub bytes: Vec<u8>,
+    pub bytes: &'a [u8],
 }
 
-impl Rewrite {
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        debug_assert_eq!(self.header.len(), SEG_HEADER);
-        let mut out = Vec::with_capacity(COPY_HEADER + SEG_HEADER + self.bytes.len());
-        out.extend_from_slice(&COPY_MAGIC);
-        out.extend_from_slice(&self.seq.to_le_bytes());
-        out.extend_from_slice(&self.offset.to_le_bytes());
-        out.extend_from_slice(&(self.bytes.len() as u64).to_le_bytes());
-        let mut body = self.header.clone();
-        body.extend_from_slice(&self.bytes);
-        out.extend_from_slice(&crc32c(&body).to_le_bytes());
-        let crc = crc32c(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&body);
-        out
+impl Rewrite<'_> {
+    /// A copy of `len` bytes, zeros: the segment's header is read into
+    /// [`Rewrite::header_mut`], the bytes into [`Rewrite::bytes_mut`], and
+    /// the copy is then sealed with [`Rewrite::seal`]. The bytes are read
+    /// into it once, and held once.
+    pub(crate) fn buffer(len: usize) -> Vec<u8> {
+        vec![0u8; COPY_HEADER + SEG_HEADER + len]
+    }
+
+    pub(crate) fn header_mut(record: &mut [u8]) -> &mut [u8] {
+        &mut record[COPY_HEADER..COPY_HEADER + SEG_HEADER]
+    }
+
+    pub(crate) fn bytes_mut(record: &mut [u8]) -> &mut [u8] {
+        &mut record[COPY_HEADER + SEG_HEADER..]
+    }
+
+    /// Fills in the head of `record`, a [`Rewrite::buffer`] that holds the
+    /// segment's header and the bytes: a copy of them at `offset` in
+    /// segment `seq`.
+    pub(crate) fn seal(record: &mut [u8], seq: u64, offset: u64) {
+        let len = (record.len() - COPY_HEADER - SEG_HEADER) as u64;
+        record[..8].copy_from_slice(&COPY_MAGIC);
+        record[8..16].copy_from_slice(&seq.to_le_bytes());
+        record[16..24].copy_from_slice(&offset.to_le_bytes());
+        record[24..32].copy_from_slice(&len.to_le_bytes());
+        let body = crc32c(&record[COPY_HEADER..]);
+        record[32..36].copy_from_slice(&body.to_le_bytes());
+        let head = crc32c(&record[..COPY_HEADER - 4]);
+        record[COPY_HEADER - 4..COPY_HEADER].copy_from_slice(&head.to_le_bytes());
     }
 
     /// The copy `b` holds, if it is whole: a write of it that a crash or a
     /// failure cut short holds none.
-    pub(crate) fn decode(b: &[u8]) -> Option<Rewrite> {
+    pub(crate) fn decode(b: &[u8]) -> Option<Rewrite<'_>> {
         if b.len() < COPY_HEADER + SEG_HEADER || b[..8] != COPY_MAGIC {
             return None;
         }
@@ -473,8 +489,8 @@ impl Rewrite {
         Some(Rewrite {
             seq: u64_at(b, 8),
             offset: u64_at(b, 16),
-            header: body[..SEG_HEADER].to_vec(),
-            bytes: body[SEG_HEADER..].to_vec(),
+            header: &body[..SEG_HEADER],
+            bytes: &body[SEG_HEADER..],
         })
     }
 }
@@ -3183,15 +3199,28 @@ mod tests {
 
     #[test]
     fn a_copy_of_the_end_of_the_log_reads_back_only_whole() {
-        let copy = Rewrite {
-            seq: 7,
-            offset: 8192,
-            header: (0..SEG_HEADER as u8).collect(),
-            bytes: vec![0xa5; 5000],
+        let copy = |len: usize| {
+            let mut b = Rewrite::buffer(len);
+            for (i, x) in Rewrite::header_mut(&mut b).iter_mut().enumerate() {
+                *x = i as u8;
+            }
+            Rewrite::bytes_mut(&mut b).fill(0xa5);
+            Rewrite::seal(&mut b, 7, 8192);
+            b
         };
-        let b = copy.encode();
+        let b = copy(5000);
         assert_eq!(b.len(), COPY_HEADER + SEG_HEADER + 5000);
-        assert_eq!(Rewrite::decode(&b), Some(copy.clone()));
+        let header: Vec<u8> = (0..SEG_HEADER as u8).collect();
+        let bytes = vec![0xa5; 5000];
+        assert_eq!(
+            Rewrite::decode(&b),
+            Some(Rewrite {
+                seq: 7,
+                offset: 8192,
+                header: &header,
+                bytes: &bytes,
+            })
+        );
         // A write of it cut short, at any length.
         for len in 0..b.len() {
             assert!(Rewrite::decode(&b[..len]).is_none(), "{len}");
@@ -3206,10 +3235,10 @@ mod tests {
         longer.push(0);
         assert!(Rewrite::decode(&longer).is_none());
         // Nothing to copy but the header.
-        let empty = Rewrite {
-            bytes: Vec::new(),
-            ..copy
-        };
-        assert_eq!(Rewrite::decode(&empty.encode()), Some(empty));
+        let empty = copy(0);
+        assert_eq!(
+            Rewrite::decode(&empty).map(|c| (c.seq, c.offset, c.header.len(), c.bytes.len())),
+            Some((7, 8192, SEG_HEADER, 0))
+        );
     }
 }
