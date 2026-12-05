@@ -8,8 +8,8 @@
 //! segment is made whole, of zeros and durable, before it is used, and the
 //! next one is made ahead while the current one fills. Its layout is that of
 //! a segment of a replica's log ([`zr_wal::segments`]): units of 4096 bytes
-//! (of the device's alignment, where that is larger), the first of which is
-//! the segment's header.
+//! (of the write unit of the directory's files, where that is larger, D498),
+//! the first of which is the segment's header.
 //!
 //! * The header carries the segment's number and size, the size of a unit
 //!   and the secret, and the epoch of the journal in the field a replica
@@ -82,7 +82,7 @@ use zr_core::{Lsn, Records, StoreError};
 use zr_io::{Dir, File, Pending};
 use zr_wal::batch::BATCH_HEADER;
 use zr_wal::segments::{
-    Item, ItemKind, Layout, MIN_SEGMENT_UNITS, MIN_UNIT, Mark, ReplicaSegment, check_replica_frame,
+    Item, ItemKind, Layout, MIN_SEGMENT_UNITS, Mark, ReplicaSegment, check_replica_frame,
     encode_replica_frame, scan_segment,
 };
 use zr_wal::{BatchHeader, LogSecret, encode_batch};
@@ -200,12 +200,15 @@ pub(crate) struct Journal {
     out: Vec<u8>,
 }
 
-/// The layout of a journal on a device that aligns its writes to `align`
-/// bytes.
-fn layout_for(align: usize, secret: LogSecret) -> Result<Layout, StoreError> {
-    Layout::new(Shape::unit_for(align), secret).ok_or_else(|| {
+/// The layout of a journal whose segments are files of a directory with
+/// the write unit `unit` ([`Dir::write_unit`]): units of that size, and of
+/// 4096 bytes at least, so that no write goes into a unit that holds what
+/// was acknowledged before it (D498).
+fn layout_for(unit: usize, secret: LogSecret) -> Result<Layout, StoreError> {
+    Layout::new(Shape::unit_for(unit), secret).ok_or_else(|| {
         StoreError::Invalid(format!(
-            "the device aligns its writes to {align} bytes, which no unit of a journal can be"
+            "the files of the journal's directory have a write unit of {unit} bytes, which no \
+             unit of a journal can be"
         ))
     })
 }
@@ -508,10 +511,10 @@ impl Journal {
             .collect();
         numbers.sort_unstable();
         let secret = LogSecret::new(settings.secret);
-        let Some(first) = numbers.first() else {
+        if numbers.is_empty() {
             return Journal::start(dir, settings, after);
-        };
-        let layout = layout_for(dir.open(&segment_name(*first))?.direct_align(), secret)?;
+        }
+        let layout = layout_for(dir.write_unit(), secret)?;
         let units = segment_units(layout, settings.segment_bytes, settings.max_batch_bytes)?;
 
         let mut reading = Reading {
@@ -612,10 +615,10 @@ impl Journal {
             return Err(BackError::Damage(damage_at(0, 0, 0, 0)));
         }
         let secret = LogSecret::new(settings.secret);
-        // Settings no device takes are refused before anything is made.
-        if let Some(smallest) = Layout::new(MIN_UNIT, secret) {
-            segment_units(smallest, settings.segment_bytes, settings.max_batch_bytes)?;
-        }
+        // Settings the directory's unit does not take are refused before
+        // anything is made.
+        let layout = layout_for(dir.write_unit(), secret)?;
+        let units = segment_units(layout, settings.segment_bytes, settings.max_batch_bytes)?;
         let name = segment_name(1);
         remove_if_present(&*dir, &name)?;
         let mut making = dir.begin_prepare(&name, settings.segment_bytes);
@@ -627,18 +630,6 @@ impl Journal {
         };
         made?;
         let mut file = dir.open(&name)?;
-        let layout = layout_for(file.direct_align(), secret)?;
-        let units = match segment_units(layout, settings.segment_bytes, settings.max_batch_bytes) {
-            Ok(units) => units,
-            Err(e) => {
-                // The file holds nothing; if it stays, the next open
-                // removes it.
-                drop(file);
-                let _ = dir.remove(&name);
-                let _ = dir.sync();
-                return Err(e.into());
-            }
-        };
         let mut out = Vec::new();
         write_header(
             &mut *file,
@@ -1111,6 +1102,7 @@ impl Reading<'_> {
 mod tests {
     use zr_io::{Faults, SimClock, SimDisk};
     use zr_testkit::stores::{IoSteps, StepKind};
+    use zr_wal::segments::MIN_UNIT;
 
     use super::*;
 

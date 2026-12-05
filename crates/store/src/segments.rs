@@ -117,9 +117,9 @@ impl Shape {
         })
     }
 
-    /// The size of a unit for a device that aligns its writes to `align`
-    /// bytes: the larger of 4096 and that. It is fixed when the store is
-    /// made.
+    /// The size of a unit for files whose write unit, or the alignment
+    /// their direct writes need, is `align` bytes: the larger of 4096 and
+    /// that. It is fixed when the store is made.
     pub fn unit_for(align: usize) -> u32 {
         u32::try_from(align).unwrap_or(u32::MAX).max(MIN_UNIT)
     }
