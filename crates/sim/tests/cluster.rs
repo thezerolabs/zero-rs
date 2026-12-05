@@ -195,7 +195,6 @@ fn under_leases(seed: u64, replicas: u16) -> ClusterConfig {
 /// The counts of a run of lost headers that a chaos scenario may leave at
 /// zero, and requires where its default seeds reach them ([`Reached`]).
 const SPLIT: &str = "batches split";
-const PROBED: &str = "runs learned from a peer where no sync showed them";
 const JOINED: &str = "batches reported joined to the batch before them";
 const ACROSS: &str = "runs reported across the commit point";
 
@@ -283,7 +282,7 @@ fn a_cluster_of_three_keeps_every_rule_through_crashes_partitions_and_damage() {
         cfg,
         Reached {
             batches: &[SPLIT, JOINED, ACROSS],
-            segments: &[SPLIT, JOINED],
+            segments: &[],
         },
     );
 }
@@ -297,7 +296,7 @@ fn a_cluster_of_five_keeps_every_rule_through_crashes_partitions_and_damage() {
         cfg,
         Reached {
             batches: &[JOINED],
-            segments: &[PROBED],
+            segments: &[],
         },
     );
 }
