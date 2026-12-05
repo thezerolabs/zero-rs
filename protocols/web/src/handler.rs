@@ -51,8 +51,8 @@ use bytes::Bytes;
 use zr_core::{Nanos, Position, Refusal, RefusalCode};
 use zr_gateway::{Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
 use zr_http::{
-    EventStream, HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, Lagging, State,
-    Step, Version, WsAction, WsSession, event_id,
+    EventStream, Filtered, HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, Lagging,
+    State, Step, Version, WsAction, WsSession, event_id,
 };
 
 use crate::error::{error_body, error_response, refusal_name, refusal_response};
@@ -105,11 +105,18 @@ pub struct WebLimits {
     /// subscriptions are ended. Zero turns both off. The pings a binding
     /// asks an event stream to send are sent either way.
     pub keep_alive: Nanos,
+    /// The most an event stream holds of the events pushed before its
+    /// response begins, in bytes, which is also charged to the memory
+    /// budget. A subscription whose next push does not fit is ended and
+    /// subscribed again after what was sent once the response has begun,
+    /// so what it has still to catch up on waits in the log, not here.
+    pub max_pending_events: usize,
 }
 
 impl Default for WebLimits {
     /// A 1 MiB body, 1024 open exchanges, 4096 open gateway requests, 1 MiB
-    /// WebSocket messages and a keep-alive every 15 seconds.
+    /// WebSocket messages, a keep-alive every 15 seconds and 256 KiB of
+    /// events held before an event stream's response begins.
     fn default() -> WebLimits {
         WebLimits {
             max_body: 1024 * 1024,
@@ -117,6 +124,7 @@ impl Default for WebLimits {
             max_requests: 4096,
             max_ws_message: ws::DEFAULT_MAX_MESSAGE,
             keep_alive: 15 * SECOND,
+            max_pending_events: 256 * 1024,
         }
     }
 }
@@ -481,6 +489,7 @@ pub struct WebTally {
     opened: AtomicU64,
     closed: AtomicU64,
     requests: AtomicU64,
+    checked: AtomicU64,
 }
 
 impl WebTally {
@@ -510,6 +519,12 @@ impl WebTally {
     /// when it ended. What the gateway refused is not counted.
     pub fn requests(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
+    }
+
+    /// Requests checked against the hosts and origins the listener lets
+    /// in.
+    pub fn checked(&self) -> u64 {
+        self.checked.load(Ordering::Relaxed)
     }
 
     fn add(count: &AtomicU64, n: u64) {
@@ -1018,9 +1033,9 @@ impl GatewayHandler {
                 filtered.clear();
                 let sent = match &events.stream.filter {
                     Some(filter) => filter.data(&body, &mut filtered),
-                    None => Some(&body[..]),
+                    None => Filtered::Send(&body[..]),
                 };
-                if let Some(sent) = sent {
+                if let Filtered::Send(sent) = sent {
                     let mut id = std::mem::take(&mut self.ids);
                     id.clear();
                     match &events.stream.filter {
@@ -1376,6 +1391,7 @@ impl GatewayHandler {
         // A host the listener does not answer for, or a page of an origin it
         // does not let in, is turned away before any binding sees the
         // request.
+        self.add_to_tally(|t| &t.checked, 1);
         if let Err(response) = self.policy().check(&request) {
             out.push(HttpOut::Response { stream, response });
             return;
@@ -1421,6 +1437,7 @@ impl HttpHandler for GatewayHandler {
         if head.method.as_ref() == b"CONNECT" || !head.protocol.is_empty() {
             return None;
         }
+        self.add_to_tally(|t| &t.checked, 1);
         if let Err(response) = self.policy().check(head) {
             return Some(response);
         }
@@ -1461,7 +1478,7 @@ impl HttpHandler for GatewayHandler {
         )
     }
 
-    fn body_limit(&self, head: &HttpRequest) -> usize {
+    fn body_limit(&self, _stream: u64, head: &HttpRequest) -> usize {
         self.router
             .route(head)
             .and_then(|binding| binding.body_limit(head))
@@ -1852,6 +1869,7 @@ mod tests {
         assert_eq!(limits.max_requests, 4096);
         assert_eq!(limits.max_ws_message, 1 << 20);
         assert_eq!(limits.keep_alive, 15 * SECOND);
+        assert_eq!(limits.max_pending_events, 256 << 10);
     }
 
     #[test]

@@ -562,9 +562,9 @@ fn head_is_accepted_where_get_is() {
 #[test]
 fn body_limits_come_from_the_binding_or_else_the_handler() {
     let f = Fixture::plain();
-    assert_eq!(f.handler.body_limit(&post("/blobs", b"")), 16 << 20);
-    assert_eq!(f.handler.body_limit(&post("/c/x", b"")), 1 << 20);
-    assert_eq!(f.handler.body_limit(&post("/q/x", b"")), 1 << 20);
+    assert_eq!(f.handler.body_limit(1, &post("/blobs", b"")), 16 << 20);
+    assert_eq!(f.handler.body_limit(1, &post("/c/x", b"")), 1 << 20);
+    assert_eq!(f.handler.body_limit(1, &post("/q/x", b"")), 1 << 20);
 
     let limits = WebLimits {
         max_body: 77,
@@ -572,11 +572,11 @@ fn body_limits_come_from_the_binding_or_else_the_handler() {
     };
     // A request no binding handles.
     let f = Fixture::plain_with(limits.clone());
-    assert_eq!(f.handler.body_limit(&post("/elsewhere", b"")), 77);
-    assert_eq!(f.handler.body_limit(&post("/c/x", b"")), 1 << 20);
+    assert_eq!(f.handler.body_limit(1, &post("/elsewhere", b"")), 77);
+    assert_eq!(f.handler.body_limit(1, &post("/c/x", b"")), 1 << 20);
     // A binding that names no limit.
     let f = Fixture::with(Router::new().mount(Arc::new(Whoami("/"))), limits);
-    assert_eq!(f.handler.body_limit(&post("/anything", b"")), 77);
+    assert_eq!(f.handler.body_limit(1, &post("/anything", b"")), 77);
 }
 
 #[test]

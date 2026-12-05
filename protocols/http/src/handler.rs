@@ -79,8 +79,9 @@ pub trait HttpHandler: Send {
     /// framing layer answers anything larger without calling `request`:
     /// with 413, or as [`HttpHandler::too_large`] says. Where it is 0, a
     /// client that expects `100 Continue` is never sent one. `head` has an
-    /// empty body.
-    fn body_limit(&self, head: &HttpRequest) -> usize;
+    /// empty body. It is asked once [`HttpHandler::head`] has let the
+    /// request through, under the same `stream`.
+    fn body_limit(&self, stream: u64, head: &HttpRequest) -> usize;
 
     /// The head of a request arrived, and none of its body has been looked
     /// at: `head` has an empty body, and says whether it came as early data.

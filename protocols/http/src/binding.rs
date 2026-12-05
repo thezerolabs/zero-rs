@@ -107,6 +107,12 @@ pub struct EventStream {
     pub once: bool,
     /// What the stream does when a subscription falls behind.
     pub lagging: Lagging,
+    /// Positions to rewind to, at most one for each partition, sorted by
+    /// partition: a subscription whose subscribe names no position, and so
+    /// starts from now, is subscribed again after the floor of its
+    /// partition once its first answer says which partition that is, if
+    /// the floor is before that answer. Empty for none.
+    pub floors: Vec<Position>,
 }
 
 impl EventStream {
@@ -119,6 +125,7 @@ impl EventStream {
             filter: None,
             once: false,
             lagging: Lagging::Tell,
+            floors: Vec::new(),
         }
     }
 
@@ -145,6 +152,15 @@ impl EventStream {
         self.lagging = lagging;
         self
     }
+
+    /// Rewinds each subscription that starts from now to the floor of its
+    /// partition in `floors`, as [`floors`](EventStream::floors) says.
+    pub fn with_floors(mut self, mut floors: Vec<Position>) -> EventStream {
+        floors.sort_unstable_by_key(|floor| floor.partition);
+        floors.dedup_by_key(|floor| floor.partition);
+        self.floors = floors;
+        self
+    }
 }
 
 impl std::fmt::Debug for EventStream {
@@ -155,6 +171,7 @@ impl std::fmt::Debug for EventStream {
             .field("filter", &self.filter.is_some())
             .field("once", &self.once)
             .field("lagging", &self.lagging)
+            .field("floors", &self.floors)
             .finish()
     }
 }
@@ -192,19 +209,43 @@ pub enum Lagging {
     Resume,
 }
 
+/// The longest event id an event stream sends, in bytes. A client sends the
+/// id of the last event it had back in `last-event-id` when it reconnects,
+/// so an id must fit the smallest limit on a request's head, HTTP/1.1's,
+/// with room to spare for the rest of the head. An event whose id would be
+/// longer is sent without one, and the client keeps the id it had.
+pub const MAX_EVENT_ID: usize = 6144;
+
+/// What an event stream does with one push, as its [`EventFilter`] says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filtered<'a> {
+    /// Sends an event with this data.
+    Send(&'a [u8]),
+    /// Sends nothing for it.
+    Skip,
+    /// Ends the stream: the push says the stream must not go on, as when
+    /// what the caller may see has changed and the client has to ask
+    /// again. The stream sends an event with no data whose id counts the
+    /// push as had, so that a client that reconnects resumes after it, and
+    /// ends.
+    End,
+}
+
 /// Decides what each push of an event stream is sent as.
 pub trait EventFilter: Send {
-    /// The data of the event `body` is sent as: `body` itself, or what the
-    /// filter wrote to `out`; or `None` to send nothing for it. `out` is
-    /// empty when the filter is called, and is kept from one push to the
-    /// next, so that a filter that writes the data anew need not allocate.
-    fn data<'a>(&self, body: &'a [u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]>;
+    /// What is sent for `body`: an event whose data is `body` itself or
+    /// what the filter wrote to `out`, nothing, or the end of the stream.
+    /// `out` is empty when the filter is called, and is kept from one push
+    /// to the next, so that a filter that writes the data anew need not
+    /// allocate.
+    fn data<'a>(&self, body: &'a [u8], out: &'a mut Vec<u8>) -> Filtered<'a>;
 
     /// Writes the id of an event to `out` from `at`: the position each
     /// subscription of the stream has got to, in the order of the step's
     /// messages, or `None` for one that has not been answered yet. Each
     /// subscriber has had everything published for its key up to its
-    /// position. The id must hold no line end and no NUL.
+    /// position. The id must hold no line end and no NUL; one that is
+    /// empty or longer than [`MAX_EVENT_ID`] is not sent.
     ///
     /// The default writes what [`event_id`] does.
     fn id(&self, at: &[Option<Position>], out: &mut Vec<u8>) {

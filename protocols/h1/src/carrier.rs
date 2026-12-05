@@ -438,7 +438,10 @@ impl<H: HttpHandler> H1Carrier<H> {
             self.turn_down(response, body_follows, conn, gateway, now);
             return;
         }
-        let limit = body_limit_within(self.handler.body_limit(&request), gateway.budget());
+        let limit = body_limit_within(
+            self.handler.body_limit(self.exchange.stream, &request),
+            gateway.budget(),
+        );
         if length > limit as u64 {
             let stream = self.exchange.stream;
             if let Some(response) = self.handler.too_large(stream, &request, gateway) {

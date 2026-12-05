@@ -152,7 +152,10 @@ impl<H: HttpHandler> H2Carrier<H> {
                     self.answer_at_once(id, response, gateway);
                     return;
                 }
-                let limit = body_limit_within(self.handler.body_limit(&request), gateway.budget());
+                let limit = body_limit_within(
+                    self.handler.body_limit(u64::from(id), &request),
+                    gateway.budget(),
+                );
                 if let Some(length) = content_length.filter(|&length| length > limit as u64) {
                     self.open_stream(id, stream);
                     match self.handler.too_large(u64::from(id), &request, gateway) {

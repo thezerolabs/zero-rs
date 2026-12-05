@@ -1056,7 +1056,7 @@ impl<H: HttpHandler> H3Carrier<H> {
             return Ok(());
         }
         let body_limit =
-            body_limit_within(self.handler.body_limit(&head.request), gateway.budget());
+            body_limit_within(self.handler.body_limit(id, &head.request), gateway.budget());
         if let Some(length) = head.content_length.filter(|&n| n > body_limit as u64) {
             match self.handler.too_large(id, &head.request, gateway) {
                 Some(response) => {

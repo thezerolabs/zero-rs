@@ -120,7 +120,7 @@ impl HttpHandler for Script {
         turned_down(head).then(who_are_you)
     }
 
-    fn body_limit(&self, head: &HttpRequest) -> usize {
+    fn body_limit(&self, _stream: u64, head: &HttpRequest) -> usize {
         assert!(head.body.is_empty(), "the head has no body");
         if head.path_str().starts_with("/small") {
             8

@@ -47,7 +47,8 @@ use serde::de::{DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess
 use zr_core::{Lsn, Nanos, Position};
 use zr_gateway::Message;
 use zr_http::{
-    EventFilter, EventStream, HttpRequest, Lagging, Ping, Step, percent_decode, position_text,
+    EventFilter, EventStream, Filtered, HttpRequest, Lagging, Ping, Step, percent_decode,
+    position_text,
 };
 
 use crate::config::topic_of;
@@ -58,6 +59,18 @@ pub(crate) const STATE: &str = "state";
 
 /// The name of the event sent when nothing else has been for a while.
 pub(crate) const PING: &str = "ping";
+
+/// The `@type` of the object an application publishes on an account's
+/// topic when who may see the account has changed:
+/// `{"@type":"AccessChanged"}`. Each event source that follows the account
+/// ends on it, after an event with no data whose id counts it as had, so
+/// that its client reconnects and is given the accounts it may see now.
+pub const ACCESS_CHANGED: &str = "AccessChanged";
+
+/// The most accounts one event source follows. A caller who can see more
+/// is answered 400 with the `limit` problem, naming this limit as
+/// `maxEventSourceAccounts`.
+pub const MAX_EVENT_ACCOUNTS: usize = 1024;
 
 /// The shortest ping interval kept, in seconds: a client that asks for a
 /// shorter one is pinged this often.
@@ -286,7 +299,33 @@ impl StateFilter {
 }
 
 impl EventFilter for StateFilter {
-    fn data<'a>(&self, body: &'a [u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    fn data<'a>(&self, body: &'a [u8], out: &'a mut Vec<u8>) -> Filtered<'a> {
+        match self.state_change(body, out) {
+            Some(data) => Filtered::Send(data),
+            None => Filtered::Skip,
+        }
+    }
+
+    fn id(&self, at: &[Option<Position>], out: &mut Vec<u8>) {
+        let mut first = true;
+        for (name, position) in self.names.iter().zip(at) {
+            let Some(position) = position else {
+                continue;
+            };
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            out.extend_from_slice(name.as_bytes());
+            out.push(b':');
+            position_text(*position, out);
+        }
+    }
+}
+
+impl StateFilter {
+    /// The StateChange object sent for `body`, or `None` for nothing.
+    fn state_change<'a>(&self, body: &'a [u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
         let text = std::str::from_utf8(body).ok()?;
         // A carriage return, which JSON allows between values, would be
         // taken for a line end in an event: such a body is written anew.
@@ -308,22 +347,6 @@ impl EventFilter for StateFilter {
         out.extend_from_slice(b"}}");
         let out: &'a [u8] = out;
         Some(out)
-    }
-
-    fn id(&self, at: &[Option<Position>], out: &mut Vec<u8>) {
-        let mut first = true;
-        for (name, position) in self.names.iter().zip(at) {
-            let Some(position) = position else {
-                continue;
-            };
-            if !first {
-                out.push(b',');
-            }
-            first = false;
-            out.extend_from_slice(name.as_bytes());
-            out.push(b':');
-            position_text(*position, out);
-        }
     }
 }
 
@@ -498,9 +521,10 @@ mod tests {
 
     fn filter(types: Types, body: &str) -> Option<Value> {
         let mut out = Vec::new();
-        StateFilter::new(types, seen())
-            .data(body.as_bytes(), &mut out)
-            .map(|data| serde_json::from_slice(data).expect("JSON"))
+        match StateFilter::new(types, seen()).data(body.as_bytes(), &mut out) {
+            Filtered::Send(data) => Some(serde_json::from_slice(data).expect("JSON")),
+            _ => None,
+        }
     }
 
     #[test]
@@ -580,9 +604,11 @@ mod tests {
         let only = |names: &[&str]| Types::Only(names.iter().map(|n| n.to_string()).collect());
 
         let mut out = Vec::new();
-        let kept = StateFilter::new(only(&["Thread", "Mailbox"]), seen())
+        let Filtered::Send(kept) = StateFilter::new(only(&["Thread", "Mailbox"]), seen())
             .data(change.as_bytes(), &mut out)
-            .unwrap();
+        else {
+            panic!("kept")
+        };
         assert_eq!(
             std::str::from_utf8(kept).unwrap(),
             r#"{"@type":"StateChange","changed":{"B":{"Thread":"t\"1"},"A":{"Mailbox":"m1"}}}"#
@@ -595,9 +621,11 @@ mod tests {
 
         // Every type: the body as it came, not a copy.
         let mut out = Vec::new();
-        let all = StateFilter::new(Types::All, seen())
-            .data(change.as_bytes(), &mut out)
-            .unwrap();
+        let Filtered::Send(all) =
+            StateFilter::new(Types::All, seen()).data(change.as_bytes(), &mut out)
+        else {
+            panic!("kept")
+        };
         assert_eq!(all.as_ptr(), change.as_ptr());
     }
 

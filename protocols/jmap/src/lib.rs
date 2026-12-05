@@ -200,3 +200,4 @@ pub use binding::{
     SESSION_QUERY, UPLOAD_PATH, WELL_KNOWN_PATH,
 };
 pub use config::{Account, CORE_CAPABILITY, JmapConfig, JsonObject, MethodKind};
+pub use events::{ACCESS_CHANGED, MAX_EVENT_ACCOUNTS};

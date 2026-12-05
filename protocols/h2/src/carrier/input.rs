@@ -764,7 +764,7 @@ mod tests {
     struct Waits;
 
     impl HttpHandler for Waits {
-        fn body_limit(&self, _head: &HttpRequest) -> usize {
+        fn body_limit(&self, _stream: u64, _head: &HttpRequest) -> usize {
             1 << 20
         }
 
