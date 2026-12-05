@@ -1653,4 +1653,52 @@ mod tests {
         assert_eq!(lead(&mut buf, 1, 100), 0);
         assert!(buf.is_empty());
     }
+
+    #[test]
+    fn a_pass_of_the_scrub_ends_while_both_of_the_logs_locks_are_held() {
+        use zr_io::{SimClock, SimDisk};
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(3, clock.clone());
+        let mut wal = Wal::open(disk.dir("wal"), WalConfig { segment_size: 4096 }).unwrap();
+        let payload = vec![7u8; 300];
+        while wal.segments() < 6 {
+            let mut records = Records::new();
+            for _ in 0..3 {
+                records.push(&payload);
+            }
+            wal.begin_append(&records).unwrap();
+            while wal.poll_append().is_none() {
+                clock.advance(25_000);
+            }
+        }
+        let mut scrub = wal.scrubber().unwrap();
+        // The lock the writer takes for its segments, and the one a release
+        // holds, both held while the scrub makes a whole pass on another
+        // thread: a scrub that took either would never end it.
+        let segments = wal.shared.segments();
+        let stopped = wal
+            .shared
+            .release_stopped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut checked = 0;
+            loop {
+                let step = scrub.step(1 << 20);
+                assert_eq!(step.damage, None);
+                checked += step.checked;
+                if step.passed {
+                    let _ = tx.send(checked);
+                    return;
+                }
+            }
+        });
+        let checked = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a pass of the scrub ends while the log's locks are held");
+        assert!(checked > 4 * (SEG_HEADER as u64), "{checked}");
+        drop(stopped);
+        drop(segments);
+    }
 }
