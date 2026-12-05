@@ -9,8 +9,9 @@
 //! blob counts until a worker takes it (DX11657).
 //!
 //! The bytes of the edge ports' blobs that wait are also counted by tenant,
-//! over every port, the blobs that name no tenant under one more tenant of
-//! their own. Once a port has sent, or tried to send, a blob job of a
+//! over every port. The bytes that wait under no tenant's name, those of the
+//! embedding program's blobs among them, count as one more tenant of their
+//! own. Once a port has sent, or tried to send, a blob job of a
 //! tenant's, or from a port that carries tenants, a port's blob is held by
 //! the rule that holds a tenant in a partition's queue: its tenant may hold
 //! at most half of what the others leave of the bytes that may wait, so that
@@ -34,7 +35,7 @@
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -48,6 +49,19 @@ use crate::partition::panic_text;
 use crate::scrub::{Paced, ScrubCounts};
 use crate::shared::Shared;
 use crate::slot::SlotTx;
+
+// Built with `--cfg loom`, the bytes that wait, the mark that the ports carry
+// tenants and the lock of the bytes by tenant are loom's, so that the model at
+// the end of this file runs their code as it is.
+#[cfg(not(all(test, loom)))]
+use std::sync::atomic::{AtomicBool as MarkCell, AtomicU64 as ByteCell};
+#[cfg(not(all(test, loom)))]
+use std::sync::{Mutex as TenantLock, MutexGuard as TenantGuard};
+
+#[cfg(all(test, loom))]
+use loom::sync::atomic::{AtomicBool as MarkCell, AtomicU64 as ByteCell};
+#[cfg(all(test, loom))]
+use loom::sync::{Mutex as TenantLock, MutexGuard as TenantGuard};
 
 pub(crate) enum StoreTo {
     Slot(SlotTx<Result<BlobRef, Refusal>>),
@@ -131,15 +145,12 @@ pub(crate) struct BlobShared {
     /// The workers whose store panicked, and what the panic said.
     failures: Mutex<Vec<(usize, String)>>,
     pub(crate) max_blob: u64,
-    /// The bytes of the blobs that wait in the queue to be stored. A blob
-    /// counts from before it is queued until a worker takes it.
-    waiting: AtomicU64,
-    /// The bytes of the edge ports' blobs that name no tenant and wait,
-    /// whether or not the ports carry tenants: kept apart from `by_tenant`
-    /// and changed with no lock, so that a server that carries no tenant
-    /// lets its ports' blobs in and out with a compare-and-swap on
-    /// `waiting` and one add here, and no lock ([`BlobShared::admit_from_port`]).
-    untenanted: AtomicU64,
+    /// The bytes of the blobs that wait in the queue to be stored, the
+    /// embedding program's and the edge ports' alike. A blob counts from
+    /// before it is queued until a worker takes it. Those of them that name
+    /// no tenant are counted here alone: what they hold is these less the
+    /// bytes counted by tenant ([`Tenanted`]).
+    waiting: ByteCell,
     /// The most bytes that may wait so while the ports carry no tenant: one
     /// blob of the largest size for each worker (DX11657).
     may_wait: u64,
@@ -149,22 +160,34 @@ pub(crate) struct BlobShared {
     /// others leave, room for one of its own.
     may_wait_tenants: u64,
     /// Whether an edge port has sent, or tried to send, a blob job of a
-    /// tenant's or from a port that carries tenants. It is never unset.
-    carries_tenants: AtomicBool,
+    /// tenant's or from a port that carries tenants. It is never unset, and
+    /// set only under the lock of `by_tenant` ([`BlobShared::mark`]).
+    carries_tenants: MarkCell,
     /// Whether the embedding program has sent, or tried to send, a blob
     /// job. From then on the edge ports' shares of the blob queue keep room
     /// for its jobs, even while one port alone is alive. It is never unset.
     embedded: AtomicBool,
-    /// The bytes of the edge ports' blobs that name a tenant and wait, by
-    /// tenant. A tenant with none is taken off. Locked only once the ports
-    /// carry tenants.
-    by_tenant: Mutex<HashMap<Bytes, u64>>,
+    /// The bytes of the edge ports' blobs that name a tenant and wait.
+    /// Locked only once the ports carry tenants.
+    by_tenant: TenantLock<Tenanted>,
     /// How many times `by_tenant` has been locked.
     #[cfg(test)]
     locks: AtomicUsize,
     /// What the scrub of the store has done and found. The first worker
     /// writes it.
     pub(crate) scrub: ScrubCounts,
+}
+
+/// The bytes of the edge ports' blobs that name a tenant and wait, by
+/// tenant, and in all. Each is counted here as it is counted in the bytes
+/// that wait, under the lock, and taken off under it as the bytes that wait
+/// are, so that under the lock `total` is never more than they are.
+#[derive(Default)]
+struct Tenanted {
+    /// A tenant with none is taken off.
+    by_tenant: HashMap<Bytes, u64>,
+    /// The sum of `by_tenant`.
+    total: u64,
 }
 
 /// Why a blob job of an edge port's was not let into the queue.
@@ -197,13 +220,12 @@ impl BlobShared {
             working: AtomicUsize::new(workers),
             failures: Mutex::new(Vec::new()),
             max_blob,
-            waiting: AtomicU64::new(0),
-            untenanted: AtomicU64::new(0),
+            waiting: ByteCell::new(0),
             may_wait: max_blob.saturating_mul(workers.max(1) as u64),
             may_wait_tenants: max_blob.saturating_mul(workers.max(3) as u64),
-            carries_tenants: AtomicBool::new(false),
+            carries_tenants: MarkCell::new(false),
             embedded: AtomicBool::new(false),
-            by_tenant: Mutex::new(HashMap::new()),
+            by_tenant: TenantLock::new(Tenanted::default()),
             #[cfg(test)]
             locks: AtomicUsize::new(0),
             scrub: ScrubCounts::default(),
@@ -211,7 +233,7 @@ impl BlobShared {
     }
 
     /// The bytes that wait by tenant, locked.
-    fn lock_by_tenant(&self) -> MutexGuard<'_, HashMap<Bytes, u64>> {
+    fn lock_by_tenant(&self) -> TenantGuard<'_, Tenanted> {
         #[cfg(test)]
         self.locks.fetch_add(1, Ordering::SeqCst);
         self.by_tenant.lock().unwrap_or_else(|e| e.into_inner())
@@ -274,14 +296,20 @@ impl BlobShared {
     /// refused ([`past_part`]).
     ///
     /// Until then the bound alone holds the ports' blobs, and one is let in
-    /// with no lock: a compare-and-swap on the bytes that wait and an add to
-    /// those that name no tenant. The one that first marks the ports as
-    /// carrying tenants stores the mark before it reads those counts, and a
-    /// blob let in so reads the mark after it has added its bytes, both in
-    /// one order with every other such step: either the reader sees the
-    /// bytes, or the blob sees the mark, takes its bytes back and is let in
-    /// as a tenant's is, under the lock. A load counts no bytes, and takes
-    /// no lock.
+    /// with no lock, as the embedding program's is: the compare-and-swap on
+    /// the bytes that wait, and a load of the mark after it. The mark is set
+    /// only under the lock, by [`BlobShared::mark`], which then reads the
+    /// bytes that wait by a read-modify-write. The blob's compare-and-swap
+    /// and that read change one atomic, so one of them comes first: if the
+    /// blob's, the read counts its bytes; if the read, the blob's
+    /// compare-and-swap comes after it, and so after the mark was stored, and
+    /// its load sees the mark, so it takes its bytes back and is let in as a
+    /// tenant's is, under the lock. Every later holder of the lock comes
+    /// after that read, and sees every blob let in without the mark. A blob
+    /// that does not fit the bound looks at the mark once more, since it may
+    /// have been set meanwhile and with it the bound that holds. The load of
+    /// the mark before all this only spares a server that carries tenants
+    /// the compare-and-swap. A load counts no bytes, and takes no lock.
     pub(crate) fn admit_from_port(
         &self,
         tenant: &Bytes,
@@ -293,38 +321,59 @@ impl BlobShared {
             if bytes == 0 {
                 return Ok(());
             }
-            if !self.admit_within(bytes, self.may_wait) {
+            if self.admit_within(bytes, self.may_wait) {
+                if !self.carries_tenants.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                self.release(bytes);
+            } else if !self.carries_tenants.load(Ordering::SeqCst) {
                 return Err(PastBytes::Bound);
             }
-            self.untenanted.fetch_add(bytes, Ordering::SeqCst);
-            if !self.carries_tenants.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            self.untenanted.fetch_sub(bytes, Ordering::SeqCst);
-            self.release(bytes);
         } else if bytes == 0 {
             if named && !self.carries_tenants.load(Ordering::SeqCst) {
-                self.carries_tenants.store(true, Ordering::SeqCst);
+                let by_tenant = self.lock_by_tenant();
+                if !self.carries_tenants.load(Ordering::SeqCst) {
+                    self.mark(&by_tenant);
+                }
             }
             return Ok(());
         }
         self.admit_by_tenant(tenant, bytes, named)
     }
 
+    /// Marks the ports as carrying tenants, under the lock (`_by_tenant`),
+    /// and reads the bytes that wait by a read-modify-write, which
+    /// [`BlobShared::admit_from_port`] needs of the one that sets the mark.
+    /// In the one order of every `SeqCst` step a plain load would do; but
+    /// the blob and the one that sets the mark each change one atomic and
+    /// then load the other, and loom, which takes a `SeqCst` load for an
+    /// acquire, cannot show that sound. It shows the read-modify-write sound
+    /// (the model at the end of this file). It is taken once, by the one
+    /// that sets the mark.
+    fn mark(&self, _by_tenant: &TenantGuard<'_, Tenanted>) -> u64 {
+        self.carries_tenants.store(true, Ordering::SeqCst);
+        self.waiting.fetch_add(0, Ordering::SeqCst)
+    }
+
     /// The same, for a blob of `bytes`, not none, once the ports carry
     /// tenants or this job marks them so (`named`): under the lock, so that
-    /// what a tenant holds is read and changed by one port at a time.
+    /// what a tenant holds is read and changed by one port at a time. What
+    /// the blobs that name no tenant hold is the bytes that wait less those
+    /// counted by tenant: while a blob let in with no lock is taking its
+    /// bytes back, it may count among them, which holds them to more than
+    /// there are, never to less.
     fn admit_by_tenant(&self, tenant: &Bytes, bytes: u64, named: bool) -> Result<(), PastBytes> {
         let mut by_tenant = self.lock_by_tenant();
-        if named {
-            self.carries_tenants.store(true, Ordering::SeqCst);
-        }
-        let bound = self.may_wait_tenants;
-        let total = self.waiting.load(Ordering::SeqCst);
-        let mine = if tenant.is_empty() {
-            self.untenanted.load(Ordering::SeqCst)
+        let total = if named && !self.carries_tenants.load(Ordering::SeqCst) {
+            self.mark(&by_tenant)
         } else {
-            by_tenant.get(tenant).copied().unwrap_or(0)
+            self.waiting.load(Ordering::SeqCst)
+        };
+        let bound = self.may_wait_tenants;
+        let mine = if tenant.is_empty() {
+            total.saturating_sub(by_tenant.total)
+        } else {
+            by_tenant.by_tenant.get(tenant).copied().unwrap_or(0)
         };
         if u128::from(total) + u128::from(bytes) > u128::from(bound) {
             return Err(PastBytes::Bound);
@@ -335,10 +384,9 @@ impl BlobShared {
         if !self.admit_within(bytes, bound) {
             return Err(PastBytes::Bound);
         }
-        if tenant.is_empty() {
-            self.untenanted.fetch_add(bytes, Ordering::SeqCst);
-        } else {
-            *by_tenant.entry(tenant.clone()).or_insert(0) += bytes;
+        if !tenant.is_empty() {
+            *by_tenant.by_tenant.entry(tenant.clone()).or_insert(0) += bytes;
+            by_tenant.total += bytes;
         }
         Ok(())
     }
@@ -346,8 +394,8 @@ impl BlobShared {
     /// A job has left the queue, or was not queued after all: what it
     /// counted for no longer waits, nor counts as its tenant's. Where its
     /// bytes were counted follows from the job alone: a port's blob that
-    /// names no tenant among those that name none, with no lock, and one
-    /// that names a tenant under the lock.
+    /// names a tenant under the lock, and any other in the bytes that wait
+    /// alone, with no lock, as every blob was before tenants were counted.
     pub(crate) fn taken(&self, job: &BlobJob) {
         let bytes = job.waits();
         let BlobJob::Store {
@@ -359,26 +407,20 @@ impl BlobShared {
             self.release(bytes);
             return;
         };
-        if bytes == 0 {
-            return;
-        }
-        if tenant.is_empty() {
-            // The bytes that wait go down before those that name no tenant:
-            // an admission that reads the two between the steps sees more
-            // than is left, never less.
+        if tenant.is_empty() || bytes == 0 {
             self.release(bytes);
-            let before = self.untenanted.fetch_sub(bytes, Ordering::SeqCst);
-            debug_assert!(before >= bytes, "more taken than was counted");
             return;
         }
         let mut by_tenant = self.lock_by_tenant();
         self.release(bytes);
-        let left = by_tenant.get_mut(tenant).map(|mine| {
-            *mine = mine.saturating_sub(bytes);
-            *mine
-        });
-        if left == Some(0) {
-            by_tenant.remove(tenant);
+        let counts = &mut *by_tenant;
+        if let Some(mine) = counts.by_tenant.get_mut(tenant) {
+            let less = bytes.min(*mine);
+            *mine -= less;
+            counts.total -= less;
+            if *mine == 0 {
+                counts.by_tenant.remove(tenant);
+            }
         }
     }
 
@@ -855,7 +897,9 @@ mod tests {
         blobs.taken(&store(b"", 1_000));
         blobs.taken(&store(b"a", 500));
         assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
-        assert!(blobs.lock_by_tenant().is_empty());
+        let by_tenant = blobs.lock_by_tenant();
+        assert!(by_tenant.by_tenant.is_empty());
+        assert_eq!(by_tenant.total, 0);
     }
 
     #[test]
@@ -954,12 +998,129 @@ mod tests {
                 });
                 let took = started.elapsed();
                 assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
-                assert_eq!(blobs.untenanted.load(Ordering::SeqCst), 0);
+                assert_eq!(blobs.lock_by_tenant().total, 0);
                 println!(
                     "MEASURE blob bytes, {threads} threads, {label}: {} ns a blob in each thread",
                     took.as_nanos() / u128::from(rounds)
                 );
             }
         }
+    }
+}
+
+/// The ports marked as carrying tenants while a blob that names no tenant is
+/// let in with no lock, under loom. Built with `--cfg loom`, the bytes that
+/// wait, the mark and the lock of the bytes by tenant are loom's, and the
+/// code is [`BlobShared`]'s as it is. Three threads: one marks the ports
+/// (a tenant's job with no bytes), one lets in a tenant's blob, one a blob
+/// that names no tenant, with or without a blob of the embedding program's
+/// waiting.
+///
+/// ```text
+/// RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 \
+///   cargo test -p zero-rs-runtime --lib --release --target-dir target/loom -- model::
+/// ```
+#[cfg(all(test, loom))]
+mod model {
+    use loom::sync::Arc;
+    use loom::thread;
+
+    use super::*;
+
+    fn store(tenant: &'static [u8], bytes: usize) -> BlobJob {
+        BlobJob::Store {
+            to: StoreTo::Edge {
+                edge: 0,
+                conn: 1,
+                request: 1,
+            },
+            tenant: Bytes::from_static(tenant),
+            data: Bytes::from(vec![0; bytes]),
+        }
+    }
+
+    /// Runs the three threads on a queue of `workers` workers and blobs of
+    /// at most 4 bytes, with `embedded` bytes of the embedding program's
+    /// waiting and each port's blob of 4, and gives `check` whether the
+    /// tenant's blob and the one that names no tenant were let in, once the
+    /// counts are checked; then takes them back to none.
+    fn transition(workers: usize, embedded: u64, check: fn(bool, bool)) {
+        let mut model = loom::model::Builder::new();
+        if model.preemption_bound.is_none() {
+            model.preemption_bound = Some(3);
+        }
+        model.check(move || {
+            let blobs = Arc::new(BlobShared::new(mpsc::channel(16), workers, 4));
+            assert!(blobs.admit(embedded));
+            let marks = {
+                let blobs = blobs.clone();
+                thread::spawn(move || {
+                    blobs
+                        .admit_from_port(&Bytes::from_static(b"a"), 0, false)
+                        .is_ok()
+                })
+            };
+            let tenant = {
+                let blobs = blobs.clone();
+                thread::spawn(move || {
+                    blobs
+                        .admit_from_port(&Bytes::from_static(b"b"), 4, false)
+                        .is_ok()
+                })
+            };
+            let none = blobs.admit_from_port(&Bytes::new(), 4, false).is_ok();
+            assert!(marks.join().unwrap());
+            let tenant = tenant.join().unwrap();
+            // No byte counted twice or lost: the bytes that wait are those
+            // let in, and the tenant's are counted as its own.
+            let want = embedded + if tenant { 4 } else { 0 } + if none { 4 } else { 0 };
+            assert_eq!(blobs.waiting.load(Ordering::SeqCst), want);
+            {
+                let by_tenant = blobs.lock_by_tenant();
+                assert_eq!(by_tenant.total, if tenant { 4 } else { 0 });
+                assert_eq!(
+                    by_tenant.by_tenant.get(b"b".as_slice()).copied(),
+                    tenant.then_some(4)
+                );
+            }
+            check(tenant, none);
+            if tenant {
+                blobs.taken(&store(b"b", 4));
+            }
+            if none {
+                blobs.taken(&store(b"", 4));
+            }
+            blobs.release(embedded);
+            assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
+            let by_tenant = blobs.lock_by_tenant();
+            assert_eq!(by_tenant.total, 0);
+            assert!(by_tenant.by_tenant.is_empty());
+        });
+    }
+
+    /// Three workers: 12 bytes may wait, before tenants are seen and after.
+    /// The blob that names no tenant counts with the embedding program's, so
+    /// whichever of the two ports' blobs comes second would take its tenant
+    /// past half of what the others leave: 4 + 4 + 2 x 4 > 12 for the
+    /// tenant's after it, 4 + 8 + 2 x 4 > 12 for it after the tenant's. Both
+    /// in at once is a decision made on bytes that were not seen.
+    #[test]
+    fn the_ports_marked_while_a_blob_is_let_in_with_no_lock_let_in_no_tenant_on_bytes_it_did_not_see()
+     {
+        transition(3, 4, |tenant, none| {
+            assert!(!(tenant && none), "both blobs were let in");
+        });
+    }
+
+    /// One worker, and no blob of the embedding program's waiting: 4 bytes
+    /// may wait before tenants are seen, 12 after. Each
+    /// of the two ports' blobs fits beside the other once the bound is 12,
+    /// so both are let in, even when the blob that names no tenant no longer
+    /// fits the bound of 4 that it took for the one that holds.
+    #[test]
+    fn the_ports_marked_while_a_blob_is_let_in_with_no_lock_hold_it_to_the_bound_that_holds_then() {
+        transition(1, 0, |tenant, none| {
+            assert!(tenant && none, "tenant {tenant}, no tenant {none}");
+        });
     }
 }
