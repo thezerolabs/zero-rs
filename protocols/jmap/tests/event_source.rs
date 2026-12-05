@@ -864,3 +864,118 @@ fn a_caller_whose_accounts_the_application_does_not_give_sees_those_of_the_setti
         }
     }
 }
+
+/// The settings of a server with `n` accounts, each with a long id.
+fn many(n: usize) -> JmapConfig {
+    let mut config = JmapConfig::default();
+    for i in 0..n {
+        let id = format!("an-account-with-a-long-id-{i:04}");
+        config.accounts.insert(id, Account::default());
+    }
+    config
+}
+
+/// Opens the event source of a server with `config` without waiting, and
+/// returns its subscribes.
+fn subscribes(f: &mut Fixture, id: Option<&str>) -> Vec<Message> {
+    let fields: Vec<(&str, &str)> = id.map(|id| ("last-event-id", id)).into_iter().collect();
+    let out = f.send_with(
+        "GET",
+        "/jmap/eventsource/?types=*&closeafter=no&ping=0",
+        &fields,
+    );
+    assert!(out.is_empty(), "{out:?}");
+    f.gateway.take()
+}
+
+/// Opens the event source of [`many`] accounts, answers each subscribe at
+/// the position `written` gives it, and pushes a change to the first: the
+/// id of that event, and the position of each account.
+fn written_id(n: usize, written: impl Fn(usize) -> Position) -> (String, Vec<Position>) {
+    let mut f = Fixture::with(many(n));
+    let asked = subscribes(&mut f, None);
+    assert_eq!(asked.len(), n);
+    let mut at: Vec<Position> = (0..n).map(&written).collect();
+    for (i, subscribe) in asked.iter().enumerate().skip(1) {
+        let out = f.reply(subscribe.request, Reply::Subscribed { position: at[i] });
+        assert!(out.is_empty());
+    }
+    let first = at[0];
+    let change = r#"{"@type":"StateChange","changed":{"x":{"Email":"e"}}}"#;
+    let push = Reply::Push {
+        topic: Bytes::new(),
+        position: first,
+        body: Bytes::from_static(change.as_bytes()),
+    };
+    let out = f.reply(asked[0].request, push);
+    let [HttpOut::Head { response, .. }] = out.as_slice() else {
+        panic!("{out:?}")
+    };
+    let ids = ids(std::str::from_utf8(&response.body).unwrap());
+    assert_eq!(ids.len(), 1);
+    at[0] = first;
+    (ids[0].clone(), at)
+}
+
+/// Where a client that reconnects with `id` to a server of [`many`]
+/// accounts resumes each account, given that each is on the partition
+/// `written` names: after the position its subscribe names, or after the
+/// floor of its partition, which it is subscribed again after once its
+/// first answer names the partition.
+fn resumed_from(id: &str, written: &[Position]) -> Vec<Position> {
+    let mut f = Fixture::with(many(written.len()));
+    let asked = subscribes(&mut f, Some(id));
+    assert_eq!(asked.len(), written.len());
+    let mut resumed = Vec::new();
+    for (subscribe, written) in asked.iter().zip(written) {
+        if let Some(after) = subscribe.after {
+            resumed.push(after);
+            continue;
+        }
+        // Answered from now, then rewound.
+        let now = Position {
+            partition: written.partition,
+            lsn: Lsn(written.lsn.0 + 100),
+        };
+        f.reply(subscribe.request, Reply::Subscribed { position: now });
+        let ended = f.gateway.take();
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0].kind, Kind::Unsubscribe);
+        assert_eq!(ended[0].request, subscribe.request);
+        f.reply(subscribe.request, Reply::Unsubscribed);
+        let again = f.gateway.take();
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_eq!(again[0].kind, Kind::Subscribe);
+        assert_eq!(again[0].key, subscribe.key);
+        resumed.push(again[0].after.expect("a floor"));
+    }
+    resumed
+}
+
+#[test]
+fn an_event_id_of_the_most_accounts_fits_and_never_skips_a_change() {
+    use zr_http::MAX_EVENT_ID;
+    // Positions as a server that has run for a while has them: sixty-four
+    // partitions, two to the fortieth records in, close together.
+    let close = |i: usize| on((i % 64) as u32, (1 << 40) + i as u64);
+    let (id, written) = written_id(1024, close);
+    assert!(id.len() <= MAX_EVENT_ID, "{} bytes", id.len());
+    let resumed = resumed_from(&id, &written);
+    assert_eq!(resumed, written, "close together, each is named exactly");
+
+    // Far apart: some may resume earlier, at the floor of their partition,
+    // and see again what they had; none later.
+    let far = |i: usize| {
+        on(
+            (i % 64) as u32,
+            (1 << 40) + (i as u64 * 2_654_435_761) % (1 << 32),
+        )
+    };
+    let (id, written) = written_id(1024, far);
+    assert!(id.len() <= MAX_EVENT_ID, "{} bytes", id.len());
+    let resumed = resumed_from(&id, &written);
+    for (resumed, written) in resumed.iter().zip(&written) {
+        assert_eq!(resumed.partition, written.partition);
+        assert!(resumed.lsn <= written.lsn, "{resumed:?} after {written:?}");
+    }
+}
