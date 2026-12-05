@@ -805,14 +805,8 @@ fn check_room(options: &ViewOptions) -> Option<Room> {
         writes = writes.saturating_add(records.saturating_sub(bytes_under(&options.under("log"))));
     }
     if options.store.keeps_files() {
-        // A journal is compacted once it holds twice the live entries, and
-        // its compaction writes them once more.
         let fed = options.records - options.from;
-        let puts = fed.min(options.view_entries().saturating_mul(3));
-        writes = writes.saturating_add(
-            puts.saturating_mul(JOURNAL_ENTRY)
-                .saturating_add(VIEW_SLACK),
-        );
+        writes = writes.saturating_add(view_files_bound(fed, options.view_entries()));
     }
     let dir = options.dir.as_ref().expect("--dir was checked for");
     // The folder may not be there yet: the nearest one above it that is.
@@ -836,6 +830,16 @@ fn check_room(options: &ViewOptions) -> Option<Room> {
         dir.display()
     );
     Some(Room { free, writes })
+}
+
+/// The most bytes the map view's files take, fed `fed` entries of which
+/// `live` remain.
+fn view_files_bound(fed: u64, live: u64) -> u64 {
+    // A journal is compacted once it holds twice the live entries, and its
+    // compaction writes them once more.
+    let puts = fed.min(live.saturating_mul(3));
+    puts.saturating_mul(JOURNAL_ENTRY)
+        .saturating_add(VIEW_SLACK)
 }
 
 /// Appends `records` and waits until they are durable.
@@ -1422,6 +1426,25 @@ fn print(options: &ViewOptions, f: &Figures) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_room_asked_for_a_map_view_covers_its_files_while_it_compacts() {
+        // Keys all distinct: the journal is never compacted, and holds every
+        // entry put.
+        assert_eq!(
+            view_files_bound(1000, 1000),
+            1000 * JOURNAL_ENTRY + VIEW_SLACK
+        );
+        // Keys that repeat: from the second compaction on, while one runs,
+        // the files hold the old base, a journal of twice the live entries
+        // and the new base, and the batches committed meanwhile go into both
+        // of the last two.
+        assert!(view_files_bound(4100, 1000) >= 4500 * JOURNAL_ENTRY);
+        assert_eq!(
+            view_files_bound(1_000_000, 1000),
+            5 * 1000 * JOURNAL_ENTRY + VIEW_SLACK
+        );
+    }
 
     #[test]
     fn a_record_is_300_bytes_and_its_entry_240() {
