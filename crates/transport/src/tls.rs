@@ -9,10 +9,12 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use bytes::Bytes;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::verify_server_name;
 use rustls::crypto::CryptoProvider;
+use rustls::pki_types::DnsName;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::ClientCertVerifier;
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, HandshakeKind, SignatureScheme};
 use zr_core::Nanos;
@@ -253,7 +255,21 @@ impl CertTable {
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<(), TransportError> {
-        let _ = (name, cert_chain, key);
+        // The checks of rustls's own table of names: they catch a server
+        // set up by mistake, not an attacker.
+        let refused = |why: String| TransportError::Config(format!("the name {name:?}: {why}"));
+        if name.contains('*') {
+            return Err(refused("a name in the table cannot be a wildcard".into()));
+        }
+        let dns = DnsName::try_from(name)
+            .map_err(|_| refused("not a DNS name".into()))?
+            .to_lowercase_owned();
+        let certified = certified(cert_chain, key)?;
+        let end_entity = certified.end_entity_cert().map_err(config_error)?;
+        let parsed = ParsedCertificate::try_from(end_entity).map_err(config_error)?;
+        verify_server_name(&parsed, &ServerName::DnsName(dns.clone()))
+            .map_err(|e| refused(format!("the certificate is not for it: {e}")))?;
+        self.names.insert(dns.as_ref().to_string(), certified);
         Ok(())
     }
 }
@@ -304,16 +320,24 @@ impl ServerCerts {
     /// Gives the handshakes that begin from now on `table`. The table was
     /// built and checked before this call, which only swaps it in.
     pub fn replace(&self, table: CertTable) {
-        let _ = table;
+        let table = Arc::new(table);
+        let old = std::mem::replace(
+            &mut *self.table.write().unwrap_or_else(PoisonError::into_inner),
+            table,
+        );
+        // The old table goes once the last handshake that read it lets go,
+        // outside the lock.
+        drop(old);
     }
 
     /// The certificate a client that asks for `name`, in lowercase as the
     /// handshake gives it, gets now. Each call counts as one lookup.
     pub fn choose(&self, name: Option<&str>) -> Arc<CertifiedKey> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        let _ = name;
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
-        table.default.clone()
+        name.and_then(|name| table.names.get(name))
+            .unwrap_or(&table.default)
+            .clone()
     }
 
     /// How many times the table was read: once for each handshake, and once

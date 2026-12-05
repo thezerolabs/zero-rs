@@ -25,7 +25,11 @@
 //! The TLS configurations for all of this come from [`server_config`],
 //! [`client_config`] and [`insecure_client_config`], and for links on which
 //! both ends prove who they are, such as those between the replicas of a
-//! group, from [`mutual_server_config`] and [`mutual_client_config`]. They
+//! group, from [`mutual_server_config`] and [`mutual_client_config`]. A
+//! server whose certificates are to change while it runs, or that presents
+//! one for each name a client may ask for, builds its configuration with
+//! [`server_config_from`] over [`ServerCerts`], whose [`CertTable`] it
+//! replaces; each handshake reads it once, and nothing after. They
 //! are built with rustls's process-wide default provider when the
 //! application has installed one
 //! ([`rustls::crypto::CryptoProvider::install_default`]), and with *ring*'s

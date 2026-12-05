@@ -15,9 +15,10 @@ use zr_h2::H2Config;
 use zr_http::HttpBinding;
 use zr_io::SystemClock;
 use zr_runtime::Runtime;
-use zr_transport::{QuicEndpoint, QuicGroup, rustls};
+use zr_transport::{QuicEndpoint, QuicGroup, ServerCerts, rustls};
 use zr_web::{PlainBinding, Router};
 
+use crate::admin::{Admin, AdminBinding, Certificates};
 use crate::config::{Listener, Protocol, ServerConfig, TlsSettings};
 use crate::edge::{self, EdgeMemory, EdgeParts, QuicSide, WAKER, listener_token};
 use crate::error::ServerError;
@@ -39,11 +40,13 @@ pub(crate) struct Shared {
     pub(crate) tls_tcp: Option<Arc<rustls::ServerConfig>>,
     /// TLS over TCP, for SMTPS and for STARTTLS on plain SMTP.
     pub(crate) tls_smtp: Option<Arc<rustls::ServerConfig>>,
-    /// The HTTP bindings, in the order they are asked.
-    pub(crate) router: Arc<Router>,
-    /// The same with `/metrics` after `/healthz`, for the listeners in
-    /// [`ServerConfig::metrics_listeners`]. `None` if there are none.
-    pub(crate) metrics_router: Option<Arc<Router>>,
+    /// The HTTP bindings of each listener, by its place in the
+    /// configuration, in the order they are asked: `/healthz`, then
+    /// `/metrics` for the listeners in [`ServerConfig::metrics_listeners`],
+    /// then the operator's path for those in
+    /// [`ServerConfig::admin_listeners`], then the application's and the
+    /// plain binding. Listeners that serve the same paths share one.
+    pub(crate) routers: Box<[Arc<Router>]>,
     /// What each edge last published of its counters, by edge.
     pub(crate) edge_stats: Arc<[CachePadded<EdgeBlock>]>,
     /// Set when the server is to stop.
@@ -89,10 +92,7 @@ impl Shared {
     /// The bindings for a connection made through listener `listener`, by
     /// its place in the configuration.
     pub(crate) fn router(&self, listener: usize) -> &Arc<Router> {
-        match &self.metrics_router {
-            Some(router) if self.config.metrics_listeners.contains(&listener) => router,
-            _ => &self.router,
-        }
+        &self.routers[listener]
     }
 
     /// The origin policy for a connection made through listener
@@ -108,6 +108,7 @@ pub struct ServerBuilder<'r, A: App> {
     config: ServerConfig,
     checks: Box<dyn FnMut(usize) -> Checks + 'r>,
     bindings: Vec<Arc<dyn HttpBinding>>,
+    peer: Option<PeerTls>,
 }
 
 impl<'r, A: App> ServerBuilder<'r, A> {
@@ -139,6 +140,17 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
+    /// Adds a listener that also serves the operator's path,
+    /// `/admin/reload-tls`. It must speak HTTP: [`Protocol::Http`],
+    /// [`Protocol::Https`] or [`Protocol::Http3`]. See
+    /// [`ServerConfig::admin_listeners`].
+    pub fn listen_with_admin(mut self, protocol: Protocol, addr: SocketAddr) -> Self {
+        let at = self.config.listeners.len();
+        self.config.listeners.push(Listener { protocol, addr });
+        self.config.admin_listeners.push(at);
+        self
+    }
+
     /// Sets the certificate for HTTPS, HTTP/3 and SMTPS.
     pub fn tls(mut self, tls: TlsSettings) -> Self {
         self.config.tls = Some(tls);
@@ -149,8 +161,8 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// same [`PeerTls`] the node's [`TlsLinks`](crate::TlsLinks) were made
     /// with, so that [`Server::reload_peer_tls`] and
     /// [`Server::reload_tls_files`] reach them.
-    pub fn peer_tls(self, peer: PeerTls) -> Self {
-        let _ = peer;
+    pub fn peer_tls(mut self, peer: PeerTls) -> Self {
+        self.peer = Some(peer);
         self
     }
 
@@ -211,26 +223,40 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 "HTTPS, HTTP/3 and SMTPS listeners need a certificate: call tls()".into(),
             ));
         }
-        for &at in &config.metrics_listeners {
-            match config.listeners.get(at) {
-                None => {
-                    return Err(ServerError::Config(format!(
-                        "metrics_listeners names listener {at}, but there are only {}",
-                        config.listeners.len()
-                    )));
+        let named = [
+            (
+                "metrics_listeners",
+                "GET /metrics",
+                &config.metrics_listeners,
+            ),
+            (
+                "admin_listeners",
+                crate::admin::RELOAD_TLS,
+                &config.admin_listeners,
+            ),
+        ];
+        for (setting, path, listeners) in named {
+            for &at in listeners {
+                match config.listeners.get(at) {
+                    None => {
+                        return Err(ServerError::Config(format!(
+                            "{setting} names listener {at}, but there are only {}",
+                            config.listeners.len()
+                        )));
+                    }
+                    Some(listener)
+                        if !matches!(
+                            listener.protocol,
+                            Protocol::Http | Protocol::Https | Protocol::Http3
+                        ) =>
+                    {
+                        return Err(ServerError::Config(format!(
+                            "listener {at} speaks {:?}, which cannot answer {path}",
+                            listener.protocol
+                        )));
+                    }
+                    Some(_) => {}
                 }
-                Some(listener)
-                    if !matches!(
-                        listener.protocol,
-                        Protocol::Http | Protocol::Https | Protocol::Http3
-                    ) =>
-                {
-                    return Err(ServerError::Config(format!(
-                        "listener {at} speaks {:?}, which cannot answer GET /metrics",
-                        listener.protocol
-                    )));
-                }
-                Some(_) => {}
             }
         }
         let policies = origin_policies(&config)?;
@@ -263,6 +289,20 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             bound.push((i, listener.protocol, sockets));
         }
 
+        // Every TLS configuration below chooses its certificate from one
+        // table, read once for each handshake, which a reload replaces
+        // without a new configuration.
+        let public = match &config.tls {
+            Some(tls) => Some(Arc::new(ServerCerts::new(tls.table()?))),
+            None => None,
+        };
+        let tls_config = |alpn: &[&[u8]], early_data: bool| match &public {
+            Some(certs) => zr_transport::server_config_from(certs.clone(), None, alpn, early_data)
+                .map(Some)
+                .map_err(|e| ServerError::Tls(e.to_string())),
+            None => Ok(None),
+        };
+
         // HTTP/3 has a TLS configuration of its own: its one protocol is h3,
         // and it takes early data, which the gateway lets through only for
         // requests that are safe to repeat. Where there is a limit for one
@@ -270,15 +310,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         // proved its address, and so before its connection can be counted
         // (DX11106).
         let early_data = config.max_connections_per_address.is_none();
-        let tls_quic = match (&config.tls, udp.is_empty()) {
-            (Some(tls), false) => {
-                let tls = tls.clone();
-                Some(
-                    zr_transport::server_config(tls.cert_chain, tls.key, &[b"h3"], early_data)
-                        .map_err(|e| ServerError::Tls(e.to_string()))?,
-                )
-            }
-            _ => None,
+        let tls_quic = match udp.is_empty() {
+            false => tls_config(&[b"h3"], early_data)?,
+            true => None,
         };
         let mut h1 = config.h1.clone();
         let mut h2 = config.h2.clone();
@@ -290,43 +324,31 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             h2.alt_svc.get_or_insert(alt_svc);
         }
 
-        let tls_tcp = match (
-            &config.tls,
-            config
-                .listeners
-                .iter()
-                .any(|l| l.protocol == Protocol::Https),
-        ) {
-            (Some(tls), true) => {
-                let alpn: &[&[u8]] = &[b"h2", b"http/1.1", zr_wire::ALPN];
-                let tls = tls.clone();
-                Some(
-                    zr_transport::server_config(tls.cert_chain, tls.key, alpn, false)
-                        .map_err(|e| ServerError::Tls(e.to_string()))?,
-                )
-            }
-            _ => None,
+        let tls_tcp = match config
+            .listeners
+            .iter()
+            .any(|l| l.protocol == Protocol::Https)
+        {
+            true => tls_config(&[b"h2", b"http/1.1", zr_wire::ALPN], false)?,
+            false => None,
         };
 
         // SMTP has one of its own too, for SMTPS and for STARTTLS: it
         // chooses no protocol, so a client that asks for one is not turned
         // away, and nothing else is spoken on it.
-        let tls_smtp = match (
-            &config.tls,
-            config
-                .listeners
-                .iter()
-                .any(|l| matches!(l.protocol, Protocol::Smtp | Protocol::Smtps)),
-        ) {
-            (Some(tls), true) => {
-                let tls = tls.clone();
-                Some(
-                    zr_transport::server_config(tls.cert_chain, tls.key, &[], false)
-                        .map_err(|e| ServerError::Tls(e.to_string()))?,
-                )
-            }
-            _ => None,
+        let tls_smtp = match config
+            .listeners
+            .iter()
+            .any(|l| matches!(l.protocol, Protocol::Smtp | Protocol::Smtps))
+        {
+            true => tls_config(&[], false)?,
+            false => None,
         };
+        let certificates = Arc::new(Certificates::new(
+            public,
+            config.tls.clone(),
+            self.peer.take(),
+        ));
 
         let budget = Budget::new(config.memory_budget);
         let edge_stats: Arc<[CachePadded<EdgeBlock>]> =
@@ -339,19 +361,19 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             edge_health.clone(),
         ));
         let plain: Arc<dyn HttpBinding> = Arc::new(PlainBinding::new(config.plain.clone()));
-        let router_with = |metrics: Option<Arc<dyn HttpBinding>>| {
+        let router_with = |metrics: Option<&Arc<dyn HttpBinding>>,
+                           admin: Option<&Arc<dyn HttpBinding>>| {
             let mut router = Router::new().mount(health.clone());
-            if let Some(metrics) = metrics {
-                router = router.mount(metrics);
+            for binding in metrics.into_iter().chain(admin) {
+                router = router.mount(binding.clone());
             }
             for binding in &self.bindings {
                 router = router.mount(binding.clone());
             }
             Arc::new(router.mount(plain.clone()))
         };
-        let router = router_with(None);
         // Where no listener serves `/metrics`, no binding for it is made.
-        let metrics_router = (!config.metrics_listeners.is_empty()).then(|| {
+        let metrics = (!config.metrics_listeners.is_empty()).then(|| {
             let handle = self.runtime.handle();
             let partitions = move || {
                 (0..handle.partitions())
@@ -359,8 +381,29 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     .collect()
             };
             let metrics = MetricsBinding::new(partitions, edge_stats.clone(), budget.clone());
-            router_with(Some(Arc::new(metrics)))
+            Arc::new(metrics) as Arc<dyn HttpBinding>
         });
+        // Nor for the operator's path, and then no admin thread is started.
+        let admin = (!config.admin_listeners.is_empty())
+            .then(|| Arc::new(Admin::new(certificates.clone())));
+        let admin_binding = admin
+            .as_ref()
+            .map(|admin| Arc::new(AdminBinding::new(admin.clone())) as Arc<dyn HttpBinding>);
+        let mut made: [Option<Arc<Router>>; 4] = Default::default();
+        let routers = (0..config.listeners.len())
+            .map(|at| {
+                let metrics = metrics
+                    .as_ref()
+                    .filter(|_| config.metrics_listeners.contains(&at));
+                let admin = admin_binding
+                    .as_ref()
+                    .filter(|_| config.admin_listeners.contains(&at));
+                let which = usize::from(metrics.is_some()) | (usize::from(admin.is_some()) << 1);
+                made[which]
+                    .get_or_insert_with(|| router_with(metrics, admin))
+                    .clone()
+            })
+            .collect();
 
         let shared = Arc::new(Shared {
             h1,
@@ -374,8 +417,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             config,
             tls_tcp,
             tls_smtp,
-            router,
-            metrics_router,
+            routers,
             edge_stats,
             stop: AtomicBool::new(false),
             clock: SystemClock::new(),
@@ -415,7 +457,15 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             wakers: Vec::new(),
             threads: Vec::new(),
             addrs,
+            certificates,
+            admin: None,
         };
+        if let Some(admin) = admin {
+            let run = admin.clone();
+            let thread = zr_io::thread::spawn("zr-admin", None, move || run.run())
+                .map_err(|e| ServerError::io("could not start the admin thread", e))?;
+            server.admin = Some((admin, thread));
+        }
         // Every edge's checks are made and asked before any edge takes its
         // port or starts, so a server refused here leaves nothing running.
         // A listener with TLS carries the server name a client asks for.
@@ -572,6 +622,11 @@ pub struct Server {
     wakers: Vec<Arc<Waker>>,
     threads: Vec<JoinHandle<()>>,
     addrs: Vec<(Protocol, SocketAddr)>,
+    /// What the reloads change.
+    certificates: Arc<Certificates>,
+    /// The operator's jobs and the thread that does them, where a listener
+    /// serves the operator's path.
+    admin: Option<(Arc<Admin>, JoinHandle<()>)>,
 }
 
 impl Server {
@@ -582,6 +637,7 @@ impl Server {
             config: ServerConfig::default(),
             checks: Box::new(|_| Checks::new()),
             bindings: Vec::new(),
+            peer: None,
         }
     }
 
@@ -634,14 +690,21 @@ impl Server {
 
     /// Gives the handshakes of HTTPS, HTTP/3, SMTPS and STARTTLS that begin
     /// from now on the certificates of `tls`. Connections already made keep
-    /// the certificates they were given. Returns whether anything changed.
+    /// the certificates they were given. Returns whether anything changed:
+    /// settings that hold the certificates and keys in use change nothing.
     ///
     /// The certificates are read and checked on the calling thread, and
     /// swapped in only if all of them are good: one that is not leaves
-    /// those in use as they are, and the error says why.
+    /// those in use as they are, and the error says why. The edges never
+    /// wait for a reload; a handshake that begins while one is swapped in
+    /// gets the old certificates or the new ones, whole. Files `tls` was
+    /// read from are what [`Server::reload_tls_files`] reads from then on.
+    /// [`Server::config`] still shows the settings the server started with.
+    ///
+    /// A server started without a certificate has none to reload, and
+    /// refuses.
     pub fn reload_tls(&self, tls: TlsSettings) -> Result<bool, ServerError> {
-        let _ = tls;
-        Ok(false)
+        self.certificates.reload_tls(tls)
     }
 
     /// Gives the links to the group that are made from now on `peer`: the
@@ -650,8 +713,7 @@ impl Server {
     /// same group as the [`PeerTls`] given to [`ServerBuilder::peer_tls`].
     /// Returns whether anything changed.
     pub fn reload_peer_tls(&self, peer: PeerTls) -> Result<bool, ServerError> {
-        let _ = peer;
-        Ok(false)
+        self.certificates.reload_peer(peer)
     }
 
     /// Reads again every file the server's certificates were read from,
@@ -659,9 +721,14 @@ impl Server {
     /// [`ServerBuilder::peer_tls`], and reloads them all as
     /// [`Server::reload_tls`] and [`Server::reload_peer_tls`] do: all of
     /// them, or, if one file does not read or check, none. Returns whether
-    /// anything changed.
+    /// anything changed: settings given whole, not read from files, stay
+    /// as they are.
+    ///
+    /// The operator's path, `POST /admin/reload-tls` on a listener of
+    /// [`ServerConfig::admin_listeners`], asks for the same, done on the
+    /// server's admin thread.
     pub fn reload_tls_files(&self) -> Result<bool, ServerError> {
-        Ok(false)
+        self.certificates.reload_files()
     }
 
     /// The faults a test can switch on.
@@ -693,6 +760,10 @@ impl Server {
 
     fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some((admin, thread)) = self.admin.take() {
+            admin.stop();
+            let _ = thread.join();
+        }
         for waker in &self.wakers {
             let _ = waker.wake();
         }

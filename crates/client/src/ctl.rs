@@ -1,10 +1,13 @@
-//! What the `zr-ctl` binary does: it asks a running server how it is.
+//! What the `zr-ctl` binary does: it asks a running server how it is, and
+//! has it read its certificates again.
 //!
 //! ```text
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] health
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] stats
+//! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] reload-tls
 //! zr-ctl --tls --roots FILE [--server-name NAME] [...] health
 //! zr-ctl --tls --roots FILE [--server-name NAME] [...] stats
+//! zr-ctl --tls --roots FILE [--server-name NAME] [...] reload-tls
 //! ```
 //!
 //! * `health` asks for `GET /healthz`, which every HTTP listener of a
@@ -16,12 +19,24 @@
 //!   the memory the connections hold. The server reads them without asking
 //!   its partitions anything, so they come at once even while a partition's
 //!   queue is full.
+//! * `reload-tls` asks for `POST /admin/reload-tls`, which a server answers
+//!   only on the listeners named in its `admin_listeners`: the server reads
+//!   again the files its certificates were read from, on a thread of its
+//!   own, and the handshakes that begin after that get what they hold. The
+//!   `POST` carries nothing. The server answers at once with the reload's
+//!   number, and `zr-ctl` asks `GET /admin/reload-tls` until that reload is
+//!   done, then says how it went: the certificates were reloaded, nothing
+//!   changed because the files hold those in use, or the reload was refused
+//!   because a file did not read or check, and then the server keeps those
+//!   in use and the message says which file and why.
 //!
 //! `--addr` names the listener: `127.0.0.1:8080` unless given, with or
 //! without `http://` in front. `--timeout` bounds the whole exchange: 5
-//! seconds unless given. With `--json` the answer is one line of JSON: for
+//! seconds unless given; for `reload-tls` it bounds the asking and the
+//! waiting together. With `--json` the answer is one line of JSON: for
 //! `health`, the report as the server sent it; for `stats`, the counters by
-//! partition, by edge, and for the server as a whole.
+//! partition, by edge, and for the server as a whole; for `reload-tls`, the
+//! server's report of the reload, as it sent it.
 //!
 //! `zr-ctl` speaks HTTP/1.1, one request per connection, written here by
 //! hand so that the client needs nothing more for it.
@@ -49,9 +64,9 @@
 //! | Status | Meaning |
 //! |---|---|
 //! | 0 | The server answered. For `health`: every partition is serving and no follower is failing. |
-//! | 1 | The server answered `health`: a partition has stopped, or a follower is failing. |
+//! | 1 | The server answered `health`: a partition has stopped, or a follower is failing. For `reload-tls`: the reload was refused, and the server keeps the certificates it had. |
 //! | 2 | The command line is wrong, or the file of roots it names cannot be used. |
-//! | 3 | No answer: the server could not be reached, did not answer in time, did not pass the checks of TLS, answered something other than what was asked for, or does not serve `/metrics` on that listener. |
+//! | 3 | No answer: the server could not be reached, did not answer in time, did not pass the checks of TLS, answered something other than what was asked for, or does not serve `/metrics` or `/admin/reload-tls` on that listener. |
 //!
 //! [`run`] is the whole program, so that it can be run against a live
 //! server without starting a process.
@@ -73,6 +88,8 @@ const OK: i32 = 0;
 /// The exit status when the server's health report says something is
 /// wrong.
 const UNWELL: i32 = 1;
+/// The exit status when the server refused to reload its certificates.
+const REFUSED: i32 = 1;
 /// The exit status for a command line that is wrong.
 const USAGE: i32 = 2;
 /// The exit status when no answer could be had.
@@ -89,26 +106,34 @@ const MAX_HEAD: usize = 64 << 10;
 /// How deep the health report's JSON may nest.
 const MAX_DEPTH: usize = 32;
 
+/// The operator's path that has a server read its certificates again.
+const RELOAD_TLS: &str = "/admin/reload-tls";
+/// The longest pause between two looks at whether a reload is done.
+const MAX_PAUSE: Duration = Duration::from_millis(100);
+
 /// The protocol asked for by ALPN when the listener speaks TLS.
 #[cfg(feature = "tls")]
 const HTTP_1_1: &[u8] = b"http/1.1";
 
 #[cfg(feature = "tls")]
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
-                          [--tls --roots FILE [--server-name NAME]] <health|stats>";
+                          [--tls --roots FILE [--server-name NAME]] <health|stats|reload-tls>";
 #[cfg(not(feature = "tls"))]
 const USAGE_LINE: &str =
-    "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] <health|stats>";
+    "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] <health|stats|reload-tls>";
 
 /// What help says before the usage line.
-const HELP_HEAD: &str =
-    "zr-ctl: asks a running zero-rs server how it is, over one of its HTTP listeners.\n";
+const HELP_HEAD: &str = "zr-ctl: asks a running zero-rs server how it is, or has it read its \
+                         certificates again, over one of its HTTP listeners.\n";
 
 /// What help says of the commands and of the options every build has.
 const HELP_OPTIONS: &str = "
   health         whether every partition is serving (GET /healthz)
   stats          the counters of every partition and every edge (GET /metrics,
                  served only on the listeners named in metrics_listeners)
+  reload-tls     has the server read its certificates' files again, and waits
+                 until it has (POST /admin/reload-tls, served only on the
+                 listeners named in admin_listeners)
 
   --addr         the listener: 127.0.0.1:8080 unless given
   --timeout      how long to wait for the answer, in seconds: 5 unless given
@@ -131,7 +156,8 @@ This zr-ctl was built without TLS: it asks plain HTTP listeners only.
 /// What help says last.
 const HELP_EXIT: &str = "
 exit status: 0 answered and well; 1 a partition has stopped or a follower is
-failing; 2 a wrong command line, or roots that cannot be used; 3 no answer
+failing, or the reload was refused; 2 a wrong command line, or roots that
+cannot be used; 3 no answer
 ";
 
 /// Runs `zr-ctl` with `args`, the command line without the program's name.
@@ -169,6 +195,7 @@ where
     let answered = match options.command {
         Command::Health => health(&options, &link),
         Command::Stats => stats(&options, &link),
+        Command::ReloadTls => reload_tls(&options, &link),
     };
     match answered {
         Ok((text, status)) => match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
@@ -202,6 +229,7 @@ struct Options {
 enum Command {
     Health,
     Stats,
+    ReloadTls,
 }
 
 /// What an address says of its listener by how it starts.
@@ -257,10 +285,11 @@ impl Options {
                 "--server-name" => server_name = Some(value(name, inline, &mut args)?),
                 "health" if command.is_none() => command = Some(Command::Health),
                 "stats" if command.is_none() => command = Some(Command::Stats),
+                "reload-tls" if command.is_none() => command = Some(Command::ReloadTls),
                 _ => return Err(format!("{arg}: not understood")),
             }
         }
-        let command = command.ok_or("say what to ask: health or stats")?;
+        let command = command.ok_or("say what to ask: health, stats or reload-tls")?;
         let (addr, scheme) = listener(&addr)?;
         // A build without TLS says so to anything that asks for it, before
         // it finds fault with how it was asked.
@@ -408,7 +437,7 @@ fn health(options: &Options, link: &Link) -> Result<(String, i32), String> {
     // 503 is an answer too: it is how a server says a partition has
     // stopped.
     if response.status != 200 && response.status != 503 {
-        return Err(unexpected(&options.addr, "/healthz", &response));
+        return Err(unexpected("GET", &options.addr, "/healthz", &response));
     }
     let text = std::str::from_utf8(&response.body)
         .map_err(|_| "the health report is not UTF-8 text".to_string())?;
@@ -486,7 +515,7 @@ fn stats(options: &Options, link: &Link) -> Result<(String, i32), String> {
                 options.addr
             ));
         }
-        _ => return Err(unexpected(&options.addr, "/metrics", &response)),
+        _ => return Err(unexpected("GET", &options.addr, "/metrics", &response)),
     }
     let text = std::str::from_utf8(&response.body)
         .map_err(|_| "the metrics are not UTF-8 text".to_string())?;
@@ -499,10 +528,99 @@ fn stats(options: &Options, link: &Link) -> Result<(String, i32), String> {
     Ok((out, OK))
 }
 
+/// Has the server read its certificates' files again, and waits until it
+/// has, or until the time given is up.
+fn reload_tls(options: &Options, link: &Link) -> Result<(String, i32), String> {
+    let addr = &options.addr;
+    let timeout = options.timeout;
+    let deadline = Instant::now() + timeout;
+    let asked = exchange(addr, "POST", RELOAD_TLS, timeout, deadline, link)?;
+    match asked.status {
+        202 => {}
+        404 => {
+            return Err(format!(
+                "{addr} does not serve {RELOAD_TLS}: a server serves it only on the listeners \
+                 named in its admin_listeners"
+            ));
+        }
+        _ => return Err(unexpected("POST", addr, RELOAD_TLS, &asked)),
+    }
+    let number = report_of(&asked)
+        .ok()
+        .and_then(|report| count_at(&report, "reload"))
+        .ok_or_else(|| format!("{addr} did not say which reload it took the request for"))?;
+    let mut pause = Duration::from_millis(5);
+    loop {
+        let seen = exchange(addr, "GET", RELOAD_TLS, timeout, deadline, link)?;
+        if seen.status != 200 {
+            return Err(unexpected("GET", addr, RELOAD_TLS, &seen));
+        }
+        let report = report_of(&seen)?;
+        let done = count_at(&report, "done").ok_or("the reload's report has no number done")?;
+        // A reload with a later number began after this one was asked
+        // for, so it read the files after it too.
+        if done >= number {
+            let result = report.get("result").and_then(Json::as_str).unwrap_or("");
+            let (line, code) = match result {
+                "reloaded" => (
+                    format!(
+                        "reload {done}: the certificates were read again, and new connections \
+                         get them"
+                    ),
+                    OK,
+                ),
+                "unchanged" => (
+                    format!(
+                        "reload {done}: nothing changed: the files hold the certificates in use"
+                    ),
+                    OK,
+                ),
+                "refused" => (
+                    format!(
+                        "reload {done} was refused, and the server keeps the certificates in \
+                         use: {}",
+                        text_at(&report, "detail")
+                    ),
+                    REFUSED,
+                ),
+                other => {
+                    return Err(format!(
+                        "the reload's report says {:?}, which is not understood",
+                        one_line(other)
+                    ));
+                }
+            };
+            let mut out = if options.json {
+                String::from_utf8_lossy(&seen.body).trim_end().to_string()
+            } else {
+                line
+            };
+            out.push('\n');
+            return Ok((out, code));
+        }
+        let wait = left(deadline)
+            .ok_or_else(|| format!("{addr} did not finish reload {number} within {timeout:?}"))?;
+        std::thread::sleep(pause.min(wait));
+        pause = (pause * 2).min(MAX_PAUSE);
+    }
+}
+
+/// The JSON of an answer from the operator's path.
+fn report_of(response: &Response) -> Result<Json, String> {
+    let text = std::str::from_utf8(&response.body)
+        .map_err(|_| "the reload's report is not UTF-8 text".to_string())?;
+    Json::parse(text).map_err(|why| format!("the reload's report is not JSON: {why}"))
+}
+
+/// The whole number in field `key` of a report, if there is one.
+fn count_at(report: &Json, key: &str) -> Option<u64> {
+    report.get(key)?.as_number()?.parse().ok()
+}
+
 /// Says that `path` was answered with something other than what was asked
 /// for.
-fn unexpected(addr: &str, path: &str, response: &Response) -> String {
-    let mut why = format!("GET {path} on {addr} answered {}", response.status);
+fn unexpected(method: &str, addr: &str, path: &str, response: &Response) -> String {
+    let mut why = format!("{method} {path} on {addr} answered {}", response.status);
     let body = String::from_utf8_lossy(&response.body);
     if let Some(first) = body.lines().next().filter(|line| !line.is_empty()) {
         let first: String = first.chars().take(200).collect();
@@ -530,8 +648,25 @@ struct Response {
 /// reads the answer. The whole exchange takes at most `timeout`, the TLS
 /// handshake included where there is one.
 fn get(addr: &str, path: &str, timeout: Duration, link: &Link) -> Result<Response, String> {
-    let deadline = Instant::now() + timeout;
-    let late = || format!("{addr} did not answer GET {path} within {timeout:?}");
+    exchange(addr, "GET", path, timeout, Instant::now() + timeout, link)
+}
+
+/// Sends `addr` one request, `method` `path` without a body, on a
+/// connection of its own, and reads the answer, by `deadline`, the TLS
+/// handshake included where there is one. `timeout` is the time the
+/// command was given, for what it says when the deadline passes.
+fn exchange(
+    addr: &str,
+    method: &str,
+    path: &str,
+    timeout: Duration,
+    deadline: Instant,
+    link: &Link,
+) -> Result<Response, String> {
+    let late = || format!("{addr} did not answer {method} {path} within {timeout:?}");
+    if left(deadline).is_none() {
+        return Err(late());
+    }
     let socket = connect(addr, deadline)?;
     let _ = socket.set_nodelay(true);
     let mut stream = match link {
@@ -546,9 +681,16 @@ fn get(addr: &str, path: &str, timeout: Duration, link: &Link) -> Result<Respons
             }
         }
     };
+    // A request without a body says so where it is one that could have
+    // one, as a POST is.
+    let length = if method == "GET" {
+        ""
+    } else {
+        "content-length: 0\r\n"
+    };
     let request = format!(
-        "GET {path} HTTP/1.1\r\nhost: {addr}\r\nuser-agent: zr-ctl/{}\r\naccept: */*\r\n\
-         connection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nhost: {addr}\r\nuser-agent: zr-ctl/{}\r\naccept: */*\r\n\
+         {length}connection: close\r\n\r\n",
         env!("CARGO_PKG_VERSION")
     );
     let mut unsent = request.as_bytes();

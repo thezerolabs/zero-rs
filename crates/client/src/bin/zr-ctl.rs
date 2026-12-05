@@ -1,5 +1,5 @@
-//! `zr-ctl`: asks a running server how it is. See `zero_rs_client::ctl`
-//! for what it does.
+//! `zr-ctl`: asks a running server how it is, or has it read its
+//! certificates again. See `zero_rs_client::ctl` for what it does.
 
 #![forbid(unsafe_code)]
 

@@ -90,7 +90,7 @@ impl Authority {
     /// The same, as what a server is given to present.
     fn settings(&self, names: &[&str]) -> TlsSettings {
         let (cert_chain, key) = self.issue(names);
-        TlsSettings { cert_chain, key }
+        TlsSettings::new(cert_chain, key)
     }
 }
 
@@ -452,10 +452,7 @@ fn a_self_signed_certificate_is_accepted_only_as_a_root_the_caller_names() {
     let runtime = runtime();
     let server = Server::builder(&runtime)
         .listen(Protocol::Https, local())
-        .tls(TlsSettings {
-            cert_chain: vec![cert.clone()],
-            key,
-        })
+        .tls(TlsSettings::new(vec![cert.clone()], key))
         .start()
         .unwrap();
     let addr = server.addr(Protocol::Https).unwrap();

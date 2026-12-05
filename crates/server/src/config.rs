@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use zr_gateway::Limits;
@@ -14,7 +14,7 @@ use zr_runtime::{CoreSet, Profile, RuntimeConfig};
 use zr_smtp::SmtpConfig;
 use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, PrivateKeyDer};
-use zr_transport::{LinkLimits, QuicConfig};
+use zr_transport::{CertTable, LinkLimits, QuicConfig};
 use zr_web::{PlainConfig, WebLimits};
 use zr_wire::WireConfig;
 
@@ -67,12 +67,41 @@ pub struct Listener {
     pub addr: SocketAddr,
 }
 
-/// The certificate chain and private key the server presents.
+/// The certificates the server presents: a chain and its private key, and
+/// for each name in a table of names, another (SNI).
+///
+/// Settings read from files remember the files, so that
+/// [`Server::reload_tls_files`](crate::Server::reload_tls_files) can read
+/// them again while the server runs.
 pub struct TlsSettings {
-    /// The certificate chain, the server's own certificate first.
+    /// The certificate chain, the server's own certificate first, for a
+    /// client that asks for a name the table does not hold, or for none.
     pub cert_chain: Vec<CertificateDer<'static>>,
     /// The private key of the first certificate.
     pub key: PrivateKeyDer<'static>,
+    /// The files `cert_chain` and `key` were read from, if they were.
+    files: Option<(PathBuf, PathBuf)>,
+    /// The table of names, in the order given.
+    names: Vec<Named>,
+}
+
+/// The certificate for one name of [`TlsSettings`].
+struct Named {
+    name: String,
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    files: Option<(PathBuf, PathBuf)>,
+}
+
+impl Clone for Named {
+    fn clone(&self) -> Named {
+        Named {
+            name: self.name.clone(),
+            cert_chain: self.cert_chain.clone(),
+            key: self.key.clone_key(),
+            files: self.files.clone(),
+        }
+    }
 }
 
 impl TlsSettings {
@@ -82,42 +111,65 @@ impl TlsSettings {
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> TlsSettings {
-        TlsSettings { cert_chain, key }
+        TlsSettings {
+            cert_chain,
+            key,
+            files: None,
+            names: Vec::new(),
+        }
     }
 
     /// Presents `cert_chain` and `key` instead to a client that asks for
     /// `name` (SNI), a DNS name compared without regard to case. A client
     /// that asks for another name, or for none, gets the default
     /// certificate. The certificate must be one for `name`, which the
-    /// server checks when it starts or reloads.
+    /// server checks when it starts or reloads. A name given twice keeps
+    /// the later certificate.
     pub fn with_name(
-        self,
+        mut self,
         name: &str,
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> TlsSettings {
-        let _ = (name, cert_chain, key);
+        self.names.push(Named {
+            name: name.to_string(),
+            cert_chain,
+            key,
+            files: None,
+        });
         self
     }
 
-    /// Reads a certificate chain and a private key from PEM files.
+    /// The same as [`TlsSettings::with_name`], with the certificate chain
+    /// and its key read from PEM files, which a reload reads again.
+    pub fn with_name_from_pem_files(
+        mut self,
+        name: &str,
+        cert: impl AsRef<Path>,
+        key: impl AsRef<Path>,
+    ) -> Result<TlsSettings, ServerError> {
+        let (cert, key) = (cert.as_ref(), key.as_ref());
+        let (cert_chain, read) = read_pair(cert, key)?;
+        self.names.push(Named {
+            name: name.to_string(),
+            cert_chain,
+            key: read,
+            files: Some((cert.to_path_buf(), key.to_path_buf())),
+        });
+        Ok(self)
+    }
+
+    /// Reads a certificate chain and a private key from PEM files, which a
+    /// reload reads again.
     pub fn from_pem_files(
         cert: impl AsRef<Path>,
         key: impl AsRef<Path>,
     ) -> Result<TlsSettings, ServerError> {
         let (cert, key) = (cert.as_ref(), key.as_ref());
-        let cert_chain = CertificateDer::pem_file_iter(cert)
-            .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
-            .map_err(|e| ServerError::Tls(format!("{}: {e}", cert.display())))?;
-        if cert_chain.is_empty() {
-            return Err(ServerError::Tls(format!(
-                "{}: no certificate in the file",
-                cert.display()
-            )));
-        }
-        let key = PrivateKeyDer::from_pem_file(key)
-            .map_err(|e| ServerError::Tls(format!("{}: {e}", key.display())))?;
-        Ok(TlsSettings { cert_chain, key })
+        let (cert_chain, read) = read_pair(cert, key)?;
+        let mut tls = TlsSettings::new(cert_chain, read);
+        tls.files = Some((cert.to_path_buf(), key.to_path_buf()));
+        Ok(tls)
     }
 
     /// A self-signed certificate for the given names, made now. For tests and
@@ -126,11 +178,84 @@ impl TlsSettings {
         let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
         let made = rcgen::generate_simple_self_signed(names)
             .map_err(|e| ServerError::Tls(format!("could not make a certificate: {e}")))?;
-        Ok(TlsSettings {
-            cert_chain: vec![made.cert.der().clone()],
-            key: PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into()),
-        })
+        Ok(TlsSettings::new(
+            vec![made.cert.der().clone()],
+            PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into()),
+        ))
     }
+
+    /// Whether any part of the settings was read from a file.
+    pub(crate) fn has_files(&self) -> bool {
+        self.files.is_some() || self.names.iter().any(|named| named.files.is_some())
+    }
+
+    /// The same settings with every part that was read from files read
+    /// again; the parts that were given stay as they are.
+    pub(crate) fn read_again(&self) -> Result<TlsSettings, ServerError> {
+        let mut again = self.clone();
+        if let Some((cert, key)) = &self.files {
+            (again.cert_chain, again.key) = read_pair(cert, key)?;
+        }
+        for named in &mut again.names {
+            if let Some((cert, key)) = &named.files {
+                (named.cert_chain, named.key) = read_pair(cert, key)?;
+            }
+        }
+        Ok(again)
+    }
+
+    /// Whether `other` holds the same certificates and keys for the same
+    /// names, wherever they came from.
+    pub(crate) fn same_certificates(&self, other: &TlsSettings) -> bool {
+        fn same(
+            (chain, key): (&[CertificateDer<'_>], &PrivateKeyDer<'_>),
+            (other_chain, other_key): (&[CertificateDer<'_>], &PrivateKeyDer<'_>),
+        ) -> bool {
+            chain.len() == other_chain.len()
+                && chain.iter().zip(other_chain).all(|(a, b)| **a == **b)
+                && key.secret_der() == other_key.secret_der()
+        }
+        same(
+            (&self.cert_chain, &self.key),
+            (&other.cert_chain, &other.key),
+        ) && self.names.len() == other.names.len()
+            && self.names.iter().zip(&other.names).all(|(a, b)| {
+                a.name == b.name && same((&a.cert_chain, &a.key), (&b.cert_chain, &b.key))
+            })
+    }
+
+    /// The table of certificates the server's handshakes choose from, with
+    /// every key read and checked against its certificate.
+    pub(crate) fn table(&self) -> Result<CertTable, ServerError> {
+        let tls = |e: zr_transport::TransportError| ServerError::Tls(e.to_string());
+        let mut table =
+            CertTable::new(self.cert_chain.clone(), self.key.clone_key()).map_err(tls)?;
+        for named in &self.names {
+            table
+                .name(&named.name, named.cert_chain.clone(), named.key.clone_key())
+                .map_err(tls)?;
+        }
+        Ok(table)
+    }
+}
+
+/// Reads a certificate chain and its private key from PEM files.
+fn read_pair(
+    cert: &Path,
+    key: &Path,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), ServerError> {
+    let cert_chain = CertificateDer::pem_file_iter(cert)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| ServerError::Tls(format!("{}: {e}", cert.display())))?;
+    if cert_chain.is_empty() {
+        return Err(ServerError::Tls(format!(
+            "{}: no certificate in the file",
+            cert.display()
+        )));
+    }
+    let key = PrivateKeyDer::from_pem_file(key)
+        .map_err(|e| ServerError::Tls(format!("{}: {e}", key.display())))?;
+    Ok((cert_chain, key))
 }
 
 impl Clone for TlsSettings {
@@ -138,14 +263,19 @@ impl Clone for TlsSettings {
         TlsSettings {
             cert_chain: self.cert_chain.clone(),
             key: self.key.clone_key(),
+            files: self.files.clone(),
+            names: self.names.clone(),
         }
     }
 }
 
 impl fmt::Debug for TlsSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.names.iter().map(|named| named.name.as_str()).collect();
         f.debug_struct("TlsSettings")
             .field("certificates", &self.cert_chain.len())
+            .field("names", &names)
+            .field("from_files", &self.has_files())
             .finish_non_exhaustive()
     }
 }
@@ -419,6 +549,25 @@ pub struct ServerConfig {
     /// the default of [`H2Config::reset_window`], and in the same unit.
     /// Zero is taken as one nanosecond.
     pub h3_reset_window: zr_core::Nanos,
+    /// The listeners, by their place in [`ServerConfig::listeners`], that
+    /// also serve the operator's path, `/admin/reload-tls`: a `POST` there
+    /// has the server read its certificates' files again, as
+    /// [`Server::reload_tls_files`] does, on a thread of the server's own,
+    /// and answers `202` with the reload's number; a `GET` says which
+    /// reload was done last and how it went. `zr-ctl reload-tls` asks
+    /// there. Only HTTP, HTTPS and HTTP/3 listeners can.
+    ///
+    /// None does by default, and the path asks for no credential: name only
+    /// a listener that only the operator can reach, such as one bound to a
+    /// private address or the loopback, as for
+    /// [`ServerConfig::metrics_listeners`]. A `POST` there carries nothing,
+    /// so whoever reaches it can only have the server read the files it was
+    /// told to read; a `GET` tells why the last reload was refused, file
+    /// names included. See also
+    /// [`ServerBuilder::listen_with_admin`](crate::ServerBuilder::listen_with_admin).
+    ///
+    /// [`Server::reload_tls_files`]: crate::Server::reload_tls_files
+    pub admin_listeners: Vec<usize>,
 }
 
 impl ServerConfig {
@@ -668,6 +817,7 @@ impl Default for ServerConfig {
             h3_min_rate: 1024,
             h3_max_resets: 1000,
             h3_reset_window: 30_000_000_000,
+            admin_listeners: Vec::new(),
         }
     }
 }

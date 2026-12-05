@@ -65,7 +65,7 @@ impl Authority {
         let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
         let cert_chain: Vec<CertificateDer<'static>> = vec![cert.der().clone()];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-        TlsSettings { cert_chain, key }
+        TlsSettings::new(cert_chain, key)
     }
 }
 

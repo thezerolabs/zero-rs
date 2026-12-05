@@ -84,10 +84,10 @@ impl Authority {
         change: impl FnOnce(&mut rcgen::CertificateParams),
     ) -> TlsSettings {
         let (cert, key) = self.make(names, change);
-        TlsSettings {
-            cert_chain: vec![cert.der().clone()],
-            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-        }
+        TlsSettings::new(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
     }
 
     fn issue(&self, names: &[&str]) -> TlsSettings {
