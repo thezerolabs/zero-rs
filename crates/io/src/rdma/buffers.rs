@@ -79,8 +79,10 @@
 //! reserves its room there when it is made ([`Owner::add_slot`]), and a new
 //! pair is made only within it ([`Owner::create_pair`]). A pair destroyed at
 //! its bound may leave completions queued; they keep their room until they
-//! are polled or a poll finds the queue empty, so that the queue never
-//! overflows, which would put it, and every pair on it, in error.
+//! are polled or a poll empties the queue (it takes fewer than it asks for),
+//! so that the queue never overflows, which would put it, and every pair on
+//! it, in error. A provider that drops a destroyed pair's completions from
+//! the queue leaves them to the next such poll.
 //!
 //! # The self-test
 //!
@@ -439,8 +441,8 @@ impl Drain {
 }
 
 /// A pair destroyed before its drain was proven, whose completions may
-/// still be in the queue: they hold room there until the queue is seen
-/// empty.
+/// still be in the queue: they hold room there until they are polled or a
+/// poll empties the queue.
 #[derive(Clone, Copy, Debug)]
 struct Gone {
     generation: u32,
@@ -448,7 +450,7 @@ struct Gone {
     /// Its completions that may still be queued: its receives and SENDs
     /// outstanding at the destroy, and its markers posted and not yet in.
     left: u32,
-    /// How many polls had found the queue empty at the destroy.
+    /// How many polls had emptied the queue at the destroy.
     epoch: u64,
 }
 
@@ -600,8 +602,9 @@ pub struct Owner<V: Verbs> {
     /// slots: room for two generations of each.
     entries: u32,
     reserved: u32,
-    /// How many polls of the provider found the queue empty: after such a
-    /// poll, nothing of a pair destroyed before it is left in the queue.
+    /// How many polls of the provider emptied the queue, taking fewer
+    /// completions than they asked for: after such a poll, nothing of a pair
+    /// destroyed before it is left in the queue.
     empties: u64,
     /// Completions polled and not yet settled: `batch[taken..polled]`.
     batch: [Completion; BATCH],
@@ -759,8 +762,8 @@ impl<V: Verbs> Owner<V> {
     /// `EBUSY` while the slot holds an open pair or two closed ones, and
     /// with [`Refused::NoRoom`] while the completions that a pair destroyed
     /// at its bound may still have queued leave too little of the slot's
-    /// room in the completion queue: until a poll finds the queue empty, or
-    /// they come.
+    /// room in the completion queue: until a poll empties the queue, or they
+    /// are polled.
     pub fn create_pair(&mut self, slot: u16) -> Result<Posting, Refused> {
         let pd = self
             .pd
@@ -990,7 +993,10 @@ impl<V: Verbs> Owner<V> {
                 .expect("the completion queue lives as long as its owner");
             self.polled = self.verbs.poll(cq, &mut self.batch)?;
             self.taken = 0;
-            if self.polled == 0 {
+            // A poll that takes fewer than it asks for leaves the queue
+            // empty: what it took is out of the queue, and settled from the
+            // batch.
+            if self.polled < BATCH {
                 self.empties += 1;
             }
         }
@@ -1880,8 +1886,8 @@ mod tests {
         SendRequest, Verbs, sealed,
     };
     use super::{
-        BOUND, Drained, FRAGMENT, NO_BUFFER, Outcome, Owner, Peer, Posting, RECV_MARKER,
-        SEND_MARKER, SelfTestFailed, Shape, State, WorkId, check_memlock, cq_entries,
+        BOUND, Drained, FRAGMENT, NO_BUFFER, OTHER_SENDS, Outcome, Owner, Peer, Posting,
+        RECV_MARKER, SEND_MARKER, SelfTestFailed, Shape, State, WorkId, check_memlock, cq_entries,
         memlock_needed_kib, parse_memlock, self_test,
     };
 
@@ -3677,7 +3683,7 @@ mod tests {
                 .as_deref(),
             Some("the completion queue has room for 11 more entries, and this needs 17")
         );
-        // Once the queue has been seen empty, nothing of the first is left.
+        // Once a poll has emptied the queue, nothing of the first is left.
         assert_eq!(
             settle_all(&mut owner),
             settles(0, 0, 1, 5),
@@ -3706,7 +3712,8 @@ mod tests {
             .create_pair(slot)
             .expect("a generation beside what is queued");
         assert_eq!(owner.close(slot), Some(second));
-        // Each completion is taken without the queue being seen empty, and
+        // Each completion is taken one at a time, so that no poll empties the
+        // queue before the last, and
         // each one taken gives back its room.
         let requests = SMALL.requests();
         for left in (0..7).rev() {
@@ -3728,6 +3735,69 @@ mod tests {
             .create_pair(slot)
             .expect("nothing of the first is left in the queue");
         assert_eq!(third.generation, 3);
+    }
+
+    #[test]
+    fn a_poll_that_takes_fewer_completions_than_it_asks_for_frees_a_destroyed_pairs_room() {
+        let (fake, mut owner, slot) = owner(SMALL);
+        let first = owner.create_pair(slot).expect("a pair");
+        assert_eq!(owner.post_receives(slot), Ok(4));
+        owner.close(slot);
+        fake.world().flush();
+        let now = Instant::now();
+        assert_eq!(owner.hand_over(slot, first.generation, now), Ok(()));
+        assert_eq!(owner.drain(now + BOUND), DESTROYED, "at the bound");
+        let second = owner
+            .create_pair(slot)
+            .expect("a generation beside what is queued");
+        assert_eq!(owner.close(slot), Some(second));
+        assert!(matches!(
+            owner.create_pair(slot),
+            Err(Refused::NoRoom { .. })
+        ));
+        // One poll takes the queue's six completions into the owner's batch,
+        // fewer than the batch holds: the queue is empty, and the room the
+        // destroyed pair held is free while five of them are yet to be
+        // settled.
+        let polled = owner
+            .poll()
+            .expect("polls")
+            .map(|(completion, _)| completion.qp_num());
+        assert_eq!(polled, Some(first.qp_num));
+        let third = owner.create_pair(slot).expect("room again");
+        assert_eq!(third.generation, 3);
+        assert_eq!(
+            settle_all(&mut owner),
+            settles(0, 0, 1, 4),
+            "the first's four left, stale; the second's receive marker"
+        );
+    }
+
+    #[test]
+    fn a_pairs_sends_at_full_depth_fit_the_room_made_for_them_with_the_pair() {
+        let (_fake, mut owner, slot) = owner(SMALL);
+        owner.create_pair(slot).expect("a pair");
+        let sends = |owner: &Owner<Fake>| {
+            let pair = &owner.slots[usize::from(slot)].pairs[0];
+            (pair.sends.len(), pair.sends.capacity())
+        };
+        let (_, made) = sends(&owner);
+        for _ in 0..SMALL.send {
+            let writing = owner.writer(slot).expect("a free send buffer");
+            assert_eq!(writing.post(8, None), Ok(()));
+        }
+        let refused = loop {
+            if let Err(refused) = owner.post_small(slot, b"small", None) {
+                break refused;
+            }
+        };
+        assert_eq!(refused.failed.errno(), libc::EAGAIN, "{refused:?}");
+        assert!(owner.writer(slot).is_none(), "no room for another SEND");
+        assert_eq!(
+            sends(&owner),
+            (usize::from(SMALL.send) + OTHER_SENDS as usize, made),
+            "every SEND the pair takes, and nothing grown"
+        );
     }
 
     #[test]
