@@ -1831,8 +1831,12 @@ struct ViewModel {
     entries: Entries,
     checkpoint: u64,
     generation: u64,
-    /// The bytes of the records in the journal.
+    /// The bytes of the records in the journal, each padded with zeros to
+    /// the journal's write unit.
     journal: u64,
+    /// The write unit of the store's directory, on which each record of the
+    /// journal starts.
+    unit: u64,
     /// Every state it has had, with its checkpoint.
     states: Vec<(Entries, u64)>,
 }
@@ -1878,7 +1882,7 @@ impl ViewModel {
             self.generation += 1;
             self.journal = 0;
         }
-        self.journal += 16 + size;
+        self.journal += (16 + size).next_multiple_of(self.unit);
         for (key, value) in &batch.puts {
             self.entries.insert(key.clone(), value.clone());
         }
@@ -2012,6 +2016,7 @@ fn view_store(input: &mut Input<'_>, given: usize) {
         FileViewStore::open(disk.dir("view"), config.clone()).expect("a new view store opens");
     let mut model = ViewModel {
         states: vec![(Entries::new(), 0)],
+        unit: disk.dir("view").write_unit() as u64,
         ..ViewModel::default()
     };
     for _ in 0..input.byte() % 16 {
