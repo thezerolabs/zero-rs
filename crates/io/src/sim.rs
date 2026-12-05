@@ -668,6 +668,8 @@ struct Disk {
     spare: Vec<Vec<u8>>,
     /// What files report from [`File::direct_align`].
     direct_align: usize,
+    /// What directories report from [`Dir::write_unit`].
+    write_unit: Option<usize>,
     flush: SharedFlush,
     /// The bytes held by the files that have a name.
     used: u64,
@@ -1799,6 +1801,7 @@ impl SimDisk {
                 stats: SimStats::default(),
                 spare: Vec::with_capacity(SPARE_BUFFERS),
                 direct_align: 1,
+                write_unit: None,
                 flush: SharedFlush::default(),
                 used: 0,
                 capacity: None,
@@ -1846,6 +1849,14 @@ impl SimDisk {
             "alignment {align} is not a power of two"
         );
         self.lock().direct_align = align;
+    }
+
+    /// Makes every directory report `unit` as the write unit of its files
+    /// ([`Dir::write_unit`]). Unknown, the default, until it is set. Nothing
+    /// else changes.
+    pub fn set_write_unit(&self, unit: usize) {
+        assert!(unit.is_power_of_two(), "unit {unit} is not a power of two");
+        self.lock().write_unit = Some(unit);
     }
 
     /// Makes the asynchronous write-and-syncs of every file share full
@@ -2373,6 +2384,10 @@ impl Dir for SimDir {
 
     fn shares_full_flushes(&self) -> bool {
         self.disk.lock().flush.on
+    }
+
+    fn write_unit(&self) -> Option<usize> {
+        self.disk.lock().write_unit
     }
 }
 

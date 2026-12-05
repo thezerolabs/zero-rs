@@ -249,9 +249,9 @@ mod wal;
 /// documentation, "A replica's log in segments".
 pub mod segments {
     pub use crate::format::{
-        Classed, HeaderCopy, Item, ItemKind, Kept, Layout, MAX_UNIT, MIN_SEGMENT_UNITS, MIN_UNIT,
-        Mark, ReplicaSegment, Scanned, Step, Unsound, check_replica_frame, class_log,
-        encode_replica_frame, frame_fits, replica_frame_batch, scan_segment,
+        Anchor, Classed, HeaderCopy, Item, ItemKind, Kept, Layout, MAX_UNIT, MIN_SEGMENT_UNITS,
+        MIN_UNIT, Mark, ReplicaSegment, Scanned, Step, Unsound, check_replica_frame, class_log,
+        class_log_with, encode_replica_frame, frame_fits, replica_frame_batch, scan_segment,
     };
 }
 

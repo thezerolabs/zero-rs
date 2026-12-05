@@ -593,6 +593,10 @@ impl Dir for CountedDir {
     fn shares_full_flushes(&self) -> bool {
         self.inner.shares_full_flushes()
     }
+
+    fn write_unit(&self) -> Option<usize> {
+        self.inner.write_unit()
+    }
 }
 
 /// The directory of a replica's log as its readers are given it: it counts
@@ -661,6 +665,10 @@ impl Dir for ListedDir {
 
     fn shares_full_flushes(&self) -> bool {
         self.inner.shares_full_flushes()
+    }
+
+    fn write_unit(&self) -> Option<usize> {
+        self.inner.write_unit()
     }
 }
 

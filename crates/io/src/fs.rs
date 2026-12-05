@@ -70,6 +70,15 @@ pub trait Dir: Send + Sync + 'static {
         false
     }
 
+    /// The write unit of this directory's files: the largest span of a file
+    /// that a write to it may rewrite, a power of two. A log whose unit is
+    /// smaller cannot keep every write out of the units that hold what it
+    /// has acknowledged. `None` where it is not known, the default; a
+    /// directory that wraps another reports the other's.
+    fn write_unit(&self) -> Option<usize> {
+        None
+    }
+
     /// This directory as one whose files write past the page cache where
     /// they can (`StdOptions::direct_io`), found by trying: a direct write
     /// is made to a file of its own, which is then removed. Otherwise the

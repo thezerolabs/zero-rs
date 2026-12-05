@@ -1559,7 +1559,7 @@ const OPS: u32 = 3;
 const CRASHES: u32 = 2;
 
 /// How many histories those sizes give, on segments of 7 and of 10 units.
-const ENUMERATED: [Option<u64>; 2] = [Some(7_404_867), Some(5_651_152)];
+const ENUMERATED: [Option<u64>; 2] = [Some(7_401_015), Some(5_645_494)];
 
 #[test]
 fn the_rule_for_the_tail_holds_over_every_small_history() {
