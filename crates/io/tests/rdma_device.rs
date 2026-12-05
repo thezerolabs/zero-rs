@@ -530,13 +530,27 @@ fn a_destroyed_pairs_queued_completions_hold_off_a_new_pair_on_the_device() {
             stale += 1;
         }
     }
+    // That room is freed because no completion of a pair is written once
+    // its destroy has returned: polled again after a pause, the queue has
+    // none of the destroyed pair's.
+    thread::sleep(Duration::from_millis(200));
+    let mut late = 0;
+    while let Some((completion, _)) = owner.poll().expect("polls") {
+        if completion.qp_num() == a.qp_num {
+            late += 1;
+        }
+    }
     let f = owner
         .create_pair(a.slot)
         .expect("room once the queue was seen empty");
     assert_eq!(f.generation, 3);
     println!(
         "fact: {stale} completions of a pair destroyed at the bound were still queued after \
-         its destroy"
+         its destroy, and {late} came in a poll 200 ms after the queue was seen empty"
+    );
+    assert_eq!(
+        late, 0,
+        "a completion of the destroyed pair after its destroy"
     );
     let stats = owner.stop();
     assert_nothing_left(stats);
