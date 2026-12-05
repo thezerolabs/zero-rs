@@ -218,6 +218,84 @@ fn json(text: &str) -> Value {
     serde_json::from_str(text).expect("JSON")
 }
 
+/// The ids of the events in `text`, in order.
+fn ids(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("id: "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Where each account resumes, in the order of its subscribes, when a
+/// client of a server with `config` reconnects with `id` as its
+/// `last-event-id`.
+fn resumes(config: JmapConfig, id: &str) -> Vec<Option<Position>> {
+    let mut f = Fixture::with(config);
+    let out = f.send_with(
+        "GET",
+        "/jmap/eventsource/?types=*&closeafter=no&ping=0",
+        &[("last-event-id", id)],
+    );
+    assert!(out.is_empty(), "{out:?}");
+    f.gateway.take().iter().map(|m| m.after).collect()
+}
+
+/// As [`resumes`], for a server that asks the application for each
+/// caller's accounts, and is given `accounts`.
+fn resumes_per_caller(id: &str, accounts: &[&str]) -> Vec<Option<Position>> {
+    let mut f = Fixture::per_caller();
+    let out = f.send_with(
+        "GET",
+        "/jmap/eventsource/?types=*&closeafter=no&ping=0",
+        &[("last-event-id", id)],
+    );
+    assert!(out.is_empty(), "{out:?}");
+    let ask = f.gateway.take().remove(0);
+    assert!(f.reply(ask.request, accounts_answer(accounts)).is_empty());
+    f.gateway.take().iter().map(|m| m.after).collect()
+}
+
+/// The id of an event of a stream of [`ACCOUNTS`] that has got to `a1` for
+/// A1 and to `a2` for A2: the id of a push to A1 at `a1`, written while A2
+/// is at `a2`, or before its subscribe is answered.
+fn id_at(a1: Position, a2: Option<Position>) -> String {
+    let mut f = Fixture::new();
+    let [first, second] = f.subscribe("types=*&closeafter=no&ping=0", &[]);
+    if let Some(a2) = a2 {
+        assert!(
+            f.reply(second.request, Reply::Subscribed { position: a2 })
+                .is_empty()
+        );
+    }
+    let push = Reply::Push {
+        topic: Bytes::new(),
+        position: a1,
+        body: Bytes::from_static(CHANGE.as_bytes()),
+    };
+    let out = f.reply(first.request, push);
+    let out = if a2.is_some() {
+        out
+    } else {
+        assert!(out.is_empty());
+        let position = Position {
+            partition: 7,
+            lsn: Lsn(7),
+        };
+        f.reply(second.request, Reply::Subscribed { position })
+    };
+    let text: String = out
+        .iter()
+        .map(|item| match item {
+            HttpOut::Head { response, .. } => String::from_utf8_lossy(&response.body).into_owned(),
+            HttpOut::Data { data, .. } => String::from_utf8_lossy(data).into_owned(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let ids = ids(&text);
+    assert_eq!(ids.len(), 1, "{text}");
+    ids[0].clone()
+}
+
 #[test]
 fn a_client_that_asks_for_every_type_gets_a_state_event_after_a_change_and_pings() {
     let mut f = Fixture::new();
@@ -240,14 +318,9 @@ fn a_client_that_asks_for_every_type_gets_a_state_event_after_a_change_and_pings
     // subscription of each account has got to.
     let (sent, ended) = events(&f.publish(request, 7, CHANGE));
     assert!(!ended);
-    assert_eq!(
-        sent,
-        vec![(
-            "A1:0:7,A2:0:1".to_string(),
-            "state".to_string(),
-            CHANGE.to_string()
-        )]
-    );
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!((sent[0].1.as_str(), sent[0].2.as_str()), ("state", CHANGE));
+    assert_eq!(resumes(config(), &sent[0].0), [Some(at(7)), Some(at(1))]);
 
     // The next ping comes thirty seconds after the change, not after the
     // last ping: the handler learns when the change went out at once.
@@ -320,27 +393,58 @@ fn a_state_change_written_with_carriage_returns_is_still_a_state_event() {
 
 #[test]
 fn a_reconnecting_client_resumes_after_the_last_event_it_had() {
-    // Each account resumes after the position the id names for it, in any
-    // order; an account it does not name, or that the caller cannot see,
-    // starts from now.
-    for (id, a1, a2) in [
-        ("A1:0:6", Some(at(6)), None),
-        ("A2:1:9,A1:0:6", Some(at(6)), Some(on(1, 9))),
-        (" A1:0:6,A9:3:3 ", Some(at(6)), None),
-        ("A1:0:6,A2:", Some(at(6)), None),
+    // Each account resumes after the position the id names for it; one it
+    // names none for is subscribed with none.
+    for (a1, a2) in [(at(6), None), (at(6), Some(on(1, 9)))] {
+        let id = id_at(a1, a2);
+        let mut f = Fixture::new();
+        let [first, second] =
+            f.subscribe("types=*&closeafter=no&ping=0", &[("last-event-id", &id)]);
+        assert_eq!((first.after, second.after), (Some(a1), a2), "{id}");
+    }
+}
+
+#[test]
+fn an_event_id_it_cannot_read_is_taken_as_no_id() {
+    // The stream starts from now, rather than turning the client away,
+    // which an EventSource would not try again; and no account is rewound.
+    let id = id_at(at(6), Some(on(1, 9)));
+    let cut = &id[..id.len() - 2];
+    let longer = format!("{id}A");
+    let mut other = id.clone().into_bytes();
+    other[0] = if other[0] == b'B' { b'C' } else { b'B' };
+    let other = String::from_utf8(other).unwrap();
+    for bad in [
+        "six",
+        "0:6",
+        "A1:0:6",
+        "A1:0:6,A2:1:9",
+        ",",
+        "",
+        "AQ",
+        "!!!!",
+        cut,
+        &longer,
+        &other,
     ] {
         let mut f = Fixture::new();
-        let [first, second] = f.subscribe("types=*&closeafter=no&ping=0", &[("last-event-id", id)]);
-        assert_eq!((first.after, second.after), (a1, a2), "{id}");
-    }
-
-    // An id it cannot read is taken as no id at all: the stream starts
-    // from now, rather than turning the client away, which an EventSource
-    // would not try again.
-    for id in ["six", "0:6", "A1:0:x", "A1:-1:6", "A1", ",", ""] {
-        let mut f = Fixture::new();
-        let [first, second] = f.subscribe("types=*&closeafter=no&ping=0", &[("last-event-id", id)]);
-        assert_eq!((first.after, second.after), (None, None), "{id}");
+        let [first, second] =
+            f.subscribe("types=*&closeafter=no&ping=0", &[("last-event-id", bad)]);
+        assert_eq!((first.after, second.after), (None, None), "{bad:?}");
+        assert!(
+            f.reply(first.request, Reply::Subscribed { position: at(20) })
+                .is_empty()
+        );
+        assert!(
+            !f.reply(
+                second.request,
+                Reply::Subscribed {
+                    position: on(1, 20)
+                }
+            )
+            .is_empty()
+        );
+        assert!(f.gateway.take().is_empty(), "nothing is rewound: {bad:?}");
     }
 }
 
@@ -485,7 +589,7 @@ fn a_change_to_an_account_the_caller_cannot_see_is_not_sent() {
 }
 
 #[test]
-fn an_event_id_writes_an_account_id_so_that_it_reads_back() {
+fn an_event_id_reads_back_whatever_the_account_ids_hold() {
     let mut config = JmapConfig::default();
     for id in ["a:b", "c,d"] {
         config.accounts.insert(id.to_string(), Account::default());
@@ -508,17 +612,7 @@ fn an_event_id_writes_an_account_id_so_that_it_reads_back() {
     let change = r#"{"@type":"StateChange","changed":{"a:b":{"Email":"e1"}}}"#;
     let (sent, _) = events(&f.publish(subscribes[0].request, 9, change));
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0].0, "a%3Ab:0:9,c%2Cd:0:4");
-
-    let mut f = Fixture::with(config);
-    let out = f.send_with(
-        "GET",
-        "/jmap/eventsource/?types=*&closeafter=no&ping=0",
-        &[("last-event-id", "c%2Cd:0:4,a%3Ab:0:9")],
-    );
-    assert!(out.is_empty());
-    let after: Vec<_> = f.gateway.take().iter().map(|m| m.after).collect();
-    assert_eq!(after, [Some(at(9)), Some(at(4))]);
+    assert_eq!(resumes(config, &sent[0].0), [Some(at(9)), Some(at(4))]);
 }
 
 #[test]
@@ -526,7 +620,7 @@ fn a_stream_that_falls_behind_ends_with_no_event_for_the_client_to_resume() {
     let mut f = Fixture::new();
     let [a1, a2] = f.open("types=*&closeafter=no&ping=0");
     let (sent, _) = events(&f.publish(a1, 7, CHANGE));
-    assert_eq!(sent[0].0, "A1:0:7,A2:0:1");
+    assert_eq!(resumes(config(), &sent[0].0), [Some(at(7)), Some(at(1))]);
     // RFC 8620 section 7.3 has no event for this: the stream ends, and the
     // client reconnects with the id of the last event it had.
     let lagged = Reply::Lagged {
@@ -548,7 +642,7 @@ fn an_account_that_cannot_resume_where_the_client_was_starts_from_now() {
     let mut f = Fixture::new();
     let [a1, a2] = f.subscribe(
         "types=*&closeafter=no&ping=0",
-        &[("last-event-id", "A1:0:6,A2:0:2")],
+        &[("last-event-id", &id_at(at(6), Some(at(2))))],
     );
     assert!(
         f.reply(a1.request, Reply::Subscribed { position: at(6) })
@@ -575,14 +669,14 @@ fn an_account_that_cannot_resume_where_the_client_was_starts_from_now() {
     );
     let (sent, ended) = events(&f.publish(a2.request, 3, CHANGE));
     assert!(!ended);
-    assert_eq!(sent[0].0, "A1:0:50,A2:0:3");
+    assert_eq!(resumes(config(), &sent[0].0), [Some(at(50)), Some(at(3))]);
 
     // A position the gateway cannot resume after, such as one on another
     // partition than the account's topic is now.
     let mut f = Fixture::new();
     let [a1, _] = f.subscribe(
         "types=*&closeafter=no&ping=0",
-        &[("last-event-id", "A1:9:6")],
+        &[("last-event-id", &id_at(on(9, 6), None))],
     );
     let refusal = Refusal::new(RefusalCode::BadMessage, "no such position");
     assert!(f.reply(a1.request, Reply::Refused(refusal)).is_empty());
@@ -646,7 +740,10 @@ fn a_caller_is_subscribed_to_the_accounts_the_application_gives_it_alone() {
     let mixed = r#"{"@type":"StateChange","changed":{"A1":{"Email":"x"},"B2":{"Email":"e2"}}}"#;
     let (sent, _) = events(&f.publish(subscribes[1].request, 5, mixed));
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0].0, "B1:0:1,B2:0:5");
+    assert_eq!(
+        resumes_per_caller(&sent[0].0, &["B1", "B2"]),
+        [Some(at(1)), Some(at(5))]
+    );
     assert_eq!(
         json(&sent[0].2),
         json!({ "@type": "StateChange", "changed": { "B2": { "Email": "e2" } } })
