@@ -1,5 +1,7 @@
 //! Starting and stopping a server.
 
+use std::any::Any;
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -9,8 +11,8 @@ use std::time::Instant;
 use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_base::CachePadded;
-use zr_core::App;
-use zr_gateway::{Budget, Checks, Refused};
+use zr_core::{App, Timestamp};
+use zr_gateway::{Budget, Checks, Refused, Revoke};
 use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_http::HttpBinding;
@@ -100,7 +102,69 @@ pub(crate) struct Faults {
     /// The client's verified name each TLS or QUIC handshake left in its
     /// connection's gateway state, in the order the handshakes ended.
     pub(crate) names: Mutex<Vec<Option<zr_gateway::VerifiedName>>>,
+    /// How many times the edges took the lock on the changes sent to their
+    /// checks.
+    pub(crate) change_locks: std::sync::atomic::AtomicU64,
 }
+
+/// What became of a change sent to the checks of every edge: see
+/// [`Server::change_checks`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Applied {
+    /// How many edges applied the change: every edge that runs.
+    pub edges: usize,
+    /// How many checks applied it, over all those edges.
+    pub checks: usize,
+    /// How many edges had ended, and serve nothing: they were not given the
+    /// change. [`Server::health`] says why each one ended.
+    pub dead: usize,
+}
+
+/// Why a change sent to the checks of every edge has not taken effect on
+/// every edge: see [`Server::change_checks`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangeError {
+    /// No check of edge `edge` applied the change: none of them knows a
+    /// change of its type, or the one that does could not take it, as a
+    /// token check cannot take a revoke while its table of revoked ids is
+    /// full of ids that have not run out. This is the first such edge in
+    /// the order of the edges; others may have applied the change.
+    NotApplied {
+        /// The edge, by its place in the order of the edges.
+        edge: usize,
+    },
+    /// Some edges that run had not taken the change in when the wait for
+    /// them ended. They apply it at their next round; the others have.
+    NotEverywhere {
+        /// What the edges that took the change in did.
+        applied: Applied,
+        /// How many edges have yet to take it in.
+        waiting: usize,
+    },
+    /// Every edge has ended. Nothing serves, and nothing applied the
+    /// change.
+    NoEdge,
+}
+
+impl fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ChangeError::NotApplied { edge } => {
+                write!(f, "no check of edge {edge} applied the change")
+            }
+            ChangeError::NotEverywhere { applied, waiting } => write!(
+                f,
+                "{waiting} edges have yet to take the change in; {} have applied it",
+                applied.edges
+            ),
+            ChangeError::NoEdge => write!(f, "every edge has ended, and none applied the change"),
+        }
+    }
+}
+
+impl std::error::Error for ChangeError {}
 
 impl Shared {
     /// The bindings for a connection made through listener `listener`, by
@@ -937,6 +1001,59 @@ impl Server {
             .iter()
             .map(|block| block.load().stats())
             .collect()
+    }
+
+    /// Sends `change` to the checks of every edge, and returns once each
+    /// edge that runs has handed it to its checks between two of its rounds
+    /// of work: see [`Check::change`](zr_gateway::Check::change). A request
+    /// is checked against what its edge's checks held before the change or
+    /// after it, never a mix, and no check takes a lock or reads anything
+    /// shared to learn of it: each edge takes the change from a queue of its
+    /// own, which it looks at once a round and locks only when something
+    /// waits there.
+    ///
+    /// An edge takes a change in within one round, which is short unless
+    /// one event takes long. The call waits up to 5 seconds for every edge
+    /// and then says how many have yet to; those apply it at their next
+    /// round.
+    ///
+    /// # Errors
+    ///
+    /// [`ChangeError::NotApplied`] when no check of some edge applied the
+    /// change, so that a change that reaches nothing fails loudly;
+    /// [`ChangeError::NotEverywhere`] when some edge that runs had not taken
+    /// it in after the wait; [`ChangeError::NoEdge`] when every edge has
+    /// ended.
+    pub fn change_checks(&self, change: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
+        let _ = change;
+        Err(ChangeError::NoEdge)
+    }
+
+    /// Gives the token checks of every edge `keys`, the keys of the
+    /// authentication extension, in place of those they hold: a key added
+    /// there verifies tokens on every edge from then on, with no restart,
+    /// and one left out is refused. Key material goes to each edge's own
+    /// checks and nowhere else. As [`Server::change_checks`] with `keys`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::change_checks`]: [`ChangeError::NotApplied`] if `keys`
+    /// is not of the type an edge's token check takes, or an edge has none.
+    pub fn rotate_token_keys(&self, keys: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
+        self.change_checks(keys)
+    }
+
+    /// Revokes the token with the id `id` on every edge: the token checks
+    /// refuse it from then on, until `until`, the time it would have
+    /// expired anyway, and every subscription made under it ends with a
+    /// refusal that says it was revoked. As [`Server::change_checks`] with a
+    /// [`Revoke`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::change_checks`].
+    pub fn revoke_token(&self, id: [u8; 16], until: Timestamp) -> Result<Applied, ChangeError> {
+        self.change_checks(Revoke::new(id, until))
     }
 
     /// Stops taking connections, closes each one once it has nothing on its

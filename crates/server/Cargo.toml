@@ -29,6 +29,7 @@ socket2.workspace = true
 quinn-udp.workspace = true
 
 [dev-dependencies]
+zr-auth.workspace = true
 zr-blob.workspace = true
 zr-client.workspace = true
 zr-cluster.workspace = true

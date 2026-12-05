@@ -2438,4 +2438,69 @@ mod tests {
             );
         }
     }
+
+    /// A change that [`Noted`] takes.
+    struct Note;
+
+    /// Passes every message, and takes a [`Note`].
+    struct Noted;
+
+    impl zr_gateway::Check for Noted {
+        fn name(&self) -> &'static str {
+            "noted"
+        }
+
+        fn check(
+            &mut self,
+            _message: &mut zr_gateway::Message,
+            _ctx: &zr_gateway::CheckCtx<'_>,
+        ) -> zr_gateway::Verdict {
+            zr_gateway::Verdict::Pass
+        }
+
+        fn change(&mut self, change: &dyn Any, _wall: zr_core::Timestamp) -> bool {
+            change.is::<Note>()
+        }
+    }
+
+    #[test]
+    fn an_edge_takes_the_lock_on_the_changes_for_its_checks_only_when_one_waits() {
+        let runtime = zr_runtime::Runtime::builder(zr_testkit::Ledger)
+            .memory()
+            .partitions(1)
+            .start()
+            .unwrap();
+        let server = crate::Server::builder(&runtime)
+            .configure(|config| config.edges = 2)
+            .checks(|_| Checks::new().with(zr_gateway::Slot::Custom, Box::new(Noted)))
+            .listen(Protocol::Native, "127.0.0.1:0".parse().unwrap())
+            .start()
+            .unwrap();
+        let locks = || server.faults().change_locks.load(Ordering::Relaxed);
+        let mut client =
+            zr_client::Client::connect(server.addr(Protocol::Native).unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut ask = |n: usize| {
+            for _ in 0..n {
+                let reply = client.query("balance", "alice", "").unwrap();
+                assert!(
+                    matches!(reply, zr_client::Reply::Answer { .. }),
+                    "{reply:?}"
+                );
+            }
+        };
+        ask(1_000);
+        assert_eq!(locks(), 0, "a request takes no lock for the changes");
+        let applied = server
+            .change_checks(Note)
+            .expect("the checks of both edges apply it");
+        assert_eq!((applied.edges, applied.checks, applied.dead), (2, 2, 0));
+        assert_eq!(locks(), 2, "each edge took the lock once, for the change");
+        ask(1_000);
+        assert_eq!(locks(), 2);
+        server.shutdown();
+        runtime.shutdown();
+    }
 }

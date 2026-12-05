@@ -89,7 +89,7 @@ pub use config::{AdminToken, EdgeFailure, Listener, Protocol, ServerConfig, TlsS
 pub use error::ServerError;
 pub use health::ServerHealth;
 pub use peer::{PeerTls, TlsLinks};
-pub use server::{Server, ServerBuilder};
+pub use server::{Applied, ChangeError, Server, ServerBuilder};
 pub use stats::{EdgeStats, ProtocolStats};
 pub use zr_gateway::{Check, CheckCtx, Checks, Limits, Lineup, Refused, Slot, Verdict};
 pub use zr_transport::{ClientAuth, Crls};
