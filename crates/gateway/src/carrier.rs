@@ -4,6 +4,7 @@ use bytes::Bytes;
 use zr_core::{BlobRef, Nanos, Refusal, Timestamp};
 
 use crate::budget::Budget;
+use crate::check::Grant;
 use crate::conn::Connection;
 use crate::message::{Message, Outbound, RequestId};
 
@@ -223,11 +224,14 @@ impl SharedCredential {
 
 /// What the checks that look at nothing but the credential decided about a
 /// shared credential, and on which connection and at what time: the
-/// principal and tenant they set, or their refusal.
+/// principal and tenant they set, or their refusal, and what they granted.
 #[derive(Clone, Debug)]
 pub(crate) struct Decided {
     pub(crate) conn: u64,
     pub(crate) now: Nanos,
     pub(crate) wall: Timestamp,
     pub(crate) outcome: Result<(Bytes, Bytes), Refusal>,
+    /// What those checks know of the credential, kept for the batch's
+    /// subscribes: see [`Check::grant`](crate::Check::grant).
+    pub(crate) grant: Option<Grant>,
 }

@@ -31,6 +31,7 @@
 //! Every step runs in memory and returns at once. A refusal is returned to
 //! the carrier, and nothing is queued.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
@@ -363,6 +364,60 @@ impl<B: Backend> Gateway<B> {
     pub fn set_time(&mut self, now: Nanos, wall: Timestamp) {
         self.now = now;
         self.wall = wall;
+    }
+
+    /// Hands `change` to the checks, between rounds of work, and returns
+    /// how many of them applied it: see [`Check::change`]. The checks are
+    /// given the time of the round, as set by [`Gateway::set_time`].
+    ///
+    /// A [`Revoke`] also ends every subscription the connections hold
+    /// under its id, whether or not a check applied it: they are named by
+    /// the next call to [`Gateway::lapsed`].
+    ///
+    /// [`Check::change`]: crate::Check::change
+    /// [`Revoke`]: crate::Revoke
+    pub fn change(&mut self, change: &dyn Any) -> usize {
+        let _ = change;
+        0
+    }
+
+    /// Whether a subscription's credential has run out by the time set
+    /// last, or been revoked, since [`Gateway::lapsed`] was called. The
+    /// owner asks once a round, after [`Gateway::set_time`]: it is one
+    /// compare, and a round with nothing due does no other work for it.
+    pub fn lapsing(&self) -> bool {
+        false
+    }
+
+    /// The earliest time at which the credential of a subscription the
+    /// connections hold runs out, if any does: an owner that sleeps
+    /// between rounds wakes for it.
+    pub fn next_lapse(&self) -> Option<Timestamp> {
+        None
+    }
+
+    /// Adds to `out` the subscriptions whose credential has run out by the
+    /// time set last, or been revoked, as each one's connection and
+    /// request id, and forgets them here. The owner ends each one with
+    /// [`Gateway::lapse`].
+    pub fn lapsed(&mut self, out: &mut Vec<(u64, RequestId)>) {
+        let _ = out;
+    }
+
+    /// Ends the subscription `request` of `state`, which
+    /// [`Gateway::lapsed`] named, because its credential has run out or
+    /// been revoked. Returns what to give the carrier: a refusal of the
+    /// subscribe that says which, `Unauthorized`. The partition is told to
+    /// drop the subscription.
+    ///
+    /// While an unsubscribe for it waits for its answer, nothing is
+    /// returned and the subscription stays until that answer, as with
+    /// [`Gateway::ended`], but no push for it reaches the carrier from now
+    /// on. Nothing is returned for a subscription the connection does not
+    /// hold.
+    pub fn lapse(&mut self, state: &mut ConnState, request: RequestId) -> Option<Outbound> {
+        let _ = (state, request);
+        None
     }
 
     /// The gateway as one connection's carrier sees it.

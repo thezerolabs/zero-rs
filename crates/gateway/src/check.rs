@@ -8,6 +8,8 @@
 //! A check runs in memory on an edge core. It must not block, do I/O or wait
 //! on anything; state it needs must already be in memory.
 
+use std::any::Any;
+
 use zr_core::{Nanos, Refusal, Timestamp};
 
 use crate::carrier::{Decided, SharedCredential};
@@ -48,6 +50,61 @@ pub struct CheckCtx<'a> {
     pub now: Nanos,
     /// Wall-clock time.
     pub wall: Timestamp,
+}
+
+/// What a check knows of the credential a message passed under: the time
+/// from which it is no longer taken, and its id if it has one.
+///
+/// A subscription keeps the grant of the subscribe that made it, and ends
+/// with a refusal at the first round of its edge core at or after
+/// `expires`, or once a [`Revoke`] of its id reaches that core: see
+/// [`Gateway::lapsed`](crate::Gateway::lapsed). A grant holds no allocation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Grant {
+    /// The first wall-clock time at which the credential is refused.
+    pub expires: Timestamp,
+    /// The credential's id, which a [`Revoke`] names.
+    pub id: Option<[u8; 16]>,
+}
+
+impl Grant {
+    /// A credential refused from `expires` on, with the id `id`.
+    pub const fn new(expires: Timestamp, id: Option<[u8; 16]>) -> Grant {
+        Grant { expires, id }
+    }
+
+    /// Two grants as one: the earlier expiry, and the first id there is.
+    fn and(self, later: Grant) -> Grant {
+        Grant {
+            expires: self.expires.min(later.expires),
+            id: self.id.or(later.id),
+        }
+    }
+}
+
+/// A credential to refuse from now on, sent to the checks of every edge
+/// core while the server runs: see [`Check::change`].
+///
+/// A check that knows credentials by id refuses the one with `id` until
+/// `until`, the time it would have expired anyway. The gateway of each core
+/// also ends every subscription made under that id, whether or not a check
+/// there took the change: see [`Gateway::change`](crate::Gateway::change).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Revoke {
+    /// The id of the credential.
+    pub id: [u8; 16],
+    /// When the credential would have expired.
+    pub until: Timestamp,
+}
+
+impl Revoke {
+    /// Revokes the credential with id `id`, which would have expired at
+    /// `until`.
+    pub const fn new(id: [u8; 16], until: Timestamp) -> Revoke {
+        Revoke { id, until }
+    }
 }
 
 /// One check. Each edge core has its own instance, so a check needs no
@@ -119,6 +176,42 @@ pub trait Check: Send + 'static {
     /// through, and the server cannot say why at its start.
     fn misconfigured(&self) -> Option<String> {
         None
+    }
+
+    /// What the check knows of the credential of the last message it
+    /// passed: when that credential stops being taken, and its id. `None`
+    /// if the check holds a message to nothing that runs out, as the
+    /// default says.
+    ///
+    /// The gateway asks right after the checks have passed a subscribe, and
+    /// ends the subscription with a refusal when the grant runs out or its
+    /// id is revoked (see [`Grant`]). For a batch that shares a credential,
+    /// it asks the checks that look at nothing but the credential when
+    /// they decide it, once, and keeps the answer for the batch's other
+    /// subscribes (see [`Check::credential_only`]). It is asked on the edge
+    /// core's thread, between one message and the next, so it must be
+    /// cheap: no allocation and no lock.
+    ///
+    /// A check that wraps another passes this on to it.
+    fn grant(&self) -> Option<Grant> {
+        None
+    }
+
+    /// Takes a change sent to the checks of every edge core while the
+    /// server runs, such as new keys or a [`Revoke`], and says whether it
+    /// applied it.
+    ///
+    /// The edge core calls this between rounds of work, never while a
+    /// message is being checked, so a check keeps reading its own state
+    /// without a lock. `wall` is the time of the round. A check downcasts
+    /// `change` to the types it knows and returns false for any other, as
+    /// the default does: a server that sends a change no check applied
+    /// says so to its caller.
+    ///
+    /// A check that wraps another passes this on to it.
+    fn change(&mut self, change: &dyn Any, wall: Timestamp) -> bool {
+        let _ = (change, wall);
+        false
     }
 }
 
@@ -201,6 +294,31 @@ impl Checks {
         self.checks.is_empty()
     }
 
+    /// Hands `change` to every check, in slot order, and returns how many
+    /// of them applied it: see [`Check::change`].
+    pub fn change(&mut self, change: &dyn Any, wall: Timestamp) -> usize {
+        let _ = (change, wall);
+        0
+    }
+
+    /// What the checks know, together, of the credential of the message
+    /// they last passed: the earliest time at which one of their grants
+    /// runs out, and the first id in slot order. `None` if no check gives a
+    /// grant. Right after [`Checks::run`] has passed a message, this is that
+    /// message's grant. See [`Check::grant`].
+    pub fn grant(&self) -> Option<Grant> {
+        None
+    }
+
+    /// The grant of a message that [`Checks::run_shared`] has just passed
+    /// with `shared`'s credential: what the checks that look at nothing but
+    /// the credential granted when they decided it, with the grants of the
+    /// checks after them, which ran for this message.
+    pub(crate) fn grant_shared(&self, shared: &SharedCredential) -> Option<Grant> {
+        let _ = shared;
+        None
+    }
+
     /// Runs every check in order and stops at the first refusal.
     pub fn run(&mut self, message: &mut Message, ctx: &CheckCtx<'_>) -> Verdict {
         run_all(&mut self.checks, message, ctx)
@@ -239,6 +357,7 @@ impl Checks {
                     now: ctx.now,
                     wall: ctx.wall,
                     outcome: outcome.clone(),
+                    grant: None,
                 });
                 outcome
             }

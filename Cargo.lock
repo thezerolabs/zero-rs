@@ -1259,6 +1259,7 @@ dependencies = [
  "rcgen",
  "serde_json",
  "socket2",
+ "zero-rs-auth",
  "zero-rs-base",
  "zero-rs-blob",
  "zero-rs-client",
