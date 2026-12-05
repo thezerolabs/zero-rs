@@ -827,12 +827,19 @@ impl<A: App> Runtime<A> {
     /// decided is given time to reach the disk, subscribers are told, the
     /// followers catch up and every thread is joined.
     ///
-    /// It returns within [`shutdown_grace`](RuntimeConfig::shutdown_grace)
-    /// and a second of the call. A thread that has not ended by then (one
-    /// that waits for a disk that does not answer, say) is left running,
-    /// and its partition is listed as stopped in [`Handle::health`], with
-    /// the reason saying so; a follower thread left so is listed among the
-    /// failing followers of each partition it follows. Such a thread ends
+    /// It waits for the threads it stops for at most
+    /// [`shutdown_grace`](RuntimeConfig::shutdown_grace) and a second from
+    /// the call: the partitions' threads for the grace and half a second,
+    /// the other threads (followers, blob workers, a replica's disk
+    /// threads) until the second is up. A replica of a group then stops its
+    /// links to the others, which takes a poll of 50 ms, and at most their
+    /// 2 s write timeout when a peer does not read.
+    ///
+    /// A thread that has not ended by then (one that waits for a disk that
+    /// does not answer, say) is left running, and [`Handle::health`] says
+    /// so: a partition's thread or a replica's disk thread lists its
+    /// partition as stopped, with the reason; a follower thread lists
+    /// itself as failing for each partition it follows. Such a thread ends
     /// when what it waits for does, or with the process. Nothing it waits
     /// for is acknowledged meanwhile.
     pub fn shutdown(mut self) {
@@ -843,9 +850,15 @@ impl<A: App> Runtime<A> {
         if std::mem::replace(&mut self.down, true) {
             return;
         }
-        // One deadline for every thread, from the call: a thread that waits
-        // for a disk that never answers holds the shutdown up no longer.
-        let deadline = Instant::now() + self.shared.cfg.shutdown_grace + STOP_MARGIN;
+        // Deadlines from the call: a thread that waits for a disk that never
+        // answers holds the shutdown up no longer. A partition that gave up
+        // on its disk at the grace and has not ended half a second later is
+        // held where nothing it does can end it; the other threads still
+        // get the other half to finish, even then.
+        let call = Instant::now();
+        let grace = self.shared.cfg.shutdown_grace;
+        let (partitions_by, deadline) =
+            (call + grace + STOP_MARGIN / 2, call + grace + STOP_MARGIN);
         self.shared.shutdown.store(true, Ordering::SeqCst);
         // A thread asleep in its log is woken by its bell, not by an unpark.
         for part in &self.shared.parts {
@@ -856,7 +869,7 @@ impl<A: App> Runtime<A> {
         }
         let mut left = Vec::new();
         for handle in self.partitions.drain(..) {
-            left.extend(join_by(handle, deadline));
+            left.extend(join_by(handle, partitions_by));
         }
         self.shared.workers_stop.store(true, Ordering::SeqCst);
         for handle in &self.workers {
@@ -865,8 +878,13 @@ impl<A: App> Runtime<A> {
         for handle in self.workers.drain(..) {
             left.extend(join_by(handle, deadline));
         }
+        // A partition's thread passed over at its own deadline has the rest
+        // of the time too; only one still running at the end is left, and
+        // told.
         for handle in left {
-            report_left(&self.shared, handle.thread().name().unwrap_or_default());
+            if let Some(handle) = join_by(handle, deadline) {
+                report_left(&self.shared, handle.thread().name().unwrap_or_default());
+            }
         }
         // Last, so that a replica winding down could still reach its group.
         if let Some(links) = &self.links {
@@ -876,8 +894,8 @@ impl<A: App> Runtime<A> {
 }
 
 /// How long past its grace a shutdown waits for the threads it stops, at
-/// most: the time a partition needs, once it has given up on its disk, to
-/// answer what waited, and a follower to catch up and end.
+/// most: half for a partition that has given up on its disk to answer what
+/// waited and end, and the rest for the followers to catch up and end.
 const STOP_MARGIN: Duration = Duration::from_secs(1);
 
 /// Joins the thread if it ends by `deadline`, and otherwise hands it back,
