@@ -51,8 +51,21 @@ pub struct Script {
     pub timer: Option<Nanos>,
     /// What to ask for at the next tick.
     pub at_tick: Vec<HttpOut>,
+    /// The stream of every head looked at.
+    pub heads: Vec<u64>,
     /// The exchanges the handler holds: handed over and not ended.
     held: HashSet<u64>,
+}
+
+/// Whether a request is turned down at its head: one for a path under
+/// `/private` that carries no `authorization` field.
+pub fn turned_down(head: &HttpRequest) -> bool {
+    head.path_str().starts_with("/private") && head.headers.get("authorization").is_none()
+}
+
+/// The answer to a request turned down at its head.
+pub fn who_are_you() -> HttpResponse {
+    HttpResponse::text(401, "who are you?\n").header("www-authenticate", "Bearer")
 }
 
 impl Script {
@@ -70,6 +83,7 @@ impl Script {
             pending: Vec::new(),
             timer: None,
             at_tick: Vec::new(),
+            heads: Vec::new(),
             held: HashSet::new(),
         }
     }
@@ -122,6 +136,16 @@ impl Script {
 }
 
 impl HttpHandler for Script {
+    fn head(
+        &mut self,
+        stream: u64,
+        head: &HttpRequest,
+        _: &mut dyn Dispatch,
+    ) -> Option<HttpResponse> {
+        self.heads.push(stream);
+        turned_down(head).then(who_are_you)
+    }
+
     fn body_limit(&self, head: &HttpRequest) -> usize {
         assert!(head.body.is_empty(), "the head has a body");
         self.limits

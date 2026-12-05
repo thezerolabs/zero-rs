@@ -61,6 +61,19 @@ pub struct Script {
     /// The exchanges this handler ended itself, as the first thing it asked
     /// for in one call. The carrier may not report those closed afterwards.
     pub ended: BTreeSet<u64>,
+    /// The stream of every head looked at.
+    pub heads: Vec<u64>,
+}
+
+/// Whether a request is turned down at its head: one for a path under
+/// `/private` that carries no `authorization` field.
+pub fn turned_down(head: &HttpRequest) -> bool {
+    head.path_str().starts_with("/private") && head.headers.get("authorization").is_none()
+}
+
+/// The answer to a request turned down at its head.
+pub fn who_are_you() -> HttpResponse {
+    text(401, "who are you?\n").header("www-authenticate", "Bearer")
 }
 
 impl Script {
@@ -94,6 +107,16 @@ impl Script {
 }
 
 impl HttpHandler for Script {
+    fn head(
+        &mut self,
+        stream: u64,
+        head: &HttpRequest,
+        _: &mut dyn Dispatch,
+    ) -> Option<HttpResponse> {
+        self.heads.push(stream);
+        turned_down(head).then(who_are_you)
+    }
+
     fn body_limit(&self, head: &HttpRequest) -> usize {
         assert!(head.body.is_empty(), "the head has no body");
         if head.path_str().starts_with("/small") {

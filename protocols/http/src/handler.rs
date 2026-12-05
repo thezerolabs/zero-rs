@@ -80,6 +80,30 @@ pub trait HttpHandler: Send {
     /// `request`. `head` has an empty body.
     fn body_limit(&self, head: &HttpRequest) -> usize;
 
+    /// The head of a request arrived, and none of its body has been looked
+    /// at: `head` has an empty body, and says whether it came as early data.
+    /// An answer turns the request down at once. The framing layer sends
+    /// it, sends no `100 Continue`, reads no more of the body than it has
+    /// already read with the head, and never calls `request` for it: over
+    /// HTTP/1.1 it closes the connection after the answer if a body may
+    /// follow; over HTTP/2 it resets the stream with `NO_ERROR`, and over
+    /// HTTP/3 it asks the client to stop sending, once the answer is on its
+    /// way. `None` lets the request go on, to the limit on its body and to
+    /// `request` once it is whole. The framing layer calls this for every
+    /// request but a `CONNECT`, and before anything else it does with the
+    /// head but check its form, so the answer here comes first.
+    ///
+    /// The default lets every request go on.
+    fn head(
+        &mut self,
+        stream: u64,
+        head: &HttpRequest,
+        gateway: &mut dyn Dispatch,
+    ) -> Option<HttpResponse> {
+        let _ = (stream, head, gateway);
+        None
+    }
+
     /// A complete request arrived.
     fn request(
         &mut self,
