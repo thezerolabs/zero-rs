@@ -135,9 +135,14 @@ fn check_counts(f: &HashMap<String, String>, records: u64, from: u64, view_entri
     assert!(number(f, "commit_total_s") > 0.0);
     assert!(number(f, "commit_total_s") <= number(f, "take_in_s"));
     assert!(number(f, "source_per_s") > 0.0);
-    // Resident memory is read where the system says it, and not elsewhere.
+    // Resident memory is read on Linux, where the system says it, and not
+    // elsewhere.
     let rss = &f["rss_bytes_per_entry"];
-    assert!(rss == "none" || rss.parse::<f64>().is_ok(), "{rss}");
+    if cfg!(target_os = "linux") {
+        assert!(rss.parse::<f64>().is_ok(), "{rss}");
+    } else {
+        assert_eq!(rss, "none");
+    }
 }
 
 #[test]
@@ -349,5 +354,97 @@ fn lines_that_would_measure_something_else_are_refused() {
             "{args:?}: {text}"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_size_in_gib_gives_as_many_records_as_that_much_log_holds() {
+    let f = fields(&["--store", "mem", "--gib", "0.001", "--lookups", "100"]);
+    // A thousandth of a GiB is 1,073,741.824 bytes: 3,579 records of 300.
+    check_counts(&f, 3579, 0, 3579);
+    assert_eq!(count(&f, "log_bytes"), 3579 * 300);
+}
+
+#[test]
+fn the_map_view_synced_by_the_system_says_so() {
+    let dir = scratch("os");
+    let f = fields(&[
+        "--store",
+        "map",
+        "--sync",
+        "os",
+        "--entries",
+        "2000",
+        "--lookups",
+        "100",
+        "--dir",
+        path(&dir),
+    ]);
+    assert_eq!(f["sync"], "os");
+    check_counts(&f, 2000, 0, 2000);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_log_the_load_did_not_write_or_whose_last_record_differs_is_refused() {
+    let dir = scratch("strange-log");
+    let d = path(&dir);
+    // A folder for the log that holds something, with no mark of the load.
+    let stray = dir.join("log").join("stray");
+    std::fs::create_dir_all(dir.join("log")).expect("the log's folder");
+    std::fs::write(&stray, b"not a log").expect("a stray file");
+    let (text, ok, errors) = run(&[
+        "--store",
+        "mem",
+        "--log",
+        "disk",
+        "--entries",
+        "100",
+        "--dir",
+        d,
+    ]);
+    assert!(!ok, "{text}");
+    assert!(
+        errors.contains("holds a log this load did not write"),
+        "{errors}"
+    );
+    assert!(stray.exists(), "what the load did not write is left alone");
+    std::fs::remove_dir_all(&dir).expect("the test's folder");
+
+    // A log written for 700 keys, whose mark then says a key for each record:
+    // its last record is not the one a key for each record gives.
+    let (text, ok, errors) = run(&[
+        "--store",
+        "mem",
+        "--log",
+        "disk",
+        "--entries",
+        "1500",
+        "--keys",
+        "700",
+        "--dir",
+        d,
+    ]);
+    assert!(ok, "{text}\n{errors}");
+    std::fs::write(
+        dir.join("log-written-for"),
+        "keys random, one for each record\n",
+    )
+    .expect("the mark");
+    let (text, ok, errors) = run(&[
+        "--store",
+        "mem",
+        "--log",
+        "disk",
+        "--entries",
+        "1500",
+        "--dir",
+        d,
+    ]);
+    assert!(!ok, "{text}");
+    assert!(
+        errors.contains("its last record is not the one this load writes"),
+        "{errors}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

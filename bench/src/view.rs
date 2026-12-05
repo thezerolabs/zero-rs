@@ -1170,6 +1170,60 @@ mod tests {
     }
 
     #[test]
+    fn a_view_fed_from_a_log_on_disk_holds_what_that_log_holds() {
+        // A log on disk written for keys in order, read with a shape of keys
+        // at random: the view must hold the keys of the log on disk, up to
+        // where the reader was told to end.
+        let dir = std::env::temp_dir().join(format!("zr-bench-view-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let on_disk = Shape {
+            order: Order::Ordered,
+            keys: None,
+        };
+        let other = Shape {
+            order: Order::Random,
+            keys: None,
+        };
+        let options = ViewOptions {
+            store: StoreKind::Mem,
+            shape: on_disk,
+            records: 3000,
+            from: 0,
+            disk_log: true,
+            dir: Some(dir.clone()),
+            io: StdOptions {
+                sync: SyncMode::Os,
+                uring: false,
+                ..StdOptions::default()
+            },
+            lookups: 0,
+            scan: 0,
+        };
+        let mut disk = disk_log(&options);
+        assert_eq!(disk.made, "written");
+        let view = SharedView::new(Box::new(MemViewStore::new()));
+        let mut follower = ViewFollower::new(
+            Arc::new(Feed),
+            Box::new(Latest),
+            view.clone(),
+            log_reader(Some(&disk), other, 2500),
+        );
+        while follower.step().expect("a step") {}
+        assert_eq!(follower.settled(), Lsn(2500));
+        let get = |key: [u8; KEY]| view_get(&view, &key).expect("a lookup");
+        for lsn in [1, 1000, 2500] {
+            let value = get(on_disk.key(on_disk.index(lsn), false)).expect("a key of the log");
+            assert_eq!(value[..8], lsn.to_le_bytes());
+            assert!(get(other.key(other.index(lsn), false)).is_none());
+        }
+        assert!(get(on_disk.key(on_disk.index(2501), false)).is_none());
+        drop(follower);
+        drop(view);
+        disk.log.close().expect("the log closed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_log_made_as_it_is_read_ends_where_it_was_told_and_reads_from_any_position() {
         let shape = Shape {
             order: Order::Random,
