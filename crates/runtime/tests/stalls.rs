@@ -360,7 +360,10 @@ fn shut_down(runtime: Runtime<Ledger>, gate: &Arc<Gate>) -> Duration {
     });
     let bound = GRACE + MARGIN + SLACK;
     match took.recv_timeout(bound) {
-        Ok(took) => took,
+        Ok(took) => {
+            println!("the shutdown took {took:?}, for a grace of {GRACE:?}");
+            took
+        }
         Err(_) => {
             gate.open();
             panic!("the shutdown took longer than {bound:?}");
