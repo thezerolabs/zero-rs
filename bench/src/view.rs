@@ -194,7 +194,7 @@ fn remove_left(cut_short: bool) -> std::sync::MutexGuard<'static, Leave> {
     // The latest first: what a folder holds before the folder.
     for path in paths.iter().rev() {
         let removed = match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+            Ok(meta) if meta.is_dir() => remove_folder(path),
             Ok(_) => fs::remove_file(path),
             Err(e) => Err(e),
         };
@@ -205,6 +205,25 @@ fn remove_left(cut_short: bool) -> std::sync::MutexGuard<'static, Leave> {
         }
     }
     leave
+}
+
+/// Removes the folder `path` and all it holds.
+fn remove_folder(path: &Path) -> std::io::Result<()> {
+    remove_folder_by(path, remove_all)
+}
+
+/// One pass of the system's over the folder `path`: what it holds as it is
+/// listed, then the folder.
+fn remove_all(path: &Path) -> std::io::Result<()> {
+    fs::remove_dir_all(path)
+}
+
+/// Removes the folder `path` with `pass`.
+fn remove_folder_by(
+    path: &Path,
+    mut pass: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    pass(path)
 }
 
 /// Removes what a run cut short leaves, on a panic, and what it leaves at
@@ -1470,6 +1489,33 @@ fn print(options: &ViewOptions, f: &Figures) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_a_file_is_made_in_while_it_is_removed_is_removed_all_the_same() {
+        let dir =
+            std::env::temp_dir().join(format!("zr-bench-view-late-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("log")).expect("the folder");
+        fs::write(dir.join("log").join("segment"), b"written").expect("a file");
+        let mut passes = 0;
+        let removed = remove_folder_by(&dir, |path| {
+            passes += 1;
+            if passes > 1 {
+                return fs::remove_dir_all(path);
+            }
+            // A pass as the system makes one: what the folder held when it
+            // was listed goes, then the folder itself; but the run's own
+            // thread, which goes on writing, made a file in it meanwhile.
+            fs::remove_dir_all(path.join("log"))?;
+            fs::write(path.join("late"), b"made as the folder was removed")?;
+            fs::remove_dir(path)
+        });
+        let left = dir.exists();
+        let _ = fs::remove_dir_all(&dir);
+        removed.expect("the folder removed");
+        assert!(!left, "the folder is left");
+        assert_eq!(passes, 2);
+    }
 
     #[test]
     fn the_room_asked_for_a_map_view_covers_its_files_while_it_compacts() {

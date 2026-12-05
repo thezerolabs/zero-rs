@@ -3,8 +3,9 @@
 //! log on disk taken up again from a position, and the lines it refuses.
 //! What a run leaves on disk is checked too: a run that ends well removes
 //! its view, a run cut short by a panic or a signal removes everything it
-//! wrote, and a run that would fill more than half the free disk is refused
-//! before it writes. Only counts and names are checked here, never a rate:
+//! wrote, even while it writes, a folder it would make that is there already
+//! is refused and left, and a run that would fill more than half the free
+//! disk is refused before it writes. Only counts and names are checked here, never a rate:
 //! the figures of a run this small, on a machine that builds other things,
 //! say nothing.
 
@@ -123,7 +124,27 @@ fn run_within(
     env: &[(&str, &str)],
     secs: u64,
 ) -> Option<(String, Option<i32>, String)> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
+    run_through(&[], args, env, secs)
+}
+
+/// As [`run_within`], with the benchmark started by the command `through`
+/// when it names one.
+fn run_through(
+    through: &[&str],
+    args: &[&str],
+    env: &[(&str, &str)],
+    secs: u64,
+) -> Option<(String, Option<i32>, String)> {
+    let bench = env!("CARGO_BIN_EXE_zr-bench");
+    let mut command = match through.split_first() {
+        Some((first, rest)) => {
+            let mut command = Command::new(first);
+            command.args(rest).arg(bench);
+            command
+        }
+        None => Command::new(bench),
+    };
+    let mut child = command
         .arg("view")
         .args(args)
         .envs(env.iter().copied())
@@ -421,7 +442,7 @@ fn lines_that_would_measure_something_else_are_refused() {
         // it ended, and measure less than was asked.
         (
             &["--store", "map", "--entries", "1000", "--dir", d],
-            "holds a view already",
+            "is there already",
         ),
         (&["--store", "tree", "--entries", "10"], "--store tree"),
         (&["--store", "map", "--entries", "10"], "needs --dir"),
@@ -493,10 +514,7 @@ fn a_log_the_load_did_not_write_or_whose_last_record_differs_is_refused() {
         d,
     ]);
     assert!(!ok, "{text}");
-    assert!(
-        errors.contains("holds a log this load did not write"),
-        "{errors}"
-    );
+    assert!(errors.contains("is there already"), "{errors}");
     assert!(stray.exists(), "what the load did not write is left alone");
     std::fs::remove_dir_all(&dir).expect("the test's folder");
 
@@ -642,6 +660,97 @@ fn a_run_stopped_by_sigterm_removes_what_it_wrote_and_ends_with_the_signals_code
     // 128 and the signal's number, as a shell gives it.
     assert_eq!(status.code(), Some(143), "{status:?}");
     assert!(!left, "the run left files under its folder");
+}
+
+#[test]
+fn a_folder_the_run_would_make_that_is_there_already_is_refused_and_left_as_it_is() {
+    // The run makes its view, and a log it writes from nothing, each in a
+    // folder of its own, which it removes whole when it is cut short. A
+    // folder there already, even empty, is not the run's to fill or remove.
+    let dir = scratch("there");
+    let d = path(&dir);
+    let lines: [(&str, &[&str]); 2] = [
+        ("view", &["--store", "map", "--entries", "100", "--dir", d]),
+        (
+            "log",
+            &[
+                "--store",
+                "mem",
+                "--log",
+                "disk",
+                "--entries",
+                "100",
+                "--dir",
+                d,
+            ],
+        ),
+    ];
+    for (folder, args) in lines {
+        let there = dir.join(folder);
+        std::fs::create_dir_all(&there).expect("the folder");
+        let (text, ok, errors) = run(args);
+        let kept = there.is_dir();
+        let written = holds_anything(&there);
+        let _ = std::fs::remove_dir(&there);
+        let beside = holds_anything(&dir);
+        assert!(!ok, "{args:?}: {text}");
+        assert!(errors.contains("is there already"), "{args:?}: {errors}");
+        assert!(kept, "{args:?}: the folder was removed");
+        assert!(!written, "{args:?}: the run wrote in the folder");
+        assert!(!beside, "{args:?}: the run wrote beside the folder");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs a map view fed from a log on disk which sends itself `signal`, TERM
+/// or INT, as it writes the log, once the log has made a new segment file,
+/// and goes on writing; and checks that the run ends with 128 and the
+/// signal's number, and that the folder it made is gone, with all it held.
+fn stopped_while_writing(signal: &str, number: i32) {
+    let dir = scratch(&format!("{}-writing", signal.to_lowercase()));
+    let hook = format!("{}-while-writing", signal.to_lowercase());
+    // On Linux a command run in the background, as the tests may be, ignores
+    // SIGINT, and the run leaves it so: it starts here with the default.
+    let through: &[&str] = if signal == "INT" && cfg!(target_os = "linux") {
+        &["env", "--default-signal=INT"]
+    } else {
+        &[]
+    };
+    let ran = run_through(
+        through,
+        &[
+            "--store",
+            "map",
+            "--log",
+            "disk",
+            "--entries",
+            "40000",
+            "--dir",
+            path(&dir),
+        ],
+        &[("ZR_BENCH_VIEW_FAIL", hook.as_str())],
+        300,
+    );
+    let left = dir.exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (text, code, errors) = ran.expect("the run ended");
+    assert!(
+        errors.contains(&format!("sends itself SIG{signal}")),
+        "{errors}"
+    );
+    assert_eq!(code, Some(128 + number), "{text}\n{errors}");
+    assert!(!errors.contains("not removed"), "{errors}");
+    assert!(!left, "the run left the folder it made");
+}
+
+#[test]
+fn a_run_stopped_by_sigterm_as_it_writes_its_log_leaves_no_folder_of_its_own() {
+    stopped_while_writing("TERM", 15);
+}
+
+#[test]
+fn a_run_stopped_by_sigint_as_it_writes_its_log_leaves_no_folder_of_its_own() {
+    stopped_while_writing("INT", 2);
 }
 
 #[test]
