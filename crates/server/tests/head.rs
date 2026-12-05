@@ -6,7 +6,8 @@
 //! endpoint and for an upload alike. Where no body is taken, a body is no
 //! reason to tell such a caller of a limit either: it gets the same 401 as
 //! soon as the body shows itself, by a length in the head or by its first
-//! bytes. What the head alone settles, such as a method the resource does
+//! bytes, and a client that expects `100 Continue` there is never told to
+//! send the body. What the head alone settles, such as a method the resource does
 //! not have, is answered as soon, before any limit on the body is applied.
 //! The same over HTTP/3 is in `h3.rs`, beside its QUIC client.
 
@@ -308,6 +309,41 @@ fn over_http1_a_caller_with_a_credential_is_told_a_body_is_not_taken_where_none_
         let refused = h1_response(&mut BufReader::new(&stream));
         assert_eq!(refused.status, 413, "{head}: {refused:?}");
     }
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// How long a client waits, after a head that expects `100 Continue`, for a
+/// server that wants the body to say so before it sends the body anyway.
+const CONTINUE_WAIT: Duration = Duration::from_millis(100);
+
+#[test]
+fn over_http1_a_request_that_expects_100_continue_where_no_body_is_taken_is_never_told_to_send_it()
+{
+    let (runtime, server, addr) = start();
+    let head = |path: &str, extra: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nhost: test\r\ntransfer-encoding: chunked\r\n\
+             expect: 100-continue\r\n{extra}\r\n"
+        )
+    };
+    for path in no_body_paths() {
+        let mut stream = connect(addr);
+        stream.write_all(head(&path, "").as_bytes()).unwrap();
+        std::thread::sleep(CONTINUE_WAIT);
+        stream.write_all(b"a\r\n0123456789\r\n").unwrap();
+        let refused = h1_response(&mut BufReader::new(&stream));
+        refused.assert_unauthorized();
+    }
+    // Nor is a caller with a credential, which is told of the limit.
+    let mut stream = connect(addr);
+    let head = head(SESSION_PATH, "authorization: Bearer alice\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    std::thread::sleep(CONTINUE_WAIT);
+    stream.write_all(b"a\r\n0123456789\r\n").unwrap();
+    let refused = h1_response(&mut BufReader::new(&stream));
+    assert_eq!(refused.status, 413, "{refused:?}");
+    assert_eq!(refused.interim, Vec::<u16>::new(), "{refused:?}");
     server.shutdown();
     runtime.shutdown();
 }
@@ -633,6 +669,37 @@ fn over_http2_an_anonymous_request_with_a_body_where_none_is_taken_is_answered_4
     h2.data(stream, b"0123456789");
     let (refused, _) = h2.response(stream, false);
     assert_eq!(refused.status, 413, "{refused:?}");
+    drop(h2);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http2_a_request_that_expects_100_continue_where_no_body_is_taken_is_never_told_to_send_it()
+{
+    let (runtime, server, addr) = start();
+    let mut h2 = H2::new(addr);
+    let mut stream = 1;
+    for path in no_body_paths() {
+        h2.get(stream, &path, &[(b"expect", b"100-continue")]);
+        std::thread::sleep(CONTINUE_WAIT);
+        h2.data(stream, b"0123456789");
+        let (refused, reset) = h2.response(stream, true);
+        refused.assert_unauthorized();
+        assert_eq!(reset, Some(NO_ERROR), "{path}");
+        stream += 2;
+    }
+    // Nor is a caller with a credential, which is told of the limit.
+    let fields: [(&[u8], &[u8]); 2] = [
+        (b"authorization", b"Bearer alice"),
+        (b"expect", b"100-continue"),
+    ];
+    h2.get(stream, SESSION_PATH, &fields);
+    std::thread::sleep(CONTINUE_WAIT);
+    h2.data(stream, b"0123456789");
+    let (refused, _) = h2.response(stream, false);
+    assert_eq!(refused.status, 413, "{refused:?}");
+    assert_eq!(refused.interim, Vec::<u16>::new(), "{refused:?}");
     drop(h2);
     server.shutdown();
     runtime.shutdown();

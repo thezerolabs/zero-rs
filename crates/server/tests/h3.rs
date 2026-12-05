@@ -1281,6 +1281,77 @@ fn an_http3_anonymous_request_with_a_body_where_none_is_taken_is_answered_401_no
     runtime.shutdown();
 }
 
+#[test]
+fn an_http3_request_that_expects_100_continue_where_no_body_is_taken_is_never_told_to_send_it() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .binding(Arc::new(zr_jmap::JmapBinding::new(
+            zr_jmap::JmapConfig::default(),
+        )))
+        .checks(|_| Checks::new().with(Slot::Authenticate, Box::new(Tokens)))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http3).unwrap();
+    let mut h3 = H3::connect(addr);
+    // Sends the head of a `GET` of `path` that expects `100 Continue`, waits
+    // as long as a client would for it, sends ten bytes of body and returns
+    // the answer and how many header sections came on the stream.
+    let mut ask = |path: &str, credential: bool| {
+        let mut fields: Vec<(&[u8], &[u8])> = vec![
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", path.as_bytes()),
+            (b"expect", b"100-continue"),
+        ];
+        if credential {
+            fields.push((b"authorization", b"Bearer alice"));
+        }
+        let request = h3.open_with(&fields, b"", false);
+        let waited = Instant::now();
+        h3.until("a client's wait for 100 Continue", |_| {
+            waited.elapsed() >= Duration::from_millis(100)
+        });
+        let mut data = Vec::new();
+        frame::encode_frame(frame::DATA, b"0123456789", &mut data);
+        h3.write_all(StreamId(request), &data);
+        h3.until("the answer", |h3| h3.ended.contains(&request));
+        let heads = frames(&h3.raw[&request])
+            .iter()
+            .filter(|(ty, _)| *ty == frame::HEADERS)
+            .count();
+        (h3.response(request), heads)
+    };
+    // The Session resource, the event source and downloads take no body.
+    for path in [
+        zr_jmap::SESSION_PATH.to_string(),
+        zr_jmap::WELL_KNOWN_PATH.to_string(),
+        format!(
+            "{}?types=*&closeafter=no&ping=0",
+            zr_jmap::EVENT_SOURCE_PATH
+        ),
+        format!("{}A1/b1/name?accept=text/plain", zr_jmap::DOWNLOAD_PATH),
+    ] {
+        let (refused, heads) = ask(&path, false);
+        assert_eq!(refused.status, 401, "{path}: {refused:?}");
+        assert_eq!(
+            refused.header("www-authenticate"),
+            Some("Bearer"),
+            "{path}: {refused:?}"
+        );
+        assert_eq!(heads, 1, "no interim response: {path}: {refused:?}");
+    }
+    // Nor is a caller with a credential, which is told of the limit.
+    let (refused, heads) = ask(zr_jmap::SESSION_PATH, true);
+    assert_eq!(refused.status, 413, "{refused:?}");
+    assert_eq!(heads, 1, "no interim response: {refused:?}");
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// An authentication check that lets every message through and names
 /// nobody, without saying that it means to let anonymous messages in.
 struct Unnamed;
