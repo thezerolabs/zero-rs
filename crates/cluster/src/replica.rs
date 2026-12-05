@@ -4566,4 +4566,88 @@ mod tests {
         );
         assert_eq!(r.log.head(), 3);
     }
+
+    /// A replica that started trusting its superblock, with whole batches
+    /// at 1 to 3, a batch at 4 whose header is `fourth` (one that lost it
+    /// where `None`), and a whole batch at 5 whose header is `fifth`.
+    fn whole_to_3_then(fourth: Option<BatchHeader>, fifth: BatchHeader) -> Replica {
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        let h1 = header(1, 0);
+        let h2 = header(2, h1.hash());
+        let h3 = header(3, h2.hash());
+        let found = |first, header: Option<BatchHeader>| Found {
+            first,
+            header,
+            intact: header.is_some(),
+        };
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                ..SuperblockState::default()
+            }),
+            batches: vec![
+                found(1, Some(h1)),
+                found(2, Some(h2)),
+                found(3, Some(h3)),
+                found(4, fourth),
+                found(5, Some(fifth)),
+            ],
+        };
+        let mut out = Vec::new();
+        let r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        assert_eq!(r.log.hash_at(3), Some(h3.hash()));
+        r
+    }
+
+    /// The snapshot at 3 whose chain hash there is not the one the log
+    /// holds.
+    const OTHER_AT_3: SnapId = SnapId {
+        lsn: 3,
+        total: 0,
+        base: 3,
+        base_hash: 0xbeef,
+    };
+
+    /// A snapshot is installed over a log that holds a chain hash at the
+    /// base other than the snapshot's, where the batch after the base lost
+    /// its header. What lies at and below the base goes with the install,
+    /// whatever it was; only the header of the batch after the base could
+    /// show the batches after it to differ from the committed log. Not
+    /// known to differ, they stay, faulty, until a catch-up or a repair
+    /// judges them.
+    #[test]
+    fn an_install_keeps_the_batches_after_its_base_where_the_next_batch_lost_its_header_whatever_chain_hash_the_log_held_at_the_base()
+     {
+        let mut r = whole_to_3_then(None, header(5, 0xd00d));
+        let mut out = Vec::new();
+        r.installed(OTHER_AT_3, &mut out);
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { .. }))),
+            "nothing is cut: {out:?}"
+        );
+        assert_eq!((r.log.base(), r.log.head()), (3, 5));
+        assert_eq!(r.log.hash_at(3), Some(0xbeef));
+        assert_eq!(r.log.faulty().iter().next(), Some(&4));
+        assert_eq!(r.counters.anomalies, 0);
+    }
+
+    /// The same, where the batch after the base has its header and names as
+    /// its parent the chain hash the log held at the base: it is shown to
+    /// differ from the committed log, and the batches after the base go.
+    #[test]
+    fn an_install_cuts_the_batches_after_its_base_where_the_next_header_names_the_chain_hash_the_log_held_at_the_base()
+     {
+        let h3 = header(3, header(2, header(1, 0).hash()).hash());
+        let h4 = header(4, h3.hash());
+        let mut r = whole_to_3_then(Some(h4), header(5, h4.hash()));
+        let mut out = Vec::new();
+        r.installed(OTHER_AT_3, &mut out);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { after: 3 }))),
+            "the batches after the base are cut: {out:?}"
+        );
+        assert_eq!(r.log.head(), 3);
+    }
 }
