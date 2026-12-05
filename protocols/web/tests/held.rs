@@ -187,11 +187,14 @@ fn a_step_that_does_not_fit_the_budget_is_turned_down_and_nothing_is_sent() {
     assert_eq!(f.gateway.budget.refused().full, 1);
     assert!(f.is_idle());
 
-    // A body larger than the budget is turned down at the first step,
+    // A body larger than all the budget is turned down as too large, with
+    // no time to try again after, before the binding starts on it and
     // before a request id is taken.
     let mut f = keeper(999);
     let response = only_response(f.request(1, post("/1", &BODY)), 1);
-    assert_eq!(response.status, 503);
+    assert_eq!(response.status, 413, "{response:?}");
+    assert_eq!(response.headers.get_str("retry-after"), None);
+    assert_eq!(response.headers.get_str("zr-retry-after-ms"), None);
     assert!(f.gateway.take().is_empty());
     assert_eq!(f.gateway.budget.used(), 0);
     assert!(f.is_idle());
