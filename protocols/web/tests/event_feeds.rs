@@ -12,7 +12,7 @@ use bytes::Bytes;
 use support::*;
 use zero_rs_web::{Router, WebLimits};
 use zr_core::{Position, Refusal, RefusalCode};
-use zr_gateway::{ConnInfo, Message, Reply};
+use zr_gateway::{Budget, ConnInfo, Message, Reply};
 use zr_http::{EventStream, HttpBinding, HttpOut, HttpRequest, HttpResponse, Lagging, State, Step};
 
 /// A binding whose event stream subscribes to each key in its path, in
@@ -363,5 +363,167 @@ fn a_position_the_gateway_cannot_resume_after_is_subscribed_again_from_now() {
         only_response(f.reply(1, Reply::Refused(refusal)), 1).status,
         400
     );
+    assert!(f.is_idle());
+}
+
+/// A push for `a` at `0:<lsn>` whose body is `<fact>-<lsn>`.
+fn fact(fact: char, lsn: u64) -> Reply {
+    Reply::Push {
+        topic: Bytes::from_static(b"a"),
+        position: at(0, lsn),
+        body: Bytes::from(format!("{fact}-{lsn}")),
+    }
+}
+
+/// The event `fact` makes while `b` has not been answered.
+fn early_event(fact: char, lsn: u64) -> String {
+    format!("id: 0:{lsn},\nevent: push\ndata: {fact}-{lsn}\n\n")
+}
+
+#[test]
+fn what_waits_for_the_response_is_bounded_and_charged_and_the_rest_waits_in_the_log() {
+    // Room for three of the events `a` catches up with while `b` is not
+    // answered: each is 34 bytes.
+    let cap = 3 * early_event('c', 11).len();
+    assert_eq!(cap, 102);
+    let limits = WebLimits {
+        max_pending_events: cap,
+        ..WebLimits::default()
+    };
+    let mut f = Fixture::with(Router::new().mount(Arc::new(Feeds)), limits);
+    f.gateway.budget = Budget::new(1 << 20);
+    assert!(f.request(1, get("/feeds/a@0:10,b?resume")).is_empty());
+    assert_eq!(
+        f.gateway.take(),
+        vec![
+            Message::subscribe(1, "a").with_after(at(0, 10)),
+            Message::subscribe(2, "b"),
+        ]
+    );
+
+    // What `a` catches up with waits for `b`, and is charged while it does.
+    for (n, lsn) in [11, 12, 13].into_iter().enumerate() {
+        assert!(f.reply(1, fact('c', lsn)).is_empty());
+        assert_eq!(f.gateway.budget.used(), (n + 1) * 34, "while events wait");
+    }
+    assert!(f.gateway.take().is_empty());
+
+    // The next fact of the record at 0:13 does not fit: `a` is ended, to be
+    // subscribed again after 0:12 once the response has begun, and what the
+    // old subscription still pushes is dropped.
+    assert!(f.reply(1, fact('d', 13)).is_empty());
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(1, "a")]);
+    for lsn in 14..200 {
+        assert!(f.reply(1, fact('c', lsn)).is_empty());
+        assert!(f.gateway.budget.used() <= cap, "never over the bound");
+    }
+    assert_eq!(f.gateway.budget.used(), cap);
+    assert!(f.reply(1, Reply::Unsubscribed).is_empty());
+    assert!(
+        f.gateway.take().is_empty(),
+        "not before the response begins"
+    );
+
+    // Once `b` is answered the response begins with what waited, and `a`
+    // is subscribed again after the last record that went out whole.
+    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 9) }), 1);
+    let waited: String = [11, 12, 13].map(|lsn| early_event('c', lsn)).concat();
+    assert_eq!(text(&response), waited);
+    assert_eq!(f.gateway.budget.used(), 0, "nothing held once it is sent");
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::subscribe(3, "a").with_after(at(0, 12))]
+    );
+
+    // Every change after that arrives, in order: the record at 0:13 again,
+    // whole, then the rest.
+    assert!(
+        f.reply(
+            3,
+            Reply::Subscribed {
+                position: at(0, 12)
+            }
+        )
+        .is_empty()
+    );
+    let mut sent = String::new();
+    let mut expected = String::new();
+    for (name, lsn) in [('c', 13), ('d', 13)]
+        .into_iter()
+        .chain((14..200).map(|l| ('c', l)))
+    {
+        let (data, ended) = events(f.reply(3, fact(name, lsn)), 1);
+        assert!(!ended);
+        sent.push_str(&data);
+        expected.push_str(&format!(
+            "id: 0:{lsn},1:9\nevent: push\ndata: {name}-{lsn}\n\n"
+        ));
+    }
+    assert_eq!(sent, expected);
+    assert_eq!(f.gateway.budget.used(), 0);
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 2)
+    );
+    f.closed(1);
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(3, "a"), Message::unsubscribe(2, "b")]
+    );
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_subscription_whose_unsubscribe_is_refused_is_let_go_and_subscribed_again_at_once() {
+    let limits = WebLimits {
+        max_pending_events: 34,
+        ..WebLimits::default()
+    };
+    let mut f = Fixture::with(Router::new().mount(Arc::new(Feeds)), limits);
+    assert!(f.request(1, get("/feeds/a@0:10,b?resume")).is_empty());
+    f.gateway.take();
+    assert!(f.reply(1, fact('c', 11)).is_empty());
+    f.gateway
+        .refuse
+        .push_back(Refusal::new(RefusalCode::Overloaded, "full"));
+    assert!(f.reply(1, fact('c', 12)).is_empty());
+    assert!(f.gateway.take().is_empty(), "the unsubscribe was refused");
+    // Nothing more comes under the old request.
+    assert!(f.reply(1, fact('c', 13)).is_empty());
+    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 9) }), 1);
+    assert_eq!(text(&response), early_event('c', 11));
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::subscribe(3, "a").with_after(at(0, 11))]
+    );
+    assert_eq!(
+        events(f.reply(3, fact('c', 12)), 1).0,
+        "id: 0:12,1:9\nevent: push\ndata: c-12\n\n"
+    );
+}
+
+#[test]
+fn a_stream_whose_subscription_cannot_be_made_again_ends_for_the_client_to_resume() {
+    let limits = WebLimits {
+        max_pending_events: 34,
+        ..WebLimits::default()
+    };
+    let mut f = Fixture::with(Router::new().mount(Arc::new(Feeds)), limits);
+    assert!(f.request(1, get("/feeds/a@0:10,b?resume")).is_empty());
+    f.gateway.take();
+    assert!(f.reply(1, fact('c', 11)).is_empty());
+    assert!(f.reply(1, fact('c', 12)).is_empty());
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(1, "a")]);
+    assert!(f.reply(1, Reply::Unsubscribed).is_empty());
+    f.gateway
+        .refuse
+        .push_back(Refusal::new(RefusalCode::Overloaded, "full"));
+    let out = f.reply(2, Reply::Subscribed { position: at(1, 9) });
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(
+        matches!(&out[0], HttpOut::Head { stream: 1, response } if text(response) == early_event('c', 11))
+    );
+    assert_eq!(out[1], HttpOut::End { stream: 1 });
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(2, "b")]);
     assert!(f.is_idle());
 }
