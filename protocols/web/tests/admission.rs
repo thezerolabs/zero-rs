@@ -118,3 +118,25 @@ fn a_request_whose_head_was_not_shown_is_checked_and_routed_when_whole() {
     assert!(matches!(&out[..], [HttpOut::Response { response, .. }] if response.status == 200));
     assert_eq!(c.counts(), (1, 1));
 }
+
+#[test]
+fn a_request_unlike_the_head_shown_for_its_stream_is_checked_anew() {
+    // A head let in on a stream, which the framing layer never follows with
+    // its request or its end: a different request on that stream, from an
+    // origin that may not send it, is still checked, and turned away.
+    let mut c = Counts::new();
+    let head = post("/x", b"");
+    assert_eq!(c.handler.head(1, &head, &mut c.gateway), None);
+    let other = with(post("/x", b"b"), &[("origin", "https://elsewhere.example")]);
+    let mut out = Vec::new();
+    c.handler.request(1, other, &mut c.gateway, &mut out);
+    assert!(
+        matches!(&out[..], [HttpOut::Response { response, .. }] if response.status == 403),
+        "{out:?}"
+    );
+    assert_eq!(
+        c.counts(),
+        (1, 2),
+        "checked again, and turned away before routing"
+    );
+}
