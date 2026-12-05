@@ -334,7 +334,7 @@ mod tests {
         let card = tree.dir("devices/pci0000:00/0000:00:05.0");
         tree.link("class/infiniband/mlx5_0/device", &card);
         tree.dir("class/infiniband/rxe0");
-        let virtual_net = tree.dir("devices/virtual/net/zrrdma0");
+        let virtual_net = tree.dir("devices/virtual/net/eth7");
         tree.link("class/infiniband/odd0/device", &virtual_net);
         tree.link(
             "class/infiniband/gone0/device",
@@ -391,10 +391,10 @@ mod tests {
 
     #[test]
     fn the_gid_is_the_one_of_the_connections_interface_and_address() {
-        let ours = IpAddr::V4(Ipv4Addr::new(10, 213, 213, 1));
-        let other = IpAddr::V4(Ipv4Addr::new(10, 213, 213, 2));
-        let zrrdma0 = Interface {
-            name: "zrrdma0".into(),
+        let ours = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let other = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let interface = Interface {
+            name: "eth7".into(),
             index: 7,
         };
         let link_local: IpAddr = "fe80::1".parse().expect("an address");
@@ -406,7 +406,7 @@ mod tests {
         ];
         let sysfs = Sysfs::at("/nonexistent");
         let chosen = |gids: &[Gid], address| {
-            choose_gid(gids, LinkLayer::Ethernet, &zrrdma0, address, &sysfs).map(|gid| gid.index)
+            choose_gid(gids, LinkLayer::Ethernet, &interface, address, &sysfs).map(|gid| gid.index)
         };
         assert_eq!(chosen(&gids, ours), Some(2), "RoCE v2 first");
         assert_eq!(
@@ -468,20 +468,17 @@ mod tests {
     fn gid_attributes_are_read_from_sysfs_where_the_table_call_is_missing() {
         let tree = Tree::new("attrs");
         tree.file(
-            "class/infiniband/zrrxe0/ports/1/gid_attrs/types/1",
+            "class/infiniband/rxe7/ports/1/gid_attrs/types/1",
             "RoCE v2\n",
         );
+        tree.file("class/infiniband/rxe7/ports/1/gid_attrs/ndevs/1", "eth7\n");
         tree.file(
-            "class/infiniband/zrrxe0/ports/1/gid_attrs/ndevs/1",
-            "zrrdma0\n",
-        );
-        tree.file(
-            "class/infiniband/zrrxe0/ports/1/gid_attrs/types/0",
+            "class/infiniband/rxe7/ports/1/gid_attrs/types/0",
             "IB/RoCE v1\n",
         );
-        tree.file("class/net/zrrdma0/ifindex", "7\n");
+        tree.file("class/net/eth7/ifindex", "7\n");
         let sysfs = tree.sysfs();
-        let read = |index, link_layer| gid_attributes(&sysfs, "zrrxe0", 1, index, link_layer);
+        let read = |index, link_layer| gid_attributes(&sysfs, "rxe7", 1, index, link_layer);
         assert_eq!(read(1, LinkLayer::Ethernet), (GidKind::RoceV2, Some(7)));
         assert_eq!(read(0, LinkLayer::Ethernet), (GidKind::RoceV1, None));
         assert_eq!(read(0, LinkLayer::InfiniBand), (GidKind::InfiniBand, None));
