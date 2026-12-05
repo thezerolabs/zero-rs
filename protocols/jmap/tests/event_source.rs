@@ -707,3 +707,28 @@ fn a_caller_the_application_does_not_describe_gets_no_stream() {
     }
     assert!(f.gateway.messages.is_empty());
 }
+
+#[test]
+fn a_caller_whose_accounts_the_application_does_not_give_sees_those_of_the_settings() {
+    // As the Session resource is served: an application that refuses the
+    // query as unsupported describes no caller's accounts, and an answer
+    // that leaves them out keeps those of the settings.
+    let unsupported = Reply::Refused(Refusal::new(RefusalCode::Unsupported, "no such query"));
+    let left_out = Reply::Answer {
+        position: at(1),
+        body: Bytes::from_static(br#"{"username":"bob"}"#),
+    };
+    for reply in [unsupported, left_out] {
+        let mut f = Fixture::per_caller();
+        let ask = ask_for_accounts(&mut f, "types=*&closeafter=no&ping=0");
+        let out = f.reply(ask.request, reply);
+        assert!(out.is_empty(), "{out:?}");
+        let subscribes = f.gateway.take();
+        let keys: Vec<&[u8]> = subscribes.iter().map(|m| &m.key[..]).collect();
+        assert_eq!(keys, [topic("A1").as_bytes(), topic("A2").as_bytes()]);
+        for subscribe in &subscribes {
+            assert_eq!(subscribe.kind, Kind::Subscribe);
+            assert_eq!(&subscribe.credential[..], b"t0ken");
+        }
+    }
+}
