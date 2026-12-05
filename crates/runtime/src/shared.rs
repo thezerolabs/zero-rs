@@ -345,6 +345,10 @@ pub(crate) struct EmbeddedShare {
     /// How many edge ports are alive, under a lock so that the share is
     /// stored from the count as it stands.
     alive: Mutex<u32>,
+    /// The same count, stored under that lock and read with none, by a
+    /// port that holds its blob jobs by the queue alone while it is the
+    /// only port alive ([`Shared::live_ports`]).
+    live: AtomicU32,
     /// The share, or zero while the embedding program is held to none.
     share: AtomicUsize,
 }
@@ -630,10 +634,17 @@ impl<A: App> Shared<A> {
         self.set_embedded_share(*alive);
     }
 
+    /// How many edge ports are alive, as last stored. A port made or
+    /// dropped on another thread just now may not be counted yet.
+    pub(crate) fn live_ports(&self) -> u32 {
+        self.embedded_share.live.load(Ordering::Relaxed)
+    }
+
     /// Stores the embedding program's share for `alive` ports alive, under
     /// the lock of that count. The share is worked out for every port made,
     /// those that are gone too, as a port's is.
     fn set_embedded_share(&self, alive: u32) {
+        self.embedded_share.live.store(alive, Ordering::Relaxed);
         let queue = self.cfg.request_queue;
         let share = if alive == 0 {
             0
@@ -733,7 +744,10 @@ impl<A: App> Shared<A> {
         // It is counted before it is queued, so that the worker that takes
         // it never takes off what was not yet added.
         let admitted = match port {
-            None => blobs.admit(waits).then_some(()).ok_or(PastBytes::Bound),
+            None => {
+                blobs.embedded_sends();
+                blobs.admit(waits).then_some(()).ok_or(PastBytes::Bound)
+            }
             Some(tenants) => blobs.admit_from_port(job.tenant(), waits, tenants),
         };
         let refused = match admitted {

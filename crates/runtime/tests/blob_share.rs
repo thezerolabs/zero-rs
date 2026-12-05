@@ -287,12 +287,16 @@ fn an_edge_port_is_held_to_its_share_of_the_blob_queue() {
         })
         .start()
         .unwrap();
-    // One port has (16 - 16 / 8) / 2 = 7 places of the blob queue. Its jobs
-    // name no tenant, and it has carried none, so the share alone bounds
-    // them.
+    // One port has (16 - 16 / 8) / 2 = 7 places of the blob queue once the
+    // embedding program has sent a blob job, which it keeps room for. Its
+    // jobs name no tenant, and it has carried none, so the share alone
+    // bounds them.
     let mut port = runtime.edge(|| {}).unwrap();
     let handle = runtime.handle();
     let _open = OpenAtEnd(gate.clone());
+    gate.open();
+    let first = handle.store_blob(Bytes::from_static(b"first"));
+    assert!(matches!(first.wait_timeout(LONG), Ok(Ok(_))));
     let mut next = 0;
     for round in 0..2 {
         hold_worker_for(&mut port, &gate, &mut next, b"");
@@ -342,9 +346,9 @@ fn a_lone_port_that_carries_no_tenants_is_held_by_the_blob_queue_alone() {
     let _open = OpenAtEnd(gate.clone());
     let mut next = 0;
 
-    // One port, and no tenant seen: its jobs are held by the queue alone,
-    // and the one past the 1,024 is refused by the full queue, with no
-    // share or part named.
+    // One port, no tenant seen and no blob job of the embedding program's:
+    // its jobs are held by the queue alone, and the one past the 1,024 is
+    // refused by the full queue, with no share or part named.
     hold_worker_for(&mut port, &gate, &mut next, b"");
     let (queued, refusal) = fill(&mut port, b"", &mut next, 1_024);
     assert_eq!(queued, 1_024, "refused with {refusal:?}");

@@ -151,6 +151,10 @@ pub(crate) struct BlobShared {
     /// Whether an edge port has sent, or tried to send, a blob job of a
     /// tenant's or from a port that carries tenants. It is never unset.
     carries_tenants: AtomicBool,
+    /// Whether the embedding program has sent, or tried to send, a blob
+    /// job. From then on the edge ports' shares of the blob queue keep room
+    /// for its jobs, even while one port alone is alive. It is never unset.
+    embedded: AtomicBool,
     /// The bytes of the edge ports' blobs that name a tenant and wait, by
     /// tenant. A tenant with none is taken off. Locked only once the ports
     /// carry tenants.
@@ -198,6 +202,7 @@ impl BlobShared {
             may_wait: max_blob.saturating_mul(workers.max(1) as u64),
             may_wait_tenants: max_blob.saturating_mul(workers.max(3) as u64),
             carries_tenants: AtomicBool::new(false),
+            embedded: AtomicBool::new(false),
             by_tenant: Mutex::new(HashMap::new()),
             #[cfg(test)]
             locks: AtomicUsize::new(0),
@@ -216,6 +221,25 @@ impl BlobShared {
     /// carry tenants, which a port's share of them is worked out from.
     pub(crate) fn may_wait_tenants(&self) -> u64 {
         self.may_wait_tenants
+    }
+
+    /// Whether an edge port has sent, or tried to send, a blob job of a
+    /// tenant's or from a port that carries tenants.
+    pub(crate) fn carries_tenants(&self) -> bool {
+        self.carries_tenants.load(Ordering::Relaxed)
+    }
+
+    /// Whether the embedding program has sent, or tried to send, a blob job.
+    pub(crate) fn has_embedded(&self) -> bool {
+        self.embedded.load(Ordering::Relaxed)
+    }
+
+    /// Notes that the embedding program sends a blob job: a store the first
+    /// time only.
+    pub(crate) fn embedded_sends(&self) {
+        if !self.embedded.load(Ordering::Relaxed) {
+            self.embedded.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The most bytes of blobs that may wait in the queue now.

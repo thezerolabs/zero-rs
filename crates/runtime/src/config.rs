@@ -200,7 +200,9 @@ pub struct RuntimeConfig {
     /// this number as a port's share of a partition's queue is by default
     /// (see [`RuntimeConfig::edge_share`], which is not applied here), and
     /// one tenant's jobs on a port at most half of what the port's other
-    /// jobs leave.
+    /// jobs leave. A port that is the only one alive, while no tenant is
+    /// seen and the embedding program has sent no blob job, is held by this
+    /// number alone, as in 0.2.0.
     ///
     /// The bytes of the blobs that wait are bounded too: at most
     /// [`RuntimeConfig::max_blob`] for each blob worker. Until an edge port
