@@ -23,6 +23,7 @@ pub mod small_bytes;
 pub mod spsc;
 mod sync;
 pub mod wait_cell;
+pub mod wipe;
 
 pub use chain::batch_chain_hash;
 pub use crc::crc32c;

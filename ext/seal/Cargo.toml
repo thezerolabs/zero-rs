@@ -8,8 +8,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+zr-base.workspace = true
 zr-core.workspace = true
 ring.workspace = true
-
-[dev-dependencies]
-zr-base.workspace = true
