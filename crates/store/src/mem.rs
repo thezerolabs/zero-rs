@@ -192,12 +192,21 @@ impl ViewStore for MemViewStore {
         let found: Vec<(Vec<u8>, Vec<u8>)> = {
             let state = self.lock();
             let from = (Bound::Included(prefix), Bound::Unbounded);
-            state
+            let found: Vec<(Vec<u8>, Vec<u8>)> = state
                 .entries
                 .range::<[u8], _>(from)
                 .take_while(|(key, _)| key.starts_with(prefix))
                 .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
+                .collect();
+            #[cfg(test)]
+            holds::record(
+                found.len(),
+                found
+                    .iter()
+                    .map(|(key, value)| key.len() + value.len())
+                    .sum(),
+            );
+            found
         };
         for (key, value) in &found {
             if !visit(key, value) {
@@ -231,6 +240,34 @@ impl ViewReader for MemViewReader {
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), StoreError> {
         ViewStore::scan(&self.0, prefix, visit)
+    }
+}
+
+/// What a scan copied each time it held the store's lock, kept for the tests
+/// of the thread that scanned.
+#[cfg(test)]
+mod holds {
+    use std::cell::RefCell;
+
+    /// The entries copied in one hold of the lock, and the bytes of their
+    /// keys and values.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Hold {
+        pub(super) entries: usize,
+        pub(super) bytes: usize,
+    }
+
+    thread_local! {
+        static HOLDS: RefCell<Vec<Hold>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(entries: usize, bytes: usize) {
+        HOLDS.with_borrow_mut(|holds| holds.push(Hold { entries, bytes }));
+    }
+
+    /// The holds recorded on this thread since the last call.
+    pub(super) fn take() -> Vec<Hold> {
+        HOLDS.take()
     }
 }
 
@@ -321,5 +358,70 @@ mod tests {
             })
             .unwrap();
         assert_eq!(seen, vec![b"p/1".to_vec(), b"p/2".to_vec()]);
+    }
+
+    #[test]
+    fn a_scan_copies_one_page_at_most_each_time_it_holds_the_lock() {
+        const PAGE: usize = 64 * 1024;
+        let key = |i: u64| {
+            let mut key = b"p/".to_vec();
+            key.extend_from_slice(&i.to_be_bytes());
+            key.resize(32, b'k');
+            key
+        };
+        // 100,000 entries under one prefix, of the sizes of a view's load:
+        // a key of 32 bytes and a value of 200. Three of them are larger
+        // than a page, and there are entries on either side of the prefix.
+        let mut store = MemViewStore::new();
+        let mut batch = ViewBatch::new();
+        batch.put("o", "before the prefix");
+        batch.put("q", "after it");
+        for i in 0..100_000 {
+            batch.put(key(i), vec![b'v'; 200]);
+        }
+        let large = [0, 50_000, 99_999];
+        for i in large {
+            batch.put(key(i), vec![b'l'; PAGE + 1]);
+        }
+        store.commit(&batch, Lsn(1)).unwrap();
+
+        holds::take();
+        let mut visited = 0u64;
+        store
+            .scan(b"p/", &mut |found, value| {
+                assert_eq!(found, key(visited), "keys in order, each once");
+                let size = if large.contains(&visited) {
+                    PAGE + 1
+                } else {
+                    200
+                };
+                assert_eq!(value.len(), size);
+                visited += 1;
+                true
+            })
+            .unwrap();
+        let holds = holds::take();
+        assert_eq!(visited, 100_000);
+        assert_eq!(
+            holds.iter().map(|hold| hold.entries).sum::<usize>(),
+            100_000,
+            "each entry is copied once"
+        );
+        let most = holds.iter().map(|hold| hold.entries).max().unwrap_or(0);
+        for hold in &holds {
+            assert!(
+                hold.entries == 1 || hold.bytes + 8 * hold.entries <= PAGE,
+                "a hold of the lock copied {} entries of {} bytes: more than a page \
+                 ({} holds, the largest of {most} entries)",
+                hold.entries,
+                hold.bytes,
+                holds.len()
+            );
+        }
+        // Each entry larger than a page is copied alone.
+        assert_eq!(
+            holds.iter().filter(|hold| hold.bytes > PAGE).count(),
+            large.len()
+        );
     }
 }
