@@ -34,7 +34,7 @@
 use core::ffi::{c_int, c_uint};
 use core::fmt;
 use core::marker::PhantomData;
-use core::mem;
+use core::mem::{self, MaybeUninit};
 use core::ptr::{self, NonNull};
 use std::alloc::{self, Layout};
 use std::io;
@@ -106,6 +106,14 @@ pub enum Refused {
     Failed(Failed),
     /// RDMA is unusable for the rest of the process.
     Unavailable(Unavailable),
+    /// The completion queue has no room for what was asked: it needs
+    /// `needed` entries and `left` are free of what is reserved.
+    NoRoom {
+        /// Entries it needs.
+        needed: u32,
+        /// Entries left.
+        left: u32,
+    },
 }
 
 impl From<Failed> for Refused {
@@ -119,6 +127,10 @@ impl fmt::Display for Refused {
         match self {
             Self::Failed(failed) => failed.fmt(f),
             Self::Unavailable(why) => why.fmt(f),
+            Self::NoRoom { needed, left } => write!(
+                f,
+                "the completion queue has room for {left} more entries, and this needs {needed}"
+            ),
         }
     }
 }
@@ -348,7 +360,8 @@ impl Span {
 
 /// A receive request: a buffer of a region, or none for the drain's marker.
 /// Only this crate makes one, and the borrow of the region it names lasts
-/// as long as the request.
+/// as long as the request. A copy borrows the region as long.
+#[derive(Clone, Copy)]
 pub struct RecvRequest<'m> {
     wr_id: u64,
     span: Option<Span>,
@@ -1326,17 +1339,11 @@ macro_rules! thread_safe {
 
 thread_safe!(ContextInner, PdInner, Region, ChannelInner, CqInner, Qp);
 
-/// Requests are chained and posted this many at a time. Eight keeps the
-/// requests built on the stack for each call to a kilobyte; the data path
-/// posts one or two at a time.
+/// Requests are chained and posted this many at a time. Eight keeps the room
+/// for them on the stack to about a kilobyte, of which a post writes only
+/// the requests and scatter entries it uses; the data path posts one or two
+/// at a time.
 const CHUNK: usize = 8;
-
-/// A scatter entry before it is filled.
-const EMPTY_SGE: IbvSge = IbvSge {
-    addr: 0,
-    length: 0,
-    lkey: 0,
-};
 
 /// How many requests of a chain of `len` at `base` were posted, from the
 /// `bad_wr` a failed post returned: those before it (`ibv_post_send(3)`).
@@ -1846,34 +1853,54 @@ impl Verbs for LibVerbs {
     fn post_recv(&self, qp: &Qp, requests: &[RecvRequest<'_>]) -> Result<(), PostFailed> {
         let mut posted = 0;
         for chunk in requests.chunks(CHUNK) {
-            let mut sges = [EMPTY_SGE; CHUNK];
-            let mut wrs: [IbvRecvWr; CHUNK] = core::array::from_fn(|_| IbvRecvWr {
-                wr_id: 0,
-                next: ptr::null_mut(),
-                sg_list: ptr::null_mut(),
-                num_sge: 0,
-            });
-            let sge_base = sges.as_mut_ptr();
-            let wr_base = wrs.as_mut_ptr();
+            // Room for a chunk, of which only the entries used are written,
+            // each once, through the pointers the provider is given; neither
+            // array is named again, so nothing ends those pointers' use.
+            let mut sges = [const { MaybeUninit::<IbvSge>::uninit() }; CHUNK];
+            let mut wrs = [const { MaybeUninit::<IbvRecvWr>::uninit() }; CHUNK];
+            let sge_base: *mut IbvSge = sges.as_mut_ptr().cast();
+            let wr_base: *mut IbvRecvWr = wrs.as_mut_ptr().cast();
             for (index, request) in chunk.iter().enumerate() {
-                let wr = &mut wrs[index];
-                wr.wr_id = request.wr_id;
-                if let Some(span) = request.span {
-                    sges[index] = span.sge();
-                    wr.sg_list = sge_base.wrapping_add(index);
-                    wr.num_sge = 1;
-                }
-                if index + 1 < chunk.len() {
-                    wr.next = wr_base.wrapping_add(index + 1);
+                let (sg_list, num_sge) = match request.span {
+                    Some(span) => {
+                        let sge = sge_base.wrapping_add(index);
+                        super::step(1);
+                        // SAFETY: `index` is below `chunk.len()`, at most
+                        // `CHUNK`, so the entry is inside `sges`, which lives
+                        // past the call below and is reached only through
+                        // `sge_base`.
+                        unsafe { sge.write(span.sge()) };
+                        (sge, 1)
+                    }
+                    None => (ptr::null_mut(), 0),
+                };
+                let next = if index + 1 < chunk.len() {
+                    wr_base.wrapping_add(index + 1)
+                } else {
+                    ptr::null_mut()
+                };
+                super::step(1);
+                // SAFETY: as for the scatter entry: the request is inside
+                // `wrs`, reached only through `wr_base`.
+                unsafe {
+                    wr_base.wrapping_add(index).write(IbvRecvWr {
+                        wr_id: request.wr_id,
+                        next,
+                        sg_list,
+                        num_sge,
+                    });
                 }
             }
             let mut bad: *mut IbvRecvWr = ptr::null_mut();
             // SAFETY: the pair is alive (the handle holds it), and the call
-            // is its context's, checked at open. The chain is `chunk.len()`
-            // requests of `wrs`, each with its entry of `sges` or none, ended
-            // by a null; both arrays outlive the call. Each entry names bytes
-            // of a registered region, inside its memory (`Span::of`), which
-            // `requests` borrows for the call.
+            // is its context's, checked at open. The chain is the first
+            // `chunk.len()` requests of `wrs`, each written above through
+            // `wr_base` with its scatter entry of `sges` or none, linked in
+            // order and ended by a null; the provider reads them through the
+            // pointers derived from `wr_base` and `sge_base`, which nothing
+            // has invalidated, and both arrays outlive the call. Each entry
+            // names bytes of a registered region, inside its memory
+            // (`Span::of`), which `requests` borrows for the call.
             let code = unsafe { (qp.post_recv)(qp.qp.as_ptr(), wr_base, &mut bad) };
             if code != 0 {
                 return Err(PostFailed {
@@ -1889,41 +1916,58 @@ impl Verbs for LibVerbs {
     fn post_send(&self, qp: &Qp, requests: &[SendRequest<'_>]) -> Result<(), PostFailed> {
         let mut posted = 0;
         for chunk in requests.chunks(CHUNK) {
-            let mut sges = [EMPTY_SGE; CHUNK];
-            let mut wrs: [IbvSendWr; CHUNK] = core::array::from_fn(|_| IbvSendWr {
-                wr_id: 0,
-                next: ptr::null_mut(),
-                sg_list: ptr::null_mut(),
-                num_sge: 0,
-                opcode: IBV_WR_SEND,
-                send_flags: 0,
-                imm_data: 0,
-                wr: [0; 4],
-                qp_type: 0,
-                bind_mw: [0; 6],
-            });
-            let sge_base = sges.as_mut_ptr();
-            let wr_base = wrs.as_mut_ptr();
+            // As for `post_recv`: only the entries used are written, through
+            // the pointers the provider is given.
+            let mut sges = [const { MaybeUninit::<IbvSge>::uninit() }; CHUNK];
+            let mut wrs = [const { MaybeUninit::<IbvSendWr>::uninit() }; CHUNK];
+            let sge_base: *mut IbvSge = sges.as_mut_ptr().cast();
+            let wr_base: *mut IbvSendWr = wrs.as_mut_ptr().cast();
             for (index, request) in chunk.iter().enumerate() {
-                let wr = &mut wrs[index];
-                wr.wr_id = request.wr_id;
-                if let Some(span) = request.span {
-                    sges[index] = span.sge();
-                    wr.sg_list = sge_base.wrapping_add(index);
-                    wr.num_sge = 1;
-                }
-                if let Some(value) = request.immediate {
-                    wr.opcode = IBV_WR_SEND_WITH_IMM;
-                    wr.imm_data = value.to_be();
-                }
+                let (sg_list, num_sge) = match request.span {
+                    Some(span) => {
+                        let sge = sge_base.wrapping_add(index);
+                        super::step(1);
+                        // SAFETY: `index` is below `chunk.len()`, at most
+                        // `CHUNK`, so the entry is inside `sges`, which lives
+                        // past the call below and is reached only through
+                        // `sge_base`.
+                        unsafe { sge.write(span.sge()) };
+                        (sge, 1)
+                    }
+                    None => (ptr::null_mut(), 0),
+                };
+                let (opcode, imm_data) = match request.immediate {
+                    Some(value) => (IBV_WR_SEND_WITH_IMM, value.to_be()),
+                    None => (IBV_WR_SEND, 0),
+                };
+                let mut send_flags = 0;
                 if request.signaled {
-                    wr.send_flags |= IBV_SEND_SIGNALED;
+                    send_flags |= IBV_SEND_SIGNALED;
                 }
                 if request.inline {
-                    wr.send_flags |= IBV_SEND_INLINE;
+                    send_flags |= IBV_SEND_INLINE;
                 }
-                if index + 1 < chunk.len() {
-                    wr.next = wr_base.wrapping_add(index + 1);
+                let next = if index + 1 < chunk.len() {
+                    wr_base.wrapping_add(index + 1)
+                } else {
+                    ptr::null_mut()
+                };
+                super::step(1);
+                // SAFETY: as for the scatter entry: the request is inside
+                // `wrs`, reached only through `wr_base`.
+                unsafe {
+                    wr_base.wrapping_add(index).write(IbvSendWr {
+                        wr_id: request.wr_id,
+                        next,
+                        sg_list,
+                        num_sge,
+                        opcode,
+                        send_flags,
+                        imm_data,
+                        wr: [0; 4],
+                        qp_type: 0,
+                        bind_mw: [0; 6],
+                    });
                 }
             }
             let mut bad: *mut IbvSendWr = ptr::null_mut();
@@ -2015,22 +2059,27 @@ impl Verbs for LibVerbs {
 
 #[cfg(test)]
 mod tests {
-    use core::cell::Cell;
+    use core::cell::{Cell, RefCell};
     use core::ffi::{c_char, c_int, c_uint};
-    use core::ptr;
+    use core::ptr::{self, NonNull};
     use std::fs::File;
     use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::{Arc, OnceLock};
 
     use super::super::loader::tests::{Fake, give};
     use super::super::loader::{Library, Unavailable};
+    use super::super::steps;
     use super::super::sys::{
         CloseDevice, FreeDeviceList, GetDeviceList, GetDeviceName, IBV_FORK_UNNEEDED,
-        IbvCompChannel, IbvContext, IbvContextOps, IbvCq, IbvDevice, IbvPd, IbvQp, IbvRecvWr,
-        IbvSendWr, IbvWc, IsForkInitialized, OpenDevice,
+        IBV_SEND_INLINE, IBV_SEND_SIGNALED, IBV_WR_SEND, IBV_WR_SEND_WITH_IMM, IbvCompChannel,
+        IbvContext, IbvContextOps, IbvCq, IbvDevice, IbvPd, IbvQp, IbvRecvWr, IbvSendWr, IbvSge,
+        IbvWc, IsForkInitialized, OpenDevice,
     };
     use super::{
-        Depths, LibVerbs, Refused, Verbs, check_context, check_cq, check_qp, failed_at,
-        granted_covers,
+        ChannelInner, ContextInner, CqInner, Depths, Failed, LibVerbs, Memory, PdInner, PostFailed,
+        Qp, RecvRequest, Refused, Registered, SendRequest, Table, Verbs, check_context, check_cq,
+        check_qp, failed_at, granted_covers,
     };
 
     unsafe extern "C" fn poll_cq(_: *mut IbvCq, _: c_int, _: *mut IbvWc) -> c_int {
@@ -2336,5 +2385,392 @@ mod tests {
             8,
             "a bad_wr outside the chain counts all of it as posted"
         );
+    }
+
+    /// What a walking post read of one request, field by field.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Seen {
+        qp: usize,
+        wr_id: u64,
+        num_sge: c_int,
+        sge: Option<IbvSge>,
+        opcode: u32,
+        send_flags: c_uint,
+        imm_data: u32,
+        /// The fields of other kinds of request are zero.
+        rest_zero: bool,
+    }
+
+    thread_local! {
+        static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+        static POSTS: Cell<u32> = const { Cell::new(0) };
+        /// The call, counted from 0, that fails, and the request of its
+        /// chain it fails at, or `None` to fail with a `bad_wr` outside the
+        /// chain.
+        static FAIL: Cell<Option<(u32, Option<usize>)>> = const { Cell::new(None) };
+    }
+
+    /// Starts a case: nothing seen, no call made, and the failure asked.
+    fn walking(fail: Option<(u32, Option<usize>)>) {
+        SEEN.take();
+        POSTS.set(0);
+        FAIL.set(fail);
+    }
+
+    /// What the walking posts read since the case started.
+    fn seen() -> Vec<Seen> {
+        SEEN.take()
+    }
+
+    /// Walks a chain as a provider does, through the pointers it was given:
+    /// each request, then its scatter entry. Records what it read, and fails
+    /// where `FAIL` says. It never panics, since a panic cannot leave a
+    /// function of the C ABI.
+    fn walk<W>(
+        qp: *mut IbvQp,
+        first: *mut W,
+        bad: *mut *mut W,
+        read: impl Fn(&W) -> (Seen, *mut W),
+    ) -> c_int {
+        let call = POSTS.get();
+        POSTS.set(call + 1);
+        let fail = FAIL
+            .get()
+            .filter(|(at, _)| *at == call)
+            .map(|(_, index)| index);
+        let mut at = first;
+        let mut index = 0;
+        while !at.is_null() && index < 64 {
+            if fail == Some(Some(index)) {
+                // SAFETY: the binding passes a place for `bad_wr`.
+                unsafe { bad.write(at) };
+                return libc::ENOMEM;
+            }
+            // SAFETY: a request of the chain the binding built for this
+            // call, which outlives it.
+            let wr = unsafe { at.read() };
+            let (mut seen, next) = read(&wr);
+            seen.qp = qp.addr();
+            SEEN.with(|seen_all| seen_all.borrow_mut().push(seen));
+            at = next;
+            index += 1;
+        }
+        if fail == Some(None) {
+            return libc::ENOMEM;
+        }
+        0
+    }
+
+    /// The scatter entry a request names, read through its pointer.
+    fn scatter(list: *mut IbvSge, count: c_int) -> Option<IbvSge> {
+        // SAFETY: the entry the request just read names, of the binding's
+        // array, which outlives the call.
+        (count == 1 && !list.is_null()).then(|| unsafe { list.read() })
+    }
+
+    unsafe extern "C" fn walk_recv(
+        qp: *mut IbvQp,
+        first: *mut IbvRecvWr,
+        bad: *mut *mut IbvRecvWr,
+    ) -> c_int {
+        walk(qp, first, bad, |wr: &IbvRecvWr| {
+            let seen = Seen {
+                qp: 0,
+                wr_id: wr.wr_id,
+                num_sge: wr.num_sge,
+                sge: scatter(wr.sg_list, wr.num_sge),
+                opcode: 0,
+                send_flags: 0,
+                imm_data: 0,
+                rest_zero: true,
+            };
+            (seen, wr.next)
+        })
+    }
+
+    unsafe extern "C" fn walk_send(
+        qp: *mut IbvQp,
+        first: *mut IbvSendWr,
+        bad: *mut *mut IbvSendWr,
+    ) -> c_int {
+        walk(qp, first, bad, |wr: &IbvSendWr| {
+            let seen = Seen {
+                qp: 0,
+                wr_id: wr.wr_id,
+                num_sge: wr.num_sge,
+                sge: scatter(wr.sg_list, wr.num_sge),
+                opcode: wr.opcode,
+                send_flags: wr.send_flags,
+                imm_data: wr.imm_data,
+                rest_zero: wr.wr == [0; 4] && wr.qp_type == 0 && wr.bind_mw == [0; 6],
+            };
+            (seen, wr.next)
+        })
+    }
+
+    /// The library the walking pair's handles name; nothing is called
+    /// through it.
+    fn walking_library() -> &'static Library {
+        static LIBRARY: OnceLock<Library> = OnceLock::new();
+        LIBRARY.get_or_init(|| {
+            let mut fake = Fake::new();
+            give!(
+                fake,
+                "ibv_is_fork_initialized",
+                IsForkInitialized,
+                fork_unneeded
+            );
+            Library::load(&fake).expect("loads")
+        })
+    }
+
+    /// A pair at `at` whose posts are `walk_recv` and `walk_send`, over
+    /// handles that release nothing.
+    fn walking_pair(at: NonNull<IbvQp>) -> Qp {
+        let symbols = walking_library().symbols();
+        let table = Table {
+            poll_cq,
+            req_notify_cq,
+            post_send: walk_send,
+            post_recv: walk_recv,
+        };
+        let context = Arc::new(ContextInner {
+            context: NonNull::dangling(),
+            symbols,
+            table,
+            name: String::new(),
+            async_fd: -1,
+            iwarp: false,
+            live: false,
+        });
+        let channel = Arc::new(ChannelInner {
+            channel: NonNull::dangling(),
+            fd: -1,
+            context: Arc::clone(&context),
+            has_queue: AtomicBool::new(false),
+            live: false,
+        });
+        let cq = Arc::new(CqInner {
+            cq: NonNull::dangling(),
+            poll_cq,
+            req_notify_cq,
+            channel,
+            unacknowledged: AtomicU32::new(0),
+            live: false,
+        });
+        let pd = Arc::new(PdInner {
+            pd: NonNull::dangling(),
+            context,
+            live: false,
+        });
+        Qp {
+            qp: at,
+            qp_num: 1,
+            post_send: walk_send,
+            post_recv: walk_recv,
+            pd,
+            cq,
+            live: false,
+        }
+    }
+
+    /// A region over memory of the heap.
+    struct Heap(Memory);
+
+    const HEAP_KEY: u32 = 0x77;
+
+    impl Registered for Heap {
+        fn memory(&self) -> &Memory {
+            &self.0
+        }
+
+        fn lkey(&self) -> u32 {
+            HEAP_KEY
+        }
+    }
+
+    /// The scatter entry of `len` bytes at `offset` of `region`.
+    fn entry(region: &Heap, offset: usize, len: u32) -> Option<IbvSge> {
+        Some(IbvSge {
+            addr: (region.0.base().addr().get() + offset) as u64,
+            length: len,
+            lkey: HEAP_KEY,
+        })
+    }
+
+    /// A receive of 64 bytes for `index` of `region`, or the marker at 4.
+    fn receive(region: &Heap, index: u64) -> RecvRequest<'_> {
+        if index == 4 {
+            RecvRequest::marker(100 + index)
+        } else {
+            RecvRequest::buffer(100 + index, region, index as usize * 64, 64)
+        }
+    }
+
+    fn received(qp: usize, region: &Heap, index: u64) -> Seen {
+        let marker = index == 4;
+        Seen {
+            qp,
+            wr_id: 100 + index,
+            num_sge: if marker { 0 } else { 1 },
+            sge: if marker {
+                None
+            } else {
+                entry(region, index as usize * 64, 64)
+            },
+            opcode: 0,
+            send_flags: 0,
+            imm_data: 0,
+            rest_zero: true,
+        }
+    }
+
+    #[test]
+    fn a_post_reaches_the_provider_through_pointers_it_may_read() {
+        let mut storage = [0u64; 4];
+        let at: NonNull<IbvQp> = NonNull::from(&mut storage).cast();
+        let qp = walking_pair(at);
+        let verbs = LibVerbs::with(walking_library());
+        let region = Heap(Memory::heap(4096));
+
+        // Twelve receives, in two calls of eight and four; the fifth is the
+        // marker, with no scatter entry.
+        walking(None);
+        let requests: Vec<RecvRequest<'_>> = (0..12).map(|index| receive(&region, index)).collect();
+        assert_eq!(verbs.post_recv(&qp, &requests), Ok(()));
+        let expected: Vec<Seen> = (0..12)
+            .map(|index| received(at.addr().get(), &region, index))
+            .collect();
+        assert_eq!(seen(), expected);
+        assert_eq!(POSTS.get(), 2);
+
+        // Nine SENDs: from a buffer and inline, with and without an
+        // immediate value, asking a completion or not; the last the marker.
+        walking(None);
+        let inline = [0xA5u8; 48];
+        let requests = [
+            SendRequest::buffer(1, &region, 0, 512, Some(0x0102_0304), true, false),
+            SendRequest::buffer(2, &region, 512, 64, None, false, true),
+            SendRequest::inline(3, &inline, Some(7), true),
+            SendRequest::inline(4, &inline[..16], None, false),
+            SendRequest::buffer(5, &region, 1024, 1, None, false, false),
+            SendRequest::buffer(6, &region, 2048, 2048, Some(0), false, false),
+            SendRequest::inline(7, &inline, None, true),
+            SendRequest::buffer(8, &region, 4000, 96, None, true, false),
+            SendRequest::marker(9),
+        ];
+        assert_eq!(verbs.post_send(&qp, &requests), Ok(()));
+        let inline_entry = |len: u32| {
+            Some(IbvSge {
+                addr: inline.as_ptr().addr() as u64,
+                length: len,
+                lkey: 0,
+            })
+        };
+        let sent = |wr_id, sge: Option<IbvSge>, immediate: Option<u32>, send_flags| Seen {
+            qp: at.addr().get(),
+            wr_id,
+            num_sge: c_int::from(sge.is_some()),
+            sge,
+            opcode: if immediate.is_some() {
+                IBV_WR_SEND_WITH_IMM
+            } else {
+                IBV_WR_SEND
+            },
+            send_flags,
+            imm_data: immediate.map_or(0, u32::to_be),
+            rest_zero: true,
+        };
+        let (signaled, inlined) = (IBV_SEND_SIGNALED, IBV_SEND_INLINE);
+        assert_eq!(
+            seen(),
+            [
+                sent(1, entry(&region, 0, 512), Some(0x0102_0304), signaled),
+                sent(2, entry(&region, 512, 64), None, inlined),
+                sent(3, inline_entry(48), Some(7), signaled | inlined),
+                sent(4, inline_entry(16), None, inlined),
+                sent(5, entry(&region, 1024, 1), None, 0),
+                sent(6, entry(&region, 2048, 2048), Some(0), 0),
+                sent(7, inline_entry(48), None, signaled | inlined),
+                sent(8, entry(&region, 4000, 96), None, signaled),
+                sent(9, None, None, signaled),
+            ]
+        );
+        assert_eq!(POSTS.get(), 2);
+    }
+
+    #[test]
+    fn a_failed_post_counts_the_requests_the_provider_took() {
+        let mut storage = [0u64; 4];
+        let at: NonNull<IbvQp> = NonNull::from(&mut storage).cast();
+        let qp = walking_pair(at);
+        let verbs = LibVerbs::with(walking_library());
+        let region = Heap(Memory::heap(4096));
+        let twelve: Vec<RecvRequest<'_>> = (0..12).map(|index| receive(&region, index)).collect();
+        let refused = |posted| PostFailed {
+            posted,
+            failed: Failed::new("ibv_post_recv", libc::ENOMEM),
+        };
+        let cases = [
+            // After its first chunk of eight: the eight and the two before
+            // the bad request of the second.
+            ((1, Some(2)), 12, 10, 2),
+            // A bad_wr outside the second chunk: all of it.
+            ((1, None), 12, 12, 2),
+            // In the first chunk: no second call.
+            ((0, Some(3)), 12, 3, 1),
+            ((0, Some(0)), 12, 0, 1),
+            // A single request, its bad_wr outside the chain.
+            ((0, None), 1, 1, 1),
+        ];
+        for (fail, len, posted, calls) in cases {
+            walking(Some(fail));
+            let result = verbs.post_recv(&qp, &twelve[..len]);
+            assert_eq!(result, Err(refused(posted)), "{fail:?}");
+            assert_eq!(seen().len(), posted, "{fail:?}");
+            assert_eq!(POSTS.get(), calls, "{fail:?}");
+        }
+
+        walking(Some((1, Some(1))));
+        let sends: Vec<SendRequest<'_>> = (0..10)
+            .map(|index| SendRequest::buffer(index, &region, 0, 8, None, index == 9, false))
+            .collect();
+        assert_eq!(
+            verbs.post_send(&qp, &sends),
+            Err(PostFailed {
+                posted: 9,
+                failed: Failed::new("ibv_post_send", libc::ENOMEM),
+            })
+        );
+        assert_eq!(seen().len(), 9);
+    }
+
+    #[test]
+    fn a_post_writes_only_the_requests_and_scatter_entries_it_uses() {
+        let mut storage = [0u64; 4];
+        let at: NonNull<IbvQp> = NonNull::from(&mut storage).cast();
+        let qp = walking_pair(at);
+        let verbs = LibVerbs::with(walking_library());
+        let region = Heap(Memory::heap(4096));
+        let inline = [1u8; 8];
+
+        walking(None);
+        steps();
+        let one = [receive(&region, 0)];
+        assert_eq!(verbs.post_recv(&qp, &one), Ok(()));
+        assert_eq!(steps(), 2, "a request and its scatter entry");
+        let marker = [RecvRequest::marker(1)];
+        assert_eq!(verbs.post_recv(&qp, &marker), Ok(()));
+        assert_eq!(steps(), 1, "a request alone");
+        let nine: Vec<RecvRequest<'_>> = (0..9).map(|index| receive(&region, index)).collect();
+        assert_eq!(verbs.post_recv(&qp, &nine), Ok(()));
+        assert_eq!(steps(), 9 + 8, "nine requests, eight scatter entries");
+        let sends = [
+            SendRequest::buffer(1, &region, 0, 8, None, true, false),
+            SendRequest::inline(2, &inline, Some(3), false),
+            SendRequest::marker(3),
+        ];
+        assert_eq!(verbs.post_send(&qp, &sends), Ok(()));
+        assert_eq!(steps(), 3 + 2, "three requests, two scatter entries");
     }
 }

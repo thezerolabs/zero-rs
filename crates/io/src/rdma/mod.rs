@@ -88,27 +88,34 @@
 //! 50. `LibVerbs::take_async_event`: `ibv_ack_async_event`.
 //! 51. `LibVerbs::take_cq_event`: `ibv_get_cq_event`.
 //!
-//! `verbs.rs`, the data path, through the context's table:
-//! 52. `LibVerbs::post_recv`: `post_recv`.
-//! 53. `LibVerbs::post_send`: `post_send`.
-//! 54. `LibVerbs::poll`: `poll_cq`.
-//! 55. `LibVerbs::arm`: `req_notify_cq`.
+//! `verbs.rs`, the data path, through the context's table. A post writes
+//! each request and scatter entry it uses once, through the pointer it then
+//! gives the provider, and names their arrays no more, so that nothing ends
+//! those pointers' use before the provider reads through them:
+//! 52. `LibVerbs::post_recv`: a scatter entry, written.
+//! 53. `LibVerbs::post_recv`: a request, written.
+//! 54. `LibVerbs::post_recv`: `post_recv`.
+//! 55. `LibVerbs::post_send`: a scatter entry, written.
+//! 56. `LibVerbs::post_send`: a request, written.
+//! 57. `LibVerbs::post_send`: `post_send`.
+//! 58. `LibVerbs::poll`: `poll_cq`.
+//! 59. `LibVerbs::arm`: `req_notify_cq`.
 //!
 //! `net.rs`:
-//! 56. `Addresses::get`: `getifaddrs`.
-//! 57. `Addresses::find`: an entry of the list.
-//! 58. `Addresses::find`: the interface's name.
-//! 59. `Addresses::find`: `if_nametoindex`.
-//! 60. `Addresses::drop`: `freeifaddrs`.
-//! 61. `socket_address`: the address's family.
-//! 62. `socket_address`: an IPv4 address.
-//! 63. `socket_address`: an IPv6 address.
+//! 60. `Addresses::get`: `getifaddrs`.
+//! 61. `Addresses::find`: an entry of the list.
+//! 62. `Addresses::find`: the interface's name.
+//! 63. `Addresses::find`: `if_nametoindex`.
+//! 64. `Addresses::drop`: `freeifaddrs`.
+//! 65. `socket_address`: the address's family.
+//! 66. `socket_address`: an IPv4 address.
+//! 67. `socket_address`: an IPv6 address.
 //!
 //! `buffers.rs`, the only slices of registered memory:
-//! 64. `Filled::bytes`: the bytes of a receive buffer, lent on its
+//! 68. `Filled::bytes`: the bytes of a receive buffer, lent on its
 //!     completion.
-//! 65. `Writing::bytes_mut`: the bytes of a free send buffer, to write.
-//! 66. `Owner::free_receive`: the bytes of a free receive buffer, to read.
+//! 69. `Writing::bytes_mut`: the bytes of a free send buffer, to write.
+//! 70. `Owner::free_receive`: the bytes of a free receive buffer, to read.
 //!
 //! `unsafe` implementations:
 //! - the trait `Resolve` has one implementation outside tests, `Opened`,
@@ -135,3 +142,25 @@ mod sys;
 pub mod verbs;
 
 pub use loader::Unavailable;
+
+/// Counts units of work of the data path: a request or scatter entry
+/// written for a post. The tests read the count to show that a post's work
+/// does not grow with what it does not use; outside the tests it is nothing.
+#[inline]
+pub(crate) fn step(count: usize) {
+    #[cfg(test)]
+    STEPS.with(|steps| steps.set(steps.get() + count));
+    #[cfg(not(test))]
+    let _ = count;
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static STEPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// The steps this thread counted since the last call.
+#[cfg(test)]
+pub(crate) fn steps() -> usize {
+    STEPS.replace(0)
+}
