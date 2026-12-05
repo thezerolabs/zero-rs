@@ -113,6 +113,27 @@ pub trait HttpHandler: Send {
         out: &mut Vec<HttpOut>,
     );
 
+    /// A complete request arrived, with `charge`, which holds its body
+    /// against the budget the framing layer charged it to: the charge is
+    /// handed over rather than given back for the handler to take again.
+    /// It holds no more than the body's length. The handler keeps it for
+    /// as long as it holds the body, and may make it hold more.
+    ///
+    /// A framing layer that holds nothing else of the exchange's budget
+    /// when the body is whole calls this; one that does calls `request`
+    /// instead. The default lets the charge go and calls `request`.
+    fn request_held(
+        &mut self,
+        stream: u64,
+        request: HttpRequest,
+        charge: Charge,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        drop(charge);
+        self.request(stream, request, gateway, out);
+    }
+
     /// The client sent bytes on an exchange that is a tunnel.
     fn tunnel_data(
         &mut self,
