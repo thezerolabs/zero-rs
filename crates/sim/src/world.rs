@@ -275,12 +275,12 @@ where
     /// The partitions of one storage directory share the disk this way, and
     /// can share its full flushes ([`SimDisk::set_shared_full_flush`]). The
     /// disk's fault settings are the caller's, as is its clock:
-    /// [`SimConfig::faults`], [`SimConfig::wall_base`] and
-    /// [`SimConfig::direct_align`] are not used. Each
-    /// world moves the clock in [`World::advance`], so one of them is
-    /// usually given the time and the others are advanced by none. A crash
-    /// of the machine is one [`World::crash`] and a [`World::crashed`] for
-    /// each of the others.
+    /// [`SimConfig::faults`], [`SimConfig::wall_base`],
+    /// [`SimConfig::direct_align`] and [`SimConfig::write_unit`] are not
+    /// used. Each world moves the clock in [`World::advance`], so one of
+    /// them is usually given the time and the others are advanced by none.
+    /// A crash of the machine is one [`World::crash`] and a
+    /// [`World::crashed`] for each of the others.
     pub fn on_disk(
         app: impl Into<Arc<A>>,
         cfg: SimConfig,
@@ -308,6 +308,7 @@ where
         if cfg.direct_align > 1 {
             disk.set_direct_align(cfg.direct_align);
         }
+        disk.set_write_unit(cfg.write_unit);
         World::assemble(app, cfg, wrap, followers, rng, disk, "")
     }
 

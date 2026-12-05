@@ -49,7 +49,8 @@ struct Batch {
     file: String,
     /// Where its header starts.
     at: usize,
-    /// Where the batch ends.
+    /// Where the batch ends, before the zeros that pad it to the write
+    /// unit.
     end: usize,
     /// The position of its last record.
     last: u64,
@@ -123,7 +124,9 @@ fn files(disk: &SimDisk) -> Files {
                 end,
                 last: next - 1,
             });
-            at = end;
+            // The next batch starts after the padding, whose length is the
+            // high half of bytes 40 to 44 of the header.
+            at = (end + (u32_at(header, 40) >> 16) as usize).min(size);
         }
         found.torn = bytes[at..size].iter().any(|byte| *byte != 0);
         found.last = next - 1;

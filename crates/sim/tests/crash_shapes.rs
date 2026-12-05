@@ -6,9 +6,10 @@
 //! synced into the one above it goes at a crash, with the log in it.
 //!
 //! A sector that a torn write covered in part can be left as noise. A log
-//! that pads its batches to the sector, as one that writes past the cache
-//! does, never writes part of a sector, so no crash costs it anything it
-//! had: it keeps every rule, and no recovery is refused.
+//! pads its batches to its write unit, a sector or more, so it never
+//! writes part of a sector and no crash costs it anything it had: it keeps
+//! every rule, and no recovery is refused. That holds too for a log written
+//! before logs padded, once a build that pads has started on it.
 //!
 //! `ZR_SIM_SEED` runs one seed alone.
 
@@ -149,6 +150,7 @@ fn a_log_padded_to_the_sector_loses_nothing_it_had_when_torn_sectors_are_left_as
         // Padded to the sector, or to the block, from the first open.
         let mut world = world(SimConfig {
             direct_align: [512, 4096][(seed % 2) as usize],
+            write_unit: [512, 4096][(seed % 2) as usize],
             ..cfg(seed)
         });
         world.disk().set_faults(Faults {
@@ -202,6 +204,94 @@ fn a_log_padded_to_the_sector_loses_nothing_it_had_when_torn_sectors_are_left_as
     assert!(
         mid_append >= count,
         "only {mid_append} crashes with records not yet durable"
+    );
+}
+
+/// A log written without padding, as builds before every log padded wrote
+/// one where its files took no direct writes, goes on padded from the first
+/// start of a build that pads: its last segment takes no more batches, and
+/// the next opens a new one (D402), as the first append to a log of 0.2.0
+/// does (D294). From then on no append puts a durable sector at risk, and a
+/// crash that leaves torn sectors as noise costs it nothing it had.
+#[test]
+fn a_log_written_unpadded_goes_on_padded_and_loses_nothing_when_torn_sectors_are_noise() {
+    let all = seeds(23_000, SEEDS);
+    let count = all.len() as u64;
+    let runs = each(all, |seed| {
+        // Written as logs were before: a write unit of 1, no padding.
+        let mut world = world(SimConfig {
+            write_unit: 1,
+            ..cfg(seed)
+        });
+        let mut load = Load::new(Mix::all());
+        let before = Plan {
+            steps: STEPS / 3,
+            ..Plan::default()
+        };
+        drive(&mut world, &before, &mut load).map_err(failed)?;
+        let unpadded = world.disk().stats().rewritten_sectors;
+        // The next start is of a build that pads to the disk's unit. A
+        // failure injected while it opens the log is met as the driver meets
+        // one: the process starts again.
+        world.disk().set_write_unit(4096);
+        let mut tries = 0;
+        loop {
+            match world.restart() {
+                Ok(_) => break,
+                Err(e) if e.is_io() && tries < 8 => tries += 1,
+                Err(e) => fail(&world, format!("the padding build did not start: {e}")),
+            }
+        }
+        check(&mut world);
+        let started = world.disk().stats().rewritten_sectors;
+        world.disk().set_faults(Faults {
+            crash_scramble: (1, 2),
+            ..world.disk().faults()
+        });
+        let after = Plan {
+            steps: STEPS,
+            ..Plan::default()
+        };
+        let report = drive(&mut world, &after, &mut load).map_err(failed)?;
+        if let Err(e) = load.one_answer_each() {
+            fail(&world, e);
+        }
+        let looked_up = load.acknowledged_are_in_the_log(&mut world);
+        Ok([
+            unpadded,
+            report.disk.rewritten_sectors - started,
+            report.disk.crashes,
+            report.disk.scrambled_sectors,
+            report.checked.acknowledged,
+            looked_up,
+        ])
+    });
+    let runs = all_passed(runs);
+    let [
+        unpadded,
+        rewritten,
+        crashes,
+        scrambled,
+        acknowledged,
+        looked_up,
+    ] = total(&runs);
+    println!("{count} seeds, a log written without padding and then padded to 4096 bytes:");
+    println!(
+        "  before: {unpadded} durable sectors put at risk by an append; after: {rewritten}, with {crashes} crashes and {scrambled} sectors left as noise"
+    );
+    println!(
+        "  checked: {acknowledged} acknowledged commands against the history, {looked_up} looked up in the log"
+    );
+    if one_seed() {
+        return;
+    }
+    assert!(
+        unpadded > 0,
+        "the log without padding wrote into no sector it held"
+    );
+    assert_eq!(
+        rewritten, 0,
+        "a log padded after it was written without padding wrote into a sector that held durable data"
     );
 }
 

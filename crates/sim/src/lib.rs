@@ -140,11 +140,19 @@ pub struct SimConfig {
     pub step: Nanos,
     /// The alignment the disk's files report for direct writes
     /// ([`SimDisk::set_direct_align`](zr_io::SimDisk::set_direct_align)),
-    /// set before the log is first opened. Above 1 the log pads every batch
-    /// to it, so that no append goes into a sector that holds an earlier
-    /// batch. 1, the default, is a disk that reports none: the log does not
-    /// pad.
+    /// set before the log is first opened. 1, the default, is a disk that
+    /// reports none. Where it is more than [`SimConfig::write_unit`], the
+    /// files' write unit is this.
     pub direct_align: usize,
+    /// The write unit the disk's files report
+    /// ([`SimDisk::set_write_unit`](zr_io::SimDisk::set_write_unit)), set
+    /// before the log is first opened: the log pads every batch to it, so
+    /// that no append goes into a unit that holds an earlier batch. 4096,
+    /// the default, is what a file written through the page cache on a disk
+    /// of 4 KiB blocks reports. 1 is a disk that says a write rewrites
+    /// nothing around it: the log does not pad, as logs did before every
+    /// one padded.
+    pub write_unit: usize,
 }
 
 impl Default for SimConfig {
@@ -159,6 +167,7 @@ impl Default for SimConfig {
             wall_base: 1_700_000_000_000_000_000,
             step: 50_000,
             direct_align: 1,
+            write_unit: zr_io::MIN_WRITE_UNIT,
         }
     }
 }

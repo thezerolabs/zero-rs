@@ -1,9 +1,9 @@
 //! Every fault of the simulated disk at once.
 //!
-//! One node first: a log padded to the sector, on a disk whose calls fail,
-//! that fills up, stalls, leaves a write-and-sync hanging, and at a crash
-//! keeps its cache, tears by blocks and leaves torn sectors as noise. A
-//! seed passes when every rule holds, or when the node refuses to go on
+//! One node first: a log padded to its write unit, on a disk whose calls
+//! fail, that fills up, stalls, leaves a write-and-sync hanging, and at a
+//! crash keeps its cache, tears by blocks and leaves torn sectors as noise.
+//! A seed passes when every rule holds, or when the node refuses to go on
 //! and says that what it holds is damaged, on a disk that did damage it.
 //! One node cannot do better than that on such a disk, and it may never do
 //! worse: nothing acknowledged is lost unseen, and nothing is acknowledged
@@ -75,8 +75,9 @@ fn when(name: &str, by_default: bool, chance: (u64, u64)) -> (u64, u64) {
 }
 
 /// The node of a seed: segments of every size, with and without snapshots,
-/// the log released behind them on every other seed, and padded to 512 or
-/// to 4096 bytes.
+/// the log released behind them on every other seed, and padded to the
+/// write unit, 4096 bytes, on files that report a direct alignment of 512
+/// or of 4096.
 fn node(seed: u64) -> SimConfig {
     SimConfig {
         seed,
@@ -88,6 +89,7 @@ fn node(seed: u64) -> SimConfig {
         } else {
             [512, 4096][(seed / 2 % 2) as usize]
         },
+        write_unit: if on("unpadded", false) { 1 } else { 4096 },
         ..SimConfig::default()
     }
 }
