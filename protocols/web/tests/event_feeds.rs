@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use support::*;
-use zero_rs_web::{Router, WebLimits};
+use zero_rs_web::{GatewayHandler, Router, WebLimits};
 use zr_core::{Position, Refusal, RefusalCode};
+use zr_gateway::testing::Recorder;
 use zr_gateway::{Budget, ConnInfo, Message, Reply};
 use zr_http::{EventStream, HttpBinding, HttpOut, HttpRequest, HttpResponse, Lagging, State, Step};
 
@@ -388,6 +389,17 @@ fn fact(fact: char, lsn: u64) -> Reply {
     }
 }
 
+/// A handler for the feeds that holds at most `cap` bytes of events before
+/// a stream's response begins.
+fn capped(cap: usize) -> Fixture {
+    let router = Arc::new(Router::new().mount(Arc::new(Feeds)));
+    Fixture {
+        handler: GatewayHandler::new(router, WebLimits::default(), ConnInfo::memory(1))
+            .with_max_pending_events(cap),
+        gateway: Recorder::new(),
+    }
+}
+
 /// The event `fact` makes while `b` has not been answered.
 fn early_event(fact: char, lsn: u64) -> String {
     format!("id: 0:{lsn},\nevent: push\ndata: {fact}-{lsn}\n\n")
@@ -399,11 +411,7 @@ fn what_waits_for_the_response_is_bounded_and_charged_and_the_rest_waits_in_the_
     // answered: each is 34 bytes.
     let cap = 3 * early_event('c', 11).len();
     assert_eq!(cap, 102);
-    let limits = WebLimits {
-        max_pending_events: cap,
-        ..WebLimits::default()
-    };
-    let mut f = Fixture::with(Router::new().mount(Arc::new(Feeds)), limits);
+    let mut f = capped(cap);
     f.gateway.budget = Budget::new(1 << 20);
     assert!(f.request(1, get("/feeds/a@0:10,b?resume")).is_empty());
     assert_eq!(
@@ -488,11 +496,7 @@ fn what_waits_for_the_response_is_bounded_and_charged_and_the_rest_waits_in_the_
 
 #[test]
 fn a_subscription_whose_unsubscribe_is_refused_is_let_go_and_subscribed_again_at_once() {
-    let limits = WebLimits {
-        max_pending_events: 34,
-        ..WebLimits::default()
-    };
-    let mut f = Fixture::with(Router::new().mount(Arc::new(Feeds)), limits);
+    let mut f = capped(34);
     assert!(f.request(1, get("/feeds/a@0:10,b?resume")).is_empty());
     f.gateway.take();
     assert!(f.reply(1, fact('c', 11)).is_empty());
@@ -517,11 +521,7 @@ fn a_subscription_whose_unsubscribe_is_refused_is_let_go_and_subscribed_again_at
 
 #[test]
 fn a_stream_whose_subscription_cannot_be_made_again_ends_for_the_client_to_resume() {
-    let limits = WebLimits {
-        max_pending_events: 34,
-        ..WebLimits::default()
-    };
-    let mut f = Fixture::with(Router::new().mount(Arc::new(Feeds)), limits);
+    let mut f = capped(34);
     assert!(f.request(1, get("/feeds/a@0:10,b?resume")).is_empty());
     f.gateway.take();
     assert!(f.reply(1, fact('c', 11)).is_empty());

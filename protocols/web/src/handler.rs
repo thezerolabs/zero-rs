@@ -105,18 +105,11 @@ pub struct WebLimits {
     /// subscriptions are ended. Zero turns both off. The pings a binding
     /// asks an event stream to send are sent either way.
     pub keep_alive: Nanos,
-    /// The most an event stream holds of the events pushed before its
-    /// response begins, in bytes, which is also charged to the memory
-    /// budget. A subscription whose next push does not fit is ended and
-    /// subscribed again after what was sent once the response has begun,
-    /// so what it has still to catch up on waits in the log, not here.
-    pub max_pending_events: usize,
 }
 
 impl Default for WebLimits {
     /// A 1 MiB body, 1024 open exchanges, 4096 open gateway requests, 1 MiB
-    /// WebSocket messages, a keep-alive every 15 seconds and 256 KiB of
-    /// events held before an event stream's response begins.
+    /// WebSocket messages and a keep-alive every 15 seconds.
     fn default() -> WebLimits {
         WebLimits {
             max_body: 1024 * 1024,
@@ -124,10 +117,14 @@ impl Default for WebLimits {
             max_requests: 4096,
             max_ws_message: ws::DEFAULT_MAX_MESSAGE,
             keep_alive: 15 * SECOND,
-            max_pending_events: 256 * 1024,
         }
     }
 }
+
+/// The most an event stream holds of the events pushed before its response
+/// begins, in bytes, unless [`GatewayHandler::with_max_pending_events`]
+/// says otherwise: a quarter of what a carrier holds unsent.
+const MAX_PENDING_EVENTS: usize = 256 * 1024;
 
 /// The response to a request for a WebSocket resource that did not ask to
 /// open a WebSocket.
@@ -572,6 +569,9 @@ pub struct GatewayHandler {
     /// Where a stream's filter writes the data of an event anew, kept the
     /// same way.
     filtered: Vec<u8>,
+    /// The most an event stream holds of the events pushed before its
+    /// response begins, in bytes.
+    max_pending_events: usize,
 }
 
 /// The origin policy of a handler that was given none.
@@ -599,6 +599,7 @@ impl GatewayHandler {
             scratch: Vec::new(),
             ids: Vec::new(),
             filtered: Vec::new(),
+            max_pending_events: MAX_PENDING_EVENTS,
         }
     }
 
@@ -612,6 +613,17 @@ impl GatewayHandler {
     /// shared by its connections.
     pub fn with_policy(mut self, policy: Arc<OriginPolicy>) -> GatewayHandler {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Holds at most `bytes` of the events an event stream is pushed before
+    /// its response begins, which are also charged to the memory budget;
+    /// 256 KiB unless set. A subscription whose next push does not fit is
+    /// ended and subscribed again after what was sent once the response has
+    /// begun, so what it has still to catch up on waits in the log, not
+    /// here.
+    pub fn with_max_pending_events(mut self, bytes: usize) -> GatewayHandler {
+        self.max_pending_events = bytes;
         self
     }
 
@@ -1869,7 +1881,14 @@ mod tests {
         assert_eq!(limits.max_requests, 4096);
         assert_eq!(limits.max_ws_message, 1 << 20);
         assert_eq!(limits.keep_alive, 15 * SECOND);
-        assert_eq!(limits.max_pending_events, 256 << 10);
+    }
+
+    #[test]
+    fn an_event_stream_holds_256_kib_before_its_response_unless_told_otherwise() {
+        let router = Arc::new(Router::new());
+        let handler = GatewayHandler::new(router, WebLimits::default(), ConnInfo::memory(7));
+        assert_eq!(handler.max_pending_events, 256 << 10);
+        assert_eq!(handler.with_max_pending_events(34).max_pending_events, 34);
     }
 
     #[test]
