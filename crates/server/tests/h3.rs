@@ -1060,6 +1060,41 @@ fn an_http3_body_larger_than_the_connections_share_is_answered_413_with_no_retry
     runtime.shutdown();
 }
 
+#[test]
+fn an_http3_body_of_a_whole_share_is_stored() {
+    const SHARE: usize = 40_000;
+    let (runtime, server, addr) = shared_upload_server(SHARE);
+    let mut h3 = H3::connect(addr);
+
+    // As much as a share, its length not declared: every byte of it is
+    // held, and it is stored.
+    let upload = h3.start("/blobs", &[b'x'; SHARE]);
+    h3.until("the whole share held", |_| server.memory_held() == SHARE);
+    h3.end(upload);
+    let stored = h3.response(upload);
+    assert_eq!(stored.status, 201, "{stored:?}");
+    h3.until("the budget to come back", |_| server.memory_held() == 0);
+
+    // The same, its length declared.
+    let length = SHARE.to_string();
+    let fields: [(&[u8], &[u8]); 5] = [
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", b"/blobs"),
+        (b"content-length", length.as_bytes()),
+    ];
+    let upload = h3.open_with(&fields, &[b'y'; SHARE], true);
+    let stored = h3.response(upload);
+    assert_eq!(stored.status, 201, "{stored:?}");
+    h3.until("the budget to come back", |_| server.memory_held() == 0);
+    assert_eq!(server.memory_refused().share, 0);
+
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// A server with a blob store on HTTP/3 whose connections each get a share
 /// of `share` bytes of a budget of 1 MiB.
 fn shared_upload_server(share: usize) -> (Runtime<Ledger>, Server, SocketAddr) {
