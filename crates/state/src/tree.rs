@@ -596,10 +596,78 @@ fn backward(
 
 type Split = Option<(SmallBytes, Arc<Node>)>;
 
+/// `node`, to be written: copied first if a snapshot shares it.
+fn write(node: &mut Arc<Node>) -> &mut Node {
+    // No node has a weak reference, so `make_mut` copies exactly when
+    // another holds it; a plain load of the count, which the timings of
+    // the tests can bear, where `get_mut` would take the count's line.
+    #[cfg(test)]
+    if Arc::strong_count(node) > 1 {
+        tally::copied(node);
+    }
+    Arc::make_mut(node)
+}
+
+/// The copies writes make, counted on this thread, for the tests that
+/// bound what a write costs.
+#[cfg(test)]
+pub(crate) mod tally {
+    use std::cell::Cell;
+
+    use super::Node;
+
+    /// What writes copied since the tally was last taken.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Tally {
+        /// Leaves copied.
+        pub leaves: u64,
+        /// Inner nodes copied.
+        pub inners: u64,
+        /// Reference counts the copies raised: one for each child of an
+        /// inner node and each long value of a leaf. Each is lowered again
+        /// when the version holding the original goes.
+        pub counts: u64,
+        /// Bytes of keys and values the leaves copied held.
+        pub bytes: u64,
+    }
+
+    thread_local! {
+        static TALLY: Cell<Tally> = const {
+            Cell::new(Tally {
+                leaves: 0,
+                inners: 0,
+                counts: 0,
+                bytes: 0,
+            })
+        };
+    }
+
+    /// The tally since it was last taken, which starts again from zero.
+    pub(crate) fn take() -> Tally {
+        TALLY.replace(Tally::default())
+    }
+
+    pub(super) fn copied(node: &Node) {
+        let mut t = TALLY.get();
+        match node {
+            Node::Leaf(leaf) => {
+                t.leaves += 1;
+                t.counts += leaf.long.len() as u64;
+                t.bytes += leaf.bytes.len() as u64;
+            }
+            Node::Inner { kids, .. } => {
+                t.inners += 1;
+                t.counts += kids.len() as u64;
+            }
+        }
+        TALLY.set(t);
+    }
+}
+
 /// Puts `value` under `key` below `node`. Returns the length of the value it
 /// replaced, and the right half if the node split.
 fn insert(node: &mut Arc<Node>, key: &[u8], value: &[u8]) -> (Option<usize>, Split) {
-    match Arc::make_mut(node) {
+    match write(node) {
         Node::Leaf(leaf) => match leaf.search(key) {
             Ok(i) => (Some(leaf.set(i, value)), None),
             Err(i) => {
@@ -638,7 +706,7 @@ fn insert(node: &mut Arc<Node>, key: &[u8], value: &[u8]) -> (Option<usize>, Spl
 
 /// Removes `key`, which is there, below `node`.
 fn remove(node: &mut Arc<Node>, key: &[u8]) {
-    match Arc::make_mut(node) {
+    match write(node) {
         Node::Leaf(leaf) => {
             if let Ok(i) = leaf.search(key) {
                 leaf.remove(i);
@@ -655,7 +723,7 @@ fn remove(node: &mut Arc<Node>, key: &[u8]) {
 /// Removes the keys from `from` to `to` below `node`. Returns how many, and
 /// their bytes.
 fn remove_range(node: &mut Arc<Node>, from: &[u8], to: &[u8]) -> (usize, usize) {
-    match Arc::make_mut(node) {
+    match write(node) {
         Node::Leaf(leaf) => {
             let lo = leaf.partition_point(|k| k < from);
             let hi = leaf.partition_point(|k| k < to);
@@ -730,7 +798,7 @@ fn repair(keys: &mut Vec<SmallBytes>, kids: &mut Vec<Arc<Node>>) {
 }
 
 fn merge(left: &mut Arc<Node>, right: Arc<Node>, sep: SmallBytes) {
-    match (Arc::make_mut(left), &*right) {
+    match (write(left), &*right) {
         (Node::Leaf(left), Node::Leaf(right)) => left.extend(right),
         (Node::Inner { keys, kids }, Node::Inner { .. }) => {
             let mut right = Arc::unwrap_or_clone(right);
@@ -748,6 +816,9 @@ fn merge(left: &mut Arc<Node>, right: Arc<Node>, sep: SmallBytes) {
         _ => unreachable!("siblings are at one depth"),
     }
 }
+
+#[cfg(test)]
+mod parts;
 
 #[cfg(test)]
 mod tests {

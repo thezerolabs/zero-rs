@@ -719,4 +719,80 @@ mod tests {
         );
         assert!(out.len() >= target / 2);
     }
+
+    /// What a publish is made of, a thousand writes of records already
+    /// there before each, into a table of a million records (with
+    /// `ZR_TABLES_TIMING` in a release build, else of 20,000): the whole
+    /// publish; the same with the version before held elsewhere, so that
+    /// the publish does not drop it, and that drop timed apart; and the
+    /// wake of readers and the slot's lock with no one waiting. Printed.
+    #[test]
+    fn the_parts_of_a_publish() {
+        let long = std::env::var_os("ZR_TABLES_TIMING").is_some() && !cfg!(debug_assertions);
+        let (warm, rounds): (u64, u64) = if long { (1_000_000, 400) } else { (20_000, 20) };
+        let mut store = MemStore::new(&tables());
+        let mut rng = zr_base::Rng::new(12);
+        let keys: Vec<[u8; 16]> = (0..warm)
+            .map(|_| {
+                let mut k = [0u8; 16];
+                rng.fill(&mut k);
+                k
+            })
+            .collect();
+        for (i, k) in keys.iter().enumerate() {
+            store
+                .record(Lsn(i as u64 + 1))
+                .unwrap()
+                .put(A, k, &[7u8; 32]);
+        }
+        store.publish();
+        let mut lsn = warm;
+        let (mut whole, mut held_off, mut dropped) =
+            (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        for round in 0..rounds {
+            for _ in 0..1000 {
+                lsn += 1;
+                let k = &keys[rng.below(warm) as usize];
+                store
+                    .record(Lsn(lsn))
+                    .unwrap()
+                    .put(A, k, &lsn.to_le_bytes());
+            }
+            if round % 2 == 0 {
+                let start = Instant::now();
+                store.publish();
+                whole += start.elapsed();
+            } else {
+                let before = store.newest().clone();
+                let start = Instant::now();
+                store.publish();
+                held_off += start.elapsed();
+                let start = Instant::now();
+                drop(before);
+                dropped += start.elapsed();
+            }
+        }
+        let half = (rounds / 2) as f64;
+        let us = |d: Duration| d.as_secs_f64() * 1e6 / half;
+        let n = 100_000;
+        let start = Instant::now();
+        for _ in 0..n {
+            store.slot.published.notify_all();
+        }
+        let wake = start.elapsed().as_nanos() as f64 / f64::from(n);
+        let start = Instant::now();
+        for _ in 0..n {
+            drop(std::hint::black_box(store.slot.newest.try_lock()));
+        }
+        let lock = start.elapsed().as_nanos() as f64 / f64::from(n);
+        println!(
+            "parts of a publish, a table of {warm} records, 1000 writes before each: the whole \
+             {:.1} us; with the version before held elsewhere {:.1} us, and its drop then {:.1} \
+             us; a wake of readers with no one waiting {wake:.0} ns; the slot's lock taken and \
+             let go {lock:.0} ns",
+            us(whole),
+            us(held_off),
+            us(dropped)
+        );
+    }
 }
