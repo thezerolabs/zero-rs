@@ -2843,6 +2843,10 @@ mod tests {
         let mut e = engine(1 << 20, false).unwrap();
         e.command(1, &Caller::key(b"a"), None, Command::Deposit(5));
         assert_eq!(settle(&mut e), 1);
+        // The batch buffer has room for a record's head, and none for a
+        // byte of the fact beside it: a copy of the fact would grow it.
+        let room = e.building.capacity();
+        assert!(room > 0 && room < 1 << 10, "{room}");
 
         // The fact is four times what one append takes. It is refused, and
         // the record begun for it is taken out of the batch again.
@@ -2853,12 +2857,135 @@ mod tests {
         assert_eq!(refusal.code, RefusalCode::TooLarge, "{refusal:?}");
         assert!(e.building.is_empty());
         assert_eq!(e.building.byte_len(), 0);
+        assert_eq!(
+            e.building.capacity(),
+            room,
+            "no byte of the fact went into the batch buffer"
+        );
         assert!(e.encoded.capacity() <= ENCODED_KEEP);
         assert_eq!(e.assigned(), Lsn(1));
 
         e.command(3, &Caller::key(b"a"), None, Command::Deposit(5));
         assert_eq!(settle(&mut e), 1);
         assert_eq!(e.assigned(), Lsn(2));
+    }
+
+    /// A key that makes its record longer than one append is refused before
+    /// a byte of it is copied: the batch buffer has the same room after.
+    #[test]
+    fn a_key_too_long_for_the_log_is_refused_before_it_is_copied() {
+        let mut e = engine(1 << 20, false).unwrap();
+        e.command(1, &Caller::key(b"a"), None, Command::Deposit(5));
+        assert_eq!(settle(&mut e), 1);
+        let room = e.building.capacity();
+        assert!(room > 0 && room < 1 << 10, "{room}");
+
+        let key = vec![b'k'; 1 << 20];
+        e.command(2, &Caller::key(&key), None, Command::Deposit(5));
+        let (token, outcome) = e.next_outcome().expect("the command is answered at once");
+        assert_eq!(token, 2);
+        let refusal = outcome.refusal().expect("the command is refused");
+        assert_eq!(refusal.code, RefusalCode::TooLarge, "{refusal:?}");
+        assert!(e.building.is_empty());
+        assert_eq!(
+            e.building.capacity(),
+            room,
+            "no byte of the key went into the batch buffer"
+        );
+        assert_eq!(e.assigned(), Lsn(1));
+    }
+
+    /// An application whose reply to the command `n` is `n` bytes long, and
+    /// whose every command leaves one fact of eight bytes.
+    struct Loud;
+
+    impl App for Loud {
+        type Command = usize;
+        type Query = ();
+        type Fact = u64;
+        type Reply = usize;
+        type Answer = ();
+        type Rejection = ();
+        type State = ();
+
+        fn init(&self, _partition: PartitionId) {}
+
+        fn decide(
+            &self,
+            _state: &(),
+            n: &usize,
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<u64>,
+        ) -> Result<usize, ()> {
+            facts.push(1);
+            Ok(*n)
+        }
+
+        fn apply(&self, _state: &mut (), _fact: &u64, _ctx: &mut zr_core::ApplyCtx<'_>) {}
+
+        fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
+
+        fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+            out.extend_from_slice(&fact.to_le_bytes());
+        }
+
+        fn decode_fact(&self, bytes: &[u8]) -> Result<u64, zr_core::CodecError> {
+            bytes
+                .try_into()
+                .map(u64::from_le_bytes)
+                .map_err(|_| zr_core::CodecError::new("not eight bytes"))
+        }
+
+        fn encode_reply(&self, n: &usize, out: &mut Vec<u8>) {
+            out.resize(out.len() + n, b'r');
+        }
+
+        fn decode_reply(&self, bytes: &[u8]) -> Result<usize, zr_core::CodecError> {
+            Ok(bytes.len())
+        }
+    }
+
+    /// A reply that makes its record longer than one append is written into
+    /// the batch being built before the record is refused; the record is
+    /// taken out, and the batch buffer keeps no more room than one append.
+    #[test]
+    fn a_reply_too_long_for_the_log_leaves_the_batch_buffer_no_more_than_one_append() {
+        let cfg = EngineConfig::default();
+        let core = Core::new(Arc::new(Loud), 0, cfg.idem_entries, cfg.idem_bytes);
+        let log = Box::new(MemLog::with_max_batch(1 << 20));
+        let mut e: Engine<Loud, u64, ()> = Engine::from_core_in(core, (), log, cfg, false).unwrap();
+        // A reply goes into the record of a command with an idempotency key.
+        e.command(1, &Caller::key(b"a"), Some(IdemKey(1)), 8);
+        let one: Vec<Vec<u8>> = e.building.iter().map(<[u8]>::to_vec).collect();
+        assert_eq!(
+            one.len(),
+            1,
+            "the first record waits in the batch being built"
+        );
+
+        // The reply is four times what one append takes.
+        e.command(2, &Caller::key(b"a"), Some(IdemKey(2)), 4 << 20);
+        let after: Vec<Vec<u8>> = e.building.iter().map(<[u8]>::to_vec).collect();
+        assert_eq!(after, one, "the batch being built is as it was");
+        let room = e.building.capacity();
+        assert!(
+            room <= 1 << 20,
+            "the batch buffer keeps {room} bytes of room, more than one append"
+        );
+
+        let mut codes = Vec::new();
+        for _ in 0..100 {
+            e.tick();
+            while let Some((token, outcome)) = e.next_outcome() {
+                codes.push((token, outcome.refusal().map(|r| r.code)));
+            }
+            if e.is_idle() {
+                break;
+            }
+        }
+        codes.sort_by_key(|(token, _)| *token);
+        assert_eq!(codes, vec![(1, None), (2, Some(RefusalCode::TooLarge))]);
+        assert_eq!(e.assigned(), Lsn(1));
     }
 
     /// The records in the batch being built, how many there are, and their
