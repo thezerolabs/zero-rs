@@ -709,6 +709,41 @@ fn a_caller_the_application_does_not_describe_gets_no_stream() {
 }
 
 #[test]
+fn a_caller_of_a_server_with_no_accounts_is_judged_before_it_is_sent_pings() {
+    // With no account to subscribe to, no subscription has the caller
+    // judged: the query for the Session does, as for the Session resource.
+    let mut f = Fixture::with(JmapConfig::default());
+    let out = f.send("GET", "/jmap/eventsource/?types=*&closeafter=no&ping=30");
+    match out.as_slice() {
+        [
+            HttpOut::Head {
+                stream: 1,
+                response,
+            },
+        ] => assert_eq!(response.status, 200),
+        _ => panic!("the head of an event stream, not {out:?}"),
+    }
+    assert!(f.gateway.messages.is_empty(), "{:?}", f.gateway.messages);
+    let [judged] = f.gateway.judged.as_slice() else {
+        panic!("the caller is judged once: {:?}", f.gateway.judged);
+    };
+    assert_eq!(judged.kind, Kind::Query);
+    assert_eq!(judged.name_str(), SESSION_QUERY);
+    assert_eq!(&judged.credential[..], b"t0ken");
+
+    let mut f = Fixture::with(JmapConfig::default());
+    let refusal = Refusal::new(RefusalCode::Unauthorized, "who are you");
+    f.gateway.refuse.push_back(refusal);
+    let out = f.send("GET", "/jmap/eventsource/?types=*&closeafter=no&ping=30");
+    match out.as_slice() {
+        [HttpOut::Response { response, .. }] => assert_eq!(response.status, 401),
+        _ => panic!("one response, not {out:?}"),
+    }
+    assert!(f.gateway.messages.is_empty());
+    assert_eq!(f.handler.open_exchanges(), 0);
+}
+
+#[test]
 fn a_caller_whose_accounts_the_application_does_not_give_sees_those_of_the_settings() {
     // As the Session resource is served: an application that refuses the
     // query as unsupported describes no caller's accounts, and an answer
