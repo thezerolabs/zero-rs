@@ -494,10 +494,11 @@ mod tests {
     /// Each of the client's turns visits the streams it has something to
     /// do on, a few here, and not every stream the connection has had.
     /// Visiting them all made the client's work grow with the square of
-    /// the input: in a run of a million, two inputs of 28,596 and 30,410
-    /// bytes of this shape took 10.8 and 11.4 s on the processor clock, the
-    /// second over its limit of 12.1 s, where their first halves took 2.4
-    /// and 2.8 s.
+    /// the input: in a long run, two inputs of 28,596 and 30,410 bytes of
+    /// this shape took 10.8 and 11.4 s at the least of three runs, where
+    /// their first halves took 2.4 and 2.8 s, and the second took 12.2 s
+    /// on the processor clock each time it was run again, over its limit
+    /// of 12.1 s.
     #[test]
     fn the_clients_turns_leave_out_the_streams_it_is_done_with() {
         let data = ended_streams();
