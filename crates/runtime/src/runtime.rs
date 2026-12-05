@@ -892,7 +892,7 @@ fn join_by(handle: JoinHandle<()>, deadline: Instant) -> Option<JoinHandle<()>> 
         if now >= deadline {
             return Some(handle);
         }
-        std::thread::sleep((deadline - now).min(Duration::from_micros(200)))
+        std::thread::sleep((deadline - now).min(Duration::from_micros(200)));
     }
 }
 
@@ -1823,6 +1823,62 @@ mod tests {
                 .iter()
                 .any(|(setting, _)| *setting == "keep_off"),
             "{health:?}"
+        );
+    }
+
+    /// A thread a shutdown leaves running is told in health by its name: a
+    /// partition's thread or a replica's disk thread as its partition's
+    /// stop, after the reason the partition gave; a follower thread as a
+    /// failing follower of each partition it follows; any other thread not
+    /// at all.
+    #[test]
+    fn a_thread_left_running_at_shutdown_is_told_by_its_name() {
+        let runtime = Runtime::builder(Asked)
+            .memory()
+            .partitions(5)
+            .configure(|cfg| cfg.follower_threads = 2)
+            .start()
+            .unwrap();
+        let shared = &runtime.shared;
+        *shared.parts[1].reason.lock().unwrap() = Some("it failed".to_string());
+        for name in [
+            "zr-part-1",
+            "zr-disk-3",
+            "zr-follow-1",
+            "zr-blobs-0",
+            "zr-part-9",
+            "",
+        ] {
+            super::report_left(shared, name);
+        }
+        let health = runtime.health();
+        runtime.shutdown();
+        let left = "left running at shutdown";
+        assert_eq!(
+            health.stopped,
+            vec![
+                (
+                    1,
+                    format!(
+                        "it failed; {left}: its thread had not ended within the grace and 1s more"
+                    )
+                ),
+                (
+                    3,
+                    format!("{left}: its disk thread had not ended within the grace and 1s more")
+                ),
+            ]
+        );
+        let followers: Vec<_> = health
+            .followers
+            .iter()
+            .map(|(partition, follower, error)| {
+                (*partition, follower.as_str(), error.starts_with(left))
+            })
+            .collect();
+        assert_eq!(
+            followers,
+            vec![(1, "follower thread", true), (3, "follower thread", true)]
         );
     }
 }
