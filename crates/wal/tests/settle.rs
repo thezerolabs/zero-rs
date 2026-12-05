@@ -5,7 +5,7 @@
 //! in between or not (D506). So does one after a crash that left the unit
 //! the torn batch was going into as noise (D507). A crash while it writes
 //! the last batch again, which leaves a block of that write as noise, loses
-//! no acknowledged record unseen.
+//! no acknowledged record: the open kept a copy first (D508).
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -373,8 +373,8 @@ fn a_write_at_open_that_fails_part_way_leaves_a_log_the_next_open_reads() {
 /// its sync covers the batch whatever the cache showed (D133). A crash in
 /// the middle of that write can leave a block of it as noise on a disk that
 /// writes in blocks, though every byte written is one that was there. The
-/// batch was acknowledged: the next open holds it, or reports the damage,
-/// and never opens short.
+/// batch was acknowledged: the next open puts back the copy the open kept
+/// of what it was writing, holds the batch, and leaves no copy (D508).
 #[test]
 fn a_block_of_the_last_batch_left_as_noise_while_an_open_writes_it_again_is_never_cut_off() {
     // What is left as noise; how many batches, each of one record of how
@@ -450,10 +450,67 @@ fn a_block_of_the_last_batch_left_as_noise_while_an_open_writes_it_again_is_neve
                 if let Err(e) = holds(&mut wal, &model) {
                     failed.push(format!("{what}: the open took a log of {e}"));
                 }
+                if disk.dir("wal").exists("settle").unwrap() {
+                    failed.push(format!("{what}: the open left its copy"));
+                }
             }
-            Err(LogError::Corrupt { .. }) => {}
             Err(e) => failed.push(format!("{what}: the open failed: {e}")),
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// A copy that an open kept of the end of the log goes back only onto the
+/// segment it was made of. Beside a segment of that name with another
+/// header, or with none of that name, the open refuses and writes nothing,
+/// and the copy stays (D508).
+#[test]
+fn a_copy_of_the_end_of_the_log_left_beside_another_segment_is_refused() {
+    // The open stops at its first write after the copy, which it leaves.
+    let left = || {
+        for write in 0..8 {
+            let (disk, model) = torn_log(17, false);
+            let (wal, _) = open_cut(&disk, Some((write, 0)));
+            assert!(wal.is_err());
+            if disk
+                .read_file("wal", "settle")
+                .is_some_and(|b| !b.is_empty())
+            {
+                return (disk, model);
+            }
+        }
+        panic!("no open left a copy");
+    };
+
+    // Beside the segment it was made of, it goes back, and goes.
+    let (disk, model) = left();
+    let mut wal = Wal::open(disk.dir("wal"), config()).unwrap();
+    holds(&mut wal, &model).unwrap();
+    assert!(!disk.dir("wal").exists("settle").unwrap());
+
+    for change in ["another header", "no segment"] {
+        let (disk, _) = left();
+        let (name, _) = last_segment(&disk);
+        match change {
+            "another header" => assert!(disk.corrupt("wal", &name, 20, 0x01)),
+            _ => disk.dir("wal").remove(&name).unwrap(),
+        }
+        let before: Vec<_> = ["settle", name.as_str()]
+            .iter()
+            .map(|n| disk.read_file("wal", n))
+            .collect();
+        match Wal::open(disk.dir("wal"), config()) {
+            Err(LogError::Corrupt { detail, .. }) => assert!(
+                detail.contains("does not belong to the segment of that name"),
+                "{change}: {detail}"
+            ),
+            Err(e) => panic!("{change}: {e}"),
+            Ok(wal) => panic!("{change}: the log opened, ending at {:?}", wal.last()),
+        }
+        let after: Vec<_> = ["settle", name.as_str()]
+            .iter()
+            .map(|n| disk.read_file("wal", n))
+            .collect();
+        assert_eq!(before, after, "{change}: the refusal changed the files");
+    }
 }

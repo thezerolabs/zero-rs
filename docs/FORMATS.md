@@ -15,6 +15,7 @@ the code named in its row; this page does not repeat it.
 | Log segment | `NNNNNNNNNN.seg` | 3: the log's secret in the header, batches `ZRB3`, sealed | refuses | writes, reads | as above |
 | A replica's log segment | `<seq>.rseg` | 4: `ZRWAL\0\0` and 4, marks `ZRM4` | none | writes, reads; nothing uses it yet | `crates/wal/src/format.rs` (`segments`), `crates/store/src/segments.rs` |
 | Close record | `closed` | 1: `ZRWALC\0` and 1 | writes, reads | writes, reads | `crates/wal/src/format.rs` |
+| Copy of the log's end | `settle` | 1: `ZRWALS\0` and 1 | none | writes, reads | `crates/wal/src/format.rs` |
 | Superblock | `superblock`, `superblock.new` | 1, 2 and 3: `ZRSUP\0\0` and the version | none | writes, reads | `crates/wal/src/superblock.rs` |
 | A replica's batch file | `<first>.batch` | the batch in format 2, after a sector that holds its persist record | none | writes, reads | `crates/store/src/batches.rs`, `crates/wal/src/batch.rs` |
 | Snapshot file | `snap-<P>.snap`, `snap-<P>.tmp` | 1: `ZRSS` | writes, reads | writes, reads | `crates/store/src/snapshot.rs` |
@@ -115,9 +116,21 @@ this version it also marks how far the log reached: everything up to its
 last position was durable when it was written, so a log whose segments end
 below it is refused, where 0.2 opens it short.
 
+The copy `settle` is written by an open that writes the end of the last
+segment again (D133), before it starts, and removed by the same open once
+those writes are durable, emptied and synced first as the close record is.
+It holds the segment's sequence number, the offset of the copy in it and
+its length, a CRC-32C of what follows the 40-byte head, a CRC-32C of the 36
+bytes before it, then the segment's 64-byte header and the bytes: from the
+start of the unit the last batch starts in to the end of that batch. An
+open that finds a whole copy puts it back where it was, and syncs it,
+before it reads the log; one that is not whole is a copy whose write did
+not finish, made before anything was written again, and is removed (D508).
+0.2 ignores the file.
+
 ## What an open refuses, and what to do
 
-Three refusals of this version come from files that a person, an earlier
+Four refusals of this version come from files that a person, an earlier
 build or a later one can leave. Each leaves the directory as it is, and the
 open refuses again until the files change.
 
@@ -140,6 +153,13 @@ open refuses again until the files change.
   a newer record. Restore segments together with the `closed` file of the
   same copy, or remove `closed` if the copy holds none; the log then opens
   as the copy has it.
+- **"the copy `settle` that an open made of the end of segment N does not
+  belong to the segment of that name: segment files were put back beside
+  it".** An open of this version stopped while it wrote the end of the log
+  again, and the segment it copied is missing, shorter than the copy, or
+  has another header. Restore segments together with the `settle` file of
+  the same copy, or remove `settle` if the copy holds none; the log then
+  opens as the copy has it.
 - **"segment N is of format F, and this build reads formats 1, 2 and 3".**
   A later build wrote the segment. Open the log with a build that reads that
   format.

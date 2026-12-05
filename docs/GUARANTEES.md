@@ -192,7 +192,12 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   noise lies only where the batch being written was going: noise where its
   header goes, or where the header of the segment it opened goes, and noise
   in its body or its padding, is cut off with it, as long as no batch
-  after the noise shows that the log went on (D507).
+  after the noise shows that the log went on (D507). The open's own write
+  of the last batch again, the same bytes, can leave a block of it as noise
+  the same way, in a batch that was acknowledged: before that write, the
+  open keeps a copy of every acknowledged byte in the units it writes into,
+  in a file of its own, synced with its directory, and an open that finds
+  the copy puts it back before it reads the log (D508).
 - **Each batch is the one that belongs in its place.** Each batch names the
   chain hash of the batch before it, a hash of that batch's own chain hash,
   view, position, number of records and body checksum, and the first batch
@@ -640,15 +645,13 @@ writes before the later stores are checked.
   place.** It can lose acknowledged commands even on one replica of a
   group.
 - **A unit left as noise by the few writes that still go into a unit
-  holding acknowledged bytes.** An open writes the log's last batch again,
-  the same bytes (D133), and the view store's last journal record again
-  (D500); a replica writes the two copies of its superblock in turn within
-  one 4 KiB unit, and the persist record of a replica's batch file into the
-  sector before the batch, in the batch's unit. A drive without power-loss
-  protection that leaves such a unit as noise can cost what it held (D499).
-  So can a write of an open that fails part way where the sync after it
-  fails too, before a crash: what it landed may then be left as noise in
-  the sector it stopped in (D506).
+  holding acknowledged bytes.** An open writes the view store's last
+  journal record again (D500), with no copy of it such as the log keeps of
+  its last batch (D508); a replica writes the two copies of its superblock
+  in turn within one 4 KiB unit, and the persist record of a replica's
+  batch file into the sector before the batch, in the batch's unit. A
+  drive without power-loss protection that leaves such a unit as noise can
+  cost what it held (D499).
 - **A node whose disk is lost whole must be started without `new_group`.**
   Started with it, the node cannot be told from a new one: it is formatted
   afresh, and the group may lose what it acknowledged (D354).

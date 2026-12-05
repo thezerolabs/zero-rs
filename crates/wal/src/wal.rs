@@ -9,9 +9,9 @@ use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, Records};
 use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
-    CLOSED_LEN, CLOSED_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD, SEG_HEADER, Scan,
-    Seal, SegHeader, SegReader, Torn, batch_after, encode_frame, formats_read, frame_len, noise,
-    parse_segment_name, segment_name, segment_noise, unknown_format,
+    CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD, Rewrite,
+    SEG_HEADER, Scan, Seal, SegHeader, SegReader, Torn, batch_after, encode_frame, formats_read,
+    frame_len, noise, parse_segment_name, segment_name, segment_noise, unknown_format,
 };
 use crate::reader::WalReader;
 
@@ -487,6 +487,102 @@ fn unmark(dir: &dyn Dir) -> io::Result<()> {
     dir.sync()
 }
 
+/// Reads `buf.len()` bytes of `file` from `at`; fewer if the file ends.
+fn read_full(file: &dyn File, at: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        let n = file.read_at(at + got as u64, &mut buf[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    Ok(got)
+}
+
+/// The copy an open left of what it was writing again at the end of the
+/// log, if the file holds a whole one (D508).
+fn read_copy(dir: &dyn Dir) -> io::Result<Option<Rewrite>> {
+    let file = dir.open(COPY_NAME)?;
+    let mut b = vec![0u8; file.len()? as usize];
+    let got = read_full(&*file, 0, &mut b)?;
+    Ok(Rewrite::decode(&b[..got]))
+}
+
+/// Keeps a copy of the bytes from `start` to `stop` of segment `seq`, and
+/// of its header, in a file of its own, durable under its name, before an
+/// open writes them again in place (D508).
+fn keep_copy(dir: &dyn Dir, file: &dyn File, seq: u64, start: u64, stop: u64) -> io::Result<()> {
+    let mut header = vec![0u8; SEG_HEADER];
+    let mut bytes = vec![0u8; (stop - start) as usize];
+    if read_full(file, 0, &mut header)? < header.len()
+        || read_full(file, start, &mut bytes)? < bytes.len()
+    {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let record = Rewrite {
+        seq,
+        offset: start,
+        header,
+        bytes,
+    }
+    .encode();
+    let mut copy = if dir.exists(COPY_NAME)? {
+        dir.open(COPY_NAME)?
+    } else {
+        dir.create(COPY_NAME)?
+    };
+    copy.write_at(0, &record)?;
+    copy.set_len(record.len() as u64)?;
+    copy.sync()?;
+    dir.sync()
+}
+
+/// Puts back the copy an open kept of what it was writing again at the end
+/// of the log, and syncs it (D508). That open stopped before its writes
+/// were durable, and nothing was appended after it, so the segment still
+/// holds what was copied, but for blocks a crash left as noise. A segment
+/// whose header is neither the one copied nor noise is not the one copied:
+/// segment files were put back beside the copy, and the open refuses.
+fn put_back(dir: &dyn Dir, names: &[String], copy: &Rewrite) -> Result<(), LogError> {
+    let name = segment_name(copy.seq);
+    let refuse = || {
+        corrupt(
+            Lsn::ZERO,
+            format!(
+                "the copy `{COPY_NAME}` that an open made of the end of segment {} does not \
+                 belong to the segment of that name: segment files were put back beside it",
+                copy.seq
+            ),
+        )
+    };
+    if !names.contains(&name) {
+        return Err(refuse());
+    }
+    let mut file = dir.open(&name)?;
+    let mut head = vec![0u8; SEG_HEADER];
+    let fits = file.len()? >= copy.offset + copy.bytes.len() as u64
+        && read_full(&*file, 0, &mut head)? == SEG_HEADER;
+    if !fits || (head != copy.header && !segment_noise(&head)) {
+        return Err(refuse());
+    }
+    file.write_at(copy.offset, &copy.bytes)?;
+    file.sync()?;
+    Ok(())
+}
+
+/// Drops the copy [`keep_copy`] kept, once what it holds is durable in
+/// place: emptied and synced first, so that a removal a failed directory
+/// sync loses brings back no copy, as with the close record (DX20308).
+fn drop_copy(dir: &dyn Dir) -> io::Result<()> {
+    let mut file = dir.open(COPY_NAME)?;
+    file.set_len(0)?;
+    file.sync()?;
+    drop(file);
+    dir.remove(COPY_NAME)?;
+    dir.sync()
+}
+
 /// What a close in order recorded, if the file holds a whole record.
 fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
     let file = dir.open(CLOSED_NAME)?;
@@ -543,6 +639,13 @@ fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
 /// followed by a sync, so that what it left is not a write on its way when
 /// a crash comes, which could leave the sector it stopped in as noise
 /// (D506).
+///
+/// What these writes put again where it was holds acknowledged records, and
+/// a crash in the middle of a write can leave the units it covers as noise
+/// on a disk that writes in blocks, whatever the bytes written. So the
+/// caller first keeps a copy of everything from the start of the unit
+/// `from` is in to `tail`, and drops it once these writes are durable
+/// (D508).
 fn settle_tail(
     file: &mut dyn File,
     from: u64,
@@ -884,6 +987,20 @@ impl Wal {
             )));
         }
         let names = dir.list()?;
+        // A copy that an open kept of what it was writing again at the end
+        // of the log: that open stopped before the writes were durable, and
+        // a crash in the middle of one can have left a block of it as noise.
+        // The copy goes back where it was before anything reads the log. A
+        // copy that is not whole was cut short before anything was written
+        // again, and is only removed (D508).
+        let put_back_copy = if names.iter().any(|n| n == COPY_NAME)
+            && let Some(copy) = read_copy(&*dir)?
+        {
+            put_back(&*dir, &names, &copy)?;
+            true
+        } else {
+            false
+        };
         // What a close in order recorded. It is trusted only if the log ends
         // exactly where it says, and it is gone before anything is written.
         let marked = names.iter().any(|n| n == CLOSED_NAME);
@@ -1200,7 +1317,8 @@ impl Wal {
         // the record of a close in order where it is, for the first append
         // to remove: so an open that is followed by no append, or that a
         // later check of the store refuses, changes nothing.
-        let mut wrote = !emptied.is_empty();
+        // Putting back a copy wrote to the log as well.
+        let mut wrote = put_back_copy || !emptied.is_empty();
         for seq in &emptied {
             let name = segment_name(*seq);
             let mut file = dir.open(&name)?;
@@ -1252,6 +1370,13 @@ impl Wal {
                 let align = unit_of(&*file)?;
                 if !end.trusted {
                     wrote = true;
+                    // Every acknowledged byte of the units the writes go
+                    // into. A segment that holds its header and nothing
+                    // more holds no record (D507).
+                    if end.offset > SEG_HEADER as u64 {
+                        let start = end.last_start - end.last_start % align;
+                        keep_copy(&*dir, &*file, info.seq, start, end.offset)?;
+                    }
                     settle_tail(
                         &mut *file,
                         end.last_start,
@@ -1335,6 +1460,10 @@ impl Wal {
                 (active, Lsn::ZERO, 0, false)
             }
         };
+        if dir.exists(COPY_NAME)? {
+            // What it holds is durable in place.
+            drop_copy(&*dir)?;
+        }
         // The record of a close in order describes the log as long as
         // nothing is written to it. An open that writes, here or in
         // preparing the next segment, removes it now; one that writes

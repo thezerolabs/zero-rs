@@ -419,6 +419,66 @@ impl Closed {
     }
 }
 
+/// The name of the file that holds a copy of what an open writes again at
+/// the end of the log, while it writes it (D508).
+pub(crate) const COPY_NAME: &str = "settle";
+const COPY_MAGIC: [u8; 8] = *b"ZRWALS\0\x01";
+const COPY_HEADER: usize = 40;
+
+/// What an open was writing again at the end of the log: `bytes`, at
+/// `offset` in segment `seq`, as they were before it wrote them, and the
+/// segment's header as it was then (D508).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Rewrite {
+    /// The segment.
+    pub seq: u64,
+    /// Where in it the bytes go.
+    pub offset: u64,
+    /// The segment's header, [`SEG_HEADER`] bytes.
+    pub header: Vec<u8>,
+    /// The bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl Rewrite {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        debug_assert_eq!(self.header.len(), SEG_HEADER);
+        let mut out = Vec::with_capacity(COPY_HEADER + SEG_HEADER + self.bytes.len());
+        out.extend_from_slice(&COPY_MAGIC);
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.offset.to_le_bytes());
+        out.extend_from_slice(&(self.bytes.len() as u64).to_le_bytes());
+        let mut body = self.header.clone();
+        body.extend_from_slice(&self.bytes);
+        out.extend_from_slice(&crc32c(&body).to_le_bytes());
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// The copy `b` holds, if it is whole: a write of it that a crash or a
+    /// failure cut short holds none.
+    pub(crate) fn decode(b: &[u8]) -> Option<Rewrite> {
+        if b.len() < COPY_HEADER + SEG_HEADER || b[..8] != COPY_MAGIC {
+            return None;
+        }
+        if crc32c(&b[..COPY_HEADER - 4]) != u32_at(b, COPY_HEADER - 4) {
+            return None;
+        }
+        let body = &b[COPY_HEADER..];
+        if (body.len() - SEG_HEADER) as u64 != u64_at(b, 24) || crc32c(body) != u32_at(b, 32) {
+            return None;
+        }
+        Some(Rewrite {
+            seq: u64_at(b, 8),
+            offset: u64_at(b, 16),
+            header: body[..SEG_HEADER].to_vec(),
+            bytes: body[SEG_HEADER..].to_vec(),
+        })
+    }
+}
+
 /// Appends one batch holding `records`, the first of which is at `first`,
 /// written in `view` after the batch whose chain hash is `parent`, with its
 /// header sealed as `seal` says: one of format 2 or 3. Returns the chain
@@ -3119,5 +3179,37 @@ mod tests {
         ] {
             assert!(!printed.contains(&shown), "{printed}");
         }
+    }
+
+    #[test]
+    fn a_copy_of_the_end_of_the_log_reads_back_only_whole() {
+        let copy = Rewrite {
+            seq: 7,
+            offset: 8192,
+            header: (0..SEG_HEADER as u8).collect(),
+            bytes: vec![0xa5; 5000],
+        };
+        let b = copy.encode();
+        assert_eq!(b.len(), COPY_HEADER + SEG_HEADER + 5000);
+        assert_eq!(Rewrite::decode(&b), Some(copy.clone()));
+        // A write of it cut short, at any length.
+        for len in 0..b.len() {
+            assert!(Rewrite::decode(&b[..len]).is_none(), "{len}");
+        }
+        // One flipped bit anywhere, or a byte more.
+        for at in 0..b.len() {
+            let mut d = b.clone();
+            d[at] ^= 0x10;
+            assert!(Rewrite::decode(&d).is_none(), "{at}");
+        }
+        let mut longer = b.clone();
+        longer.push(0);
+        assert!(Rewrite::decode(&longer).is_none());
+        // Nothing to copy but the header.
+        let empty = Rewrite {
+            bytes: Vec::new(),
+            ..copy
+        };
+        assert_eq!(Rewrite::decode(&empty.encode()), Some(empty));
     }
 }
