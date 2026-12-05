@@ -5441,6 +5441,73 @@ mod tests {
     }
 
     #[test]
+    fn an_answered_batch_after_an_open_end_is_reported_or_the_superblock_withheld_and_a_repair_that_removes_it_says_so()
+     {
+        // Three batches to a segment: the fourth, and the fifth where there
+        // is one, lie in the second file. Every batch was answered, and the
+        // superblock says the group committed 2. The frame of 3 and the
+        // marks after it in the first file rot, and so does the header of
+        // the second, so the log ends open at 3. After that end lie, in one
+        // shape, the frames of 4 and 5 whole, every mark of theirs rotted;
+        // in the other, 4 alone, its frame rotted and the mark that covers
+        // it whole. A start reports what lies there, or does not report the
+        // superblock: the replica then counts on nothing it does not hold
+        // and takes its log from its peers. A repair that closes the end
+        // and removes what lies after it says so, as a cut does, for
+        // whoever follows what the store holds.
+        for (count, rotted) in [(5, &[0, 1, 3, 4, 6][..]), (4, &[0, 1, 2][..])] {
+            let disk = formatted(60 + count);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, count, b"answered");
+            let two = check_batch(&frames[1]).unwrap();
+            let state = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: two.last(),
+                commit_chain_hash: two.hash(),
+                ..SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            assert_eq!(place(&store, 3), (1, 8, 1));
+            assert_eq!(place(&store, 4), (2, 2, 1));
+            let found = agrees(&disk, 12, &store);
+            assert!(found.superblock.is_some(), "{count} batches");
+            drop(store);
+            for unit in [8, 9, 10] {
+                lose(&disk, 1, unit, Loss::Rot);
+            }
+            for &unit in rotted {
+                lose(&disk, 2, unit, Loss::Rot);
+            }
+            let answered: Vec<u64> = (1..=count).collect();
+            let (mut store, found, _) = boot_n(&disk, 12);
+            assert!(
+                found.superblock.is_none() || firsts(&found) == answered,
+                "{count} batches: the superblock reported, and answered batches after 3 not: {:?}",
+                found_as(&found)
+            );
+            if firsts(&found) == answered {
+                continue;
+            }
+            assert_eq!(firsts(&found), [1, 2, 3], "{count} batches");
+            store.track_held();
+            let op = DiskOp::Replace {
+                first: 3,
+                frame: frames[2].clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            let held = store.take_held();
+            let found = agrees(&disk, 12, &store);
+            assert_eq!(report(&found), want(&frames[..3]), "{count} batches");
+            assert!(
+                held.contains(&Held::Above { after: 3 }),
+                "{count} batches: the repair that closed the end at 3 removed answered batches after it and did not say so: {held:?}"
+            );
+        }
+    }
+
+    #[test]
     fn units_after_the_mark_that_closes_a_segment_never_hold_what_the_next_segment_lost() {
         let disk = formatted(58);
         let (mut store, _, _) = boot_n(&disk, 12);
