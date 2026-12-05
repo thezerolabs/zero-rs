@@ -17,10 +17,12 @@ const MS: u64 = 1_000_000;
 /// Far longer than anything here takes when it works.
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// How long a test looks for a try in which the group kept its primary,
-/// each try taking some seconds on a slow machine. Only a group that
-/// never holds a primary that long should end the search.
-const STEADY: Duration = Duration::from_secs(90);
+/// How long a test waits for the group to settle on a primary, or looks
+/// for a try in which the group kept its primary: a slow machine can keep
+/// the group choosing for longer than the patience of one wait, as each
+/// replica it leaves unrun for an election timeout starts choosing again.
+/// Only a group that never settles that long should end such a wait.
+const SETTLE: Duration = Duration::from_secs(90);
 
 /// Timers for a group that notices a lost primary quickly.
 fn quick(c: &mut ReplicaConfig) {
@@ -83,7 +85,7 @@ fn balance(reply: &Reply) -> Option<u64> {
 
 /// The node that answers a query for `key`: the primary of its partition.
 fn primary_of(addrs: &[SocketAddr], key: &str) -> usize {
-    let deadline = Instant::now() + PATIENCE;
+    let deadline = Instant::now() + SETTLE;
     loop {
         assert!(Instant::now() < deadline, "no node answered for {key}");
         for (at, addr) in addrs.iter().enumerate() {
@@ -158,7 +160,7 @@ fn a_backup_names_the_primary_to_a_client_that_reads_it_and_tells_an_older_one_i
 
 /// Sends a message that is safe to send again until no node refuses it for
 /// want of a primary, or because it is the new primary and still taking
-/// over, for `PATIENCE` at the most: a slow machine can have the group
+/// over, for `SETTLE` at the most: a slow machine can have the group
 /// choose a new primary at any time. Returns the reply, and the code of
 /// each such refusal with the node it named as the primary, if it named
 /// one.
@@ -170,7 +172,7 @@ fn until_taken(
     group: &mut GroupClient,
     mut send: impl FnMut(&mut GroupClient) -> std::io::Result<Reply>,
 ) -> (Reply, Vec<(RefusalCode, Option<u16>)>) {
-    let deadline = Instant::now() + PATIENCE;
+    let deadline = Instant::now() + SETTLE;
     let mut refusals = Vec::new();
     loop {
         let (node, hops) = (group.node(), group.hops());
@@ -247,7 +249,7 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
         .runtime
         .handle()
         .partition_of(b"bob");
-    let deadline = Instant::now() + STEADY;
+    let deadline = Instant::now() + SETTLE;
     let mut sum = 0;
     let mut last = String::new();
     let mut tries = 0;
@@ -298,7 +300,7 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
     // taken is carried out once.
     nodes[primary].take().unwrap().stop();
     let key = group.new_key();
-    let deadline = Instant::now() + PATIENCE;
+    let deadline = Instant::now() + SETTLE;
     let reply = loop {
         assert!(
             Instant::now() < deadline,
