@@ -8,7 +8,7 @@ use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -56,8 +56,10 @@ fn free_of(name: &CString) -> io::Result<u64> {
 /// request to end that a service manager or `kill` sends.
 const SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
 
-/// The signal last received, or 0. The handler does no more than store it.
-static RECEIVED: AtomicI32 = AtomicI32::new(0);
+/// The signals received and not yet passed on: a bit for each of
+/// [`SIGNALS`], in their order. The handler does no more than set its
+/// signal's bit.
+static RECEIVED: AtomicU32 = AtomicU32::new(0);
 
 /// Whether a [`Stop`] lives: there is one at a time.
 static TAKEN: AtomicBool = AtomicBool::new(false);
@@ -66,14 +68,29 @@ static TAKEN: AtomicBool = AtomicBool::new(false);
 const LOOK: Duration = Duration::from_millis(20);
 
 extern "C" fn received(signal: libc::c_int) {
-    RECEIVED.store(signal, Ordering::SeqCst);
+    if let Some(at) = SIGNALS.iter().position(|s| *s == signal) {
+        RECEIVED.fetch_or(1 << at, Ordering::SeqCst);
+    }
 }
 
-/// SIGINT and SIGTERM taken from their default, which ends the process at
-/// once, while this lives; dropping it puts back the actions there were.
+/// The signals of [`SIGNALS`] whose bits are set in `bits`, in their order.
+fn signals_in(bits: u32) -> impl Iterator<Item = libc::c_int> {
+    SIGNALS
+        .into_iter()
+        .enumerate()
+        .filter(move |(at, _)| bits & (1 << at) != 0)
+        .map(|(_, signal)| signal)
+}
+
+/// SIGINT and SIGTERM taken from their actions while this lives, those that
+/// were not ignored; dropping it puts back the actions there were, and
+/// raises again a signal received too late for its thread, so that they see
+/// it.
 #[must_use = "the signals are given back when this is dropped"]
 pub struct Stop {
-    old: [libc::sigaction; 2],
+    /// For each of [`SIGNALS`], the action it had, to be put back; none
+    /// where it was ignored, and is left so.
+    old: [Option<libc::sigaction>; 2],
     done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -83,6 +100,10 @@ pub struct Stop {
 /// program can remove what it would leave behind before it ends: `then`
 /// would end the process as a rule. If it returns, the next signal calls it
 /// again. System calls a signal interrupts are restarted.
+///
+/// A signal that is ignored when this is called is left ignored: a shell
+/// has a command it runs in the background ignore SIGINT, and whoever
+/// started the process meant it to go on.
 ///
 /// One [`Stop`] lives at a time: while one does, another is refused.
 pub fn on_stop(then: fn(i32)) -> io::Result<Stop> {
@@ -94,21 +115,32 @@ pub fn on_stop(then: fn(i32)) -> io::Result<Stop> {
     }
     RECEIVED.store(0, Ordering::SeqCst);
     // SAFETY: all zeros is a valid `sigaction`: the default action.
-    let mut old: [libc::sigaction; 2] = unsafe { std::mem::zeroed() };
-    // SAFETY: as above.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = received as extern "C" fn(libc::c_int) as libc::sighandler_t;
     action.sa_flags = libc::SA_RESTART;
     // SAFETY: `sigemptyset` fills the set it is given, which lives across
     // the call.
     unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    let mut old = [None, None];
     for (at, signal) in SIGNALS.iter().enumerate() {
-        // SAFETY: `sigaction` reads the action and fills the old one, both
-        // of which live across the call; the handler only stores to an
-        // atomic, which a handler may do.
-        if unsafe { libc::sigaction(*signal, &action, &mut old[at]) } != 0 {
+        // SAFETY: all zeros is a valid `sigaction`, which the call fills;
+        // with no new action given it changes nothing.
+        let mut was: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: `sigaction` is given no new action, and fills the old one,
+        // which lives across the call.
+        let mut ok = unsafe { libc::sigaction(*signal, std::ptr::null(), &mut was) } == 0;
+        if ok && was.sa_sigaction != libc::SIG_IGN {
+            // SAFETY: `sigaction` reads the action, which lives across the
+            // call, and is given no old one to fill; the handler only
+            // stores to an atomic, which a handler may do.
+            ok = unsafe { libc::sigaction(*signal, &action, std::ptr::null_mut()) } == 0;
+            if ok {
+                old[at] = Some(was);
+            }
+        }
+        if !ok {
             let e = io::Error::last_os_error();
-            give_back(&old[..at]);
+            give_back(&old);
             TAKEN.store(false, Ordering::SeqCst);
             return Err(e);
         }
@@ -118,10 +150,16 @@ pub fn on_stop(then: fn(i32)) -> io::Result<Stop> {
     let thread = std::thread::Builder::new()
         .name("zr-stop".to_string())
         .spawn(move || {
-            while !watch.load(Ordering::SeqCst) {
-                match RECEIVED.swap(0, Ordering::SeqCst) {
-                    0 => std::thread::sleep(LOOK),
-                    signal => then(signal),
+            loop {
+                // What was received is passed on before the thread ends, so
+                // that a signal received before the drop is not lost.
+                let bits = RECEIVED.swap(0, Ordering::SeqCst);
+                signals_in(bits).for_each(then);
+                if bits == 0 {
+                    if watch.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(LOOK);
                 }
             }
         });
@@ -139,12 +177,15 @@ pub fn on_stop(then: fn(i32)) -> io::Result<Stop> {
     }
 }
 
-/// Puts back the actions `old` of the first of [`SIGNALS`].
-fn give_back(old: &[libc::sigaction]) {
+/// Puts back the actions `old` that were taken, one for each of
+/// [`SIGNALS`].
+fn give_back(old: &[Option<libc::sigaction>; 2]) {
     for (signal, old) in SIGNALS.iter().zip(old) {
-        // SAFETY: `sigaction` reads the action, which lives across the call,
-        // and is given no old one to fill.
-        unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+        if let Some(old) = old {
+            // SAFETY: `sigaction` reads the action, which lives across the
+            // call, and is given no old one to fill.
+            unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+        }
     }
 }
 
@@ -169,7 +210,15 @@ impl Drop for Stop {
             }
         }
         give_back(&self.old);
+        // A signal received after the thread looked for the last time was
+        // not passed on: it is raised again, now that the actions there were
+        // are back, so that they see it.
+        let left = RECEIVED.swap(0, Ordering::SeqCst);
         TAKEN.store(false, Ordering::SeqCst);
+        for signal in signals_in(left) {
+            // SAFETY: `raise` takes a signal's number and touches no memory.
+            unsafe { libc::raise(signal) };
+        }
     }
 }
 
@@ -177,6 +226,7 @@ impl Drop for Stop {
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+    use std::sync::atomic::AtomicI32;
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::Instant;
 
