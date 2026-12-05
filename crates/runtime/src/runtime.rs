@@ -832,8 +832,10 @@ impl<A: App> Runtime<A> {
     /// the call: the partitions' threads for the grace and half a second,
     /// the other threads (followers, blob workers, a replica's disk
     /// threads) until the second is up. A replica of a group then stops its
-    /// links to the others, which takes a poll of 50 ms, and at most their
-    /// 2 s write timeout when a peer does not read.
+    /// links to the others, outside that bound: the links of this crate end
+    /// within a poll of 50 ms, unless one is connecting to a peer or writing
+    /// to one that does not read, which their connect and write timeouts
+    /// (1 s and 2 s a call) cut short.
     ///
     /// A thread that has not ended by then (one that waits for a disk that
     /// does not answer, say) is left running, and [`Handle::health`] says
