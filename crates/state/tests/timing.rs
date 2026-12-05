@@ -2,6 +2,11 @@
 //! share of that time spent in XOR and CRC, a filter probe, a hit in each half of the cache,
 //! and a file of 64 MiB checked as the read-back checks it and rebuilt from its parity.
 //!
+//! XOR and CRC are also timed each alone over the same file, and beside them a plain read of
+//! it, the most any pass over the file in memory can go, so that a figure below its mark shows
+//! whether the work or the memory bounds it. The read-back's check (`verify_gb_s`) is XOR and
+//! CRC in one pass, each block checked and summed while it is in cache.
+//!
 //! Without `ZR_STATE_ROUNDS` the test builds a small run once and checks that what it measures
 //! is sound, so the gate runs it quickly. With `ZR_STATE_ROUNDS=<n>` (a timing turn, in release)
 //! it runs `n` rounds at full size, one after another, and prints each figure for each round and
@@ -54,8 +59,23 @@ fn key(n: u64) -> Vec<u8> {
 struct Round {
     /// The file's bytes built a second, MB/s.
     build_mb_s: f64,
-    /// XOR (the parity) and CRC (each block's frame) as a share of the build's time.
+    /// XOR (the parity) and CRC (each block's frame) as a share of the build's time, each
+    /// timed alone over the whole file in memory.
     xor_crc_share: f64,
+    /// The same share as the build has it: the CRC of each block at its seal, while the block
+    /// is in cache, at `crc_hot_gb_s`, and the parity's one pass over the file in memory.
+    xor_crc_share_built: f64,
+    /// A plain read of the whole file in memory, every word added into a sum, GB/s: the most
+    /// any pass over the file can go.
+    read_gb_s: f64,
+    /// The parity of the whole file computed alone (XOR), content bytes a second, GB/s.
+    xor_gb_s: f64,
+    /// The CRC-32C of each framed block computed alone, from the file in memory, GB/s.
+    crc_gb_s: f64,
+    /// The CRC-32C of one block over and over, the block in cache, GB/s.
+    crc_hot_gb_s: f64,
+    /// The read-back's check of the whole file, XOR and CRC in one pass and the trailer, GB/s.
+    verify_gb_s: f64,
     /// A filter probe of an absent key, its hash included, ns.
     probe_ns: f64,
     /// The same with the hash taken before, ns.
@@ -97,6 +117,12 @@ fn round(entries: &[(Vec<u8>, Vec<u8>)], n: u32) -> Round {
     let mut image = built.image;
     let layout = built.layout;
     let file_bytes = image.len() as f64;
+    let content_bytes = f64::from(layout.content()) * BS as f64;
+
+    // A plain read of the file: the bound of every pass over it.
+    let t = Instant::now();
+    black_box(read_all(black_box(&image)));
+    let read = t.elapsed().as_secs_f64();
 
     // XOR and CRC: the parity computed again, and a CRC over each framed block.
     let t = Instant::now();
@@ -104,13 +130,27 @@ fn round(entries: &[(Vec<u8>, Vec<u8>)], n: u32) -> Round {
     let xor = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let mut sum = 0u32;
+    let mut framed = 0usize;
     for (slot, blk) in image.chunks(BS).enumerate() {
         if !layout.is_parity(slot as u32) {
             sum ^= crc32c(&blk[..BS - block::TRAILER]);
+            framed += BS - block::TRAILER;
         }
     }
     black_box(sum);
     let crc = t.elapsed().as_secs_f64();
+
+    // The CRC at the seal: one block, in cache, as many times as the file has blocks.
+    let one = image[..BS - block::TRAILER].to_vec();
+    let times = image.len() / BS;
+    let t = Instant::now();
+    let mut sum = 0u32;
+    for _ in 0..times {
+        sum ^= crc32c(black_box(&one));
+    }
+    black_box(sum);
+    let crc_hot = t.elapsed().as_secs_f64();
+    let crc_hot_rate = (times * one.len()) as f64 / crc_hot;
 
     // A filter probe: absent keys (another table's) against a full part.
     let part_block = built
@@ -194,9 +234,16 @@ fn round(entries: &[(Vec<u8>, Vec<u8>)], n: u32) -> Round {
     let rebuild = t.elapsed().as_secs_f64();
     assert!(image == whole, "rebuilt byte for byte");
 
+    let crc_framed_hot = framed as f64 / crc_hot_rate;
     Round {
         build_mb_s: file_bytes / build / 1e6,
         xor_crc_share: (xor + crc) / build,
+        xor_crc_share_built: (xor + crc_framed_hot) / build,
+        read_gb_s: file_bytes / read / 1e9,
+        xor_gb_s: content_bytes / xor / 1e9,
+        crc_gb_s: framed as f64 / crc / 1e9,
+        crc_hot_gb_s: crc_hot_rate / 1e9,
+        verify_gb_s: file_bytes / verify / 1e9,
         probe_ns: probe * 1e9 / probes as f64,
         probe_bits_ns: probe_bits * 1e9 / probes as f64,
         part_hit_ns: part_hit * 1e9 / asks as f64,
@@ -205,6 +252,18 @@ fn round(entries: &[(Vec<u8>, Vec<u8>)], n: u32) -> Round {
         rebuild_ms: rebuild * 1e3,
         file_mib: file_bytes / f64::from(1 << 20),
     }
+}
+
+/// A plain read of `bytes`: each 8-byte word added into one of eight sums, so that no add
+/// waits on the one before it, and the sums folded into one.
+fn read_all(bytes: &[u8]) -> u64 {
+    let mut sums = [0u64; 8];
+    for chunk in bytes.as_chunks::<64>().0 {
+        for (sum, word) in sums.iter_mut().zip(chunk.as_chunks::<8>().0) {
+            *sum = sum.wrapping_add(u64::from_ne_bytes(*word));
+        }
+    }
+    sums.iter().fold(0, |all, sum| all ^ sum)
 }
 
 /// A figure's name and how a round gives it.
@@ -231,11 +290,19 @@ fn a_runs_build_and_reads_in_memory_timed() {
     for (r, f) in all.iter().enumerate() {
         println!(
             "zr-state-timing round {r} file_mib {:.1} build_mb_s {:.1} xor_crc_share {:.4} \
+             xor_crc_share_built {:.4} read_gb_s {:.2} xor_gb_s {:.2} crc_gb_s {:.2} \
+             crc_hot_gb_s {:.2} verify_gb_s {:.2} \
              probe_ns {:.1} probe_bits_ns {:.1} part_hit_ns {:.1} data_hit_ns {:.1} \
              verify_ms {:.2} rebuild_ms {:.2}",
             f.file_mib,
             f.build_mb_s,
             f.xor_crc_share,
+            f.xor_crc_share_built,
+            f.read_gb_s,
+            f.xor_gb_s,
+            f.crc_gb_s,
+            f.crc_hot_gb_s,
+            f.verify_gb_s,
             f.probe_ns,
             f.probe_bits_ns,
             f.part_hit_ns,
@@ -244,9 +311,15 @@ fn a_runs_build_and_reads_in_memory_timed() {
             f.rebuild_ms
         );
     }
-    let fields: [Field; 8] = [
+    let fields: [Field; 14] = [
         ("build_mb_s", |f| f.build_mb_s),
         ("xor_crc_share", |f| f.xor_crc_share),
+        ("xor_crc_share_built", |f| f.xor_crc_share_built),
+        ("read_gb_s", |f| f.read_gb_s),
+        ("xor_gb_s", |f| f.xor_gb_s),
+        ("crc_gb_s", |f| f.crc_gb_s),
+        ("crc_hot_gb_s", |f| f.crc_hot_gb_s),
+        ("verify_gb_s", |f| f.verify_gb_s),
         ("probe_ns", |f| f.probe_ns),
         ("probe_bits_ns", |f| f.probe_bits_ns),
         ("part_hit_ns", |f| f.part_hit_ns),

@@ -212,6 +212,13 @@ impl Layout {
         (group..self.content).step_by(self.groups as usize)
     }
 
+    /// The content blocks of group `group`, from the last: Q is summed from its highest index
+    /// down, by Horner's rule.
+    fn content_of_from_last(&self, group: u32) -> impl Iterator<Item = u32> + '_ {
+        let count = (self.content - group).div_ceil(self.groups);
+        (0..count).rev().map(move |i| group + i * self.groups)
+    }
+
     /// The parity blocks of group `group`: P, and Q for 14+2.
     pub fn parity_of(&self, group: u32) -> (u32, Option<u32>) {
         let p = self.content + group_slot(self.content, group, self.groups);
@@ -262,6 +269,18 @@ impl Trailer {
     /// content's last block is the footer's last and counts the footer's blocks, the index is
     /// the blocks of the index just before the footer, and the parity blocks are as computed.
     pub fn of_image(image: &[u8], layout: &Layout, run: FileId) -> Result<Trailer, FormatError> {
+        Trailer::of_frames(image, layout, run, None)
+    }
+
+    /// As [`Trailer::of_image`], with the parity blocks' CRC-32C as given, in place order,
+    /// where they were taken as the parity was computed; each is taken from `image` when none
+    /// is given.
+    fn of_frames(
+        image: &[u8],
+        layout: &Layout,
+        run: FileId,
+        parity_crcs: Option<Vec<u32>>,
+    ) -> Result<Trailer, FormatError> {
         let bs = layout.block_size;
         let damaged = |why| FormatError::Damaged {
             what: "a run file",
@@ -295,9 +314,11 @@ impl Trailer {
         {
             index_first -= 1;
         }
-        let parity_crcs = (content..layout.trailer_first())
-            .map(|s| parity_crc(block_at(image, bs, s)))
-            .collect();
+        let parity_crcs = parity_crcs.unwrap_or_else(|| {
+            (content..layout.trailer_first())
+                .map(|s| parity_crc(block_at(image, bs, s)))
+                .collect()
+        });
         Ok(Trailer {
             footer_first,
             footer_count,
@@ -421,7 +442,16 @@ impl Trailer {
     /// footer block and parity block it lists has the checksum it names, the footer's last
     /// block counts the footer's blocks it names, and the blocks it names as the index are the
     /// index's, the block before them not.
-    fn agrees(&self, image: &[u8], layout: &Layout, run: FileId, damaged: &[u32]) -> bool {
+    /// `parity_crcs` are the CRC-32C of the file's parity blocks, in place order, taken as they
+    /// were compared, so that none is taken twice.
+    fn agrees(
+        &self,
+        image: &[u8],
+        layout: &Layout,
+        run: FileId,
+        damaged: &[u32],
+        parity_crcs: &[u32],
+    ) -> bool {
         let bs = layout.block_size;
         let sound = |s: u32| damaged.binary_search(&s).is_err();
         let header = |s: u32| block::check(block_at(image, bs, s), run, s).ok();
@@ -436,8 +466,8 @@ impl Trailer {
                     })
             });
         let parity_ok = (layout.content..layout.trailer_first())
-            .zip(&self.parity_crcs)
-            .all(|(s, &crc)| !sound(s) || parity_crc(block_at(image, bs, s)) == crc);
+            .zip(self.parity_crcs.iter().zip(parity_crcs))
+            .all(|(s, (listed, taken))| !sound(s) || listed == taken);
         let is_index = |s: u32| header(s).is_some_and(|h| h.kind == BlockKind::Index);
         let before = self.index_first.checked_sub(1);
         let index_ok = (self.index_first..self.footer_first).all(|s| !sound(s) || is_index(s))
@@ -464,10 +494,25 @@ fn block_at(image: &[u8], bs: usize, slot: u32) -> &[u8] {
     &image[at..at + bs]
 }
 
-/// XORs `src` into `dst`.
+/// XORs `src` into `dst`, of the same length: 64 bytes at a time, as four 128-bit words, which
+/// the compiler makes vector instructions of, and what is left of less than 64 bytes by words
+/// of 8 and then bytes.
+///
+/// # Panics
+///
+/// If the two are not of the same length.
 pub fn xor_into(dst: &mut [u8], src: &[u8]) {
-    let (d, d_rest) = dst.as_chunks_mut::<8>();
-    let (s, s_rest) = src.as_chunks::<8>();
+    assert_eq!(dst.len(), src.len(), "XOR of two lengths");
+    let (d, d_rest) = dst.as_chunks_mut::<64>();
+    let (s, s_rest) = src.as_chunks::<64>();
+    for (d, s) in d.iter_mut().zip(s) {
+        let (d, s) = (d.as_chunks_mut::<16>().0, s.as_chunks::<16>().0);
+        for (d, s) in d.iter_mut().zip(s) {
+            *d = (u128::from_ne_bytes(*d) ^ u128::from_ne_bytes(*s)).to_ne_bytes();
+        }
+    }
+    let (d, d_rest) = d_rest.as_chunks_mut::<8>();
+    let (s, s_rest) = s_rest.as_chunks::<8>();
     for (d, s) in d.iter_mut().zip(s) {
         *d = (u64::from_ne_bytes(*d) ^ u64::from_ne_bytes(*s)).to_ne_bytes();
     }
@@ -540,34 +585,82 @@ fn scale(buf: &mut [u8], c: u8) {
 /// P, and Q when the file has it, of group `group`, from the content blocks of `image`.
 fn group_parity(image: &[u8], layout: &Layout, group: u32) -> (Vec<u8>, Option<Vec<u8>>) {
     let bs = layout.block_size;
-    let members: Vec<u32> = layout.content_of(group).collect();
     let mut p = vec![0u8; bs];
-    for &s in &members {
-        xor_into(&mut p, block_at(image, bs, s));
-    }
-    let q = (layout.parity == Parity::FourteenPlusTwo).then(|| {
-        let mut q = vec![0u8; bs];
-        for &s in members.iter().rev() {
-            times_two(&mut q);
-            xor_into(&mut q, block_at(image, bs, s));
-        }
-        q
-    });
+    let mut q = (layout.parity == Parity::FourteenPlusTwo).then(|| vec![0u8; bs]);
+    sum_group(image, layout, group, &mut p, q.as_deref_mut(), |_, _| {});
     (p, q)
+}
+
+/// Sums group `group` of `image` into `p`, and into `q` when the file has Q, in one pass over
+/// its content blocks: each is handed to `visit` with its place and then summed, into P and
+/// into Q, while it is in cache.
+fn sum_group(
+    image: &[u8],
+    layout: &Layout,
+    group: u32,
+    p: &mut [u8],
+    mut q: Option<&mut [u8]>,
+    mut visit: impl FnMut(u32, &[u8]),
+) {
+    let bs = layout.block_size;
+    p.fill(0);
+    if let Some(q) = q.as_deref_mut() {
+        q.fill(0);
+    }
+    for s in layout.content_of_from_last(group) {
+        let b = block_at(image, bs, s);
+        visit(s, b);
+        xor_into(p, b);
+        if let Some(q) = q.as_deref_mut() {
+            times_two(q);
+            xor_into(q, b);
+        }
+    }
 }
 
 /// Writes the parity blocks of `image`, a whole file whose content blocks are written; its
 /// trailer, which lists them, is written after ([`write_trailer`]).
 pub fn compute(image: &mut [u8], layout: &Layout) {
+    fill_parity(image, layout, None);
+}
+
+/// Writes the parity blocks of `image`, as [`compute`] does, and when `crcs` is given sets each
+/// of its places, in place order, to the CRC-32C of the parity block made there, taken while
+/// the block is in cache, for the trailer.
+fn fill_parity(image: &mut [u8], layout: &Layout, mut crcs: Option<&mut [u32]>) {
     let bs = layout.block_size;
+    let mut p = vec![0u8; bs];
+    let mut q = (layout.parity == Parity::FourteenPlusTwo).then(|| vec![0u8; bs]);
     for g in 0..layout.groups {
-        let (p, q) = group_parity(image, layout, g);
+        sum_group(image, layout, g, &mut p, q.as_deref_mut(), |_, _| {});
         let (ps, qs) = layout.parity_of(g);
-        image[ps as usize * bs..(ps as usize + 1) * bs].copy_from_slice(&p);
-        if let (Some(qs), Some(q)) = (qs, q) {
-            image[qs as usize * bs..(qs as usize + 1) * bs].copy_from_slice(&q);
+        for (s, sum) in std::iter::once((ps, &p)).chain(qs.zip(q.as_ref())) {
+            if let Some(crcs) = crcs.as_deref_mut() {
+                crcs[(s - layout.content) as usize] = parity_crc(sum);
+            }
+            image[s as usize * bs..(s as usize + 1) * bs].copy_from_slice(sum);
         }
     }
+}
+
+/// Writes the parity blocks of `image`, a whole file whose content blocks are written, and its
+/// trailer: [`compute`] and then [`write_trailer`], with each parity block's CRC-32C taken as
+/// the block is made rather than read again.
+pub(crate) fn finish_file(
+    image: &mut [u8],
+    layout: &Layout,
+    run: FileId,
+) -> Result<(), FormatError> {
+    let mut crcs = vec![0u32; layout.parity_blocks() as usize];
+    fill_parity(image, layout, Some(&mut crcs));
+    let trailer = Trailer::of_frames(image, layout, run, Some(crcs))?;
+    let bs = layout.block_size;
+    let at = layout.trailer_first() as usize * bs;
+    trailer.write(
+        &mut image[at..at + layout.trailer as usize * bs],
+        layout,
+        run,
+    )
 }
 
 /// The groups whose parity blocks are not what the content gives: what the scrub finds of
@@ -593,11 +686,11 @@ pub fn mismatched(image: &[u8], layout: &Layout) -> Vec<u32> {
 /// then the trailer's blocks, all of them, when the trailer fails its own check or names a
 /// checksum or a place that a sound block does not have. Found from the file alone, its footer
 /// unread.
+///
+/// One pass over the file: each content block is checked and folded into its group's parity
+/// while it is in cache, and each parity block is compared and its CRC-32C taken while it is.
 pub fn find_damage(image: &[u8], layout: &Layout, run: FileId) -> Vec<u32> {
     let bs = layout.block_size;
-    let content: Vec<u32> = (0..layout.content)
-        .filter(|&s| block::check(block_at(image, bs, s), run, s).is_err())
-        .collect();
     let first = layout.trailer_first() as usize * bs;
     let trailer = Trailer::read(
         &image[first..first + layout.trailer as usize * bs],
@@ -605,37 +698,38 @@ pub fn find_damage(image: &[u8], layout: &Layout, run: FileId) -> Vec<u32> {
         run,
     )
     .ok();
-    let mut out = content.clone();
+    let mut out = Vec::new();
+    let mut parity_crcs = vec![0u32; layout.parity_blocks() as usize];
+    let mut p = vec![0u8; bs];
+    let mut q = (layout.parity == Parity::FourteenPlusTwo).then(|| vec![0u8; bs]);
     for g in 0..layout.groups {
-        if layout
-            .content_of(g)
-            .any(|s| content.binary_search(&s).is_ok())
-        {
-            // The group cannot check its parity; the trailer's list can.
-            if let Some(t) = &trailer {
-                let (ps, qs) = layout.parity_of(g);
-                for s in std::iter::once(ps).chain(qs) {
-                    let listed = t.parity_crcs[(s - layout.content) as usize];
-                    if parity_crc(block_at(image, bs, s)) != listed {
-                        out.push(s);
-                    }
-                }
+        let mut whole = true;
+        sum_group(image, layout, g, &mut p, q.as_deref_mut(), |s, b| {
+            if block::check(b, run, s).is_err() {
+                out.push(s);
+                whole = false;
             }
-            continue;
-        }
-        let (p, q) = group_parity(image, layout, g);
+        });
         let (ps, qs) = layout.parity_of(g);
-        if block_at(image, bs, ps) != p.as_slice() {
-            out.push(ps);
-        }
-        if let (Some(qs), Some(q)) = (qs, q)
-            && block_at(image, bs, qs) != q.as_slice()
-        {
-            out.push(qs);
+        let sums = std::iter::once((ps, &p)).chain(qs.zip(q.as_ref()));
+        for (s, sum) in sums {
+            let b = block_at(image, bs, s);
+            let crc = parity_crc(b);
+            parity_crcs[(s - layout.content) as usize] = crc;
+            // A group whose content is not whole cannot check its parity; the trailer's list
+            // can.
+            let damaged = match (&trailer, whole) {
+                (_, true) => b != sum.as_slice(),
+                (Some(t), false) => crc != t.parity_crcs[(s - layout.content) as usize],
+                (None, false) => false,
+            };
+            if damaged {
+                out.push(s);
+            }
         }
     }
     out.sort_unstable();
-    if !trailer.is_some_and(|t| t.agrees(image, layout, run, &out)) {
+    if !trailer.is_some_and(|t| t.agrees(image, layout, run, &out, &parity_crcs)) {
         out.extend(layout.trailer_first()..layout.blocks());
     }
     out

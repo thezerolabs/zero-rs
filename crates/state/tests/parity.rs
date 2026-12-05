@@ -770,3 +770,100 @@ fn a_parity_block_beside_a_damaged_content_block_is_found_by_the_trailer() {
         }
     }
 }
+
+/// The XOR of 64 bytes at a time gives each byte's XOR at every length, from any place in
+/// either buffer, and touches no byte past the ones it is given.
+#[test]
+fn xor_into_is_each_bytes_xor_at_every_length_and_place() {
+    let mut rng = Rng(41);
+    let mut a = vec![0u8; 16_384 + 128];
+    let mut b = vec![0u8; 16_384 + 128];
+    rng.fill(&mut a);
+    rng.fill(&mut b);
+    for len in (0..=200).chain([4095, 4096, 16_380, 16_384]) {
+        for (at, from) in [(0, 0), (1, 0), (0, 7), (7, 63), (8, 8), (63, 1)] {
+            let mut d = a.clone();
+            parity::xor_into(&mut d[at..at + len], &b[from..from + len]);
+            for (i, (&got, &was)) in d.iter().zip(&a).enumerate() {
+                let want = if (at..at + len).contains(&i) {
+                    was ^ b[from + i - at]
+                } else {
+                    was
+                };
+                assert_eq!(got, want, "byte {i} of {len} at {at} from {from}");
+            }
+        }
+    }
+}
+
+/// The group a parity block belongs to.
+fn group_of_parity(layout: &Layout, slot: u32) -> u32 {
+    (0..layout.groups())
+        .find(|&g| {
+            let (p, q) = layout.parity_of(g);
+            p == slot || q == Some(slot)
+        })
+        .unwrap()
+}
+
+/// What the read-back's check names of a file whose blocks `hit` are damaged: each content
+/// block among them; each parity block among them whose group's content is whole, or that a
+/// sound trailer lists; and, when a trailer block is among them, every block of the trailer.
+fn nameable(layout: &Layout, hit: &[u32]) -> Vec<u32> {
+    let trailer_hit = hit.iter().any(|&s| layout.is_trailer(s));
+    let whole = |g: u32| {
+        !hit.iter()
+            .any(|&s| s < layout.content() && layout.group_of(s) == g)
+    };
+    let mut want: Vec<u32> = hit
+        .iter()
+        .copied()
+        .filter(|&s| {
+            s < layout.content()
+                || (layout.is_parity(s) && (!trailer_hit || whole(group_of_parity(layout, s))))
+        })
+        .collect();
+    if trailer_hit {
+        want.extend(layout.trailer_first()..layout.blocks());
+    }
+    want
+}
+
+/// The read-back's check visits each block once, the content checked and summed into its
+/// group's parity while in cache, and names exactly the damage its file can name: for any set
+/// of damaged blocks, of the content, the parity and the trailer, under both parities, with
+/// a last row of groups short, and with a footer and an index of many blocks.
+#[test]
+fn the_check_in_one_pass_names_each_damaged_block_its_file_can_name() {
+    let mut rng = Rng(43);
+    let mut files: Vec<(Vec<u8>, Layout)> = Vec::new();
+    for content in [1u32, 13, 14, 15, 29, 200] {
+        for parity in [Parity::OneInSixteen, Parity::FourteenPlusTwo] {
+            files.push(image(&mut rng, content, parity));
+        }
+    }
+    for parity in [Parity::OneInSixteen, Parity::FourteenPlusTwo] {
+        let (whole, _, _) = with_footer(&mut rng, parity);
+        let layout = Layout::for_file(whole.len() as u64, BS, parity).unwrap();
+        files.push((whole, layout));
+    }
+    for (whole, layout) in &files {
+        assert!(parity::find_damage(whole, layout, run()).is_empty());
+        parity::check_written(whole, layout, run()).unwrap();
+        let rounds = if whole.len() > 1 << 20 { 12 } else { 60 };
+        for _ in 0..rounds {
+            let mut image = whole.clone();
+            let mut hit: Vec<u32> = (0..1 + rng.below(4))
+                .map(|_| rng.below(u64::from(layout.blocks())) as u32)
+                .collect();
+            hit.sort_unstable();
+            hit.dedup();
+            for &s in &hit {
+                damage(&mut rng, &mut image, s);
+            }
+            let found = parity::find_damage(&image, layout, run());
+            assert_eq!(found, nameable(layout, &hit), "{hit:?} of {layout:?}");
+            assert!(parity::check_written(&image, layout, run()).is_err());
+        }
+    }
+}

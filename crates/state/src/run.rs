@@ -523,8 +523,7 @@ impl<'s> RunBuilder<'s> {
 
         let layout = Layout::for_content(self.slots(), bs, self.settings.parity)?;
         self.image.resize(layout.file_len() as usize, 0);
-        parity::compute(&mut self.image, &layout);
-        parity::write_trailer(&mut self.image, &layout, id)?;
+        parity::finish_file(&mut self.image, &layout, id)?;
         // What the writer built, the reader reads: a footer that breaks a rule is refused
         // before any byte is written.
         Footer::decode(&bytes)?;

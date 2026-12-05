@@ -605,6 +605,26 @@ fn unused_bytes_are_zero(image: &[u8], bs: usize, layout: &Layout, id: FileId, t
     assert_eq!(checked, (1u8..=6).collect::<BTreeSet<u8>>());
 }
 
+/// A built run's parity and trailer, made as the builder makes them, each parity block's
+/// CRC-32C taken as the block is made, are the bytes that its content gives when they are
+/// computed again from the file alone.
+#[test]
+fn a_runs_parity_and_trailer_are_what_its_content_gives() {
+    for (seed, parity) in [(53, Parity::OneInSixteen), (54, Parity::FourteenPlusTwo)] {
+        let s = settings(parity);
+        let mut rng = Rng(seed);
+        let m = map(&mut rng, 10_000);
+        let r = ranges(&mut rng, &m);
+        let built = build(seed as u32, true, &s, &m, &r);
+        let layout = built.layout;
+        let mut again = built.image.clone();
+        again[layout.content() as usize * BS..].fill(0);
+        parity::compute(&mut again, &layout);
+        parity::write_trailer(&mut again, &layout, built.footer.id).unwrap();
+        assert!(again == built.image, "the same parity and trailer");
+    }
+}
+
 /// Two replicas that build a run from the same entries write the same bytes, the trailer's
 /// room past its lists zero, so their files compare byte for byte.
 #[test]
