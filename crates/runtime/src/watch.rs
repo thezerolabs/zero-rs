@@ -1,0 +1,265 @@
+//! A watch on the disk from outside the partitions' threads.
+//!
+//! A write-and-sync that the device never answers holds up its partition:
+//! the thread that waits for it cannot say so, and nothing it waits for is
+//! acknowledged. The thread that waits for the disk (a partition's own, or
+//! a replica's disk thread) stamps the time a write-and-sync began and
+//! clears the stamp when it ends; a thread of the runtime's own reads the
+//! stamps a few times a second and marks a partition stalled once its write
+//! has been outstanding for [`stall_after`](crate::RuntimeConfig::stall_after),
+//! counting each such write once. Health lists the partitions marked, with
+//! how long each has waited.
+//!
+//! Nothing is retried and nothing is answered early: the watch only tells.
+//! The cost on the command path is the stamp: two stores to a line of its
+//! own for each write, and in a turn that begins or ends none, one compare.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use zr_base::CachePadded;
+use zr_core::App;
+
+use crate::shared::Shared;
+
+/// The most time between two looks at the stamps.
+const MAX_TICK: Duration = Duration::from_millis(250);
+
+/// How often the watch looks at the stamps: a quarter of `stall_after`, so
+/// that a stall shows within a quarter more than it, and at least four
+/// times a second.
+pub(crate) fn tick(stall_after: Duration) -> Duration {
+    (stall_after / 4).min(MAX_TICK)
+}
+
+/// The instant stamps are counted from: the first time anything here asks
+/// for it in this process. Not the runtime's clock, which a test may stop
+/// or move: a stall is time that passed.
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// The stamp of `at`: nanoseconds since the epoch, plus one, so that no
+/// stamp is 0, which stands for none.
+fn stamp(at: Instant) -> u64 {
+    let nanos = at.saturating_duration_since(epoch()).as_nanos();
+    u64::try_from(nanos).unwrap_or(u64::MAX - 1) + 1
+}
+
+/// The time from stamp `since` to `now`.
+fn since(stamp: u64, now: Instant) -> Duration {
+    now.saturating_duration_since(epoch() + Duration::from_nanos(stamp - 1))
+}
+
+/// What the watch looks at for one partition, and what it found. The field
+/// [`PartShared::stall`](crate::shared::PartShared) holds it.
+///
+/// Each half has a line of its own (`CachePadded`, 128 bytes on the
+/// machines this runs on): the first is written only by the thread that
+/// waits for the disk, twice for each write-and-sync, and read by the watch
+/// once a tick; the second is written only by the watch, when what it finds
+/// changes. No edge and no sender writes either.
+pub(crate) struct Stall {
+    /// The stamp of the time the write-and-sync outstanding began; 0 while
+    /// none is.
+    since: CachePadded<AtomicU64>,
+    found: CachePadded<Found>,
+}
+
+#[derive(Default)]
+struct Found {
+    /// The stamp of the write the watch marked stalled; 0 while it marks
+    /// none.
+    stalled: AtomicU64,
+    /// The writes the watch has marked stalled since the start.
+    stalls: AtomicU64,
+    /// Tests only: the stores made to `since`.
+    #[cfg(test)]
+    stores: AtomicU64,
+}
+
+impl Stall {
+    pub(crate) fn new() -> Stall {
+        // Before any write can be stamped.
+        let _ = epoch();
+        Stall {
+            since: CachePadded::default(),
+            found: CachePadded::default(),
+        }
+    }
+
+    /// A write-and-sync began at `at`.
+    pub(crate) fn begin(&self, at: Instant) {
+        self.since.store(stamp(at), Ordering::Relaxed);
+        #[cfg(test)]
+        self.found.stores.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The write-and-sync outstanding ended, whatever its outcome.
+    pub(crate) fn end(&self) {
+        self.since.store(0, Ordering::Relaxed);
+        #[cfg(test)]
+        self.found.stores.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How long the write-and-sync outstanding has been waited for at
+    /// `now`, if one is, stalled or not yet.
+    pub(crate) fn waiting(&self, now: Instant) -> Option<Duration> {
+        match self.since.load(Ordering::Relaxed) {
+            0 => None,
+            stamp => Some(since(stamp, now)),
+        }
+    }
+
+    /// If the watch has marked the partition stalled, how long its write
+    /// has been waited for at `now`.
+    pub(crate) fn stalled(&self, now: Instant) -> Option<Duration> {
+        match self.found.stalled.load(Ordering::Relaxed) {
+            0 => None,
+            stamp => Some(since(stamp, now)),
+        }
+    }
+
+    /// The writes marked stalled since the start.
+    pub(crate) fn stalls(&self) -> u64 {
+        self.found.stalls.load(Ordering::Relaxed)
+    }
+
+    /// Looks at the stamp at `now`, and marks or unmarks the partition.
+    /// `marked` is the stamp the watch marked last, kept by the watch so
+    /// that a look reads one line only. A write is counted once, however
+    /// long it lasts; one that ends unmarks the partition, and the next
+    /// that stalls counts again.
+    fn look(&self, now: Instant, stall_after: Duration, marked: &mut u64) {
+        let stamp = self.since.load(Ordering::Relaxed);
+        let stalled = stamp != 0 && since(stamp, now) >= stall_after;
+        let mark = if stalled { stamp } else { 0 };
+        if mark == *marked {
+            return;
+        }
+        *marked = mark;
+        self.found.stalled.store(mark, Ordering::Relaxed);
+        if stalled {
+            self.found.stalls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Tests only: the stores made to the stamp so far.
+    #[cfg(test)]
+    pub(crate) fn stores(&self) -> u64 {
+        self.found.stores.load(Ordering::Relaxed)
+    }
+}
+
+/// Starts the watch: a thread, kept off the partitions' cores, that looks
+/// at every partition's stamp once a tick until the runtime's workers stop.
+pub(crate) fn spawn<A: App>(shared: &Arc<Shared<A>>) -> std::io::Result<JoinHandle<()>> {
+    let shared = shared.clone();
+    zr_io::thread::spawn("zr-watch", None, move || run(&shared))
+}
+
+fn run<A: App>(shared: &Shared<A>) {
+    let stall_after = shared.cfg.stall_after;
+    let tick = tick(stall_after);
+    let mut marked = vec![0; shared.parts.len()];
+    while !shared.workers_stop.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        for (part, marked) in shared.parts.iter().zip(&mut marked) {
+            part.stall.look(now, stall_after, marked);
+        }
+        std::thread::park_timeout(tick);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DirStorage, Outcome, Runtime};
+    use zr_core::IdemKey;
+    use zr_io::{Faults, SimClock, SimDisk};
+    use zr_testkit::ledger::{Command, Ledger, Query};
+
+    #[test]
+    fn a_stall_is_marked_once_after_its_time_and_unmarked_when_its_write_ends() {
+        let stall = Stall::new();
+        let after = Duration::from_secs(2);
+        let mut marked = 0;
+        let begun = Instant::now();
+        stall.begin(begun);
+        assert_eq!(stall.waiting(begun), Some(Duration::ZERO));
+        stall.look(begun + after / 2, after, &mut marked);
+        assert_eq!(
+            (stall.stalled(begun + after / 2), stall.stalls()),
+            (None, 0)
+        );
+        for later in [after, after * 2, after * 10] {
+            stall.look(begun + later, after, &mut marked);
+            assert_eq!(stall.stalled(begun + later), Some(later));
+            assert_eq!(stall.stalls(), 1);
+        }
+        stall.end();
+        stall.look(begun + after * 11, after, &mut marked);
+        assert_eq!(
+            (stall.stalled(begun + after * 11), stall.stalls()),
+            (None, 1)
+        );
+        assert_eq!(stall.waiting(begun + after * 11), None);
+        // The next write that stalls counts again.
+        let again = begun + after * 12;
+        stall.begin(again);
+        stall.look(again + after, after, &mut marked);
+        assert_eq!(
+            (stall.stalled(again + after), stall.stalls()),
+            (Some(after), 2)
+        );
+        assert_eq!(stall.stores(), 3);
+    }
+
+    #[test]
+    fn the_tick_is_a_quarter_of_stall_after_and_at_most_a_quarter_second() {
+        assert_eq!(tick(Duration::from_millis(400)), Duration::from_millis(100));
+        assert_eq!(tick(Duration::from_secs(2)), Duration::from_millis(250));
+    }
+
+    /// The partition stamps each write-and-sync twice, as it begins and as
+    /// it ends, and makes no store in a turn that begins or ends none.
+    #[test]
+    fn a_partition_stamps_each_write_twice_and_nothing_else() {
+        let disk = SimDisk::new(1, SimClock::new(0));
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let runtime = Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(DirStorage::new(disk.dir("data")))
+            .start()
+            .unwrap();
+        let handle = runtime.handle();
+        let part = &runtime.shared.parts[0];
+        let batches = || handle.stats_snapshot(0).unwrap().engine.batches;
+        let (stores, before) = (part.stall.stores(), batches());
+        for i in 1..=50u128 {
+            let outcome = handle
+                .command_once("a", IdemKey(i), Command::Deposit(1))
+                .wait();
+            assert!(matches!(outcome, Outcome::Accepted { .. }), "{outcome:?}");
+        }
+        let made = batches() - before;
+        assert!(made >= 50, "{made} batches");
+        assert_eq!(part.stall.stores() - stores, 2 * made);
+        // Queries, and turns with nothing to do, store nothing.
+        let stores = part.stall.stores();
+        for _ in 0..50 {
+            let outcome = handle.query("a", Query::Balance).wait();
+            assert!(matches!(outcome, Outcome::Answer { .. }), "{outcome:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(part.stall.stores(), stores);
+        assert_eq!(part.stall.waiting(Instant::now()), None);
+        runtime.shutdown();
+    }
+}

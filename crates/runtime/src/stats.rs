@@ -65,6 +65,11 @@ pub struct PartitionStats {
     /// The damage the scrub has found in the log: each a segment that failed
     /// a check, counted once. Runtime health lists the latest.
     pub scrub_damage: u64,
+    /// The writes to the partition's log found stalled since the runtime
+    /// started: outstanding for longer than
+    /// [`stall_after`](crate::RuntimeConfig::stall_after). Each is counted
+    /// once, however long it lasts. See [`Health::stalled`](crate::Health).
+    pub stalls: u64,
 }
 
 /// How many buckets each power of two of a time is split into.

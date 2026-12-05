@@ -19,6 +19,7 @@ use crate::group::GroupInbox;
 use crate::request::{Request, Token};
 use crate::scrub::ScrubCounts;
 use crate::stats::{AtomicEngineStats, PartitionStats};
+use crate::watch::Stall;
 
 /// A partition's thread is awake, or about to look at its queue.
 pub(crate) const AWAKE: u8 = 0;
@@ -61,6 +62,10 @@ pub(crate) struct PartShared<A: App> {
     /// What the scrub of the partition's log has done and found. Its
     /// follower thread writes it.
     pub(crate) scrub: ScrubCounts,
+    /// Since when the partition's write-and-sync has been outstanding, and
+    /// what the watch found of it: two lines of their own, which no edge
+    /// and no sender writes.
+    pub(crate) stall: Stall,
 }
 
 impl<A: App> PartShared<A> {
@@ -80,6 +85,7 @@ impl<A: App> PartShared<A> {
             group: OnceLock::new(),
             refused: Mutex::new(Vec::new()),
             scrub: ScrubCounts::default(),
+            stall: Stall::new(),
         }
     }
 
@@ -105,6 +111,7 @@ impl<A: App> PartShared<A> {
             scrub_passes: self.scrub.passes.load(Ordering::Relaxed),
             scrub_bytes: self.scrub.bytes.load(Ordering::Relaxed),
             scrub_damage: self.scrub.damage.load(Ordering::Relaxed),
+            stalls: self.stall.stalls(),
         }
     }
 

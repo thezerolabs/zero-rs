@@ -131,6 +131,19 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         json_string(&mut out, reason);
         out.push('}');
     }
+    // A partition whose write has been outstanding past `stall_after`:
+    // the runtime is degraded, not stopped, while it waits.
+    out.push_str("],\"stalled\":[");
+    for (i, (partition, waited)) in health.stalled.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"partition\":");
+        out.push_str(&partition.to_string());
+        out.push_str(",\"waited_ms\":");
+        out.push_str(&waited.as_millis().to_string());
+        out.push('}');
+    }
     out.push_str("],\"followers\":[");
     for (i, (partition, follower, error)) in health.followers.iter().enumerate() {
         if i > 0 {
@@ -267,6 +280,7 @@ mod tests {
             log_damage: Vec::new(),
             blob_damage: 0,
             last_blob_damage: Vec::new(),
+            stalled: Vec::new(),
         }
     }
 
@@ -292,6 +306,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_partition_makes_the_server_degraded_and_says_how_long_it_has_waited() {
+        let server = ServerHealth {
+            edges: 1,
+            ..ServerHealth::default()
+        };
+        let mut health = serving();
+        health
+            .stalled
+            .push((1, std::time::Duration::from_micros(2_345_678)));
+        assert!(!health.is_ok());
+        assert!(!stopped(&health, &server));
+        let body = health_json(&health, &server);
+        assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
+        assert!(
+            body.contains(",\"stopped\":[],\"stalled\":[{\"partition\":1,\"waited_ms\":2345}],"),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn the_body_tells_of_the_partitions_and_of_the_servers_own_threads() {
         let server = ServerHealth {
             edges: 3,
@@ -299,7 +333,7 @@ mod tests {
         };
         assert_eq!(
             health_json(&serving(), &server),
-            "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"followers\":[],\
+            "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"followers\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"blob_workers\":[],\
              \"scrub\":{\"log\":[],\"blobs\":0},\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
@@ -317,7 +351,7 @@ mod tests {
         let body = health_json(&serving(), &server);
         assert_eq!(
             body,
-            "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"followers\":[],\
+            "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"followers\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"blob_workers\":[],\
              \"scrub\":{\"log\":[],\"blobs\":0},\"edges\":2,\"udp\":[],\
              \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"

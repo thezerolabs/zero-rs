@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
@@ -250,6 +251,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             return bad("intake_burst, max_edges and blob_workers must be at least one");
         }
         cfg.check_profile(zr_io::thread::can_pin(), group.is_some())?;
+        cfg.check_stall()?;
         // Before anything is opened: a partition pinned where its thread
         // cannot run refuses the start. Where nothing can be pinned, the
         // partitions run unpinned and health says so.
@@ -319,7 +321,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             let Some(clone_hooks) = setup.clone_hooks else {
                 return bad("the hooks were replaced after the group was set: call group() last");
             };
-            let runtime = crate::group::start(crate::group::Start {
+            let mut runtime = crate::group::start(crate::group::Start {
                 app,
                 cfg,
                 storage,
@@ -332,6 +334,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 links: setup.links,
                 threads,
             })?;
+            let watch = crate::watch::spawn(&runtime.shared).map_err(RuntimeError::Thread)?;
+            runtime.workers.push(watch);
             note_refused(&runtime, &notes);
             note_refused(&runtime, &settle_memory(&runtime.shared.cfg));
             return Ok(runtime);
@@ -585,6 +589,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             .map_err(thread)?;
             runtime.workers.push(handle);
         }
+        runtime
+            .workers
+            .push(crate::watch::spawn(&shared).map_err(thread)?);
         // Last, so that every thread's stack is there to be touched.
         note_refused(&runtime, &settle_memory(&shared.cfg));
         Ok(runtime)
@@ -938,6 +945,16 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         ),
         None => (0, Vec::new()),
     };
+    let now = Instant::now();
+    let stalled = shared
+        .parts
+        .iter()
+        .enumerate()
+        .filter_map(|(partition, part)| {
+            let waited = part.stall.stalled(now)?;
+            Some((partition as PartitionId, waited))
+        })
+        .collect();
     Health {
         partitions: shared.parts.len() as u32,
         stopped,
@@ -950,6 +967,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         log_damage,
         blob_damage,
         last_blob_damage,
+        stalled,
     }
 }
 
@@ -1013,12 +1031,23 @@ pub struct Health {
     /// it takes to read it, so whoever shows these to others shows them with
     /// care.
     pub last_blob_damage: Vec<ScrubDamage>,
+    /// The partitions whose write-and-sync has been outstanding for longer
+    /// than [`stall_after`](RuntimeConfig::stall_after), each with how long
+    /// it has waited. A partition is listed within a quarter of
+    /// `stall_after` past it (at most a quarter second), and leaves the list
+    /// once the write ends, as it does when the write fails. Meanwhile
+    /// nothing is retried and nothing that waits for the write is
+    /// acknowledged: a disk that never answers keeps its partition here,
+    /// through a shutdown too. Each stall is counted once in
+    /// [`PartitionStats::stalls`](crate::PartitionStats::stalls).
+    pub stalled: Vec<(PartitionId, Duration)>,
 }
 
 impl Health {
-    /// Whether every partition is running, no follower is failing, the last
-    /// sweep of staged blobs did not fail, no blob worker has lost its store
-    /// and the scrub has found no damage.
+    /// Whether every partition is running and none is stalled, no
+    /// follower is failing, the last sweep of staged blobs did not fail,
+    /// no blob worker has lost its store and the scrub has found no
+    /// damage.
     pub fn is_ok(&self) -> bool {
         self.stopped.is_empty()
             && self.followers.is_empty()
@@ -1026,6 +1055,7 @@ impl Health {
             && self.blob_workers.is_empty()
             && self.log_damage.is_empty()
             && self.blob_damage == 0
+            && self.stalled.is_empty()
     }
 }
 

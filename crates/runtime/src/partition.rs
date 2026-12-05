@@ -47,6 +47,10 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     arriving: bool,
     /// The engine's counters as last published (D448).
     published: EngineStats,
+    /// Which write-and-sync the stall stamp was last set for: the position
+    /// after the last durable one while a write is outstanding, 0 while none
+    /// is. See [`Partition::note_write`].
+    stamped: u64,
 }
 
 /// What a panic said, for whoever is told of it.
@@ -84,6 +88,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             reported_stop: false,
             arriving: false,
             published: EngineStats::default(),
+            stamped: 0,
         }
     }
 
@@ -261,6 +266,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             worked |= taken > 0;
         }
         worked |= self.engine.tick();
+        self.note_write();
         if worked {
             // Before anything is handed out, so that whoever has an answer
             // reads counters that count its request.
@@ -283,6 +289,35 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             worked = true;
         }
         worked
+    }
+
+    /// Stamps the time a write-and-sync of the log began, and clears the
+    /// stamp when it has ended, for the watch outside this thread. Called
+    /// once a turn, the turns of a shutdown's wait included: a turn that
+    /// begins no write and ends none reads three of the engine's fields and
+    /// compares, and stores nothing. A write that begins as the one before
+    /// ends is stamped anew, once.
+    ///
+    /// A stopped engine has no write it waits for: one that failed has
+    /// ended. A shutdown that gave up on a write halts the engine and takes
+    /// no more turns, so that write stays stamped, as it is still
+    /// outstanding.
+    fn note_write(&mut self) {
+        let engine = &self.engine;
+        let writing = if engine.is_appending() && !engine.is_stopped() {
+            engine.durable().0 + 1
+        } else {
+            0
+        };
+        if writing != self.stamped {
+            self.stamped = writing;
+            let stall = &self.shared.parts[self.id as usize].stall;
+            if writing == 0 {
+                stall.end();
+            } else {
+                stall.begin(Instant::now());
+            }
+        }
     }
 
     /// Hands out everything the engine releases, and wakes the edges that

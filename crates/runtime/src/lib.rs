@@ -160,6 +160,7 @@ mod storage;
 mod stream;
 #[cfg(test)]
 mod trip;
+mod watch;
 
 pub use config::{LATENCY_CALL_SPIN, Profile, RuntimeConfig};
 pub use edge::{EdgeEvent, EdgePort, Notify, Origin};

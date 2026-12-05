@@ -329,6 +329,16 @@ pub struct RuntimeConfig {
     /// such a port its whole share back. With a share below two, the share
     /// alone bounds a tenant too.
     pub tenant_share: Option<std::num::NonZeroUsize>,
+    /// How long a write-and-sync of a partition's log may be outstanding
+    /// before the partition is reported stalled: listed in
+    /// [`Health::stalled`](crate::Health::stalled), which makes the runtime
+    /// unhealthy, and counted once in
+    /// [`PartitionStats::stalls`](crate::PartitionStats::stalls). A thread
+    /// of the runtime's own looks a quarter of this apart, and at least four
+    /// times a second, so a stall shows at most that much after it. Nothing
+    /// is retried or answered for it: a stall is only told. Default two
+    /// seconds; zero is refused at start.
+    pub stall_after: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -369,6 +379,7 @@ impl Default for RuntimeConfig {
             scrub_rate: 32 << 20,
             scrub_step: 1 << 20,
             tenant_share: None,
+            stall_after: Duration::from_secs(2),
         }
     }
 }
@@ -404,6 +415,16 @@ impl RuntimeConfig {
         self.prefault = latency;
         self.huge_pages = latency;
         self.local_memory = latency;
+    }
+
+    /// Checks that a stall can be told from a write in flight.
+    pub(crate) fn check_stall(&self) -> Result<(), RuntimeError> {
+        if self.stall_after.is_zero() {
+            return Err(RuntimeError::Config(
+                "stall_after must be more than zero".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Checks that the profile can work here, before anything is opened.

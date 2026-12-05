@@ -347,6 +347,12 @@ const PARTITION: &[Family<PartitionStats>] = &[
         help: "Damage the scrub found in the partition's log, each counted once. Health lists the latest.",
         value: |p| p.scrub_damage,
     },
+    Family {
+        name: "zr_partition_stalls_total",
+        kind: COUNTER,
+        help: "Writes to the partition's log found outstanding for longer than stall_after.",
+        value: |p| p.stalls,
+    },
 ];
 
 /// A reason the gateway refuses, as `zr_gateway_refused_total` labels it,
@@ -556,6 +562,7 @@ mod tests {
             scrub_passes: base + 25,
             scrub_bytes: base + 26,
             scrub_damage: base + 27,
+            stalls: base + 28,
         }
     }
 
@@ -625,6 +632,7 @@ mod tests {
             ("zr_partition_queue_capacity", 21),
             ("zr_partition_queue_refused_total", 22),
             ("zr_partition_scrub_damage_total", 27),
+            ("zr_partition_stalls_total", 28),
         ];
         assert_eq!(expected.len() + 1, PARTITION.len());
         for (name, value) in expected {

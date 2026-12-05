@@ -91,6 +91,7 @@ use crate::shared::{
 use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, GroupStats, bump};
 use crate::storage::Storage;
 use crate::stream::Offer;
+use crate::watch::Stall;
 
 /// How a runtime joins a replication group. Given to
 /// [`Builder::group`](crate::Builder::group).
@@ -775,15 +776,20 @@ impl Pending for CountedPending {
 /// `began`, and counts it and how long it took. Returns when it ended
 /// beside its report. The clock is read as the thread takes an operation,
 /// here as the operation ends, and at the store's calls of its files, once
-/// before and once after each: never for a command.
+/// before and once after each: never for a command. The partition's stall
+/// stamp says from `began` until the end that an operation is outstanding,
+/// for the watch: two stores, and no reading of the clock.
 fn run_from(
     store: &mut BatchStore,
     tally: &AtomicDiskStats,
     op: DiskOp,
     began: Instant,
+    stall: &Stall,
 ) -> (DiskDone, Instant) {
     tally.begin(matches!(op, DiskOp::Append { .. }));
+    stall.begin(began);
     let done = store.run(op);
+    stall.end();
     let ended = Instant::now();
     tally.end(nanos_between(began, ended));
     (done, ended)
@@ -813,7 +819,7 @@ fn disk_run<A: App>(
                 if given.woke {
                     counts.disk_side.wake.record(waited);
                 }
-                run_from(&mut store, &counts.disk, given.op, began)
+                run_from(&mut store, &counts.disk, given.op, began, &part.stall)
             }
             None => (DiskDone::Failed, began),
         };
@@ -2096,7 +2102,7 @@ mod tests {
 
     /// Runs one operation as the disk thread does one it has just taken.
     fn run_op(store: &mut BatchStore, tally: &AtomicDiskStats, op: DiskOp) -> DiskDone {
-        run_from(store, tally, op, Instant::now()).0
+        run_from(store, tally, op, Instant::now(), &Stall::new()).0
     }
 
     /// The steps of an append that took a place, as (call, which of its
