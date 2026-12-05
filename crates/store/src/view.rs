@@ -28,15 +28,28 @@
 //!
 //! # Journal format
 //!
-//! A journal file is a 20-byte header followed by records, with nothing
-//! between or after them.
+//! A journal file is a 24-byte header followed by records. Each record
+//! starts on a multiple of the journal's write unit, which the header holds,
+//! and is followed by zeros up to the next one; the header is alone in the
+//! first unit, followed by zeros too. The unit is the write unit of the
+//! directory's files when the journal was created (`Dir::write_unit`): the
+//! largest span of the file a write may rewrite. So a record is never
+//! written into a unit that holds part of an earlier one, and a crash that
+//! tears the record being written cannot reach a record already
+//! acknowledged (D498).
 //!
 //! | Bytes  | Field                                 |
 //! |--------|---------------------------------------|
 //! | 0..4   | magic, the ASCII letters `ZRVJ`       |
-//! | 4..8   | format version, `1`                   |
+//! | 4..8   | format version, `2`                   |
 //! | 8..16  | generation                            |
-//! | 16..20 | CRC-32C of bytes 0..16                |
+//! | 16..20 | write unit in bytes, a power of two   |
+//! | 20..24 | CRC-32C of bytes 0..20                |
+//!
+//! Version 1, which 0.2.0 wrote, has a 20-byte header without the unit (the
+//! checksum is at 16..20, over bytes 0..16) and its records follow one
+//! another with nothing between them. It is read, and never appended to: see
+//! Opening.
 //!
 //! A record is one committed batch: a 16-byte header and a payload.
 //!
@@ -97,8 +110,9 @@
 //!
 //! # Committing
 //!
-//! A commit is one record, written with one write at the end of the journal
-//! and followed by one sync. The map and the checkpoint change only after
+//! A commit is one record, written with the zeros that pad it to the
+//! journal's unit in one write at the end of the journal, and followed by
+//! one sync. The map and the checkpoint change only after
 //! the sync has succeeded, so a commit that returns an error has changed
 //! nothing that can be read. A batch that is empty and repeats the current
 //! checkpoint changes nothing and writes nothing.
@@ -211,20 +225,32 @@
 //! journal due.
 //!
 //! Replaying the journal stops at the first record that is incomplete or
-//! fails a checksum. If the header of any record follows it, the damage is
-//! in the middle of the journal and opening fails with
-//! [`StoreError::Corrupt`]. Otherwise it is a tail torn by a crash: the
-//! batch was never acknowledged, and the file is cut back to the end of the
-//! last good record. A damaged base file, a damaged journal header, a
-//! record that cannot be parsed and a checkpoint that goes backwards are
-//! also [`StoreError::Corrupt`].
+//! fails a checksum. If the header of any record follows it, at a place
+//! where a record can start, the damage is in the middle of the journal and
+//! opening fails with [`StoreError::Corrupt`]. Otherwise it is a tail torn
+//! by a crash: the batch was never acknowledged, and the file is cut back to
+//! where that record starts. The zeros after a record that another follows
+//! are checked, since they were synced with it; those after the last record
+//! are not, since a torn write may have left them otherwise. A damaged base
+//! file, a damaged journal header, a record that cannot be parsed and a
+//! checkpoint that goes backwards are also [`StoreError::Corrupt`].
 //!
-//! Before opening returns, the last good record is written again in place
-//! (together with the file header when it is the first record) and the
-//! journal is synced. This matters after a sync has failed without a crash:
-//! the record then still looks complete in the cache, but the failed sync
-//! may not have saved it, and no later sync would. Only the last record can
-//! be in that state, because nothing is appended after a failure.
+//! Before opening returns, the last good record is written again in place,
+//! with the zeros after it (in a journal not laid out on units, together
+//! with the file header when it is the first record), and the journal is
+//! synced. This matters after a sync has failed without a crash: the record
+//! then still looks complete in the cache, but the failed sync may not have
+//! saved it, and no later sync would. Only the last record can be in that
+//! state, because nothing is appended after a failure.
+//!
+//! A journal laid out on a unit smaller than the directory's, which is
+//! every journal of version 1, is replayed and then retired: it takes no
+//! more records. Instead of writing its last record again, the store moves
+//! to the next generation before opening returns, as a compaction in one
+//! step does, so its records are in the new base file and every record from
+//! then on goes into a journal laid out on the directory's unit. A journal
+//! laid out on a larger unit keeps it, which is also a multiple of the
+//! directory's.
 //!
 //! One case is knowingly decided on the safe side. If a batch carries, at
 //! exactly the right place, bytes that form a record header for that place,
@@ -268,8 +294,16 @@ const RECORD_MAGIC: [u8; 4] = *b"ZRVR";
 const VERSION: u32 = 1;
 /// The version of a base file that holds parts.
 const BASE_VERSION_PARTS: u32 = 2;
+/// The version of a journal whose records start on its write unit, which
+/// its header holds: the version written.
+const JOURNAL_VERSION: u32 = 2;
+/// The version of a journal whose records follow one another with nothing
+/// between them, as 0.2.0 wrote: read, and never appended to.
+const JOURNAL_VERSION_UNPADDED: u32 = 1;
 const BASE_HEADER: usize = 48;
-const JOURNAL_HEADER: usize = 20;
+const JOURNAL_HEADER: usize = 24;
+/// The header of a journal of version 1.
+const JOURNAL_HEADER_UNPADDED: usize = 20;
 const RECORD_HEADER: usize = 16;
 /// The part of a record's payload before its puts: checkpoint and counts.
 const RECORD_FIXED: usize = 16;
@@ -506,14 +540,48 @@ fn scan_pages(
     }
 }
 
-fn journal_header(generation: u64) -> [u8; JOURNAL_HEADER] {
+fn journal_header(generation: u64, unit: u64) -> [u8; JOURNAL_HEADER] {
     let mut header = [0u8; JOURNAL_HEADER];
     header[0..4].copy_from_slice(&JOURNAL_MAGIC);
-    header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+    header[4..8].copy_from_slice(&JOURNAL_VERSION.to_le_bytes());
     header[8..16].copy_from_slice(&generation.to_le_bytes());
-    let crc = crc32c(&header[..16]);
-    header[16..20].copy_from_slice(&crc.to_le_bytes());
+    header[16..20].copy_from_slice(&(unit as u32).to_le_bytes());
+    let crc = crc32c(&header[..20]);
+    header[20..24].copy_from_slice(&crc.to_le_bytes());
     header
+}
+
+/// How the records of a journal lie in its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    /// Each record starts on a multiple of this, and is followed by zeros
+    /// up to the next one: the write unit the journal was created with, or
+    /// 1 for a journal of version 1.
+    unit: u64,
+    /// The offset of the first record.
+    start: u64,
+}
+
+impl Layout {
+    /// The layout of a new journal on a directory whose write unit is
+    /// `unit`: the header alone in the first unit.
+    fn new(unit: u64) -> Layout {
+        Layout {
+            unit,
+            start: (JOURNAL_HEADER as u64).next_multiple_of(unit),
+        }
+    }
+
+    /// Where the record after one that ends at `end` starts.
+    fn next(&self, end: u64) -> u64 {
+        end.next_multiple_of(self.unit)
+    }
+}
+
+/// The write unit of the files of `dir`, if the journal format can pad to
+/// it: what a new journal of the store is laid out with (D498).
+fn unit_of(dir: &dyn Dir) -> io::Result<u64> {
+    Ok(zr_io::check_write_unit(dir.write_unit())? as u64)
 }
 
 /// The checksum in a record header, over the generation, the record's
@@ -639,8 +707,9 @@ fn read_record(
     Ok(Some((RECORD_HEADER + len) as u64))
 }
 
-/// Looks for the header of a record of this journal anywhere in
-/// `from..len`, and returns the offset of the first one.
+/// Looks for the header of a record of this journal at any multiple of
+/// `step` in `from..len`, where a record of its layout can start, and
+/// returns the offset of the first one.
 ///
 /// A header counts when its magic is right and its checksum fits the
 /// generation and the offset it is found at. Each offset costs a comparison
@@ -651,6 +720,7 @@ fn find_record_header(
     generation: u64,
     from: u64,
     len: u64,
+    step: u64,
 ) -> io::Result<Option<u64>> {
     let mut window = Vec::new();
     let mut at = from;
@@ -663,6 +733,9 @@ fn find_record_header(
         }
         let starts = size - RECORD_HEADER + 1;
         for i in 0..starts {
+            if !(at + i as u64).is_multiple_of(step) {
+                continue;
+            }
             let header = &window[i..i + RECORD_HEADER];
             if header[0..4] == RECORD_MAGIC
                 && le_u32(header, 12) == record_header_crc(generation, at + i as u64, &header[..12])
@@ -675,56 +748,135 @@ fn find_record_header(
     Ok(None)
 }
 
-/// Creates the journal of `generation` with only its header, synced, under
-/// its final name. The caller syncs the directory.
-fn create_journal(dir: &dyn Dir, generation: u64) -> io::Result<Box<dyn File>> {
+/// Creates the journal of `generation`, laid out on the write unit `unit`,
+/// with only its header, synced, under its final name: the header and the
+/// zeros after it up to the first record, which starts on the next unit.
+/// The caller syncs the directory.
+fn create_journal(dir: &dyn Dir, generation: u64, unit: u64) -> io::Result<Box<dyn File>> {
     let name = journal_name(generation);
     let temp = temp_name(&name);
     let mut file = dir.create(&temp)?;
-    file.write_at(0, &journal_header(generation))?;
+    let mut first = vec![0u8; Layout::new(unit).start as usize];
+    first[..JOURNAL_HEADER].copy_from_slice(&journal_header(generation, unit));
+    file.write_at(0, &first)?;
     file.sync()?;
     dir.rename(&temp, &name)?;
     Ok(file)
 }
 
-/// Opens the journal of `generation` and replays it onto `state`. A torn
-/// tail is cut off and the last record is made durable again; see the
-/// module documentation. Returns the file and its length.
-fn open_journal(
-    dir: &dyn Dir,
+/// Reads the header of the journal `name` of `generation`, of either
+/// version, and gives the layout of its records.
+fn read_journal_header(
+    file: &dyn File,
+    len: u64,
     generation: u64,
-    state: &mut State,
-) -> Result<(Box<dyn File>, u64), StoreError> {
-    let name = journal_name(generation);
-    let corrupt = |what: String| StoreError::Corrupt(format!("journal {name}: {what}"));
-    let mut file = dir.open(&name)?;
-    let len = file.len()?;
+    corrupt: &dyn Fn(String) -> StoreError,
+) -> Result<Layout, StoreError> {
     let mut header = [0u8; JOURNAL_HEADER];
-    if len < JOURNAL_HEADER as u64 || !read_full(&*file, 0, &mut header)? {
-        return Err(corrupt("the file is shorter than its header".into()));
+    let short = || corrupt("the file is shorter than its header".into());
+    if len < JOURNAL_HEADER_UNPADDED as u64
+        || !read_full(file, 0, &mut header[..JOURNAL_HEADER_UNPADDED])?
+    {
+        return Err(short());
     }
-    if header[0..4] != JOURNAL_MAGIC || le_u32(&header, 16) != crc32c(&header[..16]) {
+    if header[0..4] != JOURNAL_MAGIC {
         return Err(corrupt("the header is damaged".into()));
     }
     let version = le_u32(&header, 4);
-    if version != VERSION {
-        return Err(corrupt(format!(
-            "format version {version}; this code reads version {VERSION}"
-        )));
-    }
+    let layout = match version {
+        JOURNAL_VERSION_UNPADDED => {
+            if le_u32(&header, 16) != crc32c(&header[..16]) {
+                return Err(corrupt("the header is damaged".into()));
+            }
+            Layout {
+                unit: 1,
+                start: JOURNAL_HEADER_UNPADDED as u64,
+            }
+        }
+        JOURNAL_VERSION => {
+            if len < JOURNAL_HEADER as u64 || !read_full(file, 0, &mut header)? {
+                return Err(short());
+            }
+            if le_u32(&header, 20) != crc32c(&header[..20]) {
+                return Err(corrupt("the header is damaged".into()));
+            }
+            let unit = le_u32(&header, 16) as usize;
+            if zr_io::check_write_unit(unit).is_err() {
+                return Err(corrupt(format!(
+                    "the header gives a write unit of {unit} bytes, which is not a power of two \
+                     of at most {} bytes",
+                    zr_io::MAX_WRITE_UNIT
+                )));
+            }
+            let layout = Layout::new(unit as u64);
+            if len < layout.start {
+                return Err(corrupt(format!(
+                    "the file is {len} bytes long, shorter than the {} bytes before its first \
+                     record",
+                    layout.start
+                )));
+            }
+            // The zeros after the header were synced with it, before the
+            // journal had its name, and nothing writes there since.
+            let mut padding = vec![0u8; (layout.start - JOURNAL_HEADER as u64) as usize];
+            if !read_full(file, JOURNAL_HEADER as u64, &mut padding)?
+                || padding.iter().any(|&b| b != 0)
+            {
+                return Err(corrupt("the padding after the header is damaged".into()));
+            }
+            layout
+        }
+        _ => {
+            return Err(corrupt(format!(
+                "format version {version}; this code reads versions {JOURNAL_VERSION_UNPADDED} \
+                 and {JOURNAL_VERSION}"
+            )));
+        }
+    };
     if le_u64(&header, 8) != generation {
         return Err(corrupt(format!(
             "the header says generation {}",
             le_u64(&header, 8)
         )));
     }
+    Ok(layout)
+}
 
-    let mut end = JOURNAL_HEADER as u64;
+/// What [`open_journal`] found.
+struct OpenedJournal {
+    file: Box<dyn File>,
+    /// Where the next record would go.
+    end: u64,
+    layout: Layout,
+    /// Whether the journal is laid out on a unit smaller than `unit`, the
+    /// directory's: it then takes no more records, and the store moves to
+    /// the next generation before it commits anything (D498).
+    retired: bool,
+}
+
+/// Opens the journal of `generation` and replays it onto `state`. A torn
+/// tail is cut off and, unless the journal is retired, the last record is
+/// made durable again; see the module documentation. `unit` is the write
+/// unit of the directory.
+fn open_journal(
+    dir: &dyn Dir,
+    generation: u64,
+    unit: u64,
+    state: &mut State,
+) -> Result<OpenedJournal, StoreError> {
+    let name = journal_name(generation);
+    let corrupt = |what: String| StoreError::Corrupt(format!("journal {name}: {what}"));
+    let mut file = dir.open(&name)?;
+    let len = file.len()?;
+    let layout = read_journal_header(&*file, len, generation, &corrupt)?;
+
+    let mut end = layout.start;
     let mut last = None;
     let mut torn = false;
     {
         let mut reader = Reader::new(&*file, len, end, READ_BUFFER);
         let mut payload = Vec::new();
+        let mut padding = Vec::new();
         while end < len {
             let Some(total) = read_record(&mut reader, generation, end, &mut payload)? else {
                 torn = true;
@@ -733,11 +885,23 @@ fn open_journal(
             apply_record(&payload, state)
                 .map_err(|what| corrupt(format!("the record at offset {end} {what}")))?;
             last = Some((end, total));
-            end += total;
+            let next = layout.next(end + total);
+            if next < len {
+                // Another record follows: the zeros between the two were
+                // synced with this one, and nothing has written there since.
+                padding.resize((next - end - total) as usize, 0);
+                if !reader.read(&mut padding)? || padding.iter().any(|&b| b != 0) {
+                    return Err(corrupt(format!(
+                        "the padding after the record at offset {end} is damaged"
+                    )));
+                }
+            }
+            end = next;
         }
     }
     if torn {
-        if let Some(found) = find_record_header(&*file, generation, end + 1, len)? {
+        let from = layout.next(end + 1);
+        if let Some(found) = find_record_header(&*file, generation, from, len, layout.unit)? {
             return Err(corrupt(format!(
                 "the record at offset {end} is damaged and another record follows it at offset \
                  {found}"
@@ -745,14 +909,29 @@ fn open_journal(
         }
         file.set_len(end)?;
     }
+    let retired = layout.unit < unit;
+    if retired {
+        // Its records go into the base file of the next generation, which
+        // makes them durable, and the journal is removed.
+        return Ok(OpenedJournal {
+            file,
+            end,
+            layout,
+            retired,
+        });
+    }
     if let Some((offset, total)) = last {
-        let from = if offset == JOURNAL_HEADER as u64 {
+        // The record and the zeros after it, from where it starts: in a
+        // journal laid out on units, its own units and nothing else. In
+        // one that is not, the file header too when it is the first.
+        let from = if layout.unit == 1 && offset == layout.start {
             0
         } else {
             offset
         };
-        let mut bytes = zeroed((offset + total - from) as usize)?;
-        if !read_full(&*file, from, &mut bytes)? {
+        let mut bytes = zeroed((end - from) as usize)?;
+        let held = (offset + total - from) as usize;
+        if !read_full(&*file, from, &mut bytes[..held])? {
             return Err(StoreError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("journal {name} changed while it was being opened"),
@@ -763,7 +942,12 @@ fn open_journal(
     if torn || last.is_some() {
         file.sync()?;
     }
-    Ok((file, end))
+    Ok(OpenedJournal {
+        file,
+        end,
+        layout,
+        retired,
+    })
 }
 
 /// The header of a base file. `count` is the number of entries or of
@@ -1099,6 +1283,10 @@ pub struct FileViewStore {
     journal: Box<dyn File>,
     /// The length of the journal file, which is where the next record goes.
     journal_len: u64,
+    /// How the journal's records lie in its file.
+    layout: Layout,
+    /// The write unit of the directory, which a new journal is laid out on.
+    unit: u64,
     /// Scratch space for the record or base file being written.
     buf: Vec<u8>,
     /// The compaction under way, when one is spread over commits.
@@ -1150,20 +1338,35 @@ impl FileViewStore {
                 journal_name(newest)
             )));
         }
+        let unit = unit_of(&*dir)?;
         let mut state = match newest_base {
             Some(generation) => load_base(&*dir, generation)?,
             None => State::default(),
         };
-        let (journal, journal_len) = if journals.contains(&generation) {
-            open_journal(&*dir, generation, &mut state)?
+        let opened = if journals.contains(&generation) {
+            open_journal(&*dir, generation, unit, &mut state)?
         } else {
             if newest_base.is_some() {
                 // As in a compaction: the base file is durable before the
                 // journal gets its name.
                 dir.sync()?;
             }
-            (create_journal(&*dir, generation)?, JOURNAL_HEADER as u64)
+            let layout = Layout::new(unit);
+            OpenedJournal {
+                file: create_journal(&*dir, generation, unit)?,
+                end: layout.start,
+                layout,
+                retired: false,
+            }
         };
+        if opened.retired && generation == u64::MAX {
+            return Err(StoreError::Invalid(format!(
+                "journal {} is laid out on a write unit of {} bytes, less than the directory's \
+                 {unit}, and the store is at its last generation, so it cannot move to a new one",
+                journal_name(generation),
+                opened.layout.unit
+            )));
+        }
         dir.sync()?;
         // Superseded files are removed on a best-effort basis: one that stays
         // is ignored by every later open and removed by one of them.
@@ -1173,17 +1376,26 @@ impl FileViewStore {
         for &old in journals.range(..generation) {
             let _ = remove_if_present(&*dir, &journal_name(old));
         }
-        Ok(FileViewStore {
+        let mut store = FileViewStore {
             dir,
             config,
             state: Arc::new(RwLock::new(state)),
             generation,
-            journal,
-            journal_len,
+            journal: opened.file,
+            journal_len: opened.end,
+            layout: opened.layout,
+            unit,
             buf: Vec::new(),
             compaction: None,
             failed: false,
-        })
+        };
+        if opened.retired {
+            // No record goes into a unit that holds one already
+            // acknowledged: the store moves to a journal laid out on the
+            // directory's unit before it commits anything (D498).
+            store.next_generation()?;
+        }
+        Ok(store)
     }
 
     /// The limits and compaction settings the store was opened with.
@@ -1197,9 +1409,10 @@ impl FileViewStore {
         self.generation
     }
 
-    /// The bytes the records in the current journal take.
+    /// The bytes the records in the current journal take, with the zeros
+    /// that pad each to the journal's write unit.
     pub fn journal_bytes(&self) -> u64 {
-        self.journal_len - JOURNAL_HEADER as u64
+        self.journal_len - self.layout.start
     }
 
     /// The size of the live entries, where an entry counts as 8 bytes plus
@@ -1332,12 +1545,13 @@ impl FileViewStore {
         // The base file is durable before the journal gets its name: a
         // journal is never found without the base file it builds on.
         self.dir.sync()?;
-        let journal = create_journal(&*self.dir, next)?;
+        let journal = create_journal(&*self.dir, next, self.unit)?;
         self.dir.sync()?;
         let old = self.generation;
         self.generation = next;
         self.journal = journal;
-        self.journal_len = JOURNAL_HEADER as u64;
+        self.layout = Layout::new(self.unit);
+        self.journal_len = self.layout.start;
         // Best effort, as at open.
         if old > 0 {
             let _ = remove_if_present(&*self.dir, &base_name(old));
@@ -1436,9 +1650,11 @@ impl ViewStore for FileViewStore {
             }
         }
         self.buf.clear();
+        // The record, and the zeros after it up to the next unit.
+        let padded = RECORD_HEADER + size + self.layout.unit as usize - 1;
         self.buf
-            .try_reserve(RECORD_HEADER + size)
-            .map_err(|_| out_of_memory(RECORD_HEADER + size))?;
+            .try_reserve(padded)
+            .map_err(|_| out_of_memory(padded))?;
         encode_record(
             &mut self.buf,
             self.generation,
@@ -1457,7 +1673,9 @@ impl ViewStore for FileViewStore {
                 .try_reserve(4 + size)
                 .map_err(|_| out_of_memory(4 + size))?;
             compaction.buf.extend_from_slice(&self.buf[4..8]);
-            compaction.buf.extend_from_slice(&self.buf[RECORD_HEADER..]);
+            compaction
+                .buf
+                .extend_from_slice(&self.buf[RECORD_HEADER..RECORD_HEADER + size]);
             let written = compaction
                 .write_part()
                 .and_then(|()| compaction.file.sync());
@@ -1466,6 +1684,9 @@ impl ViewStore for FileViewStore {
                 return Err(e.into());
             }
         }
+        let end = self.journal_len + self.buf.len() as u64;
+        self.buf
+            .resize((self.layout.next(end) - self.journal_len) as usize, 0);
         let written = self
             .journal
             .write_at(self.journal_len, &self.buf)
@@ -1654,11 +1875,15 @@ mod tests {
         expected.extend_from_slice(b"d");
         assert_eq!(payload, expected);
 
-        let header = journal_header(7);
+        let header = journal_header(7, 4096);
         assert_eq!(&header[0..4], b"ZRVJ");
-        assert_eq!(header[4..8], 1u32.to_le_bytes());
+        assert_eq!(header[4..8], 2u32.to_le_bytes());
         assert_eq!(header[8..16], 7u64.to_le_bytes());
-        assert_eq!(header[16..20], crc32c(&header[..16]).to_le_bytes());
+        assert_eq!(header[16..20], 4096u32.to_le_bytes());
+        assert_eq!(header[20..24], crc32c(&header[..20]).to_le_bytes());
+        assert_eq!(Layout::new(4096).start, 4096);
+        assert_eq!(Layout::new(4096).next(4097), 8192);
+        assert_eq!(Layout::new(1).start, JOURNAL_HEADER as u64);
     }
 
     #[test]
@@ -1747,25 +1972,34 @@ mod tests {
             file.write_at(target, &record).unwrap();
             let len = file.len().unwrap();
             assert_eq!(
-                find_record_header(&*file, 4, 1, len).unwrap(),
+                find_record_header(&*file, 4, 1, len, 1).unwrap(),
                 Some(target),
                 "target {target}"
             );
             assert_eq!(
-                find_record_header(&*file, 4, target, len).unwrap(),
+                find_record_header(&*file, 4, target, len, 1).unwrap(),
                 Some(target)
             );
             assert_eq!(
-                find_record_header(&*file, 4, target + 1, len).unwrap(),
+                find_record_header(&*file, 4, target + 1, len, 1).unwrap(),
                 None
             );
-            assert_eq!(find_record_header(&*file, 5, 1, len).unwrap(), None);
+            assert_eq!(find_record_header(&*file, 5, 1, len, 1).unwrap(), None);
             assert_eq!(
-                find_record_header(&*file, 4, 1, target + 15).unwrap(),
+                find_record_header(&*file, 4, 1, target + 15, 1).unwrap(),
                 None,
                 "a header cut short is not a header"
             );
-            assert_eq!(find_record_header(&*file, 4, len + 10, len).unwrap(), None);
+            assert_eq!(
+                find_record_header(&*file, 4, len + 10, len, 1).unwrap(),
+                None
+            );
+            // In a journal laid out on units, a record starts on one.
+            assert_eq!(
+                find_record_header(&*file, 4, 1, len, 64).unwrap(),
+                target.is_multiple_of(64).then_some(target),
+                "target {target}"
+            );
         }
     }
 
@@ -1782,10 +2016,10 @@ mod tests {
         assert_eq!(store.live_bytes(), 0);
         assert_eq!(store.config(), &ViewConfig::default());
         assert_eq!(names(&dir), vec![journal_name(0)]);
-        assert_eq!(
-            disk.read_file("v", &journal_name(0)).unwrap(),
-            journal_header(0)
-        );
+        // The header alone in the first write unit of the disk's files.
+        let mut first = journal_header(0, 4096).to_vec();
+        first.resize(4096, 0);
+        assert_eq!(disk.read_file("v", &journal_name(0)).unwrap(), first);
     }
 
     #[test]
@@ -1935,9 +2169,10 @@ mod tests {
                 .commit(&batch(&[(&key, &value)], &[]), Lsn(round + 1))
                 .unwrap();
             generations.push(store.generation());
+            // A record takes a write unit, 4096 bytes, here.
             let threshold = 200.max(3 * store.live_bytes());
             assert!(
-                store.journal_bytes() < threshold + 100,
+                store.journal_bytes() < threshold + 4096,
                 "the journal stays near its threshold"
             );
         }
@@ -2502,10 +2737,8 @@ mod tests {
         held.insert("key-40".into(), value("d"));
         assert!(!store.is_compacting());
         assert_eq!(store.generation(), 1);
-        assert_eq!(
-            store.journal_bytes(),
-            (RECORD_HEADER + RECORD_FIXED + 100) as u64
-        );
+        // The record and the zeros that pad it to the write unit.
+        assert_eq!(store.journal_bytes(), 4096);
         assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
         assert_eq!(listed(&held), entries(&store));
 

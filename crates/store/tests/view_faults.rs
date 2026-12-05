@@ -12,6 +12,12 @@ use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::stores::{IoSteps, StepKind};
 
 const DIR: &str = "view";
+/// The write unit of the simulated disk's files, which a journal lays its
+/// records out on: each starts on a multiple of it, and the header has the
+/// first unit to itself.
+const UNIT: usize = 4096;
+/// The bytes of a journal's header.
+const HEADER: usize = 24;
 const SEEDS: u64 = 300;
 const ROUNDS: usize = 3;
 const COMMITS_PER_ROUND: usize = 14;
@@ -71,10 +77,12 @@ fn read_back(store: &FileViewStore) -> Model {
     }
 }
 
-/// Settings under which a store compacts every few commits.
+/// Settings under which a store compacts every few commits: at every one,
+/// every few and every dozen or so, as each record takes a write unit at
+/// least.
 fn config_of(seed: u64) -> ViewConfig {
     ViewConfig {
-        compact_min_bytes: [300, 1500, 6000][(seed % 3) as usize],
+        compact_min_bytes: [300, 12 << 10, 48 << 10][(seed % 3) as usize],
         compact_ratio: [1, 2, 3][((seed / 3) % 3) as usize],
         ..ViewConfig::default()
     }
@@ -699,7 +707,8 @@ struct Template {
     /// `states[n]` is what the store holds with the first `n` records of
     /// the journal.
     states: Vec<Model>,
-    /// Where each record of the journal starts and ends.
+    /// Where each record of the journal starts and ends, without the
+    /// zeros after it that take it to the next unit.
     records: Vec<(usize, usize)>,
 }
 
@@ -788,12 +797,19 @@ fn template(compacted: bool) -> Template {
         records: Vec::new(),
     };
     let bytes = template.journal_bytes();
+    assert_eq!(bytes[..HEADER], journal_header(generation));
+    assert!(bytes[HEADER..UNIT].iter().all(|&b| b == 0));
     let mut records = Vec::new();
-    let mut at = 20;
+    let mut at = UNIT;
     while at < bytes.len() {
         let end = at + 16 + le_u32(bytes, at + 4) as usize;
         records.push((at, end));
-        at = end;
+        assert!(
+            bytes[end..end.next_multiple_of(UNIT)]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        at = end.next_multiple_of(UNIT);
     }
     assert_eq!(at, bytes.len());
     assert_eq!(records.len(), 4);
@@ -848,10 +864,12 @@ fn expect_cut(template: &Template, bytes: &[u8], records: usize, what: &str) {
         found.describe(),
         model.describe()
     );
+    // The last whole record and the zeros after it, which the open writes
+    // again.
     let end = if records == 0 {
-        20
+        UNIT
     } else {
-        template.records[records - 1].1
+        template.records[records - 1].1.next_multiple_of(UNIT)
     };
     let journal = disk.read_file(DIR, &template.journal).expect("journal");
     assert_eq!(journal.len(), end, "{what}: the journal was not cut back");
@@ -893,7 +911,7 @@ fn a_flipped_byte_in_the_journal_is_reported_unless_it_is_in_the_last_record() {
     for compacted in [false, true] {
         let template = template(compacted);
         let journal = template.journal_bytes();
-        let last = template.records[3].0;
+        let (last, last_end) = template.records[3];
         for offset in 0..journal.len() {
             let what = format!("compacted {compacted}, a flip at offset {offset} of the journal");
             // The flip is made on the disk itself, the way silent corruption
@@ -907,6 +925,16 @@ fn a_flipped_byte_in_the_journal_is_reported_unless_it_is_in_the_last_record() {
                     matches!(opened, Err(StoreError::Corrupt(_))),
                     "{what} was not reported as corruption"
                 );
+            } else if offset >= last_end {
+                // In the zeros after the last record, which the open writes
+                // again with it.
+                let store = opened.unwrap_or_else(|e| panic!("{what}: opening failed: {e}"));
+                assert!(
+                    read_back(&store) == template.states[4],
+                    "{what}: the store does not hold the four batches"
+                );
+                let journal_now = disk.read_file(DIR, &template.journal).expect("journal");
+                assert_eq!(journal_now, journal, "{what}");
             } else {
                 let store = opened.unwrap_or_else(|e| panic!("{what}: opening failed: {e}"));
                 assert!(
@@ -918,16 +946,13 @@ fn a_flipped_byte_in_the_journal_is_reported_unless_it_is_in_the_last_record() {
             }
         }
         // The same through planted bytes, and the store works afterwards.
-        for offset in [
-            last,
-            last + 5,
-            last + 9,
-            last + 13,
-            last + 16,
-            journal.len() - 1,
-        ] {
+        for offset in [last, last + 5, last + 9, last + 13, last + 16, last_end - 1] {
             let what = format!("compacted {compacted}, a flip at offset {offset} of the journal");
             expect_cut(&template, &flipped(journal, offset), 3, &what);
+        }
+        for offset in [last_end, journal.len() - 1] {
+            let what = format!("compacted {compacted}, a flip at offset {offset} of the journal");
+            expect_cut(&template, &flipped(journal, offset), 4, &what);
         }
     }
 }
@@ -962,7 +987,9 @@ fn a_journal_cut_short_opens_with_its_whole_records() {
         let journal = template.journal_bytes();
         for len in 0..journal.len() {
             let what = format!("compacted {compacted}, the journal cut to {len} bytes");
-            if len < 20 {
+            // The header and the zeros after it were synced before the
+            // journal had its name: a journal without them all is damaged.
+            if len < UNIT {
                 expect_corrupt(&template, &template.journal, &journal[..len], &what);
             } else {
                 let records = template.records_within(len);
@@ -1125,9 +1152,11 @@ fn records_that_check_out_but_lie_are_handled_without_trusting_them() {
         let tail = record(generation + 1, end, &good);
         expect_cut(&template, &with(tail), 4, "a record for another generation");
 
-        // A damaged record with a good one after it is corruption.
+        // A damaged record with a good one after it, where the next record
+        // starts, is corruption.
         let mut tail = record_claiming(generation, end, good.len() as u32, 0, &good);
-        let next = end + tail.len() as u64;
+        tail.resize(UNIT, 0);
+        let next = end + UNIT as u64;
         tail.extend(record(
             generation,
             next,
@@ -1209,14 +1238,24 @@ fn entry(key: &[u8], value: &[u8]) -> Vec<u8> {
     entry
 }
 
-/// A journal with only its header.
+/// The header of a journal: its version, its generation and the unit it
+/// lays its records out on.
+fn journal_header(generation: u64) -> Vec<u8> {
+    let mut header = Vec::new();
+    header.extend_from_slice(b"ZRVJ");
+    header.extend_from_slice(&2u32.to_le_bytes());
+    header.extend_from_slice(&generation.to_le_bytes());
+    header.extend_from_slice(&(UNIT as u32).to_le_bytes());
+    let crc = crc32c(&header);
+    header.extend_from_slice(&crc.to_le_bytes());
+    header
+}
+
+/// A journal with only its header, and the zeros after it to the end of
+/// the first unit.
 fn empty_journal(generation: u64) -> Vec<u8> {
-    let mut file = Vec::new();
-    file.extend_from_slice(b"ZRVJ");
-    file.extend_from_slice(&1u32.to_le_bytes());
-    file.extend_from_slice(&generation.to_le_bytes());
-    let crc = crc32c(&file);
-    file.extend_from_slice(&crc.to_le_bytes());
+    let mut file = journal_header(generation);
+    file.resize(UNIT, 0);
     file
 }
 
@@ -1347,7 +1386,7 @@ fn files_that_do_not_fit_together_are_reported() {
 
     // A journal whose first record moves the checkpoint behind the base.
     let mut journal = empty_journal(5);
-    journal.extend(record(5, 20, &payload(39, b"c", b"3")));
+    journal.extend(record(5, UNIT as u64, &payload(39, b"c", b"3")));
     let opened = open_over(&[(BASE_5, &base), (JOURNAL_5, &journal)]);
     assert!(matches!(opened, Err(StoreError::Corrupt(_))));
 
@@ -1395,10 +1434,18 @@ fn large_batch(rng: &mut Rng, model: &Model) -> (ViewBatch, u64) {
 
 #[test]
 fn a_record_torn_by_a_crash_is_cut_off_whatever_the_tear() {
+    // On the disk's write unit, and on none, where records lie back to back.
+    for unit in [UNIT, 1] {
+        torn_records(unit);
+    }
+}
+
+fn torn_records(unit: usize) {
     let (mut cut, mut whole, mut gone) = (0, 0, 0);
     for seed in 0..SEEDS {
-        let what = format!("seed {seed}");
+        let what = format!("unit {unit}, seed {seed}");
         let disk = disk(seed);
+        disk.set_write_unit(unit);
         // At a crash every unsynced write is torn: each of its sectors is
         // kept or lost on its own.
         disk.set_faults(Faults {
@@ -1462,9 +1509,11 @@ fn a_record_torn_by_a_crash_is_cut_off_whatever_the_tear() {
         let store = open(&disk).unwrap_or_else(|e| panic!("{what}: reopening failed: {e}"));
         assert!(read_back(&store) == model, "{what}: wrong state at the end");
     }
+    // A record padded to a unit leaves no trace only if every sector of the
+    // unit is lost, the zeros after it too: rarely.
     assert!(
-        cut >= SEEDS / 3 && whole >= SEEDS / 30 && gone >= SEEDS / 30,
-        "{cut} records were cut off, {whole} survived whole and {gone} left no trace"
+        cut >= SEEDS / 3 && whole >= SEEDS / 30 && (gone >= SEEDS / 30 || unit > 1),
+        "unit {unit}: {cut} records were cut off, {whole} survived whole and {gone} left no trace"
     );
 }
 
@@ -1551,10 +1600,11 @@ fn a_cut_whose_sync_fails_leaves_nothing_that_matters() {
     );
 }
 
-/// Settings under which every third commit compacts first.
+/// Settings under which every third commit compacts first: two records,
+/// which take a write unit each, are enough.
 fn compacting() -> ViewConfig {
     ViewConfig {
-        compact_min_bytes: 300,
+        compact_min_bytes: 2 * UNIT as u64,
         compact_ratio: 0,
         ..ViewConfig::default()
     }
@@ -1869,7 +1919,7 @@ fn a_base_file_of_parts_built_by_hand_is_read_like_the_stores_own() {
 
     // The journal of the generation is replayed on top of the parts.
     let mut journal = empty_journal(5);
-    journal.extend(record(5, 20, &payload(9, b"c", b"three")));
+    journal.extend(record(5, UNIT as u64, &payload(9, b"c", b"three")));
     let store = open_over(&[(BASE_5, &base), (JOURNAL_5, &journal)]).expect("open");
     assert_eq!(store.checkpoint(), Lsn(9));
     assert_eq!(store.get(b"c").expect("get"), Some(b"three".to_vec()));
