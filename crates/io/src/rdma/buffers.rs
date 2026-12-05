@@ -34,7 +34,10 @@
 //! those before the one the provider named as failed, or all of them when it
 //! named none of the chain. A buffer the device may hold is never taken for
 //! free: it waits for its completion, or its pair's destroy, as a posted one
-//! does.
+//! does. A SEND counted posted by a failed post also closes its pair, as
+//! [`Owner::close`] does: the device may hold that SEND or not, and a send
+//! queue's completions are matched by their order, so nothing may be posted
+//! behind it. Its poster hands the pair over, as after any close.
 //!
 //! # The drain
 //!
@@ -358,8 +361,8 @@ pub enum State {
 pub struct Stats {
     /// Completions that named no current posting, dropped.
     pub stale_completions: u64,
-    /// Posts that failed; their requests from the failed one on were not
-    /// posted.
+    /// Posts that failed. The requests the binding counts posted stay
+    /// posted; a SEND among them closes its pair.
     pub post_failed: u64,
     /// Moves of a pair to the error state that failed: the pair was
     /// destroyed without its markers.
@@ -942,7 +945,9 @@ impl<V: Verbs> Owner<V> {
     /// fragment, a probe or an answer. Refused with `EAGAIN` when the pair
     /// has no room for it and with `EMSGSIZE` when it is longer than the
     /// pair's inline bytes; nothing is posted when the newest pair does not
-    /// take posts (`EPIPE`).
+    /// take posts (`EPIPE`). A failure that the provider may have taken the
+    /// SEND with (`posted` is 1) closes the pair ([`Owner::close`]), as for
+    /// [`Writing::post`].
     pub fn post_small(
         &mut self,
         slot: u16,
@@ -979,8 +984,12 @@ impl<V: Verbs> Owner<V> {
                 signaled,
             });
         }
-        if result.is_err() {
+        if let Err(failed) = &result {
             self.stats.post_failed += 1;
+            // As for a SEND from a buffer: nothing behind it.
+            if failed.posted > 0 {
+                self.close(slot);
+            }
         }
         result
     }
@@ -1627,9 +1636,10 @@ impl<V: Verbs> Writing<'_, V> {
 
     /// Posts the first `len` bytes as a SEND, with an immediate value if
     /// given, to the slot's newest pair. On a failure the buffer stays
-    /// `Free` if the provider did not take the request; if it may have, the
-    /// buffer stays posted until its completion or its pair's destroy, as
-    /// the device may still read it.
+    /// `Free` if the provider did not take the request; if it may have
+    /// (`posted` is 1), the buffer stays posted until its completion or its
+    /// pair's destroy, as the device may still read it, and the pair is
+    /// closed ([`Owner::close`]): its poster hands it over.
     pub fn post(self, len: u32, immediate: Option<u32>) -> Result<(), PostFailed> {
         assert!(len <= FRAGMENT, "a SEND fits its buffer");
         let owner = self.owner;
@@ -1672,8 +1682,14 @@ impl<V: Verbs> Writing<'_, V> {
             super::step(1);
             debug_assert_eq!(taken, Some(self.buffer), "the buffer the writer gave");
         }
-        if result.is_err() {
+        if let Err(failed) = &result {
             owner.stats.post_failed += 1;
+            // The device may hold the SEND or not, and a send queue's
+            // completions are matched by their order: nothing may be posted
+            // behind it.
+            if failed.posted > 0 {
+                owner.close(self.slot);
+            }
         }
         result
     }
@@ -1956,6 +1972,10 @@ mod tests {
         /// The next post holds every request it is given, then fails as one
         /// whose `bad_wr` is outside the chain: all of them counted posted.
         pub(crate) post_unknown: bool,
+        /// The next post holds none of the requests it is given, and fails
+        /// as one whose `bad_wr` is outside the chain: all of them counted
+        /// posted all the same.
+        pub(crate) post_lost: bool,
         /// At a pair's move to the error state, the oldest SEND that its
         /// peer holds arrives first, in the pair's oldest receive.
         pub(crate) arrive_at_error: bool,
@@ -2364,16 +2384,23 @@ mod tests {
         }
 
         fn post_recv(&self, qp: &Pair, requests: &[RecvRequest<'_>]) -> Result<(), PostFailed> {
-            let (fails_at, marker_fails, unknown) = {
+            let (fails_at, marker_fails, unknown, lost) = {
                 let faults = &mut self.world().faults;
                 (
                     faults.recv_fails_at,
                     faults.recv_marker_fails,
                     core::mem::take(&mut faults.post_unknown),
+                    core::mem::take(&mut faults.post_lost),
                 )
             };
             if requests.iter().any(|request| request.span().is_none()) {
                 self.world().calls.push("recv_marker");
+            }
+            if lost {
+                return Err(PostFailed {
+                    posted: requests.len(),
+                    failed: Failed::new("ibv_post_recv", libc::ENOMEM),
+                });
             }
             let mut fake = self.qp(qp.0);
             assert!(!fake.destroyed, "a receive posted after the destroy");
@@ -2405,17 +2432,24 @@ mod tests {
         }
 
         fn post_send(&self, qp: &Pair, requests: &[SendRequest<'_>]) -> Result<(), PostFailed> {
-            let (fails_at, marker_fails, lose_sends, unknown) = {
+            let (fails_at, marker_fails, lose_sends, unknown, lost) = {
                 let faults = &mut self.world().faults;
                 (
                     faults.send_fails_at,
                     faults.send_marker_fails,
                     faults.lose_sends,
                     core::mem::take(&mut faults.post_unknown),
+                    core::mem::take(&mut faults.post_lost),
                 )
             };
             if requests.iter().any(|request| request.span().is_none()) {
                 self.world().calls.push("send_marker");
+            }
+            if lost {
+                return Err(PostFailed {
+                    posted: requests.len(),
+                    failed: Failed::new("ibv_post_send", libc::ENOMEM),
+                });
             }
             for (index, request) in requests.iter().enumerate() {
                 let peer = {
@@ -3602,26 +3636,6 @@ mod tests {
         let pair = owner.create_pair(slot).expect("a pair");
         let unknown = || fake.world().faults.post_unknown = true;
 
-        // A SEND from a buffer: the buffer stays posted until its completion.
-        let first_send = SMALL.recv;
-        unknown();
-        let writing = owner.writer(slot).expect("a free send buffer");
-        assert!(writing.post(8, None).is_err());
-        assert_eq!(
-            owner.state(slot, first_send),
-            State::Posted(pair),
-            "the device may hold it"
-        );
-        fake.complete_sends(pair.qp_num, 1);
-        assert_eq!(settle_all(&mut owner), settles(0, 1, 0, 0));
-        assert_eq!(owner.state(slot, first_send), State::Free);
-
-        // A SEND inline: its completion is its own, not stale.
-        unknown();
-        assert!(owner.post_small(slot, b"small", None).is_err());
-        fake.complete_sends(pair.qp_num, 1);
-        assert_eq!(settle_all(&mut owner), settles(0, 0, 0, 0));
-
         // A receive posted again at the end of its loan.
         assert_eq!(owner.post_receives(slot), Ok(4));
         fake.receive(pair.qp_num, b"lent");
@@ -3647,8 +3661,91 @@ mod tests {
         );
         assert_eq!(owner.drain(now), DESTROYED, "proven, before the bound");
         let stats = owner.stats();
-        assert_eq!((stats.post_failed, stats.marker_post_failed), (3, 2));
+        assert_eq!((stats.post_failed, stats.marker_post_failed), (1, 2));
         assert_eq!((stats.past_bound_recv, stats.stale_completions), (0, 0));
+    }
+
+    #[test]
+    fn a_send_whose_failed_post_may_have_queued_it_closes_its_pair() {
+        let (fake, mut owner, slot) = owner(SMALL);
+        let first_send = SMALL.recv;
+        let now = Instant::now();
+        let posted = |result: Result<(), PostFailed>| result.map_err(|failed| failed.posted);
+
+        // A SEND from a buffer that the provider took and failed: the buffer
+        // stays posted, nothing more is posted to the pair, and the SEND's
+        // flush is its own.
+        let first = owner.create_pair(slot).expect("a pair");
+        fake.world().faults.post_unknown = true;
+        let writing = owner.writer(slot).expect("a free send buffer");
+        assert_eq!(posted(writing.post(8, None)), Err(1));
+        assert_eq!(
+            owner.state(slot, first_send),
+            State::Posted(first),
+            "the device may hold it"
+        );
+        assert!(owner.writer(slot).is_none(), "the pair takes no more posts");
+        assert_eq!(
+            owner
+                .post_small(slot, b"small", None)
+                .map_err(|failed| failed.failed.errno()),
+            Err(libc::EPIPE)
+        );
+        assert_eq!(
+            settle_all(&mut owner),
+            settles(0, 1, 1, 0),
+            "the receive marker, and the SEND's own flush"
+        );
+        assert_eq!(owner.state(slot, first_send), State::Free);
+        assert_eq!(owner.hand_over(slot, first.generation, now), Ok(()));
+        assert_eq!(
+            settle_all(&mut owner),
+            settles(0, 0, 1, 0),
+            "the SEND marker"
+        );
+        assert_eq!(owner.drain(now), DESTROYED, "proven, before the bound");
+
+        // A SEND inline that the provider took and failed: the same, and its
+        // flush is its own, not stale.
+        let second = owner.create_pair(slot).expect("a second pair");
+        fake.world().faults.post_unknown = true;
+        assert_eq!(posted(owner.post_small(slot, b"small", None)), Err(1));
+        assert!(owner.writer(slot).is_none(), "the pair takes no more posts");
+        assert_eq!(
+            settle_all(&mut owner),
+            settles(0, 0, 1, 0),
+            "the receive marker, and the SEND's own flush"
+        );
+        assert_eq!(owner.hand_over(slot, second.generation, now), Ok(()));
+        assert_eq!(
+            settle_all(&mut owner),
+            settles(0, 0, 1, 0),
+            "the SEND marker"
+        );
+        assert_eq!(owner.drain(now), DESTROYED, "proven, before the bound");
+
+        // A SEND from a buffer that the provider failed and never took: the
+        // pair is closed all the same, its drain is proven without the SEND,
+        // and the buffer stays posted until the destroy, which frees it.
+        let third = owner.create_pair(slot).expect("a third pair");
+        fake.world().faults.post_lost = true;
+        let writing = owner.writer(slot).expect("a free send buffer");
+        assert_eq!(posted(writing.post(8, None)), Err(1));
+        assert_eq!(owner.state(slot, first_send), State::Posted(third));
+        assert!(owner.writer(slot).is_none(), "the pair takes no more posts");
+        assert_eq!(owner.hand_over(slot, third.generation, now), Ok(()));
+        assert_eq!(settle_all(&mut owner), settles(0, 0, 2, 0), "both markers");
+        assert_eq!(owner.drain(now), DESTROYED, "proven, before the bound");
+        assert_eq!(owner.state(slot, first_send), State::Free);
+        let stats = owner.stats();
+        assert_eq!(
+            (
+                stats.post_failed,
+                stats.past_bound_send,
+                stats.stale_completions
+            ),
+            (3, 1, 0)
+        );
     }
 
     #[test]
