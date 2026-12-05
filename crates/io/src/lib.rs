@@ -22,10 +22,10 @@
 
 #![warn(missing_docs)]
 
-#[cfg(target_os = "linux")]
 mod aligned;
 mod bell;
 mod clock;
+mod direct_read;
 mod flush;
 mod fs;
 pub mod mem;
@@ -36,6 +36,7 @@ pub mod thread;
 #[cfg(target_os = "linux")]
 mod uring;
 
+pub use aligned::{AlignedBuf, AlignedPool};
 pub use bell::Doorbell;
 pub use clock::{Clock, SimClock, SystemClock};
 pub use fs::{Dir, File, IoBuf, Pending, Ready, check_name};

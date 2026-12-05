@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, Thread};
 use std::time::Duration;
 
+use crate::direct_read::DirectReader;
 use crate::flush::FlushCoordinator;
 use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 use crate::thread::CoreSet;
@@ -165,6 +166,12 @@ pub struct StdStats {
     /// Files asked to write past the page cache whose file system says
     /// nothing of how, and that write through it instead.
     pub direct_refused: u64,
+    /// Reads past the page cache ([`File::read_direct`]).
+    pub direct_reads: u64,
+    /// Of `direct_reads`, those off the alignment of such a read, made by
+    /// reading the blocks around them into memory of the file's own and
+    /// copying out what was asked.
+    pub direct_reads_staged: u64,
     /// Full flushes made for asynchronous write-and-syncs that share them
     /// ([`StdOptions::shared_full_flush`]).
     pub shared_flushes: u64,
@@ -197,6 +204,8 @@ pub(crate) struct Counters {
     pub(crate) thread_writes: AtomicU64,
     pub(crate) rings: [AtomicU64; 4],
     pub(crate) direct_refused: AtomicU64,
+    pub(crate) direct_reads: AtomicU64,
+    pub(crate) direct_reads_staged: AtomicU64,
     pub(crate) shared_flushes: AtomicU64,
     pub(crate) shared_flush_waits: AtomicU64,
     pub(crate) shared_flush_gathers: AtomicU64,
@@ -215,6 +224,8 @@ impl Counters {
             thread_writes: self.thread_writes.load(Relaxed),
             rings: std::array::from_fn(|i| self.rings[i].load(Relaxed)),
             direct_refused: self.direct_refused.load(Relaxed),
+            direct_reads: self.direct_reads.load(Relaxed),
+            direct_reads_staged: self.direct_reads_staged.load(Relaxed),
             shared_flushes: self.shared_flushes.load(Relaxed),
             shared_flush_waits: self.shared_flush_waits.load(Relaxed),
             shared_flush_gathers: self.shared_flush_gathers.load(Relaxed),
@@ -548,25 +559,28 @@ impl StdDir {
     }
 
     /// The file `file`, open at `path`, as this directory's options have it.
+    /// Each can be read past the page cache where its file system says how
+    /// ([`File::read_direct`]), whatever the options.
     fn wrap(&self, file: fs::File, path: PathBuf) -> io::Result<Box<dyn File>> {
+        let reader = DirectReader::new(path.clone());
         #[cfg(target_os = "linux")]
         if self.uring {
             let direct = self.opts.direct_io.then_some(path);
-            return Ok(Box::new(crate::uring::UringFile::new(
-                file,
-                self.opts.ring,
-                direct,
-                self.counters.clone(),
-            )));
+            let mut uring =
+                crate::uring::UringFile::new(file, self.opts.ring, direct, self.counters.clone());
+            uring.read_direct_with(reader);
+            return Ok(Box::new(uring));
         }
         let _ = path;
-        Ok(Box::new(StdFile::new(
+        let mut plain = StdFile::new(
             file,
             self.opts.sync,
             self.counters.clone(),
             self.flush.clone(),
             self.syncer.clone(),
-        )))
+        );
+        plain.direct_read = Some(reader);
+        Ok(Box::new(plain))
     }
 }
 
@@ -1034,6 +1048,8 @@ pub(crate) struct StdFile {
     /// The directory's helper thread. After `worker`, so that the file's
     /// senders are gone when the last handle onto it is.
     syncer: Arc<Syncer>,
+    /// Its reads past the page cache, where it was given its path.
+    direct_read: Option<DirectReader>,
 }
 
 impl StdFile {
@@ -1052,6 +1068,7 @@ impl StdFile {
             counters,
             flush,
             syncer,
+            direct_read: None,
         }
     }
 
@@ -1125,6 +1142,20 @@ impl File for StdFile {
             }
         }
         Ok(done)
+    }
+
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match &self.direct_read {
+            Some(reader) => reader.read(&self.file, offset, buf, &self.counters),
+            None => Err(crate::direct_read::no_path()),
+        }
+    }
+
+    fn direct_read_align(&self) -> io::Result<usize> {
+        match &self.direct_read {
+            Some(reader) => reader.align(&self.file),
+            None => Err(crate::direct_read::no_path()),
+        }
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
@@ -1956,5 +1987,62 @@ mod tests {
             vec![inner.join("via"), inner.clone()]
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A file of a directory, written through io_uring with and without
+    /// direct writes, or by a helper thread, reads past the page cache what
+    /// it wrote, at any offset and length, where its file system says how;
+    /// a read on the alignment is made in place, one off it rounded out.
+    #[test]
+    fn a_file_reads_past_the_page_cache_whatever_writes_it() {
+        let content: Vec<u8> = (0..20_000u32).map(|i| (i * 7 + i / 300) as u8).collect();
+        for (tag, uring, direct_io) in [
+            ("read-direct-ring", true, false),
+            ("read-direct-ring-direct", true, true),
+            ("read-direct-thread", false, false),
+        ] {
+            let root = temp_dir(tag);
+            let asked = StdOptions {
+                uring,
+                direct_io,
+                ..opts()
+            };
+            let dir = StdDir::open(&root, asked).unwrap();
+            let mut f = dir.create("f").unwrap();
+            f.write_at(0, &content).unwrap();
+            f.sync().unwrap();
+            let align = match f.direct_read_align() {
+                Ok(align) => align,
+                Err(why) => {
+                    assert_eq!(why.kind(), io::ErrorKind::Unsupported);
+                    assert!(
+                        std::env::var_os("ZR_EXPECT_URING").is_none() || !cfg!(target_os = "linux"),
+                        "the temporary directory takes no read past the page cache: {why}"
+                    );
+                    println!("skipped {tag}: {why}");
+                    let mut buf = [0u8; 4];
+                    let refused = f.read_direct(0, &mut buf).unwrap_err();
+                    assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+                    drop((f, dir));
+                    fs::remove_dir_all(&root).unwrap();
+                    continue;
+                }
+            };
+            let mut aligned = crate::AlignedBuf::new(2 * align, align);
+            assert_eq!(f.read_direct(0, aligned.as_mut_slice()).unwrap(), 2 * align);
+            assert!(aligned.as_slice() == &content[..2 * align]);
+            let mut buf = vec![0u8; 999];
+            assert_eq!(f.read_direct(17, &mut buf).unwrap(), 999);
+            assert!(buf == content[17..1016]);
+            assert_eq!(f.read_direct(19_990, &mut buf).unwrap(), 10);
+            assert!(buf[..10] == content[19_990..]);
+            assert_eq!(f.read_direct(20_000, &mut buf).unwrap(), 0);
+            let stats = dir.stats();
+            assert_eq!(stats.direct_reads, 4, "{tag}");
+            let off = if align > 1 { 3 } else { 0 };
+            assert_eq!(stats.direct_reads_staged, off, "{tag}");
+            drop((f, dir));
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 }

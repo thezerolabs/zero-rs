@@ -83,6 +83,8 @@ use crate::clock::{Clock, SimClock};
 use crate::flush::{gather_bound, smoothed};
 use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 
+mod direct;
+
 /// The unit in which a write can be torn.
 const SECTOR: usize = 512;
 
@@ -259,6 +261,18 @@ pub struct Faults {
     /// it is where it belongs: a batch that passes its checksum at a
     /// position that is not its own (DX16016).
     pub misdirected_write: (u64, u64),
+    /// The chance that a read past the cache ([`File::read_direct`]) is
+    /// answered from the drive's own cache and not from the medium. It then
+    /// sees what a read through the cache sees: a write the drive lost, or
+    /// put astray, since the last crash of the machine, where it belongs.
+    /// Otherwise a read past the cache sees what the medium holds.
+    ///
+    /// It models a drive that answers a read of a block just written from
+    /// its cache, which a later crash or a lost write may drop. It is there
+    /// to find a writer that takes the check of what it read back past the
+    /// cache for proof that the medium holds it, with nothing after that
+    /// to find the loss.
+    pub drive_cache: (u64, u64),
     /// The chance that a synchronous call takes its time: a read, a write,
     /// a sync or a resize of a file, and a sync, a creation, a rename or a
     /// removal in a directory. The call does what it does, and the clock is
@@ -313,6 +327,7 @@ impl Default for Faults {
             rot: (0, 1),
             lost_write: (0, 1),
             misdirected_write: (0, 1),
+            drive_cache: (0, 1),
             stall: (0, 1),
             stall_for: (10_000_000, 5_000_000_000),
             hang: (0, 1),
@@ -382,6 +397,11 @@ pub struct SimStats {
     pub failed_reads: u64,
     /// Bits that flipped under a read ([`Faults::rot`]).
     pub rotted_bits: u64,
+    /// Reads past the cache ([`File::read_direct`]).
+    pub direct_reads: u64,
+    /// Of `direct_reads`, those the drive answered from its own cache
+    /// ([`Faults::drive_cache`]).
+    pub drive_cache_reads: u64,
     /// Writes a sync reported durable that never reached the medium
     /// ([`Faults::lost_write`]).
     pub lost_writes: u64,
@@ -680,6 +700,9 @@ struct Disk {
     /// ([`SimDisk::record_rewrites`]): the directory, the file's name and
     /// the bytes of the sectors at risk.
     rewrites: Option<Vec<(String, String, Range<u64>)>>,
+    /// The writes a test aimed to be lost or put astray
+    /// ([`SimDisk::lose_writes_in`]).
+    aims: direct::Aims,
 }
 
 fn apply(content: &mut Vec<u8>, pend: &Pend) {
@@ -841,13 +864,14 @@ impl Disk {
             let handed = f.handed.drain(..).map(|(_, p)| p);
             for p in handed.chain(f.pending.drain(..)) {
                 let fate = match &p {
-                    Pend::Write { offset, data } if lies && !data.is_empty() => lie(
-                        &mut self.rng,
-                        &self.faults,
-                        *offset as usize,
-                        data.len(),
-                        f.durable.len(),
-                    ),
+                    Pend::Write { offset, data } if self.undisturbed == 0 && !data.is_empty() => {
+                        let (at, len, durable) = (*offset as usize, data.len(), f.durable.len());
+                        match self.aims.fate(&f.dir, &mut self.rng, at, len, durable) {
+                            Some(fate) => fate,
+                            None if lies => lie(&mut self.rng, &self.faults, at, len, durable),
+                            None => Fate::Written,
+                        }
+                    }
                     _ => Fate::Written,
                 };
                 match (fate, &p) {
@@ -1804,6 +1828,7 @@ impl SimDisk {
                 capacity: None,
                 undisturbed: 0,
                 rewrites: None,
+                aims: direct::Aims::default(),
             })),
         }
     }
@@ -2448,6 +2473,17 @@ impl File for SimFile {
         let n = buf.len().min(content.len() - start);
         buf[..n].copy_from_slice(&content[start..start + n]);
         Ok(n)
+    }
+
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.live()?.read_direct(self.id, offset, buf)
+    }
+
+    /// The disk's alignment of direct writes ([`SimDisk::set_direct_align`]):
+    /// the one place a read past the cache of the simulated disk takes its
+    /// alignment. Any offset and length are read all the same.
+    fn direct_read_align(&self) -> io::Result<usize> {
+        Ok(self.live()?.direct_align)
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {

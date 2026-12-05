@@ -43,6 +43,7 @@ use io_uring::{EnterFlags, IoUring, cqueue, opcode, squeue, types};
 
 use crate::aligned::AlignedBuf;
 use crate::bell::Doorbell;
+use crate::direct_read::DirectReader;
 use crate::fs::{File, IoBuf};
 use crate::std_fs::{Counters, RingSetup};
 
@@ -317,6 +318,8 @@ pub(crate) struct UringFile {
     /// The file opened for direct writes, once looked into: `None` inside
     /// if it cannot be.
     direct: OnceCell<Option<Direct>>,
+    /// Its reads past the page cache, where it was given its path.
+    direct_read: Option<DirectReader>,
     counters: Arc<Counters>,
     in_flight: Option<InFlight>,
     /// The submission queue may hold entries the kernel never took. They
@@ -365,6 +368,7 @@ impl UringFile {
             staging: None,
             direct_path,
             direct: OnceCell::new(),
+            direct_read: None,
             counters,
             in_flight: None,
             spoiled: false,
@@ -829,6 +833,20 @@ impl File for UringFile {
         Ok(done)
     }
 
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match &self.direct_read {
+            Some(reader) => reader.read(&self.file, offset, buf, &self.counters),
+            None => Err(crate::direct_read::no_path()),
+        }
+    }
+
+    fn direct_read_align(&self) -> io::Result<usize> {
+        match &self.direct_read {
+            Some(reader) => reader.align(&self.file),
+            None => Err(crate::direct_read::no_path()),
+        }
+    }
+
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.file.write_all_at(data, offset)
     }
@@ -994,6 +1012,22 @@ impl File for UringFile {
 /// few blocks on as few pages as it can be.
 fn mem_align(direct: &Direct) -> usize {
     direct.mem_align.max(4096)
+}
+
+/// The alignment of a read past the page cache of `file`, open at `path`:
+/// of its offset and length, and of its memory, as
+/// [`File::direct_align`] and [`File::direct_mem_align`] are of a write
+/// past it, from what the file system states ([`probe_direct`]). `None`
+/// where it states none. The direct read takes its alignment here alone.
+pub(crate) fn direct_read_unit(file: &fs::File, path: &Path) -> Option<(usize, usize)> {
+    probe_direct(file, path).map(|direct| (direct.align, mem_align(&direct)))
+}
+
+impl UringFile {
+    /// Reads the file past the page cache through `reader`.
+    pub(crate) fn read_direct_with(&mut self, reader: DirectReader) {
+        self.direct_read = Some(reader);
+    }
 }
 
 /// The longest a wait in a ring without a bell lasts. Unparking the thread

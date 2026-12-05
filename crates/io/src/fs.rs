@@ -126,6 +126,34 @@ pub trait File: Send {
     /// is less than `buf.len()` only at the end of the file.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
 
+    /// Reads into `buf` at `offset` past the system's page cache, from the
+    /// device: what the device holds, not what was handed to the system to
+    /// write, so that a write the device lost or put elsewhere shows. Returns
+    /// the number of bytes read, which is less than `buf.len()` only at the
+    /// end of the file.
+    ///
+    /// Any offset and length may be asked for: the file reads the blocks of
+    /// [`File::direct_read_align`] around them and copies out what was
+    /// asked. A read whose offset, length and memory all lie on that
+    /// alignment, into an [`AlignedBuf`](crate::AlignedBuf) say, is made in
+    /// place, without the copy.
+    ///
+    /// The default fails with [`io::ErrorKind::Unsupported`], for a file
+    /// that cannot be read past the page cache. A file never answers it
+    /// through the page cache instead.
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let _ = (offset, buf);
+        Err(no_direct_read())
+    }
+
+    /// The alignment, in bytes, of the offset, the length and the memory of
+    /// a [`File::read_direct`] made in place, found the first time it is
+    /// asked. Fails with [`io::ErrorKind::Unsupported`], saying why, where
+    /// the file cannot be read past the page cache, as the default does.
+    fn direct_read_align(&self) -> io::Result<usize> {
+        Err(no_direct_read())
+    }
+
     /// Writes all of `data` at `offset`, extending the file if needed.
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;
 
@@ -211,6 +239,14 @@ pub trait File: Send {
     }
 }
 
+/// The error of a file that cannot be read past the page cache.
+fn no_direct_read() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this file cannot be read past the page cache",
+    )
+}
+
 /// Checks that `name` is a plain file name: not empty, at most 255 bytes, no
 /// path separator, not `.` or `..`, no NUL.
 pub fn check_name(name: &str) -> io::Result<()> {
@@ -250,5 +286,43 @@ mod tests {
         ] {
             assert!(check_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A file of no back end that reads past the page cache.
+    struct Plain;
+
+    impl File for Plain {
+        fn len(&self) -> io::Result<u64> {
+            Ok(4)
+        }
+        fn read_at(&self, _: u64, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(1);
+            Ok(buf.len())
+        }
+        fn write_at(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_len(&mut self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+        fn begin_write_sync(&mut self, _: u64, _: IoBuf) -> io::Result<()> {
+            Ok(())
+        }
+        fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_read_past_the_page_cache_says_so_and_reads_nothing() {
+        let mut buf = [0u8; 4];
+        let refused = Plain.read_direct(0, &mut buf).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(buf, [0; 4], "not read through the cache instead");
+        let align = Plain.direct_read_align().unwrap_err();
+        assert_eq!(align.kind(), io::ErrorKind::Unsupported);
     }
 }
