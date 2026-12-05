@@ -115,8 +115,8 @@ impl<'f> FileBlocks<'f> {
 
 impl Blocks for FileBlocks<'_> {
     fn read(&self, slot: u32, out: &mut [u8]) -> Result<(), RunError> {
-        let _ = (slot, out, self.file, self.block_size, self.reads);
-        todo!("a block read from a run's file")
+        let at = u64::from(slot) * self.block_size as u64;
+        read_exact(self.file, at, out, self.reads).map_err(RunError::Io)
     }
 }
 
@@ -360,15 +360,29 @@ impl RunWriter {
     /// never started; it is not tried again. [`RunError::Full`] is a refusal: the device had
     /// no room, and the run may be written again once it has.
     pub fn write(&mut self, run: &BuiltRun) -> Result<(), RunError> {
-        let _ = (
-            run,
-            &self.dir,
-            self.reads,
-            &self.spare,
-            &self.buf,
-            &self.checking,
-        );
-        todo!("a run's file written, read back and named")
+        let id = run.footer.id;
+        let written = write_temp(&*self.dir, id, &run.image, &run.layout, &mut self.spare);
+        self.join();
+        written?;
+        let (dir, layout, reads) = (self.dir.clone(), run.layout, self.reads);
+        let mut buf = self.buf.take();
+        let spawned = std::thread::Builder::new()
+            .name("run-read-back".into())
+            .spawn(move || {
+                let outcome = check_and_name(&*dir, id, &layout, reads, &mut buf);
+                (outcome, buf)
+            });
+        match spawned {
+            Ok(handle) => self.checking = Some((id, handle)),
+            // No thread to be had: the read-back is made here.
+            Err(_) => {
+                let mut buf = None;
+                let outcome = check_and_name(&*self.dir, id, &layout, reads, &mut buf);
+                self.buf = buf;
+                self.done.push(Checked { id, outcome });
+            }
+        }
+        Ok(())
     }
 
     /// The outcomes of the read-backs done so far and not yet taken, in the order the files
@@ -426,6 +440,54 @@ pub fn repair(
     footer_hash: Option<&[u8; 32]>,
     reads: Reads,
 ) -> Result<Vec<u32>, RunError> {
-    let _ = (dir, id, block_size, parity, footer_hash, reads);
-    todo!("a run's file repaired")
+    let name = id.file_name();
+    let file = dir.open(&name).map_err(RunError::Io)?;
+    let layout = Layout::for_file(file.len().map_err(RunError::Io)?, block_size, parity)?;
+    let mut buf = None;
+    let unread = read_whole(&*file, &layout, reads, &mut buf)?;
+    drop(file);
+    let len = layout.file_len() as usize;
+    let image = &mut buf.as_mut().expect("read above").as_mut_slice()[..len];
+    let mut damaged = parity::find_damage(image, &layout, id);
+    damaged.extend(unread);
+    damaged.sort_unstable();
+    damaged.dedup();
+    if damaged.is_empty() {
+        return Ok(damaged);
+    }
+    parity::rebuild(image, &layout, id, &damaged)?;
+    parity::check_written(image, &layout, id)?;
+    if let Some(want) = footer_hash {
+        let bs = layout.block_size();
+        let at = layout.trailer_first() as usize * bs;
+        let trailer = Trailer::read(&image[at..len], &layout, id)?;
+        let span = trailer.index_first as usize * bs..layout.content() as usize * bs;
+        if footer::footer_hash(&image[span]) != *want {
+            return Err(FormatError::Damaged {
+                what: "a run file rebuilt",
+                why: "its index and footer are not those its list names",
+            }
+            .into());
+        }
+    }
+    write_temp(dir, id, image, &layout, &mut Vec::new())?;
+    let mut back = None;
+    let found = read_back(dir, &id.temp_name(), id, &layout, reads, &mut back);
+    match found {
+        Ok(found) if found.is_empty() => {}
+        Ok(found) => {
+            let _ = dir.remove(&id.temp_name());
+            return Err(RunError::ReadBack {
+                file: id,
+                damaged: found,
+            });
+        }
+        Err(e) => {
+            let _ = dir.remove(&id.temp_name());
+            return Err(e);
+        }
+    }
+    dir.rename(&id.temp_name(), &name).map_err(RunError::Io)?;
+    dir.sync().map_err(RunError::Io)?;
+    Ok(damaged)
 }
