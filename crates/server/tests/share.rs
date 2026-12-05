@@ -174,7 +174,8 @@ fn over_http1_a_body_past_the_share_while_it_arrives_is_answered_413_and_the_con
         Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionReset, "{e}"),
     }
 
-    drop((reader, upload));
+    drop(reader);
+    drop(upload);
     wait_for("the budget to come back", || server.memory_held() == 0);
     server.shutdown();
     runtime.shutdown();
