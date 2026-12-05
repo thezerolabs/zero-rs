@@ -20,13 +20,16 @@ const SECRET: u64 = 0x1b7e_44d9_a3c6_05f2;
 
 const DIR: &str = "wal";
 
-/// A disk whose files take direct writes aligned to 512 or 4096 bytes, so
-/// that the log pads its batches, and on which a crash can leave a sector
-/// that a torn write covered in part as noise.
+/// A disk whose files take direct writes aligned to 512 or 4096 bytes and
+/// report that as their write unit, so that the log pads its batches to
+/// it, and on which a crash can leave a sector that a torn write covered in
+/// part as noise.
 fn sim(seed: u64) -> (SimDisk, SimClock) {
     let clock = SimClock::new(0);
     let disk = SimDisk::new(seed, clock.clone());
-    disk.set_direct_align([512, 4096][(seed % 2) as usize]);
+    let align = [512, 4096][(seed % 2) as usize];
+    disk.set_direct_align(align);
+    disk.set_write_unit(align);
     disk.set_faults(Faults {
         crash_scramble: (1, 2),
         ..Faults::default()

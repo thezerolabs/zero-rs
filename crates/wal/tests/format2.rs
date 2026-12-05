@@ -446,9 +446,13 @@ fn a_last_segment_of_format_2_that_holds_only_its_header_is_followed_from_the_sa
     let mut wal = open(&disk).unwrap();
     assert_eq!(read_all(&wal).unwrap(), model);
 
-    // Released up to the new segment, the empty one goes with the rest.
+    // Released up to the new segment, the empty one goes with the rest. Two
+    // are left: each batch is padded to the end of its segment of 4 KiB, one
+    // write unit, so the new segment holds the first new record and the one
+    // after it the second.
     wal.release_before(Lsn(6)).unwrap();
-    assert_eq!(wal.segments(), 1);
+    assert_eq!(wal.segments(), 2);
+    assert!(!disk.dir("wal").exists(&name(2)).unwrap());
     drop(wal);
     let wal = open(&disk).unwrap();
     assert_eq!(wal.first(), Lsn(6));
@@ -716,7 +720,11 @@ fn a_batch_of_format_2_in_a_segment_of_format_3_is_not_one_of_its_batches() {
     // where a batch belongs: bytes that are no batch, since the segment's
     // batches are sealed with the log's secret. After the last batch, with
     // nothing but zeros after them, they are what a write cut short leaves.
+    // The log is written unpadded, as logs were before their batches were
+    // padded to the write unit (D499), so that its last batch ends inside
+    // its segment's one unit; such a log is still read.
     let (disk, clock) = sim(8);
+    disk.set_write_unit(1);
     let mut wal = open(&disk).unwrap();
     append(&mut wal, &clock, &[b"a".to_vec(), b"b".to_vec()]).unwrap();
     let chain = wal.last_chain_hash();

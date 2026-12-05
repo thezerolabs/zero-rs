@@ -4,7 +4,9 @@
 //! The log on its own writes format 3 and knows formats 1 to 3, and nothing
 //! of that may move: the bytes it writes are pinned here as they were
 //! before format 4 existed, and so is what it makes of a segment whose
-//! header says 4.
+//! header says 4. They are pinned as a log writes them unpadded, as every
+//! log did before its batches were padded to the write unit (D499), and as
+//! it writes them padded.
 
 use zr_base::crc32c;
 use zr_core::{Log, LogError, Lsn, Records};
@@ -47,8 +49,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The first segment of a log of two batches, to the end of its data: the
-/// segment header, then the batches one after the other.
+/// The first segment of a log of two batches, written unpadded, to the end
+/// of its data: the segment header, then the batches one after the other.
 const WRITTEN: &str = concat!(
     "5a5257414c000003010000000000000001000000000000000010000000000000",
     "00000000000000000000000000000000f4e7c25e6b0ec952000000006f1c1312",
@@ -58,9 +60,34 @@ const WRITTEN: &str = concat!(
     "0000515b22c800000000f8a4c626050000007468726565",
 );
 
+/// The two segments of the same log padded to the simulated disk's write
+/// unit, 4 KiB, to the end of their data. A segment of 4 KiB is one unit:
+/// the first batch is padded to the end of the first segment, and the
+/// second opens the second. Each batch header says the length of its
+/// padding in the high half of its bytes 40..44, under its seal; nothing
+/// else differs from [`WRITTEN`] but the header of the second segment.
+const PADDED: [&str; 2] = [
+    concat!(
+        "5a5257414c000003010000000000000001000000000000000010000000000000",
+        "00000000000000000000000000000000f4e7c25e6b0ec952000000006f1c1312",
+        "5a52423302000000010000000000000000000000000000000000000000000000",
+        "0e00000061032bd10000820f4684b964030000006f6e650300000074776f",
+    ),
+    concat!(
+        "5a5257414c000003020000000000000003000000000000000010000000000000",
+        "0000000000000000ec498292ccb5195df4e7c25e6b0ec95200000000c190b7aa",
+        "5a5242330100000003000000000000000000000000000000ec498292ccb5195d",
+        "09000000515b22c80000870fbb61e6b7050000007468726565",
+    ),
+];
+
 #[test]
 fn a_log_on_its_own_writes_the_bytes_it_wrote_before_a_replica_had_segments() {
     let (disk, clock) = sim();
+    // Files that report a write unit of 1, to which the log pads nothing,
+    // as it wrote every batch before its batches were padded to the write
+    // unit (D499).
+    disk.set_write_unit(1);
     let mut wal = open(&disk).unwrap();
     assert_eq!(append(&mut wal, &clock, &[b"one", b"two"]), Lsn(2));
     assert_eq!(append(&mut wal, &clock, &[b"three"]), Lsn(3));
@@ -69,6 +96,22 @@ fn a_log_on_its_own_writes_the_bytes_it_wrote_before_a_replica_had_segments() {
     assert_eq!(file.len() as u64, SIZE);
     let data = file.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
     assert_eq!(hex(&file[..data]), WRITTEN);
+}
+
+#[test]
+fn a_log_on_its_own_pads_its_batches_to_the_write_unit_and_writes_the_same_bytes_besides() {
+    let (disk, clock) = sim();
+    let mut wal = open(&disk).unwrap();
+    assert_eq!(append(&mut wal, &clock, &[b"one", b"two"]), Lsn(2));
+    assert_eq!(append(&mut wal, &clock, &[b"three"]), Lsn(3));
+    drop(wal);
+    for (i, pinned) in PADDED.iter().enumerate() {
+        let name = format!("{:010}.seg", i + 1);
+        let file = disk.read_file("wal", &name).unwrap();
+        assert_eq!(file.len() as u64, SIZE, "{name}");
+        let data = file.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+        assert_eq!(hex(&file[..data]), *pinned, "{name}");
+    }
 }
 
 /// The first 64 bytes of a segment as a replica's log starts one: the

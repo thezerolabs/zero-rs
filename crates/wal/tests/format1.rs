@@ -356,9 +356,14 @@ fn a_last_segment_of_format_1_that_holds_only_its_header_is_followed_from_the_sa
     let mut wal = open(&disk).unwrap();
     assert_eq!(read_all(&wal).unwrap(), model);
 
-    // Released up to the new segment, the empty one goes with the rest.
+    // Released up to the new segment, the empty one goes with the rest. Two
+    // are left: each batch is padded to the end of its segment of 4 KiB, one
+    // write unit, so the new segment holds the first new record and the one
+    // after it the second.
     wal.release_before(Lsn(6)).unwrap();
-    assert_eq!(wal.segments(), 1);
+    assert_eq!(wal.segments(), 2);
+    assert!(!disk.dir("wal").exists(&name(2)).unwrap());
+    assert!(disk.dir("wal").exists(&name(4)).unwrap());
     drop(wal);
     let wal = open(&disk).unwrap();
     assert_eq!(wal.first(), Lsn(6));

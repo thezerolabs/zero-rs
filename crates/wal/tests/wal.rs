@@ -12,7 +12,9 @@ use zr_io::{Dir, Faults, File, Pending, Ready, SimClock, SimDisk, StdDir, StdOpt
 
 use zero_rs_wal::{Wal, WalConfig};
 
-const SEGMENT: u64 = 4096;
+/// Three units of the simulated disk's write unit, 4 KiB, to which each
+/// batch is padded: three of the records of [`fill`] fill a segment.
+const SEGMENT: u64 = 3 * 4096;
 
 fn sim(seed: u64) -> (SimDisk, SimClock) {
     let clock = SimClock::new(0);
@@ -528,7 +530,10 @@ fn a_failed_write_stops_the_log() {
             model.push(vec![i; 700]);
         }
         disk.fail_next_writes(1);
-        let doubt = vec![vec![9u8; 700], vec![8u8; 700]];
+        // Two records that fill the unit the batch starts on, 4 KiB, with
+        // its header and their lengths: the batch has no padding, so every
+        // part of its write but the whole lacks some of the batch.
+        let doubt = vec![vec![9u8; 2020], vec![8u8; 2020]];
         assert!(append(&mut wal, &clock, &doubt).is_err());
         assert!(wal.is_stopped());
         assert!(matches!(
@@ -818,8 +823,11 @@ const FIRST_SEGMENT: &str = "0000000001.seg";
 /// Writes two or three batches, the second of which has its header start on
 /// the last byte of the first sector: 64 bytes of segment header, 48 of
 /// batch header and 4 of length leave 395 bytes for a record that ends the
-/// first batch at offset 511.
+/// first batch at offset 511. The log is written unpadded, as logs were
+/// before their batches were padded to the write unit (D499), which is the
+/// layout these tests damage; such a log is still read.
 fn across_a_boundary(disk: &SimDisk, clock: &SimClock, third: bool) {
+    disk.set_write_unit(1);
     let mut wal = open(disk).unwrap();
     append(&mut wal, clock, &[vec![7u8; 395]]).unwrap();
     append(&mut wal, clock, &[b"second".to_vec()]).unwrap();
@@ -886,8 +894,10 @@ fn a_last_header_torn_at_a_sector_boundary_is_cut_off_either_way() {
 }
 
 /// Three batches in the first segment, the second starting at offset 512,
-/// the start of the second sector, and the third at 1148.
+/// the start of the second sector, and the third at 1148. The log is
+/// written unpadded, as in [`across_a_boundary`].
 fn three_batches(disk: &SimDisk, clock: &SimClock) {
+    disk.set_write_unit(1);
     let mut wal = open(disk).unwrap();
     append(&mut wal, clock, &[vec![7u8; 396]]).unwrap();
     append(&mut wal, clock, &[vec![8u8; 584]]).unwrap();

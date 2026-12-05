@@ -200,10 +200,12 @@ fn a_first_segment_that_holds_only_its_header_is_followed_from_the_same_position
 fn a_segment_that_holds_batches_is_not_followed_from_the_same_position() {
     let (disk, clock) = sim(2);
     let mut wal = open(&disk, SECRET, SMALL).unwrap();
-    for i in 0..12u8 {
+    // Batches until the log has a second segment.
+    let mut i = 0u8;
+    while wal.segments() < 2 {
         append(&mut wal, &clock, &[vec![i; 500]]).unwrap();
+        i += 1;
     }
-    assert_eq!(wal.segments(), 2);
     drop(wal);
     // Segment 2 starts where segment 1 ends. Made to start where segment 1
     // starts, under a checksum that passes, it does not continue the log.

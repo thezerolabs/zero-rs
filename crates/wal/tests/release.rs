@@ -18,8 +18,9 @@ use zr_io::{SimClock, SimDisk};
 
 use zero_rs_wal::{LogSecret, Wal, WalConfig};
 
-/// Small segments: four of the records below fill one.
-const SMALL: u64 = 4096;
+/// Small segments: four of the records below fill one, each in a batch
+/// padded to a write unit of the simulated disk, 4 KiB.
+const SMALL: u64 = 4 * 4096;
 
 const SECRET: u64 = 0x3d1f_86a2_c07b_e954;
 

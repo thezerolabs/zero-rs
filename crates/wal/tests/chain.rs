@@ -12,7 +12,9 @@ use zr_io::{SimClock, SimDisk};
 
 use zero_rs_wal::{BatchInfo, Wal, WalConfig};
 
-const SEGMENT: u64 = 4096;
+/// Three units of the simulated disk's write unit, 4 KiB, to which each
+/// batch is padded: three batches fill a segment.
+const SEGMENT: u64 = 3 * 4096;
 
 fn sim(seed: u64) -> (SimDisk, SimClock) {
     let clock = SimClock::new(0);
@@ -145,7 +147,9 @@ fn headers(disk: &SimDisk) -> Vec<Header> {
                 file: file.clone(),
                 at,
             });
-            at += 48 + u32_at(&bytes, at + 32) as usize;
+            // The header, the body and the padding, whose length is the
+            // high half of bytes 40..44.
+            at += 48 + u32_at(&bytes, at + 32) as usize + (u32_at(&bytes, at + 40) >> 16) as usize;
         }
     }
     found
