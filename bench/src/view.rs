@@ -40,10 +40,15 @@
 //!   thread of their own; none by default.
 //!
 //! A run that would write more than half the bytes free under `--dir` is
-//! refused before it writes. A run removes its view once it is measured. A
-//! run cut short, by a panic or by SIGINT or SIGTERM, also removes what else
-//! it wrote from nothing, its log too, and ends with 128 and the signal's
-//! number when a signal cut it short. A log it found, or extended, is kept.
+//! refused before it writes. A run makes its view, and a log it writes from
+//! nothing, each in a folder of its own, `--dir`/view and `--dir`/log, and
+//! `--dir` too when it is not there; one that is there already, even empty,
+//! is refused before anything is written, and left. A run removes its view
+//! once it is measured. A run cut short, by a panic or by SIGINT or SIGTERM,
+//! also removes the other folders it made, whole, however far it got in
+//! them, and ends with 128 and the signal's number when a signal cut it
+//! short; a signal ignored when the run started, as by a command run in the
+//! background, is left so. A log it found, or extended, is kept.
 //!
 //! What it measures, in this order:
 //!
@@ -131,9 +136,13 @@ const LOG_SLACK: u64 = 128 << 20;
 const JOURNAL_ENTRY: u64 = ENTRY + 16;
 /// The bytes the map view's files may hold beyond its entries.
 const VIEW_SLACK: u64 = 2 << 20;
-/// Cuts a run short after take-in, for tests: `panic` panics, `wait` waits
-/// to be stopped by a signal.
+/// Cuts a run short, for tests, as [`Fail`] says.
 const FAIL: &str = "ZR_BENCH_VIEW_FAIL";
+/// The size of a log segment when [`FAIL`] asks for a signal as the log is
+/// written: small, so that new segment files are made all the while.
+const SMALL_SEGMENT: u64 = 1 << 20;
+/// How many times a folder is removed again while it is there.
+const PASSES: usize = 16;
 /// Marks a key the view lacks. A key at random takes its first bytes from
 /// its index with this bit set, which no index of a key it holds has.
 const ABSENT: u64 = 1 << 63;
@@ -218,12 +227,79 @@ fn remove_all(path: &Path) -> std::io::Result<()> {
     fs::remove_dir_all(path)
 }
 
-/// Removes the folder `path` with `pass`.
+/// Removes the folder `path` with `pass`, again while it is there, up to
+/// [`PASSES`] times. A pass fails when a file is made in the folder during
+/// it, as the run's own thread goes on writing until the process ends. Once
+/// the folder is gone nothing more is made in it: the run makes its folders
+/// only under the list's lock, which a run stopped by a signal holds from
+/// the removal to its end.
 fn remove_folder_by(
     path: &Path,
     mut pass: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    pass(path)
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        let Err(e) = pass(path) else {
+            return Ok(());
+        };
+        if fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            return Ok(());
+        }
+        if passes == PASSES {
+            return Err(e);
+        }
+    }
+}
+
+/// Refuses the folder `path`, which the run would make for `what`, if it is
+/// there already: the run makes such a folder its own and removes it whole,
+/// and one that was there before is not the run's to fill or to remove.
+fn refuse_if_there(path: &Path, what: &str) {
+    assert!(
+        fs::symlink_metadata(path).is_err(),
+        "{}: is there already; the run makes {what} in a folder of its own: remove it, or \
+         name another --dir",
+        path.display()
+    );
+}
+
+/// Makes the folder `path`, which must not be there, and lists it in
+/// `list`: the caller holds the list's lock, so that a run stopped
+/// meanwhile removes the folder once it is made, and nothing makes it again.
+fn make_own(path: &Path, list: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    fs::create_dir(path)?;
+    list.push(path.to_path_buf());
+    Ok(())
+}
+
+/// How a test cuts a run short, as [`FAIL`] asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fail {
+    /// `panic`: a panic after take-in.
+    Panic,
+    /// `wait`: a wait after take-in, until a signal stops the run.
+    Wait,
+    /// `term-while-writing` or `int-while-writing`: the signal named, which
+    /// the run sends itself as it writes its log from nothing, once the log
+    /// has made a new segment file; the run goes on writing, with segments
+    /// of [`SMALL_SEGMENT`], then waits until the signal stops it.
+    WhileWriting(&'static str),
+}
+
+impl Fail {
+    fn asked() -> Option<Fail> {
+        match std::env::var(FAIL).as_deref() {
+            Err(_) => None,
+            Ok("panic") => Some(Fail::Panic),
+            Ok("wait") => Some(Fail::Wait),
+            Ok("term-while-writing") => Some(Fail::WhileWriting("TERM")),
+            Ok("int-while-writing") => Some(Fail::WhileWriting("INT")),
+            Ok(other) => {
+                panic!("{FAIL}={other}: panic, wait, term-while-writing or int-while-writing")
+            }
+        }
+    }
 }
 
 /// Removes what a run cut short leaves, on a panic, and what it leaves at
@@ -672,11 +748,6 @@ fn open_store(kind: StoreKind, dir: Option<&Arc<dyn Dir>>) -> Box<dyn ViewStore>
     }
 }
 
-/// Whether `path` is a folder with anything in it.
-fn holds_anything(path: &Path) -> bool {
-    fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
-}
-
 /// The bytes of the files under `path`.
 fn bytes_under(path: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(path) else {
@@ -706,36 +777,58 @@ struct DiskLog {
 
 /// Opens the log under `--dir`/log, and writes the records it lacks of the
 /// first `options.records`. A log written for other keys is refused.
-fn disk_log(options: &ViewOptions) -> DiskLog {
+fn disk_log(options: &ViewOptions, fail: Option<Fail>) -> DiskLog {
     let shape = options.shape;
     let asked = shape.describe();
     let mark = options.under("log-written-for");
     let path = options.under("log");
-    match fs::read_to_string(&mark) {
-        Ok(found) => assert!(
-            found.trim() == asked,
-            "{}: the log there was written for {}; this run asks for {asked}",
-            path.display(),
-            found.trim()
-        ),
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+    let fresh = match fs::read_to_string(&mark) {
+        Ok(found) => {
             assert!(
-                !holds_anything(&path),
-                "{}: holds a log this load did not write",
-                path.display()
+                found.trim() == asked,
+                "{}: the log there was written for {}; this run asks for {asked}",
+                path.display(),
+                found.trim()
             );
-            leave().if_cut_short.extend([path.clone(), mark.clone()]);
-            fs::create_dir_all(&path)
-                .and_then(|()| fs::write(&mark, format!("{asked}\n")))
-                .unwrap_or_else(|e| panic!("{}: {e}", mark.display()));
+            false
         }
+        Err(e) if e.kind() == ErrorKind::NotFound => true,
         Err(e) => panic!("{}: {e}", mark.display()),
-    }
-    let mut storage = DirStorage::open_with(&path, options.io)
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let mut log = storage
-        .log(0)
-        .unwrap_or_else(|e| panic!("{}: the log did not open: {e}", path.display()));
+    };
+    let signal = match fail {
+        Some(Fail::WhileWriting(signal)) => {
+            assert!(
+                fresh,
+                "{FAIL}: a signal as the log is written needs a log written from nothing"
+            );
+            Some(signal)
+        }
+        _ => None,
+    };
+    let segment = signal.map(|_| SMALL_SEGMENT);
+    // A log written from nothing: its folder and its mark are made and
+    // listed, and the log opened, under the list's lock, so that a run
+    // stopped meanwhile removes them once they are made, and nothing makes
+    // the folder again.
+    let opened = if fresh {
+        let mut leave = leave();
+        make_own(&path, &mut leave.if_cut_short)
+            .and_then(|()| {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&mark)?;
+                leave.if_cut_short.push(mark.clone());
+                file.write_all(format!("{asked}\n").as_bytes())
+            })
+            .map_err(|e| format!("{}: {e}", path.display()))
+            .and_then(|()| open_log(&path, options, segment))
+    } else {
+        open_log(&path, options, segment)
+    };
+    let mut log = opened.unwrap_or_else(|e| panic!("{e}"));
+    let files_at_open = files_under(&path);
+    let mut sent = false;
     let have = log.last().0;
     if have > 0 {
         let mut expected = Vec::new();
@@ -775,6 +868,22 @@ fn disk_log(options: &ViewOptions) -> DiskLog {
         }
         append(log.as_mut(), &batch).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         at = end + 1;
+        if let Some(signal) = signal
+            && !sent
+            && files_under(&path) >= files_at_open + 2
+        {
+            send_self(signal);
+            sent = true;
+        }
+    }
+    if let Some(signal) = signal {
+        assert!(
+            sent,
+            "{FAIL}: the log made no new segment file as it was written"
+        );
+        eprintln!("the run has written its log and waits for SIG{signal}, as {FAIL} asks");
+        std::thread::sleep(Duration::from_secs(60));
+        panic!("SIG{signal} did not stop the run in 60 s, as {FAIL} asks");
     }
     let write_time = start.elapsed();
     DiskLog {
@@ -784,6 +893,50 @@ fn disk_log(options: &ViewOptions) -> DiskLog {
         write_time,
         disk_bytes: bytes_under(&path),
     }
+}
+
+/// Opens the log under `path` as `options` ask, with segments of `segment`
+/// bytes when it is given.
+fn open_log(
+    path: &Path,
+    options: &ViewOptions,
+    segment: Option<u64>,
+) -> Result<Box<dyn Log>, String> {
+    let mut storage =
+        DirStorage::open_with(path, options.io).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(segment) = segment {
+        storage.segment_size = segment;
+    }
+    storage
+        .log(0)
+        .map_err(|e| format!("{}: the log did not open: {e}", path.display()))
+}
+
+/// The files under `path`, in all its folders.
+fn files_under(path: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => files_under(&entry.path()),
+            Ok(_) => 1,
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Sends the run `signal`, TERM or INT, as [`FAIL`] asks.
+fn send_self(signal: &str) {
+    eprintln!("the run sends itself SIG{signal} as it writes its log, as {FAIL} asks");
+    let sent = std::process::Command::new("kill")
+        .args([format!("-{signal}"), std::process::id().to_string()])
+        .status();
+    assert!(
+        sent.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "kill -{signal}: {sent:?}"
+    );
 }
 
 /// A reader of the log that ends at `last`: of the log on disk when there
@@ -950,35 +1103,46 @@ fn measure(options: &ViewOptions) -> Figures {
 
     // What the run wrote is removed as it ends, however it ends.
     let _cleanup = Cleanup;
+    let fail = Fail::asked();
 
-    // Refuse a view folder that holds a view, and a run the disk has no room
-    // for, before anything is written.
+    // Refuse a folder the run would make that is there already, and a run
+    // the disk has no room for, before anything is written.
     let view_path = options.store.keeps_files().then(|| options.under("view"));
     if let Some(path) = &view_path {
-        assert!(
-            !holds_anything(path),
-            "{}: holds a view already; remove it, or name another --dir",
-            path.display()
-        );
+        refuse_if_there(path, "its view");
+    }
+    if options.disk_log && fs::symlink_metadata(options.under("log-written-for")).is_err() {
+        refuse_if_there(&options.under("log"), "a log it writes from nothing");
     }
     let room = check_room(options);
+    // `--dir`, when it is not there, is made the run's own; the folders
+    // above it are made too, and kept.
     if let Some(dir) = options.dir.as_ref().filter(|_| options.on_disk())
-        && !dir.exists()
+        && fs::symlink_metadata(dir).is_err()
     {
-        leave().if_cut_short.push(dir.clone());
-    }
-    if let Some(path) = &view_path {
-        leave().at_end.push(path.clone());
+        if let Some(up) = dir.parent().filter(|up| !up.as_os_str().is_empty()) {
+            fs::create_dir_all(up).unwrap_or_else(|e| panic!("{}: {e}", up.display()));
+        }
+        let made = make_own(dir, &mut leave().if_cut_short);
+        if let Err(e) = made
+            && e.kind() != ErrorKind::AlreadyExists
+        {
+            panic!("{}: {e}", dir.display());
+        }
     }
 
     // The log.
-    let mut disk = options.disk_log.then(|| disk_log(options));
+    let mut disk = options.disk_log.then(|| disk_log(options, fail));
 
-    // The view, empty at `from`.
+    // The view, empty at `from`, in a folder made and listed, and opened,
+    // under the list's lock.
     let before = resident();
     let view_dir: Option<Arc<dyn Dir>> = view_path.as_ref().map(|path| {
-        let dir: Arc<dyn Dir> =
-            StdDir::open(path, options.io).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let opened = {
+            let mut leave = leave();
+            make_own(path, &mut leave.at_end).and_then(|()| StdDir::open(path, options.io))
+        };
+        let dir: Arc<dyn Dir> = opened.unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         dir
     });
     let mut store = open_store(options.store, view_dir.as_ref());
@@ -1048,15 +1212,14 @@ fn measure(options: &ViewOptions) -> Figures {
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     });
-    match std::env::var(FAIL).as_deref() {
-        Ok("panic") => panic!("cut short after take-in, as {FAIL} asks"),
-        Ok("wait") => {
+    match fail {
+        Some(Fail::Panic) => panic!("cut short after take-in, as {FAIL} asks"),
+        Some(Fail::Wait) => {
             eprintln!("the run waits, as {FAIL} asks");
             std::thread::sleep(Duration::from_secs(600));
             panic!("no signal came in 600 s, as {FAIL} asks");
         }
-        Ok(other) => panic!("{FAIL}={other}: panic or wait"),
-        Err(_) => {}
+        Some(Fail::WhileWriting(_)) | None => {}
     }
     let (tenth_start, tenth_at) = last_tenth.unwrap_or((start, from));
     let last_tenth = (records - tenth_at, end - tenth_start);
@@ -1608,7 +1771,9 @@ mod tests {
             busy_lookups: 0,
             scan: 0,
         };
-        let mut disk = disk_log(&options);
+        // The run makes `--dir` before it writes its log there.
+        fs::create_dir_all(&dir).expect("the folder");
+        let mut disk = disk_log(&options, None);
         assert_eq!(disk.made, "written");
         let view = SharedView::new(Box::new(MemViewStore::new()));
         let mut follower = ViewFollower::new(
