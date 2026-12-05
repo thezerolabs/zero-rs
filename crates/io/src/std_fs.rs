@@ -193,9 +193,10 @@ pub struct StdStats {
     /// Of `direct_writes`, those made from a copy of the buffer, in memory
     /// of the file's own on the alignment such a write needs.
     pub direct_staged: u64,
-    /// Bytes of padding in the asynchronous writes through io_uring, as the
-    /// writers said: a log pads its batches to the alignment a write past
-    /// the page cache needs ([`File::direct_align`](crate::File::direct_align)).
+    /// Bytes of padding in the asynchronous writes, through io_uring or the
+    /// helper thread, as the writers said: a log pads its batches to its
+    /// files' write unit ([`File::write_unit`](crate::File::write_unit)),
+    /// whether the writes go past the page cache or through it.
     pub padding_bytes: u64,
     /// Asynchronous writes through io_uring as a write with a sync after it.
     pub paired_writes: u64,
@@ -1295,6 +1296,27 @@ impl File for StdFile {
         Ok(())
     }
 
+    /// As the default, and counts `pad` as padding, as a file through
+    /// io_uring does.
+    fn begin_write_sync_from(
+        &mut self,
+        offset: u64,
+        mut buf: IoBuf,
+        from: usize,
+        pad: usize,
+    ) -> io::Result<()> {
+        if from > buf.len() || pad > buf.len() - from {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a write that starts, or has its padding start, past the end of its buffer",
+            ));
+        }
+        buf.drain(..from);
+        self.begin_write_sync(offset, buf)?;
+        self.counters.padding_bytes.fetch_add(pad as u64, Relaxed);
+        Ok(())
+    }
+
     fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
         if !self.in_flight {
             return None;
@@ -1681,6 +1703,33 @@ mod tests {
             stats.shared_flush_waits
         );
         assert_eq!(stats.thread_writes, 4 * rounds);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_helper_thread_counts_the_padding_its_writers_say_they_wrote() {
+        let root = temp_dir("pad");
+        let options = StdOptions {
+            uring: false,
+            ..opts()
+        };
+        let dir = StdDir::open(&root, options).unwrap();
+        let mut f = dir.create("log").unwrap();
+        let mut buf = vec![7u8; 100];
+        buf.extend([0u8; 4000]);
+        f.begin_write_sync_from(0, buf, 0, 4000).unwrap();
+        wait(&mut *f).1.unwrap();
+        f.begin_write_sync_from(4096, vec![1u8; 4096], 96, 0)
+            .unwrap();
+        wait(&mut *f).1.unwrap();
+        let bad = f.begin_write_sync_from(8096, vec![1u8; 10], 4, 7);
+        assert_eq!(bad.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let stats = dir.stats();
+        assert_eq!((stats.thread_writes, stats.padding_bytes), (2, 4000));
+        assert_eq!(f.len().unwrap(), 4096 + 4000);
+        let mut back = vec![0u8; 101];
+        assert_eq!(f.read_at(0, &mut back).unwrap(), 101);
+        assert!(back[..100].iter().all(|b| *b == 7) && back[100] == 0);
         fs::remove_dir_all(&root).unwrap();
     }
 

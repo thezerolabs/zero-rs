@@ -103,7 +103,10 @@ pub trait Dir: Send + Sync + 'static {
     /// now or later, reports this same unit, whether it writes through the
     /// page cache or past it: where the two ways could differ, this is the
     /// larger, and a file whose direct writes would need a larger one writes
-    /// through the page cache instead. A power of two.
+    /// through the page cache instead. A power of two, and a multiple of
+    /// every alignment its files' way past the page cache asks for, so that
+    /// a store can lay out and read its files on it (see
+    /// [`File::write_unit`]).
     ///
     /// No default: a directory that wraps another reports the other's.
     fn write_unit(&self) -> usize;
@@ -277,6 +280,15 @@ pub trait File: Send {
     /// less than [`MIN_WRITE_UNIT`](crate::MIN_WRITE_UNIT) for a file on a
     /// real disk. A power of two, and the same as its directory's
     /// ([`Dir::write_unit`]).
+    ///
+    /// It is a multiple of [`File::direct_align`] and of
+    /// [`File::direct_mem_align`]: a file goes past the page cache only
+    /// where the alignments that way asks for, of offsets and of memory, are
+    /// at most the unit, and every way past the cache a back end adds keeps
+    /// to that. So a read or a write whose offset and length are on the
+    /// unit, made from memory aligned to it, meets them, and a store that
+    /// reads past the cache can round its reads out to the unit without
+    /// asking the alignments.
     ///
     /// The log, the view store's journal and the sinks never append into a
     /// unit that holds bytes they have acknowledged: each pads what it

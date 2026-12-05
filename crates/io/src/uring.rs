@@ -135,9 +135,10 @@ struct Direct {
 /// page cache, if its file system says what they must be aligned to
 /// (`STATX_DIOALIGN`, Linux 6.1). `None` if it does not, or says they
 /// cannot be made, or `path` no longer names the same file (D404), or asks
-/// for an alignment larger than `unit`, the write unit of the file's
-/// directory, which every file of it reports whichever way it writes
-/// (D498).
+/// for an alignment, of offsets or of memory, larger than `unit`, the
+/// write unit of the file's directory, which every file of it reports
+/// whichever way it writes (D498). So the unit is a multiple of both, and
+/// a read or a write rounded out to it meets them.
 ///
 /// The alignment is at least 512, a sector.
 fn probe_direct(file: &fs::File, path: &Path, unit: usize) -> Option<Direct> {
@@ -176,6 +177,7 @@ fn probe_direct(file: &fs::File, path: &Path, unit: usize) -> Option<Direct> {
         || align > MAX_ALIGN
         || mem_align > MAX_ALIGN
         || align > unit
+        || mem_align > unit
     {
         return None;
     }
@@ -1270,15 +1272,10 @@ mod tests {
             .open(&path)
             .unwrap();
         let direct = direct.then_some(path);
+        let unit = crate::unit::unit_of_dir(&dir);
         Some((
             dir,
-            UringFile::new(
-                f,
-                RingSetup::default(),
-                direct,
-                Arc::default(),
-                crate::unit::unit_of_dir(&dir),
-            ),
+            UringFile::new(f, RingSetup::default(), direct, Arc::default(), unit),
         ))
     }
 
@@ -1555,6 +1552,10 @@ mod tests {
             assert!(unit.is_power_of_two());
             assert!(unit >= crate::MIN_WRITE_UNIT.max(crate::page_size()));
             assert!(unit >= f.direct_align());
+            // On the unit, a read or a write meets every alignment the
+            // direct path asks for, of its offset, its length and its memory.
+            assert_eq!(unit % f.direct_align(), 0);
+            assert_eq!(unit % f.direct_mem_align(), 0);
             assert_eq!(unit, crate::unit::unit_of_dir(&dir));
             // A unit below the alignment its file system asks for, which no
             // directory has, keeps the file off the direct path.

@@ -4,12 +4,13 @@
 #   2. the CRC-32C tests through the SSE4.2 path;
 #   3. the same tests through the AArch64 path;
 #   4. the tests of zero-rs-io that Miri can run: the aligned buffer, the bell up to the
-#      point where it would poll, and, on Linux, a set of processors turned into the system's
-#      and back, and the RDMA binding's tests that call no foreign function: its buffers and
-#      drain over a fake device, the loading of a fake library, the layouts, the posts through
-#      a fake provider that reads each request through the pointers it is given, and the choice
-#      of a GID. Miri cannot call io_uring, statx, ppoll, dlopen, getifaddrs or the calls that pin
-#      a thread, so the rest of the crate's `unsafe` is checked by its native tests on Linux;
+#      point where it would poll, the system's page size, and, on Linux, a set of processors
+#      turned into the system's and back, and the RDMA binding's tests that call no foreign
+#      function: its buffers and drain over a fake device, the loading of a fake library, the
+#      layouts, the posts through a fake provider that reads each request through the pointers
+#      it is given, and the choice of a GID. Miri cannot call io_uring, statx, ppoll, dlopen,
+#      getifaddrs or the calls that pin a thread, so the rest of the crate's `unsafe` is checked
+#      by its native tests on Linux;
 #   5. the RDMA tests of pass 4 again under Tree Borrows, the other model of what a pointer
 #      may still be used for.
 # Miri takes a hardware path only when the build enables its feature, so passes 2 and 3 enable it.
@@ -43,6 +44,7 @@ cargo "+$nightly" miri test -p zero-rs-io --lib -- \
   aligned::tests:: \
   bell::tests::a_thread_has_one_bell_and_another_thread_has_its_own \
   bell::tests::a_bell_rung_before_the_wait_ends_it_at_once \
+  unit::tests::the_page_size_is_a_power_of_two_of_at_least_4_kib_on_this_machine \
   thread::tests::a_set_of_processors_goes_to_the_system_and_back_unchanged \
   $rdma
 MIRIFLAGS="$MIRIFLAGS -Zmiri-tree-borrows" cargo "+$nightly" miri test -p zero-rs-io --lib -- $rdma

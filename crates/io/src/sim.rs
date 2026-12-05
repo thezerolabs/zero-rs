@@ -3191,6 +3191,16 @@ mod tests {
         assert_eq!(disk.dir("q").write_unit(), 512);
         disk.set_direct_align(8192);
         assert_eq!((f.write_unit(), dir.write_unit()), (8192, 8192));
+        // Whatever is set, the unit is a multiple of the alignments of the
+        // direct path, so a read or a write rounded out to it meets them.
+        for (unit, align) in [(4096, 512), (512, 4096), (1, 512), (65536, 8192)] {
+            disk.set_write_unit(unit);
+            disk.set_direct_align(align);
+            let f = dir.create(&format!("c{unit}")).unwrap();
+            assert_eq!(f.write_unit() % f.direct_align(), 0, "{unit} {align}");
+            assert_eq!(f.write_unit() % f.direct_mem_align(), 0, "{unit} {align}");
+            assert_eq!(f.write_unit(), dir.write_unit());
+        }
         disk.set_direct_align(1);
         disk.set_write_unit(1);
         assert_eq!((f.write_unit(), dir.write_unit()), (1, 1));
