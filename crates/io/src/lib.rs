@@ -13,6 +13,10 @@
 //! Because the engine and the log are written against the interfaces only,
 //! the simulator runs exactly the code that runs in production.
 //!
+//! It also holds the few calls to the system that the crates above it need
+//! and cannot make without `unsafe` code ([`system`]): the bytes free on a
+//! file system, and the signals that ask the process to stop.
+//!
 //! This crate and `zero-rs-base` are the only ones in the workspace that
 //! contain `unsafe` code. Unix only in this version.
 
