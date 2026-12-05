@@ -2,12 +2,14 @@
 //! batch, and zeros after it to the end of the segment (D133). A write of
 //! that which fails part way, after any number of its bytes, leaves a log
 //! the next open reads as it did, with every acknowledged record, a crash
-//! in between or not (D506).
+//! in between or not (D506). So does one after a crash that left the unit
+//! the torn batch was going into as noise (D507).
 
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use zr_base::Rng;
 use zr_core::{Log, LogError, Lsn, Records};
 use zr_io::{Dir, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 
@@ -182,10 +184,13 @@ fn holds(wal: &mut Wal, model: &[Vec<u8>]) -> Result<(), String> {
 
 /// A log whose last batch, after `whole` acknowledged ones, was torn by a
 /// crash as a disk tears a write sector by sector: the sector that holds
-/// its header reached the disk and the rest of it did not. With `whole` a
-/// multiple of 16, the batches of a segment of 64 KiB, the torn batch is
-/// the first of its segment, which holds nothing else but its header.
-fn torn_log(whole: usize) -> (SimDisk, Vec<Vec<u8>>) {
+/// its header reached the disk and the rest of it did not. With `noise`,
+/// as a disk that writes in blocks can tear one instead: the unit it was
+/// going into is left as noise from end to end. With `whole` a multiple
+/// of 16, the batches of a segment of 64 KiB, the torn batch is the first
+/// of its segment, which holds nothing else but its header, and that is
+/// in the same unit.
+fn torn_log(whole: usize, noise: bool) -> (SimDisk, Vec<Vec<u8>>) {
     let clock = SimClock::new(0);
     let disk = SimDisk::new(whole as u64, clock.clone());
     let mut wal = Wal::open(disk.dir("wal"), config()).unwrap();
@@ -220,10 +225,17 @@ fn torn_log(whole: usize) -> (SimDisk, Vec<Vec<u8>>) {
         whole.is_multiple_of(16),
         "where the torn batch is"
     );
-    // From the second sector of its unit on, as if not written.
-    let lost = (at - at % 4096 + 512)..(at + RECORD);
-    for i in lost.filter(|i| bytes[*i] != 0) {
-        assert!(disk.corrupt("wal", &last, i as u64, bytes[i]));
+    let unit = at - at % 4096;
+    if noise {
+        let mut rng = Rng::new(whole as u64);
+        for i in unit..unit + 4096 {
+            assert!(disk.corrupt("wal", &last, i as u64, rng.below(255) as u8 + 1));
+        }
+    } else {
+        // From the second sector of its unit on, as if not written.
+        for i in (unit + 512..at + RECORD).filter(|i| bytes[*i] != 0) {
+            assert!(disk.corrupt("wal", &last, i as u64, bytes[i]));
+        }
     }
     disk.crash();
     (disk, model)
@@ -258,17 +270,23 @@ fn a_write_at_open_that_fails_part_way_leaves_a_log_the_next_open_reads() {
     };
     let mut failed = Vec::new();
     let mut cases = 0;
-    // A torn first batch of a segment, and a torn batch after a whole one.
-    for whole in [16, 17] {
-        let (disk, model) = torn_log(whole);
+    // A torn first batch of a segment, and a torn batch after a whole one,
+    // each torn sector by sector and left as noise.
+    for (whole, noise) in [(16, false), (17, false), (16, true), (17, true)] {
+        let (disk, model) = torn_log(whole, noise);
         let (wal, writes) = open_cut(&disk, None);
-        holds(&mut wal.unwrap(), &model).unwrap();
-        assert!(writes > 0, "{whole} whole: the open made no write");
+        let mut wal =
+            wal.unwrap_or_else(|e| panic!("{whole} whole, noise {noise}: the open failed: {e}"));
+        holds(&mut wal, &model).unwrap();
+        assert!(
+            writes > 0,
+            "{whole} whole, noise {noise}: the open made no write"
+        );
         for write in 0..writes {
             for take in takes(SEGMENT as usize) {
                 for crash in [false, true] {
                     cases += 1;
-                    let (disk, _) = torn_log(whole);
+                    let (disk, _) = torn_log(whole, noise);
                     disk.set_faults(faults.clone());
                     let _ = open_cut(&disk, Some((write, take)));
                     if crash {
@@ -282,7 +300,7 @@ fn a_write_at_open_that_fails_part_way_leaves_a_log_the_next_open_reads() {
                     };
                     if let Err(e) = result {
                         failed.push(format!(
-                            "{whole} whole, write {write}, {take} bytes, crash {crash}: {e}"
+                            "{whole} whole, noise {noise}, write {write}, {take} bytes, crash {crash}: {e}"
                         ));
                     }
                 }

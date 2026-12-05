@@ -188,6 +188,134 @@ fn a_log_written_without_padding_takes_no_more_batches_into_its_last_segment() {
     }
 }
 
+/// The name of segment `seq`.
+fn segment(seq: u64) -> String {
+    format!("{seq:010}.seg")
+}
+
+/// Leaves `range` of segment `seq` as noise, as a disk that writes in
+/// blocks can leave a block it was writing when the power went.
+fn noise(disk: &SimDisk, seq: u64, range: std::ops::Range<u64>) {
+    let mut rng = Rng::new(range.start ^ seq);
+    for at in range {
+        assert!(disk.corrupt("wal", &segment(seq), at, rng.below(255) as u8 + 1));
+    }
+}
+
+/// Appends a batch of one record of `len` bytes for each of `lens`, and
+/// returns what the log holds.
+fn appended(wal: &mut Wal, clock: &SimClock, lens: &[usize]) -> Vec<Vec<u8>> {
+    let mut model = Vec::new();
+    for (i, len) in lens.iter().enumerate() {
+        let b = vec![vec![i as u8 + 1; *len]];
+        append(wal, clock, &b).unwrap();
+        model.extend(b);
+    }
+    model
+}
+
+/// That the log on `disk` opens with `model`, takes another batch, and
+/// opens with that too.
+fn goes_on(disk: &SimDisk, clock: &SimClock, mut model: Vec<Vec<u8>>, what: &str) {
+    let mut wal = open(disk).unwrap_or_else(|e| panic!("{what}: the open failed: {e}"));
+    holds(&mut wal, &model).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let b = vec![vec![0xee; 900]];
+    append(&mut wal, clock, &b).unwrap();
+    model.extend(b);
+    drop(wal);
+    disk.crash();
+    let mut wal = open(disk).unwrap_or_else(|e| panic!("{what}: the open after failed: {e}"));
+    holds(&mut wal, &model).unwrap_or_else(|e| panic!("{what}: after: {e}"));
+}
+
+/// A batch whose write a crash cut short can leave each unit it was going
+/// into as noise, on a disk that writes in blocks (D507). Where the first
+/// unit of a batch after a whole one is noise, the log ends before it,
+/// whether the rest of the batch reached the disk or not.
+#[test]
+fn a_unit_left_as_noise_where_the_next_batch_starts_is_the_torn_end_of_the_log() {
+    for units in [1, 2] {
+        let (disk, clock) = sim(10 + units, None);
+        let mut wal = open(&disk).unwrap();
+        // Three batches of one unit each, the first after the segment's
+        // header: the fourth starts at 12 KiB.
+        let model = appended(&mut wal, &clock, &[700, 700, 700]);
+        append(&mut wal, &clock, &[vec![9u8; 4096 * units as usize - 200]]).unwrap();
+        drop(wal);
+        let bytes = disk.read_file("wal", &segment(1)).unwrap();
+        assert_eq!(&bytes[3 * 4096..3 * 4096 + 4], b"ZRB3");
+        noise(&disk, 1, 3 * 4096..4 * 4096);
+        disk.crash();
+        goes_on(&disk, &clock, model, &format!("a batch of {units} units"));
+    }
+}
+
+/// The same where the batch is the first of its segment: its first unit
+/// holds the segment's header too, and the two were one write.
+#[test]
+fn a_first_unit_of_the_newest_segment_left_as_noise_is_a_segment_never_written() {
+    let (disk, clock) = sim(12, None);
+    let mut wal = open(&disk).unwrap();
+    // Sixteen batches of one unit each fill a segment of 64 KiB.
+    let model = appended(&mut wal, &clock, &[700; 16]);
+    assert_eq!(wal.segments(), 1);
+    append(&mut wal, &clock, &[vec![9u8; 900]]).unwrap();
+    assert_eq!(wal.segments(), 2);
+    drop(wal);
+    let bytes = disk.read_file("wal", &segment(2)).unwrap();
+    assert_eq!(&bytes[64..68], b"ZRB3");
+    noise(&disk, 2, 0..4096);
+    disk.crash();
+    goes_on(&disk, &clock, model, "the newest segment");
+}
+
+/// Noise is told from damage: a header damaged in its magic alone, a unit
+/// of noise that a whole batch follows, and noise after a close in order,
+/// when nothing was being written, are reported as they were.
+#[test]
+fn damage_that_a_torn_write_does_not_explain_is_reported_as_before() {
+    let corrupt = |what: &str, harm: &dyn Fn(&SimDisk)| {
+        let (disk, clock) = sim(13, None);
+        let mut wal = open(&disk).unwrap();
+        appended(&mut wal, &clock, &[700; 19]);
+        assert_eq!(wal.segments(), 2);
+        if what == "after a close" {
+            wal.close().unwrap();
+        }
+        drop(wal);
+        // Segment 2 holds three batches, at 64, 4 KiB and 8 KiB.
+        let bytes = disk.read_file("wal", &segment(2)).unwrap();
+        for at in [64, 4096, 8192] {
+            assert_eq!(&bytes[at..at + 4], b"ZRB3", "{what}: at {at}");
+        }
+        harm(&disk);
+        disk.crash();
+        match open(&disk) {
+            Err(LogError::Corrupt { .. }) => {}
+            Err(e) => panic!("{what}: {e}"),
+            Ok(wal) => panic!("{what}: the log opened, ending at {}", wal.last()),
+        }
+    };
+    corrupt("a bit of the last batch's magic", &|disk| {
+        assert!(disk.corrupt("wal", &segment(2), 8192, 0x04));
+    });
+    corrupt("a bit of the newest segment's magic", &|disk| {
+        assert!(disk.corrupt("wal", &segment(2), 1, 0x10));
+    });
+    corrupt("noise before a whole batch", &|disk| {
+        noise(disk, 2, 4096..2 * 4096);
+    });
+    corrupt(
+        "noise over the header of a segment with a batch after",
+        &|disk| {
+            noise(disk, 2, 0..4096);
+        },
+    );
+    corrupt("after a close", &|disk| {
+        noise(disk, 2, 3 * 4096..4 * 4096);
+    });
+}
+
 /// Six rounds of appends and crashes with every fault `faults` turns on,
 /// on a disk whose files report `unit` or the disk's own. After each crash
 /// every acknowledged record must be there, and nothing else but the batch
