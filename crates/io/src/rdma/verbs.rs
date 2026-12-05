@@ -114,6 +114,16 @@ pub enum Refused {
         /// Entries left.
         left: u32,
     },
+    /// A slot cannot have the shape asked for: a slot needs a receive
+    /// buffer and a send buffer, and holds at most `most` buffers in all.
+    BadShape {
+        /// Receive buffers asked for.
+        recv: u16,
+        /// Send buffers asked for.
+        send: u16,
+        /// The most buffers a slot holds.
+        most: u32,
+    },
 }
 
 impl From<Failed> for Refused {
@@ -130,6 +140,17 @@ impl fmt::Display for Refused {
             Self::NoRoom { needed, left } => write!(
                 f,
                 "the completion queue has room for {left} more entries, and this needs {needed}"
+            ),
+            Self::BadShape { recv: 0, .. } => {
+                f.write_str("a slot needs a receive buffer, and this shape has none")
+            }
+            Self::BadShape { send: 0, .. } => {
+                f.write_str("a slot needs a send buffer, and this shape has none")
+            }
+            Self::BadShape { recv, send, most } => write!(
+                f,
+                "a slot holds at most {most} buffers, and this shape has {}",
+                u32::from(*recv) + u32::from(*send)
             ),
         }
     }

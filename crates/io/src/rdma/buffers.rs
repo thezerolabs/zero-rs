@@ -678,14 +678,18 @@ impl<V: Verbs> Owner<V> {
 
     /// Makes a slot: its buffers in two regions, all `Free`, and room in
     /// the completion queue for two generations of its pairs. Returns its
-    /// number. Refused with `EINVAL` for a shape without receive or send
-    /// buffers or with as many as the reserved numbers, with `ENOSPC` past
-    /// the last slot number, and with [`Refused::NoRoom`] when the queue,
-    /// sized for `max_peers` peers of [`Shape::LANES`], has no room left for
-    /// it.
+    /// number. Refused with [`Refused::BadShape`] for a shape without
+    /// receive or send buffers or with as many as the reserved numbers, with
+    /// `ENOSPC` past the last slot number, and with [`Refused::NoRoom`] when
+    /// the queue, sized for `max_peers` peers of [`Shape::LANES`], has no
+    /// room left for it.
     pub fn add_slot(&mut self, shape: Shape) -> Result<u16, Refused> {
         if shape.recv == 0 || shape.send == 0 || shape.buffers() >= usize::from(SEND_MARKER) {
-            return Err(Refused::Failed(Failed::new("a slot", libc::EINVAL)));
+            return Err(Refused::BadShape {
+                recv: shape.recv,
+                send: shape.send,
+                most: u32::from(SEND_MARKER) - 1,
+            });
         }
         let slot = u16::try_from(self.slots.len())
             .ok()
@@ -3828,8 +3832,13 @@ mod tests {
                 left: 0,
             })
         );
+    }
+
+    #[test]
+    fn a_shape_a_slot_cannot_have_is_refused_with_what_was_wrong_with_it() {
         let (_fake, mut owner, _) = owner(SMALL);
-        for shape in [
+        let most = u32::from(SEND_MARKER) - 1;
+        let refused: Vec<_> = [
             Shape { recv: 0, ..SMALL },
             Shape { send: 0, ..SMALL },
             Shape {
@@ -3837,13 +3846,47 @@ mod tests {
                 send: 0x7FFD,
                 inline: 64,
             },
-        ] {
-            assert_eq!(
-                owner.add_slot(shape),
-                Err(Refused::Failed(Failed::new("a slot", libc::EINVAL))),
-                "{shape:?}"
-            );
-        }
+        ]
+        .into_iter()
+        .map(|shape| owner.add_slot(shape))
+        .collect();
+        assert_eq!(
+            refused,
+            [
+                Err(Refused::BadShape {
+                    recv: 0,
+                    send: 3,
+                    most,
+                }),
+                Err(Refused::BadShape {
+                    recv: 4,
+                    send: 0,
+                    most,
+                }),
+                Err(Refused::BadShape {
+                    recv: 0x8000,
+                    send: 0x7FFD,
+                    most,
+                }),
+            ]
+        );
+        let said: Vec<_> = refused
+            .iter()
+            .filter_map(|refused| refused.as_ref().err().map(ToString::to_string))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "a slot needs a receive buffer, and this shape has none",
+                "a slot needs a send buffer, and this shape has none",
+                "a slot holds at most 65532 buffers, and this shape has 65533",
+            ]
+        );
+        assert_eq!(
+            owner.add_slot(SMALL),
+            Ok(1),
+            "a refused shape takes no slot"
+        );
     }
 
     #[test]
