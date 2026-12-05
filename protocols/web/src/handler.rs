@@ -48,11 +48,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use zr_core::{Nanos, Refusal, RefusalCode};
+use zr_core::{Nanos, Position, Refusal, RefusalCode};
 use zr_gateway::{Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
 use zr_http::{
-    EventStream, HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, State, Step,
-    Version, WsAction, WsSession,
+    EventStream, HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, Lagging, State,
+    Step, Version, WsAction, WsSession, event_id,
 };
 
 use crate::error::{error_body, error_response, refusal_name, refusal_response};
@@ -314,6 +314,16 @@ fn end_subscription(
     true
 }
 
+/// What an event stream does with a refusal of one of its subscriptions:
+/// writes the event that tells of it into `data`, and returns that the
+/// stream ends, and the answer to the request if its response has not
+/// begun.
+fn refused_events(data: &mut Vec<u8>, refusal: &Refusal) -> (bool, Option<HttpResponse>) {
+    let body = error_body(refusal_name(refusal.code), &refusal.detail);
+    sse::event(data, None, "refused", body.as_bytes());
+    (true, Some(refusal_response(refusal)))
+}
+
 /// An exchange that is waiting for the reply to a step of its binding.
 struct Call {
     binding: Arc<dyn HttpBinding>,
@@ -326,13 +336,36 @@ struct Call {
     subscription: Option<Subscription>,
 }
 
-/// A subscription streamed as server-sent events.
-struct Events {
-    /// The gateway request of the subscribe.
+/// One subscription of an event stream.
+struct Feed {
+    /// The gateway request of its subscribe.
     request: RequestId,
     subscription: Subscription,
+    /// Whether its subscribe has been answered.
+    answered: bool,
+    /// Whether it asked to resume after a position and nothing has been
+    /// pushed for it since.
+    resuming: bool,
+    /// Whether the gateway holds it, so that the stream has to end it: not
+    /// once it has fallen behind or been refused, which end it there.
+    held: bool,
+}
+
+/// Subscriptions streamed as one response of server-sent events.
+struct Events {
+    /// The subscriptions, in the order the binding gave them.
+    feeds: Vec<Feed>,
+    /// How far each subscription has got, beside `feeds`: the position its
+    /// subscribe was answered with, then that of each push.
+    at: Vec<Option<Position>>,
+    /// How many subscribes have not been answered. The response begins
+    /// once none is left, or as the stream ends.
+    waiting: usize,
     /// Whether the response has begun.
     started: bool,
+    /// The events written before the response began, which go out with
+    /// its head.
+    pending: Vec<u8>,
     /// What the binding asked the stream to send.
     stream: EventStream,
     /// When the next ping is due, for a stream that pings. `None` until
@@ -342,6 +375,16 @@ struct Events {
 }
 
 impl Events {
+    /// Counts the subscribe of subscription `index` answered, if it was
+    /// not yet.
+    fn answered(&mut self, index: usize) {
+        let feed = &mut self.feeds[index];
+        if !feed.answered {
+            feed.answered = true;
+            self.waiting -= 1;
+        }
+    }
+
     /// Whether the stream pings once it has begun.
     fn pings(&self) -> bool {
         self.started && self.stream.ping.is_some()
@@ -505,6 +548,12 @@ pub struct GatewayHandler {
     tally: Option<Arc<WebTally>>,
     /// The listener's origin policy. `None` for the default.
     policy: Option<Arc<OriginPolicy>>,
+    /// Where the events of a push are written before they are copied out,
+    /// kept from one push to the next so that a push allocates only the
+    /// buffer its events go out in.
+    scratch: Vec<u8>,
+    /// Where the id of an event is written, kept the same way.
+    ids: Vec<u8>,
 }
 
 /// The origin policy of a handler that was given none.
@@ -529,6 +578,8 @@ impl GatewayHandler {
             ping_at: None,
             tally: None,
             policy: None,
+            scratch: Vec::new(),
+            ids: Vec::new(),
         }
     }
 
@@ -736,47 +787,121 @@ impl GatewayHandler {
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
-        let Ok([mut message]) = <[Message; 1]>::try_from(messages) else {
-            let response = error_response(500, "internal", "an event stream needs a subscription");
-            out.push(HttpOut::Response { stream, response });
-            return;
-        };
-        if message.kind != Kind::Subscribe {
-            let response = error_response(500, "internal", "an event stream needs a subscription");
+        if messages
+            .iter()
+            .any(|message| message.kind != Kind::Subscribe)
+        {
+            let detail = "an event stream needs a subscription";
+            let response = error_response(500, "internal", detail);
             out.push(HttpOut::Response { stream, response });
             return;
         }
-        let asked = self.reserve(stream).and_then(|request| {
-            message.request = request;
-            message.early |= origin.early;
-            let subscription = Subscription::of(&message);
-            match gateway.submit(message) {
-                Ok(()) => Ok((request, subscription)),
+        let mut feeds = Vec::with_capacity(messages.len());
+        // Where each subscription starts: after the position it resumes
+        // after, if it does, until a push says otherwise.
+        let mut at = Vec::with_capacity(messages.len());
+        let mut refused = None;
+        for mut message in messages {
+            let asked = self.reserve(stream).and_then(|request| {
+                message.request = request;
+                message.early |= origin.early;
+                let after = message.after;
+                let subscription = Subscription::of(&message);
+                match gateway.submit(message) {
+                    Ok(()) => Ok((
+                        Feed {
+                            request,
+                            subscription,
+                            answered: false,
+                            resuming: after.is_some(),
+                            held: true,
+                        },
+                        after,
+                    )),
+                    Err(refusal) => {
+                        self.requests.remove(&request);
+                        Err(refusal)
+                    }
+                }
+            });
+            match asked {
+                Ok((feed, after)) => {
+                    feeds.push(feed);
+                    at.push(after);
+                }
                 Err(refusal) => {
-                    self.requests.remove(&request);
-                    Err(refusal)
+                    refused = Some(refusal);
+                    break;
                 }
             }
-        });
-        match asked {
-            Ok((request, subscription)) => {
-                let events = Events {
-                    request,
-                    subscription,
-                    started: false,
-                    stream: events,
-                    ping_at: None,
-                };
-                self.exchanges.insert(stream, Exchange::Events(events));
-                self.long_lived_opened();
-            }
-            Err(refusal) => {
-                out.push(HttpOut::Response {
-                    stream,
-                    response: refusal_response(&refusal),
-                });
+        }
+        if let Some(refusal) = refused {
+            // The subscriptions opened so far are ended again: the request
+            // is answered with the refusal.
+            self.end_feeds(&feeds, gateway);
+            out.push(HttpOut::Response {
+                stream,
+                response: refusal_response(&refusal),
+            });
+            return;
+        }
+        let waiting = feeds.len();
+        let mut events = Events {
+            at,
+            feeds,
+            waiting,
+            started: false,
+            pending: Vec::new(),
+            stream: events,
+            ping_at: None,
+        };
+        if waiting == 0 {
+            // Nothing to wait for: the stream begins, and only pings.
+            events.started = true;
+            out.push(HttpOut::Head {
+                stream,
+                response: sse::response_head(),
+            });
+            if events.pings() {
+                self.ping_at = Some(0);
             }
         }
+        self.exchanges.insert(stream, Exchange::Events(events));
+        self.long_lived_opened();
+    }
+
+    /// Forgets the gateway requests of an event stream's subscriptions and
+    /// ends those the gateway still holds.
+    fn end_feeds(&mut self, feeds: &[Feed], gateway: &mut dyn Dispatch) {
+        for feed in feeds {
+            self.requests.remove(&feed.request);
+            if feed.held {
+                end_subscription(gateway, &feed.subscription, feed.request);
+            }
+        }
+    }
+
+    /// Subscribes an event stream's subscription again from now on, under a
+    /// new gateway request: one that fell behind, or whose position was
+    /// refused, as it resumed. A refusal leaves it as it was.
+    fn subscribe_again(
+        &mut self,
+        stream: u64,
+        feed: &mut Feed,
+        gateway: &mut dyn Dispatch,
+    ) -> Result<(), Refusal> {
+        self.requests.remove(&feed.request);
+        let request = self.reserve(stream)?;
+        let message = Message::subscribe(request, feed.subscription.key.clone())
+            .with_credential(feed.subscription.credential.clone());
+        if let Err(refusal) = gateway.submit(message) {
+            self.requests.remove(&request);
+            return Err(refusal);
+        }
+        feed.request = request;
+        feed.resuming = false;
+        feed.held = true;
+        Ok(())
     }
 
     /// Answers a WebSocket opening handshake and, if it is accepted, starts
@@ -847,50 +972,113 @@ impl GatewayHandler {
         self.advance(stream, binding, step, origin, gateway, out);
     }
 
-    /// Turns a reply for an event stream into events.
+    /// Turns a reply for one subscription of an event stream into events.
     fn events_reply(
         &mut self,
         stream: u64,
         mut events: Events,
+        request: RequestId,
         reply: Reply,
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
-        let mut data = Vec::new();
+        let Some(index) = events.feeds.iter().position(|feed| feed.request == request) else {
+            self.exchanges.insert(stream, Exchange::Events(events));
+            return;
+        };
+        // The events this reply makes, written into the handler's buffer,
+        // which is kept from one push to the next.
+        let mut data = std::mem::take(&mut self.scratch);
+        data.clear();
         // Whether an event other than a ping goes out, after which the
         // stream's next ping is counted from now.
-        let mut fresh = !events.started;
-        // Whether the stream ends the subscription itself, rather than the
-        // gateway.
-        let mut end = false;
-        let (over, failure) = match reply {
-            Reply::Subscribed { .. } => (false, None),
+        let mut fresh = false;
+        // Whether the stream ends, and the answer to the request if it ends
+        // before its response has begun.
+        let mut over = false;
+        let mut failure = None;
+        match reply {
+            Reply::Subscribed { position } => {
+                // A subscription that resumes, or was pushed to already,
+                // has got as far as it says.
+                events.at[index].get_or_insert(position);
+                events.answered(index);
+            }
             Reply::Push { position, body, .. } => {
+                // A push can come before the subscribe's answer, and
+                // answers it as well.
+                events.answered(index);
+                events.at[index] = Some(position);
+                events.feeds[index].resuming = false;
                 let sent = match &events.stream.filter {
                     Some(filter) => filter.data(&body),
                     None => Some(body),
                 };
                 if let Some(sent) = sent {
-                    sse::push_as(&mut data, position, &events.stream.name, &sent);
+                    let mut id = std::mem::take(&mut self.ids);
+                    id.clear();
+                    match &events.stream.filter {
+                        Some(filter) => filter.id(&events.at, &mut id),
+                        None => event_id(&events.at, &mut id),
+                    }
+                    sse::push_with_id(&mut data, &id, &events.stream.name, &sent);
+                    self.ids = id;
                     fresh = true;
-                    end = events.stream.once;
+                    over = events.stream.once;
                 }
-                (end, None)
             }
             Reply::Lagged { position, .. } => {
-                sse::lagged(&mut data, position);
-                (true, None)
+                // The gateway has let the subscription go.
+                let feed = &mut events.feeds[index];
+                feed.held = false;
+                match events.stream.lagging {
+                    Lagging::Resume if feed.resuming => {
+                        // It fell behind as it caught up: it goes on from
+                        // now, and a stream that has not begun waits for it
+                        // again.
+                        events.at[index] = None;
+                        match self.subscribe_again(stream, feed, gateway) {
+                            Ok(()) if !events.started && feed.answered => {
+                                feed.answered = false;
+                                events.waiting += 1;
+                            }
+                            Ok(()) => {}
+                            Err(refusal) => (over, failure) = refused_events(&mut data, &refusal),
+                        }
+                    }
+                    Lagging::Resume => over = true,
+                    _ => {
+                        sse::lagged(&mut data, position);
+                        over = true;
+                    }
+                }
             }
             Reply::Refused(refusal) => {
-                let body = error_body(refusal_name(refusal.code), &refusal.detail);
-                sse::event(&mut data, None, "refused", body.as_bytes());
-                (true, Some(refusal_response(&refusal)))
+                let feed = &mut events.feeds[index];
+                feed.held = false;
+                let again = events.stream.lagging == Lagging::Resume
+                    && feed.resuming
+                    && refusal.code == RefusalCode::BadMessage;
+                let refusal = if again {
+                    // A position it cannot resume after: it goes on from
+                    // now, and its subscribe is still to be answered.
+                    events.at[index] = None;
+                    self.subscribe_again(stream, feed, gateway).err()
+                } else {
+                    Some(refusal)
+                };
+                if let Some(refusal) = refusal {
+                    events.answered(index);
+                    (over, failure) = refused_events(&mut data, &refusal);
+                }
             }
             _ => {
+                events.feeds[index].held = false;
+                over = true;
                 let detail = "the subscription ended before it began";
-                (true, Some(error_response(500, "internal", detail)))
+                failure = Some(error_response(500, "internal", detail));
             }
-        };
+        }
         match failure {
             // Nothing has been sent yet, so the failure can still be an
             // ordinary response.
@@ -898,26 +1086,31 @@ impl GatewayHandler {
                 out.push(HttpOut::Response { stream, response });
             }
             _ => {
-                if !events.started {
-                    events.started = true;
-                    let response = sse::response_head().body(data);
-                    out.push(HttpOut::Head { stream, response });
-                } else if !data.is_empty() {
-                    out.push(HttpOut::Data {
-                        stream,
-                        data: data.into(),
-                    });
+                if events.started {
+                    if !data.is_empty() {
+                        out.push(HttpOut::Data {
+                            stream,
+                            data: Bytes::copy_from_slice(&data),
+                        });
+                    }
+                } else {
+                    events.pending.extend_from_slice(&data);
+                    if events.waiting == 0 || over {
+                        events.started = true;
+                        fresh = true;
+                        let body = std::mem::take(&mut events.pending);
+                        let response = sse::response_head().body(body);
+                        out.push(HttpOut::Head { stream, response });
+                    }
                 }
                 if over {
                     out.push(HttpOut::End { stream });
                 }
             }
         }
+        self.scratch = data;
         if over {
-            self.requests.remove(&events.request);
-            if end {
-                end_subscription(gateway, &events.subscription, events.request);
-            }
+            self.end_feeds(&events.feeds, gateway);
             self.long_lived_closed();
         } else {
             if fresh && events.pings() {
@@ -1329,8 +1522,7 @@ impl HttpHandler for GatewayHandler {
                 }
             }
             Some(Exchange::Events(events)) => {
-                self.requests.remove(&events.request);
-                end_subscription(gateway, &events.subscription, events.request);
+                self.end_feeds(&events.feeds, gateway);
                 self.long_lived_closed();
             }
             Some(Exchange::Socket(socket)) => self.release_socket(&socket, gateway),
@@ -1351,7 +1543,7 @@ impl HttpHandler for GatewayHandler {
                 self.call_reply(stream, call, request, reply, gateway, out);
             }
             Some(Exchange::Events(events)) => {
-                self.events_reply(stream, events, reply, gateway, out);
+                self.events_reply(stream, events, request, reply, gateway, out);
             }
             Some(Exchange::Socket(socket)) => {
                 self.socket_reply(stream, socket, request, route.local, reply, gateway, out);

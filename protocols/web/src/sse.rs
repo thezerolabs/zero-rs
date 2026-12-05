@@ -14,7 +14,10 @@
 //! as it is, one `data:` line for each of its lines, in an event named
 //! `push` or the name the binding gives. Any other body is sent as base64
 //! in an event named `push-base64`, or that name with `-base64` after it.
-//! The id of an event is the position of the item, `<partition>:<lsn>`.
+//! The id of an event is what the binding's filter writes for it. By
+//! default it is the position each subscription of the stream has got to,
+//! `<partition>:<lsn>`, with a comma between two: for a stream of one
+//! subscription, the position of the item.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -50,6 +53,12 @@ pub fn event(out: &mut Vec<u8>, id: Option<&str>, name: &str, data: &[u8]) {
         field(out, b"id", id.as_bytes());
     }
     field(out, b"event", name.as_bytes());
+    lines(out, data);
+}
+
+/// Appends `data` as `data:` lines, one for each of its lines, and the
+/// empty line that ends an event.
+fn lines(out: &mut Vec<u8>, data: &[u8]) {
     let mut rest = data;
     loop {
         let end = rest.iter().position(|&b| b == b'\n' || b == b'\r');
@@ -74,13 +83,38 @@ pub fn push(out: &mut Vec<u8>, position: Position, body: &[u8]) {
 /// `data` as text, or in base64 in an event called `<name>-base64` if it is
 /// not text.
 pub fn push_as(out: &mut Vec<u8>, position: Position, name: &str, data: &[u8]) {
-    let id = position_text(position);
+    out.extend_from_slice(b"id: ");
+    zr_http::position_text(position, out);
+    out.push(b'\n');
+    push_body(out, name, data);
+}
+
+/// Appends the event for one pushed item under the name `name`, as
+/// [`push_as`] does, with `id` for its id: what the stream's
+/// [`EventFilter`](zr_http::EventFilter) wrote for it. Nothing is allocated
+/// but the room `out` grows by.
+pub fn push_with_id(out: &mut Vec<u8>, id: &[u8], name: &str, data: &[u8]) {
+    field(out, b"id", id);
+    push_body(out, name, data);
+}
+
+/// Appends the name and the data of the event for one pushed item: `data`
+/// as text under `name`, or in base64 under `name` with `-base64` after it.
+fn push_body(out: &mut Vec<u8>, name: &str, data: &[u8]) {
     if is_text(data) {
-        event(out, Some(&id), name, data);
-    } else {
-        let name = format!("{name}-base64");
-        event(out, Some(&id), &name, STANDARD.encode(data).as_bytes());
+        field(out, b"event", name.as_bytes());
+        lines(out, data);
+        return;
     }
+    out.extend_from_slice(b"event: ");
+    out.extend(name.bytes().filter(|&b| b != b'\r' && b != b'\n'));
+    out.extend_from_slice(b"-base64\ndata: ");
+    let at = out.len();
+    let room = base64::encoded_len(data.len(), true).unwrap_or(0);
+    out.resize(at + room, 0);
+    let written = STANDARD.encode_slice(data, &mut out[at..]).unwrap_or(0);
+    out.truncate(at + written);
+    out.extend_from_slice(b"\n\n");
 }
 
 /// Appends the event that says the subscription was dropped because the
