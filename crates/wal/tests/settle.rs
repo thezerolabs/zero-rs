@@ -215,7 +215,11 @@ fn torn_log(whole: usize) -> (SimDisk, Vec<Vec<u8>>) {
         .windows(RECORD)
         .rposition(|w| w == torn.as_slice())
         .unwrap();
-    assert_eq!(at < 4096, whole % 16 == 0, "where the torn batch is");
+    assert_eq!(
+        at < 4096,
+        whole.is_multiple_of(16),
+        "where the torn batch is"
+    );
     // From the second sector of its unit on, as if not written.
     let lost = (at - at % 4096 + 512)..(at + RECORD);
     for i in lost.filter(|i| bytes[*i] != 0) {

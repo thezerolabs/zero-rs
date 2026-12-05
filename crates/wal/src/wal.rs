@@ -530,34 +530,138 @@ fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
 /// is in to the next megabyte of the segment or to its end, and the zeros
 /// after them megabyte by megabyte. Everywhere else the batch is one write
 /// and the zeros are others, as they always were (DX11324).
-fn settle_tail(file: &mut dyn File, from: u64, tail: u64, size: u64, align: u64) -> io::Result<()> {
+///
+/// A write that fails can leave any first part of itself, to the byte. Had
+/// the zeros gone over what an unfinished batch left where the next batch
+/// header goes, a part of them could leave that header zeros up to some
+/// byte and the batch's bytes after it: neither zeros nor anything a
+/// crash leaves, which the next open reads as damage. So the bytes where a
+/// header would go are kept by the first write and become zeros in two
+/// more, after the rest: first the last of them, then all, each write
+/// synced before the next. Whatever part of any of these writes reaches
+/// the disk, the end of the log reads as it did. A write that fails is
+/// followed by a sync, so that what it left is not a write on its way when
+/// a crash comes, which could leave the sector it stopped in as noise
+/// (D506).
+fn settle_tail(
+    file: &mut dyn File,
+    from: u64,
+    tail: u64,
+    size: u64,
+    align: u64,
+    header: usize,
+) -> io::Result<()> {
+    let settled = settle_in_steps(file, from, tail, size, align, header);
+    if settled.is_err() {
+        // What the failure is reported for, not this.
+        let _ = file.sync();
+    }
+    settled
+}
+
+/// The writes of [`settle_tail`].
+fn settle_in_steps(
+    file: &mut dyn File,
+    from: u64,
+    tail: u64,
+    size: u64,
+    align: u64,
+    header: usize,
+) -> io::Result<()> {
     const STEP: u64 = 1 << 20;
     // Where the first write starts, and where it ends and the zeros that
     // are writes of their own start.
-    let (from, first_end) = if align > 1 && !tail.is_multiple_of(align) {
+    let (start, first_end) = if align > 1 && !tail.is_multiple_of(align) {
         (from - from % align, size.min((tail / STEP + 1) * STEP))
     } else {
         (from, tail)
     };
-    let held = (tail - from) as usize;
-    let mut first = vec![0u8; (first_end - from) as usize];
+    // What lies where the next batch header would be. Where there is room
+    // for one and it is not zeros, the first step keeps it.
+    let torn_end = size.min(tail + header as u64);
+    let mut torn = vec![0u8; (torn_end - tail) as usize];
+    let mut got = 0;
+    while got < torn.len() {
+        let n = file.read_at(tail + got as u64, &mut torn[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    if torn.len() < header {
+        torn.fill(0);
+    }
+    let held = (tail - start) as usize;
+    let mut first = vec![0u8; (first_end - start) as usize];
     let mut got = 0;
     while got < held {
-        let n = file.read_at(from + got as u64, &mut first[got..held])?;
+        let n = file.read_at(start + got as u64, &mut first[got..held])?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         got += n;
     }
-    file.write_at(from, &first)?;
-    let zeros = vec![0u8; STEP.min(size - first_end) as usize];
+    overlay(&mut first, start, &torn, tail);
+    file.write_at(start, &first)?;
+    let mut zeros = vec![0u8; STEP.min(size - first_end) as usize];
     let mut at = first_end;
     while at < size {
         let n = zeros.len().min((size - at) as usize);
-        file.write_at(at, &zeros[..n])?;
+        let chunk = &mut zeros[..n];
+        let kept = overlay(chunk, at, &torn, tail);
+        file.write_at(at, chunk)?;
+        if kept {
+            chunk.fill(0);
+        }
         at += n as u64;
     }
+    file.sync()?;
+    if torn.iter().all(|b| *b == 0) {
+        return Ok(());
+    }
+    // The unit or units that hold where the header would be, written from
+    // the start of the first of them with what the first step left before
+    // `tail`.
+    let (unit_start, unit_end) = if align > 1 {
+        (
+            tail - tail % align,
+            size.min(torn_end.next_multiple_of(align)),
+        )
+    } else {
+        (tail, torn_end)
+    };
+    let mut unit = vec![0u8; (unit_end - unit_start) as usize];
+    let before = (tail - unit_start) as usize;
+    unit[..before].copy_from_slice(&first[(unit_start - start) as usize..held]);
+    // A header whose last byte is zero is one a write stopped inside of,
+    // whatever came before that byte, and the zeros after it are the end
+    // of the log.
+    if torn[header - 1] != 0 {
+        unit[before..before + header - 1].copy_from_slice(&torn[..header - 1]);
+        file.write_at(unit_start, &unit)?;
+        file.sync()?;
+        unit[before..before + header - 1].fill(0);
+    }
+    file.write_at(unit_start, &unit)?;
     file.sync()
+}
+
+/// Copies into `buf`, which stands for the bytes of a file from `at` on,
+/// those of `bytes`, which stand for the bytes from `bytes_at` on, where the
+/// two overlap, and says whether they do.
+fn overlay(buf: &mut [u8], at: u64, bytes: &[u8], bytes_at: u64) -> bool {
+    let from = at.max(bytes_at);
+    let to = (at + buf.len() as u64).min(bytes_at + bytes.len() as u64);
+    if from >= to {
+        return false;
+    }
+    let (b, s, n) = (
+        (from - at) as usize,
+        (from - bytes_at) as usize,
+        (to - from) as usize,
+    );
+    buf[b..b + n].copy_from_slice(&bytes[s..s + n]);
+    true
 }
 
 /// Where the last segment ends.
@@ -1105,7 +1209,14 @@ impl Wal {
                 let align = unit_of(&*file)?;
                 if !end.trusted {
                     wrote = true;
-                    settle_tail(&mut *file, end.last_start, end.offset, info.size, align)?;
+                    settle_tail(
+                        &mut *file,
+                        end.last_start,
+                        end.offset,
+                        info.size,
+                        align,
+                        info.format.frame_header(),
+                    )?;
                 }
                 // Nothing but a header, left so by a crash in the segment's
                 // first write. In a log that pads its batches, the header
