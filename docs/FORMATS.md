@@ -21,7 +21,8 @@ the code named in its row; this page does not repeat it.
 | Snapshot mark | `snap-<P>.unsynced`, empty | none | none | writes, reads | `crates/store/src/snapshot.rs` |
 | A partition's snapshot | the payload of a snapshot file | 2 and 3: `ZRSNAP\0` and the version; 3 while the partition remembers an idempotency key with its scope | writes and reads 2, refuses 3 | writes, reads both | `crates/engine/src/part.rs` |
 | Record | the payload of a log record | 1 and 2, its first byte; 2 for a command with an idempotency key and its scope | writes, reads 1 | writes, reads both | `crates/core/src/record.rs` |
-| View journal | `view-<G>.journal`, `view-<G>.journal.tmp` | 1: `ZRVJ`, records `ZRVR` | writes, reads | writes, reads | `crates/store/src/view.rs` |
+| View journal | `view-<G>.journal`, `view-<G>.journal.tmp` | 1: `ZRVJ`, records `ZRVR` | writes, reads | reads, never appends to | `crates/store/src/view.rs` |
+| View journal | as above | 2: the write unit in the header, records on units | refuses | writes, reads | as above |
 | View base | `view-<G>.base`, `view-<G>.base.tmp` | 1 and 2: `ZRVB` | writes and reads 1, refuses 2 | writes, reads both | `crates/store/src/view.rs` |
 | Blob file | `<name>-<length>.blob` in `00` to `ff`; `write-<id>.tmp`, `incoming.tmp` | 1: `ZRBL` | writes, reads | writes, reads | `crates/blob/src/file.rs` |
 | Staged blob | `staged-<expires>-<name>-<length>.blob` | a blob file, 1 | none | writes, reads | `crates/blob/src/file.rs` |
@@ -62,10 +63,20 @@ and whose CRC-32C is in bytes 60 to 64 in every format so far.
 - **Format 2** was written by builds after 0.2 and before format 3, and
   never by a release. The batches a replica keeps, a file each, are of
   format 2 still.
-- **Format 3** is what this version writes.
+- **Format 3** is what this version writes. Each batch is padded with
+  zeros to the write unit of the log's files, on every path, so that the
+  next batch starts on a unit (D498, D499); the padding's length is in the
+  batch header (D401).
 - **Format 4** is the format of a replica's log in segments, in files
   named `.rseg`. The store that writes it is in this version; nothing
   uses that store yet.
+
+Every batch header of formats 1 to 3 begins with `ZRB` and the digit of
+its format, as every segment header begins with `ZRWAL\0\0`. A later
+format keeps both stems: where a batch or a segment starts on the write
+unit, this version takes bytes that begin otherwise, and that do not pass
+their checksum with the magic put back, for noise that a crash left in the
+batch being written, and cuts the log there (D507).
 
 This version reads segments of formats 1, 2 and 3, each by the rules of its
 format, and writes only format 3: the first append to a log whose last
@@ -73,6 +84,11 @@ segment is of an earlier format starts a segment of format 3 (D293, D294).
 A `.seg` file of format 4, or of any other format it does not know, whose
 header's checksum holds, is reported with the format found and the formats
 this version reads, and left as it is.
+
+A segment of format 3 whose batches end off the unit, as those of builds
+before every batch was padded do on paths without direct writes, takes no
+more batches: the next opens a new segment (D402). So no append goes into a
+unit that holds a batch written before it, in a log of any age.
 
 0.2 reads format 1 only. It refuses a segment of format 2 or 3 as one with
 a damaged header, so from the first such segment on it cannot open the log.
@@ -167,10 +183,17 @@ with an idempotency key while `idem_scope` is on, and version 1 for every
 other, and reads both. 0.2 never meets a record of version 2 in a log: such
 records are only in segments of format 3, which it refuses first.
 
-A view's journal is version 1 in both. A view's base is version 1 when a
-compaction is done in one step, in 0.2 and in this version, and version 2
-when this version spreads a compaction over several commits. 0.2 refuses a
-base of version 2, and names its version.
+A view's journal is version 1 in 0.2 and version 2 in this version, which
+starts each record on the write unit of the view's directory and holds the
+unit in its header (D500). This version reads a journal of version 1, or of
+version 2 on a smaller unit, and appends nothing to it: the open moves the
+view to the next generation, a new base and a journal of version 2. From
+then on 0.2 cannot open the view; it names the journal's version.
+
+A view's base is version 1 when a compaction is done in one step, in 0.2
+and in this version, and version 2 when this version spreads a compaction
+over several commits. 0.2 refuses a base of version 2, and names its
+version.
 
 ## Blobs
 
@@ -186,11 +209,16 @@ at any of them.
 A JSON Lines file has no version. Its first line is a header that lists
 each partition's last position delivered before the file, and every other
 line is one committed record. In this version every line, the header
-too, ends with the member `crc32c`. Files without it, as 0.2 writes them,
-are read as they are, and when the sink opens on one it begins the next
-file at once, rather than add to it. 0.2 reads its newest file's header at
-a start, so it refuses an export once this version has opened it: "does not
-begin with a header this sink wrote".
+too, ends with the member `crc32c`, and the header and the last line of
+each batch end with spaces before their line feed, as many as it takes for
+the file to end on the write unit of its directory, 4 KiB at least (D501).
+A reader takes such spaces as padding only in a file whose lines carry
+checksums and only where the line ends on a multiple of 4 KiB. Files
+without it, as 0.2 writes them, are read as they are, and when the sink
+opens on one it begins the next file at once, rather than add to it. 0.2
+reads its newest file's header at a start, so it refuses an export once
+this version has opened it: "does not begin with a header this sink
+wrote".
 
 The sealed envelope is version 1 in both: the version byte, a key id, a
 nonce, the ciphertext and a tag, with the version, the kind of item and the

@@ -164,12 +164,35 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   A batch header that says otherwise is damage, an append that would need
   such a batch is refused, and a partition whose log has reached 2^64 − 2
   refuses every command with `Internal` and writes nothing.
+- **No append writes into a unit that holds an acknowledged batch**
+  (D498, D499). Every batch is padded with zeros to the write unit of the
+  log's files, on every path: the largest span a write may rewrite on its
+  way to the medium, which is the largest of 4 KiB, the page size (16 KiB
+  on Apple Silicon), the device's physical block where Linux says it, and
+  the alignment of direct writes. A drive without power-loss protection can
+  leave the whole of a unit it was writing as noise; that costs at most the
+  batch being written, never one acknowledged before it. Padding costs less
+  than one unit a batch on disk. A segment that a build before this one, or
+  0.2, wrote without padding takes no more batches: the next starts a new
+  segment. A file system whose unit is more than 64 KiB, which a batch
+  header cannot pad to, fails the open with an error that names the unit.
+  The view store's journal (D500), the view store larger than memory (D502)
+  and the JSON Lines sink (D501) keep the same rule.
 - What a torn write looks like rests on what disks and file systems
   provide: after a crash, each 512-byte sector a write touched holds the new
   bytes or the old ones, never a mixture. Segments are filled with zeros
   before use, and at every open the rest of the last segment is written with
   zeros again and synced. If that sync fails, the open fails, and the next
-  open writes the zeros again, whatever the cache shows (D133).
+  open writes the zeros again, whatever the cache shows (D133). What a torn
+  batch left where its header goes is kept by that write and made zeros by
+  two more, each synced, so that a write of the open that fails part way
+  leaves a log the next open reads as it did (D506). A disk that writes
+  in blocks can instead leave a block a write touched as noise from end to
+  end. Since every batch is padded to a unit that covers the block, such
+  noise lies only where the batch being written was going: noise where its
+  header goes, or where the header of the segment it opened goes, and noise
+  in its body or its padding, is cut off with it, as long as no batch
+  after the noise shows that the log went on (D507).
 - **Each batch is the one that belongs in its place.** Each batch names the
   chain hash of the batch before it, a hash of that batch's own chain hash,
   view, position, number of records and body checksum, and the first batch
@@ -193,7 +216,7 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   starts a segment of the new format, and from then on zero-rs 0.2 cannot
   open the log. Until then every segment stays in format 1 (D293, D294).
 
-Three cases cannot be told apart from a torn write:
+Four cases cannot be told apart from a torn write:
 
 1. Damage confined to the body of the very last batch looks exactly like a
    torn write, so that batch is cut off. It was the last one written, but
@@ -212,9 +235,22 @@ Three cases cannot be told apart from a torn write:
    reached; without one the segment is taken for one never written and
    removed with its batches, and if it is the log's first, the log starts
    again empty.
+4. Damage to the header of the last batch that destroys its magic, beyond
+   one that puts back to a header that passes its checksum, looks like the
+   noise a disk that writes in blocks leaves, so that batch is cut off. So
+   does damage to its padding where nothing but zeros follows. The same
+   damage to any other batch is reported, because the batches after it
+   show that the log went on; after a close in order it is reported too
+   (D507).
 
 
-Snapshots and view stores carry checksums of their own. The log is kept from
+Snapshots and view stores carry checksums of their own. A view store's
+journal starts each record on the write unit of its directory, so a commit
+torn by a crash costs only its own batch (D500). A view store of 0.2 is
+moved to a new journal by its first open in this version, and 0.2 cannot
+open it after that. A JSON Lines sink ends every batch on the unit, with
+spaces before the last line feed, so a crash in a batch leaves every
+acknowledged line whole (D501). The log is kept from
 the snapshot before the newest one, and never released past the slowest view
 or sink. A damaged newest snapshot can still be rebuilt from the one before
 it (D48). In a replication group, a view or a sink that a snapshot from a
@@ -224,14 +260,11 @@ peer skipped past is the exception: see Replication.
 
 - **Direct writes (Linux, opt-in).** With `StdOptions::direct_io` and
   io_uring, a log on a file system that reports an alignment for direct
-  writes (`STATX_DIOALIGN`) pads each batch with zeros to that alignment, at
-  least 512 bytes, and writes it past the page cache as one write that is
-  its own sync (`RWF_DSYNC`). No append writes into a sector that holds
-  bytes of an earlier batch, so a write torn or scrambled by a crash can
-  cost only the batch being written, never one acknowledged before it. Zeros
-  still end the log. Padding costs less than one alignment per batch. Where
-  the file system reports no alignment, as tmpfs does, the log writes
-  through the page cache, as without the option. A log that has padded opens
+  writes (`STATX_DIOALIGN`) of at most its write unit writes each batch,
+  padded to the unit as on every path, past the page cache as one write
+  that is its own sync (`RWF_DSYNC`). Zeros still end the log. Where the
+  file system reports no alignment, as tmpfs does, or a larger one than the
+  unit, the log writes through the page cache, as without the option. A log that has padded opens
   only in this version or later (D401, D404). A direct write that fails,
   or comes back short, stops the partition and is never made again, as any
   failed write or sync does (D41).
@@ -606,6 +639,16 @@ writes before the later stores are checked.
 - **A write that a disk reports done and then loses, or puts in another
   place.** It can lose acknowledged commands even on one replica of a
   group.
+- **A unit left as noise by the few writes that still go into a unit
+  holding acknowledged bytes.** An open writes the log's last batch again,
+  the same bytes (D133), and the view store's last journal record again
+  (D500); a replica writes the two copies of its superblock in turn within
+  one 4 KiB unit, and the persist record of a replica's batch file into the
+  sector before the batch, in the batch's unit. A drive without power-loss
+  protection that leaves such a unit as noise can cost what it held (D499).
+  So can a write of an open that fails part way where the sync after it
+  fails too, before a crash: what it landed may then be left as noise in
+  the sector it stopped in (D506).
 - **A node whose disk is lost whole must be started without `new_group`.**
   Started with it, the node cannot be told from a new one: it is formatted
   afresh, and the group may lose what it acknowledged (D354).
