@@ -507,6 +507,10 @@ fn measure<M: Layout>(
             map.entries() == plain.entries(),
             "the layout {layout} holds other entries than a plain map"
         );
+    } else {
+        // Freeing millions of entries one at a time takes seconds, and the
+        // process of a measured run ends with its one test.
+        std::mem::forget(map);
     }
 }
 
