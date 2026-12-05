@@ -10,8 +10,8 @@ const NEW: [u8; 32] = [0x0B; 32];
 const THIRD: [u8; 32] = [0x0C; 32];
 
 /// `n` facts sealed with the current key of `keys`.
-fn sealed_with(keys: &KeyRing, seed: u8, n: usize) -> Vec<Vec<u8>> {
-    let nonces = CounterNonces::new([seed; 12]);
+fn sealed_with(keys: &KeyRing, n: usize) -> Vec<Vec<u8>> {
+    let nonces = CounterNonces::seeded_by_os().unwrap();
     (0..n)
         .map(|i| {
             let mut out = Vec::new();
@@ -25,9 +25,9 @@ fn sealed_with(keys: &KeyRing, seed: u8, n: usize) -> Vec<Vec<u8>> {
 #[test]
 fn a_key_with_no_references_is_retired_and_one_still_referenced_is_refused_with_its_count() {
     let mut ring = KeyRing::new(1, Algorithm::Aes256Gcm, &OLD).unwrap();
-    let old = sealed_with(&ring, 1, 3);
+    let old = sealed_with(&ring, 3);
     ring.rotate(2, Algorithm::ChaCha20Poly1305, &NEW).unwrap();
-    let new = sealed_with(&ring, 2, 5);
+    let new = sealed_with(&ring, 5);
 
     // The log still holds the three facts sealed with key 1.
     let mut references = ring.references();
@@ -89,7 +89,7 @@ fn the_current_key_and_a_count_that_may_have_missed_items_retire_nothing() {
     // A key before the current one goes, and the current key stays current.
     assert_eq!(ring.retire(1, &now), Ok(()));
     assert_eq!(ring.current(), 2);
-    let after = sealed_with(&ring, 3, 1);
+    let after = sealed_with(&ring, 1);
     assert_eq!(envelope::key_id(&after[0]), Some(2));
 }
 
@@ -98,10 +98,10 @@ fn items_that_name_no_key_of_the_ring_are_counted_apart() {
     let ring = KeyRing::new(1, Algorithm::Aes256Gcm, &OLD).unwrap();
     let other = KeyRing::new(7, Algorithm::Aes256Gcm, &NEW).unwrap();
     let mut references = ring.references();
-    references.count(&sealed_with(&other, 4, 1)[0]);
+    references.count(&sealed_with(&other, 1)[0]);
     references.count(b"short");
     references.count(&[]);
-    references.count(&sealed_with(&ring, 5, 1)[0]);
+    references.count(&sealed_with(&ring, 1)[0]);
     assert_eq!(references.other(), 3);
     assert_eq!(references.of(1), 1);
     assert_eq!(references.of(7), 0);
@@ -111,7 +111,7 @@ fn items_that_name_no_key_of_the_ring_are_counted_apart() {
 fn a_dropped_copy_of_a_ring_leaves_the_ring_it_was_copied_from_working() {
     let mut ring = KeyRing::new(1, Algorithm::Aes256Gcm, &OLD).unwrap();
     ring.rotate(2, Algorithm::ChaCha20Poly1305, &NEW).unwrap();
-    let sealed = sealed_with(&ring, 6, 2);
+    let sealed = sealed_with(&ring, 2);
     for _ in 0..3 {
         // Each copy wipes its own keys when it is dropped.
         let copy = ring.clone();
@@ -125,7 +125,7 @@ fn a_dropped_copy_of_a_ring_leaves_the_ring_it_was_copied_from_working() {
         envelope::open(&ring, Kind::Fact, &sealed[0]).unwrap(),
         b"fact 0"
     );
-    let more = sealed_with(&ring, 7, 1);
+    let more = sealed_with(&ring, 1);
     assert_eq!(
         envelope::open(&ring, Kind::Fact, &more[0]).unwrap(),
         b"fact 0"
