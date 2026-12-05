@@ -6,7 +6,7 @@ use zero_rs_auth::token::TokenId;
 use zero_rs_auth::{Claims, Keys, TokenAuth, issue};
 use zr_base::alloc::Counting;
 use zr_core::Timestamp;
-use zr_gateway::{Check, CheckCtx, Checks, ConnInfo, Grant, Message, Slot, Verdict};
+use zr_gateway::{CheckCtx, Checks, ConnInfo, Grant, Message, Slot, Verdict};
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting::new();
