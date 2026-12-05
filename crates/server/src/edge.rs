@@ -30,7 +30,7 @@ use zr_base::slab::slot;
 use zr_core::{App, Nanos};
 use zr_gateway::{
     Budget, Carrier, Checks, ConnEvent, ConnGate, ConnInfo, ConnState, Connection, Gateway,
-    Outbound, Transport, VerifiedName,
+    Outbound, RequestId, Transport, VerifiedName,
 };
 use zr_h1::H1Carrier;
 use zr_h2::H2Carrier;
@@ -49,7 +49,7 @@ use crate::backend::{Delivery, EdgeBackend, delivery};
 use crate::config::{EdgeFailure, Protocol};
 use crate::conn::{Choice, Conn, Held, Phase, READ_CHUNK, Upgrade};
 use crate::door::{Full, Source, Sources};
-use crate::server::Shared;
+use crate::server::{Change, Shared};
 use crate::share::Sharing;
 use crate::stats::{EdgeCounts, Label, Mark};
 use crate::steer::{Arrival, Steer};
@@ -353,6 +353,11 @@ struct Edge<A: App> {
     /// certificate may have been checked against what was replaced, so
     /// each is checked again once its handshake ends.
     recheck_later: HashSet<u64>,
+    /// Working space for the changes sent to its checks.
+    changes: Vec<Change>,
+    /// Working space for the subscriptions whose credential has run out or
+    /// been revoked, by connection and request.
+    lapsed: Vec<(u64, RequestId)>,
 }
 
 /// The body of an edge thread: runs the edge until the server stops, and
@@ -372,7 +377,11 @@ pub(crate) fn guarded<A: App>(parts: EdgeParts<A>, wakers: Arc<[Arc<Waker>]>) {
     let shared = parts.shared.clone();
     // The edge and all it holds are dropped in there, whichever way it
     // ends, before anything is said of it.
-    let reason = match catch_unwind(AssertUnwindSafe(|| run(parts))) {
+    let ran = catch_unwind(AssertUnwindSafe(|| run(parts)));
+    // Changes for its checks are no longer taken, and those that wait are
+    // let go, so that a call waiting for them learns the edge is gone.
+    shared.inboxes[index].close();
+    let reason = match ran {
         Ok(Ok(())) => return,
         Ok(Err(reason)) => reason,
         Err(payload) => format!("the edge panicked: {}", panic_text(&*payload)),
@@ -466,6 +475,8 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
         published: EdgeCounts::default(),
         trusted_at,
         recheck_later: HashSet::new(),
+        changes: Vec::new(),
+        lapsed: Vec::new(),
     };
     let events = Events::with_capacity(1024);
     // The edge's working space for reads, through which the bytes of every
@@ -557,6 +568,15 @@ impl<A: App> Edge<A> {
             self.shared.faults.turns.fetch_add(1, Ordering::Relaxed);
             let now = self.now();
             self.gateway.set_time(now, self.shared.clock.wall());
+            // Between rounds: what was sent to the checks, if anything waits,
+            // and then the subscriptions whose credential has run out or been
+            // revoked. A round with neither pays a load and a compare.
+            if self.shared.inboxes[self.index].waiting() {
+                self.take_changes();
+            }
+            if self.gateway.lapsing() {
+                self.end_lapsed(now);
+            }
             for event in events.iter() {
                 let token = event.token();
                 if token == WAKER {
@@ -658,9 +678,40 @@ impl<A: App> Edge<A> {
         }
     }
 
+    /// Hands the changes sent to the edge's checks to them, and tells the
+    /// sender of each how many applied it.
+    fn take_changes(&mut self) {
+        #[cfg(test)]
+        self.shared
+            .faults
+            .change_locks
+            .fetch_add(1, Ordering::Relaxed);
+        self.shared.inboxes[self.index].take(&mut self.changes);
+        for change in self.changes.drain(..) {
+            let applied = self.gateway.change(&*change.what);
+            let _ = change.done.send((self.index, applied));
+        }
+    }
+
+    /// Ends the subscriptions whose credential has run out or been revoked,
+    /// each with a refusal its carrier is given.
+    fn end_lapsed(&mut self, now: Nanos) {
+        let mut lapsed = std::mem::take(&mut self.lapsed);
+        self.gateway.lapsed(&mut lapsed);
+        for (id, request) in lapsed.drain(..) {
+            self.hand(id, now, |gateway, state| gateway.lapse(state, request));
+        }
+        self.lapsed = lapsed;
+    }
+
     /// How long the loop may sleep.
     fn wait(&self, now: Nanos) -> Duration {
         let mut wait = MAX_WAIT;
+        if let Some(at) = self.gateway.next_lapse() {
+            // A subscription's credential runs out then.
+            let wall = self.shared.clock.wall();
+            wait = wait.min(Duration::from_nanos(at.0.saturating_sub(wall.0)));
+        }
         if let Some(&(at, _)) = self.timers.first() {
             wait = wait.min(Duration::from_nanos(at.saturating_sub(now)));
         }
@@ -887,62 +938,73 @@ impl<A: App> Edge<A> {
                 return;
             };
             let (id, delivery) = delivery(&*self.app, event, &mut self.reply_buf);
-            // Answers for a connection that is gone are dropped: the port has
-            // counted them already.
-            let conn = match self.conns.get_mut(id) {
-                Some(Entry::Tcp(conn)) => conn,
-                Some(Entry::Quic(q)) => {
-                    let Some(out) = to_send(&mut self.gateway, &mut q.state, delivery) else {
-                        continue;
-                    };
-                    if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
-                        let before = mark(&self.gateway, &self.web);
-                        q.carrier.deliver(
-                            conn,
-                            &mut gate(&mut self.gateway, &mut q.state, &q.share),
-                            out,
-                            now,
-                        );
-                        let after = mark(&self.gateway, &self.web);
-                        self.counts.routed(Some(Label::H3), before, after);
-                    }
-                    if !q.queued {
-                        q.queued = true;
-                        self.qready.push(id);
-                    }
-                    continue;
-                }
-                None => continue,
-            };
-            let Some(out) = to_send(&mut self.gateway, &mut conn.state, delivery) else {
-                continue;
-            };
-            // As before the carrier is driven: its link's bytes are not
-            // charged while it works. It is served after this, and they
-            // are charged again there.
-            conn.uncharge_buffers();
-            if let Phase::Running(carrier) = &mut conn.phase {
-                let mut held = Held {
-                    link: &mut *conn.link,
-                    events: &mut conn.held,
-                    upgrade: &mut conn.upgrade,
-                };
-                let before = mark(&self.gateway, &self.web);
-                carrier.deliver(
-                    &mut held,
-                    &mut gate(&mut self.gateway, &mut conn.state, &conn.share),
-                    out,
-                    now,
-                );
-                let after = mark(&self.gateway, &self.web);
-                self.counts.routed(conn.label, before, after);
-                if !conn.queued {
-                    conn.queued = true;
-                    self.ready.push(id);
-                }
-            }
+            self.hand(id, now, |gateway, state| to_send(gateway, state, delivery));
         }
         self.more_outcomes = true;
+    }
+
+    /// Gives the carrier of connection `id` what `give` lets through, if
+    /// anything, and has the connection served. `give` is handed the
+    /// gateway and the connection's state. Nothing is given to a connection
+    /// that is gone: an answer for one has been counted by the port already.
+    fn hand(
+        &mut self,
+        id: u64,
+        now: Nanos,
+        give: impl FnOnce(&mut Gateway<EdgeBackend<A>>, &mut ConnState) -> Option<Outbound>,
+    ) {
+        let conn = match self.conns.get_mut(id) {
+            Some(Entry::Tcp(conn)) => conn,
+            Some(Entry::Quic(q)) => {
+                let Some(out) = give(&mut self.gateway, &mut q.state) else {
+                    return;
+                };
+                if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
+                    let before = mark(&self.gateway, &self.web);
+                    q.carrier.deliver(
+                        conn,
+                        &mut gate(&mut self.gateway, &mut q.state, &q.share),
+                        out,
+                        now,
+                    );
+                    let after = mark(&self.gateway, &self.web);
+                    self.counts.routed(Some(Label::H3), before, after);
+                }
+                if !q.queued {
+                    q.queued = true;
+                    self.qready.push(id);
+                }
+                return;
+            }
+            None => return,
+        };
+        let Some(out) = give(&mut self.gateway, &mut conn.state) else {
+            return;
+        };
+        // As before the carrier is driven: its link's bytes are not
+        // charged while it works. It is served after this, and they
+        // are charged again there.
+        conn.uncharge_buffers();
+        if let Phase::Running(carrier) = &mut conn.phase {
+            let mut held = Held {
+                link: &mut *conn.link,
+                events: &mut conn.held,
+                upgrade: &mut conn.upgrade,
+            };
+            let before = mark(&self.gateway, &self.web);
+            carrier.deliver(
+                &mut held,
+                &mut gate(&mut self.gateway, &mut conn.state, &conn.share),
+                out,
+                now,
+            );
+            let after = mark(&self.gateway, &self.web);
+            self.counts.routed(conn.label, before, after);
+            if !conn.queued {
+                conn.queued = true;
+                self.ready.push(id);
+            }
+        }
     }
 
     fn fire_timers(&mut self, now: Nanos) {

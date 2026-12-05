@@ -297,8 +297,11 @@ impl Checks {
     /// Hands `change` to every check, in slot order, and returns how many
     /// of them applied it: see [`Check::change`].
     pub fn change(&mut self, change: &dyn Any, wall: Timestamp) -> usize {
-        let _ = (change, wall);
-        0
+        let mut applied = 0;
+        for (_, check) in &mut self.checks {
+            applied += usize::from(check.change(change, wall));
+        }
+        applied
     }
 
     /// What the checks know, together, of the credential of the message
@@ -307,7 +310,7 @@ impl Checks {
     /// grant. Right after [`Checks::run`] has passed a message, this is that
     /// message's grant. See [`Check::grant`].
     pub fn grant(&self) -> Option<Grant> {
-        None
+        grant_of(&self.checks)
     }
 
     /// The grant of a message that [`Checks::run_shared`] has just passed
@@ -315,8 +318,15 @@ impl Checks {
     /// the credential granted when they decided it, with the grants of the
     /// checks after them, which ran for this message.
     pub(crate) fn grant_shared(&self, shared: &SharedCredential) -> Option<Grant> {
-        let _ = shared;
-        None
+        let lead = self.lead;
+        if lead == 0 {
+            return self.grant();
+        }
+        let decided = shared.decided.as_ref().and_then(|decided| decided.grant);
+        match (decided, grant_of(&self.checks[lead..])) {
+            (Some(first), Some(rest)) => Some(first.and(rest)),
+            (first, rest) => first.or(rest),
+        }
     }
 
     /// Runs every check in order and stops at the first refusal.
@@ -348,16 +358,19 @@ impl Checks {
                 decided.outcome.clone()
             }
             _ => {
-                let outcome = match run_all(&mut self.checks[..lead], message, ctx) {
-                    Verdict::Pass => Ok((message.principal.clone(), message.tenant.clone())),
-                    Verdict::Refuse(refusal) => Err(refusal),
+                let (outcome, grant) = match run_all(&mut self.checks[..lead], message, ctx) {
+                    Verdict::Pass => (
+                        Ok((message.principal.clone(), message.tenant.clone())),
+                        grant_of(&self.checks[..lead]),
+                    ),
+                    Verdict::Refuse(refusal) => (Err(refusal), None),
                 };
                 shared.decided = Some(Decided {
                     conn: ctx.conn.id,
                     now: ctx.now,
                     wall: ctx.wall,
                     outcome: outcome.clone(),
-                    grant: None,
+                    grant,
                 });
                 outcome
             }
@@ -371,6 +384,15 @@ impl Checks {
             Err(refusal) => Verdict::Refuse(refusal),
         }
     }
+}
+
+/// What `checks` know, together, of the credential of the message they
+/// last passed: see [`Checks::grant`].
+fn grant_of(checks: &[(Slot, Box<dyn Check>)]) -> Option<Grant> {
+    checks
+        .iter()
+        .filter_map(|(_, check)| check.grant())
+        .reduce(Grant::and)
 }
 
 /// Runs `checks` in order and stops at the first refusal.
