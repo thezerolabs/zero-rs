@@ -835,9 +835,18 @@ fn check_room(options: &ViewOptions) -> Option<Room> {
 /// The most bytes the map view's files take, fed `fed` entries of which
 /// `live` remain.
 fn view_files_bound(fed: u64, live: u64) -> u64 {
-    // A journal is compacted once it holds twice the live entries, and its
-    // compaction writes them once more.
-    let puts = fed.min(live.saturating_mul(3));
+    // Keys all distinct: the journal is never compacted, as it never holds
+    // twice the live entries, and it holds every entry put. Keys that
+    // repeat: the journal is compacted once it holds twice the live
+    // entries. While a compaction runs the files hold the old base, the
+    // journal, and the new base, and each batch committed meanwhile goes
+    // into both of the last two: at most about four and a half times the
+    // live entries, so five.
+    let puts = if live >= fed {
+        fed
+    } else {
+        live.saturating_mul(5)
+    };
     puts.saturating_mul(JOURNAL_ENTRY)
         .saturating_add(VIEW_SLACK)
 }
