@@ -961,6 +961,35 @@ mod tests {
         }
     }
 
+    /// An application with tables is refused at start by a replica of a
+    /// group, and where it lacks snapshots, a loader or publish settings
+    /// that agree, each refusal saying why; one with no tables is not
+    /// checked.
+    #[test]
+    fn an_application_with_tables_is_refused_in_a_group_and_without_what_it_needs() {
+        let cfg = RuntimeConfig::default();
+        cfg.check_tables(true, false).unwrap();
+        cfg.check_tables(false, true).unwrap();
+        let why = |cfg: &RuntimeConfig, grouped: bool| match cfg.check_tables(true, grouped) {
+            Err(RuntimeError::Config(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        let said = why(&cfg, true);
+        assert!(
+            said.contains("a replica of a group cannot run an application with tables yet"),
+            "{said}"
+        );
+        let mut other = cfg.clone();
+        other.snapshot_every = 0;
+        assert!(why(&other, false).contains("snapshot_every is 0"));
+        let mut other = cfg.clone();
+        other.loaders = 0;
+        assert!(why(&other, false).contains("loaders is 0"));
+        let mut other = cfg.clone();
+        other.publish_floor = other.publish_gap + Duration::from_millis(1);
+        assert!(why(&other, false).contains("publish_floor at most publish_gap"));
+    }
+
     #[test]
     fn a_system_that_cannot_pin_runs_the_partitions_unpinned_and_says_why() {
         let why = pinned(2, Some(5)).check_pins(false, None).unwrap().unwrap();
