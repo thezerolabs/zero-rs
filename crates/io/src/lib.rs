@@ -27,6 +27,7 @@ mod fs;
 pub mod mem;
 mod sim;
 mod std_fs;
+pub mod system;
 pub mod thread;
 #[cfg(target_os = "linux")]
 mod uring;

@@ -1,15 +1,21 @@
 //! `zr-bench view` at the smallest sizes: each store it takes by name, keys
 //! in order and at random, a log made as it is read and a log on disk, a
 //! log on disk taken up again from a position, and the lines it refuses.
-//! Only counts and names are checked here, never a rate: the figures of a
-//! run this small, on a machine that builds other things, say nothing.
+//! What a run leaves on disk is checked too: a run that ends well removes
+//! its view, a run cut short by a panic or a signal removes everything it
+//! wrote, and a run that would fill more than half the free disk is refused
+//! before it writes. Only counts and names are checked here, never a rate:
+//! the figures of a run this small, on a machine that builds other things,
+//! say nothing.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The fields of the line a run ends with, in the order it prints them.
-const FIELDS: [&str; 38] = [
+const FIELDS: [&str; 42] = [
     "store",
     "order",
     "log",
@@ -41,13 +47,17 @@ const FIELDS: [&str; 38] = [
     "get_p99_ns",
     "miss_p50_ns",
     "miss_p99_ns",
+    "busy_lookups",
+    "busy_get_p50_ns",
+    "busy_get_p99_ns",
+    "busy_get_max_ns",
     "clock_ns",
     "scanned",
     "scan_s",
     "scan_per_s",
-    "open_s",
+    "open_warm_s",
     "rss_bytes_per_entry",
-    "source_per_s",
+    "source_warm_per_s",
 ];
 
 /// Runs `zr-bench view` with `args` and returns what it printed, whether it
@@ -102,6 +112,55 @@ fn count(fields: &HashMap<String, String>, name: &str) -> u64 {
         .unwrap_or_else(|_| panic!("{name}={value} is not a count"))
 }
 
+/// Runs `zr-bench view` with `args` and the variables `env`, and returns
+/// what it printed, its exit code and what it wrote of errors; or none if it
+/// was still running after `secs`, when it is stopped.
+fn run_within(
+    args: &[&str],
+    env: &[(&str, &str)],
+    secs: u64,
+) -> Option<(String, Option<i32>, String)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
+        .arg("view")
+        .args(args)
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the benchmark started");
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the benchmark's state") {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let status = status?;
+    let mut text = String::new();
+    let mut errors = String::new();
+    let _ = child
+        .stdout
+        .take()
+        .expect("piped")
+        .read_to_string(&mut text);
+    let _ = child
+        .stderr
+        .take()
+        .expect("piped")
+        .read_to_string(&mut errors);
+    Some((text, status.code(), errors))
+}
+
+/// Whether `path` is a folder with anything in it.
+fn holds_anything(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+}
+
 /// A folder of its own for one test, empty at the start.
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("zr-bench-view-{name}-{}", std::process::id()));
@@ -134,7 +193,20 @@ fn check_counts(f: &HashMap<String, String>, records: u64, from: u64, view_entri
     // of take-in.
     assert!(number(f, "commit_total_s") > 0.0);
     assert!(number(f, "commit_total_s") <= number(f, "take_in_s"));
-    assert!(number(f, "source_per_s") > 0.0);
+    // Lookups while the view is fed are made only when asked for.
+    for name in [
+        "busy_lookups",
+        "busy_get_p50_ns",
+        "busy_get_p99_ns",
+        "busy_get_max_ns",
+    ] {
+        assert!(
+            f[name] == "none" || f[name].parse::<u64>().is_ok(),
+            "{name}={}",
+            f[name]
+        );
+    }
+    assert!(number(f, "source_warm_per_s") > 0.0);
     // Resident memory is read on Linux, where the system says it, and not
     // elsewhere.
     let rss = &f["rss_bytes_per_entry"];
@@ -179,7 +251,11 @@ fn a_short_run_of_the_map_view_with_random_keys_reports_every_figure() {
     assert_eq!(count(&f, "lookups"), 400);
     assert_eq!(count(&f, "scanned"), 2000);
     // The map view keeps files, so it has an open to time.
-    assert!(number(&f, "open_s") >= 0.0);
+    assert!(number(&f, "open_warm_s") >= 0.0);
+    // No lookups while it was fed were asked for.
+    assert_eq!(f["busy_lookups"], "none");
+    // The view is removed once it is measured.
+    assert!(!dir.join("view").exists(), "the view was left");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -203,7 +279,7 @@ fn the_view_kept_in_memory_takes_keys_in_order_and_has_no_open() {
     // A scan of a million asked for, of a view that holds fewer, visits
     // them all.
     assert_eq!(count(&f, "scanned"), 2500);
-    assert_eq!(f["open_s"], "none");
+    assert_eq!(f["open_warm_s"], "none");
     assert_eq!(f["sync"], "none");
 }
 
@@ -257,9 +333,11 @@ fn a_log_on_disk_is_written_once_and_read_again_from_a_position() {
     assert_eq!(count(&f, "log_bytes"), 3000 * 300);
     assert!(count(&f, "log_disk_bytes") >= 3000 * 300);
 
-    // The view is gone, the log stays: the next run reads the same log
-    // from a position, into a view that starts empty there.
-    std::fs::remove_dir_all(dir.join("view")).expect("the view's folder");
+    // The view is removed once it is measured, and the log stays: the next
+    // run reads the same log from a position, into a view that starts empty
+    // there.
+    assert!(!dir.join("view").exists(), "the view was left");
+    assert!(holds_anything(&dir.join("log")), "the log was not kept");
     let f = fields(&[
         "--store",
         "map",
@@ -278,7 +356,7 @@ fn a_log_on_disk_is_written_once_and_read_again_from_a_position() {
     check_counts(&f, 3000, 1000, 2000);
 
     // A longer run goes on writing where the log ends.
-    std::fs::remove_dir_all(dir.join("view")).expect("the view's folder");
+    assert!(!dir.join("view").exists(), "the view was left");
     let f = fields(&[
         "--store",
         "mem",
@@ -311,6 +389,10 @@ fn lines_that_would_measure_something_else_are_refused() {
         d,
     ]);
     assert!(ok, "{text}\n{errors}");
+    // A view left in the folder, which the load did not write.
+    let stray = dir.join("view").join("stray");
+    std::fs::create_dir_all(dir.join("view")).expect("the view's folder");
+    std::fs::write(&stray, b"").expect("a stray file");
     let refused: [(&[&str], &str); 8] = [
         // A log on disk written for random keys is not read for keys in
         // order.
@@ -354,6 +436,7 @@ fn lines_that_would_measure_something_else_are_refused() {
             "{args:?}: {text}"
         );
     }
+    assert!(stray.exists(), "what the load did not write is left alone");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -446,5 +529,133 @@ fn a_log_the_load_did_not_write_or_whose_last_record_differs_is_refused() {
         errors.contains("its last record is not the one this load writes"),
         "{errors}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_run_that_would_write_more_than_half_the_free_disk_is_refused_before_it_writes() {
+    let dir = scratch("too-big");
+    let d = path(&dir);
+    let lines: [&[&str]; 2] = [
+        &[
+            "--store",
+            "map",
+            "--entries",
+            "1000000000000000",
+            "--dir",
+            d,
+        ],
+        &[
+            "--store",
+            "mem",
+            "--log",
+            "disk",
+            "--gib",
+            "1000000000",
+            "--dir",
+            d,
+        ],
+    ];
+    for args in lines {
+        let ran = run_within(args, &[], 20);
+        let wrote = holds_anything(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let (text, code, errors) =
+            ran.unwrap_or_else(|| panic!("{args:?}: still running after 20 s"));
+        assert_ne!(code, Some(0), "{args:?}: {text}");
+        assert!(
+            errors.contains("not enough free disk"),
+            "{args:?}: {errors}"
+        );
+        assert!(!wrote, "{args:?}: wrote under --dir before it was refused");
+    }
+}
+
+#[test]
+fn a_run_cut_short_by_a_panic_leaves_nothing_under_its_folder() {
+    let dir = scratch("panic");
+    let ran = run_within(
+        &[
+            "--store",
+            "map",
+            "--log",
+            "disk",
+            "--entries",
+            "3000",
+            "--dir",
+            path(&dir),
+        ],
+        &[("ZR_BENCH_VIEW_FAIL", "panic")],
+        300,
+    );
+    let left = holds_anything(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    let (text, code, errors) = ran.expect("the run ended");
+    assert_ne!(code, Some(0), "{text}");
+    assert!(errors.contains("ZR_BENCH_VIEW_FAIL"), "{errors}");
+    assert!(!left, "the run left files under its folder");
+}
+
+#[test]
+fn a_run_stopped_by_sigterm_removes_what_it_wrote_and_ends_with_the_signals_code() {
+    let dir = scratch("term");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
+        .args([
+            "view",
+            "--store",
+            "map",
+            "--log",
+            "disk",
+            "--entries",
+            "3000",
+            "--dir",
+            path(&dir),
+        ])
+        .env("ZR_BENCH_VIEW_FAIL", "wait")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the benchmark started");
+    // The run says when it waits, its log written and its view fed.
+    let mut errors = BufReader::new(child.stderr.take().expect("piped"));
+    let mut waits = false;
+    let mut line = String::new();
+    while !waits && errors.read_line(&mut line).expect("its errors") > 0 {
+        waits = line.contains("waits, as ZR_BENCH_VIEW_FAIL asks");
+        line.clear();
+    }
+    let wrote = holds_anything(&dir.join("view")) && holds_anything(&dir.join("log"));
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let status = child.wait().expect("the benchmark ended");
+    let left = holds_anything(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(waits, "the run did not say it waits");
+    assert!(wrote, "the run had not written its log and view");
+    // 128 and the signal's number, as a shell gives it.
+    assert_eq!(status.code(), Some(143), "{status:?}");
+    assert!(!left, "the run left files under its folder");
+}
+
+#[test]
+fn lookups_made_while_the_view_is_fed_are_timed_beside_those_of_a_still_view() {
+    let dir = scratch("busy");
+    let f = fields(&[
+        "--store",
+        "map",
+        "--entries",
+        "20000",
+        "--busy-lookups",
+        "20000",
+        "--lookups",
+        "100",
+        "--dir",
+        path(&dir),
+    ]);
+    check_counts(&f, 20000, 0, 20000);
+    assert!(count(&f, "busy_lookups") > 0);
+    assert!(count(&f, "busy_get_p99_ns") >= count(&f, "busy_get_p50_ns"));
+    assert!(count(&f, "busy_get_max_ns") >= count(&f, "busy_get_p99_ns"));
     let _ = std::fs::remove_dir_all(&dir);
 }
