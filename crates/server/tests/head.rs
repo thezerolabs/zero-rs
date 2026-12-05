@@ -3,10 +3,12 @@
 //! soon as the head has arrived: the answer is the binding's 401 with its
 //! challenge, before any of the body is read, with no `100 Continue`, and
 //! never a 413, whatever length the head declares: for a request to the API
-//! endpoint and for an upload alike. What the head alone settles, such as a
-//! method the resource does not have, is answered as soon, before any limit
-//! on the body is applied. The same over HTTP/3 is in `h3.rs`, beside its
-//! QUIC client.
+//! endpoint and for an upload alike. Where no body is taken, a body is no
+//! reason to tell such a caller of a limit either: it gets the same 401 as
+//! soon as the body shows itself, by a length in the head or by its first
+//! bytes. What the head alone settles, such as a method the resource does
+//! not have, is answered as soon, before any limit on the body is applied.
+//! The same over HTTP/3 is in `h3.rs`, beside its QUIC client.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -253,6 +255,63 @@ fn over_http1_an_anonymous_request_with_a_body_where_none_is_taken_is_answered_4
     runtime.shutdown();
 }
 
+/// The paths of the binding that take no body: the Session resource, the
+/// event source and downloads.
+fn no_body_paths() -> [String; 4] {
+    [
+        SESSION_PATH.to_string(),
+        WELL_KNOWN_PATH.to_string(),
+        format!("{EVENT_SOURCE_PATH}?types=*&closeafter=no&ping=0"),
+        format!("{DOWNLOAD_PATH}A1/b1/name?accept=text/plain"),
+    ]
+}
+
+/// The head of a `GET` of `path` over HTTP/1.1 with a chunked body, the
+/// fields in `extra`, and the first chunk, of ten bytes.
+fn h1_chunked_get(path: &str, extra: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\nhost: test\r\ntransfer-encoding: chunked\r\n{extra}\r\n\
+         a\r\n0123456789\r\n"
+    )
+}
+
+#[test]
+fn over_http1_an_anonymous_request_with_a_chunked_body_where_none_is_taken_is_answered_401_not_413()
+{
+    let (runtime, server, addr) = start();
+    for path in no_body_paths() {
+        let mut stream = connect(addr);
+        stream
+            .write_all(h1_chunked_get(&path, "").as_bytes())
+            .unwrap();
+        let refused = h1_response(&mut BufReader::new(&stream));
+        refused.assert_unauthorized();
+        assert_eq!(
+            refused.header("connection"),
+            Some("close"),
+            "{path}: {refused:?}"
+        );
+    }
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http1_a_caller_with_a_credential_is_told_a_body_is_not_taken_where_none_is() {
+    let (runtime, server, addr) = start();
+    for head in [
+        h1_head_of("GET", SESSION_PATH, 10, "authorization: Bearer alice\r\n"),
+        h1_chunked_get(SESSION_PATH, "authorization: Bearer alice\r\n"),
+    ] {
+        let mut stream = connect(addr);
+        stream.write_all(head.as_bytes()).unwrap();
+        let refused = h1_response(&mut BufReader::new(&stream));
+        assert_eq!(refused.status, 413, "{head}: {refused:?}");
+    }
+    server.shutdown();
+    runtime.shutdown();
+}
+
 #[test]
 fn over_http1_an_anonymous_upload_longer_than_the_server_takes_is_answered_401_not_413() {
     let (runtime, server, addr) = start();
@@ -381,6 +440,26 @@ impl H2 {
         let mut block = Vec::new();
         self.encoder.encode(fields, &mut block);
         frame(&mut self.io, HEADERS, END_HEADERS, stream, &block);
+    }
+
+    /// Opens `stream` with the head of a `GET` of `path` with the fields in
+    /// `extra`, and leaves the stream open for a body.
+    fn get(&mut self, stream: u32, path: &str, extra: &[(&[u8], &[u8])]) {
+        let mut fields: Vec<(&[u8], &[u8])> = vec![
+            (b":method", b"GET"),
+            (b":scheme", b"http"),
+            (b":path", path.as_bytes()),
+            (b":authority", b"test"),
+        ];
+        fields.extend_from_slice(extra);
+        let mut block = Vec::new();
+        self.encoder.encode(fields, &mut block);
+        frame(&mut self.io, HEADERS, END_HEADERS, stream, &block);
+    }
+
+    /// Sends `data` on `stream` in a DATA frame that does not end it.
+    fn data(&mut self, stream: u32, data: &[u8]) {
+        frame(&mut self.io, DATA, 0, stream, data);
     }
 
     /// Reads until the response on `stream` is complete, and then until the
@@ -523,6 +602,37 @@ fn over_http2_an_anonymous_upload_longer_than_the_server_takes_is_answered_401_n
     let (refused, reset) = h2.response(1, true);
     refused.assert_unauthorized();
     assert_eq!(reset, Some(NO_ERROR));
+    drop(h2);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http2_an_anonymous_request_with_a_body_where_none_is_taken_is_answered_401_not_413() {
+    let (runtime, server, addr) = start();
+    let mut h2 = H2::new(addr);
+    let mut stream = 1;
+    for path in no_body_paths() {
+        // With the length of the body in the head, and with only the body
+        // itself to say there is one.
+        for declared in [true, false] {
+            if declared {
+                h2.get(stream, &path, &[(b"content-length", b"10")]);
+            } else {
+                h2.get(stream, &path, &[]);
+                h2.data(stream, b"0123456789");
+            }
+            let (refused, reset) = h2.response(stream, true);
+            refused.assert_unauthorized();
+            assert_eq!(reset, Some(NO_ERROR), "{path}");
+            stream += 2;
+        }
+    }
+    // A caller with a credential is told of the limit.
+    h2.get(stream, SESSION_PATH, &[(b"authorization", b"Bearer alice")]);
+    h2.data(stream, b"0123456789");
+    let (refused, _) = h2.response(stream, false);
+    assert_eq!(refused.status, 413, "{refused:?}");
     drop(h2);
     server.shutdown();
     runtime.shutdown();

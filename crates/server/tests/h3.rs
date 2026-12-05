@@ -1217,6 +1217,70 @@ fn an_http3_anonymous_upload_longer_than_the_server_takes_is_answered_401_not_41
     assert_refused_at_the_head(&path, 50_000_001);
 }
 
+#[test]
+fn an_http3_anonymous_request_with_a_body_where_none_is_taken_is_answered_401_not_413() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .binding(Arc::new(zr_jmap::JmapBinding::new(
+            zr_jmap::JmapConfig::default(),
+        )))
+        .checks(|_| Checks::new().with(Slot::Authenticate, Box::new(Tokens)))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http3).unwrap();
+    let mut h3 = H3::connect(addr);
+    // The Session resource, the event source and downloads take no body.
+    let paths = [
+        zr_jmap::SESSION_PATH.to_string(),
+        zr_jmap::WELL_KNOWN_PATH.to_string(),
+        format!(
+            "{}?types=*&closeafter=no&ping=0",
+            zr_jmap::EVENT_SOURCE_PATH
+        ),
+        format!("{}A1/b1/name?accept=text/plain", zr_jmap::DOWNLOAD_PATH),
+    ];
+    fn get(path: &str) -> Vec<(&[u8], &[u8])> {
+        vec![
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", path.as_bytes()),
+        ]
+    }
+    for path in &paths {
+        // With the length of the body in the head, and with only the body
+        // itself to say there is one.
+        for declared in [true, false] {
+            let mut fields = get(path);
+            let body: &[u8] = if declared {
+                fields.push((b"content-length", b"10"));
+                b""
+            } else {
+                b"0123456789"
+            };
+            let request = h3.open_with(&fields, body, false);
+            let refused = h3.response(request);
+            assert_eq!(refused.status, 401, "{path}: {refused:?}");
+            assert_eq!(
+                refused.header("www-authenticate"),
+                Some("Bearer"),
+                "{path}: {refused:?}"
+            );
+        }
+    }
+    // A caller with a credential is told of the limit.
+    let mut fields = get(zr_jmap::SESSION_PATH);
+    fields.push((b"authorization", b"Bearer alice"));
+    let request = h3.open_with(&fields, b"0123456789", false);
+    let refused = h3.response(request);
+    assert_eq!(refused.status, 413, "{refused:?}");
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// An authentication check that lets every message through and names
 /// nobody, without saying that it means to let anonymous messages in.
 struct Unnamed;
