@@ -999,3 +999,86 @@ fn a_caller_who_sees_more_accounts_than_one_stream_follows_is_told_so() {
     let mut f = Fixture::with(many(1024));
     assert_eq!(subscribes(&mut f, None).len(), 1024);
 }
+
+#[test]
+fn a_stream_ends_when_who_may_see_one_of_its_accounts_changes() {
+    let mut f = Fixture::per_caller();
+    let ask = ask_for_accounts(&mut f, "types=*&closeafter=no&ping=0");
+    assert!(
+        f.reply(ask.request, accounts_answer(&["B1", "B2"]))
+            .is_empty()
+    );
+    let asked = f.gateway.take();
+    let (b1, b2) = (asked[0].request, asked[1].request);
+    assert!(
+        f.reply(b1, Reply::Subscribed { position: at(1) })
+            .is_empty()
+    );
+    assert!(
+        !f.reply(b2, Reply::Subscribed { position: at(2) })
+            .is_empty()
+    );
+    let change = r#"{"@type":"StateChange","changed":{"B1":{"Email":"e5"}}}"#;
+    let (sent, _) = events(&f.publish(b1, 5, change));
+    assert_eq!(sent.len(), 1);
+
+    // The application says that who may see B1 has changed: the stream
+    // ends, with an event of no data whose id counts the signal as had, and
+    // every subscription of it is ended.
+    let out = f.publish(b1, 6, r#"{"@type":"AccessChanged"}"#);
+    let (sent, ended) = events(&out);
+    assert!(ended, "{out:?}");
+    assert!(sent.is_empty(), "{sent:?}");
+    let [HttpOut::Data { data, .. }, HttpOut::End { .. }] = out.as_slice() else {
+        panic!("{out:?}")
+    };
+    let text = std::str::from_utf8(data).unwrap();
+    let id = ids(text);
+    assert_eq!(id.len(), 1, "{text}");
+    assert!(!text.contains("data:"), "{text}");
+    assert_eq!(
+        resumes_per_caller(&id[0], &["B1", "B2"]),
+        [Some(at(6)), Some(at(2))]
+    );
+    let ended = f.gateway.take();
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert!(ended.iter().all(|m| m.kind == Kind::Unsubscribe));
+    assert_eq!(f.handler.open_exchanges(), 0);
+    // Nothing more of B1 goes anywhere.
+    assert!(f.publish(b1, 7, change).is_empty());
+
+    // The client reconnects with that id and is given what the caller sees
+    // now, B2 alone: B2 starts from now and is rewound to where the stream
+    // had got to on its partition, so it misses nothing.
+    let out = f.send_with(
+        "GET",
+        "/jmap/eventsource/?types=*&closeafter=no&ping=0",
+        &[("last-event-id", &id[0])],
+    );
+    assert!(out.is_empty());
+    let ask = f.gateway.take().remove(0);
+    assert!(f.reply(ask.request, accounts_answer(&["B2"])).is_empty());
+    let asked = f.gateway.take();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(&asked[0].key[..], topic("B2").as_bytes());
+    assert_eq!(asked[0].after, None);
+    let out = f.reply(asked[0].request, Reply::Subscribed { position: at(9) });
+    assert!(matches!(out.as_slice(), [HttpOut::Head { .. }]), "{out:?}");
+    let ended = f.gateway.take();
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0].kind, Kind::Unsubscribe);
+    assert!(f.reply(asked[0].request, Reply::Unsubscribed).is_empty());
+    let again = f.gateway.take();
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(&again[0].key[..], topic("B2").as_bytes());
+    assert_eq!(again[0].after, Some(at(2)));
+    assert!(
+        f.reply(again[0].request, Reply::Subscribed { position: at(2) })
+            .is_empty()
+    );
+    let b2_change = r#"{"@type":"StateChange","changed":{"B2":{"Email":"e8"}}}"#;
+    let (sent, ended) = events(&f.publish(again[0].request, 8, b2_change));
+    assert!(!ended);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(json(&sent[0].2)["changed"]["B2"]["Email"], "e8");
+}
