@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use zero_rs_runtime::{DirStorage, Handle, Outcome, Runtime, RuntimeError, Storage};
 use zr_core::{BlobRef, Log, PartitionId, SnapshotStore, StoreError};
-use zr_io::{Dir, Faults, SimClock, SimDisk};
+use zr_io::{Faults, SimClock, SimDisk};
 use zr_store::MemSnapshotStore;
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Command, Ledger};

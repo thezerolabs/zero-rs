@@ -81,6 +81,22 @@ enum Opened {
     Damaged(ScrubDamage),
 }
 
+/// Why a segment's header could not be had.
+enum NoHeader {
+    /// The segment was released.
+    Gone,
+    Damaged(ScrubDamage),
+}
+
+impl From<NoHeader> for Opened {
+    fn from(no: NoHeader) -> Opened {
+        match no {
+            NoHeader::Gone => Opened::Gone,
+            NoHeader::Damaged(damage) => Opened::Damaged(damage),
+        }
+    }
+}
+
 impl WalScrub {
     pub(crate) fn new(shared: Arc<Shared>) -> WalScrub {
         WalScrub {
@@ -91,7 +107,8 @@ impl WalScrub {
             passing: false,
             seq: 0,
             end: 0,
-            oldest: 0,
+            // The first segment of a log.
+            oldest: 1,
             damaged: Vec::with_capacity(REMEMBERED),
         }
     }
@@ -152,7 +169,7 @@ impl WalScrub {
         };
         let header = match self.header(seq, &*file) {
             Ok(header) => header,
-            Err(found) => return found,
+            Err(no) => return no.into(),
         };
         // The next segment's header says where this one ends and what its
         // last batch's chain hash must be.
@@ -176,12 +193,12 @@ impl WalScrub {
                     until = Some((h.first, h.format, h.prev_chain_hash));
                     self.following = Some((next, next_file));
                 }
-                Err(Opened::Damaged(damage)) if !self.damaged.contains(&next) => {
+                Err(NoHeader::Damaged(damage)) if !self.damaged.contains(&next) => {
                     self.remember(next);
                     return self.reading(seq, file, header, damage);
                 }
-                Err(Opened::Gone) => return Opened::Gone,
-                Err(_) => {}
+                Err(NoHeader::Gone) => return Opened::Gone,
+                Err(NoHeader::Damaged(_)) => {}
             },
         }
         // Only what is durable is read: the records before the next
@@ -230,7 +247,7 @@ impl WalScrub {
     }
 
     /// Reads and checks the header of segment `seq`, open as `file`.
-    fn header(&self, seq: u64, file: &dyn File) -> Result<SegHeader, Opened> {
+    fn header(&self, seq: u64, file: &dyn File) -> Result<SegHeader, NoHeader> {
         let mut raw = [0u8; SEG_HEADER];
         let mut got = 0;
         while got < SEG_HEADER {
@@ -238,14 +255,14 @@ impl WalScrub {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(Opened::Damaged(could_not_read(seq, 0, &e))),
+                Err(e) => return Err(NoHeader::Damaged(could_not_read(seq, 0, &e))),
             }
         }
         if got < SEG_HEADER {
             if self.released(seq, file) {
-                return Err(Opened::Gone);
+                return Err(NoHeader::Gone);
             }
-            return Err(Opened::Damaged(damage(
+            return Err(NoHeader::Damaged(damage(
                 seq,
                 0,
                 "segment is shorter than its header".to_string(),
@@ -256,7 +273,7 @@ impl WalScrub {
         let Some(header) = SegHeader::decode(&raw) else {
             let stored = u32::from_le_bytes([raw[60], raw[61], raw[62], raw[63]]);
             let found = crc32c(&raw[..SEG_HEADER - 4]);
-            return Err(Opened::Damaged(if stored != found {
+            return Err(NoHeader::Damaged(if stored != found {
                 damage(
                     seq,
                     0,
@@ -275,7 +292,7 @@ impl WalScrub {
             }));
         };
         if header.seq != seq {
-            return Err(Opened::Damaged(damage(
+            return Err(NoHeader::Damaged(damage(
                 seq,
                 0,
                 "segment header names another segment".to_string(),
