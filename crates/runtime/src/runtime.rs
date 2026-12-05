@@ -826,6 +826,15 @@ impl<A: App> Runtime<A> {
     /// Stops the runtime: requests still queued are refused, what was
     /// decided is given time to reach the disk, subscribers are told, the
     /// followers catch up and every thread is joined.
+    ///
+    /// It returns within [`shutdown_grace`](RuntimeConfig::shutdown_grace)
+    /// and a second of the call. A thread that has not ended by then (one
+    /// that waits for a disk that does not answer, say) is left running,
+    /// and its partition is listed as stopped in [`Handle::health`], with
+    /// the reason saying so; a follower thread left so is listed among the
+    /// failing followers of each partition it follows. Such a thread ends
+    /// when what it waits for does, or with the process. Nothing it waits
+    /// for is acknowledged meanwhile.
     pub fn shutdown(mut self) {
         self.stop();
     }
@@ -834,6 +843,9 @@ impl<A: App> Runtime<A> {
         if std::mem::replace(&mut self.down, true) {
             return;
         }
+        // One deadline for every thread, from the call: a thread that waits
+        // for a disk that never answers holds the shutdown up no longer.
+        let deadline = Instant::now() + self.shared.cfg.shutdown_grace + STOP_MARGIN;
         self.shared.shutdown.store(true, Ordering::SeqCst);
         // A thread asleep in its log is woken by its bell, not by an unpark.
         for part in &self.shared.parts {
@@ -842,19 +854,87 @@ impl<A: App> Runtime<A> {
         for handle in &self.partitions {
             handle.thread().unpark();
         }
+        let mut left = Vec::new();
         for handle in self.partitions.drain(..) {
-            let _ = handle.join();
+            left.extend(join_by(handle, deadline));
         }
         self.shared.workers_stop.store(true, Ordering::SeqCst);
         for handle in &self.workers {
             handle.thread().unpark();
         }
         for handle in self.workers.drain(..) {
-            let _ = handle.join();
+            left.extend(join_by(handle, deadline));
+        }
+        for handle in left {
+            report_left(&self.shared, handle.thread().name().unwrap_or_default());
         }
         // Last, so that a replica winding down could still reach its group.
         if let Some(links) = &self.links {
             links.stop();
+        }
+    }
+}
+
+/// How long past its grace a shutdown waits for the threads it stops, at
+/// most: the time a partition needs, once it has given up on its disk, to
+/// answer what waited, and a follower to catch up and end.
+const STOP_MARGIN: Duration = Duration::from_secs(1);
+
+/// Joins the thread if it ends by `deadline`, and otherwise hands it back,
+/// still running, for its handle to be let go.
+fn join_by(handle: JoinHandle<()>, deadline: Instant) -> Option<JoinHandle<()>> {
+    loop {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Some(handle);
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_micros(200)))
+    }
+}
+
+/// Says in health that the thread called `name` was left running at
+/// shutdown: for a partition's thread or a replica's disk thread, as the
+/// partition's stop, after the reason it gave if it gave one; for a
+/// follower thread, as a failing follower of each partition it follows.
+fn report_left<A: App>(shared: &Shared<A>, name: &str) {
+    let number = |prefix: &str| name.strip_prefix(prefix)?.parse::<usize>().ok();
+    let partition = number("zr-part-")
+        .map(|p| (p, "its thread"))
+        .or_else(|| number("zr-disk-").map(|p| (p, "its disk thread")));
+    if let Some((partition, what)) = partition {
+        let Some(part) = shared.parts.get(partition) else {
+            return;
+        };
+        let note = format!(
+            "left running at shutdown: {what} had not ended within the grace and \
+             {STOP_MARGIN:?} more"
+        );
+        let mut reason = part
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *reason = Some(match reason.take() {
+            Some(given) => format!("{given}; {note}"),
+            None => note,
+        });
+        part.stopped.store(true, Ordering::SeqCst);
+    } else if let Some(thread) = number("zr-follow-") {
+        let threads = shared.follower_threads.max(1);
+        let mut errors = shared
+            .follower_errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for partition in (thread..shared.parts.len()).step_by(threads) {
+            errors.push((
+                partition as PartitionId,
+                "follower thread".to_string(),
+                "left running at shutdown: it had not ended within the grace and the margin"
+                    .to_string(),
+            ));
         }
     }
 }
