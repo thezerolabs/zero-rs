@@ -5,6 +5,24 @@
 //! test can hand one clone to the code under test and keep another to look
 //! at what was stored, and handing out a new clone stands for opening the
 //! same store again. Nothing here survives the process.
+//!
+//! # Reading a view
+//!
+//! The view store reads as the file-backed one does. `get` copies the value
+//! under the store's lock. `scan` copies the entries it is to visit a page
+//! at a time: under the lock it copies entries in key order until they come
+//! to 64 KiB, where an entry counts as 8 bytes plus its key and value, one
+//! entry at least; it lets the lock go, calls the visitor with each entry of
+//! the page, and takes the lock again to go on from the key after the last
+//! one. The visitor never runs under the lock: no commit waits for it,
+//! however long it takes, and it may use the store it is scanning. A commit
+//! that finds the lock held by a scan waits for the copy of a page, not for
+//! the scan.
+//!
+//! A page is the view as it was at one moment, between two commits. A scan
+//! of more than one page is not: a batch committed while the visitor works
+//! through a page shows in the pages after it and not in those before. A
+//! scan still visits keys in ascending order, each once at most.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -101,11 +119,57 @@ impl SnapshotStore for MemSnapshotStore {
     }
 }
 
+/// The most a scan copies out of the map under one hold of the lock, where
+/// an entry counts as 8 bytes plus its key and value. An entry larger than
+/// this is copied on its own. It is the file-backed view's default.
+const SCAN_PAGE_BYTES: u64 = 64 * 1024;
+
 #[derive(Default)]
 struct View {
     entries: BTreeMap<Vec<u8>, Vec<u8>>,
     checkpoint: u64,
     commits: u64,
+}
+
+/// Entries copied out of the map, for a scan to visit outside the lock.
+#[derive(Default)]
+struct Page {
+    /// The keys and values, one after the other.
+    bytes: Vec<u8>,
+    /// The length of each entry's key and of its value.
+    lens: Vec<(usize, usize)>,
+}
+
+impl View {
+    /// Replaces the content of `page` with the next entries whose keys
+    /// start with `prefix`, in key order: from the first of them, or from
+    /// the one after `after`, a key with that prefix. Entries are taken
+    /// until one more would take the page over [`SCAN_PAGE_BYTES`], and one
+    /// is taken in any case. Returns whether an entry with the prefix
+    /// follows the last one taken.
+    fn page(&self, prefix: &[u8], after: Option<&[u8]>, page: &mut Page) -> bool {
+        page.bytes.clear();
+        page.lens.clear();
+        let mut size = 0u64;
+        let from = match after {
+            Some(key) => Bound::Excluded(key),
+            None => Bound::Included(prefix),
+        };
+        for (key, value) in self.entries.range::<[u8], _>((from, Bound::Unbounded)) {
+            if !key.starts_with(prefix) {
+                return false;
+            }
+            let entry = 8 + key.len() as u64 + value.len() as u64;
+            if !page.lens.is_empty() && size.saturating_add(entry) > SCAN_PAGE_BYTES {
+                return true;
+            }
+            page.bytes.extend_from_slice(key);
+            page.bytes.extend_from_slice(value);
+            page.lens.push((key.len(), value.len()));
+            size += entry;
+        }
+        false
+    }
 }
 
 /// A [`ViewStore`] that keeps its entries in memory.
@@ -182,38 +246,42 @@ impl ViewStore for MemViewStore {
         Ok(self.lock().entries.get(key).cloned())
     }
 
-    /// Visits the entries with `prefix` as they were when the scan began.
-    /// The entries are copied out first, so `visit` may use the store.
+    /// Visits the entries with `prefix` in key order, each once at most,
+    /// copying them out a page at a time (see the module documentation).
+    /// `visit` runs outside the lock, so it may use the store, and no commit
+    /// waits for it. Each page is the view as it was at one moment; a batch
+    /// committed while `visit` runs shows in the later pages only.
     fn scan(
         &self,
         prefix: &[u8],
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), StoreError> {
-        let found: Vec<(Vec<u8>, Vec<u8>)> = {
-            let state = self.lock();
-            let from = (Bound::Included(prefix), Bound::Unbounded);
-            let found: Vec<(Vec<u8>, Vec<u8>)> = state
-                .entries
-                .range::<[u8], _>(from)
-                .take_while(|(key, _)| key.starts_with(prefix))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
+        let mut page = Page::default();
+        // The last key visited, once a page has been visited.
+        let mut last = Vec::new();
+        let mut started = false;
+        loop {
+            let after = started.then_some(&last[..]);
+            let more = self.lock().page(prefix, after, &mut page);
             #[cfg(test)]
-            holds::record(
-                found.len(),
-                found
-                    .iter()
-                    .map(|(key, value)| key.len() + value.len())
-                    .sum(),
-            );
-            found
-        };
-        for (key, value) in &found {
-            if !visit(key, value) {
-                break;
+            holds::record(page.lens.len(), page.bytes.len());
+            let mut at = 0;
+            let mut last_key = 0..0;
+            for &(key_len, value_len) in &page.lens {
+                let value_at = at + key_len;
+                last_key = at..value_at;
+                at = value_at + value_len;
+                if !visit(&page.bytes[last_key.clone()], &page.bytes[value_at..at]) {
+                    return Ok(());
+                }
             }
+            if !more {
+                return Ok(());
+            }
+            last.clear();
+            last.extend_from_slice(&page.bytes[last_key]);
+            started = true;
         }
-        Ok(())
     }
 
     fn reader(&self) -> Option<Arc<dyn ViewReader>> {
@@ -221,8 +289,9 @@ impl ViewStore for MemViewStore {
     }
 }
 
-/// Reads a [`MemViewStore`] from other threads. It is a clone of the store,
-/// and a commit holds the store's lock only while it changes the map.
+/// Reads a [`MemViewStore`] from other threads. It is a clone of the store:
+/// a commit holds the store's lock only while it changes the map, and a
+/// scan only while it copies a page.
 struct MemViewReader(MemViewStore);
 
 impl ViewReader for MemViewReader {
