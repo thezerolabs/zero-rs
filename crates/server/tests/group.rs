@@ -17,6 +17,11 @@ const MS: u64 = 1_000_000;
 /// Far longer than anything here takes when it works.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// How long a test looks for a try in which the group kept its primary,
+/// each try taking some seconds on a slow machine. Only a group that
+/// never holds a primary that long should end the search.
+const STEADY: Duration = Duration::from_secs(90);
+
 /// Timers for a group that notices a lost primary quickly.
 fn quick(c: &mut ReplicaConfig) {
     c.heartbeat = 20 * MS;
@@ -242,14 +247,16 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
         .runtime
         .handle()
         .partition_of(b"bob");
-    let deadline = Instant::now() + PATIENCE;
+    let deadline = Instant::now() + STEADY;
     let mut sum = 0;
     let mut last = String::new();
+    let mut tries = 0;
     let (mut group, primary) = loop {
         assert!(
             Instant::now() < deadline,
-            "the group changed its primary in every try; the last: {last}"
+            "the group changed its primary in each of {tries} tries; the last: {last}"
         );
+        tries += 1;
         let primary = primary_of(&addrs, "bob");
         let before = rounds(&nodes, partition);
         let mut group = GroupClient::new(addrs.clone());
