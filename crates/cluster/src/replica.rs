@@ -4286,7 +4286,7 @@ impl Replica {
     /// store reports as one, a batch of which ends there; or one whose end
     /// the store took from the next name it found, where a failed sync of
     /// the directory left the name of the batch after `base` in doubt and
-    /// the disk forgot it. Nothing tells which (DX16947).
+    /// the disk forgot it. Nothing tells which.
     fn across(&self, base: u64) -> Option<usize> {
         if base <= self.log.base() || self.commit > base {
             return None;
@@ -4299,7 +4299,7 @@ impl Replica {
     /// Where a snapshot taken at `base`, whose chain hash there is `hash`,
     /// is installed over batches after `base` that do not follow `hash` in
     /// this log, keeps those batches unless they are shown to differ from
-    /// the committed log (D316, DX16947). What lies at and below `base`
+    /// the committed log (D316). What lies at and below `base`
     /// goes with the install, so the chain hash this log holds there shows
     /// nothing; only the batch after `base` does, by a header that names a
     /// parent other than `hash`. A batch after `base` that has no header is
