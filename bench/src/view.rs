@@ -670,6 +670,8 @@ impl LogReader for MadeLog {
 struct Upto {
     inner: Box<dyn LogReader>,
     last: u64,
+    /// The records read, added to once a read.
+    read: Arc<AtomicU64>,
 }
 
 impl LogReader for Upto {
@@ -687,7 +689,10 @@ impl LogReader for Upto {
             return Ok(from);
         }
         let room = usize::try_from(self.last - from.0 + 1).unwrap_or(usize::MAX);
-        self.inner.read(from, max.min(room), visit)
+        let next = self.inner.read(from, max.min(room), visit)?;
+        self.read
+            .fetch_add(next.0.saturating_sub(from.0.max(1)), Ordering::Relaxed);
+        Ok(next)
     }
 
     fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
@@ -773,6 +778,9 @@ struct DiskLog {
     write_time: Duration,
     /// The bytes of the log's files.
     disk_bytes: u64,
+    /// The records its readers from [`log_reader`] gave, so that the run can
+    /// check that what it measured read the log on disk.
+    read: Arc<AtomicU64>,
 }
 
 /// Opens the log under `--dir`/log, and writes the records it lacks of the
@@ -892,6 +900,7 @@ fn disk_log(options: &ViewOptions, fail: Option<Fail>) -> DiskLog {
         wrote: options.records.saturating_sub(have),
         write_time,
         disk_bytes: bytes_under(&path),
+        read: Arc::new(AtomicU64::new(0)),
     }
 }
 
@@ -948,13 +957,30 @@ fn log_reader(disk: Option<&DiskLog>, shape: Shape, last: u64) -> Box<dyn LogRea
                 .log
                 .reader()
                 .unwrap_or_else(|e| panic!("the log gave no reader: {e}"));
-            Box::new(Upto { inner, last })
+            Box::new(Upto {
+                inner,
+                last,
+                read: disk.read.clone(),
+            })
         }
         None => Box::new(MadeLog {
             shape,
             last,
             record: Vec::new(),
         }),
+    }
+}
+
+/// Checks that `what` read the `fed` records from the log on disk, when
+/// there is one, and not records made as they were read: the figures are
+/// then those of a log on disk.
+fn read_from_disk(disk: Option<&DiskLog>, fed: u64, what: &str) {
+    if let Some(disk) = disk {
+        let read = disk.read.swap(0, Ordering::Relaxed);
+        assert_eq!(
+            read, fed,
+            "{what} read {read} records from the log on disk, where {fed} were fed"
+        );
     }
 }
 
@@ -1205,6 +1231,7 @@ fn measure(options: &ViewOptions) -> Figures {
         Lsn(records),
         "the follower stopped short of the end of the log"
     );
+    read_from_disk(disk.as_ref(), fed, "take-in");
     let take_in = end - start;
     stop.store(true, Ordering::Release);
     let busy = busy.map(|thread| {
@@ -1319,6 +1346,7 @@ fn measure(options: &ViewOptions) -> Figures {
     }
     let source_time = start.elapsed();
     assert_eq!(at, Lsn(records + 1), "the log ended short");
+    read_from_disk(disk.as_ref(), fed, "the log alone");
     std::hint::black_box(facts);
     drop(source);
 
@@ -1784,6 +1812,7 @@ mod tests {
         );
         while follower.step().expect("a step") {}
         assert_eq!(follower.settled(), Lsn(2500));
+        assert_eq!(disk.read.load(Ordering::Relaxed), 2500);
         let get = |key: [u8; KEY]| view_get(&view, &key).expect("a lookup");
         for lsn in [1, 1000, 2500] {
             let value = get(on_disk.key(on_disk.index(lsn), false)).expect("a key of the log");
