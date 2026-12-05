@@ -1,0 +1,50 @@
+# What the read mode of the generator, built from 0.2.0, read from a copy of the data directory.
+partitions: ok 2
+p0 snapshot: ok at 162, of 2 held, 8 accounts
+p0 log: ok first 103 last 185 records 83 digest ce121137562fd828
+p0 state: ok applied 185, 8 accounts, total 7755, padded 1081
+p0 state balance acct-00 1393
+p0 state balance acct-01 1275
+p0 state balance acct-02 741
+p0 state balance acct-06 1231
+p0 state balance acct-07 1109
+p0 state balance early-1 1000
+p0 state balance early-2 1001
+p0 state balance gone-0 5
+p0 view: ok checkpoint 185, 7 entries
+p0 view entry acct-00 deposited 2 at 181
+p0 view entry acct-01 deposited 2 at 182
+p0 view entry acct-02 deposited 2 at 183
+p0 view entry acct-06 deposited 2 at 184
+p0 view entry acct-07 deposited 2 at 185
+p0 view entry early-1 withdrew 1 at 2
+p0 view entry early-2 withdrew 1 at 4
+p1 snapshot: ok at 201, of 2 held, 9 accounts
+p1 log: ok first 142 last 259 records 118 digest 4116332d8cfb43fc
+p1 state: ok applied 259, 10 accounts, total 8990, padded 3229
+p1 state balance acct-03 998
+p1 state balance acct-04 1103
+p1 state balance acct-05 672
+p1 state balance acct-08 901
+p1 state balance acct-09 1123
+p1 state balance acct-10 1277
+p1 state balance acct-11 910
+p1 state balance early-0 999
+p1 state balance early-3 1002
+p1 state balance gone-1 5
+p1 view: ok checkpoint 259, 9 entries
+p1 view entry acct-03 deposited 2 at 253
+p1 view entry acct-04 deposited 2 at 254
+p1 view entry acct-05 deposited 2 at 255
+p1 view entry acct-08 deposited 2 at 256
+p1 view entry acct-09 deposited 2 at 257
+p1 view entry acct-10 deposited 2 at 258
+p1 view entry acct-11 deposited 2 at 259
+p1 view entry early-0 withdrew 1 at 2
+p1 view entry early-3 withdrew 1 at 4
+blobs: ok 4 blobs
+blobs blob 6f3e7802654bc05aeb5816dbb8ba314f14668741d11d92702c1b3ead31524500 70000 digest c10e1a78ef23c4f2
+blobs blob adf7c3e9391bfdeb89a1a4eb983b37d135a77863becf66c0fd934bd871b89809 4096 digest 93d924a21ba0c769
+blobs blob bdbbe5a69bca0a208952f50271c4345fda39fb053e24a39adacd83970fcbf3b6 300 digest e9378d18f78f3ea4
+blobs blob e7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a6 1 digest 973352ab725e247c
+sink: ok positions 0:185 1:259

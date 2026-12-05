@@ -1,0 +1,84 @@
+# What zero-rs 0.2.0 answered for the data directory beside this file.
+partitions 2
+segment-size 4096
+account acct-00 0 1393
+account acct-01 0 1275
+account acct-02 0 741
+account acct-03 1 998
+account acct-04 1 1103
+account acct-05 1 672
+account acct-06 0 1231
+account acct-07 0 1109
+account acct-08 1 901
+account acct-09 1 1123
+account acct-10 1 1277
+account acct-11 1 910
+account early-0 1 999
+account early-1 0 1000
+account early-2 0 1001
+account early-3 1 1002
+account gone-0 0 5
+account gone-1 1 5
+total 0 7755
+last 0 185
+total 1 8990
+last 1 259
+view 0 185
+entry 0 acct-00 deposited 2 at 181
+entry 0 acct-01 deposited 2 at 182
+entry 0 acct-02 deposited 2 at 183
+entry 0 acct-06 deposited 2 at 184
+entry 0 acct-07 deposited 2 at 185
+entry 0 early-1 withdrew 1 at 2
+entry 0 early-2 withdrew 1 at 4
+view 1 259
+entry 1 acct-03 deposited 2 at 253
+entry 1 acct-04 deposited 2 at 254
+entry 1 acct-05 deposited 2 at 255
+entry 1 acct-08 deposited 2 at 256
+entry 1 acct-09 deposited 2 at 257
+entry 1 acct-10 deposited 2 at 258
+entry 1 acct-11 deposited 2 at 259
+entry 1 early-0 withdrew 1 at 2
+entry 1 early-3 withdrew 1 at 4
+blob e7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a6 1 1
+blob adf7c3e9391bfdeb89a1a4eb983b37d135a77863becf66c0fd934bd871b89809 4096 2
+blob 6f3e7802654bc05aeb5816dbb8ba314f14668741d11d92702c1b3ead31524500 70000 3
+blob bdbbe5a69bca0a208952f50271c4345fda39fb053e24a39adacd83970fcbf3b6 300 4
+sink 0 185
+sink 1 259
+early early-0
+early early-1
+early early-2
+early early-3
+once acct-03 01000000000000000000000000000003 deposit 4 4 1 5
+once acct-08 01000000000000000000000000000014 deposit 21 21 1 15
+once acct-01 01000000000000000000000000000025 deposit 38 80 0 23
+once acct-06 01000000000000000000000000000036 deposit 55 155 0 30
+once acct-11 01000000000000000000000000000047 deposit 72 216 1 45
+once acct-04 01000000000000000000000000000058 deposit 89 244 1 54
+once acct-09 01000000000000000000000000000069 deposit 9 345 1 64
+once acct-02 0100000000000000000000000000007a deposit 26 148 0 61
+once acct-07 0100000000000000000000000000008b deposit 43 394 0 68
+once acct-00 0100000000000000000000000000009c deposit 60 529 0 74
+once acct-05 010000000000000000000000000000ad deposit 77 328 1 105
+once acct-10 010000000000000000000000000000be deposit 94 671 1 116
+once acct-03 010000000000000000000000000000cf deposit 14 567 1 125
+once acct-08 010000000000000000000000000000e0 deposit 31 428 1 136
+once acct-01 010000000000000000000000000000f1 deposit 48 890 0 111
+once acct-06 01000000000000000000000000000102 deposit 65 860 0 118
+once acct-11 01000000000000000000000000000113 deposit 82 772 1 167
+once acct-04 01000000000000000000000000000124 deposit 2 951 1 177
+once acct-09 01000000000000000000000000000135 deposit 19 890 1 188
+once acct-02 01000000000000000000000000000146 deposit 36 621 0 147
+once acct-07 01000000000000000000000000000157 deposit 53 1045 0 154
+once acct-08 02000000000000000000000000000004 deposit 5 870 1 232
+once acct-10 0200000000000000000000000000000e deposit 15 1209 1 238
+once acct-00 02000000000000000000000000000018 deposit 25 1354 0 175
+once acct-02 02000000000000000000000000000022 deposit 35 739 0 178
+log 0 first 103 last 185 records 83 digest ce121137562fd828
+snapshot 0 162
+segments 0 3 4 5
+log 1 first 142 last 259 records 118 digest 4116332d8cfb43fc
+snapshot 1 201
+segments 1 4 5 6 7
