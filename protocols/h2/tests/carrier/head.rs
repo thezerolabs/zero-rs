@@ -4,7 +4,7 @@
 
 use zero_rs_h2::H2Config;
 
-use crate::session::Session;
+use crate::session::{Session, get_fields};
 use crate::wire::{self, code};
 
 /// The fields of a POST to `path` that declares a long body and waits to be
@@ -53,4 +53,31 @@ fn a_request_let_through_at_its_head_is_told_to_continue_and_handed_over() {
     let interim = s.exchange(1);
     assert_eq!(interim.status(), 100);
     assert_eq!(s.script().heads, vec![1]);
+}
+
+#[test]
+fn a_request_with_no_body_turned_down_at_its_head_is_answered_with_no_reset() {
+    let mut s = Session::open(H2Config::default());
+    s.get(1, "/private");
+    let got = s.exchange(1);
+    assert_eq!(got.status(), 401);
+    assert_eq!(got.body, b"who are you?\n");
+    // The client ended its request: there is nothing to ask it to stop.
+    assert_eq!(got.reset, None);
+    assert_eq!(s.script().heads, vec![1]);
+    assert!(s.script().requests.is_empty());
+    s.expect_alive();
+}
+
+#[test]
+fn a_head_request_turned_down_at_its_head_is_answered_with_no_content() {
+    let mut s = Session::open(H2Config::default());
+    let mut fields = get_fields("/private");
+    fields[0] = (":method", "HEAD");
+    s.request(1, &fields, true);
+    let got = s.exchange(1);
+    assert_eq!(got.status(), 401);
+    assert!(got.body.is_empty(), "{:?}", got.body);
+    assert_eq!(got.reset, None);
+    s.expect_alive();
 }

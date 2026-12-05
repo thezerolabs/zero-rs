@@ -57,6 +57,19 @@ fn a_request_with_no_body_turned_down_at_its_head_leaves_the_connection_open() {
 }
 
 #[test]
+fn a_head_request_turned_down_at_its_head_is_answered_with_no_content() {
+    let mut h = Harness::new();
+    let got = h.roundtrip("HEAD /private HTTP/1.1\r\nHost: h\r\n\r\n");
+    assert!(got.starts_with("HTTP/1.1 401 "), "{got}");
+    assert!(got.ends_with("\r\n\r\n"), "{got}");
+    assert!(!got.contains("who are you?"), "{got}");
+    assert_eq!(
+        h.roundtrip("GET /hello HTTP/1.1\r\nHost: h\r\n\r\n"),
+        ok("hello")
+    );
+}
+
+#[test]
 fn a_request_let_through_at_its_head_is_told_to_continue_and_handed_over() {
     let mut h = Harness::new();
     h.send(

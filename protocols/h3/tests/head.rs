@@ -47,3 +47,24 @@ fn a_request_let_through_at_its_head_is_handed_over() {
     assert_eq!(h.script().heads.len(), 1);
     assert_eq!(h.script().requests.len(), 1);
 }
+
+#[test]
+fn a_request_with_no_body_turned_down_at_its_head_is_answered() {
+    let mut h = Harness::new();
+    let stream = h.send(&request("GET", "/private", &[]));
+    let got = h.reply(stream);
+    assert_eq!(got.status, 401);
+    assert_eq!(got.text(), "who are you?\n");
+    assert_eq!(h.script().heads, vec![stream.0]);
+    assert!(h.script().requests.is_empty());
+    h.expect_open();
+}
+
+#[test]
+fn a_head_request_turned_down_at_its_head_is_answered_with_no_content() {
+    let mut h = Harness::new();
+    let got = h.roundtrip(&request("HEAD", "/private", &[]));
+    assert_eq!(got.status, 401);
+    assert_eq!(got.text(), "");
+    h.expect_open();
+}
