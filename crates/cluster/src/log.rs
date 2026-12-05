@@ -41,7 +41,14 @@ pub(crate) struct Entry {
 /// it costs what goes, never what stays. The ring keeps its room once it
 /// has grown, as a release or a rebase leaves it; it grows only when the
 /// log is longer than it has ever been, so its room is what the log's
-/// longest held, as with a plain vector.
+/// longest held, as with a plain vector. Unlike a plain vector, which
+/// touched only the longest length it held, a ring that runs round its end
+/// touches all of its room: up to twice that length is resident (24 MiB
+/// against 20 MiB for a log that peaks near 220,000 batches, as one with a
+/// snapshot every 100,000 does). It grows by doubling, as a vector does:
+/// growing it closer to its length would, once it runs round its end, move
+/// batches on the replica's thread each time the longest log grows, and
+/// sizing it once to the bound would make all of the bound resident.
 #[derive(Clone, Debug)]
 pub(crate) struct Log {
     base: u64,
@@ -292,6 +299,11 @@ impl Log {
         let gone = self.index_after(upto);
         // From the front of the ring: none of the batches that stay moves.
         self.entries.drain(..gone);
+        // `split_off` walks one of the set's two halves to count it, not each
+        // member that goes. Timed against taking the members one at a time
+        // from the front, on logs whose batches are all faulty, a release of
+        // 4,096 was faster with `split_off` at the median and in the worst
+        // round, at every size from 8,192 batches to the bound.
         self.faulty = self.faulty.split_off(&(upto + 1));
         self.unknown = self.unknown.split_off(&(upto + 1));
         self.base = upto;
@@ -324,6 +336,10 @@ impl Log {
         let keep = self.index_after(after);
         let removed = self.entries.len() - keep;
         self.entries.truncate(keep);
+        // As in a release, `split_off`: timed against taking the members one
+        // at a time from the back, a truncation of 64 batches cost the same
+        // to within the noise, and taking them one at a time was not faster
+        // at every size.
         let _ = self.faulty.split_off(&(after + 1));
         let _ = self.unknown.split_off(&(after + 1));
         removed
@@ -577,8 +593,8 @@ mod tests {
     /// The cost of a release step and of a truncation where the two sets
     /// hold the most they can: every batch faulty and of unknown chain hash,
     /// but the one the release stops at. At sizes from two release steps to
-    /// the default bound, 200,000 being the longest the log grows at the
-    /// runtime's default snapshot interval with one record a batch. Each log
+    /// the default bound, 200,000 being about as long as the log grows at
+    /// the runtime's default snapshot interval with one record a batch. Each log
     /// is filled before the clock starts; the times are printed and not
     /// judged. Run it in release mode with `--nocapture` to read them.
     #[test]
