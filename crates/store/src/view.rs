@@ -51,7 +51,8 @@
 //! another with nothing between them. It is read, and never appended to: see
 //! Opening.
 //!
-//! A record is one committed batch: a 16-byte header and a payload.
+//! A record is one committed batch, or one group of submitted batches (see
+//! Submitting): a 16-byte header and a payload.
 //!
 //! | Bytes  | Field                                                         |
 //! |--------|---------------------------------------------------------------|
@@ -140,6 +141,48 @@
 //! through a page shows in the pages after it and not in those before. A
 //! scan still visits keys in ascending order, each once at most, and every
 //! entry it visits was durable when it was copied.
+//!
+//! # Submitting
+//!
+//! `ViewStore::submit` hands a batch over without waiting for it to be
+//! durable. The store writes the batches it is given so in groups, one write
+//! and sync in flight at a time, through the journal's asynchronous
+//! write-and-sync (`File::begin_write_sync`):
+//!
+//! * A batch taken when no write is in flight goes out at once, alone.
+//!   Batches taken while one is wait for it.
+//! * `ViewStore::poll_durable` collects the write once it is done. The
+//!   batches of its group are then applied to the map one at a time, each
+//!   whole and with its checkpoint under one hold of the write lock, and
+//!   the batches that waited go out together as the next group.
+//! * A group is one record, written with its padding in one write at the end
+//!   of the journal and followed by one sync, as a commit's is. Its payload
+//!   is laid out as any record's: its checkpoint is that of its last batch,
+//!   then come the puts of every batch, in order, and then their deletes,
+//!   less each delete of a key that a later batch of the group puts. Replayed
+//!   like any record, it leaves every key as the batches applied one after
+//!   another leave it. A group holds as many of the oldest batches waiting
+//!   as fit in a record of [`ViewConfig::max_batch_bytes`].
+//! * What a commit does before its record, the move off a retired journal
+//!   and the steps of a compaction, a group does before its record too, when
+//!   it is about to go out. No write is in flight then and every record
+//!   written has been applied, so a compaction copies the map with every
+//!   group before it.
+//! * The store holds batches, waiting and being written, up to
+//!   [`ViewConfig::max_pending_bytes`]; a batch that would take it over is
+//!   given back, unless the store holds nothing. Nothing in `submit` or
+//!   `poll_durable` waits for the device, except the steps of a compaction
+//!   and the move to a new generation, which are done as a commit does them.
+//!
+//! So a batch is read only once the sync of its group has succeeded, as a
+//! committed one is, and after a crash the journal holds every group whole
+//! or not at all: only the last record can be torn, and a torn record is
+//! cut off when the store is opened. A commit, and a call to
+//! [`FileViewStore::compact`], first waits for every batch taken before it,
+//! so batches committed and submitted are applied in the order they were
+//! given. These calls, `poll_durable` and `wait_durable` are made on the
+//! thread that submitted: a file written through `io_uring` gives the
+//! outcome of a write only to the thread that began it.
 //!
 //! # Compaction
 //!
@@ -266,20 +309,23 @@
 //!
 //! # Failures
 //!
-//! When a storage operation of a commit or a compaction fails, the store
-//! stops: that call and every later `commit` and `compact` return an error
-//! and the store does not touch the disk again. Reads keep answering from
-//! the map, which holds exactly the batches known to be durable. Opening the
-//! store again starts from what the files really hold.
+//! When a storage operation of a commit, a compaction or a group fails, the
+//! store stops: that call and every later `commit`, `compact`, `submit` and
+//! `poll_durable` return an error and the store does not touch the disk
+//! again. The batches it held and had not made durable are never applied.
+//! Reads keep answering from the map, which holds exactly the batches known
+//! to be durable. Opening the store again starts from what the files really
+//! hold.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::ops::Bound;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use zr_base::crc::crc32c_append;
 use zr_base::crc32c;
-use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
+use zr_core::{Lsn, StoreError, Submitted, ViewBatch, ViewReader, ViewStore};
 use zr_io::{Dir, File};
 
 use crate::util::{
@@ -315,6 +361,9 @@ const READ_BUFFER: usize = 256 * 1024;
 /// How much of a base file is gathered before it is written out, and so
 /// the size of a part of copied entries.
 const WRITE_BUFFER: usize = 1024 * 1024;
+/// The longest a call that must wait for a write in flight waits at a time
+/// before it asks again, should the file not wake it.
+const DRAIN_WAIT: Duration = Duration::from_millis(10);
 
 /// Limits and compaction settings of a [`FileViewStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,8 +406,7 @@ pub struct ViewConfig {
     /// The most the store holds of batches handed to it with
     /// [`ViewStore::submit`] and not yet durable and applied, measured as
     /// `max_batch_bytes` measures a batch. A batch that would take it over
-    /// is given back ([`Submitted::Full`](zr_core::Submitted::Full)), unless
-    /// the store holds nothing:
+    /// is given back ([`Submitted::Full`]), unless the store holds nothing:
     /// a batch is always taken then. Default 8 MiB.
     pub max_pending_bytes: usize,
 }
@@ -627,6 +675,12 @@ fn encode_record(
         buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
         buf.extend_from_slice(key);
     }
+    finish_record(buf, generation, offset);
+}
+
+/// Fills in the header of the record in `buf`, whose payload follows the
+/// room left for the header.
+fn finish_record(buf: &mut [u8], generation: u64, offset: u64) {
     let payload_len = (buf.len() - RECORD_HEADER) as u32;
     let payload_crc = crc32c(&buf[RECORD_HEADER..]);
     buf[0..4].copy_from_slice(&RECORD_MAGIC);
@@ -634,6 +688,92 @@ fn encode_record(
     buf[8..12].copy_from_slice(&payload_crc.to_le_bytes());
     let crc = record_header_crc(generation, offset, &buf[..12]);
     buf[12..16].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// A batch taken by [`ViewStore::submit`] and not yet applied, with its
+/// checkpoint and its size as a record's payload.
+struct Pending {
+    batch: ViewBatch,
+    checkpoint: u64,
+    size: usize,
+}
+
+/// Encodes the batches of `group`, oldest first, as one record with the
+/// checkpoint of the last of them, laid out as a record of one batch is:
+/// the puts of every batch in order, then their deletes, less each delete of
+/// a key that a later batch of the group puts (DX48104).
+///
+/// Replayed, the record leaves every key as the batches applied one after
+/// another leave it. A key no batch touches is left alone. A key whose last
+/// batch to touch it deletes it: that delete is kept, as no later batch
+/// puts the key, and it comes after every put, so the key is gone. A key
+/// whose last batch to touch it puts it and does not delete it: every
+/// delete of it is dropped, as that batch puts it later, and the last put
+/// of it in the record is that batch's last, so it holds that value.
+fn encode_group(buf: &mut Vec<u8>, generation: u64, offset: u64, group: &[Pending]) {
+    let checkpoint = group.last().map_or(0, |pending| pending.checkpoint);
+    let puts: usize = group.iter().map(|pending| pending.batch.puts.len()).sum();
+    buf.clear();
+    buf.extend_from_slice(&[0u8; RECORD_HEADER]);
+    buf.extend_from_slice(&checkpoint.to_le_bytes());
+    buf.extend_from_slice(&(puts as u32).to_le_bytes());
+    // The number of deletes kept, filled in once they are written.
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    for pending in group {
+        for (key, value) in &pending.batch.puts {
+            buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            buf.extend_from_slice(key);
+            buf.extend_from_slice(value);
+        }
+    }
+    let put = last_puts(group);
+    let mut deletes = 0u32;
+    for (index, pending) in group.iter().enumerate() {
+        for key in &pending.batch.deletes {
+            let put_later = put
+                .as_ref()
+                .and_then(|last| last.get(key.as_slice()))
+                .is_some_and(|&last| last > index);
+            if put_later {
+                continue;
+            }
+            buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            buf.extend_from_slice(key);
+            deletes += 1;
+        }
+    }
+    buf[RECORD_HEADER + 12..RECORD_HEADER + 16].copy_from_slice(&deletes.to_le_bytes());
+    finish_record(buf, generation, offset);
+}
+
+/// For each key that a batch of `group` other than the last deletes, the
+/// index of the last batch that puts it, or 0 when only the first does or
+/// none: a delete of the key in a batch before that index is undone by the
+/// put. None when no batch but the last deletes anything, which is when no
+/// delete can be undone, and the usual case.
+fn last_puts(group: &[Pending]) -> Option<HashMap<&[u8], usize>> {
+    let earlier = &group[..group.len().saturating_sub(1)];
+    if earlier
+        .iter()
+        .all(|pending| pending.batch.deletes.is_empty())
+    {
+        return None;
+    }
+    let mut last = HashMap::new();
+    for pending in earlier {
+        for key in &pending.batch.deletes {
+            last.insert(key.as_slice(), 0);
+        }
+    }
+    for (index, pending) in group.iter().enumerate().skip(1) {
+        for (key, _) in &pending.batch.puts {
+            if let Some(at) = last.get_mut(key.as_slice()) {
+                *at = index;
+            }
+        }
+    }
+    Some(last)
 }
 
 /// Applies the payload of a record to `state`. The error says what is wrong
@@ -1357,6 +1497,19 @@ pub struct FileViewStore {
     failed: bool,
     /// The commits this store has taken since it was opened.
     commits: u64,
+    /// Batches taken by `submit` that wait for the write in flight, oldest
+    /// first. None waits while no write is in flight, unless the store has
+    /// failed.
+    waiting: VecDeque<Pending>,
+    /// The batches of the group whose record is being written and synced,
+    /// oldest first: empty when no write is in flight. While one is, the
+    /// store's buffer is with the file.
+    flying: Vec<Pending>,
+    /// Where the journal ends once the write in flight is done.
+    flying_end: u64,
+    /// The size of the batches in `waiting` and `flying`, as
+    /// `max_pending_bytes` counts them.
+    held: usize,
     /// Where the last commit spent its time, in the tests.
     marks: Marks,
 }
@@ -1457,6 +1610,10 @@ impl FileViewStore {
             retired: opened.retired,
             failed: false,
             commits: 0,
+            waiting: VecDeque::new(),
+            flying: Vec::new(),
+            flying_end: 0,
+            held: 0,
             marks: Marks::default(),
         })
     }
@@ -1511,10 +1668,14 @@ impl FileViewStore {
     /// in this one call. A compaction that is under way is taken to its
     /// end. Otherwise the entries are written as the base file of the next
     /// generation in one step, and a new journal is started.
+    ///
+    /// Batches taken by [`ViewStore::submit`] are first made durable and
+    /// applied, on this thread, which must be the one that submitted them.
     pub fn compact(&mut self) -> Result<(), StoreError> {
         if self.failed {
             return Err(stopped("view"));
         }
+        self.drain()?;
         if self.generation == u64::MAX {
             return Err(StoreError::Invalid(
                 "the store is at its last generation and cannot be compacted".into(),
@@ -1663,6 +1824,133 @@ impl FileViewStore {
         }
         Ok(size as usize)
     }
+
+    /// The checkpoint of the newest batch taken: the last one waiting or
+    /// being written, or else the map's.
+    fn newest_taken(&self) -> u64 {
+        match self.waiting.back().or(self.flying.last()) {
+            Some(pending) => pending.checkpoint,
+            None => read(&self.state).checkpoint,
+        }
+    }
+
+    /// Sends the batches that wait out as one group, if no write is in
+    /// flight. Any failure stops the store: the batches it held are never
+    /// applied.
+    fn send(&mut self) -> Result<(), StoreError> {
+        if !self.flying.is_empty() || self.waiting.is_empty() {
+            return Ok(());
+        }
+        let sent = self.send_group();
+        if sent.is_err() {
+            self.failed = true;
+        }
+        sent
+    }
+
+    /// Takes the oldest batches that wait, as many as fit in one record of
+    /// `max_batch_bytes` (DX48108), and begins writing and syncing them as
+    /// one record. First comes what a commit does before its record: the
+    /// move off a retired journal and the steps of a compaction, which read
+    /// the map, and which run here, with every record written applied
+    /// (DX48106).
+    fn send_group(&mut self) -> Result<(), StoreError> {
+        let limit = self.config.max_batch_bytes;
+        // The payload of the group, before deletes are dropped: the fixed
+        // part once, and each batch's puts and deletes.
+        let mut size = 0;
+        let mut count = 0;
+        for pending in &self.waiting {
+            let more = if count == 0 {
+                pending.size
+            } else {
+                pending.size - RECORD_FIXED
+            };
+            if count > 0 && size + more > limit {
+                break;
+            }
+            size += more;
+            count += 1;
+        }
+        self.flying.extend(self.waiting.drain(..count));
+        if self.retired {
+            self.next_generation()?;
+        }
+        if self.compaction.is_none() && self.compaction_due() {
+            let small = read(&self.state).live_bytes <= self.config.compact_step_bytes;
+            if small {
+                self.next_generation()?;
+            } else {
+                self.begin_compaction()?;
+            }
+        }
+        if self.compaction.is_some() {
+            let step = self.config.compact_step_bytes.max(1);
+            self.compaction_step(step.saturating_add(size as u64))?;
+        }
+        let padded = RECORD_HEADER + size + self.layout.unit as usize - 1;
+        self.buf.clear();
+        self.buf
+            .try_reserve(padded)
+            .map_err(|_| out_of_memory(padded))?;
+        encode_group(
+            &mut self.buf,
+            self.generation,
+            self.journal_len,
+            &self.flying,
+        );
+        if let Some(compaction) = &mut self.compaction {
+            // As in a commit: the group goes into the base file as a part
+            // of its own before its record goes into the journal.
+            let payload = self.buf.len() - RECORD_HEADER;
+            compaction.buf.clear();
+            compaction
+                .buf
+                .try_reserve(4 + payload)
+                .map_err(|_| out_of_memory(4 + payload))?;
+            compaction.buf.extend_from_slice(&self.buf[4..8]);
+            compaction.buf.extend_from_slice(&self.buf[RECORD_HEADER..]);
+            compaction.write_part()?;
+            compaction.file.sync()?;
+        }
+        let end = self.journal_len + self.buf.len() as u64;
+        self.buf
+            .resize((self.layout.next(end) - self.journal_len) as usize, 0);
+        let buf = std::mem::take(&mut self.buf);
+        self.flying_end = self.journal_len + buf.len() as u64;
+        self.journal.begin_write_sync(self.journal_len, buf)?;
+        Ok(())
+    }
+
+    /// Applies the batches of the group whose write and sync are done, one
+    /// at a time, each whole and with its checkpoint under one hold of the
+    /// write lock (DX48105).
+    fn apply_flying(&mut self) {
+        for pending in self.flying.drain(..) {
+            let mut state = write(&self.state);
+            for (key, value) in &pending.batch.puts {
+                state.put(key, value);
+            }
+            for key in &pending.batch.deletes {
+                state.delete(key);
+            }
+            state.checkpoint = pending.checkpoint;
+            drop(state);
+            self.held -= pending.size;
+        }
+    }
+
+    /// Waits until every batch taken by `submit` is durable and applied
+    /// (DX48111). Called on the thread that submitted them.
+    fn drain(&mut self) -> Result<(), StoreError> {
+        while !self.flying.is_empty() {
+            self.poll_durable()?;
+            if !self.flying.is_empty() {
+                self.journal.wait_write_sync(DRAIN_WAIT);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ViewStore for FileViewStore {
@@ -1676,9 +1964,24 @@ impl ViewStore for FileViewStore {
     /// a batch over its limit are [`StoreError::Invalid`]; none of them
     /// stops the store or changes anything. The checkpoint may stay where it
     /// is. When this returns an error, nothing that can be read has changed.
+    ///
+    /// Batches taken by [`ViewStore::submit`] are first made durable and
+    /// applied, on this thread, which must be the one that submitted them;
+    /// a checkpoint behind the newest of them is [`StoreError::Invalid`].
     fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
         if self.failed {
             return Err(stopped("view"));
+        }
+        if !self.flying.is_empty() {
+            let newest = self.newest_taken();
+            if checkpoint.0 < newest {
+                return Err(StoreError::Invalid(format!(
+                    "a commit at checkpoint {checkpoint} is behind the newest batch taken, at \
+                     {newest}"
+                )));
+            }
+            self.check(batch)?;
+            self.drain()?;
         }
         let current = read(&self.state).checkpoint;
         if checkpoint.0 < current {
@@ -1804,6 +2107,76 @@ impl ViewStore for FileViewStore {
     /// a time writes a view.
     fn commit_count(&self) -> Option<u64> {
         Some(self.commits)
+    }
+
+    /// Takes `batch` to be written in the background (see the module
+    /// documentation, Submitting).
+    ///
+    /// A checkpoint behind the newest batch taken, a key or value over its
+    /// limit and a batch over its limit are [`StoreError::Invalid`], and
+    /// change nothing. A batch that would take what the store holds over
+    /// [`ViewConfig::max_pending_bytes`] is given back, unless the store
+    /// holds nothing. When no write is in flight, the batch goes out at
+    /// once: after a move off a retired journal or a step of compaction,
+    /// when one is due, done here as a commit does them.
+    fn submit(&mut self, batch: ViewBatch, checkpoint: Lsn) -> Result<Submitted, StoreError> {
+        if self.failed {
+            return Err(stopped("view"));
+        }
+        let newest = self.newest_taken();
+        if checkpoint.0 < newest {
+            return Err(StoreError::Invalid(format!(
+                "a batch at checkpoint {checkpoint} is behind the newest batch taken, at {newest}"
+            )));
+        }
+        let size = self.check(&batch)?;
+        if batch.is_empty() && checkpoint.0 == newest {
+            return Ok(Submitted::Taken);
+        }
+        if self.held > 0 && self.held.saturating_add(size) > self.config.max_pending_bytes {
+            return Ok(Submitted::Full(batch));
+        }
+        self.held += size;
+        self.waiting.push_back(Pending {
+            batch,
+            checkpoint: checkpoint.0,
+            size,
+        });
+        self.send()?;
+        Ok(Submitted::Taken)
+    }
+
+    /// Collects the write in flight, if it is done: applies its batches one
+    /// at a time and sends those that wait out as the next group. An error
+    /// of the write or its sync stops the store, and none of the batches it
+    /// held is applied.
+    fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
+        if self.failed {
+            return Err(stopped("view"));
+        }
+        if !self.flying.is_empty() {
+            let Some((buf, result)) = self.journal.poll_write_sync() else {
+                return Ok(self.checkpoint());
+            };
+            self.buf = buf;
+            if let Err(e) = result {
+                self.failed = true;
+                return Err(e.into());
+            }
+            self.journal_len = self.flying_end;
+            self.apply_flying();
+            if self.buf.capacity() > WRITE_BUFFER {
+                self.buf = Vec::new();
+            }
+        }
+        self.send()?;
+        Ok(self.checkpoint())
+    }
+
+    fn wait_durable(&mut self, timeout: Duration) {
+        if !self.flying.is_empty() && !self.failed {
+            self.journal.wait_write_sync(timeout);
+        }
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
