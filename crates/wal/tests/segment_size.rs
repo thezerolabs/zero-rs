@@ -82,8 +82,8 @@ fn read_all(wal: &Wal) -> Vec<Vec<u8>> {
     out
 }
 
-/// A segment header of format `format`, 1 to 3, as that format lays it out,
-/// with the checksum that holds.
+/// A segment header of format `format` (1, 2, 3, or 5), as that format lays it
+/// out, with the checksum that holds.
 fn header(format: u8, seq: u64, first: u64, size: u64, chain: u64) -> Vec<u8> {
     let mut b = vec![0u8; 64];
     b[0..8].copy_from_slice(b"ZRWAL\0\0\0");
@@ -192,7 +192,7 @@ fn followed_from_the_same_position(
 }
 
 #[test]
-fn a_segment_of_format_3_that_holds_only_its_header_is_followed_from_its_position_when_the_size_is_raised()
+fn a_segment_of_format_5_that_holds_only_its_header_is_followed_from_its_position_when_the_size_is_raised()
  {
     // The log's segment 1 holds records, and segment 2 holds its header and
     // nothing else, as the first write to it leaves it when the batch after
@@ -208,18 +208,18 @@ fn a_segment_of_format_3_that_holds_only_its_header_is_followed_from_its_positio
     assert_eq!(wal.segments(), 1);
     let chain = wal.last_chain_hash();
     drop(wal);
-    put(&disk, 2, &header(3, 2, 4, SMALL, chain), SMALL);
+    put(&disk, 2, &header(5, 2, 4, SMALL, chain), SMALL);
     followed_from_the_same_position(&disk, &clock, 2, model);
 }
 
 #[test]
 fn a_segment_of_an_earlier_format_that_holds_only_its_header_is_followed_from_its_position() {
-    // A log that a build of format 1 or 2 made and wrote nothing to. Its
-    // first append starts a segment of format 3 whatever the sizes, as any
+    // A log that a build of format 1, 2, or 3 made and wrote nothing to. Its
+    // first append starts a segment of format 5 whatever the sizes, as any
     // append after a last segment of an earlier format does (D294): here
-    // the format makes the new segment, and the case of format 3 above
+    // the format makes the new segment, and the case of format 5 above
     // checks the one the size makes.
-    for format in [1u8, 2] {
+    for format in [1u8, 2, 3] {
         let (disk, clock) = sim(u64::from(format));
         put(&disk, 1, &header(format, 1, 1, SMALL, 0), SMALL);
         followed_from_the_same_position(&disk, &clock, 1, Vec::new());

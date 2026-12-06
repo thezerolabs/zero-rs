@@ -346,8 +346,8 @@ fn release_and_prepare_rename_failures_preserve_log_and_rekey_retry() {
     wrapped.fail_rename.store(true, Ordering::SeqCst);
     assert!(wal.release_before(last).is_err());
     assert_eq!(wal.first(), Lsn(1));
-    // Retry succeeds and pools segment 1.
-    wal.release_before(Lsn(2)).unwrap();
+    // Retry succeeds and pools segment 1 (which holds LSNs 1 and 2; segment 2 starts at 3).
+    wal.release_before(Lsn(3)).unwrap();
     assert!(disk.dir(DIR).exists(&pool_name(1)).unwrap());
 
     // 2. Prepare rename fails at dir.sync() (S.seg exists with doubtful name):
@@ -554,9 +554,8 @@ fn scrub_ends_kind_1_segment_without_next_header_at_first_hole() {
     let (disk, clock) = sim(12, 4096);
     let mut wal = open(&disk, 2).unwrap();
     let payload = vec![0x55u8; 3000];
-    let mut last = Lsn::ZERO;
     for _ in 0..10 {
-        last = append(&mut wal, &clock, &[&payload]).unwrap();
+        let last = append(&mut wal, &clock, &[&payload]).unwrap();
         let _ = wal.release_before(last);
     }
     // Keep one sealed kind-1 segment followed by a live segment.
@@ -650,7 +649,8 @@ fn earlier_header_above_log_is_blank_but_between_segments_or_foreign_is_refused(
                 "{detail}"
             );
         }
-        other => panic!("expected foreign-secret refusal, got {other:?}"),
+        Err(e) => panic!("expected foreign-secret refusal, got {e:?}"),
+        Ok(_) => panic!("expected foreign-secret refusal, opened instead"),
     }
 
     // Restoring seg1's own secret with a torn header (byte 63 non-zero) over
@@ -693,7 +693,8 @@ fn earlier_header_above_log_is_blank_but_between_segments_or_foreign_is_refused(
                 "{detail}"
             );
         }
-        other => panic!("expected between-segments refusal, got {other:?}"),
+        Err(e) => panic!("expected between-segments refusal, got {e:?}"),
+        Ok(_) => panic!("expected between-segments refusal, opened instead"),
     }
 }
 

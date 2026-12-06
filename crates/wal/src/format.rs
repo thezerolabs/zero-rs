@@ -4096,7 +4096,7 @@ mod tests {
         let records = three_records();
         let seal = Seal::reused(SECRET, 7);
         let mut frame = Vec::new();
-        let hash = encode_frame(&mut frame, seal, Lsn(12), 2, 0x1234, &records, 16);
+        let hash = super::encode_frame(&mut frame, seal, Lsn(12), 2, 0x1234, &records, 16);
         let h = &frame[..FRAME_HEADER];
         assert_eq!(&h[44..48], &batch_magic(SECRET, 7));
         assert_ne!(&h[44..48], &[0, 0, 0, 0]);
@@ -4108,19 +4108,19 @@ mod tests {
         msg[8..].copy_from_slice(&h[4..48]);
         assert_eq!(u32_at(h, 0), siphash24(&key, &msg) as u32);
         assert!(
-            matches!(peek_frame(h, seal), Peek::Header(ph) if ph.first == Lsn(12) && ph.pad == 16)
+            matches!(super::peek_frame(h, seal), Peek::Header(ph) if ph.first == Lsn(12) && ph.pad == 16)
         );
         assert!(matches!(
-            peek_frame(h, Seal::reused(SECRET, 8)),
+            super::peek_frame(h, Seal::reused(SECRET, 8)),
             Peek::Bad(_)
         ));
         assert!(matches!(
-            peek_frame(h, Seal::new(Format::V3, SECRET)),
+            super::peek_frame(h, Seal::new(Format::V3, SECRET)),
             Peek::Bad(_)
         ));
         // Rekeying between kind 0 and kind 1 preserves the chain hash and body.
         let mut fresh = Vec::new();
-        let fresh_hash = encode_frame(
+        let fresh_hash = super::encode_frame(
             &mut fresh,
             Seal::new(Format::V5, SECRET),
             Lsn(12),

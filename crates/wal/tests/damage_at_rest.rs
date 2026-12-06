@@ -604,41 +604,42 @@ fn build_reused(seed: u64, unit: usize) -> BuiltReused {
     let mut starts: Vec<(u64, u64)> = vec![(1, 1)];
     let mut highest = 1u64;
     let mut i = 0u64;
-    let mut append_until_seq = |wal: &mut Wal, target: u64, model: &mut Vec<Vec<u8>>| {
-        while highest < target {
-            let b = records(&mut rng, i % 3);
-            let first = model.len() as u64 + 1;
-            append(wal, &clock, &b);
-            model.extend(b);
-            if disk
-                .read_file(DIR, &segment(highest + 1))
-                .is_some_and(|raw| {
-                    raw[..8] == *b"ZRWAL\0\0\x05"
-                        && u64::from_le_bytes(raw[8..16].try_into().unwrap()) == highest + 1
-                })
-            {
-                highest += 1;
-                starts.push((highest, first));
+    let mut append_until_seq =
+        |wal: &mut Wal, target: u64, model: &mut Vec<Vec<u8>>, starts: &mut Vec<(u64, u64)>| {
+            while highest < target {
+                let b = records(&mut rng, i % 3);
+                let first = model.len() as u64 + 1;
+                append(wal, &clock, &b);
+                model.extend(b);
+                if disk
+                    .read_file(DIR, &segment(highest + 1))
+                    .is_some_and(|raw| {
+                        raw[..8] == *b"ZRWAL\0\0\x05"
+                            && u64::from_le_bytes(raw[8..16].try_into().unwrap()) == highest + 1
+                    })
+                {
+                    highest += 1;
+                    starts.push((highest, first));
+                }
+                i += 1;
             }
-            i += 1;
-        }
-    };
+        };
     let start_of =
         |starts: &[(u64, u64)], seq: u64| starts.iter().find(|(s, _)| *s == seq).unwrap().1;
 
     // Roll through 3 fresh segments (1, 2, 3), release 1 -> 1.pool and 2 -> 2.pool.
     // Segment 4 was prepared fresh before the release; 5 and 6 come from 1.pool
     // and 2.pool (both kind 1), while 3 and 4 remain live kind 0.
-    append_until_seq(&mut wal, 3, &mut model);
+    append_until_seq(&mut wal, 3, &mut model, &mut starts);
     wal.release_before(Lsn(start_of(&starts, 3))).unwrap();
-    append_until_seq(&mut wal, 6, &mut model);
+    append_until_seq(&mut wal, 6, &mut model, &mut starts);
     assert_eq!(disk.read_file(DIR, &segment(5)).unwrap()[56], 1);
     assert_eq!(disk.read_file(DIR, &segment(6)).unwrap()[56], 1);
 
     // Roll into 7 (fresh, pool empty), then capture segment 5 (kind 1) and
     // release 3 (kind 0), 4 (kind 0), 5 (kind 1) into the pool. Release order
     // puts 3, 4, 5 in pool; capture 3 (first to pop when 9 is prepared).
-    append_until_seq(&mut wal, 7, &mut model);
+    append_until_seq(&mut wal, 7, &mut model, &mut starts);
     let earlier_3 = disk.read_file(DIR, &segment(3)).unwrap();
     let seg5_bytes = disk.read_file(DIR, &segment(5)).unwrap();
     wal.release_before(Lsn(start_of(&starts, 6))).unwrap();
@@ -647,7 +648,7 @@ fn build_reused(seed: u64, unit: usize) -> BuiltReused {
     // Segment 8 was already prepared fresh when rolling into 7. Rolling into 8
     // prepares 9 from 3.pool (kind 1), leaving 4.pool and 5.pool in the pool,
     // 6 live (kind 1), and 7, 8 live (kind 0).
-    append_until_seq(&mut wal, 9, &mut model);
+    append_until_seq(&mut wal, 9, &mut model, &mut starts);
     let last_seq = 9u64;
     for size in [rng.below(3), if seed.is_multiple_of(2) { 0 } else { 2 }] {
         let b = records(&mut rng, size);

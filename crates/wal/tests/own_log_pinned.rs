@@ -207,7 +207,7 @@ fn a_pinned_segment_of_format_3_opens_and_appends_roll_into_format_5() {
         "0e00000061032bd10000820f4684b964030000006f6e650300000074776f",
     );
     let mut bytes = vec![0u8; SIZE as usize];
-    for (i, chunk) in hex_v3.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in hex_v3.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         bytes[i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
     }
     let dir = disk.dir("wal");
