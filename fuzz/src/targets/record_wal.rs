@@ -3,9 +3,10 @@
 //!
 //! Records: arbitrary bytes are parsed, and whatever parses must write
 //! back to bytes that parse to the same record and write the same bytes
-//! again, while one byte short or one byte over must not parse. A record
-//! built from the input must read back as it was, and one cut short must
-//! not.
+//! again, while one byte short or one byte over must not parse; a group
+//! record and a system record (flag bits 2 and 3) are written back through
+//! their own writers. A record built from the input, an application's or a
+//! system record, must read back as it was, and one cut short must not.
 //!
 //! The segment format, through the decoders that the log's `fuzzing`
 //! feature opens to this crate (D469): segment and batch headers of each of
@@ -31,7 +32,9 @@
 
 use zr_base::chain::siphash24;
 use zr_base::{batch_chain_hash, crc32c};
-use zr_core::record::{RecordView, RecordWriter};
+use zr_core::record::{
+    RecordView, RecordWriter, SYSTEM_KEY_MAX, put_group_record, put_system_record,
+};
 use zr_core::{IdemKey, Log, LogError, Lsn, Records, Timestamp};
 use zr_io::{Dir, SimClock, SimDisk};
 use zr_wal::fuzzing::{self, FramePeek, SegmentHeader};
@@ -164,6 +167,16 @@ fn record_bytes(bytes: &[u8]) {
 
 fn write_record(view: &RecordView<'_>) -> Vec<u8> {
     let mut out = Vec::new();
+    if let Some(body) = view.body {
+        put_group_record(&mut out, view.at, body).expect("a group record read is written");
+        return out;
+    }
+    if let Some(system) = &view.system {
+        let entries: Vec<(&[u8], Timestamp)> = system.entries().collect();
+        put_system_record(&mut out, view.at, system.kind(), &entries)
+            .expect("a system record read is written");
+        return out;
+    }
     let mut writer = RecordWriter::begin(
         &mut out, view.at, view.idem, view.timer, view.key, view.reply,
     );
@@ -181,6 +194,44 @@ fn same_record(a: &RecordView<'_>, b: &RecordView<'_>) {
     );
     assert_eq!(a.fact_count(), b.fact_count());
     assert!(a.facts().eq(b.facts()), "the facts differ");
+    assert_eq!(a.body, b.body, "the group bodies differ");
+    assert_eq!(system_of(a), system_of(b), "the system bodies differ");
+}
+
+/// An entry of a system record: its key and its end.
+type Entry<'a> = (&'a [u8], Timestamp);
+
+/// The kind and the entries of a system record, if it is one.
+fn system_of<'a>(v: &RecordView<'a>) -> Option<(u8, Vec<Entry<'a>>)> {
+    v.system.map(|s| (s.kind(), s.entries().collect()))
+}
+
+/// Builds a system record from the input, which must read back as it was
+/// built.
+fn system_value(input: &mut Input<'_>, at: Timestamp) -> Vec<u8> {
+    let kind = input.byte().max(1);
+    let entries: Vec<(&[u8], Timestamp)> = (0..1 + input.byte() % 8)
+        .map(|_| {
+            let key = input.piece();
+            let key = if key.is_empty() {
+                &b"k"[..]
+            } else {
+                &key[..key.len().min(SYSTEM_KEY_MAX)]
+            };
+            (key, Timestamp(input.u64()))
+        })
+        .collect();
+    let mut out = Vec::new();
+    put_system_record(&mut out, at, kind, &entries).expect("a system record built here is written");
+    let view = RecordView::parse(&out).expect("a system record built here reads back");
+    let body = view.system.expect("a system record reads back as one");
+    assert_eq!((view.at, body.kind()), (at, kind));
+    assert!(
+        body.entries().eq(entries.iter().copied()),
+        "the entries differ"
+    );
+    assert!(view.key.is_empty() && view.fact_count() == 0 && view.body.is_none());
+    out
 }
 
 fn record_value(input: &mut Input<'_>) {
@@ -189,21 +240,30 @@ fn record_value(input: &mut Input<'_>) {
     let idem =
         (how & 1 != 0).then(|| IdemKey(u128::from(input.u64()) | u128::from(input.u64()) << 64));
     let timer = (how & 2 != 0).then(|| input.u64());
-    let key = input.piece();
-    let reply = input.piece();
-    let facts: Vec<&[u8]> = (0..input.byte() % 8).map(|_| input.piece()).collect();
-    let mut out = Vec::new();
-    let mut writer = RecordWriter::begin(&mut out, at, idem, timer, key, reply);
-    for fact in &facts {
-        writer.fact(|out| out.extend_from_slice(fact));
-    }
-    writer.finish();
-    let view = RecordView::parse(&out).expect("a record built here reads back");
-    assert_eq!(
-        (view.at, view.idem, view.timer, view.key, view.reply),
-        (at, idem, timer, key, reply)
-    );
-    assert!(view.facts().eq(facts.iter().copied()), "the facts differ");
+    let out = if how & 16 != 0 {
+        system_value(input, at)
+    } else {
+        let key = input.piece();
+        let reply = input.piece();
+        let facts: Vec<&[u8]> = (0..input.byte() % 8).map(|_| input.piece()).collect();
+        let mut out = Vec::new();
+        let mut writer = RecordWriter::begin(&mut out, at, idem, timer, key, reply);
+        for fact in &facts {
+            writer.fact(|out| out.extend_from_slice(fact));
+        }
+        writer.finish();
+        let view = RecordView::parse(&out).expect("a record built here reads back");
+        assert_eq!(
+            (view.at, view.idem, view.timer, view.key, view.reply),
+            (at, idem, timer, key, reply)
+        );
+        assert!(view.facts().eq(facts.iter().copied()), "the facts differ");
+        assert!(
+            view.system.is_none(),
+            "an application's record reads as a system record"
+        );
+        out
+    };
     record_bytes(&out);
     let mut damaged = out.clone();
     match (how >> 2) % 4 {
@@ -1396,6 +1456,20 @@ fn test_records() -> Vec<Vec<u8>> {
     writer.fact(|b| b.extend_from_slice(b"fact-two"));
     writer.finish();
     all.push(out);
+    // A group record and a system record, as the replication and the
+    // engine write them.
+    let mut out = Vec::new();
+    put_group_record(&mut out, Timestamp(8), b"members").expect("a group record");
+    all.push(out);
+    let mut out = Vec::new();
+    put_system_record(
+        &mut out,
+        Timestamp(9),
+        1,
+        &[(&[0x11; 16], Timestamp(1_000)), (&[0x22; 16], Timestamp(0))],
+    )
+    .expect("a system record");
+    all.push(out);
     all
 }
 
@@ -1451,6 +1525,24 @@ fn record_seeds(seeds: &mut Vec<Vec<u8>>) {
             .byte(2)
             .build(),
     );
+    // The system record of the codec's tests, built here, whole and then
+    // cut short.
+    for how in [16u8, 16 | 1 << 2] {
+        seeds.push(
+            Script::new()
+                .byte(1)
+                .u64(9)
+                .byte(how)
+                .byte(1)
+                .byte(2)
+                .piece(&[0x11; 16])
+                .u64(1_000)
+                .piece(&[0x22; 16])
+                .u64(0)
+                .byte(40)
+                .build(),
+        );
+    }
     // A record with bytes put after its end.
     seeds.push(
         Script::new()
