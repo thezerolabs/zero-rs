@@ -199,15 +199,18 @@ writes any of it (D317).
   - An open takes the whole copy of the higher generation, and refuses a
     file in which neither copy is whole (D300). It never writes over a copy.
     A file of this form with no mark beside it is synced and nothing is
-    written, and a `superblock.new` a crash left is removed. With the mark,
-    the file is made again in this form, from the copies as read, and the
-    mark then removed; on a disk with no room for that, the open is refused
-    with the error of a full disk, naming the superblock, nothing is written
-    and the mark is left. A file `2 * H` bytes long, `H` a power of two from
-    512 to 65,536 other than `U`, is read the same way, copies at `0` and
-    `H`, and made again in this form; 1,024 bytes, copies side by side, is
-    how development builds before this form laid it out. A file of any other
-    length is refused.
+    written to it; a `superblock.new` a crash left is removed, and an empty
+    one is made and removed, so that a directory that refuses an empty file,
+    which every write makes as its mark, is found at the start: the open is
+    then refused, naming the superblock, as it is when the mark cannot be
+    made. With the mark, the file is made again in this form, from the
+    copies as read, and the mark then removed; on a disk with no room for
+    that, the open is refused with the error of a full disk, naming the
+    superblock, nothing is written and the mark is left. A file `2 * H`
+    bytes long, `H` a power of two from 512 to 65,536 other than `U`, is
+    read the same way, copies at `0` and `H`, and made again in this form;
+    1,024 bytes, copies side by side, is how development builds before this
+    form laid it out. A file of any other length is refused.
   - A superblock is made, new or again, with the mark made first if it is
     not there, as `superblock.new`, removed first if a crash left one,
     written whole, synced, renamed over `superblock`, and the directory

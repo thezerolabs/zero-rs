@@ -169,6 +169,19 @@ fn mark(dir: &dyn Dir) -> io::Result<()> {
     }
 }
 
+/// The error of an open whose directory refuses an empty file. Every write
+/// makes one, the mark, so the open is refused at the start, rather than
+/// the superblock stopping at its first write, which may come long after.
+fn refuses_empty(e: io::Error) -> LogError {
+    LogError::Io(io::Error::new(
+        e.kind(),
+        format!(
+            "the superblock cannot be opened: its directory refuses an empty file, which \
+             every write of it makes as its mark ({e})"
+        ),
+    ))
+}
+
 /// Whether `e` says the disk has no room: it is full, or a quota is used
 /// up.
 fn no_room(e: &io::Error) -> bool {
@@ -295,7 +308,11 @@ impl Superblock {
     /// A file laid out on the write unit of `dir`, with no mark beside it,
     /// is not written. The open syncs it and takes the newer whole copy:
     /// with no mark, each copy written since the last crash was synced, or
-    /// is synced now. A `superblock.new` that a crash left is removed.
+    /// is synced now. A `superblock.new` that a crash left is removed, and an
+    /// empty one is made and removed: every write makes an empty file, the
+    /// mark, so a directory that refuses one is found at the start, and the
+    /// open is refused with an error that names the superblock, as it is
+    /// when the mark cannot be made.
     ///
     /// Otherwise the mark is made, if it is not there, and the file is made
     /// again under another name, both copies as they were read, whole or not,
@@ -362,6 +379,12 @@ impl Superblock {
                 if dir.exists(NEW_NAME)? {
                     dir.remove(NEW_NAME)?;
                 }
+                // Every write makes an empty file, the mark: a directory
+                // that refuses one is found here, at the start. The file
+                // made to find it is the one a making uses, which the next
+                // open removes if a crash leaves it.
+                dir.create(NEW_NAME).map_err(refuses_empty)?;
+                dir.remove(NEW_NAME)?;
                 file.sync()?;
                 file
             }
@@ -369,8 +392,10 @@ impl Superblock {
                 // The mark first: a making whose sync of the directory
                 // fails leaves it, and the next open makes the file again
                 // rather than take a name the disk may never hold.
-                let ready = if marked { Ok(()) } else { mark(&*dir) };
-                match ready.and_then(|()| replace(&*dir, &lay_out(unit, copies))) {
+                if !marked {
+                    mark(&*dir).map_err(refuses_empty)?;
+                }
+                match replace(&*dir, &lay_out(unit, copies)) {
                     Ok(file) => {
                         remove_if_there(&*dir, SUPERBLOCK_MARK_NAME)?;
                         file

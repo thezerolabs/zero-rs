@@ -394,10 +394,12 @@ it runs one node, as before, and nothing in this section applies to it.
   of a write as noise (D515, D516). An open that finds the mark and has no
   room to make the file anew is refused, with the error of a full disk
   that names the superblock, until there is room: it never gives out a
-  copy the disk may not hold. An open takes the newer whole copy. Damage
-  to the newer copy gives the older one, which cannot be told from a write
-  that never finished. Damage to both is reported, never guessed at
-  (D300).
+  copy the disk may not hold. A directory that refuses an empty file,
+  which every write makes as its mark, refuses the start in the same way,
+  naming the superblock, rather than stopping it at its first write. An
+  open takes the newer whole copy. Damage to the newer copy gives the
+  older one, which cannot be told from a write that never finished. Damage
+  to both is reported, never guessed at (D300).
 - **A damaged batch is faulty, never taken for absent** (D315). A replica
   finds damage when it starts and while it runs, by reading its log back
   (D319).

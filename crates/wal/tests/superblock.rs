@@ -642,13 +642,13 @@ fn a_crash_or_a_failure_at_any_step_of_an_open_loses_no_generation_given_out() {
                 let count = IoSteps::new();
                 Superblock::open(count.wrap(disk.dir(DIR))).unwrap();
                 let total = count.count();
-                // On the unit with no mark, the sync alone; else the file
-                // made again.
+                // On the unit with no mark, an empty file made and removed,
+                // and the sync; else the file made again.
                 let made = matches!(
                     start,
                     Start::SideBySide | Start::OnAnotherUnit | Start::NewestInTheCache
                 );
-                assert!(if made { total >= 5 } else { total == 1 }, "{total}");
+                assert!(if made { total >= 5 } else { total == 3 }, "{total}");
                 steps_seen = steps_seen.max(total);
 
                 for step in 1..=total + 1 {
