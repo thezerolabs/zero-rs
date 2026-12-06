@@ -140,6 +140,11 @@ fn main() {
                 round + 1,
                 scans.load(Ordering::Relaxed)
             );
+            let stats = reader.stats();
+            println!(
+                "reader-load stats: revoked by time {}, by the budget {}, held bytes {}",
+                stats.revoked_time, stats.revoked_budget, stats.held_bytes
+            );
         }
     }
     runtime.shutdown();
