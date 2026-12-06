@@ -1174,6 +1174,39 @@ mod tests {
     }
 
     #[test]
+    fn a_version_one_do_view_change_has_no_flag_and_reads_back_as_whole() {
+        let m = Message::new(
+            7,
+            3,
+            2,
+            9,
+            Body::DoViewChange {
+                log_view: 1,
+                commit: 2,
+                head: 6,
+                head_hash: 5,
+                whole: true,
+            },
+        );
+        let golden = "0507000000000000000300000002000900000000000000\
+                      0100000000000000020000000000000006000000000000000500000000000000";
+        let mut out = Vec::new();
+        m.encode_at(1, &mut out).unwrap();
+        assert_eq!(hex(&out), golden);
+        assert_eq!(out.len(), 23 + 32);
+        let bytes = Bytes::from(out.clone());
+        assert_eq!(Message::decode_at(1, &bytes), Ok(m));
+        for trailing in [0u8, 1u8] {
+            let mut extra = out.clone();
+            extra.push(trailing);
+            assert_eq!(
+                Message::decode_at(1, &Bytes::from(extra)),
+                Err(DecodeError::Malformed("bytes after the message"))
+            );
+        }
+    }
+
+    #[test]
     fn a_count_of_headers_larger_than_the_message_allocates_nothing() {
         let m = Message {
             cluster_id: 1,
