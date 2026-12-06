@@ -2885,19 +2885,34 @@ fn plant_superblock(world: &ClusterWorld, replica: usize, mut mutate: impl FnMut
 }
 
 /// Advances a `releasing` group of three until replica `b` has released at
-/// least one batch (`base > 0`).
+/// least one batch (`base > 0`) and dropped the first segment file when
+/// running on segments, so an untrusted start still begins above position 1.
 fn released_backup(seed: u64) -> (ClusterWorld, usize) {
     let mut world = releasing(seed, 3, 0);
     let p = world.primary().expect("settled group has a primary");
     let b = (p + 1) % 3;
-    commit_writes(&mut world, p, 32);
-    settle(&mut world);
-    let end = world.now() + 5_000 * MS;
-    while world.replica(b).is_none_or(|r| r.base().0 == 0) {
-        assert!(world.now() < end, "backup {b} never released its log");
-        world.advance(10 * MS);
+    let on_segments = matches!(world.config().store, LogStore::Segments(_));
+    for _ in 0..8 {
+        commit_writes(&mut world, p, 32);
+        settle(&mut world);
+        let end = world.now() + 5_000 * MS;
+        while world.replica(b).is_none_or(|r| r.base().0 == 0) {
+            assert!(world.now() < end, "backup {b} never released its log");
+            world.advance(10 * MS);
+        }
+        if !on_segments {
+            return (world, b);
+        }
+        let seg1 = zr_store::segments::segment_file(1);
+        let wait = world.now() + 200 * MS;
+        while world.now() < wait && world.disk(b).dir(CLUSTER_LOG_DIR).exists(&seg1).unwrap() {
+            world.advance(10 * MS);
+        }
+        if !world.disk(b).dir(CLUSTER_LOG_DIR).exists(&seg1).unwrap() {
+            return (world, b);
+        }
     }
-    (world, b)
+    panic!("backup {b} never removed its first segment after releasing");
 }
 
 #[test]
