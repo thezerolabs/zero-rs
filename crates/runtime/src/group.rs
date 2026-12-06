@@ -3458,7 +3458,7 @@ mod tests {
         inbox.ask(Lsn(3));
         inbox.answer(Copied {
             at: Lsn(3),
-            core: None,
+            outcome: CopyOutcome::None,
         });
         assert!(inbox.has_any());
         let answer = inbox.take_answer().expect("answer present");
