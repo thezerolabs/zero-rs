@@ -447,8 +447,10 @@ mod linux {
                         break;
                     }
                     Ok(Outcome::Refused(refusal))
-                        if refusal.code == zr_core::RefusalCode::NotLeader
-                            && std::time::Instant::now() < deadline =>
+                        if matches!(
+                            refusal.code,
+                            zr_core::RefusalCode::NotLeader | zr_core::RefusalCode::Overloaded
+                        ) && std::time::Instant::now() < deadline =>
                     {
                         std::thread::sleep(Duration::from_millis(5));
                     }

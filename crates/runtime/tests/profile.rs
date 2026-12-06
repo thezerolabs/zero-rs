@@ -372,14 +372,18 @@ mod pinned {
                 {
                     Ok(Outcome::Accepted { .. }) => break,
                     Ok(Outcome::Refused(refusal))
-                        if refusal.code == zr_core::RefusalCode::NotLeader
-                            && std::time::Instant::now() < deadline =>
+                        if matches!(
+                            refusal.code,
+                            zr_core::RefusalCode::NotLeader | zr_core::RefusalCode::Overloaded
+                        ) && std::time::Instant::now() < deadline =>
                     {
-                        leader = refusal
-                            .leader
-                            .map(|id| id as usize)
-                            .filter(|id| *id < handles.len() && *id != leader)
-                            .unwrap_or((leader + 1) % handles.len());
+                        if refusal.code == zr_core::RefusalCode::NotLeader {
+                            leader = refusal
+                                .leader
+                                .map(|id| id as usize)
+                                .filter(|id| *id < handles.len() && *id != leader)
+                                .unwrap_or((leader + 1) % handles.len());
+                        }
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     Ok(other) => panic!("group command {key} was not accepted: {other:?}"),
