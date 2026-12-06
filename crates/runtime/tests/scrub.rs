@@ -198,6 +198,13 @@ impl Storage for MemStorage {
     fn lock(&mut self) -> Result<Option<zero_rs_runtime::DirLock>, RuntimeError> {
         Ok(None)
     }
+
+    fn runs(
+        &mut self,
+        _build: &mut dyn FnMut(&zero_rs_runtime::RunBook) -> zero_rs_runtime::RunEntry,
+    ) -> Result<Option<zero_rs_runtime::RunBook>, StoreError> {
+        Ok(None)
+    }
 }
 
 #[test]
@@ -380,6 +387,13 @@ impl Storage for Watched {
         self.inner.write_direct()
     }
 
+    fn runs(
+        &mut self,
+        build: &mut dyn FnMut(&zero_rs_runtime::RunBook) -> zero_rs_runtime::RunEntry,
+    ) -> Result<Option<zero_rs_runtime::RunBook>, StoreError> {
+        self.inner.runs(build)
+    }
+
     fn lock(&mut self) -> Result<Option<zero_rs_runtime::DirLock>, RuntimeError> {
         self.inner.lock()
     }
@@ -405,6 +419,10 @@ impl Log for WatchedLog {
 
     fn first(&self) -> Lsn {
         self.log.first()
+    }
+
+    fn last_chain_hash(&self) -> Option<u64> {
+        self.log.last_chain_hash()
     }
 
     fn max_batch(&self) -> usize {
@@ -496,6 +514,10 @@ impl LogReader for WatchedReader {
 
     fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
         self.reader.release_before(lsn)
+    }
+
+    fn chain_hash_at(&mut self, lsn: Lsn) -> Result<Option<u64>, LogError> {
+        self.reader.chain_hash_at(lsn)
     }
 }
 

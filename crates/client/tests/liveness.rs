@@ -457,6 +457,13 @@ impl Storage for Kept {
     fn lock(&mut self) -> Result<Option<zr_runtime::DirLock>, RuntimeError> {
         Ok(None)
     }
+
+    fn runs(
+        &mut self,
+        _build: &mut dyn FnMut(&zr_runtime::RunBook) -> zr_runtime::RunEntry,
+    ) -> Result<Option<zr_runtime::RunBook>, StoreError> {
+        Ok(None)
+    }
 }
 
 /// A server, and the runtime behind it, of one partition on kept logs.
@@ -1047,19 +1054,23 @@ fn with_reconnect_a_subscription_resumes_after_the_last_push_it_had() {
         (client, resumed)
     });
     let resumed = resumed.unwrap();
-    assert_eq!(
-        resumed.reply,
-        Reply::Subscribed {
-            mark: zero_rs_client::Mark::index(
-                zero_rs_client::Position {
-                    partition: 0,
-                    lsn: zero_rs_client::Lsn(2),
-                },
-                0,
-            ),
-        },
-        "{resumed:?}"
-    );
+    match resumed.reply {
+        Reply::Subscribed { mark } => {
+            assert_eq!(
+                mark.place,
+                zero_rs_client::Place::index(
+                    zero_rs_client::Position {
+                        partition: 0,
+                        lsn: zero_rs_client::Lsn(2),
+                    },
+                    0,
+                ),
+                "{resumed:?}"
+            );
+            assert!(mark.run.is_some(), "{resumed:?}");
+        }
+        other => panic!("expected Subscribed, got {other:?}"),
+    }
     let first = client.recv();
     live.deposit("frank", 4);
     let second = client.recv();

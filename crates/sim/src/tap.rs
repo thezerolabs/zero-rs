@@ -53,6 +53,10 @@ impl Log for Tap {
         self.inner.first()
     }
 
+    fn last_chain_hash(&self) -> Option<u64> {
+        self.inner.last_chain_hash()
+    }
+
     fn max_batch(&self) -> usize {
         self.inner.max_batch()
     }

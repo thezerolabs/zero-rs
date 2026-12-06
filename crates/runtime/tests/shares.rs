@@ -40,6 +40,13 @@ impl Storage for HeldLog {
     fn lock(&mut self) -> Result<Option<zero_rs_runtime::DirLock>, RuntimeError> {
         Ok(None)
     }
+
+    fn runs(
+        &mut self,
+        _build: &mut dyn FnMut(&zero_rs_runtime::RunBook) -> zero_rs_runtime::RunEntry,
+    ) -> Result<Option<zero_rs_runtime::RunBook>, StoreError> {
+        Ok(None)
+    }
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {

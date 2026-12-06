@@ -586,6 +586,9 @@ pub(crate) struct Shared<A: App> {
     /// locks may not keep out a runtime on another machine
     /// ([`Storage::not_local`](crate::Storage::not_local)).
     pub(crate) storage_not_local: Option<String>,
+    /// What was wrong with the record of runs (or open-time floor test reads)
+    /// at start, if anything. Kept until restart; does not make health fail.
+    pub(crate) run_book: Option<String>,
     pub(crate) views: Vec<(String, Vec<SharedView>)>,
     /// Partitions stop taking requests and wind down.
     pub(crate) shutdown: AtomicBool,

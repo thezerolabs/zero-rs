@@ -253,6 +253,12 @@ const CALLS: &[(&str, &str)] = &[
     ("rebuild", "error"),
     ("window_breaches", "reads"),
     ("stuck_timers", "reads"),
+    ("open_floor", "reads"),
+    ("first_lsn", "reads"),
+    ("current_run", "reads"),
+    ("checks_in_flight", "reads"),
+    ("catching_up", "reads"),
+    ("set_run", "nothing"),
     ("retired", "nothing"),
     ("forget", "nothing"),
     ("table_get", "reads"),
@@ -311,6 +317,23 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     // nothing
     let now = e.now();
     e.set_time(now);
+    let _ = (
+        e.open_floor(),
+        e.first_lsn(),
+        e.current_run(),
+        e.checks_in_flight(),
+        e.catching_up(),
+    );
+    e.set_run(
+        zr_core::Run {
+            kind: zr_core::RunKind::Strict,
+            floor: Lsn::ZERO,
+            id: 1,
+            hash: 0,
+        },
+        zero_rs_engine::RunHistory::default(),
+    );
+    assert!(e.current_run().is_none());
     e.wait(Duration::ZERO);
     e.stop_gathering();
     assert!(!e.drop_subscription(&13, b"a"));

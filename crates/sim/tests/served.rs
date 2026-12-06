@@ -372,3 +372,36 @@ fn a_served_cluster_refuses_raw_writes_and_reads() {
     assert!(world.write(p).is_err());
     assert!(world.read(p).is_err());
 }
+
+#[test]
+fn a_served_cluster_under_relaxed_never_resumes_past_a_record_not_had() {
+    let plan = ClusterPlan {
+        steps: 1200,
+        ..ClusterPlan::default()
+    };
+    let mut total_verified = 0u64;
+    let mut total_lags = 0u64;
+    for seed in 51_000..51_012 {
+        let mut world = ClusterWorld::served(cfg(seed, 3));
+        world.relax();
+        world.crash_all();
+        let _ = world.settle(SETTLE);
+        world.drive(&plan);
+        world
+            .settle(SETTLE)
+            .unwrap_or_else(|v| panic!("seed {seed}: group did not settle: {v}"));
+        world.answer_all();
+        world
+            .settle(SETTLE)
+            .unwrap_or_else(|v| panic!("seed {seed}: group did not settle: {v}"));
+        let (verified, lags) = world
+            .check_relaxed_resumes()
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", world.tail(80)));
+        total_verified += verified;
+        total_lags += lags;
+    }
+    assert!(
+        total_verified > 0,
+        "expected exact mark resumes across relaxed failovers (lags={total_lags})"
+    );
+}

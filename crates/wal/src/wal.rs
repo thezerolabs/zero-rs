@@ -2778,6 +2778,10 @@ impl Log for Wal {
         (self.cfg.segment_size - (SEG_HEADER + FRAME_HEADER) as u64).min(1 << 30) as usize
     }
 
+    fn last_chain_hash(&self) -> Option<u64> {
+        Some(self.last_chain_hash())
+    }
+
     /// Appends in view 0, the view of a log on its own (D298).
     fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
         self.append(0, records)

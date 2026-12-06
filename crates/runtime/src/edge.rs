@@ -2755,6 +2755,13 @@ mod tests {
         fn lock(&mut self) -> Result<Option<crate::DirLock>, crate::RuntimeError> {
             Ok(None)
         }
+
+        fn runs(
+            &mut self,
+            _build: &mut dyn FnMut(&crate::RunBook) -> crate::RunEntry,
+        ) -> Result<Option<crate::RunBook>, StoreError> {
+            Ok(None)
+        }
     }
 
     /// A key that `port` sends to `partition`.

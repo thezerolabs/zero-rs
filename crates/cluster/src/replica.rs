@@ -552,7 +552,8 @@ const SENT_GRAIN: Nanos = 32;
 /// view's field holds, and a replica in that one could never raise its view
 /// again: so no replica takes it up, none writes it, and a frame or a
 /// superblock that carries it is refused.
-const LAST_VIEW: u64 = u64::MAX - 1;
+/// The highest view a replica can enter.
+pub const LAST_VIEW: u64 = u64::MAX - 1;
 
 /// Where the log starts beside a superblock it cannot trust: the number of
 /// the batches the store found that it leaves out, the position before the
@@ -1730,6 +1731,25 @@ impl Replica {
     /// hash is known; 0 at position 0.
     pub fn hash_at(&self, lsn: Lsn) -> Option<u64> {
         self.log.hash_at(lsn.0)
+    }
+
+    /// The chain hash of the batch holding `lsn`, or the base's hash at
+    /// [`Replica::base`] (0 at position 0), if known. In memory; reads no disk.
+    pub fn chain_hash_at(&self, lsn: Lsn) -> Option<u64> {
+        self.log.chain_hash_at(lsn.0)
+    }
+
+    /// The view of the batch holding `lsn`, if held and intact with a known
+    /// header. In memory; reads no disk.
+    pub fn view_at(&self, lsn: Lsn) -> Option<u64> {
+        self.log.view_at(lsn.0)
+    }
+
+    /// The highest position in `(above, min(upto, head)]` held in `view`, or
+    /// `None` if there is none or a faulty batch overlaps that range. In
+    /// memory; binary search over non-decreasing views.
+    pub fn last_in_view(&self, view: u64, above: Lsn, upto: Lsn) -> Option<Lsn> {
+        self.log.last_in_view(view, above.0, upto.0).map(Lsn)
     }
 
     /// How many of its batches are faulty or of unknown chain hash.

@@ -227,10 +227,15 @@ struct Client {
     /// The place of the last item a follower got, or where its first
     /// subscription started.
     last: Option<Place>,
+    /// The body of the last item a follower got at `last`, if `last` came from a push.
+    last_body: Option<Bytes>,
     /// Tracks the follower's resume mark and run token across failovers.
     follow: Follow,
     /// Whether the follower's next subscription resumes after `follow.mark()`.
     resume: bool,
+    /// Index into `Served::resumes` for the active resumed subscription waiting
+    /// on its first push or immediate `Lagged`.
+    active_resume: Option<usize>,
     /// The replica whose engine ended the follower's last subscription.
     ended_at: Option<usize>,
 }
@@ -321,6 +326,17 @@ struct Copy {
     what: String,
 }
 
+/// One resumed subscription observed in simulation, to verify that no resume
+/// ever continues past a record the subscriber did not actually have.
+struct ResumedCheck {
+    token: u64,
+    key: Vec<u8>,
+    asked: Place,
+    last_body: Option<Bytes>,
+    first_push: Option<(Place, Bytes)>,
+    read_state: bool,
+}
+
 /// The engine side of a served group.
 pub(crate) struct Served {
     app: Arc<ServedLedger>,
@@ -342,6 +358,7 @@ pub(crate) struct Served {
     told: Vec<Told>,
     answered: Vec<Answered>,
     got: Vec<Got>,
+    resumes: Vec<ResumedCheck>,
     copies: Vec<Copy>,
     /// For each replica, the batches its store has made durable and holds:
     /// first position and chain hash.
@@ -418,8 +435,10 @@ impl Served {
                 subscribed: None,
                 first: None,
                 last: None,
+                last_body: None,
                 follow: Follow::new(),
                 resume: false,
+                active_resume: None,
                 ended_at: None,
             })
             .collect();
@@ -443,6 +462,7 @@ impl Served {
             told: Vec::new(),
             answered: Vec::new(),
             got: Vec::new(),
+            resumes: Vec::new(),
             copies: Vec::new(),
             held: vec![BTreeMap::new(); n],
             lost: vec![BTreeSet::new(); n],
@@ -1043,6 +1063,10 @@ impl Served {
             );
         }
         client.last = Some(place);
+        client.last_body = Some(body.clone());
+        if let Some(idx) = client.active_resume.take() {
+            self.resumes[idx].first_push = Some((place, body.clone()));
+        }
         client.follow.push(place);
         self.got.push(Got {
             client: c,
@@ -1124,10 +1148,20 @@ impl Served {
                 let client = &mut self.clients[c];
                 client.subscribed = None;
                 client.resume = match &outcome {
-                    Outcome::Lagged { position, .. } => {
-                        matches!(client.follow.lagged(*position), Next::ResumeAfter(_))
+                    Outcome::Lagged { position, .. } => match client.follow.lagged(*position) {
+                        Next::ResumeAfter(_) => true,
+                        Next::ReadState(_) => {
+                            if let Some(idx) = client.active_resume.take() {
+                                self.resumes[idx].read_state = true;
+                            }
+                            client.last_body = None;
+                            false
+                        }
+                    },
+                    _ => {
+                        client.active_resume = None;
+                        client.follow.mark().is_some()
                     }
-                    _ => client.follow.mark().is_some(),
                 };
                 client.ended_at = Some(i);
             }
@@ -1237,7 +1271,7 @@ impl Served {
                     invoked: a.invoked,
                 });
             }
-            (What::Subscribe { after, .. }, Outcome::Subscribed { mark }) => {
+            (What::Subscribe { key, after }, Outcome::Subscribed { mark }) => {
                 let resumed = after.is_some();
                 if let Some(c) = c {
                     let client = &mut self.clients[c];
@@ -1245,8 +1279,27 @@ impl Served {
                     if !resumed {
                         client.first = Some(mark.lsn());
                         client.last = Some(mark.place);
-                    } else if client.ended_at != Some(i) {
-                        self.counts.resumed += 1;
+                        client.last_body = None;
+                        client.active_resume = None;
+                    } else {
+                        if client.ended_at != Some(i) {
+                            self.counts.resumed += 1;
+                        }
+                        let last_body = if client.last == Some(mark.place) {
+                            client.last_body.clone()
+                        } else {
+                            None
+                        };
+                        let idx = self.resumes.len();
+                        self.resumes.push(ResumedCheck {
+                            token,
+                            key: key.clone(),
+                            asked: mark.place,
+                            last_body,
+                            first_push: None,
+                            read_state: false,
+                        });
+                        client.active_resume = Some(idx);
                     }
                     client.subscribed = Some(token);
                     client.resume = false;
@@ -1840,5 +1893,92 @@ impl Served {
                 format!("{what} rests on position {at}, past the end of the settled log at {end}"),
             );
         }
+    }
+
+    /// Checks that no resumed subscription ever continued past a record the
+    /// subscriber did not have, and returns `(verified_resumes, read_state_lags)`.
+    pub(crate) fn check_resumes(&self, log: &[Batch]) -> Result<(u64, u64), String> {
+        let records: Vec<&[u8]> = log.iter().flat_map(|b| batch_records(&b.bytes)).collect();
+        let at = |p: Lsn| -> Option<&[u8]> {
+            let k = usize::try_from(p.0).ok()?.checked_sub(1)?;
+            records.get(k).copied()
+        };
+        let publishes = |p: Lsn, key: &[u8]| -> Vec<(MarkFact, Vec<u8>)> {
+            let Some(raw) = at(p) else {
+                return Vec::new();
+            };
+            let Ok(view) = RecordView::parse(raw) else {
+                return Vec::new();
+            };
+            if view.key != key {
+                return Vec::new();
+            }
+            let mut items = Vec::new();
+            for (idx, bytes) in view.facts().enumerate() {
+                let Some(fact_id) = u32::try_from(idx).ok().and_then(MarkFact::try_index) else {
+                    break;
+                };
+                let Ok(fact) = self.app.decode_fact(bytes) else {
+                    break;
+                };
+                let mut body = Vec::new();
+                if self.app.publish(&fact, &mut body) {
+                    items.push((fact_id, body));
+                }
+            }
+            items
+        };
+
+        let mut verified = 0u64;
+        let mut read_state = 0u64;
+        for r in &self.resumes {
+            if r.read_state {
+                read_state += 1;
+                continue;
+            }
+            let Some((first_push, first_body)) = &r.first_push else {
+                continue;
+            };
+            // Only settled continuations anchor the committed prefix through `first_push`.
+            let settled_first = publishes(first_push.lsn(), &r.key)
+                .iter()
+                .any(|(f, b)| *f == first_push.fact() && b.as_slice() == &first_body[..]);
+            if !settled_first {
+                continue;
+            }
+            verified += 1;
+            if let Some(prev_body) = &r.last_body
+                && r.asked.fact().as_index().is_some()
+            {
+                let kept = publishes(r.asked.lsn(), &r.key)
+                    .iter()
+                    .any(|(f, b)| *f == r.asked.fact() && b.as_slice() == &prev_body[..]);
+                if !kept {
+                    return Err(format!(
+                        "resumed subscription {} continued to {:?} after {:?}, whose item was cut off or replaced in the settled log",
+                        r.token, first_push, r.asked
+                    ));
+                }
+            }
+            let start = r.asked.lsn().0.max(1);
+            for lsn in (start..=first_push.lsn().0).map(Lsn) {
+                for (fact_id, _) in publishes(lsn, &r.key) {
+                    let place = Place::new(
+                        zr_core::Position {
+                            partition: self.cfg.partition,
+                            lsn,
+                        },
+                        fact_id,
+                    );
+                    if place > r.asked && place < *first_push {
+                        return Err(format!(
+                            "resumed subscription {} skipped committed item at {:?} between {:?} and {:?}",
+                            r.token, place, r.asked, first_push
+                        ));
+                    }
+                }
+            }
+        }
+        Ok((verified, read_state))
     }
 }

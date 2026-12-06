@@ -189,7 +189,10 @@ pub use stats::{
     DiskCall, DiskCalls, DiskStats, DiskStep, FollowerKind, FollowerLag, GroupStats, HandOffs,
     PartitionStats, Times,
 };
-pub use storage::{DirStorage, ReplicaDirs, Storage, draw_routing_seed};
+pub use storage::{
+    DirStorage, MAX_RUN_BOOK, ReplicaDirs, RunAt, RunBook, RunEntry, Storage, draw_routing_seed,
+    draw_run_nonce, draw_run_nonce_from,
+};
 pub use stream::{Next, Subscription, TimedOut};
 pub use system::{System, SystemEvent, SystemFeed};
 pub use zr_base::{Histogram, Latency, SmallBytes};

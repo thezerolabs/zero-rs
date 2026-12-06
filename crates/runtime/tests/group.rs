@@ -2346,3 +2346,308 @@ fn a_message_of_a_tag_this_node_does_not_know_is_dropped_counted_and_recorded_an
     );
     node.shutdown();
 }
+
+/// Shuts down every live node in `nodes`.
+fn shutdown_group(nodes: Vec<Option<Runtime<Ledger>>>) {
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+/// Waits until `node`'s primary engine reports `durable >= target`, ensuring a
+/// majority of the group holds every record through `target` on disk.
+fn wait_durable(node: &Runtime<Ledger>, target: Lsn) {
+    wait_for(|| {
+        node.handle()
+            .stats_snapshot(0)
+            .is_some_and(|s| s.engine.durable >= target)
+    });
+}
+
+/// Subscribes after `mark` on the group's current primary, following refusals
+/// until a primary answers `Subscribed`.
+fn subscribe_after_on_group(
+    nodes: &[Option<Runtime<Ledger>>],
+    key: &str,
+    mark: zr_core::Mark,
+    deadline: Instant,
+) -> (usize, zero_rs_runtime::Subscription<Ledger>, zr_core::Mark) {
+    let mut at = 0;
+    loop {
+        assert!(Instant::now() < deadline, "no primary accepted subscribe");
+        let Some(node) = nodes[at].as_ref() else {
+            at = (at + 1) % nodes.len();
+            continue;
+        };
+        let mut sub = node.handle().subscribe_after(key, mark);
+        match sub.recv_timeout(PATIENCE).unwrap().unwrap() {
+            Outcome::Subscribed { mark: got } => return (at, sub, got),
+            Outcome::Refused(r) => match r.code {
+                RefusalCode::NotLeader => match r.leader {
+                    Some(l) if usize::from(l) != at && nodes[usize::from(l)].is_some() => {
+                        at = usize::from(l);
+                    }
+                    _ => {
+                        at = (at + 1) % nodes.len();
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                },
+                RefusalCode::Overloaded | RefusalCode::Stopped | RefusalCode::ShuttingDown => {
+                    at = (at + 1) % nodes.len();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => panic!("unexpected refusal {r:?}"),
+            },
+            other => panic!("unexpected subscribe reply {other:?}"),
+        }
+    }
+}
+
+fn relax(cfg: &mut RuntimeConfig) {
+    cfg.engine.durability = zero_rs_runtime::Durability::Relaxed;
+}
+
+#[test]
+fn in_a_group_under_relaxed_a_resume_across_a_clean_change_of_primary_is_exact() {
+    let (_net, mut nodes) = group(3, quick, relax);
+    let (leader1, _) = deposit(&nodes, "alice", 1, 10);
+    let mut sub = nodes[leader1].as_ref().unwrap().handle().subscribe("alice");
+    let first_mark = match sub.recv_timeout(PATIENCE).unwrap().unwrap() {
+        Outcome::Subscribed { mark } => mark,
+        other => panic!("expected Subscribed, got {other:?}"),
+    };
+    assert_eq!(first_mark.run.unwrap().kind, zr_core::RunKind::ViewRelaxed);
+
+    let _ = deposit(&nodes, "alice", 2, 20);
+    match sub.recv_timeout(PATIENCE).unwrap().unwrap() {
+        Outcome::Push { place, .. } => assert_eq!(place.lsn(), Lsn(2)),
+        other => panic!("expected Push at 2, got {other:?}"),
+    }
+    let resume_mark = sub.follow().mark().unwrap();
+    drop(sub);
+
+    // Wait until a majority has committed LSN 2, then shut down leader1 cleanly.
+    wait_durable(nodes[leader1].as_ref().unwrap(), Lsn(2));
+    nodes[leader1].take().unwrap().shutdown();
+
+    let deadline = Instant::now() + SETTLE;
+    let (leader2, _) = deposit_until(&nodes, "alice", 3, 30, deadline);
+    assert_ne!(leader2, leader1);
+
+    let (_, mut sub2, got_mark) = subscribe_after_on_group(&nodes, "alice", resume_mark, deadline);
+    assert_eq!(got_mark.place, resume_mark.place);
+    assert_ne!(got_mark.run.unwrap().id, resume_mark.run.unwrap().id);
+    match sub2.recv_timeout(PATIENCE).unwrap().unwrap() {
+        Outcome::Push { place, body, .. } => {
+            assert_eq!(place.lsn(), Lsn(3));
+            assert_eq!(&body[..], b"deposited 30");
+        }
+        other => panic!("expected exact resumed Push at 3, got {other:?}"),
+    }
+    drop(sub2);
+    shutdown_group(nodes);
+}
+
+#[test]
+fn in_a_group_under_relaxed_a_resume_whose_record_a_view_change_cut_off_is_told_a_gap_at_the_last_record_of_its_view()
+ {
+    let (net, nodes) = group(3, quick, relax);
+    let (leader1, _) = deposit(&nodes, "alice", 1, 10);
+    let _ = deposit(&nodes, "alice", 2, 20);
+    wait_durable(nodes[leader1].as_ref().unwrap(), Lsn(2));
+
+    let mut sub = nodes[leader1].as_ref().unwrap().handle().subscribe("alice");
+    let open_mark = match sub.recv_timeout(PATIENCE).unwrap().unwrap() {
+        Outcome::Subscribed { mark } => mark,
+        other => panic!("expected Subscribed, got {other:?}"),
+    };
+    let v1_run = open_mark.run.unwrap();
+    assert_eq!(v1_run.kind, zr_core::RunKind::ViewRelaxed);
+
+    // Isolate leader1, then issue a relaxed deposit on it: leader1 pushes uncommitted LSN 3
+    // locally before stepping down, while backups cannot receive it.
+    net.cut(leader1, true);
+    let _ = nodes[leader1].as_ref().unwrap().handle().command_once(
+        "alice",
+        IdemKey(99),
+        Command::Deposit(999),
+    );
+    let cut_mark = loop {
+        match sub.recv_timeout(PATIENCE).unwrap().unwrap() {
+            Outcome::Push { place, .. } if place.lsn() == Lsn(3) => {
+                break sub.follow().mark().unwrap();
+            }
+            Outcome::Ended { .. } => {
+                break zr_core::Mark::new(
+                    zr_core::Place::index(
+                        zr_core::Position {
+                            partition: 0,
+                            lsn: Lsn(3),
+                        },
+                        0,
+                    ),
+                    Some(v1_run),
+                );
+            }
+            other => panic!("unexpected outcome on isolated leader: {other:?}"),
+        }
+    };
+    assert_eq!(cut_mark.run, Some(v1_run));
+    drop(sub);
+
+    // Wait for the connected majority to elect a new primary and commit a replacement LSN 3.
+    let deadline = Instant::now() + SETTLE;
+    let majority: Vec<usize> = (0..3).filter(|&i| i != leader1).collect();
+    let leader2 = loop {
+        assert!(Instant::now() < deadline, "majority did not elect leader2");
+        let mut found = None;
+        for &i in &majority {
+            let outcome = answered(nodes[i].as_ref().unwrap().handle().command_once(
+                "alice",
+                IdemKey(3),
+                Command::Deposit(30),
+            ));
+            if matches!(outcome, Outcome::Accepted { .. }) {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(l) = found {
+            break l;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // Resume on leader2 with the cut-off mark from view V1: told a gap at LSN 2 (last in V1).
+    let mut sub2 = nodes[leader2]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .subscribe_after("alice", cut_mark);
+    match sub2.recv_timeout(PATIENCE).unwrap().unwrap() {
+        Outcome::Subscribed { mark } => assert_eq!(mark, cut_mark),
+        other => panic!("expected Subscribed echoing asked mark, got {other:?}"),
+    }
+    match sub2.recv_timeout(PATIENCE).unwrap().unwrap() {
+        Outcome::Lagged { position, .. } => assert_eq!(position.lsn, Lsn(2)),
+        other => panic!("expected Lagged at last record of V1 (2), got {other:?}"),
+    }
+    drop(sub2);
+    shutdown_group(nodes);
+}
+
+#[test]
+fn at_last_view_a_relaxed_token_of_last_view_is_judged_by_its_floor_alone() {
+    let (_net, mut nodes) = group(3, quick, relax);
+    let (leader1, _) = deposit(&nodes, "alice", 1, 10);
+    let _ = deposit(&nodes, "alice", 2, 20);
+    wait_durable(nodes[leader1].as_ref().unwrap(), Lsn(2));
+    nodes[leader1].take().unwrap().shutdown();
+
+    let deadline = Instant::now() + SETTLE;
+    let (leader2, _) = deposit_until(&nodes, "alice", 3, 30, deadline);
+    let mut probe = nodes[leader2].as_ref().unwrap().handle().subscribe("alice");
+    let run = match probe.recv_timeout(PATIENCE).unwrap().unwrap() {
+        Outcome::Subscribed { mark } => mark.run.unwrap(),
+        other => panic!("expected Subscribed, got {other:?}"),
+    };
+    drop(probe);
+    assert!(run.floor >= Lsn(2));
+
+    let last_view_run = zr_core::Run {
+        kind: zr_core::RunKind::ViewRelaxed,
+        floor: run.floor,
+        id: zr_cluster::LAST_VIEW,
+        hash: run.hash,
+    };
+    let at_floor = zr_core::Mark::new(
+        zr_core::Place::whole(zr_core::Position {
+            partition: 0,
+            lsn: run.floor,
+        }),
+        Some(last_view_run),
+    );
+    let (_, mut sub_ok, got_ok) = subscribe_after_on_group(&nodes, "alice", at_floor, deadline);
+    assert_eq!(got_ok.place, at_floor.place);
+    assert_eq!(got_ok.run, Some(run));
+    assert!(matches!(
+        sub_ok.recv_timeout(PATIENCE).unwrap().unwrap(),
+        Outcome::Push { place, .. } if place.lsn() == Lsn(run.floor.0 + 1)
+    ));
+    drop(sub_ok);
+
+    let past_floor = zr_core::Mark::new(
+        zr_core::Place::whole(zr_core::Position {
+            partition: 0,
+            lsn: Lsn(run.floor.0 + 1),
+        }),
+        Some(last_view_run),
+    );
+    let (_, mut sub_gap, got_gap) = subscribe_after_on_group(&nodes, "alice", past_floor, deadline);
+    assert_eq!(got_gap, past_floor);
+    assert!(matches!(
+        sub_gap.recv_timeout(PATIENCE).unwrap().unwrap(),
+        Outcome::Lagged { .. }
+    ));
+    drop(sub_gap);
+    shutdown_group(nodes);
+}
+
+#[test]
+fn a_single_node_token_at_a_member_is_judged_by_its_floor_alone() {
+    let (_net, mut nodes) = group(3, quick, |_| {});
+    let (leader1, _) = deposit(&nodes, "alice", 1, 10);
+    let _ = deposit(&nodes, "alice", 2, 20);
+    wait_durable(nodes[leader1].as_ref().unwrap(), Lsn(2));
+    nodes[leader1].take().unwrap().shutdown();
+
+    let deadline = Instant::now() + SETTLE;
+    let (leader2, _) = deposit_until(&nodes, "alice", 3, 30, deadline);
+    let mut probe = nodes[leader2].as_ref().unwrap().handle().subscribe("alice");
+    let run = match probe.recv_timeout(PATIENCE).unwrap().unwrap() {
+        Outcome::Subscribed { mark } => mark.run.unwrap(),
+        other => panic!("expected Subscribed, got {other:?}"),
+    };
+    drop(probe);
+
+    for kind in [zr_core::RunKind::Strict, zr_core::RunKind::Relaxed] {
+        let single_run = zr_core::Run {
+            kind,
+            floor: run.floor,
+            id: 4242,
+            hash: run.hash,
+        };
+        let at_floor = zr_core::Mark::new(
+            zr_core::Place::whole(zr_core::Position {
+                partition: 0,
+                lsn: run.floor,
+            }),
+            Some(single_run),
+        );
+        let (_, mut sub_ok, got_ok) = subscribe_after_on_group(&nodes, "alice", at_floor, deadline);
+        assert_eq!(got_ok.place, at_floor.place);
+        assert_eq!(got_ok.run, Some(run));
+        assert!(matches!(
+            sub_ok.recv_timeout(PATIENCE).unwrap().unwrap(),
+            Outcome::Push { place, .. } if place.lsn() == Lsn(run.floor.0 + 1)
+        ));
+        drop(sub_ok);
+
+        let past_floor = zr_core::Mark::new(
+            zr_core::Place::whole(zr_core::Position {
+                partition: 0,
+                lsn: Lsn(run.floor.0 + 1),
+            }),
+            Some(single_run),
+        );
+        let (_, mut sub_gap, got_gap) =
+            subscribe_after_on_group(&nodes, "alice", past_floor, deadline);
+        assert_eq!(got_gap, past_floor);
+        assert!(matches!(
+            sub_gap.recv_timeout(PATIENCE).unwrap().unwrap(),
+            Outcome::Lagged { .. }
+        ));
+        drop(sub_gap);
+    }
+    shutdown_group(nodes);
+}

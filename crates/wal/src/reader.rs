@@ -315,4 +315,30 @@ impl LogReader for WalReader {
             .fold(0u64, u64::saturating_add);
         Some(bytes)
     }
+
+    fn chain_hash_at(&mut self, lsn: Lsn) -> Result<Option<u64>, LogError> {
+        if lsn == Lsn::ZERO {
+            return Ok(Some(0));
+        }
+        let durable = self.shared.durable.load(Ordering::Acquire);
+        if lsn.0 > durable {
+            return Err(LogError::OutOfRange(lsn));
+        }
+        // Start from the segment header anchor so no prior cursor state leaks
+        // into or out of the check walk.
+        self.cursor = None;
+        let mut found = None;
+        let res = self.read_batches(lsn, 1, &mut |info, _, _| {
+            found = info.chain_hash;
+            Ok(())
+        });
+        self.cursor = None;
+        match res {
+            Ok(_) => Ok(found),
+            // Released behind a snapshot (before the seek or during the scan):
+            // the floor holds unchecked.
+            Err(LogError::OutOfRange(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
 }

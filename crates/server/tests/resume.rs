@@ -55,12 +55,13 @@ fn a_native_client_resumes_after_the_last_position_it_saw() {
         .unwrap();
     let from = positions[9];
     let (sub, reply) = client.subscribe_after(key.clone(), from).unwrap();
-    assert_eq!(
-        reply,
-        Reply::Subscribed {
-            mark: zr_core::Mark::whole(from)
+    match reply {
+        Reply::Subscribed { mark } => {
+            assert_eq!(mark.place, zr_core::Place::whole(from));
+            assert!(mark.run.is_some());
         }
-    );
+        other => panic!("expected Subscribed, got {other:?}"),
+    }
     let live = deposit(&handle, &key, 51);
     for (n, position) in (11..=51).zip(positions[10..].iter().chain([&live])) {
         let pushed = client.recv().unwrap();
@@ -151,8 +152,16 @@ fn an_event_stream_resumes_after_the_last_event_id_or_the_position_asked_for() {
         id(&positions[4]),
     );
     let (stream, ids, data) = events(addr, &request, "deposited 20\n");
-    let mut want_ids = vec![id(&positions[4])];
-    want_ids.extend(positions[5..].iter().map(fact_id));
+    let run_suffix = ids[0]
+        .split_once('@')
+        .map(|(_, tag)| format!("@{tag}"))
+        .expect("mark id must carry its run suffix");
+    let mut want_ids = vec![format!("{}{run_suffix}", id(&positions[4]))];
+    want_ids.extend(
+        positions[5..]
+            .iter()
+            .map(|p| format!("{}{run_suffix}", fact_id(p))),
+    );
     assert_eq!(ids, want_ids);
     assert_eq!(
         data,
@@ -168,8 +177,12 @@ fn an_event_stream_resumes_after_the_last_event_id_or_the_position_asked_for() {
         id(&positions[17]),
     );
     let (mut stream, ids, data) = events(addr, &request, "deposited 20\n");
-    let mut want_ids = vec![id(&positions[17])];
-    want_ids.extend(positions[18..].iter().map(fact_id));
+    let mut want_ids = vec![format!("{}{run_suffix}", id(&positions[17]))];
+    want_ids.extend(
+        positions[18..]
+            .iter()
+            .map(|p| format!("{}{run_suffix}", fact_id(p))),
+    );
     assert_eq!(ids, want_ids);
     assert_eq!(data, ["deposited 19", "deposited 20"]);
 
@@ -178,7 +191,7 @@ fn an_event_stream_resumes_after_the_last_event_id_or_the_position_asked_for() {
     let text = read_until(&mut stream, "deposited 21\n");
     assert!(
         text.contains(&format!(
-            "id: {}\nevent: push\ndata: deposited 21\n",
+            "id: {}{run_suffix}\nevent: push\ndata: deposited 21\n",
             fact_id(&live)
         )),
         "{text}"
@@ -308,7 +321,8 @@ fn a_subscriber_that_lagged_inside_a_record_resumes_after_its_last_push() {
         }
     };
     assert_eq!(got, vec![[1, 0], [1, 1]]);
-    assert_eq!(resume_mark, zr_core::Mark::index(p1, 1));
+    assert_eq!(resume_mark.place, zr_core::Place::index(p1, 1));
+    assert!(resume_mark.run.is_some());
 
     // Write a second 2-fact record while unsubscribed, then resume after (p1, 1).
     assert!(matches!(
@@ -326,6 +340,98 @@ fn a_subscriber_that_lagged_inside_a_record_resumes_after_its_last_push() {
         }
     }
     assert_eq!(got, vec![[1, 0], [1, 1], [1, 2], [1, 3], [2, 0], [2, 1]]);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_gap_gives_back_the_asked_mark_and_run_and_a_resume_after_a_lost_lagged_is_told_again() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, local())
+        .listen(Protocol::Http, local())
+        .start()
+        .unwrap();
+    let native_addr = server.addr(Protocol::Native).unwrap();
+    let http_addr = server.addr(Protocol::Http).unwrap();
+    let handle = runtime.handle();
+    let _ = deposit(&handle, "alice", 1);
+    let _ = deposit(&handle, "alice", 2);
+
+    // A mark from another relaxed run past its floor forces an immediate gap.
+    let stale_run = zr_core::Run {
+        kind: zr_core::RunKind::Relaxed,
+        floor: zr_core::Lsn(0),
+        id: 0x0123_4567_89ab_cdef,
+        hash: 0,
+    };
+    let stale_mark = zr_core::Mark::new(
+        zr_core::Place::index(
+            Position {
+                partition: 0,
+                lsn: zr_core::Lsn(2),
+            },
+            0,
+        ),
+        Some(stale_run),
+    );
+
+    // Native client: simulate loss between Subscribed and Lagged by dropping the first
+    // connection right after reading Subscribed, folding only Subscribed into Follow.
+    let mut follow = zr_core::Follow::new();
+    {
+        let mut c1 = Client::connect(native_addr).unwrap();
+        c1.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (_sub, reply) = c1.subscribe_after("alice", stale_mark).unwrap();
+        assert_eq!(reply, Reply::Subscribed { mark: stale_mark });
+        assert_eq!(reply.follow(&mut follow), None);
+        assert_eq!(follow.mark(), Some(stale_mark));
+    }
+    {
+        let mut c2 = Client::connect(native_addr).unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (sub2, reply2) = c2.subscribe_after("alice", follow.mark().unwrap()).unwrap();
+        assert_eq!(reply2, Reply::Subscribed { mark: stale_mark });
+        assert_eq!(reply2.follow(&mut follow), None);
+        let lagged = c2.recv().unwrap();
+        assert_eq!(lagged.request, sub2);
+        assert!(matches!(
+            lagged.reply.follow(&mut follow),
+            Some(zr_core::Next::ReadState(_))
+        ));
+    }
+
+    // Event stream: opening id-only block echoes the asked mark and run; dropping right
+    // after it and reconnecting with that Last-Event-ID is told lagged again with terminal id.
+    let mut tag_buf = [0u8; 37];
+    let tag_len = zr_web::sse::encode_run_tag(stale_run, &mut tag_buf);
+    let stale_id = format!("0:2:0{}", std::str::from_utf8(&tag_buf[..tag_len]).unwrap());
+    let make_req = |id: &str| {
+        format!(
+            "GET /sub?key=alice HTTP/1.1\r\nhost: test\r\naccept: text/event-stream\r\n\
+             last-event-id: {id}\r\n\r\n"
+        )
+    };
+    let opening_id = {
+        let mut s1 = TcpStream::connect(http_addr).unwrap();
+        s1.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s1.write_all(make_req(&stale_id).as_bytes()).unwrap();
+        let text = read_until(&mut s1, "\n\n");
+        let after_headers = text.split_once("\r\n\r\n").unwrap().1;
+        let id_line = after_headers
+            .lines()
+            .find_map(|l| l.strip_prefix("id: "))
+            .unwrap_or_else(|| panic!("expected opening id block, got {text:?}"));
+        assert_eq!(id_line, stale_id);
+        id_line.to_string()
+    };
+    let mut s2 = TcpStream::connect(http_addr).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s2.write_all(make_req(&opening_id).as_bytes()).unwrap();
+    let full = read_until(&mut s2, "event: lagged\n");
+    assert!(full.contains(&format!("id: {stale_id}\n\n")), "{full:?}");
+    assert!(full.contains("id: 0:0!\nevent: lagged\n"), "{full:?}");
+
     server.shutdown();
     runtime.shutdown();
 }

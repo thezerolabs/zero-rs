@@ -796,11 +796,18 @@ fn subscription_follow_tracks_mark_and_lagged_rule() {
     let rt = Runtime::builder(Ledger).memory().start().unwrap();
     let handle = rt.handle();
     let mut sub = handle.subscribe("alice");
-    assert!(matches!(
-        sub.recv_timeout(LONG),
-        Ok(Some(Outcome::Subscribed { .. }))
-    ));
-    assert_eq!(sub.follow().mark(), Some(zr_core::Mark::whole(at(0))));
+    let run = match sub.recv_timeout(LONG) {
+        Ok(Some(Outcome::Subscribed { mark })) => {
+            assert_eq!(mark.place, zr_core::Place::whole(at(0)));
+            assert!(mark.run.is_some());
+            mark.run
+        }
+        other => panic!("expected Subscribed, got {other:?}"),
+    };
+    assert_eq!(
+        sub.follow().mark(),
+        Some(zr_core::Mark::new(zr_core::Place::whole(at(0)), run))
+    );
     assert_eq!(sub.follow().lagged(at(0)), zr_core::Next::ReadState(at(0)));
 
     deposit(&handle, "alice", std::iter::once(5));
@@ -810,7 +817,7 @@ fn subscription_follow_tracks_mark_and_lagged_rule() {
     ));
     assert_eq!(
         sub.follow().lagged(at(2)),
-        zr_core::Next::ResumeAfter(zr_core::Mark::index(at(1), 0))
+        zr_core::Next::ResumeAfter(zr_core::Mark::new(zr_core::Place::index(at(1), 0), run))
     );
     rt.shutdown();
 }

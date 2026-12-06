@@ -12,14 +12,14 @@ use bytes::Bytes;
 use zr_base::{CachePadded, Histogram, Latency, SmallBytes, mpsc};
 use zr_core::{
     App, BlobRef, BlobStore, Hooks, IdemDeriver, IdemKey, LogError, LogHalt, LogReader, Lsn,
-    PartitionId, Partitioner, Position, Projection, Refusal, RefusalCode, RoutingHash, Scrub,
-    ScrubDamage, Sink, SinkEvent, SinkMode, SnapshotStore, StateVersion, StoreError, Timestamp,
-    ViewStore,
+    PartitionId, Partitioner, Position, Projection, Refusal, RefusalCode, RoutingHash, Run,
+    RunKind, Scrub, ScrubDamage, Sink, SinkEvent, SinkMode, SnapshotStore, StateVersion,
+    StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
-    BlobPinFollower, BlobPins, CatchUpFollower, Core, Engine, EngineConfig, EngineStats,
-    MissingBlob, Outcome, Replica, Residency, SharedBlobStore, SharedView, SinkFollower, SinkLead,
-    ViewFollower, view_checkpoint, view_get, view_scan,
+    BlobPinFollower, BlobPins, CatchUpFollower, Core, Durability, Engine, EngineConfig,
+    EngineStats, LineRun, MissingBlob, Outcome, Replica, Residency, RunHistory, SharedBlobStore,
+    SharedView, SinkFollower, SinkLead, ViewFollower, view_checkpoint, view_get, view_scan,
 };
 use zr_io::{Clock, StdOptions, SystemClock};
 
@@ -39,7 +39,9 @@ use crate::shared::{
 };
 use crate::slot::{self, Call};
 use crate::stats::{FollowerKind, FollowerLag, PartitionStats};
-use crate::storage::{DirStorage, Storage};
+use crate::storage::{
+    DirStorage, MAX_RUN_BOOK, RunAt, RunBook, RunEntry, Storage, draw_run_nonce_from,
+};
 use crate::stream::Subscription;
 use crate::system::{System, SystemShared};
 use crate::watch::Stall;
@@ -257,6 +259,16 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// Opens every partition, replays what has to be replayed, and starts
     /// the threads.
     pub fn start(self) -> Result<Runtime<A>, RuntimeError> {
+        self.start_with_nonce_source(|buf| getrandom::fill(buf).map_err(std::io::Error::other))
+    }
+
+    /// Opens the runtime as [`Builder::start`] does, drawing a single-node
+    /// run's non-zero 64-bit nonce from `fill` instead of the operating
+    /// system's random source. Fails the open if `fill` returns an error.
+    pub fn start_with_nonce_source(
+        self,
+        mut fill: impl FnMut(&mut [u8]) -> std::io::Result<()>,
+    ) -> Result<Runtime<A>, RuntimeError> {
         let Builder {
             app,
             mut cfg,
@@ -712,6 +724,28 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
         check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
 
+        // Single-node run token and book: draw one non-zero nonce, test each
+        // partition's floor in parallel against earlier booked runs, save the
+        // new book before any partition serves, and install each engine's line.
+        let nonce =
+            draw_run_nonce_from(&mut fill).map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+        let mut open_readers = Vec::with_capacity(engines.len());
+        for (p, engine) in engines.iter().enumerate() {
+            let r = engine.reader().map_err(|e| RuntimeError::Log {
+                partition: p as PartitionId,
+                error: e,
+            })?;
+            open_readers.push(r);
+        }
+        let run_book = record_and_install_runs(
+            &mut *storage,
+            &mut engines,
+            &mut open_readers,
+            nonce,
+            cfg.engine.durability,
+        )?;
+        drop(open_readers);
+
         // Each partition's stall is watched through its engine's stamp,
         // which the engine clears as each write ends.
         let parts: Vec<PartShared<A>> = senders
@@ -762,6 +796,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             sweep_error: Mutex::new(None),
             watch_error: Mutex::new(None),
             storage_not_local: storage.not_local(),
+            run_book,
             views: view_stores,
             shutdown: AtomicBool::new(false),
             workers_stop: AtomicBool::new(false),
@@ -1766,6 +1801,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         sweep_error,
         watch_error,
         storage_not_local: shared.storage_not_local.clone(),
+        run_book: shared.run_book.clone(),
         blob_workers,
         refused,
         log_damage,
@@ -1851,6 +1887,13 @@ pub struct Health {
     /// It does not make the runtime unhealthy: the start on it was asked
     /// for, and nothing the runtime does while it runs changes it.
     pub storage_not_local: Option<String>,
+    /// What was wrong with the record of runs at the open, if anything: it was
+    /// missing, could not be read, or did not check; or a read of the log
+    /// failed while the node checked it against the runs before. The node
+    /// started anyway. A resume from a run the record no longer vouches for,
+    /// past where that run began, is answered `Lagged` once. It is kept until
+    /// the process restarts. It does not make the node unhealthy.
+    pub run_book: Option<String>,
     /// The blob workers whose blob store panicked, or that a shutdown left
     /// running ([`Runtime::shutdown`]): the worker's number and what the
     /// panic said, or that it was left. A worker whose store panicked does
@@ -2470,6 +2513,257 @@ impl View {
     }
 }
 
+/// Checks each partition's opened log against earlier booked runs in parallel
+/// (one scoped thread per partition), writes this run's book entry once via
+/// [`Storage::runs`], and installs each engine's [`Run`] and [`RunHistory`].
+///
+/// An error saving the new book fails the open; a damaged or missing book, or
+/// a log read error during the open-time check, is returned for
+/// [`Health::run_book`].
+fn record_and_install_runs<A: App, H: Hooks<A>>(
+    storage: &mut dyn Storage,
+    engines: &mut [Engine<A, Token<A>, H>],
+    readers: &mut [Box<dyn LogReader>],
+    nonce: u64,
+    durability: Durability,
+) -> Result<Option<String>, RuntimeError> {
+    let partitions = engines.len();
+    let opened: Vec<(Lsn, u64, bool, Lsn)> = engines
+        .iter()
+        .map(|e| {
+            let (floor, hash, has_chain) = e.open_floor();
+            (floor, hash, has_chain, e.first_lsn())
+        })
+        .collect();
+    let mut links: Vec<Option<usize>> = vec![None; partitions];
+    let mut read_errors: Vec<String> = Vec::new();
+    let book = storage
+        .runs(&mut |book: &RunBook| {
+            let usable =
+                !book.runs.is_empty() && book.runs.iter().all(|entry| entry.at.len() == partitions);
+            if !usable {
+                let at = opened
+                    .iter()
+                    .map(|&(floor, hash, _, _)| RunAt {
+                        floor,
+                        hash,
+                        back: 0,
+                    })
+                    .collect();
+                return RunEntry { nonce, at };
+            }
+            let results: Vec<(RunAt, Option<usize>, Option<String>)> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = readers
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(p, reader)| {
+                            let (this_floor, this_hash, has_chain, first) = opened[p];
+                            let runs = &book.runs;
+                            scope.spawn(move || {
+                                find_back_link(
+                                    p as PartitionId,
+                                    runs,
+                                    this_floor,
+                                    this_hash,
+                                    has_chain,
+                                    first,
+                                    &mut **reader,
+                                )
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("open-time run-book check panicked"))
+                        .collect()
+                });
+            let mut at = Vec::with_capacity(partitions);
+            for (p, (run_at, link, err)) in results.into_iter().enumerate() {
+                at.push(run_at);
+                links[p] = link;
+                if let Some(err) = err {
+                    read_errors.push(err);
+                }
+            }
+            RunEntry { nonce, at }
+        })
+        .map_err(RuntimeError::Storage)?;
+
+    let kind = match durability {
+        Durability::Strict => RunKind::Strict,
+        Durability::Relaxed => RunKind::Relaxed,
+    };
+    let mut notes = Vec::new();
+    if let Some(book) = &book
+        && let Some(lost) = &book.lost
+    {
+        notes.push(lost.clone());
+    }
+    notes.extend(read_errors);
+    let health_note = (!notes.is_empty()).then(|| notes.join("; "));
+
+    for (p, engine) in engines.iter_mut().enumerate() {
+        let (this_floor, this_hash, _, _) = opened[p];
+        let run = Run {
+            kind,
+            id: nonce,
+            floor: this_floor,
+            hash: this_hash,
+        };
+        let history = match &book {
+            None => RunHistory::default(),
+            Some(book) => build_partition_history(book, p, this_floor, links[p]),
+        };
+        engine.set_run(run, history);
+    }
+    Ok(health_note)
+}
+
+/// Tests partition `p`'s opened log against the newest run in `runs`; if that
+/// floor does not hold, binary-searches the previous line for the newest run
+/// whose floor still holds.
+fn find_back_link(
+    partition: PartitionId,
+    runs: &[RunEntry],
+    this_floor: Lsn,
+    this_hash: u64,
+    has_chain: bool,
+    first: Lsn,
+    reader: &mut dyn LogReader,
+) -> (RunAt, Option<usize>, Option<String>) {
+    let p = partition as usize;
+    let mut read_err: Option<String> = None;
+    let mut test = |idx: usize| -> bool {
+        let ra = runs[idx].at[p];
+        if ra.floor > this_floor {
+            return false;
+        }
+        if ra.floor == this_floor {
+            return ra.hash == this_hash || ra.hash == 0 || this_hash == 0 || !has_chain;
+        }
+        if ra.floor == Lsn::ZERO || ra.hash == 0 || !has_chain || ra.floor < first {
+            return true;
+        }
+        match reader.chain_hash_at(ra.floor) {
+            Ok(Some(found)) => found == ra.hash,
+            Ok(None) => true,
+            Err(e) => {
+                if read_err.is_none() {
+                    read_err = Some(format!(
+                        "partition {partition}: could not check floor {}: {e}",
+                        ra.floor
+                    ));
+                }
+                false
+            }
+        }
+    };
+
+    let newest = runs.len() - 1;
+    let link = if test(newest) {
+        Some(newest)
+    } else {
+        // Walk the previous line backward from `newest`, then reverse to get
+        // oldest-first order where holding floors form a prefix.
+        let mut prev_line = Vec::new();
+        let mut idx = newest;
+        loop {
+            let back = runs[idx].at[p].back as usize;
+            if back == 0 || back > idx || prev_line.len() >= runs.len() {
+                break;
+            }
+            idx -= back;
+            prev_line.push(idx);
+        }
+        prev_line.reverse();
+        let mut lo = 0usize;
+        let mut hi = prev_line.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if test(prev_line[mid]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo > 0).then(|| prev_line[lo - 1])
+    };
+    let back = link.map_or(0, |idx| u8::try_from(runs.len() - idx).unwrap_or(0));
+    (
+        RunAt {
+            floor: this_floor,
+            hash: this_hash,
+            back,
+        },
+        link,
+        read_err,
+    )
+}
+
+fn build_partition_history(
+    book: &RunBook,
+    p: usize,
+    this_floor: Lsn,
+    link: Option<usize>,
+) -> RunHistory {
+    let n = book.runs.len();
+    if n == 0 || book.runs.iter().any(|e| e.at.len() <= p) {
+        return RunHistory {
+            has_book: true,
+            ..RunHistory::default()
+        };
+    }
+    let mut in_line = vec![false; n];
+    let mut line = Vec::new();
+    let mut cur = link;
+    let mut prev_idx = n;
+    let mut next_floor = this_floor;
+    while let Some(idx) = cur {
+        if in_line[idx] {
+            break;
+        }
+        in_line[idx] = true;
+        let entry = &book.runs[idx];
+        let ra = entry.at[p];
+        // Across a break (`prev_idx - idx > 1`), the newer run verified only
+        // `ra.floor`, not records written during `entry` past `ra.floor`.
+        let verified_floor = if prev_idx - idx == 1 {
+            next_floor
+        } else {
+            ra.floor
+        };
+        line.push(LineRun {
+            nonce: entry.nonce,
+            floor: ra.floor,
+            hash: ra.hash,
+            next_floor: verified_floor,
+        });
+        prev_idx = idx;
+        next_floor = ra.floor;
+        let back = ra.back as usize;
+        cur = (back > 0 && back <= idx).then(|| idx - back);
+    }
+    let off_line: Vec<u64> = book
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| !in_line[i])
+        .map(|(_, entry)| entry.nonce)
+        .collect();
+    let book_full = n >= MAX_RUN_BOOK;
+    let oldest_floor = book.runs[0].at[p].floor;
+    let no_break = off_line.is_empty() && in_line[0] && book.runs[0].at[p].back == 1;
+    RunHistory {
+        line,
+        off_line,
+        has_book: true,
+        book_full,
+        oldest_floor,
+        no_break,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2668,6 +2962,13 @@ mod tests {
 
         /// Nothing to guard: it opens no log.
         fn lock(&mut self) -> Result<Option<crate::DirLock>, crate::RuntimeError> {
+            Ok(None)
+        }
+
+        fn runs(
+            &mut self,
+            _build: &mut dyn FnMut(&crate::RunBook) -> crate::RunEntry,
+        ) -> Result<Option<crate::RunBook>, StoreError> {
             Ok(None)
         }
     }

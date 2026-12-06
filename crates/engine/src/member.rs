@@ -326,6 +326,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             true,
             self.residency.clone(),
         )?;
+        let kind = match self.cfg.durability {
+            crate::Durability::Strict => zr_core::RunKind::ViewStrict,
+            crate::Durability::Relaxed => zr_core::RunKind::ViewRelaxed,
+        };
+        engine.set_run(
+            zr_core::Run {
+                kind,
+                id: replica.view(),
+                floor: head,
+                hash: replica.chain_hash_at(head).unwrap_or(0),
+            },
+            crate::RunHistory::default(),
+        );
         engine.set_time(self.now);
         if let Some(breaches) = self.breaches.take() {
             engine.give_breaches(breaches);
@@ -535,13 +548,21 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
     /// the mark's run.
     pub fn subscribe_after(
         &mut self,
-        _replica: &Replica,
+        replica: &Replica,
         token: T,
         key: &[u8],
         after: impl Into<Mark>,
     ) {
+        let mark = after.into();
+        let judgement = judge_group(replica, mark);
         match self.seat.as_mut() {
-            Some(seat) => seat.engine.subscribe_after(token, key, after),
+            Some(seat) => seat.engine.subscribe_after_judged(
+                token,
+                key,
+                mark,
+                zr_core::Promise::Durable,
+                Some(judgement),
+            ),
             None => self.refuse(token),
         }
     }
@@ -563,6 +584,68 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         }
         self.seat.as_mut()?.engine.next_outcome()
     }
+}
+
+/// Judges a resume mark's run token against `replica`'s in-memory log without
+/// reading disk.
+fn judge_group(replica: &Replica, mark: Mark) -> crate::engine::Judgement {
+    use crate::engine::Judgement;
+    let Some(tok) = mark.run else {
+        return Judgement::Exact;
+    };
+    let head = replica.head();
+    let base = replica.base();
+    // Row 0: verify the token's floor against the replica's in-memory log.
+    if tok.floor > head {
+        return Judgement::Changed;
+    }
+    if tok.floor > Lsn::ZERO && tok.hash != 0 && tok.floor >= base {
+        match replica.chain_hash_at(tok.floor) {
+            Some(h) if h == tok.hash => {}
+            Some(_) => return Judgement::Changed,
+            None if tok.floor == base => {}
+            None => return Judgement::Changed,
+        }
+    }
+    let p = mark.lsn();
+    // A single-node token presented at a group member is judged by rows 0 and 2 alone.
+    if !tok.kind.is_group() {
+        return if p <= tok.floor {
+            Judgement::Exact
+        } else {
+            Judgement::Changed
+        };
+    }
+    // At LAST_VIEW, rows 1 and 3 are not used for a ViewRelaxed token because
+    // a single-replica group can restart and lead LAST_VIEW again.
+    if tok.kind == zr_core::RunKind::ViewRelaxed && tok.id == zr_cluster::LAST_VIEW {
+        return if p <= tok.floor {
+            Judgement::Exact
+        } else {
+            Judgement::Changed
+        };
+    }
+    // Row 1: same view as the current primary engine.
+    if tok.id == replica.view() {
+        return Judgement::Exact;
+    }
+    // Row 2: at or before the token's verified floor.
+    if p <= tok.floor {
+        return Judgement::Exact;
+    }
+    // Row S: under strict durability, only committed records are pushed.
+    if tok.kind == zr_core::RunKind::ViewStrict {
+        return Judgement::Exact;
+    }
+    // Row 3: the batch holding P was prepared in view V.
+    if replica.view_at(p) == Some(tok.id) {
+        return Judgement::Exact;
+    }
+    // Row 4: gap at the last position held in view V up to min(P, head), or at F.
+    let gap = replica
+        .last_in_view(tok.id, tok.floor, p)
+        .unwrap_or(tok.floor);
+    Judgement::Gap(gap)
 }
 
 /// What a request is refused with while a replica has no engine.

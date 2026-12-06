@@ -283,6 +283,15 @@ pub trait Log: Send + 'static {
     fn damage_at_open(&self) -> Option<OpenDamage> {
         None
     }
+
+    /// The chain hash of the last batch, or 0 if the log is empty. It is
+    /// `None` if this log keeps no chain, which is the default.
+    ///
+    /// The engine takes it as it opens, before it appends, as the hash where
+    /// its run begins. It must not read the log.
+    fn last_chain_hash(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Halts a log from another thread than the one that writes it.
@@ -353,6 +362,16 @@ pub trait LogReader: Send + 'static {
     fn held_bytes(&self, from: Lsn) -> Option<u64> {
         let _ = from;
         None
+    }
+
+    /// The chain hash of the batch that holds `lsn`. It is `Ok(None)` if this
+    /// log keeps no chain (the default), no longer holds `lsn`, or wrote that
+    /// batch without a chain.
+    ///
+    /// It may read up to a segment to find the batch, so it is called only off
+    /// the engine's thread: at the open, and on a catch-up follower.
+    fn chain_hash_at(&mut self, _lsn: Lsn) -> Result<Option<u64>, LogError> {
+        Ok(None)
     }
 }
 

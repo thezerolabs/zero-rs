@@ -51,7 +51,10 @@ mod timers;
 pub use catchup::{
     CATCH_UP_BATCH, CatchUp, CatchUpFollower, CaughtUp, Delivery, MAX_PASSES, SPLICE_MAX,
 };
-pub use engine::{Caller, Durability, Engine, EngineConfig, EngineStats, Outcome};
+pub use engine::{
+    Caller, Durability, Engine, EngineConfig, EngineStats, LineRun, MAX_FLOOR_MEMO, Outcome,
+    RunHistory,
+};
 pub use error::{EngineError, POISONED};
 pub use follow::{
     Follower, Replica, SharedView, SinkFollower, SinkLead, ViewFollower, view_checkpoint, view_get,

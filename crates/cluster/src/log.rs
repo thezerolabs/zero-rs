@@ -233,6 +233,62 @@ impl Log {
         if e.last == pos { e.hash } else { None }
     }
 
+    /// The chain hash of the batch holding `pos`, or the base's at the base
+    /// (0 at position 0), if known. `None` below the base, past the head, or
+    /// when the batch's hash is unknown.
+    pub fn chain_hash_at(&self, pos: u64) -> Option<u64> {
+        if pos == 0 {
+            return Some(0);
+        }
+        if pos == self.base {
+            return self.base_hash;
+        }
+        self.entries[self.index_holding(pos)?].hash
+    }
+
+    /// The view of the batch holding `pos`, if the batch is held and its
+    /// header is known.
+    pub fn view_at(&self, pos: u64) -> Option<u64> {
+        self.entries[self.index_holding(pos)?]
+            .header
+            .map(|h| h.view)
+    }
+
+    /// The highest position in `(above, min(upto, head)]` belonging to a batch
+    /// prepared in `view`, or `None` if there is none or if any faulty batch
+    /// overlaps that range. Views never decrease along the log, so when no
+    /// faulty batch overlaps the range the lookup is a binary search.
+    pub fn last_in_view(&self, view: u64, above: u64, upto: u64) -> Option<u64> {
+        let hi_pos = upto.min(self.head());
+        if hi_pos <= above || hi_pos <= self.base {
+            return None;
+        }
+        let lo_pos = above.max(self.base) + 1;
+        let lo_idx = self.index_holding(lo_pos)?;
+        let hi_idx = self.index_holding(hi_pos)?;
+        let first_lo = self.entries[lo_idx].first;
+        let first_hi = self.entries[hi_idx].first;
+        if self.faulty.range(first_lo..=first_hi).next().is_some() {
+            return None;
+        }
+        let mut lo = lo_idx;
+        let mut hi = hi_idx + 1;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let v = self.entries[mid].header?.view;
+            if v <= view {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == lo_idx {
+            return None;
+        }
+        let entry = &self.entries[lo - 1];
+        (entry.header?.view == view).then_some(entry.last.min(hi_pos))
+    }
+
     /// Whether a batch ends at `pos`, or `pos` is the base.
     pub fn ends_at(&self, pos: u64) -> bool {
         pos == self.base
@@ -1518,5 +1574,63 @@ mod tests {
             "wrapped after {wrapped} steps"
         );
         assert!(grew_wrapped > 0);
+    }
+
+    #[test]
+    fn last_in_view_for_a_forged_token_is_a_binary_search() {
+        let mut log = Log::default();
+        let mut parent = 0u64;
+        // 4,000 intact multi-record batches across non-decreasing views 1, 2, 5, 9.
+        let mut first = 1u64;
+        for i in 0..4_000u64 {
+            let view = match i {
+                0..1_000 => 1,
+                1_000..2_000 => 2,
+                2_000..3_000 => 5,
+                _ => 9,
+            };
+            let h = BatchHeader {
+                view,
+                ..header(first, 2, parent)
+            };
+            parent = h.hash();
+            log.push(Entry {
+                first,
+                last: first + 1,
+                hash: Some(parent),
+                header: Some(h),
+                intact: true,
+                written: i + 1,
+                total: 0,
+            });
+            first += 2;
+        }
+        assert_eq!(log.view_at(1), Some(1));
+        assert_eq!(log.view_at(2_000), Some(1));
+        assert_eq!(log.view_at(2_001), Some(2));
+        assert_eq!(log.view_at(6_000), Some(5));
+        assert_eq!(log.view_at(8_000), Some(9));
+        assert_eq!(log.view_at(8_001), None);
+
+        // Exact last position in each view, clamped to upto.
+        assert_eq!(log.last_in_view(1, 0, 8_000), Some(2_000));
+        assert_eq!(log.last_in_view(1, 0, 1_500), Some(1_500));
+        assert_eq!(log.last_in_view(2, 2_000, 8_000), Some(4_000));
+        assert_eq!(log.last_in_view(2, 3_999, 8_000), Some(4_000));
+        assert_eq!(log.last_in_view(2, 4_000, 8_000), None);
+        assert_eq!(log.last_in_view(5, 0, 8_000), Some(6_000));
+        assert_eq!(log.last_in_view(9, 0, 99_999), Some(8_000));
+
+        // Forged views absent from the log return None cleanly over the full range.
+        for forged in [0, 3, 4, 6, 7, 8, 10, u64::MAX - 1] {
+            assert_eq!(log.last_in_view(forged, 0, u64::MAX), None);
+        }
+
+        // An overlapping faulty batch forces None so the caller falls back to floor F,
+        // while a range strictly below or above the faulty batch still works.
+        assert!(log.mark_faulty(1_500)); // positions 3_001..=3_002, view 2
+        assert_eq!(log.last_in_view(2, 2_000, 4_000), None);
+        assert_eq!(log.last_in_view(1, 0, 2_000), Some(2_000));
+        assert_eq!(log.last_in_view(5, 4_000, 8_000), Some(6_000));
     }
 }

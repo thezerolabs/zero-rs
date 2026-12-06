@@ -40,6 +40,13 @@ impl Storage for HeldLog {
     fn lock(&mut self) -> Result<Option<zr_runtime::DirLock>, RuntimeError> {
         Ok(None)
     }
+
+    fn runs(
+        &mut self,
+        _build: &mut dyn FnMut(&zr_runtime::RunBook) -> zr_runtime::RunEntry,
+    ) -> Result<Option<zr_runtime::RunBook>, StoreError> {
+        Ok(None)
+    }
 }
 
 /// A check that takes the credential for the tenant.

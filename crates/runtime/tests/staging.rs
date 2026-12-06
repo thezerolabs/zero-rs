@@ -70,6 +70,13 @@ impl Storage for Kept {
     fn lock(&mut self) -> Result<Option<zero_rs_runtime::DirLock>, RuntimeError> {
         Ok(None)
     }
+
+    fn runs(
+        &mut self,
+        _build: &mut dyn FnMut(&zero_rs_runtime::RunBook) -> zero_rs_runtime::RunEntry,
+    ) -> Result<Option<zero_rs_runtime::RunBook>, StoreError> {
+        Ok(None)
+    }
 }
 
 /// Keeps the position and the time of every record it is given.

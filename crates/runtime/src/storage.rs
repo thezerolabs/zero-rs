@@ -5,12 +5,48 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use zr_core::{Log, PartitionId, RoutingSeed, SnapshotStore, StoreError};
+use zr_core::{Log, Lsn, PartitionId, RoutingSeed, SnapshotStore, StoreError};
 use zr_io::{Dir, DirLock, Faults, SimClock, SimDisk, StdDir, StdOptions};
 use zr_store::FileSnapshotStore;
 use zr_wal::{LogSecret, Wal, WalConfig};
 
 use crate::error::RuntimeError;
+
+/// Maximum number of runs kept in a single-node run book.
+pub const MAX_RUN_BOOK: usize = 256;
+
+/// Where one partition's log stood when a single-node run opened, and which
+/// earlier booked run it continues.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunAt {
+    /// Durable position where the run began.
+    pub floor: Lsn,
+    /// Chain hash of the batch ending at `floor`, or 0 when empty / unchained.
+    pub hash: u64,
+    /// Relative distance back in the book to the newest earlier run whose
+    /// floor still held at this run's open, or 0 for none.
+    pub back: u8,
+}
+
+/// One single-node run recorded in a [`RunBook`]: one shared nonce and one
+/// [`RunAt`] per partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunEntry {
+    /// Non-zero random nonce shared by all partitions in this run.
+    pub nonce: u64,
+    /// One entry per partition, ordered `0..partitions`.
+    pub at: Vec<RunAt>,
+}
+
+/// Earlier single-node runs read from storage at open, oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunBook {
+    /// Booked runs read from storage, oldest first (at most [`MAX_RUN_BOOK`]).
+    pub runs: Vec<RunEntry>,
+    /// What was wrong if the book was missing, unreadable, or corrupt on an
+    /// existing storage directory. Reported in [`Health::run_book`](crate::Health::run_book).
+    pub lost: Option<String>,
+}
 
 /// Gives each partition its log and its snapshot store.
 ///
@@ -121,6 +157,30 @@ pub trait Storage: Send + 'static {
         ))))
     }
 
+    /// Records this run, with the runs recorded before it, and returns those
+    /// earlier runs. It returns `Ok(None)` if this storage keeps no record of
+    /// runs, and then does not call `build`.
+    ///
+    /// - It reads the record, calls `build` with it to make this run's entry,
+    ///   and saves the record with that entry as the newest, all in this one
+    ///   call.
+    /// - It is called once per single-node open, after every partition's log
+    ///   is open and before any partition serves.
+    /// - **A record that is damaged or missing** is read as a record with no
+    ///   earlier runs, with what was wrong in [`RunBook::lost`]. The runtime
+    ///   reports it in [`Health::run_book`](crate::Health::run_book). A resume
+    ///   from an earlier run past where that run began is then answered
+    ///   `Lagged` once; one at or before it is checked against the log.
+    /// - **An error saving the new record** fails the open: no run may hand
+    ///   out a position before it is recorded.
+    /// - **A storage that wraps another must forward this method.** A run that
+    ///   keeps no record between runs that do leaves a resume under relaxed
+    ///   durability unchecked.
+    fn runs(
+        &mut self,
+        build: &mut dyn FnMut(&RunBook) -> RunEntry,
+    ) -> Result<Option<RunBook>, StoreError>;
+
     /// Has the logs opened from now on write past the page cache, each
     /// write its own sync, where this storage can; otherwise says why not.
     /// The runtime asks it as it starts, before any log is opened, where
@@ -190,6 +250,11 @@ pub struct DirStorage {
     /// The routing seed of a directory this storage makes, when no group
     /// gives one.
     new_seed: NewSeed,
+    /// True when `check_routing` created the `partitions` file on this open,
+    /// so an absent `runs` file is expected rather than lost.
+    fresh: bool,
+    /// Partition count verified by `check_routing`, if called.
+    partitions: Option<u32>,
 }
 
 /// The routing seed a storage gives a directory it makes.
@@ -218,6 +283,16 @@ const ROUTING_SCHEME: &str = "siphash-1-3";
 const PARTITIONS_MAX: usize = 128;
 /// The file whose lock a runtime holds while its threads run.
 const LOCK: &str = "lock";
+/// The file recording the last [`MAX_RUN_BOOK`] single-node runs.
+const RUNS_FILE: &str = "runs";
+const RUNS_TMP: &str = "runs.tmp";
+const RUNS_MAGIC: [u8; 4] = *b"ZRUN";
+const RUNS_VERSION: u8 = 1;
+const RUNS_HEADER_LEN: usize = 16;
+const RUNS_TRAILER_LEN: usize = 4;
+const RUN_AT_LEN: usize = 17;
+/// Safety ceiling on reading a damaged `runs` file (supports >4000 partitions).
+const RUNS_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// A secret for a log this storage creates: 64 bits that no client can
 /// learn or guess. They come from the operating system's source of
@@ -246,6 +321,8 @@ impl DirStorage {
             allow_not_local: false,
             not_local: None,
             new_seed: NewSeed::Fixed(RoutingSeed::NONE),
+            fresh: false,
+            partitions: None,
         }
     }
 
@@ -343,6 +420,174 @@ impl DirStorage {
     pub fn partition_dir(&self, partition: PartitionId) -> std::io::Result<Arc<dyn Dir>> {
         made_in(&*self.root, &format!("p{partition:04}"))
     }
+
+    fn read_run_book(&self) -> RunBook {
+        let lost = |why: String| RunBook {
+            runs: Vec::new(),
+            lost: Some(why),
+        };
+        let exists = match self.root.exists(RUNS_FILE) {
+            Ok(yes) => yes,
+            Err(e) => return lost(format!("could not check runs file: {e}")),
+        };
+        if !exists {
+            return if self.fresh {
+                RunBook::default()
+            } else {
+                lost("the record of runs is missing".to_string())
+            };
+        }
+        let file = match self.root.open(RUNS_FILE) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return if self.fresh {
+                    RunBook::default()
+                } else {
+                    lost("the record of runs is missing".to_string())
+                };
+            }
+            Err(e) => return lost(format!("could not open runs file: {e}")),
+        };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let off = buf.len() as u64;
+            match file.read_at(off, &mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() + n > RUNS_MAX_BYTES {
+                        return lost("runs file exceeds maximum size".to_string());
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => return lost(format!("could not read runs file: {e}")),
+            }
+        }
+        decode_run_book(&buf, self.partitions)
+    }
+
+    fn write_run_book(&self, partitions: u32, runs: &[RunEntry]) -> Result<(), StoreError> {
+        let bytes = encode_run_book(partitions, runs);
+        if self.root.exists(RUNS_TMP)? {
+            self.root.remove(RUNS_TMP)?;
+        }
+        let mut file = self.root.create(RUNS_TMP)?;
+        file.write_at(0, &bytes)?;
+        file.sync()?;
+        drop(file);
+        self.root.rename(RUNS_TMP, RUNS_FILE)?;
+        self.root.sync()?;
+        Ok(())
+    }
+}
+
+fn encode_run_book(partitions: u32, runs: &[RunEntry]) -> Vec<u8> {
+    let entry_len = 8 + (partitions as usize) * RUN_AT_LEN;
+    let mut out = Vec::with_capacity(RUNS_HEADER_LEN + runs.len() * entry_len + RUNS_TRAILER_LEN);
+    out.extend_from_slice(&RUNS_MAGIC);
+    out.push(RUNS_VERSION);
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&partitions.to_le_bytes());
+    out.extend_from_slice(&(runs.len() as u32).to_le_bytes());
+    for entry in runs {
+        out.extend_from_slice(&entry.nonce.to_le_bytes());
+        debug_assert_eq!(entry.at.len(), partitions as usize);
+        for at in &entry.at {
+            out.extend_from_slice(&at.floor.0.to_le_bytes());
+            out.extend_from_slice(&at.hash.to_le_bytes());
+            out.push(at.back);
+        }
+    }
+    let crc = zr_base::crc::crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+fn decode_run_book(buf: &[u8], expected_partitions: Option<u32>) -> RunBook {
+    let lost = |why: &str| RunBook {
+        runs: Vec::new(),
+        lost: Some(why.to_string()),
+    };
+    if buf.len() < RUNS_HEADER_LEN + RUNS_TRAILER_LEN {
+        return lost("runs file is truncated");
+    }
+    let body = &buf[..buf.len() - RUNS_TRAILER_LEN];
+    let stored_crc = u32::from_le_bytes(
+        buf[buf.len() - RUNS_TRAILER_LEN..]
+            .try_into()
+            .expect("4 bytes"),
+    );
+    if zr_base::crc::crc32c(body) != stored_crc {
+        return lost("runs file failed its checksum");
+    }
+    if body[0..4] != RUNS_MAGIC {
+        return lost("runs file has an invalid header");
+    }
+    if body[4] != RUNS_VERSION || body[5..8] != [0, 0, 0] {
+        return lost("runs file has an unsupported version");
+    }
+    let partitions = u32::from_le_bytes(body[8..12].try_into().expect("4 bytes"));
+    let count = u32::from_le_bytes(body[12..16].try_into().expect("4 bytes")) as usize;
+    if count > MAX_RUN_BOOK {
+        return lost("runs file holds too many entries");
+    }
+    let Some(entry_len) = (partitions as usize)
+        .checked_mul(RUN_AT_LEN)
+        .and_then(|n| n.checked_add(8))
+    else {
+        return lost("runs file partition count overflows");
+    };
+    let Some(want_len) = count
+        .checked_mul(entry_len)
+        .and_then(|n| n.checked_add(RUNS_HEADER_LEN))
+    else {
+        return lost("runs file length overflows");
+    };
+    if body.len() != want_len {
+        return lost("runs file length does not match its header");
+    }
+    // A different partition count starts a fresh book cleanly.
+    if expected_partitions.is_some_and(|want| want != partitions) {
+        return RunBook::default();
+    }
+    let mut runs = Vec::with_capacity(count);
+    let mut off = RUNS_HEADER_LEN;
+    for _ in 0..count {
+        let nonce = u64::from_le_bytes(body[off..off + 8].try_into().expect("8 bytes"));
+        off += 8;
+        let mut at = Vec::with_capacity(partitions as usize);
+        for _ in 0..partitions {
+            let floor = Lsn(u64::from_le_bytes(
+                body[off..off + 8].try_into().expect("8 bytes"),
+            ));
+            let hash = u64::from_le_bytes(body[off + 8..off + 16].try_into().expect("8 bytes"));
+            let back = body[off + 16];
+            off += RUN_AT_LEN;
+            at.push(RunAt { floor, hash, back });
+        }
+        runs.push(RunEntry { nonce, at });
+    }
+    RunBook { runs, lost: None }
+}
+
+/// Draws one non-zero 64-bit run nonce from `fill`.
+pub fn draw_run_nonce_from(
+    fill: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    loop {
+        fill(&mut bytes)?;
+        let n = u64::from_le_bytes(bytes);
+        if n != 0 {
+            return Ok(n);
+        }
+    }
+}
+
+/// Draws one non-zero 64-bit run nonce from the operating system's source of
+/// randomness. Fails if the operating system gives none.
+pub fn draw_run_nonce() -> std::io::Result<u64> {
+    draw_run_nonce_from(&mut |buf| getrandom::fill(buf).map_err(std::io::Error::other))
 }
 
 /// Reads the `partitions` file in `root` strictly read-only, returning
@@ -507,6 +752,7 @@ impl Storage for DirStorage {
         partitions: u32,
         given: Option<RoutingSeed>,
     ) -> Result<RoutingSeed, StoreError> {
+        self.partitions = Some(partitions);
         let Some((found, seed)) = self.read_partitions()? else {
             // A new directory: a group's seed, or else this storage's.
             let seed = match (given, self.new_seed) {
@@ -514,8 +760,10 @@ impl Storage for DirStorage {
                 (None, NewSeed::Drawn) => draw_routing_seed()?,
             };
             self.record_partitions(partitions, seed)?;
+            self.fresh = true;
             return Ok(seed);
         };
+        self.fresh = false;
         if found != partitions {
             return Err(StoreError::Invalid(format!(
                 "this storage was made for {found} partitions and cannot be opened with {partitions}"
@@ -552,6 +800,32 @@ impl Storage for DirStorage {
             error: e,
         })?;
         Ok(Box::new(wal))
+    }
+
+    fn runs(
+        &mut self,
+        build: &mut dyn FnMut(&RunBook) -> RunEntry,
+    ) -> Result<Option<RunBook>, StoreError> {
+        let read = self.read_run_book();
+        let entry = build(&read);
+        let partitions = entry.at.len() as u32;
+        let mut next = if read
+            .runs
+            .first()
+            .is_some_and(|first| first.at.len() != entry.at.len())
+        {
+            Vec::with_capacity(1)
+        } else {
+            let mut v = read.runs.clone();
+            v.reserve(1);
+            v
+        };
+        next.push(entry);
+        if next.len() > MAX_RUN_BOOK {
+            next.drain(..next.len() - MAX_RUN_BOOK);
+        }
+        self.write_run_book(partitions, &next)?;
+        Ok(Some(read))
     }
 
     /// Tries a direct write in the storage's directory ([`Dir::direct`]);

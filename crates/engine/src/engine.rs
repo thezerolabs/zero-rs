@@ -7,7 +7,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use zr_base::CachePadded;
@@ -17,10 +17,10 @@ use zr_core::record::{
 use zr_core::{
     App, DecideCtx, Fact, Follow, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Mark, Next,
     PartitionId, Place, Position, Promise, QueryCtx, ReadSet, Records, Refusal, RefusalCode,
-    Release, StateVersion, TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
+    Release, Run, RunKind, StateVersion, TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
 };
 
-use crate::catchup::{CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
+use crate::catchup::{CHECK_BIT, CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
 use crate::error::EngineError;
 use crate::gather::Gather;
 use crate::idem::Place as IdemPlace;
@@ -610,7 +610,8 @@ pub struct EngineStats {
     pub timer_refusals: u64,
     /// Requests set aside, now.
     pub parked: usize,
-    /// Outcomes of requests waiting for the disk, now.
+    /// Answers to requests not yet out, now: those waiting for the disk, and
+    /// resumes waiting for a check of the log.
     pub waiting: usize,
     /// Subscriptions held, now, those catching up from the log included.
     pub subscriptions: usize,
@@ -879,6 +880,181 @@ impl BufferTrim {
 /// One partition: its state, its log, and everything decided but not yet
 /// released.
 ///
+/// Maximum settled floor chain-hash results remembered per engine run.
+/// Checks currently in flight live outside this cap and are never evicted.
+pub const MAX_FLOOR_MEMO: usize = 256;
+
+/// One earlier single-node run on the partition's continuing history line.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LineRun {
+    /// The run's random nonce.
+    pub nonce: u64,
+    /// Durable position where that run began.
+    pub floor: Lsn,
+    /// Chain hash of the batch ending at `floor`, or 0 if empty / unchained.
+    pub hash: u64,
+    /// Durable floor of the run on the line that links back to this one (the
+    /// current run's floor if this run is directly linked by the current run).
+    pub next_floor: Lsn,
+}
+
+/// What a single-node engine remembers in memory of earlier runs from the
+/// storage's run book so every resume is judged without reading the log on the
+/// engine thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunHistory {
+    /// Earlier runs reached from the current run by back links (sorted by
+    /// `nonce` once installed on the engine).
+    pub line: Vec<LineRun>,
+    /// Booked run nonces not on the current line (sorted once installed).
+    pub off_line: Vec<u64>,
+    /// Whether the storage keeps a run book at all.
+    pub has_book: bool,
+    /// Whether the book read at open was at its full 256-entry capacity.
+    pub book_full: bool,
+    /// Floor of the oldest entry in the book for this partition.
+    pub oldest_floor: Lsn,
+    /// Whether the oldest booked run is on the line and has a non-zero back link.
+    pub no_break: bool,
+}
+
+impl RunHistory {
+    fn sort(&mut self) {
+        self.line.sort_unstable_by_key(|r| r.nonce);
+        self.off_line.sort_unstable();
+        self.off_line.dedup();
+    }
+
+    fn find_line(&self, nonce: u64) -> Option<&LineRun> {
+        self.line
+            .binary_search_by_key(&nonce, |r| r.nonce)
+            .ok()
+            .map(|i| &self.line[i])
+    }
+
+    fn is_booked_off_line(&self, nonce: u64) -> bool {
+        self.off_line.binary_search(&nonce).is_ok()
+    }
+}
+
+/// Outcome of judging a resume mark's [`Run`] token.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Judgement {
+    /// The history holds for this mark; continue with normal resume checks.
+    Exact,
+    /// A gap at `lsn`: give back the asked mark and run, then `Lagged(lsn)`.
+    Gap(Lsn),
+    /// History changed: give back the asked mark and run, then `Lagged(floor)`.
+    Changed,
+    /// Single-node rows 3 and 4: verify `(floor, hash)` on the catch-up follower.
+    Check { floor: Lsn, hash: u64 },
+}
+
+/// A floor chain-hash check currently executing on the catch-up follower.
+struct Checking {
+    key: (Lsn, u64),
+    waiters: Vec<u64>,
+}
+
+/// A newly created floor check waiting to be handed out by `take_catch_up`.
+struct PendingCheck<T> {
+    id: u64,
+    floor: Lsn,
+    hash: u64,
+    token: T,
+    key: Bytes,
+}
+
+/// Per-run memo of floor chain-hash checks: up to [`MAX_FLOOR_MEMO`] settled
+/// results (FIFO eviction) plus all checks currently in flight (never evicted).
+#[derive(Default)]
+struct FloorMemo {
+    settled: HashMap<(Lsn, u64), bool>,
+    order: VecDeque<(Lsn, u64)>,
+    checking_by_key: HashMap<(Lsn, u64), u64>,
+    checking_by_id: HashMap<u64, Checking>,
+    /// Number of in-flight checks whose `waiters` list is empty.
+    orphans: usize,
+    next_id: u64,
+}
+
+impl FloorMemo {
+    fn settled(&self, key: (Lsn, u64)) -> Option<bool> {
+        self.settled.get(&key).copied()
+    }
+
+    fn record_settled(&mut self, key: (Lsn, u64), holds: bool) {
+        if self.settled.insert(key, holds).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > MAX_FLOOR_MEMO {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.settled.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// Joins an existing in-flight check for `key`, or allocates a new check id
+    /// with [`CHECK_BIT`] set and returns `Some(check_id)` when a new check
+    /// part must be queued for the follower.
+    fn join_or_start(&mut self, key: (Lsn, u64), job_id: u64) -> Option<u64> {
+        if let Some(&check_id) = self.checking_by_key.get(&key) {
+            if let Some(entry) = self.checking_by_id.get_mut(&check_id) {
+                if entry.waiters.is_empty() {
+                    self.orphans -= 1;
+                }
+                entry.waiters.push(job_id);
+                return None;
+            }
+        }
+        self.next_id = self.next_id.wrapping_add(1) & !CHECK_BIT;
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        let check_id = self.next_id | CHECK_BIT;
+        self.checking_by_key.insert(key, check_id);
+        self.checking_by_id.insert(
+            check_id,
+            Checking {
+                key,
+                waiters: vec![job_id],
+            },
+        );
+        Some(check_id)
+    }
+
+    fn leave_waiter(&mut self, key: (Lsn, u64), job_id: u64) {
+        let Some(&check_id) = self.checking_by_key.get(&key) else {
+            return;
+        };
+        let Some(entry) = self.checking_by_id.get_mut(&check_id) else {
+            return;
+        };
+        let was_non_empty = !entry.waiters.is_empty();
+        entry.waiters.retain(|&w| w != job_id);
+        if was_non_empty && entry.waiters.is_empty() {
+            self.orphans += 1;
+        }
+    }
+
+    fn finish(&mut self, check_id: u64) -> Option<Checking> {
+        let entry = self.checking_by_id.remove(&check_id)?;
+        self.checking_by_key.remove(&entry.key);
+        if entry.waiters.is_empty() {
+            self.orphans -= 1;
+        }
+        Some(entry)
+    }
+
+    fn clear(&mut self) {
+        self.settled.clear();
+        self.order.clear();
+        self.checking_by_key.clear();
+        self.checking_by_id.clear();
+        self.orphans = 0;
+    }
+}
+
 /// `T` is the token that says where an outcome goes. The engine hands it
 /// back with the outcome and otherwise only hashes and compares it, to tell
 /// one subscriber from another in constant time.
@@ -944,8 +1120,22 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     mem_jobs: Vec<u64>,
     /// Catch-ups with a part to hand out, in the order they got it.
     starting: VecDeque<u64>,
+    /// Floor chain-hash checks waiting to be handed out ahead of catch-ups.
+    pending_checks: VecDeque<PendingCheck<T>>,
     /// Catch-ups that could not park an item, while one is being parked.
     over: Vec<u64>,
+    /// Durable position recorded when the engine opened, before any append.
+    open_floor: Lsn,
+    /// Chain hash recorded when the engine opened (0 if empty or unchained).
+    open_hash: u64,
+    /// Whether the underlying log keeps a hash chain.
+    has_chain: bool,
+    /// Run token assigned to this engine (`None` if not installed).
+    run: Option<Run>,
+    /// In-memory line and booked nonces for single-node resume judgement.
+    history: RunHistory,
+    /// Settled and in-flight floor chain-hash checks for this run.
+    memo: FloorMemo,
     /// What every message is refused with once the engine has stopped: a
     /// `Stopped` that gives the reason, or, after a step-down, a
     /// `NotLeader` that names the primary.
@@ -1106,6 +1296,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         }
 
         let durable = log.durable().min(last);
+        let open_chain = log.last_chain_hash();
+        let has_chain = open_chain.is_some();
+        let open_hash = if durable == Lsn::ZERO {
+            0
+        } else {
+            open_chain.unwrap_or(0)
+        };
         let soft = cfg.max_batch_bytes.min(hard / 2).max(1);
         let gather = Gather::new(log.shares_full_flushes());
         let now = core.at;
@@ -1151,7 +1348,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             jobs: Jobs::new(),
             mem_jobs: Vec::new(),
             starting: VecDeque::new(),
+            pending_checks: VecDeque::new(),
             over: Vec::new(),
+            open_floor: durable,
+            open_hash,
+            has_chain,
+            run: None,
+            history: RunHistory::default(),
+            memo: FloorMemo::default(),
             stopped: None,
             inside: false,
             facts: Vec::new(),
@@ -1186,6 +1390,45 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// The hooks.
     pub fn hooks(&mut self) -> &mut H {
         &mut self.hooks
+    }
+
+    /// The `(floor, chain_hash, has_chain)` recorded when this engine opened,
+    /// before anything was appended.
+    pub fn open_floor(&self) -> (Lsn, u64, bool) {
+        (self.open_floor, self.open_hash, self.has_chain)
+    }
+
+    /// The first position the engine's log still holds.
+    pub fn first_lsn(&self) -> Lsn {
+        self.log.first()
+    }
+
+    /// The run token installed on this engine, if any.
+    pub fn current_run(&self) -> Option<Run> {
+        self.run
+    }
+
+    /// Installs this engine's [`Run`] token and earlier-run [`RunHistory`]
+    /// before the partition begins serving.
+    pub fn set_run(&mut self, run: Run, mut history: RunHistory) {
+        if self.stopped.is_some() {
+            return;
+        }
+        history.sort();
+        self.run = Some(run);
+        self.history = history;
+    }
+
+    /// Number of floor chain-hash checks currently in flight (waiting for a
+    /// report from [`CatchUpFollower`](crate::CatchUpFollower)).
+    pub fn checks_in_flight(&self) -> usize {
+        self.memo.checking_by_id.len()
+    }
+
+    /// Number of catch-up jobs currently held by the engine, including resumes
+    /// waiting on a floor check.
+    pub fn catching_up(&self) -> usize {
+        self.jobs.len()
     }
 
     /// The partition this engine is.
@@ -1936,7 +2179,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             }
         };
         let position = self.position();
-        let mark = Mark::whole(position);
+        let mark = Mark::new(Place::whole(position), self.run);
         self.hold_at(at, token, Outcome::Subscribed { mark });
     }
 
@@ -1959,8 +2202,24 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// holds. A mark naming another partition or a position the partition has
     /// not reached is refused, once every record decided before it is durable,
     /// and so is (at once) a token already subscribed to the key, or a mark
-    /// with a fact at position zero. Over `max_catching_up` catch-ups at once,
-    /// the subscribe is refused as overloaded.
+    /// with a fact at position zero. Over `max_catching_up` catch-ups (plus
+    /// checks in flight with no waiting resume) at once, the subscribe is
+    /// refused as overloaded.
+    ///
+    /// Every subscribe gets exactly one answer, `Subscribed` or a refusal,
+    /// whatever happens to the subscription after it. Until the answer comes
+    /// out, the subscribe counts once against `max_waiting`.
+    ///
+    /// A resume whose answer rests on the log where the mark's run began waits
+    /// for a [`CatchUpFollower`](crate::CatchUpFollower) to check the log
+    /// there, and is answered once the check is reported. Its `Subscribed`
+    /// comes out after the check, so the replies to requests made after the
+    /// resume can come out before it. If the subscription ends first, its
+    /// `Subscribed` still comes first, giving back the asked mark and run, and
+    /// then what ends it. A subscription ends this way when it is unsubscribed,
+    /// when its subscriber goes away, when more is published for its key than
+    /// can be parked, or when the engine stops or ends its subscriptions. The
+    /// check goes on, and later resumes use its result.
     ///
     /// A record that publishes several items gives each its fact's index, so a
     /// subscriber that resumes after a whole-record mark gets none of that
@@ -1980,11 +2239,93 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         after: impl Into<Mark>,
         promise: Promise,
     ) {
+        self.subscribe_after_judged(token, key, after.into(), promise, None);
+    }
+
+    /// Judges `mark` on a single node using only in-memory run history and the
+    /// floor memo; never reads the log.
+    fn judge_single_node(&self, mark: Mark) -> Judgement {
+        let (Some(cur), Some(tok)) = (self.run, mark.run) else {
+            return Judgement::Exact;
+        };
+        let p = mark.lsn();
+        let check_floor = |floor: Lsn, hash: u64| -> Judgement {
+            if floor > self.assigned {
+                return Judgement::Changed;
+            }
+            if floor == Lsn::ZERO || hash == 0 || !self.has_chain || floor < self.log.first() {
+                return Judgement::Exact;
+            }
+            if let Some(holds) = self.memo.settled((floor, hash)) {
+                return if holds {
+                    Judgement::Exact
+                } else {
+                    Judgement::Changed
+                };
+            }
+            Judgement::Check { floor, hash }
+        };
+        // A group token presented at a single node is judged by rows 3 and 5 alone.
+        if tok.kind.is_group() {
+            return if p <= tok.floor {
+                check_floor(tok.floor, tok.hash)
+            } else {
+                Judgement::Changed
+            };
+        }
+        // Row 1: same nonce as this run.
+        if tok.id == cur.id {
+            return if (tok.kind, tok.floor, tok.hash) == (cur.kind, cur.floor, cur.hash) {
+                Judgement::Exact
+            } else {
+                Judgement::Changed
+            };
+        }
+        // Row 2: nonce names a run on the continuing line.
+        if let Some(entry) = self.history.find_line(tok.id) {
+            if (tok.floor, tok.hash) != (entry.floor, entry.hash) {
+                return Judgement::Changed;
+            }
+            return if p <= entry.next_floor {
+                Judgement::Exact
+            } else {
+                Judgement::Gap(entry.next_floor)
+            };
+        }
+        // Row 3: not on the line, and P <= F.
+        if p <= tok.floor {
+            return check_floor(tok.floor, tok.hash);
+        }
+        // Row 4: unbooked Strict run with no book, or older than a full break-free book.
+        if !self.history.is_booked_off_line(tok.id)
+            && tok.kind == RunKind::Strict
+            && (!self.history.has_book
+                || (self.history.book_full
+                    && self.history.no_break
+                    && tok.floor <= self.history.oldest_floor))
+        {
+            return check_floor(tok.floor, tok.hash);
+        }
+        // Row 5: history changed.
+        Judgement::Changed
+    }
+
+    fn run_floor(&self) -> Lsn {
+        self.run.map_or(self.open_floor, |r| r.floor)
+    }
+
+    pub(crate) fn subscribe_after_judged(
+        &mut self,
+        token: T,
+        key: &[u8],
+        mark: Mark,
+        promise: Promise,
+        override_judgement: Option<Judgement>,
+    ) {
         self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
-        let mark = after.into();
         if mark.fact().is_untold() {
             return self.refuse(
                 token,
@@ -2004,7 +2345,102 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             );
         }
         let partition = self.cfg.partition;
-        if mark.partition() != partition || mark.lsn() > self.assigned {
+        if mark.partition() != partition {
+            return self.refuse_held(token, Refusal::no_such_position());
+        }
+        let at = Point::of(promise);
+        let gate = self.gate();
+        let judgement = override_judgement.unwrap_or_else(|| self.judge_single_node(mark));
+        match judgement {
+            Judgement::Exact => {}
+            Judgement::Gap(lsn) => {
+                if self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some() {
+                    return self.refuse(
+                        token,
+                        Refusal::new(RefusalCode::BadMessage, "already subscribed to the key"),
+                    );
+                }
+                self.hold_at(at, token.clone(), Outcome::Subscribed { mark });
+                self.stats.lagged += 1;
+                self.push_held(
+                    at,
+                    gate,
+                    Class::Notice,
+                    token,
+                    Outcome::Lagged {
+                        key: Bytes::copy_from_slice(key),
+                        position: Position { partition, lsn },
+                    },
+                );
+                return;
+            }
+            Judgement::Changed => {
+                if self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some() {
+                    return self.refuse(
+                        token,
+                        Refusal::new(RefusalCode::BadMessage, "already subscribed to the key"),
+                    );
+                }
+                let floor = self.run_floor();
+                self.hold_at(at, token.clone(), Outcome::Subscribed { mark });
+                self.stats.lagged += 1;
+                self.push_held(
+                    at,
+                    gate,
+                    Class::Notice,
+                    token,
+                    Outcome::Lagged {
+                        key: Bytes::copy_from_slice(key),
+                        position: Position {
+                            partition,
+                            lsn: floor,
+                        },
+                    },
+                );
+                return;
+            }
+            Judgement::Check { floor, hash } => {
+                if self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some() {
+                    return self.refuse(
+                        token,
+                        Refusal::new(RefusalCode::BadMessage, "already subscribed to the key"),
+                    );
+                }
+                if self.subscriptions() >= self.cfg.max_subscriptions
+                    || self.jobs.len() + self.memo.orphans >= self.cfg.max_catching_up
+                {
+                    return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
+                }
+                let skip = (!mark.fact().is_whole()).then_some(mark.fact());
+                let key_bytes = Bytes::copy_from_slice(key);
+                let mut job = Job::new(
+                    token.clone(),
+                    key_bytes.clone(),
+                    mark.lsn(),
+                    skip,
+                    self.assigned,
+                    gate,
+                );
+                job.check = Some(Box::new(mark));
+                let job_id = self.jobs.add(job);
+                if at == Point::Settled {
+                    self.mem_jobs.push(job_id);
+                }
+                self.waiting += 1;
+                self.taken += 1;
+                if let Some(check_id) = self.memo.join_or_start((floor, hash), job_id) {
+                    self.pending_checks.push_back(PendingCheck {
+                        id: check_id,
+                        floor,
+                        hash,
+                        token,
+                        key: key_bytes,
+                    });
+                }
+                return;
+            }
+        }
+        if mark.lsn() > self.assigned {
             // As the gateway refuses a position of another partition, and
             // held as the query's refusal is.
             return self.refuse_held(token, Refusal::no_such_position());
@@ -2025,8 +2461,6 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         } else {
             mark.lsn().next()
         };
-        let at = Point::of(promise);
-        let gate = self.gate();
         let first = self.log.first();
         if first_needed < first {
             // The records after it are gone (D48).
@@ -2055,7 +2489,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             if self.subscriptions() >= self.cfg.max_subscriptions {
                 return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
             }
-            let reply_mark = Mark::new(mark.place, None);
+            let reply_mark = Mark::new(mark.place, self.run);
             self.hold_at(at, token.clone(), Outcome::Subscribed { mark: reply_mark });
             let remaining = self
                 .last_items
@@ -2100,7 +2534,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             return;
         }
         if self.subscriptions() >= self.cfg.max_subscriptions
-            || self.jobs.len() >= self.cfg.max_catching_up
+            || self.jobs.len() + self.memo.orphans >= self.cfg.max_catching_up
         {
             return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
         }
@@ -2122,7 +2556,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         }
         self.waiting += 1;
         self.taken += 1;
-        let reply_mark = Mark::new(mark.place, None);
+        let reply_mark = Mark::new(mark.place, self.run);
         self.push_held(
             at,
             gate,
@@ -2137,7 +2571,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// such a subscription.
     ///
     /// A subscription catching up is answered once its follower has
-    /// stopped, so that nothing comes for it after the answer.
+    /// stopped, so that nothing comes for it after the answer. A resume still
+    /// waiting for a check of the log is answered `Subscribed` first, giving
+    /// back the asked mark and run, then `Unsubscribed`, at once.
     pub fn unsubscribe(&mut self, token: T, key: &[u8]) {
         self.check();
         if let Some(refusal) = &self.stopped {
@@ -2173,7 +2609,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// already told that it lagged. Returns whether there was one.
     ///
     /// A subscription catching up is told to stop, and is gone once its
-    /// follower has reported.
+    /// follower has reported. A resume still waiting for a check of the log is
+    /// gone at once. Its `Subscribed` still comes out, so that every subscribe
+    /// has its one answer, and the driver drops it as it drops anything for a
+    /// subscriber that has gone.
     pub fn drop_subscription(&mut self, token: &T, key: &[u8]) -> bool {
         self.check();
         if let Some(id) = self.jobs.find(token, key) {
@@ -2196,8 +2635,27 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// over only after everything that came out before it has been
     /// delivered: the `Subscribed` of a catch-up comes out before its first
     /// part, and the subscriber must get it first.
+    ///
+    /// A part may also be a check of the log that resumes wait on. It hands
+    /// nothing to a subscriber, so it may be handed over at once, and checks
+    /// come out first. Its token and key are those of the resume that asked
+    /// first, and nothing is delivered to them. The follower runs it to its
+    /// end whatever becomes of the resumes.
     pub fn take_catch_up(&mut self) -> Option<CatchUp<T>> {
         self.check();
+        if let Some(check) = self.pending_checks.pop_front() {
+            return Some(CatchUp {
+                id: check.id,
+                token: check.token,
+                key: check.key,
+                partition: self.cfg.partition,
+                stop: Arc::new(AtomicBool::new(false)),
+                part: Part::Check {
+                    floor: check.floor,
+                    hash: check.hash,
+                },
+            });
+        }
         while let Some(id) = self.starting.pop_front() {
             let assigned = self.assigned;
             let Some(job) = self.jobs.get_mut(id) else {
@@ -2251,6 +2709,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// that has ended is ignored.
     pub fn caught_up(&mut self, id: u64, through: Lsn, how: CaughtUp) {
         self.check();
+        if id & CHECK_BIT != 0 {
+            return self.finish_check(id, how);
+        }
         let Some(job) = self.jobs.get_mut(id) else {
             return;
         };
@@ -2726,7 +3187,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// every record decided before it is durable, or, for an answer to a
     /// request made with [`Promise::Replicated`] and for every item of a
     /// subscription made so, where the log's appends complete
-    /// ([`Engine::settled`]). That includes a refusal
+    /// ([`Engine::settled`]). A resume that waits for a check of the log (see
+    /// [`Engine::subscribe_after`]) joins that order when the check is
+    /// reported, so replies to later requests can come out before its
+    /// `Subscribed`. That includes a refusal
     /// that rests on the state: of a command the application accepted whose
     /// record cannot be written, of a read after a position the partition
     /// has not reached, and of a query the application panicked while
@@ -2920,11 +3384,132 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         }
     }
 
+    /// The engine's only caller of [`Jobs::remove`]. If the job was still
+    /// waiting on a floor check, it leaves the check's waiting list and its
+    /// unqueued `Subscribed` (giving back the asked mark and run) enters its
+    /// held queue as `Class::Request`, reusing the `waiting` slot taken at
+    /// subscribe.
     fn remove_job(&mut self, id: u64) -> Option<Job<T>> {
-        if let Some(at) = self.mem_jobs.iter().position(|&j| j == id) {
-            self.mem_jobs.swap_remove(at);
+        let at = self.point_of_job(id);
+        if let Some(pos) = self.mem_jobs.iter().position(|&j| j == id) {
+            self.mem_jobs.swap_remove(pos);
         }
-        self.jobs.remove(id)
+        let mut job = self.jobs.remove(id)?;
+        if let Some(asked) = job.check.take() {
+            if let Some(tok) = asked.run {
+                self.memo.leave_waiter((tok.floor, tok.hash), id);
+            }
+            self.push_held(
+                at,
+                job.gate,
+                Class::Request,
+                job.token.clone(),
+                Outcome::Subscribed { mark: *asked },
+            );
+        }
+        Some(job)
+    }
+
+    /// Settles a follower floor-hash check report and answers every resume
+    /// still waiting on that floor. Reports for unknown check ids (e.g. after
+    /// `stop_as` cleared the memo) are silently dropped.
+    fn finish_check(&mut self, check_id: u64, how: CaughtUp) {
+        let Some(entry) = self.memo.finish(check_id) else {
+            return;
+        };
+        match how {
+            CaughtUp::Done => self.memo.record_settled(entry.key, true),
+            CaughtUp::Differs => self.memo.record_settled(entry.key, false),
+            // Could not read: leave out of the memo so a later resume may retry.
+            CaughtUp::Released | CaughtUp::Damaged(_) | CaughtUp::Stopped => {}
+        }
+        let holds = how == CaughtUp::Done;
+        let partition = self.cfg.partition;
+        let first = self.log.first();
+        let floor = self.run_floor();
+        for job_id in entry.waiters {
+            let at = self.point_of_job(job_id);
+            if !holds {
+                let Some(job) = self.remove_job(job_id) else {
+                    continue;
+                };
+                self.stats.lagged += 1;
+                self.push_held(
+                    at,
+                    job.gate,
+                    Class::Notice,
+                    job.token,
+                    Outcome::Lagged {
+                        key: job.key,
+                        position: Position {
+                            partition,
+                            lsn: floor,
+                        },
+                    },
+                );
+                continue;
+            }
+            let Some(job) = self.jobs.get_mut(job_id) else {
+                continue;
+            };
+            let Some(asked_ref) = job.check.as_deref() else {
+                continue;
+            };
+            let asked_lsn = asked_ref.lsn();
+            let first_needed = if job.skip.is_some() {
+                asked_lsn
+            } else {
+                asked_lsn.next()
+            };
+            let job_mark = job.mark;
+            let job_gate = job.gate;
+            if asked_lsn > job_mark {
+                // Exact row-4 answer for P > A: refuse no-such-position,
+                // taking `check` first so `remove_job` does not emit `Subscribed`.
+                let _ = job.check.take();
+                let Some(job) = self.remove_job(job_id) else {
+                    continue;
+                };
+                self.push_held(
+                    at,
+                    job_gate,
+                    Class::Request,
+                    job.token,
+                    Outcome::Refused(Refusal::no_such_position()),
+                );
+            } else if first_needed < first {
+                // Released while checking (or before): Subscribed with asked
+                // mark & run, then immediate Lagged at `first`.
+                let Some(job) = self.remove_job(job_id) else {
+                    continue;
+                };
+                self.stats.lagged += 1;
+                self.push_held(
+                    at,
+                    job_gate,
+                    Class::Notice,
+                    job.token,
+                    Outcome::Lagged {
+                        key: job.key,
+                        position: Position {
+                            partition,
+                            lsn: first,
+                        },
+                    },
+                );
+            } else {
+                let asked = job.check.take().expect("checked above");
+                let token = job.token.clone();
+                let reply_mark = Mark::new(asked.place, self.run);
+                self.push_held(
+                    at,
+                    job_gate,
+                    Class::CatchUp(job_id),
+                    token,
+                    Outcome::Subscribed { mark: reply_mark },
+                );
+            }
+        }
     }
 
     fn no_room(&self) -> Option<Refusal> {
@@ -3773,6 +4358,25 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.last_lsn = Lsn::ZERO;
         self.last_key.clear();
         self.last_items.clear();
+        // Queue every waiting checked resume's unqueued `Subscribed` into its
+        // held queue before taking and recounting the held queues below.
+        for id in self.jobs.ids() {
+            let at = self.point_of_job(id);
+            if let Some(job) = self.jobs.get_mut(id)
+                && let Some(asked) = job.check.take()
+            {
+                let (gate, token) = (job.gate, job.token.clone());
+                self.push_held(
+                    at,
+                    gate,
+                    Class::Request,
+                    token,
+                    Outcome::Subscribed { mark: *asked },
+                );
+            }
+        }
+        self.memo.clear();
+        self.pending_checks.clear();
         let stopped = || refusal.clone();
         // What is ready reveals nothing past the point it waits for, and
         // comes out as it is.
@@ -3806,7 +4410,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                         Outcome::Lagged { .. }
                             if before
                                 .as_ref()
-                                .is_some_and(|(token, g)| *token == h.token && *g == gate) =>
+                                .is_some_and(|(token, g)| *token == h.token && *g <= gate) =>
                         {
                             continue;
                         }

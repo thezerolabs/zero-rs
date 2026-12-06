@@ -2977,6 +2977,17 @@ impl ClusterWorld {
         self.served.as_mut()?.take_direct(token)
     }
 
+    /// Checks that no resumed subscription ever continued past a record the
+    /// subscriber did not have, against the settled log of this group. Returns
+    /// `(verified_resumes, read_state_lags)`.
+    pub fn check_relaxed_resumes(&mut self) -> Result<(u64, u64), String> {
+        let log = self.audit()?;
+        match self.served.as_ref() {
+            Some(s) => s.check_resumes(&log),
+            None => Ok((0, 0)),
+        }
+    }
+
     /// Runs the steps of `plan` on the group as it stands: its load and its
     /// faults. A partition the plan starts and that holds at the end is
     /// healed.

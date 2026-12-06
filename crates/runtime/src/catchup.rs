@@ -27,8 +27,8 @@ use crate::shared::Shared;
 pub(crate) type Report = (u64, Lsn, CaughtUp);
 
 /// What one partition and the follower thread that serves it hand each
-/// other. Both lists hold at most one entry for each catch-up, so they are
-/// bounded by `max_catching_up`.
+/// other. Both lists hold at most one entry for each catch-up or check of the
+/// log in flight, so they are bounded by `max_catching_up`.
 pub(crate) struct CatchUpLink<A: App> {
     parts: Mutex<Vec<CatchUp<Stamped<A>>>>,
     reports: Mutex<Vec<Report>>,

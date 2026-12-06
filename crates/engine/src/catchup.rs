@@ -23,7 +23,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use zr_core::record::RecordView;
-use zr_core::{App, CodecError, Fact, LogError, LogReader, Lsn, PartitionId, Place, Position};
+use zr_core::{
+    App, CodecError, Fact, LogError, LogReader, Lsn, Mark, PartitionId, Place, Position,
+};
+
+/// High bit set on [`CatchUp::id`] for floor-hash check parts so
+/// [`Engine::caught_up`](crate::Engine::caught_up) tells them apart from
+/// catch-up parts with one bit test.
+pub(crate) const CHECK_BIT: u64 = 1 << 63;
 
 use crate::error::EngineError;
 use crate::follow::read_records;
@@ -60,13 +67,25 @@ impl<T> CatchUp<T> {
     }
 
     /// The subscriber.
+    ///
+    /// For a check of the log, that of the resume that asked first. Nothing is
+    /// delivered to it.
     pub fn token(&self) -> &T {
         &self.token
     }
 
     /// The key subscribed to.
+    ///
+    /// For a check of the log, that of the resume that asked first. Nothing is
+    /// delivered to it.
     pub fn key(&self) -> &[u8] {
         &self.key
+    }
+
+    /// Whether this part is a floor chain-hash check rather than a catch-up
+    /// read or parked-item delivery.
+    pub fn is_check(&self) -> bool {
+        self.id & CHECK_BIT != 0
     }
 }
 
@@ -83,17 +102,24 @@ pub(crate) enum Part {
     /// Items published for the key, everything up to `mark` that came
     /// after the parts before.
     Items { mark: Lsn, items: Vec<Parked> },
+    /// Checks that the batch holding `floor` carries chain hash `hash`.
+    /// Runs to its result without reading any stop flag.
+    Check { floor: Lsn, hash: u64 },
 }
 
 /// How a part of a catch-up ended on the follower's side.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CaughtUp {
-    /// Every item of the part was handed to the subscriber.
+    /// Every item of the part was handed to the subscriber, or a check of the
+    /// log matched (or held unchecked because the floor was released or had no
+    /// chain).
     Done,
     /// The log no longer holds a record the part needed (D48), or could not
-    /// read it for another reason than damage, such as an I/O error, which
-    /// may pass.
+    /// read it. For a check of the log, the position could not be read.
     Released,
+    /// A check of the log found another chain hash at the position. The log is
+    /// not the one the resume's run began on.
+    Differs,
     /// The log holds a record the part needed and cannot give it: it cannot
     /// read it back, as at a batch that fails its checksum, or it read it
     /// back whole and the record cannot be decoded. Either is there for good
@@ -170,6 +196,10 @@ pub(crate) struct Job<T> {
     /// answered once the follower has reported, after the last item it
     /// handed out.
     pub(crate) unsubscribes: u32,
+    /// While waiting on a follower floor check, the resume's unqueued asked
+    /// mark (including its asked run). `None` once `Subscribed` has entered a
+    /// held queue.
+    pub(crate) check: Option<Box<Mark>>,
 }
 
 impl<T> Job<T> {
@@ -205,6 +235,7 @@ impl<T> Job<T> {
             lagged: false,
             dropped: false,
             unsubscribes: 0,
+            check: None,
         }
     }
 
@@ -416,9 +447,21 @@ struct Reader {
     used: u64,
 }
 
+/// A queued floor chain-hash check. Holds no stop flag: it runs to its result
+/// whatever becomes of the resumes waiting on it.
+struct CheckJob {
+    id: u64,
+    floor: Lsn,
+    hash: u64,
+}
+
 /// Delivers the catch-ups of one partition: reads their history from the
 /// log, a batch of at most [`CATCH_UP_BATCH`] records at a time, and hands
 /// the items to the subscribers.
+///
+/// It also checks the log for resumes that wait on it, one check per
+/// [`CatchUpFollower::step`]. A check serves no one subscriber, so nothing
+/// stops it: it runs to its end and is always reported.
 ///
 /// It runs on a follower thread. The catch-ups that need records near each
 /// other share one read, and each turn goes to the next catch-up in line, so
@@ -427,6 +470,7 @@ struct Reader {
 pub struct CatchUpFollower<T> {
     readers: Vec<Reader>,
     jobs: Vec<Running<T>>,
+    checks: VecDeque<CheckJob>,
     /// Where the next turn starts looking.
     turn: usize,
     used: u64,
@@ -454,6 +498,7 @@ impl<T> CatchUpFollower<T> {
                 })
                 .collect(),
             jobs: Vec::new(),
+            checks: VecDeque::new(),
             turn: 0,
             used: 0,
             done: VecDeque::new(),
@@ -463,7 +508,7 @@ impl<T> CatchUpFollower<T> {
         }
     }
 
-    /// Takes on a part of a catch-up.
+    /// Takes on a part of a catch-up or a floor check.
     pub fn add(&mut self, catch_up: CatchUp<T>) {
         let CatchUp {
             id,
@@ -474,6 +519,10 @@ impl<T> CatchUpFollower<T> {
             part,
         } = catch_up;
         let (next, mark, skip, pending) = match part {
+            Part::Check { floor, hash } => {
+                self.checks.push_back(CheckJob { id, floor, hash });
+                return;
+            }
             Part::Log { after, mark, skip } => {
                 let first = after.next();
                 (first, mark, skip.map(|fact| (first, fact)), VecDeque::new())
@@ -505,14 +554,14 @@ impl<T> CatchUpFollower<T> {
         });
     }
 
-    /// How many parts it is working on.
+    /// How many parts and checks it is working on.
     pub fn len(&self) -> usize {
-        self.jobs.len()
+        self.jobs.len() + self.checks.len()
     }
 
     /// Whether it has nothing to do.
     pub fn is_empty(&self) -> bool {
-        self.jobs.is_empty()
+        self.jobs.is_empty() && self.checks.is_empty()
     }
 
     /// The next part that has ended, to report to the engine with
@@ -564,6 +613,10 @@ impl<T> CatchUpFollower<T> {
             };
             self.done.push_back((job.id, through, CaughtUp::Released));
         }
+        for check in self.checks.drain(..) {
+            self.done
+                .push_back((check.id, check.floor, CaughtUp::Released));
+        }
         for reader in &mut self.readers {
             // Where each stopped is not known.
             reader.at = Lsn::ZERO;
@@ -573,23 +626,59 @@ impl<T> CatchUpFollower<T> {
         self.items.clear();
     }
 
-    /// One bounded round of work: offers each subscriber what it has for it
-    /// until the subscriber has no room, and reads one batch for the
-    /// catch-ups whose turn it is. `deliver` offers one item, with the key
-    /// and the place it was published at. Returns whether anything happened.
+    /// Runs at most one queued floor chain-hash check to its result, without
+    /// reading any stop flag.
+    fn run_check(&mut self) -> bool {
+        let Some(check) = self.checks.pop_front() else {
+            return false;
+        };
+        let pick = self
+            .readers
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, reader)| reader.used)
+            .map(|(at, _)| at);
+        let Some(r) = pick else {
+            self.done
+                .push_back((check.id, check.floor, CaughtUp::Released));
+            return true;
+        };
+        self.used += 1;
+        let reader = &mut self.readers[r];
+        reader.used = self.used;
+        let how = match reader.reader.chain_hash_at(check.floor) {
+            Ok(Some(found)) if found == check.hash => CaughtUp::Done,
+            Ok(Some(_)) => CaughtUp::Differs,
+            Ok(None) => CaughtUp::Done,
+            Err(_) => CaughtUp::Released,
+        };
+        reader.at = Lsn::ZERO;
+        self.done.push_back((check.id, check.floor, how));
+        true
+    }
+
+    /// One bounded round of work: runs at most one queued floor check, offers
+    /// each subscriber what it has for it until the subscriber has no room,
+    /// and reads one batch for the catch-ups whose turn it is. `deliver`
+    /// offers one item, with the key and the place it was published at.
+    /// Returns whether anything happened.
     pub fn step<A: App>(
         &mut self,
         app: &A,
         deliver: &mut dyn FnMut(&T, &Bytes, Place, &Bytes) -> Delivery,
     ) -> bool {
-        if self.jobs.is_empty() {
+        if self.jobs.is_empty() && self.checks.is_empty() {
             return false;
+        }
+        let mut progress = self.run_check();
+        if self.jobs.is_empty() {
+            return progress;
         }
         let durable = self
             .readers
             .first()
             .map_or(Lsn::ZERO, |reader| reader.reader.last());
-        let mut progress = self.hand_out(durable, deliver);
+        progress |= self.hand_out(durable, deliver);
         progress |= self.read(app);
         progress
     }

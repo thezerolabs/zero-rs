@@ -2876,6 +2876,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         sweep_error: Mutex::new(None),
         watch_error: Mutex::new(None),
         storage_not_local: storage.not_local(),
+        run_book: None,
         views: view_stores,
         shutdown: AtomicBool::new(false),
         workers_stop: AtomicBool::new(false),
