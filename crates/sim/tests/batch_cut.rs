@@ -1,12 +1,12 @@
 //! One power cut that finds every replica of a group with a batch just
-//! made durable, and the record that its append completed not yet so.
+//! synced before its directory entry is synced.
 //!
-//! A replica's store makes a batch durable first and only then records
-//! that the append completed, so that a start can drop an append that never
-//! completed, which was never acknowledged, and keep as faulty a batch that
-//! completed and was damaged since (D317). The replicas of a group append
-//! the same batch at about the same time, so a power cut that takes every
-//! machine at once can find each of them between the two.
+//! A replica's batch store writes the header copy and frame to a temporary
+//! `.part` file, syncs it, renames it to `.frame`, and syncs the directory so
+//! that no torn write shares a block with durable batch data (D317). The
+//! replicas of a group append the same batch at about the same time, so a
+//! power cut that takes every machine at once can find each of them right
+//! after the part's sync.
 //!
 //! Every write that was not synced is torn in blocks of 4 KiB: each block
 //! gets its new bytes, keeps its old ones, or is left as noise from end to

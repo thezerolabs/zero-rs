@@ -6408,11 +6408,10 @@ mod tests {
         assert_eq!(parked_bytes(&disk, 2), Some(park::entry(Some(&frames[1]))));
     }
 
-    /// A parked frame that is whole under a record never written is
-    /// recorded at start and reported whole. The park's last file, with no
-    /// record and a frame that fails its checks, is a write a crash cut
-    /// short: a start drops it, and empties it before its name goes. Both
-    /// hold wherever the start is stopped.
+    /// A parked frame that is whole under a zero header-copy sector is reported
+    /// intact without rewriting its file in place (`recorded == 0`). A torn
+    /// temporary `.part` file from an append cut short is removed and counted
+    /// as dropped, wherever the start is stopped.
     #[test]
     fn a_start_records_a_whole_parked_frame_and_drops_a_torn_last_one_without_a_record() {
         let parked = |seed: u64| {
@@ -6422,22 +6421,36 @@ mod tests {
             drop(store);
             let (seven, _) = frame(7, 0x7, b"unrecorded");
             let (nine, _) = frame(9, 0x9, b"torn");
-            park_raw(&disk, 7, &[&[0; 512][..], &seven[..]].concat());
-            park_raw(&disk, 9, &[&[0; 512][..], &nine[..nine.len() - 1]].concat());
+            let raw_seven = [&[0; 512][..], &seven[..]].concat();
+            park_raw(&disk, 7, &raw_seven);
+            let dir = disk.dir(PARKED);
+            let mut part = dir.create(&crate::batches::part_file(9)).unwrap();
+            part.write_at(0, &[&[0; 512][..], &nine[..nine.len() - 1]].concat())
+                .unwrap();
+            part.sync().unwrap();
+            drop(part);
+            dir.sync().unwrap();
             disk.crash();
-            (disk, seven)
+            (disk, seven, raw_seven)
         };
         let mut wanted: Vec<(u64, bool, bool)> = (1..=4).map(|first| (first, true, true)).collect();
         wanted.push((7, true, true));
         for stop in 0.. {
-            let (disk, seven) = parked(1640);
+            let (disk, seven, raw_seven) = parked(1640);
             let through = started(&disk, stop);
             disk.crash();
-            let (mut store, found, _) = boot(&disk);
+            let (mut store, found, stats) = boot(&disk);
             assert_eq!(found_as(&found), wanted, "stop {stop}");
-            let recorded = Some(park::entry(Some(&seven)));
-            assert_eq!(parked_bytes(&disk, 7), recorded, "stop {stop}");
+            assert_eq!(stats.recorded, 0, "stop {stop}");
+            assert_eq!(parked_bytes(&disk, 7), Some(raw_seven), "stop {stop}");
             assert_eq!(parked_bytes(&disk, 9), None, "stop {stop}");
+            assert!(
+                !disk
+                    .dir(PARKED)
+                    .exists(&crate::batches::part_file(9))
+                    .unwrap(),
+                "stop {stop}"
+            );
             let got = store.run(DiskOp::Read { first: 7 });
             assert_eq!(got, DiskDone::Read(Some(seven)), "stop {stop}");
             if through {
@@ -6750,8 +6763,8 @@ mod tests {
     }
 
     /// A parked run without a header that spans the base keeps its bytes
-    /// when renamed onto the position after the base even if a torn,
-    /// unrecorded last write lay under that name.
+    /// when renamed onto the position after the base even if a torn `.part`
+    /// write lay at that position.
     #[test]
     fn a_release_rename_in_the_park_over_a_torn_last_write_keeps_the_renamed_run() {
         let parked = |seed: u64| {
@@ -6761,11 +6774,13 @@ mod tests {
             release(&mut store, &frames, 4);
             let (seven, _) = frame(7, 0x7, b"torn");
             park_at(&disk, 5, None);
-            park_raw(
-                &disk,
-                7,
-                &[&[0; 512][..], &seven[..seven.len() - 1]].concat(),
-            );
+            let dir = disk.dir(PARKED);
+            let mut part = dir.create(&crate::batches::part_file(7)).unwrap();
+            part.write_at(0, &[&[0; 512][..], &seven[..seven.len() - 1]].concat())
+                .unwrap();
+            part.sync().unwrap();
+            drop(part);
+            dir.sync().unwrap();
             let op = DiskOp::Superblock(based(6, 0x6));
             assert_eq!(store.run(op), DiskDone::Done);
             drop(store);

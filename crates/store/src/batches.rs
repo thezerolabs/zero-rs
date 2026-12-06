@@ -1003,12 +1003,14 @@ mod tests {
             let frames = append(&mut store, 3, b"kept");
             let parent = check_batch(&frames[2]).unwrap().hash();
             let (four, hash) = frame(4, parent, b"in doubt");
-            disk.fail_next_dir_syncs_in(LOG, 1);
+            disk.fail_next_dir_syncs_in(LOG, 2);
             let op = DiskOp::Append {
                 first: 4,
                 frame: four,
             };
             assert_eq!(store.run(op), DiskDone::Failed);
+            assert_eq!(store.stats().retried, 1);
+            disk.fail_next_dir_syncs_in(LOG, 0);
             drop(store);
             doubted += u32::from(in_doubt(&disk));
             // The process starts again on the machine's cache, which shows
@@ -1434,9 +1436,9 @@ mod tests {
             ("lost", ((1, 1), (0, 1))),
             ("misdirected", ((0, 1), (1, 1))),
         ];
-        // How often a lie left the last batch's file with the mark the copy
-        // writes first in place of its persist record.
-        let mut marked = [0u32; 2];
+        // How often a lie changed the last batch's file while preserving its
+        // known header across the two-sync copy.
+        let mut changed = [0u32; 2];
         for (l, (how, lie)) in lies.into_iter().enumerate() {
             // A first start of the log, and a start after another; with a
             // first batch as long as the last, or longer.
@@ -1458,6 +1460,7 @@ mod tests {
                                 assert_eq!(store.run(op), DiskDone::Done);
                                 frames.push(f);
                             }
+                            let h3 = check_batch(&frames[2]).unwrap();
                             drop(store);
                             // The last batch's record is whole, and its
                             // frame damaged past its header.
@@ -1466,31 +1469,31 @@ mod tests {
                             if again {
                                 drop(boot(&disk));
                             }
-                            disk
+                            (disk, h3)
                         };
-                        let (syncs, ..) = lied_to(&fresh(), 3, lie, u64::MAX);
+                        let (probe, _) = fresh();
+                        let (syncs, ..) = lied_to(&probe, 3, lie, u64::MAX);
                         assert!(syncs > 0);
                         for k in 0..syncs {
                             let told = format!(
                                 "{how}, again {again}, longer {longer}, seed {seed}, sync {k}"
                             );
-                            let disk = fresh();
-                            let (_, found, stats, _) = lied_to(&disk, 3, lie, k);
+                            let (disk, h3) = fresh();
+                            let (_, found, stats, did_change) = lied_to(&disk, 3, lie, k);
                             assert_eq!(firsts(&found), [1, 2, 3], "{told}");
                             assert!(found.batches[..2].iter().all(|b| b.intact), "{told}");
                             assert!(!found.batches[2].intact, "{told}");
+                            assert_eq!(found.batches[2].header, Some(h3), "{told}");
                             assert_eq!(stats.dropped, 0, "{told}");
-                            let bytes = disk.read_file(LOG, &batch_file(3)).unwrap_or_default();
-                            let head = bytes.get(..SECTOR);
-                            marked[l] += u32::from(head == Some(&SPARE_MARK[..]));
+                            changed[l] += u32::from(did_change);
                         }
                     }
                 }
             }
         }
         assert!(
-            marked[0] > 0,
-            "no lost write left the mark in the last batch's file: {marked:?}"
+            changed.iter().all(|&c| c > 0),
+            "no lie changed the damaged last batch's file: {changed:?}"
         );
     }
 
@@ -2095,8 +2098,8 @@ mod tests {
             lose_header(&disk, 3);
             let names = [1, 2, 3].map(batch_file);
             let files = || names.clone().map(|name| disk.read_file(LOG, &name));
-            let before = files();
             let (mut store, _, _) = boot(&disk);
+            let before = files();
             let parent = check_batch(&frames[2]).unwrap().hash();
             let (other, _) = frame(4, parent, b"other");
             let first = if elsewhere { 3 } else { 4 };
@@ -2140,7 +2143,15 @@ mod tests {
             let (_, found, stats) = boot(&disk);
             assert!(found.batches.iter().all(|b| b.intact), "round {round}");
             assert_eq!(found.batches[2].header, check_batch(&frame).ok());
-            assert_eq!(stats, BootStats::default());
+            // The unsynced doubt mark created for the overwrite may lose its
+            // bytes across a machine crash; every other boot counter is zero.
+            assert_eq!(
+                BootStats {
+                    marks_unread: 0,
+                    ..stats
+                },
+                BootStats::default()
+            );
         }
     }
 
@@ -2197,12 +2208,16 @@ mod tests {
             assert_eq!(stats.dropped, 0, "seed {seed}");
             let there = &found.batches[at as usize - 1];
             assert_eq!(there.first, at);
-            if steps == 2 || (steps == 1 && !blocks) {
-                // The batch was synced before the crash. Only a write torn
-                // in blocks reaches it after that: its record shares a
-                // block with the start of the batch.
+            if steps == 2 {
                 assert!(there.intact, "seed {seed}");
                 assert_eq!(there.header.map(|h| h.hash()), Some(new_hash));
+            } else if there.intact {
+                // Step 1's rename over the old file survived the crash: it
+                // holds the new batch whole, even under block tears.
+                assert_eq!(there.header.map(|h| h.hash()), Some(new_hash));
+            } else {
+                // The rename did not survive: the old unreadable batch stands.
+                assert_eq!(there.header, None, "seed {seed}");
             }
             let others_whole = found.batches.iter().filter(|b| b.first != at);
             assert!(others_whole.clone().all(|b| b.intact), "seed {seed}");
@@ -2770,11 +2785,12 @@ mod tests {
             }
             let last = found.batches.last().unwrap();
             let written = kind != 0 || last.first == 7;
-            if written && (steps == 2 || (steps == 1 && !blocks)) {
-                // The batch was synced before the crash. Only a write torn
-                // in blocks reaches it after that: its record shares a
-                // block with the start of the batch.
+            if steps == 2 || (kind == 0 && last.first == 7) {
                 assert!(last.intact, "seed {seed}");
+                assert_eq!(last.header, check_batch(&new).ok(), "seed {seed}");
+            } else if written && last.intact {
+                // Step 1's atomic rename survived: the new batch is whole,
+                // even under block tears.
                 assert_eq!(last.header, check_batch(&new).ok(), "seed {seed}");
             }
             let others = found.batches.iter().filter(|b| b.first < 5);

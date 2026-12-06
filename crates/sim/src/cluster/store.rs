@@ -846,11 +846,12 @@ mod tests {
         store.give(DiskOp::Append { first: 1, frame: a }, 0);
         finish(&mut store);
         drop(store);
-        // The next append, as a crash left it: its file is there with part
-        // of the batch, and its record was never written.
+        // The next append, as a crash left it: its temporary `.part` file is
+        // there with part of the batch, never renamed to `.frame`.
         let (b, _) = frame(2, ha, &[&[8u8; 900]]);
+        let part = format!("{:020}.part", 2);
         let log = disk.dir(CLUSTER_LOG_DIR);
-        let mut file = log.create(&batch_file(2)).unwrap();
+        let mut file = log.create(&part).unwrap();
         file.write_at(BATCH_AT, &b[..700]).unwrap();
         file.sync().unwrap();
         log.sync().unwrap();
@@ -864,22 +865,38 @@ mod tests {
         assert_eq!((one.first, one.intact), (1, false));
         assert_eq!(one.header.map(|h| h.first), Some(Lsn(1)));
         assert_eq!((stats.faulty, stats.dropped), (1, 1));
+        assert!(!disk.durable_names(CLUSTER_LOG_DIR).contains(&part));
         assert!(!disk.durable_names(CLUSTER_LOG_DIR).contains(&batch_file(2)));
     }
 
     #[test]
-    fn a_batch_whose_record_was_never_written_gets_one_at_start() {
+    fn a_batch_file_never_renamed_is_removed_at_start_and_nothing_is_written_to_a_named_one() {
         let disk = disk();
         let (mut store, _, _) = boot(&disk).unwrap();
         let (a, _) = frame(1, 0, &[b"one"]);
+        store.give(
+            DiskOp::Append {
+                first: 1,
+                frame: a.clone(),
+            },
+            0,
+        );
+        // The process dies right after begin, before the part is renamed: the
+        // start removes the temporary part and drops the incomplete append.
+        drop(store);
+        let (mut store, found, stats) = boot(&disk).unwrap();
+        assert!(found.batches.is_empty());
+        assert_eq!((stats.dropped, stats.recorded), (1, 0));
+        // Once the first phase syncs and renames the part to `.frame`, a cache
+        // start settles the name without rewriting any batch file.
         store.give(DiskOp::Append { first: 1, frame: a }, 0);
-        // The process dies after the first phase, with the machine up: the
-        // cache holds the whole batch and no record.
+        let due = store.due().expect("phase 1 scheduled");
+        assert!(store.advance(due).is_none());
         drop(store);
         let (_, found, stats) = boot(&disk).unwrap();
         assert_eq!(found.batches.len(), 1);
         assert!(found.batches[0].intact);
-        assert_eq!(stats.recorded, 1);
+        assert_eq!(stats.recorded, 0);
         // What the start reported is durable.
         disk.crash();
         let (_, found, stats) = boot(&disk).unwrap();
