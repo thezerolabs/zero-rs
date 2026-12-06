@@ -6,6 +6,14 @@
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] stats
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
 //!        [--client-crls FILE] [--peer-crls FILE] reload-tls
+//! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
+//!        rotate-token-keys
+//! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
+//!        retire-token-keys <KEY_ID>...
+//! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
+//!        revoke-token <TOKEN_ID_HEX> --until-ns <NANOS>
+//! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
+//!        unrevoke-token <TOKEN_ID_HEX>
 //! zr-ctl --tls --roots FILE [--server-name NAME] [...] health
 //! zr-ctl --tls --roots FILE [--server-name NAME] [...] stats
 //! zr-ctl --tls --roots FILE [--server-name NAME] [--cert FILE --key FILE] [...] reload-tls
@@ -125,6 +133,16 @@ const MAX_DEPTH: usize = 32;
 
 /// The operator's path that has a server read its certificates again.
 const RELOAD_TLS: &str = "/admin/reload-tls";
+/// The operator's path that has a server read its token signing keys again.
+const ROTATE_TOKEN_KEYS: &str = "/admin/rotate-token-keys";
+/// The operator's path that permanently retires token signing key ids.
+const RETIRE_TOKEN_KEYS: &str = "/admin/retire-token-keys";
+/// The operator's path that revokes a token id until a timestamp.
+const REVOKE_TOKEN: &str = "/admin/revoke-token";
+/// The operator's path that clears a token id revocation.
+const UNREVOKE_TOKEN: &str = "/admin/unrevoke-token";
+/// Most key ids sent in one `retire-token-keys` request.
+const MAX_RETIRE_KEYS: usize = 256;
 /// The header every request on the operator's path carries, which a page
 /// in a browser cannot send to another site without asking it first.
 const OPERATOR_HEADER: &str = "x-zr-admin: 1\r\n";
@@ -139,7 +157,13 @@ const HTTP_1_1: &[u8] = b"http/1.1";
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
                           [--tls --roots FILE [--server-name NAME] [--cert FILE --key FILE]] \
                           [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
-                          <health|stats|reload-tls>\n\
+                          <health|stats|reload-tls|rotate-token-keys>\n\
+                          \x20      zr-ctl [HTTP/TLS OPTIONS] [--token-file FILE] \
+                          retire-token-keys <KEY_ID>...\n\
+                          \x20      zr-ctl [HTTP/TLS OPTIONS] [--token-file FILE] \
+                          revoke-token <TOKEN_ID_HEX> --until-ns <NANOS>\n\
+                          \x20      zr-ctl [HTTP/TLS OPTIONS] [--token-file FILE] \
+                          unrevoke-token <TOKEN_ID_HEX>\n\
                           \x20      zr-ctl [--json] [--blobs DIR] [--view DIR]... [--keyed-blobs] \
                           verify <DIR>\n\
                           \x20      zr-ctl [--json] [--blobs DIR] [--view DIR]... [--keyed-blobs] \
@@ -149,7 +173,13 @@ const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [
 #[cfg(not(feature = "tls"))]
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
                           [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
-                          <health|stats|reload-tls>\n\
+                          <health|stats|reload-tls|rotate-token-keys>\n\
+                          \x20      zr-ctl [HTTP OPTIONS] [--token-file FILE] \
+                          retire-token-keys <KEY_ID>...\n\
+                          \x20      zr-ctl [HTTP OPTIONS] [--token-file FILE] \
+                          revoke-token <TOKEN_ID_HEX> --until-ns <NANOS>\n\
+                          \x20      zr-ctl [HTTP OPTIONS] [--token-file FILE] \
+                          unrevoke-token <TOKEN_ID_HEX>\n\
                           \x20      zr-ctl [--json] [--blobs DIR] [--view DIR]... [--keyed-blobs] \
                           verify <DIR>\n\
                           \x20      zr-ctl [--json] [--blobs DIR] [--view DIR]... [--keyed-blobs] \
@@ -169,6 +199,17 @@ const HELP_OPTIONS: &str = "
   reload-tls     has the server read its certificates' files again, and waits
                  until it has (POST /admin/reload-tls, served only on the
                  listeners named in admin_listeners)
+  rotate-token-keys
+                 has the server read its token signing keys again through its
+                 configured loader, with no key material sent over HTTP
+                 (POST /admin/rotate-token-keys, on admin_listeners)
+  retire-token-keys
+                 permanently retire one or more numeric token key ids
+                 (POST /admin/retire-token-keys, on admin_listeners)
+  revoke-token   revoke a 32-hex-character token id until --until-ns
+                 (POST /admin/revoke-token, on admin_listeners)
+  unrevoke-token clear an active revocation for a 32-hex-character token id
+                 (POST /admin/unrevoke-token, on admin_listeners)
   verify         verify a stopped data directory strictly read-only (never writes)
   backup         copy a snapshot and log range per partition with a checksummed manifest
   restore        restore a fresh directory from a backup (marks replicas recovering)
@@ -178,8 +219,10 @@ const HELP_OPTIONS: &str = "
   --addr         the listener: 127.0.0.1:8080 unless given
   --timeout      how long to wait for the answer, in seconds: 5 unless given
   --json         write the answer as JSON
-  --token-file   a file that holds the operator's token, which reload-tls
-                 sends as its credential
+  --token-file   a file that holds the operator's token, sent only to admin
+                 paths as a bearer credential
+  --until-ns     for revoke-token: token expiry time in nanoseconds since the
+                 Unix epoch
   --client-crls  for reload-tls: a file of revocation lists, on the server's
                  machine, for the client roots, read from then on
   --peer-crls    for reload-tls: the same for the links to the server's group
@@ -210,9 +253,9 @@ This zr-ctl was built without TLS: it asks plain HTTP listeners only.
 
 /// What help says last.
 const HELP_EXIT: &str = "
-exit status: 0 ok / clean; 1 unwell, reload refused, directory damage found, or
-backup/restore/cleanup refused; 2 wrong command line or unusable input; 3 no
-answer or I/O error; 4 credential refused
+exit status: 0 ok / clean; 1 unwell, admin operation refused, directory damage
+found, or backup/restore/cleanup refused; 2 wrong command line or unusable
+input; 3 no answer or I/O error; 4 credential refused
 ";
 
 /// Runs `zr-ctl` with `args`, the command line without the program's name.
@@ -261,6 +304,17 @@ where
         Command::Health => health(&options, &link),
         Command::Stats => stats(&options, &link),
         Command::ReloadTls => match reload_tls(&options, &link, token.as_deref()) {
+            Err(Refused(why)) => {
+                let _ = writeln!(err, "zr-ctl: {why}");
+                return CREDENTIAL;
+            }
+            Err(Failed(why)) => Err(why),
+            Ok(answer) => Ok(answer),
+        },
+        Command::RotateTokenKeys
+        | Command::RetireTokenKeys
+        | Command::RevokeToken
+        | Command::UnrevokeToken => match token_admin(&options, &link, token.as_deref()) {
             Err(Refused(why)) => {
                 let _ = writeln!(err, "zr-ctl: {why}");
                 return CREDENTIAL;
@@ -322,6 +376,12 @@ struct Options {
     /// Explicit partition index for `drop-prepared-above-gap`.
     #[cfg_attr(not(feature = "dir"), allow(dead_code))]
     partition: Option<u32>,
+    /// Key ids for `retire-token-keys`.
+    retire_keys: Vec<u32>,
+    /// Normalized 32-char lowercase hex token id for `revoke-token` and `unrevoke-token`.
+    token_id: Option<String>,
+    /// Expiry timestamp in nanoseconds since the Unix epoch for `revoke-token`.
+    until_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,6 +389,10 @@ enum Command {
     Health,
     Stats,
     ReloadTls,
+    RotateTokenKeys,
+    RetireTokenKeys,
+    RevokeToken,
+    UnrevokeToken,
     Verify,
     Backup,
     Restore,
@@ -340,6 +404,13 @@ impl Command {
         matches!(
             self,
             Command::Verify | Command::Backup | Command::Restore | Command::DropPreparedAboveGap
+        )
+    }
+
+    fn takes_token_args(self) -> bool {
+        matches!(
+            self,
+            Command::RetireTokenKeys | Command::RevokeToken | Command::UnrevokeToken
         )
     }
 }
@@ -395,13 +466,19 @@ impl Options {
         let mut keyed_blobs = false;
         let mut live = false;
         let mut partition = None;
+        let mut until_ns = None;
         let mut paths = Vec::new();
+        let mut token_args = Vec::new();
         let mut after_double_dash = false;
         let mut command = None;
         while let Some(arg) = args.next() {
             if after_double_dash {
                 if command.is_some_and(Command::is_dir) {
                     paths.push(arg);
+                    continue;
+                }
+                if command.is_some_and(Command::takes_token_args) {
+                    token_args.push(arg);
                     continue;
                 }
                 return Err(format!("{arg}: not understood"));
@@ -434,6 +511,15 @@ impl Options {
                 "--key" => key = Some(value(name, inline, &mut args)?),
                 "--client-crls" => client_crls = Some(value(name, inline, &mut args)?),
                 "--peer-crls" => peer_crls = Some(value(name, inline, &mut args)?),
+                "--until-ns" => {
+                    let raw = value(name, inline, &mut args)?;
+                    let parsed = parse_strict_u64(&raw).ok_or_else(|| {
+                        format!(
+                            "--until-ns {raw}: give a non-negative integer timestamp in nanoseconds"
+                        )
+                    })?;
+                    until_ns = Some(parsed);
+                }
                 "--blobs" => blobs = Some(value(name, inline, &mut args)?),
                 "--view" => views.push(value(name, inline, &mut args)?),
                 "--keyed-blobs" if inline.is_none() => keyed_blobs = true,
@@ -448,6 +534,14 @@ impl Options {
                 "health" if command.is_none() => command = Some(Command::Health),
                 "stats" if command.is_none() => command = Some(Command::Stats),
                 "reload-tls" if command.is_none() => command = Some(Command::ReloadTls),
+                "rotate-token-keys" if command.is_none() => {
+                    command = Some(Command::RotateTokenKeys)
+                }
+                "retire-token-keys" if command.is_none() => {
+                    command = Some(Command::RetireTokenKeys)
+                }
+                "revoke-token" if command.is_none() => command = Some(Command::RevokeToken),
+                "unrevoke-token" if command.is_none() => command = Some(Command::UnrevokeToken),
                 "verify" if command.is_none() => command = Some(Command::Verify),
                 "backup" if command.is_none() => command = Some(Command::Backup),
                 "restore" if command.is_none() => command = Some(Command::Restore),
@@ -457,12 +551,15 @@ impl Options {
                 _ if command.is_some_and(Command::is_dir) && !arg.starts_with('-') => {
                     paths.push(arg);
                 }
+                _ if command.is_some_and(Command::takes_token_args) && !arg.starts_with('-') => {
+                    token_args.push(arg);
+                }
                 _ => return Err(format!("{arg}: not understood")),
             }
         }
         let command = command.ok_or(
-            "say what to do: health, stats, reload-tls, verify, backup, restore, or \
-             drop-prepared-above-gap",
+            "say what to do: health, stats, reload-tls, rotate-token-keys, retire-token-keys, \
+             revoke-token, unrevoke-token, verify, backup, restore, or drop-prepared-above-gap",
         )?;
         if command.is_dir() {
             if addr_given
@@ -475,6 +572,7 @@ impl Options {
                 || key.is_some()
                 || client_crls.is_some()
                 || peer_crls.is_some()
+                || until_ns.is_some()
             {
                 return Err(
                     "HTTP/TLS options cannot be used with local directory commands".to_string(),
@@ -534,6 +632,9 @@ impl Options {
                     keyed_blobs,
                     live,
                     partition,
+                    retire_keys: Vec::new(),
+                    token_id: None,
+                    until_ns: None,
                 }));
             }
         }
@@ -547,6 +648,49 @@ impl Options {
         let (addr, scheme) = listener(&addr)?;
         if command != Command::ReloadTls && (client_crls.is_some() || peer_crls.is_some()) {
             return Err("--client-crls and --peer-crls are for reload-tls".to_string());
+        }
+        if command != Command::RevokeToken && until_ns.is_some() {
+            return Err("--until-ns is only for revoke-token".to_string());
+        }
+        let mut retire_keys = Vec::new();
+        let mut token_id = None;
+        match command {
+            Command::RetireTokenKeys => {
+                if token_args.is_empty() {
+                    return Err("retire-token-keys requires at least one <KEY_ID>".to_string());
+                }
+                if token_args.len() > MAX_RETIRE_KEYS {
+                    return Err(format!(
+                        "retire-token-keys accepts at most {MAX_RETIRE_KEYS} key ids per request"
+                    ));
+                }
+                for raw in token_args {
+                    let key_id = parse_strict_u64(&raw)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            format!("retire-token-keys: {raw}: give a non-negative 32-bit integer key id")
+                        })?;
+                    retire_keys.push(key_id);
+                }
+            }
+            Command::RevokeToken => {
+                if token_args.len() != 1 {
+                    return Err(
+                        "revoke-token requires <TOKEN_ID_HEX> and --until-ns <NANOS>".to_string(),
+                    );
+                }
+                if until_ns.is_none() {
+                    return Err("revoke-token requires --until-ns <NANOS>".to_string());
+                }
+                token_id = Some(normalize_hex_id(&token_args[0])?);
+            }
+            Command::UnrevokeToken => {
+                if token_args.len() != 1 {
+                    return Err("unrevoke-token requires <TOKEN_ID_HEX>".to_string());
+                }
+                token_id = Some(normalize_hex_id(&token_args[0])?);
+            }
+            _ => {}
         }
         // A build without TLS says so to anything that asks for it, before
         // it finds fault with how it was asked.
@@ -630,6 +774,9 @@ impl Options {
             keyed_blobs,
             live,
             partition,
+            retire_keys,
+            token_id,
+            until_ns,
         }))
     }
 
@@ -1051,17 +1198,35 @@ impl From<&str> for NotDone {
     }
 }
 
+/// Parses a strict non-negative ASCII decimal `u64` (no leading `+` or whitespace).
+fn parse_strict_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+/// Validates and lowercases a 32-hex-character 16-byte token id.
+fn normalize_hex_id(raw: &str) -> Result<String, String> {
+    if raw.len() != 32 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{raw}: token id must be exactly 32 hexadecimal characters"
+        ));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
 /// Says that the operator's path refused what it was asked with, if it
 /// did: 401 for a credential it did not take, 403 for a request it does
 /// not take from anyone.
-fn refused(method: &str, addr: &str, response: &Response) -> Option<NotDone> {
+fn refused(method: &str, addr: &str, path: &str, response: &Response) -> Option<NotDone> {
     if !matches!(response.status, 401 | 403) {
         return None;
     }
     Some(Refused(format!(
         "{} refused the credential: give the operator's token with --token-file, or over TLS \
          its client certificate with --cert and --key",
-        unexpected(method, addr, RELOAD_TLS, response)
+        unexpected(method, addr, path, response)
     )))
 }
 
@@ -1116,7 +1281,7 @@ fn reload_tls(
             )));
         }
         _ => {
-            return Err(refused("POST", addr, &asked)
+            return Err(refused("POST", addr, RELOAD_TLS, &asked)
                 .unwrap_or_else(|| Failed(unexpected("POST", addr, RELOAD_TLS, &asked))));
         }
     }
@@ -1128,7 +1293,7 @@ fn reload_tls(
     loop {
         let seen = exchange(addr, "GET", RELOAD_TLS, &headers, timeout, deadline, link)?;
         if seen.status != 200 {
-            return Err(refused("GET", addr, &seen)
+            return Err(refused("GET", addr, RELOAD_TLS, &seen)
                 .unwrap_or_else(|| Failed(unexpected("GET", addr, RELOAD_TLS, &seen))));
         }
         let report = report_of(&seen)?;
@@ -1181,6 +1346,143 @@ fn reload_tls(
         })?;
         std::thread::sleep(pause.min(wait));
         pause = (pause * 2).min(MAX_PAUSE);
+    }
+}
+
+/// Submits a token admin job (`rotate-token-keys`, `retire-token-keys`,
+/// `revoke-token`, or `unrevoke-token`) on `admin_listeners` and polls
+/// `GET <path>?id=N` until it completes or `--timeout` expires.
+fn token_admin(
+    options: &Options,
+    link: &Link,
+    token: Option<&str>,
+) -> Result<(String, i32), NotDone> {
+    let addr = &options.addr;
+    let timeout = options.timeout;
+    let deadline = Instant::now() + timeout;
+    let (path, body, verb) = match options.command {
+        Command::RotateTokenKeys => (ROTATE_TOKEN_KEYS, String::new(), "rotated token keys"),
+        Command::RetireTokenKeys => {
+            let mut body = String::from("{\"keys\":[");
+            for (i, key_id) in options.retire_keys.iter().enumerate() {
+                if i > 0 {
+                    body.push(',');
+                }
+                let _ = write!(body, "{key_id}");
+            }
+            body.push_str("]}");
+            (RETIRE_TOKEN_KEYS, body, "retired token key(s)")
+        }
+        Command::RevokeToken => {
+            let id = options.token_id.as_deref().unwrap_or_default();
+            let until = options.until_ns.unwrap_or(0);
+            (
+                REVOKE_TOKEN,
+                format!("{{\"id\":\"{id}\",\"until_ns\":{until}}}"),
+                "revoked token",
+            )
+        }
+        Command::UnrevokeToken => {
+            let id = options.token_id.as_deref().unwrap_or_default();
+            (
+                UNREVOKE_TOKEN,
+                format!("{{\"id\":\"{id}\"}}"),
+                "unrevoked token",
+            )
+        }
+        _ => unreachable!("non-token command routed to token_admin"),
+    };
+    let mut poll_headers = OPERATOR_HEADER.to_string();
+    if let Some(token) = token {
+        let _ = write!(poll_headers, "authorization: Bearer {token}\r\n");
+    }
+    let mut post_headers = poll_headers.clone();
+    if !body.is_empty() {
+        post_headers.push_str("content-type: application/json\r\n");
+    }
+    let asked = exchange_body(
+        addr,
+        "POST",
+        path,
+        &post_headers,
+        body.as_bytes(),
+        timeout,
+        deadline,
+        link,
+    )?;
+    match asked.status {
+        202 => {}
+        404 => {
+            return Err(Failed(format!(
+                "{addr} does not serve {path}: a server serves it only on the listeners named in \
+                 its admin_listeners"
+            )));
+        }
+        _ => {
+            return Err(refused("POST", addr, path, &asked)
+                .unwrap_or_else(|| Failed(unexpected("POST", addr, path, &asked))));
+        }
+    }
+    let number = report_of(&asked)
+        .ok()
+        .and_then(|report| count_at(&report, "job"))
+        .ok_or_else(|| format!("{addr} did not say which job it took the request for"))?;
+    let poll = format!("{path}?id={number}");
+    let mut pause = Duration::from_millis(5);
+    loop {
+        let seen = exchange(addr, "GET", &poll, &poll_headers, timeout, deadline, link)?;
+        if seen.status != 200 {
+            return Err(refused("GET", addr, path, &seen)
+                .unwrap_or_else(|| Failed(unexpected("GET", addr, &poll, &seen))));
+        }
+        let report = report_of(&seen)?;
+        let result = report.get("result").and_then(Json::as_str).unwrap_or("");
+        match result {
+            "pending" => {
+                let wait = left(deadline).ok_or_else(|| {
+                    Failed(format!(
+                        "{addr} did not finish job {number} within {timeout:?}"
+                    ))
+                })?;
+                std::thread::sleep(pause.min(wait));
+                pause = (pause * 2).min(MAX_PAUSE);
+            }
+            "applied" => {
+                let edges = number_at(&report, "edges");
+                let checks = number_at(&report, "checks");
+                let dead = number_at(&report, "dead");
+                let mut line =
+                    format!("job {number}: {verb} on {edges} edge(s) ({checks} check(s))");
+                if dead != "?" && dead != "0" {
+                    let _ = write!(line, ", {dead} dead edge(s)");
+                }
+                let mut out = if options.json {
+                    String::from_utf8_lossy(&seen.body).trim_end().to_string()
+                } else {
+                    line
+                };
+                out.push('\n');
+                return Ok((out, OK));
+            }
+            "refused" => {
+                let reason = text_at(&report, "reason");
+                let detail = text_at(&report, "detail");
+                let line = format!("job {number} was refused ({reason}): {detail}");
+                let mut out = if options.json {
+                    String::from_utf8_lossy(&seen.body).trim_end().to_string()
+                } else {
+                    line
+                };
+                out.push('\n');
+                return Ok((out, REFUSED));
+            }
+            other => {
+                return Err(Failed(format!(
+                    "the job's report says {:?}, which is not understood",
+                    one_line(other)
+                )));
+            }
+        }
     }
 }
 
@@ -1252,6 +1554,22 @@ fn exchange(
     deadline: Instant,
     link: &Link,
 ) -> Result<Response, String> {
+    exchange_body(addr, method, path, headers, &[], timeout, deadline, link)
+}
+
+/// Sends `addr` one HTTP/1.1 request with an optional request `body` and reads
+/// the full response before `deadline`.
+#[allow(clippy::too_many_arguments)]
+fn exchange_body(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    timeout: Duration,
+    deadline: Instant,
+    link: &Link,
+) -> Result<Response, String> {
     let late = || format!("{addr} did not answer {method} {path} within {timeout:?}");
     if left(deadline).is_none() {
         return Err(late());
@@ -1272,17 +1590,20 @@ fn exchange(
     };
     // A request without a body says so where it is one that could have
     // one, as a POST is.
-    let length = if method == "GET" {
-        ""
+    let length = if method == "GET" && body.is_empty() {
+        String::new()
     } else {
-        "content-length: 0\r\n"
+        format!("content-length: {}\r\n", body.len())
     };
-    let request = format!(
+    let head = format!(
         "{method} {path} HTTP/1.1\r\nhost: {addr}\r\nuser-agent: zr-ctl/{}\r\naccept: */*\r\n\
          {headers}{length}connection: close\r\n\r\n",
         env!("CARGO_PKG_VERSION")
     );
-    let mut unsent = request.as_bytes();
+    let mut request = Vec::with_capacity(head.len() + body.len());
+    request.extend_from_slice(head.as_bytes());
+    request.extend_from_slice(body);
+    let mut unsent = request.as_slice();
     while !unsent.is_empty() {
         let wait = left(deadline).ok_or_else(late)?;
         stream
