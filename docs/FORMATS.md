@@ -16,7 +16,7 @@ the code named in its row; this page does not repeat it.
 | A replica's log segment | `<seq>.rseg` | 4: `ZRWAL\0\0` and 4, marks `ZRM4` | none | writes, reads; nothing uses it yet | `crates/wal/src/format.rs` (`segments`), `crates/store/src/segments.rs` |
 | Close record | `closed` | 1: `ZRWALC\0` and 1 | writes, reads | writes, reads | `crates/wal/src/format.rs` |
 | Copy of the log's end | `settle`, `settle.new` | 1: `ZRWALS\0` and 1 | none | writes, reads | `crates/wal/src/format.rs` |
-| Superblock | `superblock`, `superblock.new` | 1, 2 and 3: `ZRSUP\0\0` and the version, in each of two copies, one per write unit | none | writes, reads | `crates/wal/src/superblock.rs`, form in [A replica](#a-replica) |
+| Superblock | `superblock`, `superblock.1`, `superblock.new` | 4: `ZRSUP\0\0` and 4, one copy in each file; 1, 2 and 3 are refused | none | writes and reads 4 | `crates/wal/src/superblock.rs`, layout in [The superblock, version 4](#the-superblock-version-4) |
 | Superblock mark | `superblock.unsynced`, empty | none | none | writes, reads | `crates/wal/src/superblock.rs` |
 | A replica's batch file | `<first>.batch` | the batch in format 2, after a sector that holds its persist record | none | writes, reads | `crates/store/src/batches.rs`, `crates/wal/src/batch.rs` |
 | Snapshot file | `snap-<P>.snap`, `snap-<P>.tmp` | 1: `ZRSS` | writes, reads | writes, reads | `crates/store/src/snapshot.rs` |
@@ -180,52 +180,15 @@ open refuses again until the files change.
 What a replica keeps is new in this version, and 0.2 neither reads nor
 writes any of it (D317).
 
-- **The superblock** is the file `superblock` in `meta`. Its exact form,
-  integers little-endian (D515, D516):
-  - The file is `2 * U` bytes long, where `U` is the write unit of its
-    directory (`Dir::write_unit`, a power of two of at most 65,536 bytes;
-    512 where it is smaller). Copy 0 is bytes `0..512` and copy 1 bytes
-    `U..U + 512`; every other byte is zero.
-  - A copy: `0..8` the magic `ZRSUP\0\0` and its version, 1 for a log never
-    released, 2 for one released, 3 for a replica that is recovering;
-    `8..16` the generation; `16..24` the cluster; `24..28` the partition;
-    `28..32` zero; `32..40` the view; `40..48` the highest view voted in;
-    `48..56` the highest position known to be committed; `56..64` the
-    chain hash there; `64..72` the last position released and `72..80` the
-    chain hash there, in versions 2 and 3 only; then zeros to `508`, and
-    `508..512` the CRC-32C of bytes `0..508`. A copy is whole when its
-    magic is one of these three, its checksum holds, the bytes its version
-    gives no meaning to are zero, a version 2 copy records a release, and
-    its generation is even in copy 0 and odd in copy 1.
-  - The copy of generation `g` is copy `g % 2`. A write of it makes the
-    mark, the empty file `superblock.unsynced`, unless it is there; writes
-    the whole of its unit, `U` bytes at `(g % 2) * U`; syncs the file; and
-    removes the mark. Neither change to the directory is synced. No
-    generation follows `u64::MAX` (D473).
-  - An open takes the whole copy of the higher generation, and refuses a
-    file in which neither copy is whole (D300). It never writes over a copy.
-    A file of this form with no mark beside it is synced and nothing is
-    written to it; a `superblock.new` a crash left is removed, and an empty
-    one is made and removed, so that a directory that refuses an empty file,
-    which every write makes as its mark, is found at the start: the open is
-    then refused, naming the superblock, as it is when the mark cannot be
-    made. With the mark, the file is made again in this form, from the
-    copies as read, and the mark then removed; on a disk with no room for
-    that, the open is refused with the error of a full disk, naming the
-    superblock, nothing is written and the mark is left. A file `2 * H`
-    bytes long, `H` a power of two from 512 to 65,536 other than `U`, or of
-    1,024 bytes, copies side by side, as development builds before this
-    form laid it out, stops the open as unsupported, naming the superblock,
-    and is left as it is, when a copy's magic starts either half: no release
-    holds one. With no such magic it holds no copy, and is reported as two
-    damaged copies. A file of any other length is refused.
-  - A superblock is made, new or again, with the mark made first if it is
-    not there, as `superblock.new`, removed first if a crash left one,
-    written whole, synced, renamed over `superblock`, and the directory
-    synced; then the mark is removed. A making whose sync of the directory
-    fails so leaves the mark, and the next open makes the file again. A new
-    one holds generation 0 in copy 0, all its fields zero and of version 1,
-    and zeros in copy 1.
+- **The superblock** is two files in `meta`, `superblock` and
+  `superblock.1`, each one copy in version 4: the copies of even
+  generations in the first, of odd ones in the second. A write that changes
+  anything but the commit point goes to both in turn, the older first, each
+  synced before the next. Every write makes the mark, the empty file
+  `superblock.unsynced`, first, and removes it after its last sync; neither
+  change to the directory is synced (D516). A file is made anew as
+  `superblock.new`, synced, and renamed over its name. Its layout and its
+  rules are below.
 - **Batch files** hold one batch each, at byte 512, in format 2 of the
   log's batches. The sector before it holds the persist record, a copy of
   the batch's header written once the batch is durable. A snapshot
@@ -234,6 +197,138 @@ writes any of it (D317).
 - **Segments of format 4** are the same log in files made ahead and written
   in place, in units of 4,096 to 65,536 bytes, with marks between batches.
   The store that writes them is in the repository; nothing uses it yet.
+
+### The superblock, version 4
+
+Its layout is given here as well as in its code, since a field keeps its
+place for good once a release writes it. A copy is three blocks of 4,096
+bytes, and every integer is little-endian. Each file is one copy rounded
+up with zeros to the write unit of its directory (`Dir::write_unit`, a
+power of two of at most 65,536 bytes): 12,288 bytes for a unit of up to
+4,096, and 16,384, 32,768 or 65,536 bytes for a larger one. Every write
+writes every byte of a file, so the table says when a field's value
+changes; every other write writes the value held. "A pair" is a write to
+both copies in turn, the older first, each synced before the next; "one
+copy" is a write of the commit point alone, to the older copy, made only
+while the other copy is whole and holds every other field as held, and
+the replica is not recovering. The value comes from the wal
+(`crates/wal`), the replica (`crates/cluster`), the store (`crates/store`)
+or the group code (`crates/cluster`, through the area given to
+`begin_write`).
+
+| Bytes | Size | Content | Its value changes | From | This version, when it is not as here |
+|---|---|---|---|---|---|
+| 0..8 | 8 | magic `ZRSUP\0\0`, version 4 at byte 7 | never | wal | refuses another version (below) |
+| 8..16 | u64 | generation: even in `superblock`, odd in `superblock.1` | at every write: one more than the last; none follows `u64::MAX` (D473) | wal | |
+| 16..24 | u64 | cluster | at the format, or at the first write after the superblock is made again | replica | |
+| 24..28 | u32 | partition | as the cluster | replica | |
+| 28 | u8 | the store: 0 batch files, 1 segments | by a pair: at the format, and at the next write after the store moves; 0 when made again | store | refuses the start above 1 |
+| 29, bit 0 | bit | recovering: the replica lost what it knew of its views and has not caught up | by a pair: set at a start that does not trust the superblock, written by a pair with every write while set, cleared by the write that takes a view as the log view | replica | |
+| 29, bit 1 | bit | `exposed`: the replica acknowledged from memory | placed; no code writes it yet. By a pair: set before the first acknowledgement from memory; cleared when clean, by the last write of a clean shutdown, by an adopting write, or with a new incarnation | replica | refuses the start when set |
+| 29, bits 2..8 | 6 bits | zero | never | | refuses the start when set |
+| 30 | u8 | `q_rec`: the smallest quorum acknowledged under while `exposed` | placed; no code writes it yet. By a pair: set with `exposed`, lowered before the first acknowledgement under a smaller quorum, 0 when `exposed` is cleared | replica | refuses the start when not 0 |
+| 31 | u8 | zero | never | | refuses the start when not 0 |
+| 32..40 | u64 | the log view | by a pair, at a new log view, and when `recovering` is set | replica | |
+| 40..48 | u64 | the highest view voted in | by a pair, at a vote, and when `recovering` is set | replica | |
+| 48..56 | u64 | the highest position known to be committed | by one copy when nothing else changes; otherwise with the pair | replica | |
+| 56..64 | u64 | the chain hash at that position | with 48..56 | replica | |
+| 64..72 | u64 | the last position released, 0 when none | by a pair, at a release and at a snapshot installed | replica | |
+| 72..80 | u64 | the chain hash at that position, 0 when none | with 64..72 | replica | |
+| 80..84 | u32 | L, the length of the group area: 0 to 8,192 | by a pair given a group area | wal | refuses the start above 8,192; `open` refuses it above 0 |
+| 84..88 | u32 | `incarnation` | placed; no code writes it yet. By every pair that sets the log view, whoever writes it (a new primary, a backup that takes the view, a replica that recovers): the incarnation of the replica's own log at its head, which goes down when a truncate cut an incarnation entry. A record for the operator and for builds without the code: the replica never reads it back to decide | replica | refuses the start when not 0 |
+| 88..96 | u64 | `incarnation_at`: when the incarnation was decided, in milliseconds since the Unix epoch by the wall clock; 0 = never | placed; no code writes it yet. With `incarnation`, in the same pair: the decision time of the log's incarnation at its head. Never read back to decide. It is the decision time of `incarnation` (84..88), written with it as one pair. Carried unchanged while `incarnation` moves on, it would be stale, and fields written as one pair belong in one area class | replica | refuses the start when not 0 |
+| 96..2048 | 1,952 | the rest of the area that must be understood: zero, no field yet | never yet | | refuses the start when a byte is set |
+| 2048..2192 | 144 | the give-up record (below) | placed; no code writes it yet. By the pair of a view change in which the replica gives up its view for a reason the store gives | replica, for the store | carries it unchanged |
+| 2192..4092 | 1,900 | the rest of the carried area: zero, no field yet | never yet | | carries it unchanged |
+| 4092..4096 | u32 | CRC-32C of 0..4092 and then 4096 to the end of the file | at every write | wal | |
+| 4096..4096+L | L | the group area, which the wal does not read | by a pair given one | group code | `open` refuses it; `open_with_area` hands it up whole |
+| 4096+L..the end of the file | 8,192 − L, and the zeros to the end of the file | zero | never | wal | refuses the start when a byte is set |
+
+The give-up record: 2048..2056 the view of the newest batch in the
+replica's log when it last gave up its view for being behind, 0 for never;
+2056..2064 the view in which it last gave up for damage, 0 for never; 2064
+the number of ids used in the list, 0 to 15; 2065 flags, bit 0 when more
+damaged files were given up for than the list holds, the other bits 0;
+2066..2072 zero; 2072..2192 the list, 15 u64 ids of the damaged files
+given up for.
+
+**Whole.** A copy is whole when its file is one of those four lengths, its
+magic says version 4, its CRC matches and its generation is of its file's
+parity. An open reads both files and takes the whole copy of the highest
+generation, `t`, and never writes over it: a write over it cut short by a
+crash could leave the only copy of the newest generation as noise. A
+`superblock.new` that a crash or a failure left is removed first.
+
+- With no mark beside the files, every copy written since the last crash
+  was synced, and every file made since then ended in a good sync of the
+  directory. The open makes and removes an empty `superblock.new`, so that
+  a directory that refuses an empty file, which every write makes as its
+  mark, is found at the start, and syncs the directory and the file of the
+  copy taken. When the other copy is not whole, or does not hold all that
+  the copy taken holds but the commit point and its hash (every field a
+  replica relies on, the store's byte, the group area and the carried
+  area), the open writes the copy taken's state at `t + 1` over the other
+  file, under a mark of its own made in place of the empty file; otherwise
+  it writes nothing.
+- With the mark, a write began and its last sync did not succeed: the copy
+  it wrote may be in the cache and not on the disk, and after a sync of the
+  directory that failed, so may the name of a file. The open writes over
+  neither file. It makes the file of the copy taken anew, holding the bytes
+  read, then the other anew, holding the copy taken's state at `t + 1`,
+  each as `superblock.new`, synced, renamed over its name and the directory
+  synced, and then removes the mark. On a disk with no room for that, the
+  open is refused with the error of a full disk, naming the superblock, and
+  the mark is left: it never gives out a copy the disk may not hold.
+- At generation 0, and when the next generation would pass the last, the
+  open writes nothing at `t + 1`: a superblock made again stays at
+  generation 0, and the first write from generation 0 makes `superblock.1`
+  anew even when a file of that name holding no whole copy is already
+  there, so that a name left in doubt by a failed directory sync is synced
+  before `superblock` is written over. No open writes a file for its length
+  alone: a file of another of the four lengths, as a directory of another
+  write unit left it, is made anew at the directory's length by the next
+  write to it.
+- With `superblock` missing and no whole copy in `superblock.1`, the open
+  makes a new superblock at generation 0, all its fields zero: with the
+  mark made first, as `superblock.new`, synced, renamed, the directory
+  synced, then the mark removed. A making whose sync of the directory
+  fails leaves the mark, and the next open makes the files again. When no
+  copy is whole and `superblock` is there, the open fails and writes
+  nothing (D300); the replica then recovers from its peers.
+- An open in a directory that refuses an empty file is refused with an
+  error that names the superblock, and writes nothing.
+
+**Later fields.** A later field takes the next free offset of one of the
+two areas, aligned to 8 bytes, and keeps it. Its value 0 means what a build
+without it does. A field goes in the carried area, 2048..4092, only if a
+build that ignores it stays safe and it stays true when carried unchanged
+while the other fields move on; a build carries the bytes of that area it
+does not know into every write. Any other field goes in the area that must
+be understood, 88..2048, and a build refuses the start when a byte it does
+not know is set there. Every change of a field of either area is a pair.
+
+**Refused.** Both files are read before anything is written, and the open
+fails with an error of kind `Unsupported`, writing nothing and leaving
+both files as they are, when either holds:
+
+- a whole copy with something this version does not understand, as the
+  last column says;
+- a copy of a later version: magic `ZRSUP\0\0`, a version byte above 4, and
+  a CRC at 4092 that matches every other byte of a file whose length is a
+  multiple of 4,096. Run a build that reads it;
+- in `superblock`, a copy of formats 1, 2 or 3, which development builds
+  before this one wrote, in any layout they had: a copy of 512 bytes at the
+  start of the file or at half its length, the file 1,024 bytes long or
+  two write units of 512 to 65,536 bytes. Remove the replica's directory,
+  then start the replica without `new_group`, so that it recovers from its
+  peers.
+
+**What stays in every later version**, so that any build tells a version it
+does not read from damage: the two names, one copy in each; a file length
+that is a multiple of 4,096; the magic at 0..8 and the version at byte 7;
+the generation at 8..16 and its parity; the CRC at 4092..4096 over every
+other byte of the file; and the two areas for later fields, with their
+bounds and rules. A later version may change anything else.
 
 ## Snapshots and views
 
