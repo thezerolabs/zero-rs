@@ -3475,6 +3475,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 continue;
             };
             let asked_lsn = asked_ref.lsn();
+            let first_needed = if job.skip.is_some() {
+                asked_lsn
+            } else {
+                Lsn(asked_lsn.0.saturating_add(1))
+            };
             let job_mark = job.mark;
             let job_gate = job.gate;
             if asked_lsn > job_mark {
@@ -3492,14 +3497,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     job.token,
                     Outcome::Refused(Refusal::no_such_position()),
                 );
-            } else if {
-                let first_needed = if job.skip.is_some() {
-                    asked_lsn
-                } else {
-                    Lsn(asked_lsn.0.saturating_add(1))
-                };
-                first_needed < first
-            } {
+            } else if first_needed < first {
                 // Released while checking (or before): Subscribed with asked
                 // mark & run, then immediate Lagged at `first`.
                 let Some(job) = self.remove_job(job_id) else {

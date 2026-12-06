@@ -2531,7 +2531,8 @@ impl View {
 
 /// Checks each partition's opened log against earlier booked runs in parallel
 /// (one scoped thread per partition), writes this run's book entry once via
-/// [`Storage::runs`], and installs each engine's [`Run`] and [`RunHistory`].
+/// [`Storage::runs`], and returns each partition's [`Run`] and [`RunHistory`]
+/// for the caller to install before serving.
 ///
 /// An error saving the new book fails the open; a damaged or missing book, or
 /// a log read error during the open-time check, is returned for
