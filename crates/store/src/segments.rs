@@ -4493,6 +4493,192 @@ impl Parts {
     }
 }
 
+/// Verifies every format-4 replica log segment (`<seq>.rseg`) in `dir`
+/// strictly read-only.
+///
+/// Discovers the layout (unit size and secret) from the first intact segment
+/// header, verifies every subsequent segment shares the same unit, secret, and
+/// cluster id, validates all marks and frames (including bodies and padding),
+/// and reports any damaged frame or unsealed non-zero unit.
+pub fn verify_segments(
+    dir: &dyn Dir,
+    superblock: Option<&SuperblockState>,
+) -> io::Result<crate::util::ReplicaLogReport> {
+    use crate::util::{ReplicaLogReport, StoreFinding};
+
+    let mut report = ReplicaLogReport::default();
+    let mut seqs: Vec<(u64, String)> = dir
+        .list()?
+        .into_iter()
+        .filter_map(|name| segment_of(&name).map(|seq| (seq, name)))
+        .collect();
+    seqs.sort_unstable();
+
+    if seqs.is_empty() {
+        return Ok(report);
+    }
+
+    let mut layout: Option<(Layout, u32, u64)> = None;
+    for (seq, name) in &seqs {
+        let file = dir.open(name)?;
+        let len = file.len()?;
+        if len < 64 {
+            continue;
+        }
+        let mut head = [0u8; 64];
+        if !crate::util::read_full(&*file, 0, &mut head)? || head.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let unit = u32::from_le_bytes([head[56], head[57], head[58], head[59]]);
+        if Layout::new(unit, LogSecret::PUBLIC).is_none() || len < u64::from(unit) {
+            continue;
+        }
+        let mut first_unit = vec![0u8; unit as usize];
+        if !crate::util::read_full(&*file, 0, &mut first_unit)? {
+            continue;
+        }
+        if let Some((seg_hdr, u, secret)) = ReplicaSegment::inspect(&first_unit)
+            && seg_hdr.seq == *seq
+            && let Some(l) = Layout::new(u, secret)
+        {
+            let seg_units = (seg_hdr.size / u64::from(u)) as u32;
+            layout = Some((l, seg_units, seg_hdr.cluster_id));
+            break;
+        }
+    }
+
+    let Some((layout, seg_units, cluster_id)) = layout else {
+        for (_, name) in seqs {
+            let file = dir.open(&name)?;
+            let len = file.len()?;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut at = 0u64;
+            while at < len {
+                let want = (len - at).min(buf.len() as u64) as usize;
+                let _ = crate::util::read_full(&*file, at, &mut buf[..want])?;
+                report.bytes_checked += want as u64;
+                if let Some(pos) = buf[..want].iter().position(|&b| b != 0) {
+                    report.findings.push(StoreFinding::new(
+                        &name,
+                        at + pos as u64,
+                        "replica segment has no valid format-4 header",
+                    ));
+                    break;
+                }
+                at += want as u64;
+            }
+            report.files_checked += 1;
+        }
+        return Ok(report);
+    };
+
+    if let Some(sb) = superblock
+        && sb.cluster_id != 0
+        && sb.cluster_id != cluster_id
+    {
+        report.findings.push(StoreFinding::new(
+            seqs[0].1.clone(),
+            0,
+            format!(
+                "replica segment cluster id {cluster_id} does not match superblock cluster id {}",
+                sb.cluster_id
+            ),
+        ));
+    }
+
+    let seg_bytes = u64::from(seg_units) * layout.unit() as u64;
+    let mut prev_seq: Option<u64> = None;
+    for (seq, name) in seqs {
+        let file = dir.open(&name)?;
+        let len = file.len()?;
+        report.files_checked += 1;
+        report.bytes_checked += len;
+        if len > seg_bytes {
+            report.findings.push(StoreFinding::new(
+                &name,
+                seg_bytes,
+                format!("replica segment is {len} bytes, longer than expected {seg_bytes}"),
+            ));
+            continue;
+        }
+        let scanned = scan_segment(layout, seg_units, seq, len, 0, |at, dst| {
+            let _ = crate::util::read_full(&*file, at, dst)?;
+            Ok::<(), io::Error>(())
+        })?;
+        if scanned.is_zero() {
+            continue;
+        }
+        match scanned.header {
+            None => {
+                report.findings.push(StoreFinding::new(
+                    &name,
+                    0,
+                    format!("replica segment {seq} has a missing or damaged header"),
+                ));
+            }
+            Some(ref hdr) => {
+                if hdr.cluster_id != cluster_id {
+                    report.findings.push(StoreFinding::new(
+                        &name,
+                        0,
+                        format!(
+                            "replica segment {seq} belongs to cluster {}, expected {cluster_id}",
+                            hdr.cluster_id
+                        ),
+                    ));
+                }
+                if let Some(ps) = prev_seq
+                    && seq != ps + 1
+                {
+                    report.findings.push(StoreFinding::new(
+                        &name,
+                        0,
+                        format!("replica segment {} is missing before segment {seq}", ps + 1),
+                    ));
+                }
+                prev_seq = Some(seq);
+            }
+        }
+        for item in &scanned.items {
+            let offset = u64::from(item.at) * layout.unit() as u64;
+            match &item.kind {
+                ItemKind::Zero | ItemKind::Mark(_) => {}
+                ItemKind::Frame { header, whole } => {
+                    if !whole {
+                        report.findings.push(StoreFinding::new(
+                            &name,
+                            offset,
+                            format!(
+                                "replica batch frame at position {} fails body or padding check",
+                                header.first.0
+                            ),
+                        ));
+                    } else {
+                        let last = Lsn(header.first.0 + u64::from(header.count) - 1);
+                        if report.first_lsn.is_none_or(|f| header.first < f) {
+                            report.first_lsn = Some(header.first);
+                        }
+                        if report.last_lsn.is_none_or(|l| last > l) {
+                            report.last_lsn = Some(last);
+                        }
+                        report.batches_checked += 1;
+                        report.records_checked += u64::from(header.count);
+                    }
+                }
+                ItemKind::Other => {
+                    report.findings.push(StoreFinding::new(
+                        &name,
+                        offset,
+                        format!("unsealed non-zero unit at offset {offset}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::{Range, RangeInclusive};

@@ -265,6 +265,7 @@ pub mod fuzzing;
 mod reader;
 mod scrub;
 mod superblock;
+mod verify;
 mod wal;
 
 /// The format of a replica's log in segments, and the rule for the end of
@@ -282,7 +283,12 @@ pub use batch::{BatchError, BatchHeader, check_batch, encode_batch};
 pub use format::LogSecret;
 pub use reader::{BatchInfo, WalReader};
 pub use superblock::{
-    GROUP_AREA_MAX, SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, StoreKind,
-    Superblock, SuperblockState,
+    CopyStatus, GROUP_AREA_MAX, SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME,
+    StoreKind, Superblock, SuperblockReport, SuperblockState, mark_superblock_recovering,
+    verify_superblock,
+};
+pub use verify::{
+    CopiedSegment, SegmentSummary, WalFinding, WalReport, drop_prepared_above_gap, list_segments,
+    read_segment_header, scan_copied_segment, verify_wal,
 };
 pub use wal::{Wal, WalConfig};

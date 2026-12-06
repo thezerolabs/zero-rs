@@ -886,6 +886,216 @@ impl FileSnapshotStore {
     }
 }
 
+/// Summary produced by [`verify_snapshots`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotReport {
+    /// Number of `snap-<P>.snap` files checked.
+    pub snapshots_checked: u64,
+    /// Total bytes read and checked.
+    pub bytes_checked: u64,
+    /// Sorted list of positions of intact snapshot files.
+    pub positions: Vec<u64>,
+    /// Highest intact snapshot position, if any.
+    pub latest: Option<Lsn>,
+    /// Findings detected; empty means the snapshot directory is clean.
+    pub findings: Vec<crate::util::StoreFinding>,
+}
+
+impl SnapshotReport {
+    /// Returns `true` when no damage or anomaly was found.
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+/// Verifies every snapshot file in `dir` strictly read-only in bounded memory.
+///
+/// Checks the 32-byte header, header CRC-32C, format version, header position
+/// against the file name, exact file length, payload size limit, and full
+/// streamed payload CRC-32C. Flags leftover `.tmp`, `.unsynced`, and
+/// `received.part` files.
+pub fn verify_snapshots(dir: &dyn Dir) -> io::Result<SnapshotReport> {
+    use crate::util::StoreFinding;
+
+    let mut report = SnapshotReport::default();
+    let mut names = dir.list()?;
+    names.sort_unstable();
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for name in names {
+        if name == crate::batches::RECEIVED_SNAPSHOT {
+            report.findings.push(StoreFinding::new(
+                name,
+                0,
+                "leftover incomplete received snapshot file",
+            ));
+            continue;
+        }
+        let Some((lsn, kind)) = parse_name(&name) else {
+            continue;
+        };
+        match kind {
+            Kind::Temp => {
+                report.findings.push(StoreFinding::new(
+                    name,
+                    0,
+                    "leftover temporary snapshot file",
+                ));
+            }
+            Kind::Mark => {
+                report.findings.push(StoreFinding::new(
+                    name,
+                    0,
+                    "unsynced snapshot mark file is present",
+                ));
+            }
+            Kind::Snapshot => {
+                report.snapshots_checked += 1;
+                match verify_one_snapshot(dir, &name, lsn, &mut buf, &mut report.bytes_checked)? {
+                    Ok(()) => report.positions.push(lsn),
+                    Err((offset, detail)) => {
+                        report
+                            .findings
+                            .push(StoreFinding::new(name, offset, detail));
+                    }
+                }
+            }
+        }
+    }
+    report.positions.sort_unstable();
+    report.latest = report.positions.last().copied().map(Lsn);
+    Ok(report)
+}
+
+/// Returns `(position, filename)` for the newest intact snapshot in `dir` that
+/// has no `.unsynced` mark beside it, strictly read-only in bounded memory.
+pub fn latest_intact_snapshot(dir: &dyn Dir) -> io::Result<Option<(Lsn, String)>> {
+    let names = dir.list()?;
+    let mut marks = BTreeSet::new();
+    let mut snaps = Vec::new();
+    for name in names {
+        let Some((lsn, kind)) = parse_name(&name) else {
+            continue;
+        };
+        match kind {
+            Kind::Mark => {
+                marks.insert(lsn);
+            }
+            Kind::Snapshot => snaps.push((lsn, name)),
+            Kind::Temp => {}
+        }
+    }
+    snaps.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    let mut buf = vec![0u8; 64 * 1024];
+    for (lsn, name) in snaps {
+        if marks.contains(&lsn) {
+            continue;
+        }
+        let mut counted = 0u64;
+        match verify_one_snapshot(dir, &name, lsn, &mut buf, &mut counted) {
+            Ok(Ok(())) => return Ok(Some((Lsn(lsn), name))),
+            Ok(Err(_)) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+fn verify_one_snapshot(
+    dir: &dyn Dir,
+    name: &str,
+    lsn: u64,
+    buf: &mut [u8],
+    bytes_checked: &mut u64,
+) -> io::Result<Result<(), (u64, String)>> {
+    let file = dir.open(name)?;
+    let len = file.len()?;
+    if len < HEADER as u64 {
+        return Ok(Err((
+            0,
+            format!("snapshot file is shorter than its {HEADER}-byte header ({len} bytes)"),
+        )));
+    }
+    let mut hdr = [0u8; HEADER];
+    if !read_full(&*file, 0, &mut hdr)? {
+        return Ok(Err((
+            0,
+            "snapshot file ended inside its header".to_string(),
+        )));
+    }
+    *bytes_checked += HEADER as u64;
+    if hdr[0..4] != MAGIC {
+        return Ok(Err((0, "snapshot header has wrong magic".to_string())));
+    }
+    let stored_hcrc = le_u32(&hdr, 28);
+    let found_hcrc = crc32c(&hdr[..28]);
+    if stored_hcrc != found_hcrc {
+        return Ok(Err((
+            0,
+            format!(
+                "snapshot header fails its checksum (expected {stored_hcrc:08x}, found {found_hcrc:08x})"
+            ),
+        )));
+    }
+    let version = le_u32(&hdr, 4);
+    if version != VERSION {
+        return Ok(Err((
+            4,
+            format!("snapshot format version {version}; this code reads version {VERSION}"),
+        )));
+    }
+    let hdr_lsn = le_u64(&hdr, 8);
+    if hdr_lsn != lsn {
+        return Ok(Err((
+            8,
+            format!("snapshot header names position {hdr_lsn}, filename says {lsn}"),
+        )));
+    }
+    let payload_len = le_u64(&hdr, 16);
+    if payload_len != len - HEADER as u64 {
+        return Ok(Err((
+            16,
+            format!(
+                "snapshot header declares {payload_len} payload bytes, file holds {}",
+                len - HEADER as u64
+            ),
+        )));
+    }
+    if payload_len > DEFAULT_MAX_SNAPSHOT_BYTES {
+        return Ok(Err((
+            16,
+            format!(
+                "snapshot payload is {payload_len} bytes, over the limit of {DEFAULT_MAX_SNAPSHOT_BYTES}"
+            ),
+        )));
+    }
+    let stored_pcrc = le_u32(&hdr, 24);
+    let mut crc = 0u32;
+    let mut at = HEADER as u64;
+    while at < len {
+        let want = (len - at).min(buf.len() as u64) as usize;
+        if !read_full(&*file, at, &mut buf[..want])? {
+            return Ok(Err((
+                at,
+                format!("snapshot file ended unexpectedly at offset {at}"),
+            )));
+        }
+        crc = zr_base::crc::crc32c_append(crc, &buf[..want]);
+        *bytes_checked += want as u64;
+        at += want as u64;
+    }
+    if crc != stored_pcrc {
+        return Ok(Err((
+            HEADER as u64,
+            format!(
+                "snapshot payload fails its checksum (expected {stored_pcrc:08x}, found {crc:08x})"
+            ),
+        )));
+    }
+    Ok(Ok(()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

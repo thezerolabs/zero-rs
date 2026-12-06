@@ -968,6 +968,17 @@ impl Dir for StdDir {
         Ok(Arc::new(self.child(name)?))
     }
 
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        check_name(name)?;
+        let path = self.path.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_dir() => Ok(Some(Arc::new(self.child(name)?))),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         if let Err(e) = check_name(name) {
             return Box::new(Ready(Some(Err(e))));
@@ -1144,6 +1155,29 @@ impl Dir for StdDir {
 }
 
 impl StdDir {
+    /// Whether the exclusive lock file `name` in `path` is currently held by
+    /// this process or another. Never creates the file or directory.
+    pub fn is_locked(path: impl AsRef<Path>, name: &str) -> io::Result<bool> {
+        check_name(name)?;
+        let path = path.as_ref();
+        let dir = fs::metadata(path)?;
+        let place = (dir.dev(), dir.ino(), name.to_string());
+        if held_locks().contains(&place) {
+            return Ok(true);
+        }
+        let lock_path = path.join(name);
+        let file = match fs::File::open(&lock_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     /// The exclusive `flock` of the file `name`, created empty if it is not
     /// there, without waiting ([`Dir::lock`]), once this process's record of
     /// the locks it holds ([`HELD`]) has taken its place: a lock of this

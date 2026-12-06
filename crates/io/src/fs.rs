@@ -76,6 +76,17 @@ pub trait Dir: Send + Sync + 'static {
     /// which the caller does.
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>>;
 
+    /// Opens a directory inside this one only if it already exists, never
+    /// creating it. Returns `Ok(None)` when `name` is absent or is not a
+    /// directory.
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this directory cannot probe subdirectories without creating them",
+        ))
+    }
+
     /// Starts creating a file of `len` zero bytes that is durable, name and
     /// content, by the time the returned handle reports success. The work
     /// happens away from the caller's thread where the backend can manage it.

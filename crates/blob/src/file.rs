@@ -3009,6 +3009,303 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// A single issue reported while verifying a blob store directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobFinding {
+    /// Relative path inside the blob store directory (for example `ab/<hash>-<len>.blob`).
+    pub file: String,
+    /// Byte offset where the issue was observed, or `0` for whole-file issues.
+    pub offset: u64,
+    /// Human-readable description of the issue.
+    pub detail: String,
+}
+
+impl BlobFinding {
+    fn new(file: impl Into<String>, offset: u64, detail: impl Into<String>) -> Self {
+        Self {
+            file: file.into(),
+            offset,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Summary produced by [`verify_blobs`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlobReport {
+    /// Number of committed blob files verified across shard subdirectories.
+    pub blobs_checked: u64,
+    /// Number of staged blob files verified in the root directory.
+    pub staged_checked: u64,
+    /// Number of `pinned-<partition>.lsn` mark files verified.
+    pub pinned_marks_checked: u64,
+    /// Whether `swept.time` was present and verified intact.
+    pub swept_checked: bool,
+    /// Total bytes read and checked.
+    pub bytes_checked: u64,
+    /// Findings detected; empty means the blob store directory is clean.
+    pub findings: Vec<BlobFinding>,
+}
+
+impl BlobReport {
+    /// Returns `true` when no damage or anomaly was found.
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+fn is_pinned_name(name: &str) -> bool {
+    name.strip_prefix("pinned-")
+        .and_then(|rest| rest.strip_suffix(".lsn"))
+        .is_some_and(|digits| digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Verifies every blob, staged blob, and mark file in `dir` strictly read-only
+/// in bounded memory.
+///
+/// Missing shard subdirectories (`00`..`ff`) are skipped without being created
+/// (using [`Dir::open_subdir`]). Every blob file is checked for exact length,
+/// 52-byte header checksum (and content-hash-to-filename match unless `keyed`
+/// is `true` for tenant-keyed stores), every 64 KiB chunk CRC-32C, and full
+/// streamed SHA-256 of the content against the header's digest.
+pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
+    let mut report = BlobReport::default();
+    let mut names = dir.list()?;
+    names.sort_unstable();
+    let namer = (!keyed).then_some(Namer::Shared);
+    let mut frame = Vec::new();
+
+    for name in names {
+        if name == SWEPT {
+            match read_mark(dir, &name, SWEPT_MAGIC) {
+                Ok(Mark::Holds(_)) => {
+                    report.swept_checked = true;
+                    report.bytes_checked += MARK_LEN as u64;
+                }
+                Ok(Mark::Damaged) => {
+                    report.findings.push(BlobFinding::new(
+                        name,
+                        0,
+                        "swept.time mark is damaged or truncated",
+                    ));
+                }
+                Ok(Mark::Missing) => {}
+                Err(StoreError::Io(e)) => return Err(e),
+                Err(other) => report
+                    .findings
+                    .push(BlobFinding::new(name, 0, other.to_string())),
+            }
+        } else if name == SWEPT_TMP
+            || name == INCOMING
+            || is_write_name(&name)
+            || is_pinned_tmp(&name)
+        {
+            report.findings.push(BlobFinding::new(
+                name,
+                0,
+                "leftover temporary blob store file",
+            ));
+        } else if is_pinned_name(&name) {
+            match read_mark(dir, &name, PINNED_MAGIC) {
+                Ok(Mark::Holds(_)) => {
+                    report.pinned_marks_checked += 1;
+                    report.bytes_checked += MARK_LEN as u64;
+                }
+                Ok(Mark::Damaged) => {
+                    report.findings.push(BlobFinding::new(
+                        name,
+                        0,
+                        "pinned mark is damaged or truncated",
+                    ));
+                }
+                Ok(Mark::Missing) => {}
+                Err(StoreError::Io(e)) => return Err(e),
+                Err(other) => report
+                    .findings
+                    .push(BlobFinding::new(name, 0, other.to_string())),
+            }
+        } else if name.starts_with("staged-") && name.ends_with(".blob") {
+            let Some((_, blob)) = parse_staged(&name) else {
+                report
+                    .findings
+                    .push(BlobFinding::new(name, 0, "malformed staged blob filename"));
+                continue;
+            };
+            report.staged_checked += 1;
+            verify_one_blob(
+                dir,
+                &name,
+                &name,
+                &blob,
+                namer.as_ref(),
+                &mut frame,
+                &mut report.bytes_checked,
+                &mut report.findings,
+            )?;
+        }
+    }
+
+    for shard in 0..SHARDS {
+        let shard_name = format!("{shard:02x}");
+        let Some(sub) = dir.open_subdir(&shard_name)? else {
+            continue;
+        };
+        let mut files = sub.list()?;
+        files.sort_unstable();
+        for name in files {
+            let rel = format!("{shard_name}/{name}");
+            if name == INCOMING || name.ends_with(".tmp") {
+                report.findings.push(BlobFinding::new(
+                    rel,
+                    0,
+                    "leftover temporary file in blob shard",
+                ));
+                continue;
+            }
+            if !name.ends_with(".blob") {
+                continue;
+            }
+            let Some(blob) = parse_blob_name(&name, shard) else {
+                report.findings.push(BlobFinding::new(
+                    rel,
+                    0,
+                    "malformed or misplaced blob filename in shard",
+                ));
+                continue;
+            };
+            report.blobs_checked += 1;
+            verify_one_blob(
+                &*sub,
+                &name,
+                &rel,
+                &blob,
+                namer.as_ref(),
+                &mut frame,
+                &mut report.bytes_checked,
+                &mut report.findings,
+            )?;
+        }
+    }
+
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_one_blob(
+    dir: &dyn Dir,
+    name: &str,
+    label: &str,
+    blob: &BlobRef,
+    namer: Option<&Namer>,
+    frame: &mut Vec<u8>,
+    bytes_checked: &mut u64,
+    findings: &mut Vec<BlobFinding>,
+) -> io::Result<()> {
+    let file = dir.open(name)?;
+    let len = file.len()?;
+    let expected_len = file_len(blob.len);
+    if len != expected_len {
+        let how = if len < expected_len {
+            "shorter"
+        } else {
+            "longer"
+        };
+        findings.push(BlobFinding::new(
+            label,
+            0,
+            format!("blob is {len} bytes, {how} than the {expected_len} bytes its name declares"),
+        ));
+        return Ok(());
+    }
+    let mut found = [0u8; HEADER];
+    if !read_full(&*file, 0, &mut found)? {
+        findings.push(BlobFinding::new(label, 0, "blob ends inside its header"));
+        return Ok(());
+    }
+    *bytes_checked += HEADER as u64;
+    let (content, expected) = match check_header(&found, blob, namer) {
+        Ok(checked) => checked,
+        Err((what, _)) => {
+            findings.push(BlobFinding::new(label, 0, format!("blob header {what}")));
+            return Ok(());
+        }
+    };
+    let header_crc = le_u32(&expected, 48);
+    let mut hasher = Sha256::new();
+    let chunks = chunk_count(blob.len);
+    for index in 0..chunks {
+        let offset = HEADER as u64 + index * (CHUNK as u64 + 4);
+        match read_chunk(&*file, blob.len, header_crc, index, frame)? {
+            Chunk::Whole => {
+                let size = frame.len() - 4;
+                hasher.update(&frame[..size]);
+                *bytes_checked += frame.len() as u64;
+            }
+            Chunk::Short => {
+                findings.push(BlobFinding::new(
+                    label,
+                    offset,
+                    format!("blob ends inside chunk {index}"),
+                ));
+                return Ok(());
+            }
+            Chunk::Bad { stored, found } => {
+                findings.push(BlobFinding::new(
+                    label,
+                    offset,
+                    format!(
+                        "blob chunk {index} fails its checksum (expected {stored:08x}, found {found:08x})"
+                    ),
+                ));
+                return Ok(());
+            }
+        }
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    if digest != content.hash {
+        findings.push(BlobFinding::new(
+            label,
+            HEADER as u64,
+            format!(
+                "blob content SHA-256 mismatch (expected {}, found {})",
+                hex(&content.hash),
+                hex(&digest)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Incremental SHA-256 hasher for streaming file checksums in bounded memory.
+#[derive(Clone, Default)]
+pub struct StreamSha256 {
+    inner: Sha256,
+}
+
+impl StreamSha256 {
+    /// Creates a new incremental SHA-256 hasher.
+    pub fn new() -> Self {
+        Self {
+            inner: Sha256::new(),
+        }
+    }
+
+    /// Feeds `data` into the digest.
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// Finalizes and returns the 32-byte digest.
+    pub fn finish(self) -> [u8; 32] {
+        self.inner.finalize().into()
+    }
+
+    /// Finalizes and returns the digest as 64 lowercase hexadecimal characters.
+    pub fn finish_hex(self) -> String {
+        hex(&self.finish())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

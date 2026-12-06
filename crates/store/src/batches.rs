@@ -850,6 +850,269 @@ impl LogReader for BatchReader {
     }
 }
 
+/// Inspects a single `<first>.batch` file strictly read-only in bounded memory.
+///
+/// Returns `Ok(Some(header))` when the persist record sector and format-2 batch
+/// frame are both intact, agree on `header`, start at `first`, pass their
+/// checksums, and contain exact length-prefixed record framing.
+pub fn inspect_batch_file(
+    file: &dyn File,
+    first: u64,
+) -> io::Result<Result<zr_wal::BatchHeader, (u64, String)>> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut counted = 0u64;
+    verify_one_batch_file(file, first, &mut buf, &mut counted)
+}
+
+/// Verifies every `<first>.batch` file in `dir` strictly read-only in bounded
+/// memory.
+///
+/// Checks each file's 512-byte persist record, format-2 batch header, exact
+/// length, streamed body CRC-32C and record framing, position/chain continuity,
+/// and (when `superblock` is provided and not recovering) that the commit point
+/// and its chain hash are reached. Ignores the normal preallocated `spare.part`.
+pub fn verify_batches(
+    dir: &dyn Dir,
+    superblock: Option<&SuperblockState>,
+) -> io::Result<crate::util::ReplicaLogReport> {
+    use crate::util::{ReplicaLogReport, StoreFinding};
+
+    let mut report = ReplicaLogReport::default();
+    let mut names: Vec<(u64, String)> = dir
+        .list()?
+        .into_iter()
+        .filter_map(|name| batch_of(&name).map(|first| (first, name)))
+        .collect();
+    names.sort_unstable();
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut expected_next = superblock.map(|sb| sb.base.0 + 1);
+    let mut expected_parent = superblock.map(|sb| sb.base_chain_hash);
+    let mut commit_matched = superblock.is_some_and(|sb| sb.recovering || sb.commit_lsn == sb.base);
+    let commit_target = superblock
+        .filter(|sb| !sb.recovering && sb.commit_lsn > sb.base)
+        .map(|sb| (sb.commit_lsn.0, sb.commit_chain_hash));
+
+    for (first, name) in names {
+        if let Some(sb) = superblock
+            && first <= sb.base.0
+        {
+            report.findings.push(StoreFinding::new(
+                name,
+                0,
+                format!(
+                    "leftover released batch file at {first} at or below superblock base {}",
+                    sb.base.0
+                ),
+            ));
+            continue;
+        }
+        let file = dir.open(&name)?;
+        report.files_checked += 1;
+        match verify_one_batch_file(&*file, first, &mut buf, &mut report.bytes_checked)? {
+            Ok(h) => {
+                if let Some(want_first) = expected_next
+                    && h.first.0 != want_first
+                {
+                    report.findings.push(StoreFinding::new(
+                        &name,
+                        BATCH_AT,
+                        format!("batch starts at {}, expected {want_first}", h.first.0),
+                    ));
+                }
+                if let Some(want_parent) = expected_parent
+                    && h.parent != want_parent
+                {
+                    report.findings.push(StoreFinding::new(
+                        &name,
+                        BATCH_AT,
+                        format!(
+                            "batch at {} breaks chain (expected {:016x}, found {:016x})",
+                            h.first.0, want_parent, h.parent
+                        ),
+                    ));
+                }
+                let batch_last = h.first.0 + u64::from(h.count) - 1;
+                let hash = h.hash();
+                if let Some((c_lsn, c_hash)) = commit_target
+                    && batch_last == c_lsn
+                {
+                    commit_matched = true;
+                    if hash != c_hash {
+                        report.findings.push(StoreFinding::new(
+                            &name,
+                            BATCH_AT,
+                            format!(
+                                "chain hash at commit position {c_lsn} is {hash:016x}, superblock says {c_hash:016x}"
+                            ),
+                        ));
+                    }
+                }
+                if report.first_lsn.is_none() {
+                    report.first_lsn = Some(h.first);
+                }
+                report.last_lsn = Some(Lsn(batch_last));
+                report.batches_checked += 1;
+                report.records_checked += u64::from(h.count);
+                expected_next = Some(batch_last + 1);
+                expected_parent = Some(hash);
+            }
+            Err((offset, detail)) => {
+                report
+                    .findings
+                    .push(StoreFinding::new(name, offset, detail));
+                expected_next = None;
+                expected_parent = None;
+            }
+        }
+    }
+
+    if let Some((c_lsn, _)) = commit_target
+        && !commit_matched
+    {
+        report.findings.push(StoreFinding::new(
+            batch_file(c_lsn),
+            0,
+            format!(
+                "replica log does not reach superblock commit position {c_lsn} (last found: {})",
+                report.last_lsn.map_or(0, |l| l.0)
+            ),
+        ));
+    }
+
+    Ok(report)
+}
+
+fn verify_one_batch_file(
+    file: &dyn File,
+    first: u64,
+    buf: &mut [u8],
+    bytes_checked: &mut u64,
+) -> io::Result<Result<zr_wal::BatchHeader, (u64, String)>> {
+    use zr_wal::batch::{BATCH_HEADER, decode_batch_header};
+
+    let len = file.len()?;
+    if len == 0 {
+        return Ok(Err((0, "empty leftover batch file".to_string())));
+    }
+    if len < BATCH_AT + BATCH_HEADER as u64 {
+        return Ok(Err((0, format!("batch file is truncated ({len} bytes)"))));
+    }
+    let mut sector = [0u8; SECTOR];
+    if !crate::util::read_full(file, 0, &mut sector)? {
+        return Ok(Err((
+            0,
+            "batch file ended inside persist record".to_string(),
+        )));
+    }
+    *bytes_checked += SECTOR as u64;
+    let persist = match files::record_of(&sector, first) {
+        files::Record::Whole(h) => h,
+        files::Record::Zero => {
+            return Ok(Err((
+                0,
+                "persist record is zero (incomplete or unpersisted append)".to_string(),
+            )));
+        }
+        files::Record::Damaged => {
+            return Ok(Err((0, "persist record sector is damaged".to_string())));
+        }
+    };
+    let mut frame_hdr = [0u8; BATCH_HEADER];
+    if !crate::util::read_full(file, BATCH_AT, &mut frame_hdr)? {
+        return Ok(Err((
+            BATCH_AT,
+            "batch file ended inside batch header".to_string(),
+        )));
+    }
+    *bytes_checked += BATCH_HEADER as u64;
+    let h = match decode_batch_header(&frame_hdr) {
+        Ok(h) => h,
+        Err(e) => return Ok(Err((BATCH_AT, format!("batch header is damaged: {e}")))),
+    };
+    if h.first.0 != first {
+        return Ok(Err((
+            BATCH_AT,
+            format!(
+                "batch header names position {}, filename says {first}",
+                h.first.0
+            ),
+        )));
+    }
+    if h != persist {
+        return Ok(Err((
+            0,
+            "persist record header does not match batch frame header".to_string(),
+        )));
+    }
+    let body_at = BATCH_AT + BATCH_HEADER as u64;
+    let expected_len = body_at + u64::from(h.body_len);
+    if len != expected_len {
+        return Ok(Err((
+            body_at,
+            format!("batch file is {len} bytes, expected {expected_len}"),
+        )));
+    }
+    // Stream body in fixed chunks checking CRC-32C and exact record framing.
+    let mut crc = 0u32;
+    let mut at = body_at;
+    let mut rem_records = h.count;
+    let mut len_bytes = [0u8; 4];
+    let mut len_have = 0usize;
+    let mut payload_left = 0u64;
+    let mut bad_frame = false;
+    while at < expected_len {
+        let want = (expected_len - at).min(buf.len() as u64) as usize;
+        if !crate::util::read_full(file, at, &mut buf[..want])? {
+            return Ok(Err((
+                at,
+                format!("batch file ended unexpectedly at offset {at}"),
+            )));
+        }
+        crc = zr_base::crc::crc32c_append(crc, &buf[..want]);
+        *bytes_checked += want as u64;
+        let mut slice = &buf[..want];
+        while !slice.is_empty() && !bad_frame {
+            if payload_left > 0 {
+                let take = (slice.len() as u64).min(payload_left) as usize;
+                payload_left -= take as u64;
+                slice = &slice[take..];
+                continue;
+            }
+            if rem_records == 0 {
+                bad_frame = true;
+                break;
+            }
+            let take = (4 - len_have).min(slice.len());
+            len_bytes[len_have..len_have + take].copy_from_slice(&slice[..take]);
+            len_have += take;
+            slice = &slice[take..];
+            if len_have == 4 {
+                payload_left = u64::from(u32::from_le_bytes(len_bytes));
+                len_have = 0;
+                rem_records -= 1;
+            }
+        }
+        at += want as u64;
+    }
+    if crc != h.body_crc {
+        return Ok(Err((
+            body_at,
+            format!(
+                "batch body fails its checksum (expected {:08x}, found {crc:08x})",
+                h.body_crc
+            ),
+        )));
+    }
+    if bad_frame || rem_records != 0 || len_have != 0 || payload_left != 0 {
+        return Ok(Err((
+            body_at,
+            "batch body is not valid framed records".to_string(),
+        )));
+    }
+    Ok(Ok(h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

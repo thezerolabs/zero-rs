@@ -3250,6 +3250,693 @@ impl ViewReader for FileViewReader {
     }
 }
 
+/// Summary produced by [`verify_view`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewReport {
+    /// Number of base files (`view-<G>.base`) checked.
+    pub bases_checked: u64,
+    /// Number of journal files (`view-<G>.journal`) checked.
+    pub journals_checked: u64,
+    /// Number of journal records (`ZRVR` / `ZRVC`) checked.
+    pub records_checked: u64,
+    /// Total bytes read and checked.
+    pub bytes_checked: u64,
+    /// Highest generation present in the directory, if any.
+    pub generation: Option<u64>,
+    /// Checkpoint reached by the highest clean generation, if any.
+    pub checkpoint: Option<Lsn>,
+    /// Whether `view.open` mark is present (unclean stop).
+    pub open_mark: bool,
+    /// Findings detected; empty means the view directory is clean.
+    pub findings: Vec<crate::util::StoreFinding>,
+}
+
+impl ViewReport {
+    /// Returns `true` when no damage or anomaly was found.
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+/// Verifies every base file and journal file in a [`FileViewStore`] directory
+/// strictly read-only in bounded memory.
+///
+/// Base files of versions 1 and 2 and journal files of versions 1 and 2 are
+/// streamed without materializing the in-memory map. Flags leftover `.tmp`
+/// files, `view.open` marks, missing base files for generations above 0,
+/// checksum failures, key-order errors, checkpoint regressions, framing errors,
+/// damaged padding, and truncated or corrupt tails.
+pub fn verify_view(dir: &dyn Dir) -> io::Result<ViewReport> {
+    use crate::util::StoreFinding;
+    use std::collections::BTreeSet;
+
+    let mut report = ViewReport::default();
+    let mut names = dir.list()?;
+    names.sort_unstable();
+
+    let mut bases = BTreeSet::new();
+    let mut journals = BTreeSet::new();
+    for name in &names {
+        if name == MARK_NAME {
+            report.open_mark = true;
+            report.findings.push(StoreFinding::new(
+                name,
+                0,
+                "view.open mark is present (view was not closed cleanly)",
+            ));
+            continue;
+        }
+        let Some((generation, kind)) = parse_name(name) else {
+            continue;
+        };
+        match kind {
+            Kind::Temp => {
+                report
+                    .findings
+                    .push(StoreFinding::new(name, 0, "leftover temporary view file"));
+            }
+            Kind::Base => {
+                bases.insert(generation);
+            }
+            Kind::Journal => {
+                journals.insert(generation);
+            }
+        }
+    }
+
+    let mut gens = BTreeSet::new();
+    gens.extend(&bases);
+    gens.extend(&journals);
+    report.generation = gens.iter().next_back().copied();
+
+    let mut base_checkpoints = BTreeMap::new();
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for &g in &bases {
+        let name = base_name(g);
+        report.bases_checked += 1;
+        match verify_base_streaming(dir, &name, g, &mut buf, &mut report.bytes_checked)? {
+            Ok(cp) => {
+                base_checkpoints.insert(g, cp);
+            }
+            Err((offset, detail)) => {
+                report
+                    .findings
+                    .push(StoreFinding::new(name, offset, detail));
+            }
+        }
+    }
+
+    for &g in &journals {
+        let name = journal_name(g);
+        if g > 0 && !bases.contains(&g) {
+            report.findings.push(StoreFinding::new(
+                base_name(g),
+                0,
+                format!("base file for generation {g} is missing beside {name}"),
+            ));
+        }
+        report.journals_checked += 1;
+        let start_cp = base_checkpoints.get(&g).copied().unwrap_or(0);
+        match verify_journal_streaming(
+            dir,
+            &name,
+            g,
+            start_cp,
+            &mut buf,
+            &mut report.records_checked,
+            &mut report.bytes_checked,
+        )? {
+            Ok(end_cp) => {
+                if report.generation == Some(g) {
+                    report.checkpoint = Some(Lsn(end_cp));
+                }
+            }
+            Err((offset, detail)) => {
+                report
+                    .findings
+                    .push(StoreFinding::new(name, offset, detail));
+            }
+        }
+    }
+
+    if let Some(latest_g) = report.generation
+        && report.checkpoint.is_none()
+        && let Some(&cp) = base_checkpoints.get(&latest_g)
+    {
+        report.checkpoint = Some(Lsn(cp));
+    }
+
+    Ok(report)
+}
+
+fn verify_base_streaming(
+    dir: &dyn Dir,
+    name: &str,
+    generation: u64,
+    buf: &mut [u8],
+    bytes_checked: &mut u64,
+) -> io::Result<Result<u64, (u64, String)>> {
+    let file = dir.open(name)?;
+    let len = file.len()?;
+    let mut header = [0u8; BASE_HEADER];
+    if len < BASE_HEADER as u64 || !read_full(&*file, 0, &mut header)? {
+        return Ok(Err((0, "base file is shorter than its header".to_string())));
+    }
+    *bytes_checked += BASE_HEADER as u64;
+    if header[0..4] != BASE_MAGIC || le_u32(&header, 44) != crc32c(&header[..44]) {
+        return Ok(Err((0, "base file header is damaged".to_string())));
+    }
+    let version = le_u32(&header, 4);
+    if version != VERSION && version != BASE_VERSION_PARTS {
+        return Ok(Err((
+            4,
+            format!(
+                "base format version {version}; this code reads versions {VERSION} and \
+                 {BASE_VERSION_PARTS}"
+            ),
+        )));
+    }
+    let hdr_gen = le_u64(&header, 8);
+    if hdr_gen != generation {
+        return Ok(Err((
+            8,
+            format!("base header says generation {hdr_gen}, filename says {generation}"),
+        )));
+    }
+    let header_cp = le_u64(&header, 16);
+    let count = le_u64(&header, 24);
+    let body_len = le_u64(&header, 32);
+    let stored_crc = le_u32(&header, 40);
+    if body_len != len - BASE_HEADER as u64 {
+        return Ok(Err((
+            32,
+            format!(
+                "base header declares {body_len} body bytes, file holds {}",
+                len - BASE_HEADER as u64
+            ),
+        )));
+    }
+
+    let mut at = BASE_HEADER as u64;
+    let mut crc = 0u32;
+
+    if version == VERSION {
+        if count > body_len / 8 {
+            return Ok(Err((
+                24,
+                format!("base header says {count} entries, more than {body_len} bytes can hold"),
+            )));
+        }
+        let mut prev_key: Option<(u64, u64)> = None;
+        let mut prev_inline = Vec::new();
+        let mut cur_inline = Vec::new();
+        for index in 0..count {
+            if len - at < 8 {
+                return Ok(Err((at, format!("base file ends before entry {index}"))));
+            }
+            let mut lens = [0u8; 8];
+            if !read_full(&*file, at, &mut lens)? {
+                return Ok(Err((at, format!("base file ends before entry {index}"))));
+            }
+            crc = crc32c_append(crc, &lens);
+            *bytes_checked += 8;
+            at += 8;
+            let key_len = u64::from(le_u32(&lens, 0));
+            let val_len = u64::from(le_u32(&lens, 4));
+            let Some(kv_len) = key_len.checked_add(val_len) else {
+                return Ok(Err((at, format!("entry {index} length overflows"))));
+            };
+            if kv_len > len - at {
+                return Ok(Err((at, format!("entry {index} is longer than the file"))));
+            }
+            let key_off = at;
+            const INLINE_CAP: u64 = 4096;
+            if key_len <= INLINE_CAP {
+                cur_inline.resize(key_len as usize, 0);
+                if !read_full(&*file, at, &mut cur_inline)? {
+                    return Ok(Err((at, format!("base file ends inside entry {index}"))));
+                }
+                crc = crc32c_append(crc, &cur_inline);
+                *bytes_checked += key_len;
+                at += key_len;
+                if let Some((poff, plen)) = prev_key {
+                    let ordered = if plen <= INLINE_CAP {
+                        prev_inline.as_slice() < cur_inline.as_slice()
+                    } else {
+                        compare_file_ranges(&*file, poff, plen, key_off, key_len)?
+                            == std::cmp::Ordering::Less
+                    };
+                    if !ordered {
+                        return Ok(Err((key_off, format!("entry {index} is out of key order"))));
+                    }
+                }
+                std::mem::swap(&mut prev_inline, &mut cur_inline);
+            } else {
+                if !stream_crc_range(&*file, at, key_len, buf, &mut crc, bytes_checked)? {
+                    return Ok(Err((at, format!("base file ends inside entry {index}"))));
+                }
+                at += key_len;
+                if let Some((poff, plen)) = prev_key
+                    && compare_file_ranges(&*file, poff, plen, key_off, key_len)?
+                        != std::cmp::Ordering::Less
+                {
+                    return Ok(Err((key_off, format!("entry {index} is out of key order"))));
+                }
+                prev_inline.clear();
+            }
+            prev_key = Some((key_off, key_len));
+            if !stream_crc_range(&*file, at, val_len, buf, &mut crc, bytes_checked)? {
+                return Ok(Err((at, format!("base file ends inside entry {index}"))));
+            }
+            at += val_len;
+        }
+        if at != len {
+            return Ok(Err((
+                at,
+                format!("{} trailing bytes follow last entry", len - at),
+            )));
+        }
+        if crc != stored_crc {
+            return Ok(Err((
+                BASE_HEADER as u64,
+                format!(
+                    "base entries fail their checksum (expected {stored_crc:08x}, found {crc:08x})"
+                ),
+            )));
+        }
+        return Ok(Ok(header_cp));
+    }
+
+    // Version 2: parts, each formatted as a u32 length + journal record payload.
+    if count > body_len / (4 + RECORD_FIXED as u64) {
+        return Ok(Err((
+            24,
+            format!("base header says {count} parts, more than {body_len} bytes can hold"),
+        )));
+    }
+    let mut checkpoint = 0u64;
+    for index in 0..count {
+        if len - at < 4 {
+            return Ok(Err((at, format!("base file ends before part {index}"))));
+        }
+        let mut prefix = [0u8; 4];
+        if !read_full(&*file, at, &mut prefix)? {
+            return Ok(Err((at, format!("base file ends before part {index}"))));
+        }
+        crc = crc32c_append(crc, &prefix);
+        *bytes_checked += 4;
+        at += 4;
+        let part_len = u64::from(le_u32(&prefix, 0));
+        if part_len > len - at {
+            return Ok(Err((at, format!("part {index} is longer than the file"))));
+        }
+        match stream_check_record_payload(
+            &*file,
+            at,
+            part_len,
+            checkpoint,
+            buf,
+            &mut crc,
+            bytes_checked,
+        )? {
+            Ok(next_cp) => checkpoint = next_cp,
+            Err(why) => return Ok(Err((at, format!("part {index} {why}")))),
+        }
+        at += part_len;
+    }
+    if at != len {
+        return Ok(Err((
+            at,
+            format!("{} trailing bytes follow last part", len - at),
+        )));
+    }
+    if crc != stored_crc {
+        return Ok(Err((
+            BASE_HEADER as u64,
+            format!("base parts fail their checksum (expected {stored_crc:08x}, found {crc:08x})"),
+        )));
+    }
+    if checkpoint != header_cp {
+        return Ok(Err((
+            16,
+            format!("base header says checkpoint {header_cp}, parts end at {checkpoint}"),
+        )));
+    }
+    Ok(Ok(header_cp))
+}
+
+fn verify_journal_streaming(
+    dir: &dyn Dir,
+    name: &str,
+    generation: u64,
+    start_cp: u64,
+    buf: &mut [u8],
+    records_checked: &mut u64,
+    bytes_checked: &mut u64,
+) -> io::Result<Result<u64, (u64, String)>> {
+    let file = dir.open(name)?;
+    let len = file.len()?;
+    let corrupt = |what: String| StoreError::Corrupt(what);
+    let layout = match read_journal_header(&*file, len, generation, &corrupt) {
+        Ok(layout) => layout,
+        Err(StoreError::Corrupt(why)) => return Ok(Err((0, why))),
+        Err(StoreError::Io(e)) => return Err(e),
+        Err(other) => return Ok(Err((0, other.to_string()))),
+    };
+    *bytes_checked += layout.start;
+
+    let mut at = layout.start;
+    let mut checkpoint = start_cp;
+    let mut last_original: Option<(u64, u32)> = None;
+
+    while at < len {
+        if len - at < RECORD_HEADER as u64 {
+            return Ok(Err((
+                at,
+                format!("journal record header at offset {at} is truncated"),
+            )));
+        }
+        let mut hdr = [0u8; RECORD_HEADER];
+        if !read_full(&*file, at, &mut hdr)? {
+            return Ok(Err((
+                at,
+                format!("journal ended inside record header at offset {at}"),
+            )));
+        }
+        *bytes_checked += RECORD_HEADER as u64;
+        let Some(kind) = record_kind(&hdr, generation, at) else {
+            return Ok(Err((
+                at,
+                format!("journal record at offset {at} is damaged or torn"),
+            )));
+        };
+        let most = match kind {
+            RecordKind::Batch => MAX_BATCH_BYTES as u64,
+            RecordKind::Copy => (MAX_BATCH_BYTES + COPY_PREFIX) as u64,
+        };
+        let payload_len = u64::from(le_u32(&hdr, 4));
+        let stored_crc = le_u32(&hdr, 8);
+        let payload_at = at + RECORD_HEADER as u64;
+        if payload_len > most || payload_len > len - payload_at {
+            return Ok(Err((
+                at,
+                format!(
+                    "journal record at offset {at} declares {payload_len} bytes past file end or limit"
+                ),
+            )));
+        }
+        match kind {
+            RecordKind::Batch => {
+                let mut crc = 0u32;
+                let res = stream_check_record_payload(
+                    &*file,
+                    payload_at,
+                    payload_len,
+                    checkpoint,
+                    buf,
+                    &mut crc,
+                    bytes_checked,
+                )?;
+                if crc != stored_crc {
+                    return Ok(Err((
+                        at,
+                        format!(
+                            "journal record at offset {at} fails its checksum (expected {stored_crc:08x}, found {crc:08x})"
+                        ),
+                    )));
+                }
+                match res {
+                    Ok(next_cp) => {
+                        checkpoint = next_cp;
+                        last_original = Some((at, crc));
+                    }
+                    Err(why) => {
+                        return Ok(Err((at, format!("journal record at offset {at} {why}"))));
+                    }
+                }
+            }
+            RecordKind::Copy => {
+                if payload_len < COPY_PREFIX as u64 {
+                    return Ok(Err((
+                        at,
+                        format!("copy record at offset {at} is too short to name a record"),
+                    )));
+                }
+                let mut prefix = [0u8; COPY_PREFIX];
+                if !read_full(&*file, payload_at, &mut prefix)? {
+                    return Ok(Err((
+                        payload_at,
+                        format!("copy record at offset {at} ended inside its prefix"),
+                    )));
+                }
+                *bytes_checked += COPY_PREFIX as u64;
+                let named = le_u64(&prefix, 0);
+                let inner_at = payload_at + COPY_PREFIX as u64;
+                let inner_len = payload_len - COPY_PREFIX as u64;
+                let mut full_crc = crc32c(&prefix);
+                let mut inner_crc = 0u32;
+                let res = stream_check_record_payload(
+                    &*file,
+                    inner_at,
+                    inner_len,
+                    0,
+                    buf,
+                    &mut inner_crc,
+                    bytes_checked,
+                )?;
+                if !stream_crc_range(&*file, inner_at, inner_len, buf, &mut full_crc, &mut 0)? {
+                    return Ok(Err((
+                        inner_at,
+                        format!("copy record at offset {at} ended unexpectedly"),
+                    )));
+                }
+                if full_crc != stored_crc {
+                    return Ok(Err((
+                        at,
+                        format!(
+                            "copy record at offset {at} fails its checksum (expected {stored_crc:08x}, found {full_crc:08x})"
+                        ),
+                    )));
+                }
+                if let Err(why) = res {
+                    return Ok(Err((at, format!("copy record at offset {at} {why}"))));
+                }
+                match last_original {
+                    Some((orig_off, orig_crc)) if orig_off == named && orig_crc == inner_crc => {}
+                    Some((orig_off, _)) if orig_off == named => {
+                        return Ok(Err((
+                            at,
+                            format!(
+                                "copy record at offset {at} holds different payload than record at {named}"
+                            ),
+                        )));
+                    }
+                    _ => {
+                        return Ok(Err((
+                            at,
+                            format!(
+                                "copy record at offset {at} does not match the preceding record (names {named})"
+                            ),
+                        )));
+                    }
+                }
+            }
+        }
+        *records_checked += 1;
+        let rec_end = payload_at + payload_len;
+        let next = layout.next(rec_end);
+        if next > len {
+            return Ok(Err((
+                rec_end,
+                format!("padding after record at offset {at} is truncated ({len} < {next})"),
+            )));
+        }
+        if let Some(nz) = first_nonzero_range(&*file, rec_end, next - rec_end, buf, bytes_checked)?
+        {
+            return Ok(Err((
+                nz,
+                format!("padding after record at offset {at} is non-zero at offset {nz}"),
+            )));
+        }
+        at = next;
+    }
+
+    Ok(Ok(checkpoint))
+}
+
+fn stream_check_record_payload(
+    file: &dyn File,
+    start: u64,
+    len: u64,
+    min_checkpoint: u64,
+    buf: &mut [u8],
+    crc: &mut u32,
+    bytes_checked: &mut u64,
+) -> io::Result<Result<u64, String>> {
+    if len < RECORD_FIXED as u64 {
+        // Still finish CRC over available bytes so caller sees CRC errors clearly.
+        let _ = stream_crc_range(file, start, len, buf, crc, bytes_checked)?;
+        return Ok(Err("is too short for a checkpoint and counts".to_string()));
+    }
+    let mut fixed = [0u8; RECORD_FIXED];
+    if !read_full(file, start, &mut fixed)? {
+        return Ok(Err("ended unexpectedly".to_string()));
+    }
+    *crc = crc32c_append(*crc, &fixed);
+    *bytes_checked += RECORD_FIXED as u64;
+    let checkpoint = le_u64(&fixed, 0);
+    let puts = le_u32(&fixed, 8);
+    let deletes = le_u32(&fixed, 12);
+    let end = start + len;
+    let mut at = start + RECORD_FIXED as u64;
+    let mut err: Option<String> = if checkpoint < min_checkpoint {
+        Some(format!(
+            "moves checkpoint back from {min_checkpoint} to {checkpoint}"
+        ))
+    } else {
+        None
+    };
+
+    for _ in 0..puts {
+        if err.is_some() {
+            break;
+        }
+        if end - at < 8 {
+            err = Some("ends inside its puts".to_string());
+            break;
+        }
+        let mut lens = [0u8; 8];
+        if !read_full(file, at, &mut lens)? {
+            return Ok(Err("ended unexpectedly".to_string()));
+        }
+        *crc = crc32c_append(*crc, &lens);
+        *bytes_checked += 8;
+        at += 8;
+        let klen = u64::from(le_u32(&lens, 0));
+        let vlen = u64::from(le_u32(&lens, 4));
+        let Some(total) = klen.checked_add(vlen) else {
+            err = Some("has a put whose length overflows".to_string());
+            break;
+        };
+        if total > end - at {
+            err = Some("has a put longer than the record".to_string());
+            break;
+        }
+        if !stream_crc_range(file, at, total, buf, crc, bytes_checked)? {
+            return Ok(Err("ended unexpectedly".to_string()));
+        }
+        at += total;
+    }
+
+    for _ in 0..deletes {
+        if err.is_some() {
+            break;
+        }
+        if end - at < 4 {
+            err = Some("ends inside its deletes".to_string());
+            break;
+        }
+        let mut kl = [0u8; 4];
+        if !read_full(file, at, &mut kl)? {
+            return Ok(Err("ended unexpectedly".to_string()));
+        }
+        *crc = crc32c_append(*crc, &kl);
+        *bytes_checked += 4;
+        at += 4;
+        let klen = u64::from(le_u32(&kl, 0));
+        if klen > end - at {
+            err = Some("has a delete longer than the record".to_string());
+            break;
+        }
+        if !stream_crc_range(file, at, klen, buf, crc, bytes_checked)? {
+            return Ok(Err("ended unexpectedly".to_string()));
+        }
+        at += klen;
+    }
+
+    if at < end {
+        if !stream_crc_range(file, at, end - at, buf, crc, bytes_checked)? {
+            return Ok(Err("ended unexpectedly".to_string()));
+        }
+        if err.is_none() {
+            err = Some("has bytes after its last delete".to_string());
+        }
+    }
+
+    Ok(match err {
+        Some(why) => Err(why),
+        None => Ok(checkpoint),
+    })
+}
+
+fn stream_crc_range(
+    file: &dyn File,
+    mut at: u64,
+    mut rem: u64,
+    buf: &mut [u8],
+    crc: &mut u32,
+    bytes_checked: &mut u64,
+) -> io::Result<bool> {
+    while rem > 0 {
+        let want = rem.min(buf.len() as u64) as usize;
+        if !read_full(file, at, &mut buf[..want])? {
+            return Ok(false);
+        }
+        *crc = crc32c_append(*crc, &buf[..want]);
+        *bytes_checked += want as u64;
+        at += want as u64;
+        rem -= want as u64;
+    }
+    Ok(true)
+}
+
+fn first_nonzero_range(
+    file: &dyn File,
+    mut at: u64,
+    mut rem: u64,
+    buf: &mut [u8],
+    bytes_checked: &mut u64,
+) -> io::Result<Option<u64>> {
+    while rem > 0 {
+        let want = rem.min(buf.len() as u64) as usize;
+        if !read_full(file, at, &mut buf[..want])? {
+            return Ok(Some(at));
+        }
+        *bytes_checked += want as u64;
+        if let Some(pos) = buf[..want].iter().position(|&b| b != 0) {
+            return Ok(Some(at + pos as u64));
+        }
+        at += want as u64;
+        rem -= want as u64;
+    }
+    Ok(None)
+}
+
+fn compare_file_ranges(
+    file: &dyn File,
+    a_off: u64,
+    a_len: u64,
+    b_off: u64,
+    b_len: u64,
+) -> io::Result<std::cmp::Ordering> {
+    let common = a_len.min(b_len);
+    let mut done = 0u64;
+    let mut ba = [0u8; 4096];
+    let mut bb = [0u8; 4096];
+    while done < common {
+        let want = (common - done).min(ba.len() as u64) as usize;
+        let _ = read_full(file, a_off + done, &mut ba[..want])?;
+        let _ = read_full(file, b_off + done, &mut bb[..want])?;
+        let ord = ba[..want].cmp(&bb[..want]);
+        if ord != std::cmp::Ordering::Equal {
+            return Ok(ord);
+        }
+        done += want as u64;
+    }
+    Ok(a_len.cmp(&b_len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

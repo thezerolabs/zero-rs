@@ -2,8 +2,56 @@
 
 use std::io;
 
-use zr_core::StoreError;
+use zr_core::{Lsn, StoreError};
 use zr_io::{Dir, File};
+
+/// A single issue reported while verifying a snapshot, view, or replica log
+/// directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreFinding {
+    /// File name within the directory.
+    pub file: String,
+    /// Byte offset where the issue was observed, or `0` for whole-file issues.
+    pub offset: u64,
+    /// Human-readable description of the issue.
+    pub detail: String,
+}
+
+impl StoreFinding {
+    pub(crate) fn new(file: impl Into<String>, offset: u64, detail: impl Into<String>) -> Self {
+        Self {
+            file: file.into(),
+            offset,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Summary produced when verifying a replica's batch-file or segment log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplicaLogReport {
+    /// Number of batch files or segment files checked.
+    pub files_checked: u64,
+    /// Number of valid batches checked.
+    pub batches_checked: u64,
+    /// Number of framed records checked across valid batches.
+    pub records_checked: u64,
+    /// Total bytes read and checked.
+    pub bytes_checked: u64,
+    /// First record position present in the replica log, if any.
+    pub first_lsn: Option<Lsn>,
+    /// Last record position present in the replica log, if any.
+    pub last_lsn: Option<Lsn>,
+    /// Findings detected; empty means the replica log directory is clean.
+    pub findings: Vec<StoreFinding>,
+}
+
+impl ReplicaLogReport {
+    /// Returns `true` when no damage or anomaly was found.
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
 
 /// The error a store returns for every call it refuses after one of its
 /// writes or syncs has failed.

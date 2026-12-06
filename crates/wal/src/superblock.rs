@@ -1241,6 +1241,365 @@ impl Superblock {
     }
 }
 
+/// Read-only inspection status of one superblock copy file (`superblock` or
+/// `superblock.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyStatus {
+    /// No file exists for this slot.
+    Missing,
+    /// A valid format-4 copy understood by this build.
+    Whole {
+        /// Generation number (even in `superblock`, odd in `superblock.1`).
+        generation: u64,
+        /// Decoded state.
+        state: SuperblockState,
+        /// Log store kind recorded in the copy.
+        store: StoreKind,
+        /// Group area length in bytes.
+        area_len: usize,
+        /// Total file size in bytes.
+        file_len: u64,
+    },
+    /// Present file that fails length, magic, parity, or CRC checks.
+    Damaged {
+        /// File length in bytes.
+        len: u64,
+        /// Reason the copy failed validation.
+        detail: String,
+    },
+    /// File written in legacy format 1, 2, or 3.
+    OldFormat(u8),
+    /// Intact copy written by a newer format version.
+    LaterVersion(u8),
+    /// Intact format-4 copy containing a field or byte not understood by this build.
+    Unsupported(String),
+}
+
+/// Summary produced by [`verify_superblock`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuperblockReport {
+    /// Status of `[superblock, superblock.1]`.
+    pub copies: [CopyStatus; 2],
+    /// Selected active whole copy (highest generation), if at least one is whole:
+    /// `(slot_index, generation, state, store)`.
+    pub active: Option<(usize, u64, SuperblockState, StoreKind)>,
+    /// Whether `superblock.unsynced` is present.
+    pub mark_present: bool,
+    /// Whether `superblock.new` is present.
+    pub temp_present: bool,
+    /// Findings detected; empty means both superblock copies are intact and consistent.
+    pub findings: Vec<crate::verify::WalFinding>,
+}
+
+impl SuperblockReport {
+    /// Returns `true` when no damage or anomaly was found.
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+/// Diagnoses why a present file yielded [`Found::NoCopy`] without modifying it.
+fn describe_damage(dir: &dyn Dir, copy: usize, len: u64) -> io::Result<String> {
+    if !LENGTHS.contains(&len) {
+        return Ok(format!(
+            "unexpected length {len} bytes (expected one of {LENGTHS:?})"
+        ));
+    }
+    let file = dir.open(NAMES[copy])?;
+    let mut b = vec![0u8; len as usize];
+    read_exact(&*file, 0, &mut b)?;
+    if b[..7] != PREFIX || b[7] != VERSION {
+        return Ok("invalid superblock magic or version".to_string());
+    }
+    let stored = u32_at(&b, CRC_AT);
+    let found = checksum(&b);
+    if stored != found {
+        return Ok(format!(
+            "superblock checksum mismatch (expected {stored:08x}, found {found:08x})"
+        ));
+    }
+    let generation = u64_at(&b, 8);
+    if generation % 2 != copy as u64 {
+        return Ok(format!(
+            "generation {generation} has wrong parity for {}",
+            NAMES[copy]
+        ));
+    }
+    Ok("damaged superblock copy".to_string())
+}
+
+/// Verifies the two-file format-4 superblock in `dir` strictly read-only.
+///
+/// Distinguishes single-copy damage (where the surviving copy is still named)
+/// from both-copy damage, checks legacy/future versions and unsupported bytes,
+/// checks relied-on field agreement across copies, and flags leftover
+/// `superblock.unsynced` or `superblock.new` files.
+pub fn verify_superblock(dir: &dyn Dir) -> io::Result<SuperblockReport> {
+    use crate::verify::WalFinding;
+
+    let (_, f0) = read(dir, 0)?;
+    let (_, f1) = read(dir, 1)?;
+    let found = [f0, f1];
+    let mark_present = dir.exists(SUPERBLOCK_MARK_NAME)?;
+    let temp_present = dir.exists(NEW_NAME)?;
+    let mut findings = Vec::new();
+    let mut decoded: [Option<Taken>; 2] = [None, None];
+    let mut statuses = Vec::with_capacity(2);
+
+    for (copy, f) in found.iter().enumerate() {
+        let name = NAMES[copy];
+        let status = match f {
+            Found::Missing => CopyStatus::Missing,
+            Found::Old(v) => {
+                let msg = refusal(f, copy, true)
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| format!("superblock is of unsupported format {v}"));
+                findings.push(WalFinding::new(name, 0, msg));
+                CopyStatus::OldFormat(*v)
+            }
+            Found::Later(v) => {
+                let msg = refusal(f, copy, true)
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| format!("superblock copy is of newer version {v}"));
+                findings.push(WalFinding::new(name, 0, msg));
+                CopyStatus::LaterVersion(*v)
+            }
+            Found::NoCopy { len } => {
+                let detail = describe_damage(dir, copy, *len)?;
+                CopyStatus::Damaged { len: *len, detail }
+            }
+            Found::Whole(b) => {
+                if let Some(why) = not_understood(b, true) {
+                    findings.push(WalFinding::new(
+                        name,
+                        0,
+                        format!(
+                            "copy at generation {} holds fields not understood: {why}",
+                            u64_at(b, 8)
+                        ),
+                    ));
+                    CopyStatus::Unsupported(why)
+                } else {
+                    let t = decode(b);
+                    let status = CopyStatus::Whole {
+                        generation: t.generation,
+                        state: t.state,
+                        store: t.store,
+                        area_len: t.area.len(),
+                        file_len: b.len() as u64,
+                    };
+                    decoded[copy] = Some(t);
+                    status
+                }
+            }
+        };
+        statuses.push(status);
+    }
+    let copies: [CopyStatus; 2] = statuses
+        .try_into()
+        .expect("exactly two superblock copies are inspected");
+
+    if mark_present {
+        findings.push(WalFinding::new(
+            SUPERBLOCK_MARK_NAME,
+            0,
+            "unsynced superblock write mark is present",
+        ));
+    }
+    if temp_present {
+        findings.push(WalFinding::new(
+            NEW_NAME,
+            0,
+            "leftover temporary superblock file is present",
+        ));
+    }
+
+    let active = match (&decoded[0], &decoded[1]) {
+        (Some(a), Some(b)) => {
+            let (slot, chosen, other) = if b.generation > a.generation {
+                (1, b, a)
+            } else {
+                (0, a, b)
+            };
+            if other.state.relied() != chosen.state.relied()
+                || other.store != chosen.store
+                || other.area != chosen.area
+                || other.carried != chosen.carried
+            {
+                findings.push(WalFinding::new(
+                    NAMES[1 - slot],
+                    0,
+                    format!(
+                        "superblock copies disagree on relied-on fields ({} at generation {}, {} at generation {})",
+                        NAMES[slot], chosen.generation, NAMES[1 - slot], other.generation
+                    ),
+                ));
+            }
+            Some((slot, chosen.generation, chosen.state, chosen.store))
+        }
+        (Some(a), None) => {
+            if let CopyStatus::Damaged { detail, .. } = &copies[1] {
+                findings.push(WalFinding::new(
+                    SUPERBLOCK_TWIN_NAME,
+                    0,
+                    format!(
+                        "single superblock copy damaged ({SUPERBLOCK_TWIN_NAME}: {detail}); \
+                         {SUPERBLOCK_NAME} is intact at generation {}",
+                        a.generation
+                    ),
+                ));
+            } else if a.generation > 0 && matches!(copies[1], CopyStatus::Missing) {
+                findings.push(WalFinding::new(
+                    SUPERBLOCK_TWIN_NAME,
+                    0,
+                    format!(
+                        "single superblock copy missing ({SUPERBLOCK_TWIN_NAME}); \
+                         {SUPERBLOCK_NAME} is intact at generation {}",
+                        a.generation
+                    ),
+                ));
+            }
+            Some((0, a.generation, a.state, a.store))
+        }
+        (None, Some(b)) => {
+            if let CopyStatus::Damaged { detail, .. } = &copies[0] {
+                findings.push(WalFinding::new(
+                    SUPERBLOCK_NAME,
+                    0,
+                    format!(
+                        "single superblock copy damaged ({SUPERBLOCK_NAME}: {detail}); \
+                         {SUPERBLOCK_TWIN_NAME} is intact at generation {}",
+                        b.generation
+                    ),
+                ));
+            } else if matches!(copies[0], CopyStatus::Missing) {
+                findings.push(WalFinding::new(
+                    SUPERBLOCK_NAME,
+                    0,
+                    format!(
+                        "single superblock copy missing ({SUPERBLOCK_NAME}); \
+                         {SUPERBLOCK_TWIN_NAME} is intact at generation {}",
+                        b.generation
+                    ),
+                ));
+            }
+            Some((1, b.generation, b.state, b.store))
+        }
+        (None, None) => {
+            match (&copies[0], &copies[1]) {
+                (CopyStatus::Missing, CopyStatus::Missing) => {
+                    findings.push(WalFinding::new(
+                        SUPERBLOCK_NAME,
+                        0,
+                        "both copies of the superblock (superblock and superblock.1) are missing",
+                    ));
+                }
+                (
+                    CopyStatus::Damaged { detail: d0, .. },
+                    CopyStatus::Damaged { detail: d1, .. },
+                ) => {
+                    findings.push(WalFinding::new(
+                        SUPERBLOCK_NAME,
+                        0,
+                        format!(
+                            "both copies of the superblock (superblock and superblock.1) are \
+                             damaged (superblock: {d0}; superblock.1: {d1})"
+                        ),
+                    ));
+                }
+                (CopyStatus::Damaged { detail, .. }, CopyStatus::Missing) => {
+                    findings.push(WalFinding::new(
+                        SUPERBLOCK_NAME,
+                        0,
+                        format!(
+                            "no intact superblock copy: superblock is damaged ({detail}) and \
+                             superblock.1 is missing"
+                        ),
+                    ));
+                }
+                (CopyStatus::Missing, CopyStatus::Damaged { detail, .. }) => {
+                    findings.push(WalFinding::new(
+                        SUPERBLOCK_TWIN_NAME,
+                        0,
+                        format!(
+                            "no intact superblock copy: superblock is missing and \
+                             superblock.1 is damaged ({detail})"
+                        ),
+                    ));
+                }
+                (CopyStatus::Damaged { detail, .. }, _) => {
+                    findings.push(WalFinding::new(
+                        SUPERBLOCK_NAME,
+                        0,
+                        format!("superblock is damaged ({detail})"),
+                    ));
+                }
+                (_, CopyStatus::Damaged { detail, .. }) => {
+                    findings.push(WalFinding::new(
+                        SUPERBLOCK_TWIN_NAME,
+                        0,
+                        format!("superblock.1 is damaged ({detail})"),
+                    ));
+                }
+                _ => {}
+            }
+            None
+        }
+    };
+
+    if let Some((slot, 0, _, _)) = active {
+        findings.push(WalFinding::new(
+            NAMES[slot],
+            0,
+            "superblock is at generation 0 (untrusted)",
+        ));
+    }
+
+    Ok(SuperblockReport {
+        copies,
+        active,
+        mark_present,
+        temp_present,
+        findings,
+    })
+}
+
+/// Rewrites and reseals both files of a restored replica's format-4 superblock
+/// with `recovering = true`.
+///
+/// Keeps `cluster_id`, `partition`, store kind, carried bytes, and group area,
+/// clears `view` and `voted_view` to `0`, sets `base` and `commit_lsn` to
+/// `base_override` (or the existing `base` and `base_chain_hash`), writes both
+/// `superblock` and `superblock.1` durably in turn, and syncs `dir`.
+///
+/// A restored group replica therefore starts in recovery mode and cannot vote
+/// with a log older than what it previously acknowledged.
+pub fn mark_superblock_recovering(
+    dir: Arc<dyn Dir>,
+    base_override: Option<(Lsn, u64)>,
+) -> Result<SuperblockState, LogError> {
+    if !Superblock::formatted(&*dir)? {
+        return Err(corrupt("cannot mark unformatted superblock as recovering"));
+    }
+    let mut sb = Superblock::open_with_area(Arc::clone(&dir))?;
+    let prev = *sb.state();
+    let (base, base_chain_hash) = base_override.unwrap_or((prev.base, prev.base_chain_hash));
+    let next = SuperblockState {
+        cluster_id: prev.cluster_id,
+        partition: prev.partition,
+        view: 0,
+        voted_view: 0,
+        commit_lsn: base,
+        commit_chain_hash: base_chain_hash,
+        base,
+        base_chain_hash,
+        recovering: true,
+    };
+    sb.write(&next)?;
+    dir.sync()?;
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

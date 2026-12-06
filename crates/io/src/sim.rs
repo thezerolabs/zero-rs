@@ -2775,6 +2775,19 @@ impl Dir for SimDir {
         }))
     }
 
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        check_name(name)?;
+        let path = format!("{}/{}", self.path, name);
+        let d = self.disk.lock();
+        if !d.dirs.contains_key(&self.path) || !d.dirs.contains_key(&path) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(SimDir {
+            disk: self.disk.clone(),
+            path,
+        })))
+    }
+
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         let result = (|| {
             let mut file = self.create(name)?;

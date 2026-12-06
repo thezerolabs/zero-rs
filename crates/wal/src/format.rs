@@ -565,9 +565,9 @@ impl Closed {
 /// The name of the file that holds a copy of what an open writes again at
 /// the end of the log, while it writes it (D511).
 pub(crate) const COPY_NAME: &str = "settle";
-const COPY_MAGIC: [u8; 8] = *b"ZRWALS\0\x01";
+pub(crate) const COPY_MAGIC: [u8; 8] = *b"ZRWALS\0\x01";
 /// The bytes of a copy before the segment's header and the bytes copied.
-const COPY_HEADER: usize = 40;
+pub(crate) const COPY_HEADER: usize = 40;
 
 /// What an open was writing again at the end of the log: `bytes`, at
 /// `offset` in segment `seq`, as they were before it wrote them, and the
@@ -1500,6 +1500,12 @@ impl ReplicaSegment {
     /// size of unit.
     pub fn foreign(unit: &[u8], layout: Layout) -> bool {
         Self::read(unit).is_some() && Self::decode(unit, layout).is_none()
+    }
+
+    /// Decodes a format-4 segment header unit without knowing the log's layout
+    /// beforehand, returning `(header, unit_bytes, secret)`.
+    pub fn inspect(unit: &[u8]) -> Option<(ReplicaSegment, u32, LogSecret)> {
+        Self::read(unit)
     }
 
     /// The header, the size of a unit it names and the secret it carries.

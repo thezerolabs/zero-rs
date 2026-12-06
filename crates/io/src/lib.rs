@@ -31,6 +31,7 @@ mod fs;
 pub mod mem;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod rdma;
+mod readonly;
 mod sim;
 mod std_fs;
 pub mod system;
@@ -43,6 +44,7 @@ pub use aligned::{AlignedBuf, AlignedPool};
 pub use bell::Doorbell;
 pub use clock::{Clock, SimClock, SystemClock};
 pub use fs::{Dir, DirLock, File, IoBuf, MAX_WRITES_IN_FLIGHT, Pending, Ready, check_name};
+pub use readonly::ReadOnlyDir;
 pub use sim::{Faults, SimDisk, SimStats};
 pub use std_fs::{
     Resubmits, RingSetup, StdDir, StdOptions, StdStats, SyncMode, keep_ring_workers_on, resubmits,

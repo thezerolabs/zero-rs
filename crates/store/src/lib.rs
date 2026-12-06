@@ -40,5 +40,9 @@ mod util;
 pub mod view;
 
 pub use mem::{MemSnapshotStore, MemViewStore};
-pub use snapshot::{DEFAULT_KEEP, DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
-pub use view::{FileViewStore, MAX_BATCH_BYTES, ViewConfig};
+pub use snapshot::{
+    DEFAULT_KEEP, DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore, SnapshotReport,
+    latest_intact_snapshot, verify_snapshots,
+};
+pub use util::{ReplicaLogReport, StoreFinding};
+pub use view::{FileViewStore, MAX_BATCH_BYTES, ViewConfig, ViewReport, verify_view};
