@@ -1769,18 +1769,11 @@ fn store_of_cuts(seed: u64, segments: bool) -> LogStore {
 /// with every rule kept, the rule of cuts among them. Returns how many
 /// starts were checked against a cut.
 ///
-/// With `again` false, the replica is the primary, cut off from its
-/// backups while it takes three writes of its own; the backups go on in a
-/// view of their own and commit two writes; once linked again it cuts its
-/// three batches and writes the group's two. With `again` true, it is a
-/// backup whose last two batches lost their headers and every copy of
-/// them while it was down: above the commit point it starts from, and
-/// with no batch after them whose header holds their chain hashes, it
-/// cannot tell them from its primary's, and cuts them, then is sent the
-/// same batches again. (With a whole batch after them, its header tells
-/// their chain hashes and they are repaired in place, uncut, on either
-/// store.)
-fn crash_across_a_cut(seed: u64, segments: bool, again: bool) -> u64 {
+/// The replica is the primary, cut off from its backups while it takes
+/// three writes of its own; the backups go on in a view of their own and
+/// commit two writes; once linked again it cuts its three batches and
+/// writes the group's two.
+fn crash_across_a_cut(seed: u64, segments: bool) -> u64 {
     let mut world = started(commit_kept_at_view_start(
         seed,
         store_of_cuts(seed, segments),
@@ -1788,61 +1781,38 @@ fn crash_across_a_cut(seed: u64, segments: bool, again: bool) -> u64 {
     let p = world.primary().expect("a settled group has a primary");
     commit_writes(&mut world, p, 5);
     settle(&mut world);
-    let i = if again {
-        let i = (p + 1 + (seed % 2) as usize) % 3;
-        let files = world.batch_files(i);
-        assert!(files.len() >= 5, "seed {seed}: {files:?}");
-        world.crash(i);
-        let lost = &files[files.len() - 2..];
-        if segments {
-            // Every part that tells a header: the frame's own and the copy
-            // each mark holds, in whichever segment it lies.
-            lose_headers(&mut world, i, lost, 0x01, seed);
-        } else {
-            for &first in lost {
-                assert!(world.corrupt_batch(i, first, 10, 0x01));
-                assert!(world.corrupt_batch(i, first, BATCH_AT + 10, 0x01));
-            }
-        }
-        world.restart(i);
-        i
-    } else {
-        world.isolate(p, true);
-        for _ in 0..3 {
-            let _ = world.write(p);
-            world.advance(MS);
-        }
-        for _ in 0..50 {
-            world.advance(MS);
-        }
-        let q = new_primary(&mut world, p);
-        commit_writes(&mut world, q, 2);
-        world.isolate(p, false);
-        p
-    };
-    let cut = world.counters(i).truncated;
+    world.isolate(p, true);
+    for _ in 0..3 {
+        let _ = world.write(p);
+        world.advance(MS);
+    }
+    for _ in 0..50 {
+        world.advance(MS);
+    }
+    let q = new_primary(&mut world, p);
+    commit_writes(&mut world, q, 2);
+    world.isolate(p, false);
+    let cut = world.counters(p).truncated;
     let end = world.now() + 5_000 * MS;
-    while world.counters(i).truncated == cut {
+    while world.counters(p).truncated == cut {
         assert!(
             world.now() < end,
-            "seed {seed}: replica {i} cut nothing\n{}",
+            "seed {seed}: replica {p} cut nothing\n{}",
             world.tail(60)
         );
         world.advance(FINE);
     }
-    let removed = world.counters(i).truncated - cut;
-    if !again {
-        assert!(
-            removed >= 2,
-            "seed {seed}: replica {i} cut {removed} batches"
-        );
-    }
+    let removed = world.counters(p).truncated - cut;
+    assert!(
+        removed >= 2,
+        "seed {seed}: replica {p} cut {removed} batches"
+    );
     let wait = (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % 400;
     for _ in 0..wait {
         world.advance(FINE);
     }
-    world.crash(i);
-    world.restart(i);
+    world.crash(p);
+    world.restart(p);
     settle(&mut world);
     rules_kept(&mut world);
     world.report().starts_after_cut
@@ -1851,18 +1821,97 @@ fn crash_across_a_cut(seed: u64, segments: bool, again: bool) -> u64 {
 #[test]
 fn a_cluster_replica_crashed_across_a_cut_never_finds_a_batch_the_cut_removed() {
     for segments in [true, false] {
-        for again in [false, true] {
-            let base = 81_000_000 + 2_000_000 * u64::from(!segments) + 1_000_000 * u64::from(again);
-            let checked: u64 = each(soak_seeds(base, 24), |seed| {
-                crash_across_a_cut(seed, segments, again)
-            })
-            .iter()
-            .sum();
-            assert!(
-                checked > 0,
-                "segments {segments}, again {again}: no start was checked against a cut"
-            );
+        let base = 81_000_000 + 2_000_000 * u64::from(!segments);
+        let checked: u64 = each(soak_seeds(base, 24), |seed| {
+            crash_across_a_cut(seed, segments)
+        })
+        .iter()
+        .sum();
+        assert!(
+            checked > 0,
+            "segments {segments}: no start was checked against a cut"
+        );
+    }
+}
+
+/// A group of three on the store `segments` names, in which a backup whose
+/// last two batches lost their headers and every copy of them while it was
+/// down starts again: above the commit point it starts from, and with no
+/// batch after them whose header holds their chain hashes, it cannot tell
+/// them from its primary's. It cuts neither: it writes its primary's
+/// batches over them in place, one by one. It is crashed at a time drawn
+/// from the seed, from its start until a few milliseconds after: before,
+/// within or after those writes. It is started again at once, and the
+/// group settles with every rule kept; the backup has cut nothing and
+/// written at least one batch over one it could not read. Returns, as
+/// `[before, after]`, whether the crash came before both batches were
+/// written over, and whether after one was.
+fn crash_across_a_write_over(seed: u64, segments: bool) -> [u64; 2] {
+    let mut world = started(commit_kept_at_view_start(
+        seed,
+        store_of_cuts(seed, segments),
+    ));
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 5);
+    settle(&mut world);
+    let i = (p + 1 + (seed % 2) as usize) % 3;
+    let files = world.batch_files(i);
+    assert!(files.len() >= 5, "seed {seed}: {files:?}");
+    world.crash(i);
+    let lost = &files[files.len() - 2..];
+    if segments {
+        // Every part that tells a header: the frame's own and the copy
+        // each mark holds, in whichever segment it lies.
+        lose_headers(&mut world, i, lost, 0x01, seed);
+    } else {
+        for &first in lost {
+            assert!(world.corrupt_batch(i, first, 10, 0x01));
+            assert!(world.corrupt_batch(i, first, BATCH_AT + 10, 0x01));
         }
+    }
+    let over = world.report().written_over;
+    let cut = world.counters(i).truncated;
+    world.restart(i);
+    let wait = (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % 600;
+    for _ in 0..wait {
+        world.advance(FINE);
+    }
+    let done = world.report().written_over - over;
+    world.crash(i);
+    world.restart(i);
+    settle(&mut world);
+    rules_kept(&mut world);
+    let written = world.report().written_over - over;
+    assert!(
+        written >= 1,
+        "seed {seed}: replica {i} wrote no batch over one it could not read\n{}",
+        world.tail(60)
+    );
+    assert_eq!(
+        world.counters(i).truncated,
+        cut,
+        "seed {seed}: replica {i} cut batches it could not tell from its primary's\n{}",
+        world.tail(60)
+    );
+    [u64::from(done < 2), u64::from(done >= 1)]
+}
+
+#[test]
+fn a_cluster_replica_crashed_while_it_writes_batches_it_could_not_read_over_cuts_none_and_keeps_every_rule()
+ {
+    for segments in [true, false] {
+        let base = 82_000_000 + 2_000_000 * u64::from(!segments);
+        let runs = each(soak_seeds(base, 24), |seed| {
+            crash_across_a_write_over(seed, segments)
+        });
+        let [before, after] = total(&runs);
+        if one_seed() {
+            continue;
+        }
+        assert!(
+            before > 0 && after > 0,
+            "segments {segments}: {before} crashes came before both batches were written over, {after} after one was"
+        );
     }
 }
 
