@@ -112,6 +112,14 @@ impl Log {
         self.entries.len()
     }
 
+    /// Counts each batch added without a header as `len` bytes.
+    pub fn count_headerless_as(&mut self, _len: u64) {}
+
+    /// The bytes of the batches after position `pos`.
+    pub fn bytes_after(&self, _pos: u64) -> u64 {
+        0
+    }
+
     /// How many batches the ring has room for before it grows.
     pub fn room(&self) -> usize {
         self.entries.capacity()

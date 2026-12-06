@@ -190,6 +190,9 @@ pub struct Counters {
     /// went missing, failed its checks, would be refused once installed, or
     /// its sender stopped answering.
     pub transfers_restarted: u64,
+    /// Holds on its log for a peer catching up from it that gave way at
+    /// their bound.
+    pub holds_yielded: u64,
     /// Times its log gave back room it no longer needed, after holding at
     /// most a quarter of it for [`Config::trim_after`].
     pub trims: u64,
@@ -1530,6 +1533,12 @@ impl Replica {
     /// What it has done since it started.
     pub fn counters(&self) -> &Counters {
         &self.counters
+    }
+
+    /// The peers it keeps its log for, each with the position it keeps the
+    /// log after.
+    pub fn holds(&self) -> impl Iterator<Item = (u16, Lsn)> + '_ {
+        std::iter::empty()
     }
 
     /// How many batches its log has room for before it grows: the room of

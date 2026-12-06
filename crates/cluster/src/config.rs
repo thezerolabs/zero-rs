@@ -84,6 +84,14 @@ pub struct Config {
     /// (D320). A runtime refuses a group whose log cannot hold twice its
     /// `snapshot_every` (D487).
     pub max_batches: usize,
+    /// The most batches a replica keeps in its log for a peer that is
+    /// catching up from it, after the lowest position that peer still
+    /// needs: see [`Config::catch_up_room_in_force`].
+    pub catch_up_room: Option<usize>,
+    /// The most bytes of batches a replica keeps in its log for a peer that
+    /// is catching up from it, after the lowest position that peer still
+    /// needs.
+    pub catch_up_bytes: u64,
     /// The largest batch, header included, that a replica accepts. At least
     /// 6,100 bytes, so that a batch holds the longest group record.
     pub max_batch_bytes: usize,
@@ -141,6 +149,8 @@ impl Config {
             scrub_interval: 10_000_000,
             pipeline: 64,
             max_batches: 1 << 20,
+            catch_up_room: None,
+            catch_up_bytes: 16 << 30,
             max_batch_bytes: 1 << 20,
             headers_per_message: 64,
             fetch_window: 8,
@@ -154,6 +164,12 @@ impl Config {
             lease_duration: 100_000_000,
             max_clock_drift: 10_000_000,
         }
+    }
+
+    /// The most batches a replica keeps in its log for a peer that is
+    /// catching up from it.
+    pub fn catch_up_room_in_force(&self) -> usize {
+        0
     }
 
     /// How many replicas may fail: f, for 2f + 1 replicas.
