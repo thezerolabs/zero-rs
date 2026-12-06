@@ -717,6 +717,7 @@ fn is_blob_and_log_message_decoder_partition_the_tag_space() {
             2,
             Body::Commit {
                 commit: 10,
+                commit_mem: 10,
                 head: 12,
                 round: 1,
             },

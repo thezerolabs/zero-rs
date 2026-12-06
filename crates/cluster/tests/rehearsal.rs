@@ -4,7 +4,7 @@
 //! a build knows unasked runs in another.
 
 use bytes::Bytes;
-use zero_rs_cluster::{Body, DecodeError, Message, Versions};
+use zero_rs_cluster::{Body, DecodeError, Message, StorePosition, Versions};
 
 /// One message of each tag.
 fn every_tag() -> Vec<Body> {
@@ -12,6 +12,8 @@ fn every_tag() -> Vec<Body> {
     vec![
         Body::Prepare {
             commit: 3,
+            commit_mem: 3,
+            want: 0,
             frame: frame.clone(),
         },
         Body::PrepareOk {
@@ -19,9 +21,14 @@ fn every_tag() -> Vec<Body> {
             hash: 99,
             round: 4,
             lease: 100_000_000,
+            memory: 6,
+            memory_hash: 99,
+            low_water: 0,
+            store: StorePosition::NONE,
         },
         Body::Commit {
             commit: 4,
+            commit_mem: 4,
             head: 6,
             round: 2,
         },
@@ -32,6 +39,10 @@ fn every_tag() -> Vec<Body> {
             head: 6,
             head_hash: 5,
             whole: true,
+            flags: 0,
+            q_rec: 0,
+            incarnation: 0,
+            incarnation_at: 0,
         },
         Body::DoViewChange {
             log_view: 1,
@@ -39,8 +50,17 @@ fn every_tag() -> Vec<Body> {
             head: 4,
             head_hash: 0,
             whole: false,
+            flags: 0,
+            q_rec: 0,
+            incarnation: 0,
+            incarnation_at: 0,
         },
-        Body::StartView { commit: 2, head: 6 },
+        Body::StartView {
+            commit: 2,
+            head: 6,
+            incarnation: 0,
+            incarnation_at: 0,
+        },
         Body::HeadersRequest { after: 4 },
         Body::Headers {
             normal: true,
@@ -65,6 +85,8 @@ fn every_tag() -> Vec<Body> {
             nonce: 12,
             commit: 3,
             head: 6,
+            incarnation: 0,
+            incarnation_at: 0,
         },
         Body::InstallSnap {
             snap_lsn: 40,

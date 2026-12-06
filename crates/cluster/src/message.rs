@@ -48,16 +48,85 @@ pub struct Message {
     pub body: Body,
 }
 
+/// A replica's report of its standby store position and newest sealed
+/// checkpoint, carried at the end of a version 2 [`Body::PrepareOk`]
+/// (49 bytes, little-endian).
+///
+/// All zero ([`StorePosition::NONE`] or [`Default::default`]) means the
+/// partition has no table store, and is the value read when decoding a
+/// version 1 message where the field is absent.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorePosition {
+    /// Log position of the newest record the replica's standby has applied,
+    /// in the same units as [`Body::PrepareOk`]'s `head`.
+    pub applied: u64,
+    /// Number of boundaries past the newest boundary whose run and chosen
+    /// pieces are all installed.
+    pub runs_owed: u64,
+    /// Number of the boundary of the replica's newest sealed checkpoint.
+    /// Boundaries are numbered from 1; 0 with [`Self::FLAG_HAS_TABLES`] set
+    /// means the partition has tables and nothing sealed yet.
+    pub sealed_boundary: u64,
+    /// Log position at which `sealed_boundary` closed.
+    pub sealed_position: u64,
+    /// First 16 bytes of the SHA-256 of the seal's payload (the bytes after
+    /// its 32-byte header).
+    pub seal_hash: [u8; 16],
+    /// Status flags: bit 0 ([`Self::FLAG_RECEIVING`]) receiving a checkpoint,
+    /// bit 1 ([`Self::FLAG_HAS_TABLES`]) partition has tables; bits 2 to 7
+    /// must be zero.
+    pub flags: u8,
+}
+
+impl StorePosition {
+    /// Encoded size of a store position on the peer wire at version 2.
+    pub const WIRE_BYTES: usize = 49;
+    /// Flag bit 0: receiving a checkpoint stream (from its first byte to
+    /// install or abandonment).
+    pub const FLAG_RECEIVING: u8 = 1 << 0;
+    /// Flag bit 1: the partition has tables.
+    pub const FLAG_HAS_TABLES: u8 = 1 << 1;
+    /// Mask of defined `flags` bits; all other bits must be zero.
+    pub const FLAGS_MASK: u8 = Self::FLAG_RECEIVING | Self::FLAG_HAS_TABLES;
+    /// All-zero report meaning no table store (also the absent value at
+    /// version 1).
+    pub const NONE: StorePosition = StorePosition {
+        applied: 0,
+        runs_owed: 0,
+        sealed_boundary: 0,
+        sealed_position: 0,
+        seal_hash: [0; 16],
+        flags: 0,
+    };
+
+    /// Returns whether every field is zero (no table store).
+    pub const fn is_none(&self) -> bool {
+        self.applied == 0
+            && self.runs_owed == 0
+            && self.sealed_boundary == 0
+            && self.sealed_position == 0
+            && self.flags == 0
+            && u128::from_ne_bytes(self.seal_hash) == 0
+    }
+}
+
 /// What a message says. A later version of the peer protocol may add to
 /// it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Body {
     /// From the primary: a batch to append after the one before it, and the
-    /// commit point.
+    /// commit points.
     Prepare {
-        /// The primary's commit point.
+        /// The primary's durable commit point.
         commit: u64,
+        /// The primary's replicated-memory commit point. Equals `commit` when
+        /// decoded at version 1 or when memory acknowledgements are off.
+        commit_mem: u64,
+        /// Memory quorum requested for this batch, or 0 when no command in
+        /// the batch asks for acknowledgement from replicated memory. 0 when
+        /// decoded at version 1.
+        want: u8,
         /// The batch, as the log stores it.
         frame: Bytes,
     },
@@ -65,7 +134,7 @@ pub enum Body {
     /// whose chain hash is `hash`, and holds it durably in this view. A head
     /// of 0 acknowledges nothing and only answers heartbeat `round`.
     PrepareOk {
-        /// The last position acknowledged.
+        /// The last position acknowledged durably.
         head: u64,
         /// The chain hash there.
         hash: u64,
@@ -75,12 +144,29 @@ pub enum Body {
         /// in a view change, in nanoseconds of its clock: its lease to the
         /// primary. 0 promises nothing.
         lease: u64,
+        /// The last position the sender's log matches in memory with its disk
+        /// write queued. Equals `head` when decoded at version 1 or when
+        /// memory acknowledgements are off.
+        memory: u64,
+        /// The chain hash at `memory`. Equals `hash` when decoded at
+        /// version 1 or when memory acknowledgements are off.
+        memory_hash: u64,
+        /// The sender's oldest kept checkpoint position for group replay
+        /// low-water tracking, or 0 when no mark is reported (0 at version 1).
+        low_water: u64,
+        /// The sender's standby store position and newest sealed checkpoint
+        /// ([`StorePosition::NONE`] when absent at version 1 or without a
+        /// table store).
+        store: StorePosition,
     },
     /// From the primary, every heartbeat and for each read: the commit
-    /// point, how far the primary's log goes, and the heartbeat round.
+    /// points, how far the primary's log goes, and the heartbeat round.
     Commit {
-        /// The primary's commit point.
+        /// The primary's durable commit point.
         commit: u64,
+        /// The primary's replicated-memory commit point. Equals `commit` when
+        /// decoded at version 1 or when memory acknowledgements are off.
+        commit_mem: u64,
         /// The last position of the primary's log.
         head: u64,
         /// The heartbeat round, answered by each backup.
@@ -107,6 +193,19 @@ pub enum Body {
         /// Its head is at least the first position of its last batch: exact
         /// unless that batch lost its header (D315).
         whole: bool,
+        /// View-change flags: bit 0 ([`Body::DVC_FLAG_LOST`]) lost memory,
+        /// bit 1 ([`Body::DVC_FLAG_ACCEPT_LOSS`]) operator accepted loss,
+        /// bit 2 ([`Body::DVC_FLAG_AUTO_ALLOWED`]) automatic incarnation
+        /// change allowed; bits 3 to 7 must be zero (0 at version 1).
+        flags: u8,
+        /// Least memory quorum acknowledged under while exposed, or 0 when
+        /// not exposed (0 at version 1).
+        q_rec: u8,
+        /// Incarnation number of the sender's log at `head` (0 at version 1).
+        incarnation: u32,
+        /// Decision time of `incarnation`, in milliseconds since the Unix
+        /// epoch, or 0 when never changed (0 at version 1).
+        incarnation_at: u64,
     },
     /// From the new primary: the view has started, with this log.
     StartView {
@@ -114,6 +213,12 @@ pub enum Body {
         commit: u64,
         /// The last position of the new primary's log.
         head: u64,
+        /// Incarnation number of the new primary's log at `head` (0 at
+        /// version 1).
+        incarnation: u32,
+        /// Decision time of `incarnation`, in milliseconds since the Unix
+        /// epoch, or 0 when never changed (0 at version 1).
+        incarnation_at: u64,
     },
     /// Asks for the headers of the batches after position `after`.
     HeadersRequest {
@@ -177,6 +282,11 @@ pub enum Body {
         commit: u64,
         /// The last position of the sender's log.
         head: u64,
+        /// Incarnation number of the sender's log at `head` (0 at version 1).
+        incarnation: u32,
+        /// Decision time of `incarnation`, in milliseconds since the Unix
+        /// epoch, or 0 when never changed (0 at version 1).
+        incarnation_at: u64,
     },
     /// A chunk of the sender's snapshot taken at `snap_lsn`, for a replica
     /// that needs what the sender's log no longer holds. A `total_len` of 0
@@ -223,6 +333,22 @@ pub enum Body {
         /// election timeout either, and would take part in a view change.
         yes: bool,
     },
+}
+
+impl Body {
+    /// [`Body::DoViewChange`] flag bit 0: the sender restarted while exposed
+    /// and may have lost replicated memory.
+    pub const DVC_FLAG_LOST: u8 = 1 << 0;
+    /// [`Body::DoViewChange`] flag bit 1: the operator authorised waiving the
+    /// memory-holder quorum to restart the partition.
+    pub const DVC_FLAG_ACCEPT_LOSS: u8 = 1 << 1;
+    /// [`Body::DoViewChange`] flag bit 2: the sender's setting allows an
+    /// automatic incarnation change when every voting replica is present.
+    pub const DVC_FLAG_AUTO_ALLOWED: u8 = 1 << 2;
+    /// Mask of defined [`Body::DoViewChange`] `flags` bits; bits 3 to 7 must
+    /// be zero.
+    pub const DVC_FLAGS_MASK: u8 =
+        Self::DVC_FLAG_LOST | Self::DVC_FLAG_ACCEPT_LOSS | Self::DVC_FLAG_AUTO_ALLOWED;
 }
 
 /// Why bytes are not a message.
@@ -554,7 +680,7 @@ impl Message {
         out.extend_from_slice(&self.from.to_le_bytes());
         put_u64(out, self.view);
         match &self.body {
-            Body::Prepare { commit, frame } => {
+            Body::Prepare { commit, frame, .. } => {
                 put_u64(out, *commit);
                 put_frame(out, frame);
             }
@@ -563,6 +689,7 @@ impl Message {
                 hash,
                 round,
                 lease,
+                ..
             } => {
                 put_u64(out, *head);
                 put_u64(out, *hash);
@@ -576,6 +703,7 @@ impl Message {
                 commit,
                 head,
                 round,
+                ..
             } => {
                 put_u64(out, *commit);
                 put_u64(out, *head);
@@ -588,6 +716,7 @@ impl Message {
                 head,
                 head_hash,
                 whole,
+                ..
             } => {
                 put_u64(out, *log_view);
                 put_u64(out, *commit);
@@ -597,7 +726,7 @@ impl Message {
                     out.push(u8::from(*whole));
                 }
             }
-            Body::StartView { commit, head } => {
+            Body::StartView { commit, head, .. } => {
                 put_u64(out, *commit);
                 put_u64(out, *head);
             }
@@ -658,6 +787,7 @@ impl Message {
                 nonce,
                 commit,
                 head,
+                ..
             } => {
                 put_u64(out, *nonce);
                 put_u64(out, *commit);
@@ -722,10 +852,16 @@ impl Message {
         }
         let view = r.u64()?;
         let body = match tag {
-            PREPARE => Body::Prepare {
-                commit: r.u64()?,
-                frame: r.frame()?,
-            },
+            PREPARE => {
+                let commit = r.u64()?;
+                let frame = r.frame()?;
+                Body::Prepare {
+                    commit,
+                    commit_mem: commit,
+                    want: 0,
+                    frame,
+                }
+            }
             PREPARE_OK => {
                 let head = r.u64()?;
                 let hash = r.u64()?;
@@ -741,13 +877,23 @@ impl Message {
                     hash,
                     round,
                     lease,
+                    memory: head,
+                    memory_hash: hash,
+                    low_water: 0,
+                    store: StorePosition::NONE,
                 }
             }
-            COMMIT => Body::Commit {
-                commit: r.u64()?,
-                head: r.u64()?,
-                round: r.u64()?,
-            },
+            COMMIT => {
+                let commit = r.u64()?;
+                let head = r.u64()?;
+                let round = r.u64()?;
+                Body::Commit {
+                    commit,
+                    commit_mem: commit,
+                    head,
+                    round,
+                }
+            }
             START_VIEW_CHANGE => Body::StartViewChange,
             DO_VIEW_CHANGE => Body::DoViewChange {
                 log_view: r.u64()?,
@@ -763,10 +909,16 @@ impl Message {
                 } else {
                     true
                 },
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
             },
             START_VIEW => Body::StartView {
                 commit: r.u64()?,
                 head: r.u64()?,
+                incarnation: 0,
+                incarnation_at: 0,
             },
             HEADERS_REQUEST => Body::HeadersRequest { after: r.u64()? },
             HEADERS => {
@@ -841,6 +993,8 @@ impl Message {
                 nonce: r.u64()?,
                 commit: r.u64()?,
                 head: r.u64()?,
+                incarnation: 0,
+                incarnation_at: 0,
             },
             INSTALL_SNAP => {
                 let snap_lsn = r.u64()?;
@@ -971,6 +1125,8 @@ mod tests {
         vec![
             Body::Prepare {
                 commit: 3,
+                commit_mem: 3,
+                want: 0,
                 frame: frame(),
             },
             Body::PrepareOk {
@@ -978,9 +1134,14 @@ mod tests {
                 hash: 99,
                 round: 4,
                 lease: 100_000_000,
+                memory: 6,
+                memory_hash: 99,
+                low_water: 0,
+                store: StorePosition::NONE,
             },
             Body::Commit {
                 commit: 4,
+                commit_mem: 4,
                 head: 6,
                 round: 2,
             },
@@ -991,6 +1152,10 @@ mod tests {
                 head: 6,
                 head_hash: 5,
                 whole: true,
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
             },
             Body::DoViewChange {
                 log_view: 1,
@@ -998,8 +1163,17 @@ mod tests {
                 head: 4,
                 head_hash: 0,
                 whole: false,
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
             },
-            Body::StartView { commit: 2, head: 6 },
+            Body::StartView {
+                commit: 2,
+                head: 6,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
             Body::HeadersRequest { after: 4 },
             Body::Headers {
                 normal: true,
@@ -1041,6 +1215,8 @@ mod tests {
                 nonce: 12,
                 commit: 3,
                 head: 6,
+                incarnation: 0,
+                incarnation_at: 0,
             },
             Body::InstallSnap {
                 snap_lsn: 40,
@@ -1177,6 +1353,10 @@ mod tests {
                     head: 6,
                     head_hash: 5,
                     whole,
+                    flags: 0,
+                    q_rec: 0,
+                    incarnation: 0,
+                    incarnation_at: 0,
                 },
             };
             let mut out = Vec::new();
@@ -1211,6 +1391,10 @@ mod tests {
                     head: 6,
                     head_hash: 5,
                     whole,
+                    flags: 0,
+                    q_rec: 0,
+                    incarnation: 0,
+                    incarnation_at: 0,
                 },
             };
             let mut out = Vec::new();
@@ -1240,6 +1424,10 @@ mod tests {
                 head: 6,
                 head_hash: 5,
                 whole: true,
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
             },
         );
         let golden = "0507000000000000000300000002000900000000000000\
@@ -1274,6 +1462,10 @@ mod tests {
                 head: 4,
                 head_hash: 0,
                 whole: false,
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
             },
         );
         let mut out = Vec::new();
@@ -1363,6 +1555,8 @@ mod tests {
             (
                 Body::Prepare {
                     commit: 3,
+                    commit_mem: 3,
+                    want: 0,
                     frame: frame.clone(),
                 },
                 "0300000000000000050000006672616d65",
@@ -1373,12 +1567,17 @@ mod tests {
                     hash: 99,
                     round: 4,
                     lease: 100_000_000,
+                    memory: 6,
+                    memory_hash: 99,
+                    low_water: 0,
+                    store: StorePosition::NONE,
                 },
                 "06000000000000006300000000000000040000000000000000e1f50500000000",
             ),
             (
                 Body::Commit {
                     commit: 4,
+                    commit_mem: 4,
                     head: 6,
                     round: 2,
                 },
@@ -1392,11 +1591,20 @@ mod tests {
                     head: 6,
                     head_hash: 5,
                     whole: true,
+                    flags: 0,
+                    q_rec: 0,
+                    incarnation: 0,
+                    incarnation_at: 0,
                 },
                 "0100000000000000020000000000000006000000000000000500000000000000",
             ),
             (
-                Body::StartView { commit: 2, head: 6 },
+                Body::StartView {
+                    commit: 2,
+                    head: 6,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                },
                 "02000000000000000600000000000000",
             ),
             (Body::HeadersRequest { after: 4 }, "0400000000000000"),
@@ -1442,6 +1650,8 @@ mod tests {
                     nonce: 12,
                     commit: 3,
                     head: 6,
+                    incarnation: 0,
+                    incarnation_at: 0,
                 },
                 "0c0000000000000003000000000000000600000000000000",
             ),
@@ -1558,6 +1768,10 @@ mod tests {
                     head: 6,
                     head_hash: 5,
                     whole,
+                    flags: 0,
+                    q_rec: 0,
+                    incarnation: 0,
+                    incarnation_at: 0,
                 },
             );
             let mut out = Vec::new();

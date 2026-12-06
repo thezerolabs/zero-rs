@@ -10,7 +10,7 @@
 //! lengths it depends on are checked against the bytes there.
 
 use bytes::Bytes;
-use zr_cluster::{Body, Message, Versions};
+use zr_cluster::{Body, Message, StorePosition, Versions};
 use zr_core::{Lsn, Records};
 use zr_wal::batch::{check_batch, encode_batch};
 
@@ -96,6 +96,8 @@ pub fn seeds() -> Vec<Vec<u8>> {
     let bodies = [
         Body::Prepare {
             commit: 3,
+            commit_mem: 3,
+            want: 0,
             frame: frame(),
         },
         Body::PrepareOk {
@@ -103,9 +105,14 @@ pub fn seeds() -> Vec<Vec<u8>> {
             hash: 99,
             round: 4,
             lease: 100_000_000,
+            memory: 6,
+            memory_hash: 99,
+            low_water: 0,
+            store: StorePosition::NONE,
         },
         Body::Commit {
             commit: 4,
+            commit_mem: 4,
             head: 6,
             round: 2,
         },
@@ -116,8 +123,17 @@ pub fn seeds() -> Vec<Vec<u8>> {
             head: 6,
             head_hash: 5,
             whole: true,
+            flags: 0,
+            q_rec: 0,
+            incarnation: 0,
+            incarnation_at: 0,
         },
-        Body::StartView { commit: 2, head: 6 },
+        Body::StartView {
+            commit: 2,
+            head: 6,
+            incarnation: 0,
+            incarnation_at: 0,
+        },
         Body::HeadersRequest { after: 4 },
         Body::Headers {
             normal: true,
@@ -148,6 +164,8 @@ pub fn seeds() -> Vec<Vec<u8>> {
             nonce: 12,
             commit: 3,
             head: 6,
+            incarnation: 0,
+            incarnation_at: 0,
         },
         Body::InstallSnap {
             snap_lsn: 40,

@@ -9,7 +9,7 @@
 mod support;
 
 use support::{CLUSTER, Group};
-use zero_rs_cluster::{Body, Message, Role};
+use zero_rs_cluster::{Body, Message, Role, StorePosition};
 
 /// The last view a replica can be in.
 const LAST: u64 = u64::MAX - 1;
@@ -70,10 +70,20 @@ fn frames() -> Vec<Body> {
             head: 0,
             head_hash: 0,
             whole: true,
+            flags: 0,
+            q_rec: 0,
+            incarnation: 0,
+            incarnation_at: 0,
         },
-        Body::StartView { commit: 0, head: 0 },
+        Body::StartView {
+            commit: 0,
+            head: 0,
+            incarnation: 0,
+            incarnation_at: 0,
+        },
         Body::Commit {
             commit: 0,
+            commit_mem: 0,
             head: 0,
             round: 1,
         },
@@ -82,6 +92,10 @@ fn frames() -> Vec<Body> {
             hash: 0,
             round: 1,
             lease: 0,
+            memory: 0,
+            memory_hash: 0,
+            low_water: 0,
+            store: StorePosition::NONE,
         },
         Body::PreVote { nonce: 1 },
         Body::PreVoteAnswer {
@@ -95,6 +109,8 @@ fn frames() -> Vec<Body> {
             nonce: 1,
             commit: 0,
             head: 0,
+            incarnation: 0,
+            incarnation_at: 0,
         },
     ]
 }
@@ -156,6 +172,10 @@ fn a_do_view_change_that_names_a_log_view_after_its_own_view_is_refused() {
             head: 0,
             head_hash: 0,
             whole: true,
+            flags: 0,
+            q_rec: 0,
+            incarnation: 0,
+            incarnation_at: 0,
         };
         hand(&mut g, to, from as u16, view + 1, body);
         if log_view > view + 1 {
@@ -346,10 +366,20 @@ fn a_frame_that_changes_the_view_counts_only_from_a_member_of_the_group() {
                 head: 0,
                 head_hash: 0,
                 whole: true,
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
             },
-            Body::StartView { commit: 0, head: 0 },
+            Body::StartView {
+                commit: 0,
+                head: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
             Body::Commit {
                 commit: 0,
+                commit_mem: 0,
                 head: 0,
                 round: 1,
             },
@@ -362,6 +392,8 @@ fn a_frame_that_changes_the_view_counts_only_from_a_member_of_the_group() {
                 nonce: 1,
                 commit: 0,
                 head: 0,
+                incarnation: 0,
+                incarnation_at: 0,
             },
         ]
     };

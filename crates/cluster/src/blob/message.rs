@@ -719,6 +719,7 @@ mod tests {
             view: 9,
             body: Body::Commit {
                 commit: 4,
+                commit_mem: 4,
                 head: 6,
                 round: 2,
             },

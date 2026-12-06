@@ -61,7 +61,7 @@ use zr_wal::batch::{BatchHeader, batch_len, check_batch, decode_batch_header, en
 use crate::config::{Config, QueryMode};
 use crate::disk::{Boot, BootError, DiskDone, DiskOp, Found};
 use crate::log::{Entry, Log};
-use crate::message::{Body, Message};
+use crate::message::{Body, Message, StorePosition};
 
 /// What a replica is doing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1332,6 +1332,7 @@ impl Replica {
                 head,
                 head_hash,
                 whole,
+                ..
             } => {
                 let d = Dvc {
                     log_view,
@@ -1342,15 +1343,18 @@ impl Replica {
                 };
                 self.on_dvc(now, from, view, d, out)
             }
-            Body::StartView { commit, head } => {
+            Body::StartView { commit, head, .. } => {
                 self.on_start_view(now, from, view, commit, head, out)
             }
-            Body::Prepare { commit, frame } => self.on_prepare(now, from, view, commit, frame, out),
+            Body::Prepare { commit, frame, .. } => {
+                self.on_prepare(now, from, view, commit, frame, out)
+            }
             Body::PrepareOk {
                 head,
                 hash,
                 round,
                 lease,
+                ..
             } => {
                 if self.on_prepare_ok(from, view, head, hash, round, lease) {
                     self.heard[from as usize] = now;
@@ -1609,7 +1613,15 @@ impl Replica {
             .map_err(|_| Refusal::new(RefusalCode::Internal, "a new batch failed its checks"))?;
         self.append(h, frame.clone(), out);
         let commit = self.commit;
-        self.send_all(Body::Prepare { commit, frame }, out);
+        self.send_all(
+            Body::Prepare {
+                commit,
+                commit_mem: commit,
+                want: 0,
+                frame,
+            },
+            out,
+        );
         Ok(h.last())
     }
 
@@ -1926,6 +1938,10 @@ impl Replica {
             head: d.head,
             head_hash: d.head_hash,
             whole: d.whole,
+            flags: 0,
+            q_rec: 0,
+            incarnation: 0,
+            incarnation_at: 0,
         };
         self.send(to, body, out);
     }
@@ -2609,6 +2625,7 @@ impl Replica {
         }
         let body = Body::Commit {
             commit: self.commit,
+            commit_mem: self.commit,
             head: self.log.head(),
             round: self.round,
         };
@@ -2846,6 +2863,7 @@ impl Replica {
             commit,
             head,
             round,
+            ..
         } = body
         else {
             return;
@@ -2962,6 +2980,10 @@ impl Replica {
                 hash,
                 round: self.seen_round,
                 lease,
+                memory: point,
+                memory_hash: hash,
+                low_water: 0,
+                store: StorePosition::NONE,
             };
             self.send(self.primary_of(self.view), body, out);
             self.sent_ack = self.sent_ack.max(point);
@@ -3196,6 +3218,8 @@ impl Replica {
                 let body = Body::StartView {
                     commit: self.commit,
                     head: self.log.head(),
+                    incarnation: 0,
+                    incarnation_at: 0,
                 };
                 self.send(from, body, out);
             }
@@ -3230,6 +3254,8 @@ impl Replica {
                 let body = Body::StartView {
                     commit: self.commit,
                     head: self.log.head(),
+                    incarnation: 0,
+                    incarnation_at: 0,
                 };
                 self.send(from, body, out);
             }
@@ -3418,6 +3444,8 @@ impl Replica {
         let body = Body::StartView {
             commit: self.commit,
             head: self.log.head(),
+            incarnation: 0,
+            incarnation_at: 0,
         };
         self.send_all(body, out);
         self.next_heartbeat = now + self.cfg.heartbeat;
@@ -3462,6 +3490,8 @@ impl Replica {
             nonce,
             commit: self.commit,
             head: self.log.head(),
+            incarnation: 0,
+            incarnation_at: 0,
         };
         self.send(from, body, out);
     }
@@ -3478,6 +3508,7 @@ impl Replica {
             nonce,
             commit,
             head,
+            ..
         } = body
         else {
             return;
@@ -5660,6 +5691,7 @@ mod tests {
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
         let commit = Body::Commit {
             commit: 0,
+            commit_mem: 0,
             head: 0,
             round: 1,
         };
