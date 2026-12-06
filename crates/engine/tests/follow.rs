@@ -1062,3 +1062,31 @@ fn a_replica_over_a_damaged_log_applies_every_record_before_the_damage_then_fail
     assert_eq!(r.core().applied(), BEFORE);
     assert_eq!(r.newest(), Lsn(15));
 }
+
+#[test]
+fn sink_follower_starting_at_and_cut_and_lag_from() {
+    let log = written_past_the_damage(11);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut f = SinkFollower::new(
+        0,
+        Box::new(Collect {
+            seen: seen.clone(),
+            position: Arc::new(AtomicU64::new(0)),
+            fail: Arc::new(AtomicU32::new(0)),
+        }),
+        log.reader().unwrap(),
+    )
+    .starting_at(Lsn(5));
+    assert_eq!(f.settled(), Lsn(5));
+    assert_eq!(f.lag_from(), Lsn(5));
+    assert!(!f.is_cut());
+    assert!(f.held_bytes(Lsn(6)).unwrap() > 0);
+    assert_eq!(f.log_last(), Some(log.last()));
+
+    f.cut();
+    assert!(f.is_cut());
+    let err = f.step().unwrap_err();
+    assert!(matches!(err, EngineError::Sink(_)), "{err:?}");
+    assert!(seen.lock().unwrap().is_empty(), "cut sink must not deliver");
+    assert_eq!(f.settled(), Lsn(5));
+}

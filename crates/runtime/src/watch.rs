@@ -64,13 +64,13 @@ fn epoch() -> Instant {
 
 /// The stamp of `at`: nanoseconds since the epoch, plus one, so that no
 /// stamp is 0, which stands for none.
-fn stamp(at: Instant) -> u64 {
+pub(crate) fn stamp(at: Instant) -> u64 {
     let nanos = at.saturating_duration_since(epoch()).as_nanos();
     u64::try_from(nanos).unwrap_or(u64::MAX - 1) + 1
 }
 
 /// The time from stamp `since` to `now`.
-fn since(stamp: u64, now: Instant) -> Duration {
+pub(crate) fn since(stamp: u64, now: Instant) -> Duration {
     now.saturating_duration_since(epoch() + Duration::from_nanos(stamp - 1))
 }
 

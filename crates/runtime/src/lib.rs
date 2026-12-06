@@ -185,7 +185,8 @@ pub use runtime::{BreachWindow, Builder, Handle, Health, Runtime, View};
 pub use shared::{DroppedMessage, Sleeps};
 pub use slot::Call;
 pub use stats::{
-    DiskCall, DiskCalls, DiskStats, DiskStep, GroupStats, HandOffs, PartitionStats, Times,
+    DiskCall, DiskCalls, DiskStats, DiskStep, FollowerKind, FollowerLag, GroupStats, HandOffs,
+    PartitionStats, Times,
 };
 pub use storage::{DirStorage, ReplicaDirs, Storage, draw_routing_seed};
 pub use stream::{Next, Subscription, TimedOut};

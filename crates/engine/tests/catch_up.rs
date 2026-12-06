@@ -844,6 +844,7 @@ fn a_catch_up_over_a_damaged_log_hands_out_every_item_before_the_damage_then_end
     // was not released.
     assert!(ended_by_damage(&got[got.len() - 1], b"a", 17), "{got:?}");
     assert_eq!(rig.e.stats().lagged, 0);
+    assert_eq!(rig.e.stats().catch_up_damaged, 1);
     let items: Vec<Lsn> = got[1..got.len() - 1]
         .iter()
         .map(|outcome| match outcome {
@@ -893,6 +894,7 @@ fn a_resume_from_before_damage_in_the_log_ends_with_the_same_damage_each_time() 
     assert_eq!(items, (11..17).map(Lsn).collect::<Vec<_>>());
     assert!(ended_by_damage(&got[7], b"a", 17), "{got:?}");
     assert_eq!(rig.e.stats().lagged, 0, "none of them was told it lagged");
+    assert_eq!(rig.e.stats().catch_up_damaged, 4);
     assert_eq!(rig.e.stats().subscriptions, 0, "nothing is left behind");
 }
 
@@ -932,6 +934,7 @@ fn a_resume_over_a_record_that_cannot_be_decoded_ends_there_as_damaged_each_time
     assert_eq!(got[0], subscribed(16));
     assert!(ended_by_damage(&got[1], b"a", 17), "{got:?}");
     assert_eq!(rig.e.stats().lagged, 0, "none of them was told it lagged");
+    assert_eq!(rig.e.stats().catch_up_damaged, 3);
     assert_eq!(rig.e.stats().subscriptions, 0, "nothing is left behind");
     let damage = rig.f.take_damage();
     assert_eq!(
@@ -956,6 +959,7 @@ fn a_resume_over_a_log_that_fails_a_read_with_an_io_error_still_lags() {
     assert_eq!(items_of(&got[1..7]), (11..17).map(Lsn).collect::<Vec<_>>());
     assert_eq!(got[7], lagged(b"a", 16));
     assert_eq!(rig.e.stats().lagged, 1);
+    assert_eq!(rig.e.stats().catch_up_damaged, 0);
     assert_eq!(rig.f.take_damage(), None);
 }
 

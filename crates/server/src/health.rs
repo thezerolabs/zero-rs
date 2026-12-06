@@ -161,6 +161,32 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         json_string(&mut out, error);
         out.push('}');
     }
+    out.push_str("],\"follower_lag\":[");
+    for (i, lag) in health.follower_lag.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"partition\":");
+        out.push_str(&lag.partition.to_string());
+        out.push_str(",\"kind\":\"");
+        out.push_str(lag.kind.as_str());
+        out.push_str("\",\"follower\":");
+        json_string(&mut out, &lag.follower);
+        out.push_str(",\"records\":");
+        out.push_str(&lag.records.to_string());
+        out.push_str(",\"bytes\":");
+        match lag.bytes {
+            Some(bytes) => out.push_str(&bytes.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"since_progress_ms\":");
+        out.push_str(&lag.since_progress.as_millis().to_string());
+        out.push_str(",\"slow\":");
+        out.push_str(if lag.slow { "true" } else { "false" });
+        out.push_str(",\"cut\":");
+        out.push_str(if lag.cut { "true" } else { "false" });
+        out.push('}');
+    }
     // Only the count of missing blobs: under shared naming a blob's name is
     // all it takes to read it, so the names are not shown.
     out.push_str("],\"missing_blobs\":");
@@ -432,7 +458,7 @@ mod tests {
         assert_eq!(
             health_json(&serving(), &server),
             "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
-             \"followers\":[],\
+             \"followers\":[],\"follower_lag\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
              \"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":null,\"peers_refused\":0,\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
@@ -451,7 +477,7 @@ mod tests {
         assert_eq!(
             body,
             "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
-             \"followers\":[],\
+             \"followers\":[],\"follower_lag\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
              \"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":null,\"peers_refused\":0,\"edges\":2,\"udp\":[],\
              \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
@@ -519,5 +545,50 @@ mod tests {
         let health = ServerHealth::read(&edges);
         assert_eq!(health.dead, [(1, "its poll failed".to_string())]);
         assert!(!health.is_ok());
+    }
+
+    #[test]
+    fn follower_lag_is_rendered_and_slow_follower_makes_server_degraded() {
+        use std::time::Duration;
+        use zr_runtime::{FollowerKind, FollowerLag};
+
+        let server = ServerHealth {
+            edges: 1,
+            ..ServerHealth::default()
+        };
+        let mut health = serving();
+        health.follower_lag.push(FollowerLag {
+            partition: 0,
+            kind: FollowerKind::Snapshot,
+            follower: "snapshots".to_string(),
+            records: 0,
+            bytes: Some(0),
+            since_progress: Duration::from_millis(12),
+            slow: false,
+            cut: false,
+        });
+        health.follower_lag.push(FollowerLag {
+            partition: 0,
+            kind: FollowerKind::Sink,
+            follower: "export\"a".to_string(),
+            records: 42,
+            bytes: None,
+            since_progress: Duration::from_millis(1500),
+            slow: true,
+            cut: true,
+        });
+        assert!(!health.is_ok());
+        assert!(!stopped(&health, &server));
+        let body = health_json(&health, &server);
+        assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
+        assert!(
+            body.contains(
+                "\"follower_lag\":[{\"partition\":0,\"kind\":\"snapshot\",\"follower\":\"snapshots\",\
+                 \"records\":0,\"bytes\":0,\"since_progress_ms\":12,\"slow\":false,\"cut\":false},\
+                 {\"partition\":0,\"kind\":\"sink\",\"follower\":\"export\\\"a\",\"records\":42,\
+                 \"bytes\":null,\"since_progress_ms\":1500,\"slow\":true,\"cut\":true}]"
+            ),
+            "{body}"
+        );
     }
 }

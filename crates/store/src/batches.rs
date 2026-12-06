@@ -47,8 +47,8 @@ use bytes::Bytes;
 use zr_cluster::{Boot, DiskDone, DiskOp, OpenReader};
 use zr_core::{LogError, LogReader, Lsn};
 use zr_io::{Dir, File};
-use zr_wal::batch::{batch_records, check_batch};
-use zr_wal::{StoreKind, Superblock, SuperblockState};
+use zr_wal::batch::{BATCH_HEADER, batch_records, check_batch, decode_batch_header};
+use zr_wal::{SUPERBLOCK_NAME, StoreKind, Superblock, SuperblockState};
 
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
@@ -760,6 +760,43 @@ impl LogReader for BatchReader {
     /// The store keeps every batch until its replica removes it.
     fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
         Ok(())
+    }
+
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        if from == Lsn(u64::MAX) {
+            return Some(0);
+        }
+        let names = self.log.list().ok()?;
+        let mut firsts: Vec<u64> = names.iter().filter_map(|name| batch_of(name)).collect();
+        firsts.sort_unstable();
+        if firsts.is_empty() {
+            return Some(0);
+        }
+        let start = firsts
+            .partition_point(|&first| first <= from.0)
+            .saturating_sub(1);
+        let mut total = 0u64;
+        for (offset, &first) in firsts[start..].iter().enumerate() {
+            let file = match self.log.open(&batch_file(first)) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let len = file.len().ok()?;
+            // When `from` falls past the start of the only remaining file,
+            // exclude it if its header shows every record ends before `from`.
+            if offset == 0 && start + 1 == firsts.len() && from.0 > first {
+                let mut head = [0u8; BATCH_HEADER];
+                if file.read_at(BATCH_AT, &mut head).ok() == Some(BATCH_HEADER)
+                    && let Ok(header) = decode_batch_header(&head)
+                    && header.last() < from
+                {
+                    return Some(0);
+                }
+            }
+            total = total.saturating_add(len);
+        }
+        Some(total)
     }
 }
 
@@ -2823,5 +2860,36 @@ mod tests {
             }
         }
         assert_eq!(phases, 4);
+    }
+
+    #[test]
+    fn batch_reader_held_bytes_matches_batch_file_lengths() {
+        let disk = formatted(912);
+        let (mut store, _, _) = boot(&disk);
+        let reader = BatchReader::new(disk.dir(LOG));
+        assert_eq!(reader.held_bytes(Lsn(1)), Some(0));
+        assert_eq!(reader.held_bytes(Lsn(u64::MAX)), Some(0));
+
+        // Append three batches of two records each: [1..=2], [3..=4], [5..=6].
+        let _ = pairs(&mut store, 3, 256);
+        let l1 = disk.read_file(LOG, &batch_file(1)).unwrap().len() as u64;
+        let l3 = disk.read_file(LOG, &batch_file(3)).unwrap().len() as u64;
+        let l5 = disk.read_file(LOG, &batch_file(5)).unwrap().len() as u64;
+
+        assert_eq!(reader.held_bytes(Lsn(1)), Some(l1 + l3 + l5));
+        assert_eq!(reader.held_bytes(Lsn(2)), Some(l1 + l3 + l5));
+        assert_eq!(reader.held_bytes(Lsn(3)), Some(l3 + l5));
+        assert_eq!(reader.held_bytes(Lsn(4)), Some(l3 + l5));
+        assert_eq!(reader.held_bytes(Lsn(5)), Some(l5));
+        assert_eq!(reader.held_bytes(Lsn(6)), Some(l5));
+        assert_eq!(reader.held_bytes(Lsn(7)), Some(0));
+        assert_eq!(reader.held_bytes(Lsn(u64::MAX)), Some(0));
+
+        // Releasing through 2 removes batch 1.
+        assert_eq!(store.run(DiskOp::Release { upto: 2 }), DiskDone::Done);
+        assert_eq!(reader.held_bytes(Lsn(1)), Some(l3 + l5));
+        assert_eq!(reader.held_bytes(Lsn(3)), Some(l3 + l5));
+        assert_eq!(reader.held_bytes(Lsn(5)), Some(l5));
+        assert_eq!(reader.held_bytes(Lsn(7)), Some(0));
     }
 }

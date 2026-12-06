@@ -22,9 +22,63 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::time::{Duration, Instant};
 
 use zr_base::CachePadded;
-use zr_core::Lsn;
+use zr_core::{Lsn, PartitionId};
 use zr_engine::EngineStats;
 use zr_store::batches::BootStats;
+
+/// What kind of follower a [`FollowerLag`] describes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FollowerKind {
+    /// The standby copy that snapshots are taken from (`"snapshots"`).
+    Snapshot,
+    /// A projection feeding a view store.
+    View,
+    /// A sink delivering committed records downstream.
+    Sink,
+    /// The follower that pins blobs named by committed facts (`"blob pins"`).
+    BlobPins,
+}
+
+impl FollowerKind {
+    /// The short label used in health JSON and Prometheus metrics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FollowerKind::Snapshot => "snapshot",
+            FollowerKind::View => "view",
+            FollowerKind::Sink => "sink",
+            FollowerKind::BlobPins => "blob_pins",
+        }
+    }
+}
+
+/// How far behind the end of its partition's log one follower is, as of now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowerLag {
+    /// The partition.
+    pub partition: PartitionId,
+    /// What kind of follower it is.
+    pub kind: FollowerKind,
+    /// The follower's name (`"snapshots"`, the view's name, the sink's name,
+    /// or `"blob pins"`).
+    pub follower: String,
+    /// Durable records behind the end of the partition's log.
+    pub records: u64,
+    /// Bytes of log storage holding durable records not yet reached by this
+    /// follower (whole file lengths for segment and batch-file logs, `0`
+    /// when caught up), or `None` when the log reader cannot measure them.
+    pub bytes: Option<u64>,
+    /// Time elapsed since this follower last made progress (or since the
+    /// runtime started, if it has not yet moved).
+    pub since_progress: Duration,
+    /// Whether this follower has made no progress for at least
+    /// [`RuntimeConfig::follower_slow_after`](crate::RuntimeConfig::follower_slow_after)
+    /// while durable records wait past its position.
+    pub slow: bool,
+    /// Whether this sink passed its
+    /// [`RuntimeConfig::max_follower_lag_bytes`](crate::RuntimeConfig::max_follower_lag_bytes)
+    /// cap and no longer holds the log back.
+    pub cut: bool,
+}
 
 /// One partition's counters, read without asking the partition.
 ///
@@ -76,6 +130,9 @@ pub struct PartitionStats {
     pub resubmits: u64,
     /// The time the partition's thread paused before those, in all.
     pub resubmit_pause: Duration,
+    /// Lag of each active follower on this partition, read when the
+    /// snapshot is taken.
+    pub followers: Vec<FollowerLag>,
 }
 
 /// How many buckets each power of two of a time is split into.
@@ -888,6 +945,7 @@ pub(crate) struct AtomicEngineStats {
     batches: AtomicU64,
     pushes: AtomicU64,
     lagged: AtomicU64,
+    catch_up_damaged: AtomicU64,
     timers_fired: AtomicU64,
     timers_dropped: AtomicU64,
     gathers: AtomicU64,
@@ -938,6 +996,7 @@ impl AtomicEngineStats {
             batches,
             pushes,
             lagged,
+            catch_up_damaged,
             timers_fired,
             timers_dropped,
             gathers,
@@ -978,6 +1037,7 @@ impl AtomicEngineStats {
         self.batches.store(*batches, relaxed);
         self.pushes.store(*pushes, relaxed);
         self.lagged.store(*lagged, relaxed);
+        self.catch_up_damaged.store(*catch_up_damaged, relaxed);
         self.timers_fired.store(*timers_fired, relaxed);
         self.timers_dropped.store(*timers_dropped, relaxed);
         self.gathers.store(*gathers, relaxed);
@@ -1023,6 +1083,7 @@ impl AtomicEngineStats {
             batches: self.batches.load(relaxed),
             pushes: self.pushes.load(relaxed),
             lagged: self.lagged.load(relaxed),
+            catch_up_damaged: self.catch_up_damaged.load(relaxed),
             timers_fired: self.timers_fired.load(relaxed),
             timers_dropped: self.timers_dropped.load(relaxed),
             gathers: self.gathers.load(relaxed),
@@ -1072,6 +1133,7 @@ mod tests {
             batches: 9,
             pushes: 10,
             lagged: 11,
+            catch_up_damaged: 34,
             timers_fired: 12,
             timers_dropped: 13,
             gathers: 20,

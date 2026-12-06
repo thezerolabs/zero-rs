@@ -262,6 +262,30 @@ impl LogReader for MemReader {
         release(&mut self.lock(), lsn);
         Ok(())
     }
+
+    fn first(&self) -> Option<Lsn> {
+        let inner = self.lock();
+        Some(if inner.records.is_empty() {
+            Lsn(inner.last + 1)
+        } else {
+            Lsn(inner.first)
+        })
+    }
+
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        let inner = self.lock();
+        if from.0 > inner.last || inner.records.is_empty() {
+            return Some(0);
+        }
+        let skip = from.0.saturating_sub(inner.first) as usize;
+        let bytes = inner
+            .records
+            .iter()
+            .skip(skip)
+            .map(|rec| rec.len() as u64)
+            .fold(0u64, u64::saturating_add);
+        Some(bytes)
+    }
 }
 
 // ---- the conformance suite

@@ -288,4 +288,28 @@ impl LogReader for WalReader {
         let first = self.shared.segments().first().map(|s| s.first);
         Some(first.unwrap_or_else(|| self.last().next()))
     }
+
+    /// The total length in bytes of the segment files that hold durable
+    /// records at or after `from`, or `0` when `from` is past the durable
+    /// end.
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        let durable = self.shared.durable.load(Ordering::Acquire);
+        if from.0 > durable {
+            return Some(0);
+        }
+        let segs = self.shared.segments();
+        // Exclude a newly rolled segment whose first batch is not durable yet.
+        let end = segs.partition_point(|s| s.first.0 <= durable);
+        if end == 0 {
+            return Some(0);
+        }
+        let start = segs[..end]
+            .partition_point(|s| s.first <= from)
+            .saturating_sub(1);
+        let bytes = segs[start..end]
+            .iter()
+            .map(|s| s.size)
+            .fold(0u64, u64::saturating_add);
+        Some(bytes)
+    }
 }

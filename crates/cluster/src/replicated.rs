@@ -186,6 +186,17 @@ impl LogReader for Bounded {
         self.point.want_release(lsn);
         Ok(())
     }
+
+    fn first(&self) -> Option<Lsn> {
+        Some(self.point.first())
+    }
+
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        if from > self.last() {
+            return self.inner.held_bytes(Lsn(u64::MAX)).map(|_| 0);
+        }
+        self.inner.held_bytes(from)
+    }
 }
 
 /// Why a [`ReplicatedLog`] takes no more appends.

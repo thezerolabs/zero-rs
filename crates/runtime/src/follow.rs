@@ -16,11 +16,11 @@
 //!   that waited on them is answered.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zr_core::{App, Lsn, PartitionId};
+use zr_core::{App, LogReader, Lsn, PartitionId};
 use zr_engine::{CatchUpFollower, EngineError, Follower, Replica};
 
 use crate::catchup::deliver;
@@ -30,7 +30,9 @@ use crate::partition::panic_text;
 use crate::request::Token;
 use crate::scrub::Paced;
 use crate::shared::{Shared, later};
+use crate::stats::{FollowerKind, FollowerLag};
 use crate::system::{SystemEvent, set_of};
+use crate::watch;
 
 /// How long a follower that failed waits before it tries again.
 const RETRY: Duration = Duration::from_millis(100);
@@ -69,20 +71,210 @@ fn guarded<R>(work: impl FnOnce() -> R) -> Result<R, String> {
     catch_unwind(AssertUnwindSafe(work)).map_err(|payload| panic_text(&*payload))
 }
 
-/// When a follower that panicked is tried again.
+/// Published lag state for one follower, updated on the follower thread and
+/// read by health and partition statistics without touching the partition
+/// thread.
+struct FollowerSlot {
+    kind: FollowerKind,
+    name: String,
+    active: AtomicBool,
+    position: AtomicU64,
+    last_progress: AtomicU64,
+    behind_since: AtomicU64,
+    cut: AtomicBool,
+}
+
+impl FollowerSlot {
+    fn new(kind: FollowerKind, name: String, pos: Lsn, log_last: Lsn, now_stamp: u64) -> Self {
+        let behind = if log_last > pos { now_stamp } else { 0 };
+        FollowerSlot {
+            kind,
+            name,
+            active: AtomicBool::new(true),
+            position: AtomicU64::new(pos.0),
+            last_progress: AtomicU64::new(now_stamp),
+            behind_since: AtomicU64::new(behind),
+            cut: AtomicBool::new(false),
+        }
+    }
+
+    fn observe(&self, pos: Lsn, log_last: Lsn, now_stamp: u64) {
+        self.position.store(pos.0, Ordering::Release);
+        if log_last > pos {
+            let _ = self.behind_since.compare_exchange(
+                0,
+                now_stamp,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        } else {
+            fence(Ordering::SeqCst);
+            self.behind_since.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn record(&self, pos: Lsn, log_last: Lsn, progressed: bool, now_stamp: u64) {
+        self.position.store(pos.0, Ordering::Release);
+        if progressed {
+            self.last_progress.store(now_stamp, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            self.behind_since.store(
+                if log_last > pos { now_stamp } else { 0 },
+                Ordering::Relaxed,
+            );
+        } else if log_last > pos {
+            let _ = self.behind_since.compare_exchange(
+                0,
+                now_stamp,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        } else {
+            fence(Ordering::SeqCst);
+            self.behind_since.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn deactivate(&self) {
+        self.active.store(false, Ordering::Relaxed);
+    }
+
+    fn set_cut(&self, cut: bool) {
+        self.cut.store(cut, Ordering::Relaxed);
+    }
+}
+
+/// Published lag state for every follower of one partition.
+pub(crate) struct FollowerLagTable {
+    partition: PartitionId,
+    slow_after: Duration,
+    can_measure_bytes: bool,
+    reader: Mutex<Box<dyn LogReader>>,
+    slots: Vec<FollowerSlot>,
+}
+
+impl FollowerLagTable {
+    /// Whether this partition's log reader reports held bytes.
+    pub(crate) fn can_measure_bytes(&self) -> bool {
+        self.can_measure_bytes
+    }
+
+    /// Reads lag for every active follower as of `now`.
+    pub(crate) fn snapshot(&self, now: Instant) -> Vec<FollowerLag> {
+        let now_stamp = watch::stamp(now);
+        let reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let durable = reader.last();
+        let mut out = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            if !slot.active.load(Ordering::Relaxed) {
+                continue;
+            }
+            let pos = Lsn(slot.position.load(Ordering::Acquire));
+            let records = durable.0.saturating_sub(pos.0);
+            let bytes = if !self.can_measure_bytes {
+                None
+            } else if records == 0 {
+                Some(0)
+            } else {
+                reader.held_bytes(pos.next())
+            };
+            let last_stamp = slot.last_progress.load(Ordering::Relaxed);
+            let since_progress = if last_stamp == 0 {
+                Duration::ZERO
+            } else {
+                watch::since(last_stamp, now)
+            };
+            let slow = if records == 0 || self.slow_after.is_zero() {
+                false
+            } else {
+                let mut behind = slot.behind_since.load(Ordering::Relaxed);
+                if behind == 0 {
+                    // Stamp the first moment we observe the follower behind
+                    // while the follower thread has not yet reported it (for
+                    // example, when blocked inside another follower's step).
+                    match slot.behind_since.compare_exchange(
+                        0,
+                        now_stamp,
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            if slot.position.load(Ordering::Acquire) != pos.0 {
+                                let _ = slot.behind_since.compare_exchange(
+                                    now_stamp,
+                                    0,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                );
+                                behind = 0;
+                            } else {
+                                behind = now_stamp;
+                            }
+                        }
+                        Err(actual) => behind = actual,
+                    }
+                }
+                behind != 0 && watch::since(behind, now) >= self.slow_after
+            };
+            let cut = slot.cut.load(Ordering::Relaxed);
+            out.push(FollowerLag {
+                partition: self.partition,
+                kind: slot.kind,
+                follower: slot.name.clone(),
+                records,
+                bytes,
+                since_progress,
+                slow,
+                cut,
+            });
+        }
+        out
+    }
+}
+
+/// When a follower that failed or panicked is tried again.
+///
+/// Ordinary errors wait [`RETRY`] on that follower alone without affecting
+/// other followers of the partition. Panics double their wait from
+/// [`PANIC_RETRY`] up to [`PANIC_RETRY_MAX`] until the follower gets past
+/// where it last panicked.
 #[derive(Clone, Copy, Default)]
 struct Backoff {
     /// How many times it has panicked without getting past `mark` since.
     panics: u32,
     /// Where it was when it last panicked.
     mark: Lsn,
-    until: Option<Instant>,
+    error_until: Option<Instant>,
+    panic_until: Option<Instant>,
 }
 
 impl Backoff {
     /// Whether it still waits at `now`.
     fn waits(&self, now: Instant) -> bool {
-        self.until.is_some_and(|until| now < until)
+        self.error_until.is_some_and(|until| now < until)
+            || self.panic_until.is_some_and(|until| now < until)
+    }
+
+    /// When it may run next, if it is waiting at `now`.
+    fn due(&self, now: Instant) -> Option<Instant> {
+        let ready = match (self.error_until, self.panic_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        ready.filter(|&until| until > now)
+    }
+
+    /// It returned an error at `now`.
+    fn failed(&mut self, now: Instant) {
+        self.error_until = Some(now + RETRY);
+    }
+
+    /// Drops an error retry wait (leaving any panic back-off in place).
+    fn clear_error(&mut self) {
+        self.error_until = None;
     }
 
     /// It panicked at `now`, having got to `at`.
@@ -92,7 +284,8 @@ impl Backoff {
             .min(PANIC_RETRY_MAX);
         self.panics = self.panics.saturating_add(1);
         self.mark = at;
-        self.until = Some(now + wait);
+        self.error_until = None;
+        self.panic_until = Some(now + wait);
     }
 
     /// A step went well and left it at `at`. Only once it is past where it
@@ -100,6 +293,8 @@ impl Backoff {
     /// follower that starts over, gets as far as before and panics there
     /// again has not got anywhere.
     fn got_to(&mut self, at: Lsn) {
+        self.error_until = None;
+        self.panic_until = None;
         if self.panics > 0 && at > self.mark {
             *self = Backoff::default();
         }
@@ -110,8 +305,20 @@ impl Backoff {
 pub(crate) struct PartFollowers<A: App> {
     pub(crate) partition: PartitionId,
     pub(crate) replica: Option<Replica<A>>,
-    /// Views and sinks.
+    /// Views, sinks and blob pins.
     pub(crate) others: Vec<Box<dyn Follower>>,
+    /// Kind of each entry in `others`.
+    kinds: Vec<FollowerKind>,
+    /// Optional lag byte cap for each entry in `others` (sinks only).
+    caps: Vec<Option<u64>>,
+    /// Health note recorded when an entry in `others` was cut at its cap.
+    cut_notes: Vec<Option<String>>,
+    /// Shared lag table read by `health()` and `stats_snapshot()`.
+    lag: Option<Arc<FollowerLagTable>>,
+    /// Index of `replica` in `lag.slots`, if present.
+    replica_slot: Option<usize>,
+    /// Index of each entry in `others` inside `lag.slots`.
+    other_slots: Vec<usize>,
     /// How far the log has been released.
     pub(crate) released: Lsn,
     /// For a partition of a group: how its standby starts again once its
@@ -120,7 +327,6 @@ pub(crate) struct PartFollowers<A: App> {
     /// The position of the last snapshot installed from a peer that the
     /// standby started again from.
     restarted: Lsn,
-    pub(crate) retry_at: Option<Instant>,
     /// Subscriptions catching up. They do not hold the log back: one whose
     /// history is released before it is read lags (D275).
     catch_up: CatchUpFollower<Token<A>>,
@@ -130,7 +336,7 @@ pub(crate) struct PartFollowers<A: App> {
     /// Edges given an item of a catch-up, to wake.
     touched: Vec<u32>,
     /// When the copy that snapshots are taken from is tried again after a
-    /// panic.
+    /// failure or panic.
     replica_wait: Backoff,
     /// The same for each of `others`.
     waits: Vec<Backoff>,
@@ -163,10 +369,15 @@ impl<A: App> PartFollowers<A> {
             partition,
             replica: None,
             others: Vec::new(),
+            kinds: Vec::new(),
+            caps: Vec::new(),
+            cut_notes: Vec::new(),
+            lag: None,
+            replica_slot: None,
+            other_slots: Vec::new(),
             released: Lsn::ZERO,
             restart: None,
             restarted: Lsn::ZERO,
-            retry_at: None,
             catch_up,
             damage_at: None,
             touched: Vec::new(),
@@ -179,6 +390,124 @@ impl<A: App> PartFollowers<A> {
             fed: 0,
             unfed: false,
         }
+    }
+
+    /// Registers a view, sink or blob pin follower along with its kind and
+    /// optional byte cap (sinks only).
+    pub(crate) fn push_other(
+        &mut self,
+        kind: FollowerKind,
+        follower: Box<dyn Follower>,
+        cap: Option<u64>,
+    ) {
+        self.others.push(follower);
+        self.kinds.push(kind);
+        self.caps.push(cap);
+        self.cut_notes.push(None);
+        self.waits.push(Backoff::default());
+    }
+
+    /// Builds and attaches the shared lag table once every follower of this
+    /// partition has been added.
+    pub(crate) fn init_lag(
+        &mut self,
+        reader: Box<dyn LogReader>,
+        slow_after: Duration,
+        now: Instant,
+    ) -> Arc<FollowerLagTable> {
+        let now_stamp = watch::stamp(now);
+        let log_last = reader.last();
+        let can_measure_bytes = reader.held_bytes(Lsn(u64::MAX)).is_some();
+        let mut slots = Vec::with_capacity(usize::from(self.replica.is_some()) + self.others.len());
+        self.replica_slot = self.replica.as_ref().map(|replica| {
+            let index = slots.len();
+            slots.push(FollowerSlot::new(
+                FollowerKind::Snapshot,
+                SNAPSHOTS.to_string(),
+                replica.lag_from(),
+                log_last,
+                now_stamp,
+            ));
+            index
+        });
+        self.other_slots.clear();
+        for (at, follower) in self.others.iter().enumerate() {
+            let kind = self.kinds.get(at).copied().unwrap_or(FollowerKind::Sink);
+            let index = slots.len();
+            slots.push(FollowerSlot::new(
+                kind,
+                follower.name().to_string(),
+                follower.lag_from(),
+                log_last,
+                now_stamp,
+            ));
+            self.other_slots.push(index);
+        }
+        let table = Arc::new(FollowerLagTable {
+            partition: self.partition,
+            slow_after,
+            can_measure_bytes,
+            reader: Mutex::new(reader),
+            slots,
+        });
+        self.lag = Some(table.clone());
+        table
+    }
+
+    fn replica_slot(&self) -> Option<&FollowerSlot> {
+        let index = self.replica_slot?;
+        self.lag.as_ref()?.slots.get(index)
+    }
+
+    fn other_slot(&self, at: usize) -> Option<&FollowerSlot> {
+        let &index = self.other_slots.get(at)?;
+        self.lag.as_ref()?.slots.get(index)
+    }
+
+    /// Records current lag positions before stepping any follower so that if
+    /// one follower blocks inside its step, every waiting follower's stall
+    /// clock has already started.
+    fn observe_all(&self, now: Instant) {
+        let Some(table) = &self.lag else {
+            return;
+        };
+        let now_stamp = watch::stamp(now);
+        if let (Some(replica), Some(index)) = (&self.replica, self.replica_slot)
+            && let Some(slot) = table.slots.get(index)
+        {
+            slot.observe(replica.lag_from(), replica.last(), now_stamp);
+        }
+        for (at, follower) in self.others.iter().enumerate() {
+            if let Some(&index) = self.other_slots.get(at)
+                && let Some(slot) = table.slots.get(index)
+            {
+                let pos = follower.lag_from();
+                let log_last = follower.log_last().unwrap_or(pos);
+                slot.observe(pos, log_last, now_stamp);
+            }
+        }
+    }
+
+    /// Clears ordinary error back-offs once when shutdown begins so a
+    /// follower that hit a transient error just before shutdown gets one
+    /// final drain attempt. Cut sinks and panic back-offs stay in place.
+    fn clear_error_waits(&mut self) {
+        self.replica_wait.clear_error();
+        for (at, wait) in self.waits.iter_mut().enumerate() {
+            if !self.others.get(at).is_some_and(|f| f.is_cut()) {
+                wait.clear_error();
+            }
+        }
+    }
+
+    /// Earliest pending retry deadline among this partition's followers.
+    fn retry_due(&self, now: Instant) -> Option<Instant> {
+        self.broken
+            .due(now)
+            .into_iter()
+            .chain(self.replica_wait.due(now))
+            .chain(self.waits.iter().filter_map(|wait| wait.due(now)))
+            .min()
     }
 
     /// Whether it has followers that look at the log on their own, as
@@ -325,6 +654,9 @@ impl<A: App> PartFollowers<A> {
             self.replica = None;
             self.restart = None;
             self.left = true;
+            if let Some(slot) = self.replica_slot() {
+                slot.deactivate();
+            }
             inbox.standby_failed(format!("the application panicked in the standby: {text}"));
             part.wake();
             return;
@@ -333,23 +665,29 @@ impl<A: App> PartFollowers<A> {
         // half a record is never saved (DX11210); it starts again from its
         // newest snapshot at the next try, as it would after a restart
         // (DX11211).
-        let at = self
+        let (at, log_last) = self
             .replica
             .as_ref()
-            .map_or(Lsn::ZERO, |replica| replica.core().applied());
+            .map_or((Lsn::ZERO, Lsn::ZERO), |replica| {
+                (replica.lag_from(), replica.last())
+            });
         self.replica_wait.panicked(now, at);
+        if let Some(slot) = self.replica_slot() {
+            slot.record(at, log_last, false, watch::stamp(now));
+        }
         self.set_note(shared, SNAPSHOTS, Some(format!("panicked: {text}")));
     }
 
     /// One bounded round of work for the copy that snapshots are taken
-    /// from. Returns whether it got further and whether it failed.
-    fn step_replica(&mut self, shared: &Shared<A>, now: Instant) -> (bool, bool) {
+    /// from. Returns whether it got further.
+    fn step_replica(&mut self, shared: &Shared<A>, now: Instant) -> bool {
         if self.replica_wait.waits(now) {
-            return (false, false);
+            return false;
         }
         let Some(replica) = &mut self.replica else {
-            return (false, false);
+            return false;
         };
+        let before = replica.lag_from();
         let stepped = guarded(|| {
             if replica.is_poisoned() {
                 replica.rebuild()?;
@@ -359,24 +697,39 @@ impl<A: App> PartFollowers<A> {
         let result = match stepped {
             Ok(result) => result,
             Err(text) => {
-                self.replica_panicked(shared, now, text);
-                return (false, false);
+                self.replica_panicked(shared, Instant::now(), text);
+                return false;
             }
         };
         let unsupported = replica.is_unsupported();
-        let at = replica.core().applied();
+        let at = replica.lag_from();
+        let log_last = replica.last();
+        let done_at = Instant::now();
         self.note(shared, SNAPSHOTS, &result);
         if unsupported {
             // The application takes no snapshots. Its partitions replay
             // their whole log when they open, and the log is kept.
             self.replica = None;
+            if let Some(slot) = self.replica_slot() {
+                slot.deactivate();
+            }
+            return false;
         }
         match result {
             Ok(moved) => {
                 self.replica_wait.got_to(at);
-                (moved, false)
+                if let Some(slot) = self.replica_slot() {
+                    slot.record(at, log_last, moved || at > before, watch::stamp(done_at));
+                }
+                moved
             }
-            Err(_) => (false, true),
+            Err(_) => {
+                self.replica_wait.failed(done_at);
+                if let Some(slot) = self.replica_slot() {
+                    slot.record(at, log_last, at > before, watch::stamp(done_at));
+                }
+                false
+            }
         }
     }
 
@@ -393,46 +746,64 @@ impl<A: App> PartFollowers<A> {
         if self.left_at_shutdown(shared) {
             return false;
         }
+        self.observe_all(now);
         let mut progress = false;
-        let mut failed = false;
-        match guarded(|| self.restart(shared)) {
-            Ok(Ok(started)) => progress |= started,
-            Ok(Err(e)) => {
-                self.note(shared, SNAPSHOTS, &Err(e));
-                self.retry_at = Some(Instant::now() + RETRY);
-                return false;
-            }
-            Err(text) => {
-                self.replica_panicked(shared, now, text);
-                return false;
+        let mut replica_ok = true;
+        if !self.replica_wait.waits(now) {
+            match guarded(|| self.restart(shared)) {
+                Ok(Ok(started)) => {
+                    if started {
+                        progress = true;
+                        if let Some(replica) = &self.replica {
+                            let at = replica.lag_from();
+                            let log_last = replica.last();
+                            self.replica_wait.got_to(at);
+                            if let Some(slot) = self.replica_slot() {
+                                slot.record(at, log_last, true, watch::stamp(Instant::now()));
+                            }
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.note(shared, SNAPSHOTS, &Err(e));
+                    self.replica_wait.failed(Instant::now());
+                    replica_ok = false;
+                }
+                Err(text) => {
+                    self.replica_panicked(shared, Instant::now(), text);
+                    replica_ok = false;
+                }
             }
         }
-        let (moved, erred) = self.step_replica(shared, now);
-        progress |= moved;
-        failed |= erred;
-        if self.partition == 0 && shared.parts[0].group.get().is_some() {
-            progress |= self.feed_system(shared);
-        }
-        if let (Some(tables), Some(replica)) = (&mut self.tables, &self.replica) {
-            // The versions the standby publishes, and the copy the engine
-            // asks for after a breach.
-            let (moved, note) = tables.step(shared, replica, now);
-            progress |= moved;
-            if let Some(note) = note {
-                self.set_note(shared, CHECKPOINTS, note);
+        if replica_ok {
+            progress |= self.step_replica(shared, now);
+            if self.partition == 0 && shared.parts[0].group.get().is_some() {
+                progress |= self.feed_system(shared);
             }
-        }
-        if let (Some(replica), Some(inbox)) = (
-            &self.replica,
-            shared.parts[self.partition as usize].group.get(),
-        ) && inbox.saved(replica.newest())
-        {
-            // A partition of a group learns of the snapshot, which lets its
-            // log go and which it can send a peer (D366).
-            shared.parts[self.partition as usize].wake();
+            if let (Some(tables), Some(replica)) = (&mut self.tables, &self.replica) {
+                // The versions the standby publishes, and the copy the engine
+                // asks for after a breach.
+                let (moved, note) = tables.step(shared, replica, now);
+                progress |= moved;
+                if let Some(note) = note {
+                    self.set_note(shared, CHECKPOINTS, note);
+                }
+            }
+            if let (Some(replica), Some(inbox)) = (
+                &self.replica,
+                shared.parts[self.partition as usize].group.get(),
+            ) && inbox.saved(replica.newest())
+            {
+                // A partition of a group learns of the snapshot, which lets its
+                // log go and which it can send a peer (D366).
+                shared.parts[self.partition as usize].wake();
+            }
         }
         if self.waits.len() != self.others.len() {
             self.waits.resize(self.others.len(), Backoff::default());
+        }
+        if self.cut_notes.len() != self.others.len() {
+            self.cut_notes.resize(self.others.len(), None);
         }
         for at in 0..self.others.len() {
             if self.left_at_shutdown(shared) {
@@ -441,32 +812,62 @@ impl<A: App> PartFollowers<A> {
             if self.waits[at].waits(now) {
                 continue;
             }
+            let before = self.others[at].lag_from();
             let follower = &mut self.others[at];
             let stepped = guarded(|| follower.step());
             let name = follower.name().to_string();
             let settled = follower.settled();
+            let after = follower.lag_from();
+            let log_last = follower.log_last().unwrap_or(after);
+            let is_cut = follower.is_cut();
+            let done_at = Instant::now();
             match stepped {
-                Ok(result) => {
-                    self.note(shared, &name, &result);
-                    match result {
-                        Ok(moved) => {
-                            progress |= moved;
-                            self.waits[at].got_to(settled);
+                Ok(result) => match result {
+                    Ok(moved) => {
+                        if !is_cut
+                            && self.cut_notes[at].take().is_some()
+                            && let Some(slot) = self.other_slot(at)
+                        {
+                            slot.set_cut(false);
                         }
-                        Err(_) => failed = true,
+                        self.note(shared, &name, &Ok(moved));
+                        progress |= moved;
+                        self.waits[at].got_to(settled);
+                        if let Some(slot) = self.other_slot(at) {
+                            slot.record(
+                                after,
+                                log_last,
+                                moved || after > before,
+                                watch::stamp(done_at),
+                            );
+                        }
                     }
-                }
+                    Err(err) => {
+                        if is_cut && let Some(cut_note) = self.cut_notes[at].clone() {
+                            self.set_note(shared, &name, Some(cut_note));
+                        } else {
+                            self.note(shared, &name, &Err(err));
+                        }
+                        self.waits[at].failed(done_at);
+                        if let Some(slot) = self.other_slot(at) {
+                            slot.record(after, log_last, after > before, watch::stamp(done_at));
+                        }
+                    }
+                },
                 Err(text) => {
                     // A view, a sink or the blob pins: it kept its place,
                     // as after an error, and is given the same records
                     // again once it has waited (DX11213).
-                    self.waits[at].panicked(now, settled);
+                    self.waits[at].panicked(done_at, settled);
                     self.set_note(shared, &name, Some(format!("panicked: {text}")));
+                    if let Some(slot) = self.other_slot(at) {
+                        slot.record(after, log_last, after > before, watch::stamp(done_at));
+                    }
                 }
             }
         }
+        self.check_caps(shared);
         self.release(shared);
-        self.retry_at = failed.then(|| Instant::now() + RETRY);
         progress
     }
 
@@ -524,6 +925,52 @@ impl<A: App> PartFollowers<A> {
         moved
     }
 
+    /// Cuts any sink whose held bytes in the log have passed its configured
+    /// lag cap so it stops holding the log back and is reported failing at
+    /// once, even while waiting on its retry timer.
+    fn check_caps(&mut self, shared: &Shared<A>) {
+        if self.left_at_shutdown(shared) {
+            return;
+        }
+        for at in 0..self.others.len() {
+            let Some(cap) = self.caps.get(at).copied().flatten() else {
+                continue;
+            };
+            let follower = &mut self.others[at];
+            if follower.is_cut() {
+                continue;
+            }
+            let settled = follower.settled();
+            let from = settled.next();
+            if follower.log_last().is_some_and(|last| from > last) {
+                continue;
+            }
+            let Some(held) = follower.held_bytes(from) else {
+                continue;
+            };
+            if held > cap {
+                follower.cut();
+                let name = follower.name().to_string();
+                let msg = format!(
+                    "lagged past max_follower_lag_bytes ({held} > {cap} bytes) at position \
+                     {settled}; stopped holding the log"
+                );
+                if self.cut_notes.len() <= at {
+                    self.cut_notes.resize(at + 1, None);
+                }
+                self.cut_notes[at] = Some(msg.clone());
+                if let Some(slot) = self.other_slot(at) {
+                    slot.set_cut(true);
+                }
+                self.set_note(shared, &name, Some(msg));
+                if self.waits.len() <= at {
+                    self.waits.resize(at + 1, Backoff::default());
+                }
+                self.waits[at].failed(Instant::now());
+            }
+        }
+    }
+
     /// Lets the log drop what no follower needs any more.
     fn release(&mut self, shared: &Shared<A>) {
         if self.left_at_shutdown(shared) {
@@ -532,13 +979,19 @@ impl<A: App> PartFollowers<A> {
         let Some(replica) = &mut self.replica else {
             return;
         };
-        // In a group, a view or a sink that the log no longer reaches back
-        // to, after a snapshot from a peer was installed past it, can never
-        // catch up: it holds nothing back (D380).
-        let first = self.restart.as_ref().map_or(Lsn::ZERO, |r| r.first());
+        // A view or sink that the log no longer reaches back to (after a
+        // peer snapshot or a lag-cap cut released past it), or a sink cut
+        // at its lag cap, holds nothing back.
+        let first = self
+            .restart
+            .as_ref()
+            .map(StandbyStart::first)
+            .or_else(|| replica.first())
+            .unwrap_or(Lsn::ZERO);
         let others = self
             .others
             .iter()
+            .filter(|f| !f.is_cut())
             .map(|f| f.settled())
             .filter(|at| at.next() >= first)
             .min()
@@ -557,6 +1010,9 @@ impl<A: App> PartFollowers<A> {
         if result.is_ok() {
             self.released = upto;
             self.damage_passed(shared);
+            if shared.parts[self.partition as usize].group.get().is_some() {
+                shared.parts[self.partition as usize].wake();
+            }
         }
     }
 
@@ -583,10 +1039,6 @@ impl<A: App> PartFollowers<A> {
         // subscriber.
         let mut progress = self.catch_up(shared);
         if self.left_at_shutdown(shared) {
-            return progress;
-        }
-        if !stopping && self.retry_at.is_some_and(|at| now < at) {
-            self.scrub(shared, stopping);
             return progress;
         }
         if !self.left {
@@ -676,15 +1128,11 @@ fn rest_in_flight<A: App>(
     parts: &mut [PartFollowers<A>],
     shared: &Shared<A>,
     now: Instant,
-    stopping: bool,
     timeout: Duration,
     quick: &mut bool,
 ) -> bool {
     for part in parts.iter_mut() {
-        if part.left_at_shutdown(shared)
-            || part.broken.waits(now)
-            || (!stopping && part.retry_at.is_some_and(|at| now < at))
-        {
+        if part.left_at_shutdown(shared) || part.broken.waits(now) {
             continue;
         }
         let waits = &part.waits;
@@ -727,11 +1175,18 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             .set(std::thread::current());
     }
     let mut deadline = None;
+    let mut was_stopping = false;
     // Whether the last rest in a follower whose write is in flight returned
     // at once, and nothing has got further since.
     let mut quick = false;
     loop {
         let stopping = shared.workers_stop.load(Ordering::SeqCst);
+        if stopping && !was_stopping {
+            was_stopping = true;
+            for part in &mut parts {
+                part.clear_error_waits();
+            }
+        }
         let now = Instant::now();
         let mut progress = false;
         for part in &mut parts {
@@ -768,9 +1223,7 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             // A follower whose write is in flight has not got as far as it
             // has read: the shutdown waits for the write to land, or for
             // the deadline.
-            if !progress
-                && !rest_in_flight(&mut parts, &shared, now, true, deadline - now, &mut quick)
-            {
+            if !progress && !rest_in_flight(&mut parts, &shared, now, deadline - now, &mut quick) {
                 break;
             }
             continue;
@@ -780,8 +1233,8 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
                 .iter()
                 .any(|part| part.has_followers() || !part.catch_up.is_empty());
             // The sleep ends when a scrub's next step is due, if not before.
-            // A version of the tables due before the idle sleep ends, at the
-            // floor while a reader waits, shortens it too.
+            // A version of the tables or a follower retry due before the idle
+            // sleep ends shortens it too.
             let now = Instant::now();
             let scrub = parts
                 .iter()
@@ -793,8 +1246,13 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
                 .filter_map(|part| part.tables.as_ref()?.due())
                 .min()
                 .map(|due| due.saturating_duration_since(now));
+            let retries = parts
+                .iter()
+                .filter_map(|part| part.retry_due(now))
+                .min()
+                .map(|due| due.saturating_duration_since(now));
             let idle = shared.cfg.follower_idle;
-            let due = scrub.into_iter().chain(tables).min();
+            let due = scrub.into_iter().chain(tables).chain(retries).min();
             let sleep = match (looking || tables.is_some(), due) {
                 (true, due) => Some(due.map_or(idle, |due| due.min(idle))),
                 (false, Some(due)) => Some(due),
@@ -806,9 +1264,8 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             // it lands, so the thread rests there for as long as it would
             // sleep, and is woken by whichever comes first: the write, or
             // what wakes it when it sleeps.
-            let rested = sleep.is_some_and(|sleep| {
-                rest_in_flight(&mut parts, &shared, now, false, sleep, &mut quick)
-            });
+            let rested = sleep
+                .is_some_and(|sleep| rest_in_flight(&mut parts, &shared, now, sleep, &mut quick));
             if !rested {
                 match sleep {
                     Some(sleep) => std::thread::park_timeout(sleep),

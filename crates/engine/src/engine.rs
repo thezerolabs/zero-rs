@@ -517,6 +517,9 @@ pub struct EngineStats {
     pub pushes: u64,
     /// Subscribers dropped for lagging.
     pub lagged: u64,
+    /// Subscribers whose catch-up ended because the log was damaged or a
+    /// record could not be decoded.
+    pub catch_up_damaged: u64,
     /// Timers fired.
     pub timers_fired: u64,
     /// Timers recorded as fired with nothing else, because the record of
@@ -3356,6 +3359,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         {
             // Not `Lagged`: its history was not let go, and a resume from
             // where it got to meets the same damage, which this names.
+            self.stats.catch_up_damaged += 1;
             self.push_held(
                 at,
                 gate,

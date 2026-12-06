@@ -394,6 +394,18 @@ impl<A: App> Follower for BlobPinFollower<A> {
     fn settled(&self) -> Lsn {
         self.saved
     }
+
+    fn lag_from(&self) -> Lsn {
+        self.at
+    }
+
+    fn log_last(&self) -> Option<Lsn> {
+        Some(self.reader.last())
+    }
+
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        self.reader.held_bytes(from)
+    }
 }
 
 #[cfg(test)]

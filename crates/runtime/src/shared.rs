@@ -17,6 +17,7 @@ use crate::blob::{BlobJob, BlobShared, PastBytes, too_large};
 use crate::catchup::CatchUpLink;
 use crate::config::RuntimeConfig;
 use crate::edge::{EdgeShared, no_blobs, share_for};
+use crate::follow::FollowerLagTable;
 use crate::group::GroupInbox;
 use crate::load::TablesShared;
 use crate::request::{Request, Token};
@@ -69,6 +70,9 @@ pub(crate) struct PartShared<A: App> {
     /// What the scrub of the partition's log has done and found. Its
     /// follower thread writes it.
     pub(crate) scrub: ScrubCounts,
+    /// Published lag state for each active follower of this partition.
+    /// Written only by the follower thread; read by health and stats.
+    pub(crate) follower_lag: OnceLock<Arc<FollowerLagTable>>,
     /// Since when the partition's write-and-sync has been outstanding, and
     /// what the watch found of it: two lines of their own, which no edge
     /// and no sender writes.
@@ -118,6 +122,7 @@ impl<A: App> PartShared<A> {
             tables: OnceLock::new(),
             refused: Mutex::new(Vec::new()),
             scrub: ScrubCounts::default(),
+            follower_lag: OnceLock::new(),
             stall,
             left: AtomicBool::new(false),
             halt: OnceLock::new(),
@@ -218,6 +223,11 @@ impl<A: App> PartShared<A> {
             stalls: self.stall.stalls(),
             resubmits: self.resubmits.load(Ordering::Relaxed),
             resubmit_pause: Duration::from_nanos(self.resubmit_pause.load(Ordering::Relaxed)),
+            followers: self
+                .follower_lag
+                .get()
+                .map(|lag| lag.snapshot(Instant::now()))
+                .unwrap_or_default(),
         }
     }
 

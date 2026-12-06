@@ -1,5 +1,6 @@
 //! Building, running and stopping a runtime.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,7 +35,7 @@ use crate::shared::{
     DroppedMessage, EmbeddedShare, PartShared, PeerDrops, Shared, Sleeps, later, shutting_down,
 };
 use crate::slot::{self, Call};
-use crate::stats::PartitionStats;
+use crate::stats::{FollowerKind, FollowerLag, PartitionStats};
 use crate::storage::{DirStorage, Storage};
 use crate::stream::Subscription;
 use crate::system::{System, SystemShared};
@@ -211,6 +212,19 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Sets [`RuntimeConfig::max_follower_lag_bytes`] for the sink named
+    /// `name`: once the log storage holding durable records past the sink's
+    /// settled position exceeds `bytes`, the sink is cut, stops holding the
+    /// log back, and is reported failing until rebuilt or dropped.
+    ///
+    /// None by default. Passing `0`, naming an unknown sink, or setting a
+    /// cap over a log whose reader cannot measure held bytes makes
+    /// [`Builder::start`] fail with [`RuntimeError::Config`].
+    pub fn sink_cap(mut self, name: impl Into<String>, bytes: u64) -> Self {
+        self.cfg.max_follower_lag_bytes.insert(name.into(), bytes);
+        self
+    }
+
     /// Adds a blob store, for payloads too large to travel through the log.
     pub fn blobs(mut self, blobs: impl BlobStore) -> Self {
         self.blobs = Some(Box::new(blobs));
@@ -258,6 +272,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         }
         cfg.check_profile(zr_io::thread::can_pin(), group.is_some())?;
         cfg.check_stall()?;
+        cfg.check_follower_caps()?;
         cfg.check_tables(!app.tables().is_empty(), group.is_some())?;
         // Before anything is opened: a partition pinned where its thread
         // cannot run refuses the start. Where nothing can be pinned, the
@@ -394,6 +409,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let scrub_shares = u64::from(cfg.partitions) + u64::from(blobs.is_some());
         let mut engines = Vec::new();
         let mut followers = Vec::new();
+        let mut lag_tables = Vec::new();
+        let mut seen_sinks = BTreeSet::new();
         let mut senders = Vec::new();
         let mut halts = Vec::new();
         // The damage each partition's log kept at its open, which the
@@ -564,22 +581,27 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 }
                 let store = SharedView::new(store);
                 view_stores[at].1.push(store.clone());
-                part.others.push(Box::new(ViewFollower::new(
-                    app.clone(),
-                    projection,
-                    store,
-                    reader()?,
-                )));
+                part.push_other(
+                    FollowerKind::View,
+                    Box::new(ViewFollower::new(app.clone(), projection, store, reader()?)),
+                    None,
+                );
             }
             for make in sinks.iter_mut() {
                 let mut sink = make(partition);
+                let name = sink.name().to_string();
+                seen_sinks.insert(name.clone());
+                let cap = cfg.max_follower_lag_bytes.get(&name).copied();
                 // A sink that cannot say yet how far it got is asked again by
                 // its follower. Nothing is released until it has answered.
-                if let Ok(at) = sink.position(partition) {
-                    reaches(partition, "sink", sink.name(), at, first)?;
-                }
-                part.others
-                    .push(Box::new(SinkFollower::new(partition, sink, reader()?)));
+                let follower = match sink.position(partition) {
+                    Ok(at) => {
+                        reaches(partition, "sink", &name, at, first)?;
+                        SinkFollower::new(partition, sink, reader()?).starting_at(at)
+                    }
+                    Err(_) => SinkFollower::new(partition, sink, reader()?),
+                };
+                part.push_other(FollowerKind::Sink, Box::new(follower), cap);
             }
             if let Some(pins) = &pins {
                 // Before the partition writes anything: a checkpoint the
@@ -593,13 +615,22 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     first,
                 )
                 .map_err(failed)?;
-                part.others.push(Box::new(follower));
+                part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
+            }
+            let lag = part.init_lag(reader()?, cfg.follower_slow_after, Instant::now());
+            if !cfg.max_follower_lag_bytes.is_empty() && !lag.can_measure_bytes() {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}: max_follower_lag_bytes requires a log reader that \
+                     reports held bytes"
+                )));
             }
             engines.push(engine);
             followers.push(part);
+            lag_tables.push(lag);
             senders.push(tx);
             queues.push(rx);
         }
+        check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
 
         // Each partition's stall is watched through its engine's stamp,
         // which the engine clears as each write ends.
@@ -617,6 +648,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             if let Some(halt) = halt {
                 let _ = part.halt.set(halt);
             }
+        }
+        for (part, lag) in parts.iter().zip(lag_tables) {
+            let _ = part.follower_lag.set(lag);
         }
         // Each blob worker has a handle of its own onto the store, as many
         // as the store gives, up to `blob_workers`.
@@ -1293,6 +1327,21 @@ impl<A: App> Drop for Runtime<A> {
     }
 }
 
+/// Refuses a configured sink lag cap that names no registered sink.
+pub(crate) fn check_sink_caps(
+    caps: &BTreeMap<String, u64>,
+    seen: &BTreeSet<String>,
+) -> Result<(), RuntimeError> {
+    for name in caps.keys() {
+        if !seen.contains(name) {
+            return Err(RuntimeError::Config(format!(
+                "max_follower_lag_bytes names unknown sink {name:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a view or sink that has got less far than `first`, the first
 /// record its partition's log still holds: what it needs next is gone.
 pub(crate) fn reaches(
@@ -1410,6 +1459,16 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
     // newer one is, by the time the newest are read.
     let (unknown_messages, unreadable_messages) = shared.peer_drops.counts();
     let last_dropped = shared.peer_drops.newest();
+    let follower_lag = shared
+        .parts
+        .iter()
+        .flat_map(|part| {
+            part.follower_lag
+                .get()
+                .map(|lag| lag.snapshot(now))
+                .unwrap_or_default()
+        })
+        .collect();
     Health {
         partitions: shared.parts.len() as u32,
         stopped,
@@ -1436,6 +1495,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         unknown_messages,
         unreadable_messages,
         last_dropped,
+        follower_lag,
     }
 }
 
@@ -1605,16 +1665,22 @@ pub struct Health {
     /// shown, more than a build of this source has; a drop is counted
     /// whatever its reason.
     pub last_dropped: Vec<DroppedMessage>,
+    /// Lag behind the end of the log for each active follower (the snapshot
+    /// replica, each view, each sink, and the blob pins follower when
+    /// uploads are staged). Any entry with [`FollowerLag::slow`] set makes
+    /// [`Health::is_ok`] return `false`.
+    pub follower_lag: Vec<FollowerLag>,
 }
 
 impl Health {
     /// Whether every partition is running and none is stalled, no
-    /// follower is failing, the last sweep of staged blobs did not fail,
-    /// no blob worker has lost its store, the scrub has found no damage, no
-    /// timer is stuck and no thread a shutdown left is running.
+    /// follower is failing or slow, the last sweep of staged blobs did not
+    /// fail, no blob worker has lost its store, the scrub has found no
+    /// damage, no timer is stuck and no thread a shutdown left is running.
     pub fn is_ok(&self) -> bool {
         self.stopped.is_empty()
             && self.followers.is_empty()
+            && self.follower_lag.iter().all(|f| !f.slow)
             && self.sweep_error.is_none()
             && self.blob_workers.is_empty()
             && self.log_damage.is_empty()

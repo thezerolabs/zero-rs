@@ -1,5 +1,6 @@
 //! Settings.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use zr_engine::EngineConfig;
@@ -389,6 +390,22 @@ pub struct RuntimeConfig {
     /// than 10 milliseconds is refused at start, as a time a healthy write
     /// can take.
     pub stall_after: Duration,
+    /// How long a follower may go without making progress while durable
+    /// records lie past its position before it is reported slow in
+    /// [`Health::follower_lag`](crate::Health::follower_lag) and in the
+    /// metrics, making [`Health::is_ok`](crate::Health::is_ok) return
+    /// `false`. An idle follower on a quiet partition is never reported
+    /// slow. Default 30 seconds; zero turns slow reporting off.
+    pub follower_slow_after: Duration,
+    /// Maximum bytes of log storage a named sink may hold back before it is
+    /// cut, stops holding the log back, and is reported failing until
+    /// rebuilt or dropped. Empty (no cap for any sink) by default; see also
+    /// [`Builder::sink_cap`](crate::Builder::sink_cap).
+    ///
+    /// A cap of zero, a cap naming an unknown sink, or a cap over a log
+    /// whose reader cannot measure held bytes is refused at start with
+    /// [`RuntimeError::Config`].
+    pub max_follower_lag_bytes: BTreeMap<String, u64>,
 }
 
 impl Default for RuntimeConfig {
@@ -436,6 +453,8 @@ impl Default for RuntimeConfig {
             scrub_step: 1 << 20,
             tenant_share: None,
             stall_after: Duration::from_secs(2),
+            follower_slow_after: Duration::from_secs(30),
+            max_follower_lag_bytes: BTreeMap::new(),
         }
     }
 }
@@ -481,6 +500,18 @@ impl RuntimeConfig {
                  take; it is {:?}",
                 self.stall_after
             )));
+        }
+        Ok(())
+    }
+
+    /// Checks that every configured sink lag cap is more than zero.
+    pub(crate) fn check_follower_caps(&self) -> Result<(), RuntimeError> {
+        for (name, &bytes) in &self.max_follower_lag_bytes {
+            if bytes == 0 {
+                return Err(RuntimeError::Config(format!(
+                    "max_follower_lag_bytes for sink {name:?} must be more than zero"
+                )));
+            }
         }
         Ok(())
     }

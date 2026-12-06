@@ -52,7 +52,7 @@
 //! (DX22016).
 
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
@@ -81,17 +81,17 @@ use crate::catchup::deliver as deliver_item;
 use crate::config::RuntimeConfig;
 use crate::edge::EdgeEvent;
 use crate::error::RuntimeError;
-use crate::follow::{self, PartFollowers};
+use crate::follow::{self, FollowerLagTable, PartFollowers};
 use crate::held::Lease;
 use crate::links::{Inbound, KeyPlacement, PeerLinks};
 use crate::partition::guarded;
 use crate::request::{Request, Token};
-use crate::runtime::{MakeSink, MakeView, Runtime, reaches};
+use crate::runtime::{MakeSink, MakeView, Runtime, check_sink_caps, reaches};
 use crate::shared::{
     AWAKE, EmbeddedShare, PARKED, PartShared, PeerDrops, Shared, from_embedding, later,
     shutting_down,
 };
-use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, GroupStats, bump};
+use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, FollowerKind, GroupStats, bump};
 use crate::storage::Storage;
 use crate::stream::Offer;
 use crate::system::{SystemShared, SystemSide};
@@ -2039,6 +2039,7 @@ struct Opened<A: App, H: Hooks<A>> {
     /// Where the store counts its disk work.
     tally: Arc<AtomicDiskStats>,
     followers: PartFollowers<A>,
+    lag: Arc<FollowerLagTable>,
     /// The position of the snapshot the standby started from.
     newest: Lsn,
 }
@@ -2094,6 +2095,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         )));
     }
     let mut opened = Vec::new();
+    let mut seen_sinks = BTreeSet::new();
     let mut view_stores: Vec<(String, Vec<SharedView>)> =
         views.iter().map(|_| (String::new(), Vec::new())).collect();
     for partition in 0..cfg.partitions {
@@ -2189,20 +2191,38 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             }
             let store = SharedView::new(store);
             view_stores[at].1.push(store.clone());
-            part.others.push(Box::new(ViewFollower::new(
-                app.clone(),
-                projection,
-                store,
-                reader()?,
-            )));
+            part.push_other(
+                FollowerKind::View,
+                Box::new(ViewFollower::new(app.clone(), projection, store, reader()?)),
+                None,
+            );
         }
         for make in sinks.iter_mut() {
             let mut sink = make(partition);
-            if let Ok(at) = sink.position(partition) {
-                reaches(partition, "sink", sink.name(), at, first)?;
-            }
-            part.others
-                .push(Box::new(SinkFollower::new(partition, sink, reader()?)));
+            let name = sink.name().to_string();
+            seen_sinks.insert(name.clone());
+            let cap = cfg.max_follower_lag_bytes.get(&name).copied();
+            let follower = match sink.position(partition) {
+                Ok(at) => {
+                    reaches(partition, "sink", &name, at, first)?;
+                    SinkFollower::new(partition, sink, reader()?).starting_at(at)
+                }
+                Err(_) => SinkFollower::new(partition, sink, reader()?),
+            };
+            part.push_other(FollowerKind::Sink, Box::new(follower), cap);
+        }
+        // Use the uncounted log directory for observability snapshots so
+        // polling health or metrics does not inflate replica reader listings.
+        let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(
+            Box::new(BatchReader::new(dirs.log.clone())),
+            point.clone(),
+        ));
+        let lag = part.init_lag(lag_reader, cfg.follower_slow_after, Instant::now());
+        if !cfg.max_follower_lag_bytes.is_empty() && !lag.can_measure_bytes() {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition}: max_follower_lag_bytes requires a log reader that \
+                 reports held bytes"
+            )));
         }
         opened.push(Opened {
             replica,
@@ -2215,9 +2235,11 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             store,
             tally,
             followers: part,
+            lag,
             newest,
         });
     }
+    check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
 
     let mut parts = Vec::new();
     let mut queues = Vec::new();
@@ -2234,6 +2256,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         // send it, once it has committed that far.
         inbox.saved(o.newest);
         let _ = part.group.set(inbox.clone());
+        let _ = part.follower_lag.set(o.lag.clone());
         parts.push(part);
         queues.push(rx);
         inboxes.push(inbox);

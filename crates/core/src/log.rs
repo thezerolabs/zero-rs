@@ -341,6 +341,19 @@ pub trait LogReader: Send + 'static {
     fn first(&self) -> Option<Lsn> {
         None
     }
+
+    /// The bytes of storage holding durable records at or after `from`, as
+    /// of now, or `None` if this reader cannot tell.
+    ///
+    /// Returns `Some(0)` when `from` is past [`LogReader::last`], or when
+    /// `from` is `Lsn(u64::MAX)`, since no durable record lies there. For a
+    /// log released by whole files (segments or batch files), this is the
+    /// sum of the lengths of the files that hold durable records at or after
+    /// `from`.
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        let _ = from;
+        None
+    }
 }
 
 #[cfg(test)]

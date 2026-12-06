@@ -12,7 +12,7 @@ use std::sync::Arc;
 use zr_base::CachePadded;
 use zr_gateway::{Budget, ConnInfo, GatewayStats, Refused, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
-use zr_runtime::PartitionStats;
+use zr_runtime::{FollowerLag, PartitionStats};
 
 use crate::admin::Certificates;
 use crate::stats::{EdgeBlock, EdgeCounts, Label};
@@ -270,6 +270,12 @@ const PARTITION: &[Family<PartitionStats>] = &[
         value: |p| p.engine.lagged,
     },
     Family {
+        name: "zr_partition_catch_up_damaged_total",
+        kind: COUNTER,
+        help: "Subscribers whose catch-up ended because the log was damaged or a record could not be decoded.",
+        value: |p| p.engine.catch_up_damaged,
+    },
+    Family {
         name: "zr_partition_timers_fired_total",
         kind: COUNTER,
         help: "Timers fired.",
@@ -386,8 +392,32 @@ fn header(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# TYPE {name} {kind}");
 }
 
-/// The text for one scrape. Every label value is a number or one of a few
-/// fixed names, so none needs escaping.
+/// Writes a Prometheus label value escaped for the text format.
+fn write_label(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Writes one per-follower gauge sample.
+fn write_follower(out: &mut String, name: &str, f: &FollowerLag, value: u64) {
+    let _ = write!(
+        out,
+        "{name}{{partition=\"{}\",kind=\"{}\",follower=\"",
+        f.partition,
+        f.kind.as_str()
+    );
+    write_label(out, &f.follower);
+    let _ = writeln!(out, "\"}} {value}");
+}
+
+/// The text for one scrape. Caller-supplied follower names are escaped with
+/// [`write_label`].
 pub(crate) fn render(
     partitions: &[PartitionStats],
     edges: &[EdgeCounts],
@@ -399,6 +429,76 @@ pub(crate) fn render(
         for (i, partition) in partitions.iter().enumerate() {
             let value = (family.value)(partition);
             let _ = writeln!(out, "{}{{partition=\"{i}\"}} {value}", family.name);
+        }
+    }
+    if partitions.iter().any(|p| !p.followers.is_empty()) {
+        let name = "zr_follower_lag_records";
+        header(
+            &mut out,
+            name,
+            GAUGE,
+            "Durable records behind the end of the partition's log.",
+        );
+        for partition in partitions {
+            for f in &partition.followers {
+                write_follower(&mut out, name, f, f.records);
+            }
+        }
+        if partitions
+            .iter()
+            .any(|p| p.followers.iter().any(|f| f.bytes.is_some()))
+        {
+            let name = "zr_follower_lag_bytes";
+            header(
+                &mut out,
+                name,
+                GAUGE,
+                "Bytes of log storage holding durable records behind the follower.",
+            );
+            for partition in partitions {
+                for f in &partition.followers {
+                    if let Some(bytes) = f.bytes {
+                        write_follower(&mut out, name, f, bytes);
+                    }
+                }
+            }
+        }
+        let name = "zr_follower_since_progress_milliseconds";
+        header(
+            &mut out,
+            name,
+            GAUGE,
+            "Milliseconds since the follower last made progress.",
+        );
+        for partition in partitions {
+            for f in &partition.followers {
+                let ms = u64::try_from(f.since_progress.as_millis()).unwrap_or(u64::MAX);
+                write_follower(&mut out, name, f, ms);
+            }
+        }
+        let name = "zr_follower_slow";
+        header(
+            &mut out,
+            name,
+            GAUGE,
+            "1 while the follower has made no progress for follower_slow_after with durable records ahead, 0 otherwise.",
+        );
+        for partition in partitions {
+            for f in &partition.followers {
+                write_follower(&mut out, name, f, u64::from(f.slow));
+            }
+        }
+        let name = "zr_follower_cut";
+        header(
+            &mut out,
+            name,
+            GAUGE,
+            "1 once a sink passed max_follower_lag_bytes and stopped holding the log back, 0 otherwise.",
+        );
+        for partition in partitions {
+            for f in &partition.followers {
+                write_follower(&mut out, name, f, u64::from(f.cut));
+            }
         }
     }
 
@@ -556,6 +656,7 @@ mod tests {
                 batches: base + 9,
                 pushes: base + 10,
                 lagged: base + 11,
+                catch_up_damaged: base + 37,
                 timers_fired: base + 12,
                 timers_dropped: base + 13,
                 gathers: base + 23,
@@ -594,6 +695,7 @@ mod tests {
             stalls: base + 28,
             resubmits: base + 29,
             resubmit_pause: Duration::from_micros(base + 30),
+            followers: Vec::new(),
         }
     }
 
@@ -651,6 +753,7 @@ mod tests {
             ("zr_partition_batches_total", 9),
             ("zr_partition_pushes_total", 10),
             ("zr_partition_lagged_total", 11),
+            ("zr_partition_catch_up_damaged_total", 37),
             ("zr_partition_timers_fired_total", 12),
             ("zr_partition_timers_dropped_total", 13),
             ("zr_partition_waiting", 14),
@@ -763,5 +866,68 @@ mod tests {
             );
         }
         assert_eq!(families.len(), PARTITION.len() + 15);
+    }
+
+    #[test]
+    fn follower_lag_families_are_rendered_with_escaped_labels() {
+        use zr_runtime::FollowerKind;
+
+        let mut p0 = partition(0);
+        p0.followers = vec![
+            FollowerLag {
+                partition: 0,
+                kind: FollowerKind::Snapshot,
+                follower: "snapshots".to_string(),
+                records: 3,
+                bytes: Some(16_384),
+                since_progress: Duration::from_millis(45),
+                slow: false,
+                cut: false,
+            },
+            FollowerLag {
+                partition: 0,
+                kind: FollowerKind::Sink,
+                follower: "a\"b\\c\nd".to_string(),
+                records: 99,
+                bytes: None,
+                since_progress: Duration::from_millis(2500),
+                slow: true,
+                cut: true,
+            },
+        ];
+        let memory = Memory {
+            held: 0,
+            limit: None,
+            refused: Refused::default(),
+        };
+        let text = render(&[p0], &[edge(0)], memory);
+        let snap = "{partition=\"0\",kind=\"snapshot\",follower=\"snapshots\"}";
+        let sink = "{partition=\"0\",kind=\"sink\",follower=\"a\\\"b\\\\c\\nd\"}";
+        assert_eq!(sample(&text, &format!("zr_follower_lag_records{snap}")), 3);
+        assert_eq!(
+            sample(&text, &format!("zr_follower_lag_bytes{snap}")),
+            16_384
+        );
+        assert_eq!(
+            sample(
+                &text,
+                &format!("zr_follower_since_progress_milliseconds{snap}")
+            ),
+            45
+        );
+        assert_eq!(sample(&text, &format!("zr_follower_slow{snap}")), 0);
+        assert_eq!(sample(&text, &format!("zr_follower_cut{snap}")), 0);
+
+        assert_eq!(sample(&text, &format!("zr_follower_lag_records{sink}")), 99);
+        assert!(!text.contains(&format!("zr_follower_lag_bytes{sink}")));
+        assert_eq!(
+            sample(
+                &text,
+                &format!("zr_follower_since_progress_milliseconds{sink}")
+            ),
+            2500
+        );
+        assert_eq!(sample(&text, &format!("zr_follower_slow{sink}")), 1);
+        assert_eq!(sample(&text, &format!("zr_follower_cut{sink}")), 1);
     }
 }

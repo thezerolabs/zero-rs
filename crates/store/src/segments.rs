@@ -278,6 +278,8 @@ impl SegIndex {
 struct Shared {
     dir: Arc<dyn Dir>,
     layout: Layout,
+    /// The byte length of each segment file.
+    segment_bytes: u64,
     /// The first position a reader may ask for: the one after the last
     /// released.
     start: AtomicU64,
@@ -1427,6 +1429,7 @@ impl SegmentStore {
         let shared = Arc::new(Shared {
             dir: log,
             layout,
+            segment_bytes: u64::from(shape.segment_units()).saturating_mul(layout.unit() as u64),
             start: AtomicU64::new(1),
             segs: Mutex::new(Vec::new()),
             park,
@@ -4063,6 +4066,25 @@ impl LogReader for SegmentReader {
     /// The store keeps every batch until its replica removes it.
     fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
         Ok(())
+    }
+
+    fn first(&self) -> Option<Lsn> {
+        Some(Lsn(self.shared.start.load(Ordering::Acquire)))
+    }
+
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        if from == Lsn(u64::MAX) {
+            return Some(0);
+        }
+        let segs = self.shared.segs();
+        if segs.is_empty() {
+            return Some(0);
+        }
+        let start = segs
+            .partition_point(|s| s.first <= from.0)
+            .saturating_sub(1);
+        let count = (segs.len() - start) as u64;
+        Some(count.saturating_mul(self.shared.segment_bytes))
     }
 }
 
@@ -10960,5 +10982,32 @@ mod tests {
             }
         }
         assert_eq!(phases, 4);
+    }
+
+    #[test]
+    fn segment_reader_held_bytes_matches_segment_count() {
+        let disk = formatted(913);
+        let (mut store, _, _) = boot(&disk);
+        let reader = store.reader();
+        let seg_bytes = 16 * UNIT;
+        assert_eq!(reader.held_bytes(Lsn(1)), Some(0));
+        assert_eq!(reader.held_bytes(Lsn(u64::MAX)), Some(0));
+
+        // Sixteen-unit segments hold four 1-unit batches each, so 9 batches span 3 segments.
+        let mut frames = Vec::new();
+        extend(&mut store, &mut frames, 9, &[0x44; 64]);
+        assert_eq!(reader.held_bytes(Lsn(1)), Some(3 * seg_bytes));
+        assert_eq!(reader.held_bytes(Lsn(4)), Some(3 * seg_bytes));
+        assert_eq!(reader.held_bytes(Lsn(5)), Some(2 * seg_bytes));
+        assert_eq!(reader.held_bytes(Lsn(8)), Some(2 * seg_bytes));
+        assert_eq!(reader.held_bytes(Lsn(9)), Some(seg_bytes));
+        assert_eq!(reader.held_bytes(Lsn(u64::MAX)), Some(0));
+
+        // Releasing through 4 drops the first segment.
+        release(&mut store, &frames, 4);
+        assert_eq!(reader.first(), Some(Lsn(5)));
+        assert_eq!(reader.held_bytes(Lsn(1)), Some(2 * seg_bytes));
+        assert_eq!(reader.held_bytes(Lsn(5)), Some(2 * seg_bytes));
+        assert_eq!(reader.held_bytes(Lsn(9)), Some(seg_bytes));
     }
 }

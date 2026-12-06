@@ -40,6 +40,43 @@ pub trait Follower: Send {
     /// log may be released up to here as far as this follower is concerned.
     fn settled(&self) -> Lsn;
 
+    /// The position from which lag behind the end of the log is measured.
+    ///
+    /// Defaults to [`Follower::settled`]. A follower whose durable release
+    /// point stays behind what it has already applied (such as the snapshot
+    /// replica, which holds the log from the snapshot before the newest, or
+    /// a view that skips empty checkpoints while nothing is in flight)
+    /// returns how far it has progressed instead.
+    fn lag_from(&self) -> Lsn {
+        self.settled()
+    }
+
+    /// The last durable position visible to this follower's reader, or
+    /// `None` if unavailable.
+    fn log_last(&self) -> Option<Lsn> {
+        None
+    }
+
+    /// The bytes of log storage holding durable records at or after `from`,
+    /// from this follower's reader, or `None` if unavailable.
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        let _ = from;
+        None
+    }
+
+    /// Marks a follower whose lag passed its configured byte cap so that it
+    /// stops holding the log back and reports failure until rebuilt or
+    /// dropped.
+    ///
+    /// Followers without a lag cap ignore this.
+    fn cut(&mut self) {}
+
+    /// Whether this follower was cut by [`Follower::cut`] and no longer
+    /// holds the log back.
+    fn is_cut(&self) -> bool {
+        false
+    }
+
     /// Whether work this follower handed over is still on its way, such as
     /// a write of its view in flight: a later step takes it in, whether or
     /// not the log grows. A step that only finds such work unfinished did
@@ -348,6 +385,17 @@ impl<A: App> Replica<A> {
         }
     }
 
+    /// The position of the first record the log still holds, if its reader
+    /// can tell.
+    pub fn first(&self) -> Option<Lsn> {
+        self.reader.first()
+    }
+
+    /// The last durable position visible to this replica's reader.
+    pub fn last(&self) -> Lsn {
+        self.reader.last()
+    }
+
     /// Lets the log drop what neither this replica nor a follower settled at
     /// `others` still needs.
     ///
@@ -385,6 +433,18 @@ impl<A: App> Follower for Replica<A> {
 
     fn settled(&self) -> Lsn {
         self.older
+    }
+
+    fn lag_from(&self) -> Lsn {
+        self.core.applied()
+    }
+
+    fn log_last(&self) -> Option<Lsn> {
+        Some(self.reader.last())
+    }
+
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        self.reader.held_bytes(from)
     }
 }
 
@@ -1073,6 +1133,22 @@ impl<A: App> Follower for ViewFollower<A> {
         self.stored
     }
 
+    fn lag_from(&self) -> Lsn {
+        if self.in_flight() {
+            self.stored
+        } else {
+            self.at
+        }
+    }
+
+    fn log_last(&self) -> Option<Lsn> {
+        Some(self.reader.last())
+    }
+
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        self.reader.held_bytes(from)
+    }
+
     fn in_flight(&self) -> bool {
         !self.flights.is_empty() || self.refused.is_some()
     }
@@ -1152,6 +1228,7 @@ pub struct SinkFollower {
     max_bytes: usize,
     buf: Vec<u8>,
     ends: Vec<(Lsn, usize)>,
+    cut: bool,
 }
 
 impl SinkFollower {
@@ -1172,7 +1249,26 @@ impl SinkFollower {
             max_bytes: 4 << 20,
             buf: Vec::new(),
             ends: Vec::new(),
+            cut: false,
         }
+    }
+
+    /// Seeds the known delivered position returned by the sink at startup so
+    /// lag and log-release checks reflect it before the first step runs.
+    pub fn starting_at(mut self, at: Lsn) -> SinkFollower {
+        self.at = Some(at);
+        self
+    }
+
+    /// Cuts this sink after its lag passed its cap: it no longer holds the
+    /// log back and fails every later step until rebuilt or dropped.
+    pub fn cut(&mut self) {
+        self.cut = true;
+    }
+
+    /// Whether [`SinkFollower::cut`] has been called on this follower.
+    pub fn is_cut(&self) -> bool {
+        self.cut
     }
 }
 
@@ -1182,6 +1278,14 @@ impl Follower for SinkFollower {
     }
 
     fn step(&mut self) -> Result<bool, EngineError> {
+        if self.cut {
+            return Err(EngineError::Sink(format!(
+                "sink {} stopped holding the log at position {}: lag exceeded cap; rebuild or \
+                 drop it",
+                self.name,
+                self.settled()
+            )));
+        }
         let at = match self.at {
             Some(at) => at,
             None => {
@@ -1238,6 +1342,22 @@ impl Follower for SinkFollower {
 
     fn settled(&self) -> Lsn {
         self.at.unwrap_or(Lsn::ZERO)
+    }
+
+    fn log_last(&self) -> Option<Lsn> {
+        Some(self.reader.last())
+    }
+
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        self.reader.held_bytes(from)
+    }
+
+    fn cut(&mut self) {
+        SinkFollower::cut(self);
+    }
+
+    fn is_cut(&self) -> bool {
+        SinkFollower::is_cut(self)
     }
 }
 
