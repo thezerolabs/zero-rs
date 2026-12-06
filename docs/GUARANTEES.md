@@ -650,10 +650,10 @@ writes before the later stores are checked.
   group.
 - **A unit left as noise by the few writes that still go into a unit
   holding acknowledged bytes.** An open writes the view store's last
-  journal record again (D503), with no copy of it such as the log keeps of
-  its last batch (D511), and in a journal of 0.2, until its first commit
-  moves it to a new one, into a unit it shares with the records before it,
-  as 0.2 did; a replica writes the two copies of its superblock
+  journal record again (D503, D514), with no copy of it such as the log
+  keeps of its last batch (D511), and in a journal of 0.2, until its first
+  commit moves it to a new one, into a unit it shares with the records
+  before it, as 0.2 did; a replica writes the two copies of its superblock
   in turn within one 4 KiB unit, and the persist record of a replica's
   batch file into the sector before the batch, in the batch's unit. A
   drive without power-loss protection that leaves such a unit as noise can
