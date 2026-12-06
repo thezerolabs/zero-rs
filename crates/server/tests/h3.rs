@@ -1889,3 +1889,31 @@ fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
     server.shutdown();
     runtime.shutdown();
 }
+
+#[test]
+fn http3_requests_record_edge_and_command_latency() {
+    let runtime = runtime(1);
+    let server = h3_server(&runtime);
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    let dep = h3.request("POST", "/c/deposit?key=h3lat", "11");
+    assert_eq!((dep.status, dep.text()), (200, "11"));
+    let qry = h3.request("GET", "/q/balance?key=h3lat", "");
+    assert_eq!((qry.status, qry.text()), (200, "11"));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.latency().count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for h3 latency"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let summary = server.health().request_latency;
+    assert_eq!(summary.count, 2);
+    assert!(summary.max > 0);
+    assert_eq!(runtime.health().command_latency.count, 1);
+
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}

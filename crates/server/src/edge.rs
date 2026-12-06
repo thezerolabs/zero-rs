@@ -36,7 +36,7 @@ use zr_h1::H1Carrier;
 use zr_h2::H2Carrier;
 use zr_h3::H3Carrier;
 use zr_h3::error::{H3_EXCESSIVE_LOAD, H3_NO_ERROR};
-use zr_io::Clock;
+use zr_io::{Clock, SystemClock};
 use zr_mqtt::MqttCarrier;
 use zr_runtime::{EdgePort, Profile};
 use zr_smtp::SmtpCarrier;
@@ -51,7 +51,7 @@ use crate::conn::{Choice, Conn, Held, Phase, READ_CHUNK, Upgrade};
 use crate::door::{Full, Source, Sources};
 use crate::server::{Change, Shared};
 use crate::share::Sharing;
-use crate::stats::{EdgeCounts, Label, Mark};
+use crate::stats::{EdgeBlock, EdgeCounts, Label, Mark};
 use crate::steer::{Arrival, Steer};
 use crate::udp::{Reads, Turn};
 
@@ -288,6 +288,159 @@ struct QConn {
     queued: bool,
 }
 
+/// The most idle per-connection latency queues kept in the edge's pool.
+const KEEP_SPARE_QUEUES: usize = 64;
+/// The largest per-connection latency queue kept in the edge's pool.
+const KEEP_QUEUE_CAPACITY: usize = 64;
+
+/// A finished request whose answer bytes have been handed to a TCP link and
+/// wait to be accepted by the kernel socket.
+#[derive(Copy, Clone)]
+enum Wait {
+    /// Bytes may still sit in `conn.link`.
+    InLink(Nanos),
+    /// All bytes have moved into `conn.out`; done once `ConnWrites::written`
+    /// reaches `target`.
+    InOut { target: u64, started: Nanos },
+}
+
+impl Wait {
+    fn started(self) -> Nanos {
+        match self {
+            Wait::InLink(started) | Wait::InOut { started, .. } => started,
+        }
+    }
+}
+
+struct ConnWrites {
+    written: u64,
+    queue: VecDeque<Wait>,
+}
+
+/// Deferred TCP request latency stamps kept on the edge thread so `Conn`
+/// does not grow.
+#[derive(Default)]
+struct PendingWrites {
+    one: Option<(u64, Wait)>,
+    more: HashMap<u64, ConnWrites>,
+    spare: Vec<VecDeque<Wait>>,
+}
+
+impl PendingWrites {
+    fn has(&self, id: u64) -> bool {
+        self.one.is_some_and(|(k, _)| k == id) || self.more.contains_key(&id)
+    }
+
+    fn recycle(&mut self, mut queue: VecDeque<Wait>) {
+        queue.clear();
+        if self.spare.len() < KEEP_SPARE_QUEUES && queue.capacity() <= KEEP_QUEUE_CAPACITY {
+            self.spare.push(queue);
+        }
+    }
+
+    fn promote_one(&mut self) {
+        if let Some((id, wait)) = self.one.take() {
+            let mut queue = self.spare.pop().unwrap_or_default();
+            queue.push_back(wait);
+            self.more.insert(id, ConnWrites { written: 0, queue });
+        }
+    }
+
+    fn push_in_link(&mut self, id: u64, finished: &mut Vec<Nanos>) {
+        if finished.is_empty() {
+            return;
+        }
+        if self.more.is_empty() && self.one.is_none() && finished.len() == 1 {
+            if let Some(started) = finished.pop() {
+                self.one = Some((id, Wait::InLink(started)));
+            }
+            return;
+        }
+        self.promote_one();
+        let entry = self.more.entry(id).or_insert_with(|| ConnWrites {
+            written: 0,
+            queue: self.spare.pop().unwrap_or_default(),
+        });
+        for started in finished.drain(..) {
+            entry.queue.push_back(Wait::InLink(started));
+        }
+    }
+
+    fn record_all(&mut self, id: u64, done: Nanos, block: &EdgeBlock) {
+        if let Some((k, wait)) = self.one
+            && k == id
+        {
+            self.one = None;
+            block.record_latency(done.saturating_sub(wait.started()));
+            return;
+        }
+        if let Some(mut cw) = self.more.remove(&id) {
+            while let Some(wait) = cw.queue.pop_front() {
+                block.record_latency(done.saturating_sub(wait.started()));
+            }
+            self.recycle(cw.queue);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        id: u64,
+        written: usize,
+        link_empty: bool,
+        out_remaining: usize,
+        clock: &SystemClock,
+        block: &EdgeBlock,
+    ) {
+        if !self.has(id) {
+            return;
+        }
+        self.promote_one();
+        let mut done: Option<Nanos> = None;
+        let remove = if let Some(cw) = self.more.get_mut(&id) {
+            cw.written = cw.written.saturating_add(written as u64);
+            while let Some(&Wait::InOut { target, started }) = cw.queue.front() {
+                if target > cw.written {
+                    break;
+                }
+                cw.queue.pop_front();
+                let at = *done.get_or_insert_with(|| clock.now());
+                block.record_latency(at.saturating_sub(started));
+            }
+            if link_empty {
+                let target = cw.written.saturating_add(out_remaining as u64);
+                for wait in &mut cw.queue {
+                    if let Wait::InLink(started) = *wait {
+                        *wait = Wait::InOut { target, started };
+                    }
+                }
+            }
+            cw.queue.is_empty()
+        } else {
+            false
+        };
+        if remove && let Some(cw) = self.more.remove(&id) {
+            self.recycle(cw.queue);
+        }
+    }
+
+    fn drop_conn(&mut self, id: u64) {
+        if let Some((k, _)) = self.one
+            && k == id
+        {
+            self.one = None;
+            return;
+        }
+        if let Some(cw) = self.more.remove(&id) {
+            self.recycle(cw.queue);
+        }
+    }
+}
+
+fn take_sniff_started(list: &mut Vec<(u64, Nanos)>, id: u64) -> Option<Nanos> {
+    let pos = list.iter().position(|&(k, _)| k == id)?;
+    Some(list.swap_remove(pos).1)
+}
+
 /// An edge thread's loop.
 struct Edge<A: App> {
     poll: Poll,
@@ -361,6 +514,14 @@ struct Edge<A: App> {
     /// Working space for the subscriptions whose credential has run out or
     /// been revoked, by connection and request.
     lapsed: Vec<(u64, RequestId)>,
+    /// Start times emitted by a carrier during one `drive`/`deliver`/`shutdown` call.
+    finished: Vec<Nanos>,
+    /// TCP request start times waiting for their link/socket buffers to flush.
+    pending_writes: PendingWrites,
+    /// HTTP/3 request start times waiting for UDP transmit, one list per `QuicSide`.
+    quic_finished: Vec<Vec<(u64, Nanos)>>,
+    /// First-byte times for plain-HTTP connections paused mid-sniff (1-3 bytes).
+    sniff_started: Vec<(u64, Nanos)>,
 }
 
 /// The body of an edge thread: runs the edge until the server stops, and
@@ -447,6 +608,7 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
     let accepting = vec![false; listeners.len()];
     let sources = Sources::new(shared.config.max_connections_per_address);
     let trusted_at = shared.certificates.trusted();
+    let quic_finished = (0..quic.len()).map(|_| Vec::new()).collect();
     let mut edge = Edge {
         poll,
         listeners,
@@ -481,6 +643,10 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
         changes: Vec::new(),
         last_change: 0,
         lapsed: Vec::new(),
+        finished: Vec::new(),
+        pending_writes: PendingWrites::default(),
+        quic_finished,
+        sniff_started: Vec::new(),
     };
     let events = Events::with_capacity(1024);
     // The edge's working space for reads, through which the bytes of every
@@ -920,7 +1086,7 @@ impl<A: App> Edge<A> {
             _ => {
                 let choice = choice_for(protocol);
                 let (carrier, chosen) =
-                    make_carrier(&self.shared, &self.web, i, choice, link.info());
+                    make_carrier(&self.shared, &self.web, i, choice, link.info(), None);
                 label = Some(chosen);
                 Phase::Running(carrier)
             }
@@ -974,12 +1140,20 @@ impl<A: App> Edge<A> {
                     let before = mark(&self.gateway, &self.web);
                     q.carrier.deliver(
                         conn,
-                        &mut gate(&mut self.gateway, &mut q.state, &q.share),
+                        &mut gate(
+                            &mut self.gateway,
+                            &mut q.state,
+                            &q.share,
+                            &mut self.finished,
+                        ),
                         out,
                         now,
                     );
                     let after = mark(&self.gateway, &self.web);
                     self.counts.routed(Some(Label::H3), before, after);
+                    for started in self.finished.drain(..) {
+                        self.quic_finished[q.side].push((id, started));
+                    }
                 }
                 if !q.queued {
                     q.queued = true;
@@ -1005,12 +1179,18 @@ impl<A: App> Edge<A> {
             let before = mark(&self.gateway, &self.web);
             carrier.deliver(
                 &mut held,
-                &mut gate(&mut self.gateway, &mut conn.state, &conn.share),
+                &mut gate(
+                    &mut self.gateway,
+                    &mut conn.state,
+                    &conn.share,
+                    &mut self.finished,
+                ),
                 out,
                 now,
             );
             let after = mark(&self.gateway, &self.web);
             self.counts.routed(conn.label, before, after);
+            self.pending_writes.push_in_link(id, &mut self.finished);
             if !conn.queued {
                 conn.queued = true;
                 self.ready.push(id);
@@ -1072,34 +1252,39 @@ impl<A: App> Edge<A> {
         let mut again = false;
         let handshake = nanos(self.shared.config.handshake_timeout);
         for round in 0..ROUNDS {
+            let was_empty_sniff = matches!(&conn.phase, Phase::Sniff(s) if s.is_empty());
             let read = conn.read_socket(&mut self.buf, now);
             // The socket's readiness is reported once. If the link was too
             // full to read and the carrier makes room, the socket is read
             // again in this turn rather than waiting for an event that will
             // not come.
             let paused = conn.link.read_paused();
-            if let Phase::Sniff(sniffed) = &conn.phase
-                && let Some(choice) = sniff(sniffed, conn.read_eof())
-            {
-                let Phase::Sniff(sniffed) = std::mem::replace(&mut conn.phase, Phase::Closing)
-                else {
-                    unreachable!()
-                };
-                let (carrier, label) = make_carrier(
-                    &self.shared,
-                    &self.web,
-                    conn.listener,
-                    choice,
-                    conn.link.info(),
-                );
-                conn.link.feed(&sniffed, now);
-                if conn.read_eof() {
-                    conn.link.feed_eof();
+            if let Phase::Sniff(sniffed) = &conn.phase {
+                if let Some(choice) = sniff(sniffed, conn.read_eof()) {
+                    let Phase::Sniff(sniffed) = std::mem::replace(&mut conn.phase, Phase::Closing)
+                    else {
+                        unreachable!()
+                    };
+                    let sniff_at = take_sniff_started(&mut self.sniff_started, id);
+                    let (carrier, label) = make_carrier(
+                        &self.shared,
+                        &self.web,
+                        conn.listener,
+                        choice,
+                        conn.link.info(),
+                        sniff_at,
+                    );
+                    conn.link.feed(&sniffed, now);
+                    if conn.read_eof() {
+                        conn.link.feed_eof();
+                    }
+                    conn.phase = Phase::Running(carrier);
+                    conn.label = Some(label);
+                    self.counts.opened(label);
+                    conn.hard_deadline = None;
+                } else if was_empty_sniff && !sniffed.is_empty() {
+                    self.sniff_started.push((id, now));
                 }
-                conn.phase = Phase::Running(carrier);
-                conn.label = Some(label);
-                self.counts.opened(label);
-                conn.hard_deadline = None;
             }
             if matches!(conn.phase, Phase::Handshake(_) | Phase::Upgrading(_)) {
                 while let Some(event) = conn.link.poll_event() {
@@ -1159,6 +1344,7 @@ impl<A: App> Edge<A> {
                                         conn.listener,
                                         choice,
                                         &info,
+                                        None,
                                     );
                                     conn.label = Some(label);
                                     self.counts.opened(label);
@@ -1192,7 +1378,12 @@ impl<A: App> Edge<A> {
                 let before = mark(&self.gateway, &self.web);
                 carrier.drive(
                     &mut held,
-                    &mut gate(&mut self.gateway, &mut conn.state, &conn.share),
+                    &mut gate(
+                        &mut self.gateway,
+                        &mut conn.state,
+                        &conn.share,
+                        &mut self.finished,
+                    ),
                     now,
                 );
                 let after = mark(&self.gateway, &self.web);
@@ -1204,7 +1395,31 @@ impl<A: App> Edge<A> {
                 }
                 conn.carrier_due = carrier.next_timeout();
             }
-            let taken = conn.flush();
+            let flush = conn.flush();
+            let block = &self.shared.edge_stats[self.index];
+            if flush.failed {
+                self.finished.clear();
+                self.pending_writes.drop_conn(id);
+            } else if conn.flushed() {
+                if !self.finished.is_empty() || self.pending_writes.has(id) {
+                    let done = self.shared.clock.now();
+                    self.pending_writes.record_all(id, done, block);
+                    for started in self.finished.drain(..) {
+                        block.record_latency(done.saturating_sub(started));
+                    }
+                }
+            } else {
+                self.pending_writes.push_in_link(id, &mut self.finished);
+                self.pending_writes.advance(
+                    id,
+                    flush.written,
+                    !conn.link.has_output(),
+                    conn.out_remaining(),
+                    &self.shared.clock,
+                    block,
+                );
+            }
+            let taken = flush.taken;
             // Once its go-ahead has been sent, a connection that asked for
             // TLS turns into it, and the socket is read again for the
             // handshake. No new TLS handshake is started once draining.
@@ -1259,6 +1474,8 @@ impl<A: App> Edge<A> {
         if let Some(at) = conn.filed.take() {
             self.timers.remove(&(at, id));
         }
+        self.pending_writes.drop_conn(id);
+        take_sniff_started(&mut self.sniff_started, id);
         self.sources.leave(conn.source.take());
         self.gateway.closed(&mut conn.state);
         let _ = self.poll.registry().deregister(&mut conn.socket);
@@ -1425,11 +1642,17 @@ impl<A: App> Edge<A> {
                         let before = mark(&self.gateway, &self.web);
                         let told = carrier.shutdown(
                             &mut held,
-                            &mut gate(&mut self.gateway, &mut conn.state, &conn.share),
+                            &mut gate(
+                                &mut self.gateway,
+                                &mut conn.state,
+                                &conn.share,
+                                &mut self.finished,
+                            ),
                             now,
                         );
                         let after = mark(&self.gateway, &self.web);
                         self.counts.routed(conn.label, before, after);
+                        self.pending_writes.push_in_link(id, &mut self.finished);
                         if told && carrier.is_done() {
                             conn.closing = true;
                             conn.link.close(0, b"");
@@ -1465,11 +1688,19 @@ impl<A: App> Edge<A> {
                     let before = mark(&self.gateway, &self.web);
                     let told = q.carrier.shutdown(
                         conn,
-                        &mut gate(&mut self.gateway, &mut q.state, &q.share),
+                        &mut gate(
+                            &mut self.gateway,
+                            &mut q.state,
+                            &q.share,
+                            &mut self.finished,
+                        ),
                         now,
                     );
                     let after = mark(&self.gateway, &self.web);
                     self.counts.routed(Some(Label::H3), before, after);
+                    for started in self.finished.drain(..) {
+                        self.quic_finished[q.side].push((id, started));
+                    }
                     told
                 } else {
                     true
@@ -1717,11 +1948,19 @@ impl<A: App> Edge<A> {
                 let before = mark(&self.gateway, &self.web);
                 q.carrier.drive(
                     conn,
-                    &mut gate(&mut self.gateway, &mut q.state, &q.share),
+                    &mut gate(
+                        &mut self.gateway,
+                        &mut q.state,
+                        &q.share,
+                        &mut self.finished,
+                    ),
                     now,
                 );
                 let after = mark(&self.gateway, &self.web);
                 self.counts.routed(Some(Label::H3), before, after);
+                for started in self.finished.drain(..) {
+                    self.quic_finished[q.side].push((id, started));
+                }
             }
         }
         if untrusted {
@@ -1767,7 +2006,7 @@ impl<A: App> Edge<A> {
     /// connections that are over.
     fn send_quic(&mut self, now: Nanos) {
         let mut gone = Vec::new();
-        for side in &mut self.quic {
+        for (s, side) in self.quic.iter_mut().enumerate() {
             while side.writable {
                 if let Some(d) = side.unsent.front() {
                     match side.send(d.peer, d.local_ip, d.ecn, &d.data, None) {
@@ -1815,6 +2054,13 @@ impl<A: App> Edge<A> {
                     }
                 }
             }
+            if side.writable && side.unsent.is_empty() && !self.quic_finished[s].is_empty() {
+                let done = self.shared.clock.now();
+                let block = &self.shared.edge_stats[self.index];
+                for (_, started) in self.quic_finished[s].drain(..) {
+                    block.record_latency(done.saturating_sub(started));
+                }
+            }
             while let Some(handle) = side.endpoint.poll_drained() {
                 match side.ids.get(&handle.raw()) {
                     Some(&id) => gone.push(id),
@@ -1839,6 +2085,7 @@ impl<A: App> Edge<A> {
         if let Some(at) = q.filed.take() {
             self.timers.remove(&(at, id));
         }
+        self.quic_finished[q.side].retain(|&(entry_id, _)| entry_id != id);
         let side = &mut self.quic[q.side];
         side.ids.remove(&q.handle.raw());
         side.endpoint.remove(q.handle);
@@ -1856,8 +2103,9 @@ fn gate<'a, A: App>(
     gateway: &'a mut Gateway<EdgeBackend<A>>,
     state: &'a mut ConnState,
     share: &'a Budget,
+    finished: &'a mut Vec<Nanos>,
 ) -> Sharing<'a, ConnGate<'a, EdgeBackend<A>>> {
-    Sharing::new(gateway.conn(state), share)
+    Sharing::new(gateway.conn(state), share, finished)
 }
 
 /// What the gateway lets through to a connection's carrier of a delivery,
@@ -1934,6 +2182,7 @@ fn make_carrier(
     listener: usize,
     choice: Choice,
     info: &ConnInfo,
+    sniff_at: Option<Nanos>,
 ) -> (Box<dyn Carrier>, Label) {
     let handler = || {
         GatewayHandler::new(
@@ -1946,10 +2195,13 @@ fn make_carrier(
         .with_min_share(shared.share.min(shared.config.memory_budget))
     };
     match choice {
-        Choice::H1 => (
-            Box::new(H1Carrier::new(handler(), shared.h1.clone())),
-            Label::H1,
-        ),
+        Choice::H1 => {
+            let mut carrier = H1Carrier::new(handler(), shared.h1.clone());
+            if let Some(at) = sniff_at {
+                carrier = carrier.with_first_byte(at);
+            }
+            (Box::new(carrier), Label::H1)
+        }
         Choice::H2 => (
             Box::new(H2Carrier::new(handler(), shared.h2.clone())),
             Label::H2,

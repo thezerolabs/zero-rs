@@ -7,6 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use zr_base::{AtomicHistogram, Histogram, Latency};
 use zr_gateway::GatewayStats;
 
 /// How many protocols an edge counts.
@@ -103,6 +104,8 @@ pub(crate) struct EdgeCounts {
     /// Whether its thread has died. An edge at work never sets it: its
     /// thread does, with [`EdgeBlock::died`], once the edge is over.
     pub(crate) dead: bool,
+    /// Summary of request latencies recorded by the edge, populated on read.
+    pub(crate) latency: Latency,
 }
 
 impl EdgeCounts {
@@ -160,6 +163,7 @@ impl EdgeCounts {
             accept_errors: self.accept_errors,
             steering_dropped: self.steering_dropped,
             closed_untrusted: self.closed_untrusted,
+            latency: self.latency,
         }
     }
 }
@@ -185,9 +189,25 @@ pub(crate) struct EdgeBlock {
     steering_dropped: AtomicU64,
     closed_untrusted: AtomicU64,
     dead: AtomicBool,
+    latency: AtomicHistogram,
 }
 
 impl EdgeBlock {
+    /// Records one request's latency in nanoseconds on the edge thread.
+    pub(crate) fn record_latency(&self, nanos: u64) {
+        self.latency.record(nanos);
+    }
+
+    /// Snapshots this edge's request latency histogram.
+    pub(crate) fn latency_snapshot(&self) -> Histogram {
+        self.latency.snapshot()
+    }
+
+    /// Merges this edge's request latency histogram into `dst`.
+    pub(crate) fn merge_latency(&self, dst: &mut Histogram) {
+        self.latency.merge_into(dst);
+    }
+
     /// Publishes `counts`, one field at a time.
     pub(crate) fn store(&self, counts: &EdgeCounts) {
         // Every field is named, so that one added to `GatewayStats` cannot
@@ -213,6 +233,7 @@ impl EdgeBlock {
             steering_dropped,
             closed_untrusted,
             dead,
+            latency: _,
         } = counts;
         let relaxed = Ordering::Relaxed;
         self.routed.store(*routed, relaxed);
@@ -252,6 +273,19 @@ impl EdgeBlock {
 
     /// Reads what was last published, one field at a time.
     pub(crate) fn load(&self) -> EdgeCounts {
+        self.load_with(self.latency.summary())
+    }
+
+    /// Reads what was last published while merging a single snapshot of this
+    /// edge's latency histogram into `merged`.
+    pub(crate) fn load_into(&self, merged: &mut Histogram) -> EdgeCounts {
+        let hist = self.latency.snapshot();
+        let latency = hist.summary();
+        merged.merge(&hist);
+        self.load_with(latency)
+    }
+
+    fn load_with(&self, latency: Latency) -> EdgeCounts {
         let relaxed = Ordering::Relaxed;
         EdgeCounts {
             gateway: GatewayStats {
@@ -273,6 +307,7 @@ impl EdgeBlock {
             steering_dropped: self.steering_dropped.load(relaxed),
             closed_untrusted: self.closed_untrusted.load(relaxed),
             dead: self.dead.load(relaxed),
+            latency,
         }
     }
 }
@@ -348,6 +383,9 @@ pub struct EdgeStats {
     /// connection is closed as the handshake would now refuse it: a reload
     /// that revokes a certificate ends what it already let in.
     pub closed_untrusted: u64,
+    /// Summary of request latencies in nanoseconds on this edge, from each
+    /// request's first byte read to its answer's last byte written.
+    pub latency: Latency,
 }
 
 impl EdgeStats {
@@ -405,16 +443,29 @@ mod tests {
             steering_dropped: 34,
             closed_untrusted: 35,
             dead: false,
+            latency: Latency::default(),
         };
         let block = EdgeBlock::default();
         assert_eq!(block.load(), EdgeCounts::default());
         block.store(&counts);
         assert_eq!(block.load(), counts);
+        block.record_latency(1_500);
+        block.record_latency(4_500);
+        let mut merged = Histogram::new();
+        let with_latency = block.load_into(&mut merged);
+        assert_eq!(with_latency.latency.count, 2);
+        assert_eq!(with_latency.latency.max, 4_500);
+        assert_eq!(merged.summary(), with_latency.latency);
+        // `store` does not overwrite the edge's latency histogram.
         let dead = EdgeCounts {
             dead: true,
+            latency: with_latency.latency,
             ..counts.clone()
         };
-        block.store(&dead);
+        block.store(&EdgeCounts {
+            dead: true,
+            ..counts.clone()
+        });
         assert_eq!(block.load(), dead);
         assert!(block.load().stats().dead);
         block.store(&counts);
@@ -480,9 +531,12 @@ mod tests {
             steering_dropped: 34,
             closed_untrusted: 35,
             dead: false,
+            latency: Latency::default(),
         };
         let block = EdgeBlock::default();
         block.store(&counts);
+        block.record_latency(2_000);
+        let recorded = block.latency_snapshot().summary();
         assert!(!block.load().stats().dead);
         block.died();
         let after = block.load();
@@ -492,6 +546,7 @@ mod tests {
                 connections: 0,
                 open: [0; LABELS],
                 dead: true,
+                latency: recorded,
                 ..counts
             }
         );

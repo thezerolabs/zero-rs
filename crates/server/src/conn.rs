@@ -147,6 +147,17 @@ impl Connection for Held<'_> {
     }
 }
 
+/// Result of one [`Conn::flush`] call.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Flush {
+    /// Bytes moved out of the transport link.
+    pub(crate) taken: usize,
+    /// Bytes accepted by the TCP socket.
+    pub(crate) written: usize,
+    /// Whether the socket write failed and dropped pending output.
+    pub(crate) failed: bool,
+}
+
 /// One TCP connection.
 pub(crate) struct Conn {
     pub(crate) socket: TcpStream,
@@ -285,9 +296,11 @@ impl Conn {
     }
 
     /// Writes what the link has for the socket, as far as the socket takes
-    /// it. Returns how many bytes were taken from the link.
-    pub(crate) fn flush(&mut self) -> usize {
+    /// it.
+    pub(crate) fn flush(&mut self) -> Flush {
         let mut taken = 0;
+        let mut written = 0;
+        let mut failed = false;
         loop {
             if self.out_at == self.out.len() {
                 self.out.clear();
@@ -309,9 +322,13 @@ impl Conn {
                     self.link.fail("the socket took no bytes");
                     self.out.clear();
                     self.out_at = 0;
+                    failed = true;
                     break;
                 }
-                Ok(n) => self.out_at += n,
+                Ok(n) => {
+                    self.out_at += n;
+                    written += n;
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.writable = false;
                     break;
@@ -321,6 +338,7 @@ impl Conn {
                     self.link.fail(&e.to_string());
                     self.out.clear();
                     self.out_at = 0;
+                    failed = true;
                     break;
                 }
             }
@@ -334,7 +352,16 @@ impl Conn {
             self.write_shut = true;
             let _ = self.socket.shutdown(Shutdown::Write);
         }
-        taken
+        Flush {
+            taken,
+            written,
+            failed,
+        }
+    }
+
+    /// Bytes already taken from the link that wait for the socket to take them.
+    pub(crate) fn out_remaining(&self) -> usize {
+        self.out.len() - self.out_at
     }
 
     /// Turns the link into TLS once the carrier has asked for it and

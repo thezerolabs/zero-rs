@@ -217,6 +217,91 @@ fn stats_shows_the_counters_by_partition_and_by_edge() {
 }
 
 #[test]
+fn stats_shows_latency_quantiles_and_max() {
+    const BODY: &str = "\
+# TYPE zr_partition_command_latency_samples_total counter
+zr_partition_command_latency_samples_total{partition=\"0\"} 10
+# TYPE zr_partition_command_latency_nanoseconds gauge
+zr_partition_command_latency_nanoseconds{partition=\"0\",quantile=\"0.5\"} 1200
+zr_partition_command_latency_nanoseconds{partition=\"0\",quantile=\"0.99\"} 4500
+zr_partition_command_latency_nanoseconds{partition=\"0\",quantile=\"0.999\"} 8900
+# TYPE zr_partition_command_latency_max_nanoseconds gauge
+zr_partition_command_latency_max_nanoseconds{partition=\"0\"} 9100
+# TYPE zr_command_latency_samples_total counter
+zr_command_latency_samples_total 10
+# TYPE zr_command_latency_nanoseconds gauge
+zr_command_latency_nanoseconds{quantile=\"0.5\"} 1200
+zr_command_latency_nanoseconds{quantile=\"0.99\"} 4500
+zr_command_latency_nanoseconds{quantile=\"0.999\"} 8900
+# TYPE zr_command_latency_max_nanoseconds gauge
+zr_command_latency_max_nanoseconds 9100
+# TYPE zr_edge_request_latency_samples_total counter
+zr_edge_request_latency_samples_total{edge=\"0\"} 12
+# TYPE zr_edge_request_latency_nanoseconds gauge
+zr_edge_request_latency_nanoseconds{edge=\"0\",quantile=\"0.5\"} 2200
+zr_edge_request_latency_nanoseconds{edge=\"0\",quantile=\"0.99\"} 6500
+zr_edge_request_latency_nanoseconds{edge=\"0\",quantile=\"0.999\"} 11000
+# TYPE zr_edge_request_latency_max_nanoseconds gauge
+zr_edge_request_latency_max_nanoseconds{edge=\"0\"} 12500
+# TYPE zr_request_latency_samples_total counter
+zr_request_latency_samples_total 12
+# TYPE zr_request_latency_nanoseconds gauge
+zr_request_latency_nanoseconds{quantile=\"0.5\"} 2200
+zr_request_latency_nanoseconds{quantile=\"0.99\"} 6500
+zr_request_latency_nanoseconds{quantile=\"0.999\"} 11000
+# TYPE zr_request_latency_max_nanoseconds gauge
+zr_request_latency_max_nanoseconds 12500
+";
+    let (addr, server) = answer_once(answer("200 OK", "text/plain; version=0.0.4", BODY));
+    let output = zr_ctl(&["--addr", &addr, "stats"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let out = text(&output.stdout);
+    assert!(
+        out.contains("command_latency_nanoseconds      0.5 1200  0.99 4500  0.999 8900"),
+        "{out}"
+    );
+    assert!(
+        out.contains("command_latency_max_nanoseconds  9100"),
+        "{out}"
+    );
+    assert!(
+        out.contains("request_latency_nanoseconds      0.5 2200  0.99 6500  0.999 11000"),
+        "{out}"
+    );
+    assert!(
+        out.contains("request_latency_max_nanoseconds  12500"),
+        "{out}"
+    );
+
+    let (addr, server) = answer_once(answer("200 OK", "text/plain; version=0.0.4", BODY));
+    let output = zr_ctl(&["--addr", &addr, "--json", "stats"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let json = text(&output.stdout);
+    assert!(
+        json.contains(
+            "\"command_latency_nanoseconds\":{\"0.5\":1200,\"0.99\":4500,\"0.999\":8900}"
+        ),
+        "{json}"
+    );
+    assert!(
+        json.contains(
+            "\"request_latency_nanoseconds\":{\"0.5\":2200,\"0.99\":6500,\"0.999\":11000}"
+        ),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"command_latency_max_nanoseconds\":9100"),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"request_latency_max_nanoseconds\":12500"),
+        "{json}"
+    );
+}
+
+#[test]
 fn stats_says_where_the_counters_are_not_served_and_exits_three() {
     let body = r#"{"error":"notfound","detail":"no such resource"}"#;
     let (addr, server) = answer_once(answer("404 Not Found", "application/json", body));

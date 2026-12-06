@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use zr_base::Latency;
 use zr_gateway::{ConnInfo, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_runtime::Health;
@@ -42,6 +43,9 @@ pub struct ServerHealth {
     /// again. The connections it held are closed and its listeners with
     /// them.
     pub dead: Vec<(usize, String)>,
+    /// Merged request latency summary in nanoseconds across all edge threads,
+    /// from each request's first byte read to its answer's last byte written.
+    pub request_latency: Latency,
 }
 
 impl ServerHealth {
@@ -470,6 +474,7 @@ mod tests {
             edges: 2,
             udp: Vec::new(),
             dead: vec![(1, "the edge panicked: \"oops\"".to_string())],
+            request_latency: Latency::default(),
         };
         assert!(!server.is_ok());
         assert!(stopped(&serving(), &server));
@@ -488,6 +493,7 @@ mod tests {
             edges: 2,
             udp: vec![(0, 1, "gone".to_string())],
             dead: Vec::new(),
+            request_latency: Latency::default(),
         };
         assert!(!stopped(&serving(), &failing));
         assert!(!stopped(&serving(), &ServerHealth::default()));
@@ -505,6 +511,7 @@ mod tests {
                 (1, 1, "gone".to_string()),
             ],
             dead: Vec::new(),
+            request_latency: Latency::default(),
         };
         assert!(!server.is_ok());
         let body = health_json(&serving(), &server);

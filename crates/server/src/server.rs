@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
-use zr_base::CachePadded;
+use zr_base::{CachePadded, Histogram};
 use zr_core::record::SYSTEM_BODY_MAX;
 use zr_core::{App, Refusal, RefusalCode, RoutingHash, Timestamp};
 use zr_gateway::{
@@ -930,9 +930,8 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         let metrics = (!config.metrics_listeners.is_empty()).then(|| {
             let handle = self.runtime.handle();
             let partitions = move || {
-                (0..handle.partitions())
-                    .filter_map(|partition| handle.stats_snapshot(partition))
-                    .collect()
+                let (stats, merged) = handle.stats_with_latency();
+                (stats, merged.summary())
             };
             let metrics = MetricsBinding::new(
                 partitions,
@@ -1313,7 +1312,29 @@ impl Server {
     /// on that asks here now and then (see
     /// [`ServerConfig::on_edge_failure`]).
     pub fn health(&self) -> ServerHealth {
-        ServerHealth::read(&self.shared.health)
+        let mut health = ServerHealth::read(&self.shared.health);
+        health.request_latency = self.latency().summary();
+        health
+    }
+
+    /// Merged request latency histogram in nanoseconds across every edge
+    /// thread, from each request's first byte read to its answer's last byte
+    /// written.
+    pub fn latency(&self) -> Histogram {
+        let mut merged = Histogram::new();
+        for block in self.shared.edge_stats.iter() {
+            block.merge_latency(&mut merged);
+        }
+        merged
+    }
+
+    /// Snapshot of one edge thread's request latency histogram in nanoseconds,
+    /// or `None` if `edge` is out of range.
+    pub fn edge_latency(&self, edge: usize) -> Option<Histogram> {
+        self.shared
+            .edge_stats
+            .get(edge)
+            .map(|block| block.latency_snapshot())
     }
 
     /// Gives the handshakes of HTTPS, HTTP/3, SMTPS and STARTTLS that begin

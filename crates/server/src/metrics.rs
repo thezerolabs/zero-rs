@@ -9,7 +9,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use zr_base::CachePadded;
+use zr_base::{CachePadded, Histogram, Latency};
 use zr_gateway::{Budget, ConnInfo, GatewayStats, Refused, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_runtime::{FollowerLag, PartitionStats};
@@ -20,9 +20,11 @@ use crate::stats::{EdgeBlock, EdgeCounts, Label};
 /// The content type of the text format, version 0.0.4.
 pub(crate) const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
+type PartitionsFn = Box<dyn Fn() -> (Vec<PartitionStats>, Latency) + Send + Sync>;
+
 /// Answers `GET /metrics`.
 pub(crate) struct MetricsBinding {
-    partitions: Box<dyn Fn() -> Vec<PartitionStats> + Send + Sync>,
+    partitions: PartitionsFn,
     edges: Arc<[CachePadded<EdgeBlock>]>,
     budget: Budget,
     /// The certificates in use, for when they and their lists end.
@@ -31,7 +33,7 @@ pub(crate) struct MetricsBinding {
 
 impl MetricsBinding {
     pub(crate) fn new(
-        partitions: impl Fn() -> Vec<PartitionStats> + Send + Sync + 'static,
+        partitions: impl Fn() -> (Vec<PartitionStats>, Latency) + Send + Sync + 'static,
         edges: Arc<[CachePadded<EdgeBlock>]>,
         budget: Budget,
         certificates: Arc<Certificates>,
@@ -155,14 +157,26 @@ impl HttpBinding for MetricsBinding {
                 .header("allow", "GET, HEAD"),
             );
         }
-        let partitions = (self.partitions)();
-        let edges: Vec<EdgeCounts> = self.edges.iter().map(|edge| edge.load()).collect();
+        let (partitions, command_latency) = (self.partitions)();
+        let mut merged_edge = Histogram::new();
+        let edges: Vec<EdgeCounts> = self
+            .edges
+            .iter()
+            .map(|edge| edge.load_into(&mut merged_edge))
+            .collect();
+        let request_latency = merged_edge.summary();
         let memory = Memory {
             held: self.budget.used(),
             limit: self.budget.limit(),
             refused: self.budget.refused(),
         };
-        let mut text = render(&partitions, &edges, memory);
+        let mut text = render(
+            &partitions,
+            command_latency,
+            &edges,
+            request_latency,
+            memory,
+        );
         render_tls(&mut text, &self.tls_times());
         Step::Respond(
             HttpResponse::new(200)
@@ -416,11 +430,100 @@ fn write_follower(out: &mut String, name: &str, f: &FollowerLag, value: u64) {
     let _ = writeln!(out, "\"}} {value}");
 }
 
+/// Writes per-thread latency families: sample count, quantile gauges
+/// (`0.5`, `0.99`, `0.999`), and maximum in nanoseconds.
+fn render_thread_latency<T>(
+    out: &mut String,
+    prefix: &str,
+    label: &str,
+    what: &str,
+    items: &[T],
+    latency: fn(&T) -> Latency,
+) {
+    let samples = format!("{prefix}_samples_total");
+    header(
+        out,
+        &samples,
+        COUNTER,
+        &format!("{what} recorded in this {label}'s latency histogram."),
+    );
+    for (i, item) in items.iter().enumerate() {
+        let _ = writeln!(out, "{samples}{{{label}=\"{i}\"}} {}", latency(item).count);
+    }
+    let quantiles = format!("{prefix}_nanoseconds");
+    header(
+        out,
+        &quantiles,
+        GAUGE,
+        &format!("{what} latency quantiles in nanoseconds for this {label}."),
+    );
+    for (i, item) in items.iter().enumerate() {
+        let summary = latency(item);
+        for (q, value) in [
+            ("0.5", summary.p50),
+            ("0.99", summary.p99),
+            ("0.999", summary.p999),
+        ] {
+            let _ = writeln!(
+                out,
+                "{quantiles}{{{label}=\"{i}\",quantile=\"{q}\"}} {value}"
+            );
+        }
+    }
+    let max = format!("{prefix}_max_nanoseconds");
+    header(
+        out,
+        &max,
+        GAUGE,
+        &format!("Maximum {what} latency in nanoseconds for this {label}."),
+    );
+    for (i, item) in items.iter().enumerate() {
+        let _ = writeln!(out, "{max}{{{label}=\"{i}\"}} {}", latency(item).max);
+    }
+}
+
+/// Writes server-wide merged latency families: sample count, quantile gauges
+/// (`0.5`, `0.99`, `0.999`), and maximum in nanoseconds.
+fn render_merged_latency(out: &mut String, prefix: &str, what: &str, summary: Latency) {
+    let samples = format!("{prefix}_samples_total");
+    header(
+        out,
+        &samples,
+        COUNTER,
+        &format!("{what} recorded across all threads."),
+    );
+    let _ = writeln!(out, "{samples} {}", summary.count);
+    let quantiles = format!("{prefix}_nanoseconds");
+    header(
+        out,
+        &quantiles,
+        GAUGE,
+        &format!("Merged {what} latency quantiles in nanoseconds across all threads."),
+    );
+    for (q, value) in [
+        ("0.5", summary.p50),
+        ("0.99", summary.p99),
+        ("0.999", summary.p999),
+    ] {
+        let _ = writeln!(out, "{quantiles}{{quantile=\"{q}\"}} {value}");
+    }
+    let max = format!("{prefix}_max_nanoseconds");
+    header(
+        out,
+        &max,
+        GAUGE,
+        &format!("Maximum {what} latency in nanoseconds across all threads."),
+    );
+    let _ = writeln!(out, "{max} {}", summary.max);
+}
+
 /// The text for one scrape. Caller-supplied follower names are escaped with
 /// [`write_label`].
 pub(crate) fn render(
     partitions: &[PartitionStats],
+    command_latency: Latency,
     edges: &[EdgeCounts],
+    request_latency: Latency,
     memory: Memory,
 ) -> String {
     let mut out = String::with_capacity(8192 + 2048 * partitions.len() + 4096 * edges.len());
@@ -501,6 +604,20 @@ pub(crate) fn render(
             }
         }
     }
+    render_thread_latency(
+        &mut out,
+        "zr_partition_command_latency",
+        "partition",
+        "Answered commands",
+        partitions,
+        |p| p.latency,
+    );
+    render_merged_latency(
+        &mut out,
+        "zr_command_latency",
+        "answered command",
+        command_latency,
+    );
 
     let name = "zr_edge_connections";
     let help =
@@ -578,6 +695,20 @@ pub(crate) fn render(
     for (i, edge) in edges.iter().enumerate() {
         let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", u64::from(edge.dead));
     }
+    render_thread_latency(
+        &mut out,
+        "zr_edge_request_latency",
+        "edge",
+        "Answered requests",
+        edges,
+        |e| e.latency,
+    );
+    render_merged_latency(
+        &mut out,
+        "zr_request_latency",
+        "answered request",
+        request_latency,
+    );
 
     let name = "zr_gateway_routed_total";
     let help = "Messages and blob requests the gateway handed to the partitions.";
@@ -696,6 +827,13 @@ mod tests {
             resubmits: base + 29,
             resubmit_pause: Duration::from_micros(base + 30),
             followers: Vec::new(),
+            latency: Latency {
+                count: base + 50,
+                p50: base + 51,
+                p99: base + 52,
+                p999: base + 53,
+                max: base + 54,
+            },
         }
     }
 
@@ -721,6 +859,13 @@ mod tests {
             closed_untrusted: base + 35,
             // An edge made from 200 or more is a dead one.
             dead: base >= 200,
+            latency: Latency {
+                count: base + 60,
+                p50: base + 61,
+                p99: base + 62,
+                p999: base + 63,
+                max: base + 64,
+            },
         }
     }
 
@@ -735,9 +880,25 @@ mod tests {
                 replies: 42,
             },
         };
+        let cmd_merged = Latency {
+            count: 200,
+            p50: 101,
+            p99: 152,
+            p999: 153,
+            max: 154,
+        };
+        let req_merged = Latency {
+            count: 320,
+            p50: 161,
+            p99: 262,
+            p999: 263,
+            max: 264,
+        };
         let text = render(
             &[partition(0), partition(100)],
+            cmd_merged,
             &[edge(0), edge(200)],
+            req_merged,
             memory,
         );
         let p = |name: &str, i: u32| sample(&text, &format!("{name}{{partition=\"{i}\"}}"));
@@ -777,6 +938,36 @@ mod tests {
         }
         assert_eq!(p("zr_partition_stopped", 0), 0);
         assert_eq!(p("zr_partition_stopped", 1), 1);
+        for (i, base) in [(0, 0), (1, 100)] {
+            assert_eq!(
+                p("zr_partition_command_latency_samples_total", i),
+                base + 50
+            );
+            for (q, offset) in [("0.5", 51), ("0.99", 52), ("0.999", 53)] {
+                let series = format!(
+                    "zr_partition_command_latency_nanoseconds{{partition=\"{i}\",quantile=\"{q}\"}}"
+                );
+                assert_eq!(sample(&text, &series), base + offset);
+            }
+            assert_eq!(
+                p("zr_partition_command_latency_max_nanoseconds", i),
+                base + 54
+            );
+        }
+        assert_eq!(sample(&text, "zr_command_latency_samples_total"), 200);
+        assert_eq!(
+            sample(&text, "zr_command_latency_nanoseconds{quantile=\"0.5\"}"),
+            101
+        );
+        assert_eq!(
+            sample(&text, "zr_command_latency_nanoseconds{quantile=\"0.99\"}"),
+            152
+        );
+        assert_eq!(
+            sample(&text, "zr_command_latency_nanoseconds{quantile=\"0.999\"}"),
+            153
+        );
+        assert_eq!(sample(&text, "zr_command_latency_max_nanoseconds"), 154);
 
         for (i, base) in [(0, 0), (1, 200)] {
             let e = |series: &str| sample(&text, &series.replace("EDGE", &i.to_string()));
@@ -816,7 +1007,35 @@ mod tests {
             let untrusted = e("zr_edge_closed_untrusted_total{edge=\"EDGE\"}");
             assert_eq!(untrusted, base + 35);
             assert_eq!(e("zr_edge_died_total{edge=\"EDGE\"}"), i);
+            assert_eq!(
+                e("zr_edge_request_latency_samples_total{edge=\"EDGE\"}"),
+                base + 60
+            );
+            for (q, offset) in [("0.5", 61), ("0.99", 62), ("0.999", 63)] {
+                let series = format!(
+                    "zr_edge_request_latency_nanoseconds{{edge=\"EDGE\",quantile=\"{q}\"}}"
+                );
+                assert_eq!(e(&series), base + offset);
+            }
+            assert_eq!(
+                e("zr_edge_request_latency_max_nanoseconds{edge=\"EDGE\"}"),
+                base + 64
+            );
         }
+        assert_eq!(sample(&text, "zr_request_latency_samples_total"), 320);
+        assert_eq!(
+            sample(&text, "zr_request_latency_nanoseconds{quantile=\"0.5\"}"),
+            161
+        );
+        assert_eq!(
+            sample(&text, "zr_request_latency_nanoseconds{quantile=\"0.99\"}"),
+            262
+        );
+        assert_eq!(
+            sample(&text, "zr_request_latency_nanoseconds{quantile=\"0.999\"}"),
+            263
+        );
+        assert_eq!(sample(&text, "zr_request_latency_max_nanoseconds"), 264);
         assert_eq!(sample(&text, "zr_memory_held_bytes"), 4096);
         assert_eq!(sample(&text, "zr_memory_budget_bytes"), 1 << 30);
         for (reason, value) in [("budget", 40), ("share", 41), ("replies", 42)] {
@@ -832,7 +1051,13 @@ mod tests {
             limit: None,
             refused: Refused::default(),
         };
-        let text = render(&[partition(0)], &[edge(0), edge(1)], memory);
+        let text = render(
+            &[partition(0)],
+            Latency::default(),
+            &[edge(0), edge(1)],
+            Latency::default(),
+            memory,
+        );
         assert!(text.ends_with('\n'));
         assert!(!text.contains("zr_memory_budget_bytes"));
         let mut families = Vec::new();
@@ -865,7 +1090,7 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(families.len(), PARTITION.len() + 15);
+        assert_eq!(families.len(), PARTITION.len() + 27);
     }
 
     #[test]

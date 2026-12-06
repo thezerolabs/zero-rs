@@ -93,6 +93,7 @@ pub use peer::{PeerTls, TlsLinks};
 pub use revokes::{PRIMARY_WAIT, on_primary};
 pub use server::{Applied, ChangeError, Server, ServerBuilder};
 pub use stats::{EdgeStats, ProtocolStats};
+pub use zr_base::{Histogram, Latency};
 pub use zr_gateway::{
     ChangeRefusal, Changed, Check, CheckCtx, Checks, Ends, Limits, Lineup, Refused, Slot, Verdict,
 };
