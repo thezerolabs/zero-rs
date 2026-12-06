@@ -397,6 +397,79 @@ fn a_copy_that_does_not_follow_the_record_it_names_is_reported() {
     }
 }
 
+/// Puts at `unit` a copy of the record at unit `of`, as an open writes one.
+fn copy_into(disk: &SimDisk, unit: u64, of: u64) {
+    let record = read_unit(disk, of);
+    assert_ne!(
+        &record[0..4],
+        b"ZRVC",
+        "unit {of} holds the record of a batch"
+    );
+    let len = u32::from_le_bytes(record[4..8].try_into().unwrap()) as usize;
+    let mut bytes = vec![0u8; UNIT as usize];
+    bytes[0..4].copy_from_slice(b"ZRVC");
+    bytes[4..8].copy_from_slice(&(8 + len as u32).to_le_bytes());
+    bytes[16..24].copy_from_slice(&(of * UNIT).to_le_bytes());
+    bytes[24..24 + len].copy_from_slice(&record[16..16 + len]);
+    let payload = crc32c(&bytes[16..24 + len]);
+    bytes[8..12].copy_from_slice(&payload.to_le_bytes());
+    let crc = crc32c_append(crc32c(&0u64.to_le_bytes()), &(unit * UNIT).to_le_bytes());
+    let crc = crc32c_append(crc, &bytes[..12]);
+    bytes[12..16].copy_from_slice(&crc.to_le_bytes());
+    write_unit(disk, unit, &bytes);
+}
+
+/// Puts a byte other than zero into the zeros after the record at `unit`.
+fn dirty_zeros(disk: &SimDisk, unit: u64) {
+    let mut bytes = read_unit(disk, unit);
+    assert_eq!(bytes[UNIT as usize - 1], 0);
+    bytes[UNIT as usize - 1] = 0x5a;
+    write_unit(disk, unit, &bytes);
+}
+
+/// What failed syncs can leave before a whole copy does not count against
+/// it: a copy that a failed sync did not save can leave the bytes it was
+/// written over, the header of a batch among them, before a later copy of
+/// the same record, and the zeros after a record that a copy follows may
+/// be anything. The zeros before the record of a batch count; a copy of
+/// the record before the damage that holds another batch is reported by
+/// `a_copy_that_does_not_follow_the_record_it_names_is_reported`.
+#[test]
+fn a_copy_stands_after_what_failed_syncs_can_leave_before_it() {
+    let seed = 23;
+    let disk = with_two_copies(seed);
+    damage(&disk, 3);
+    copy_into(&disk, 4, 2);
+    {
+        let mut file = disk.dir(DIR).open(JOURNAL).unwrap();
+        file.set_len(5 * UNIT).unwrap();
+        file.sync().unwrap();
+    }
+    let store = open(&disk).unwrap_or_else(|e| panic!("a copy of the record before: {e}"));
+    assert_eq!(store.checkpoint(), Lsn(2));
+    assert!(holds(&store, seed));
+    drop(store);
+
+    let disk = with_two_copies(seed);
+    dirty_zeros(&disk, 3);
+    let store = open(&disk).unwrap_or_else(|e| panic!("damaged zeros before a copy: {e}"));
+    assert_eq!(store.checkpoint(), Lsn(3));
+    assert!(holds(&store, seed));
+    drop(store);
+
+    let disk = with_two_copies(seed);
+    dirty_zeros(&disk, 2);
+    match open(&disk) {
+        Err(StoreError::Corrupt(what)) => {
+            assert!(
+                what.contains("the padding after the record at offset 8192"),
+                "{what}"
+            );
+        }
+        other => panic!("{:?}", other.map(|s| s.checkpoint())),
+    }
+}
+
 /// Every open makes an empty file, its mark, before it changes anything: a
 /// directory that refuses one refuses the open, naming the view, and the
 /// files are left as they were.
@@ -494,7 +567,7 @@ fn close_lands_what_was_submitted_and_leaves_the_mark_only_after_a_failure_or_a_
 
     // The record whose sync failed is whole in the cache: the open gives
     // it out, and so copies it.
-    let mut store = open(&disk).unwrap();
+    let store = open(&disk).unwrap();
     assert_eq!(store.checkpoint(), Lsn(5));
     assert!(holds(&store, seed));
     assert_eq!(store.journal_bytes(), len + 2 * UNIT);

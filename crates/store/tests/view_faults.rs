@@ -1465,11 +1465,14 @@ fn torn_records(unit: usize) {
 
         // A store at rest opens with the same steps every time, so one
         // counted open tells where the sync of the next commit will fall.
+        // The count is taken before the drop, which removes the mark.
         let counted = IoSteps::new();
-        drop(FileViewStore::open(counted.wrap(disk.dir(DIR)), quiet()).expect("open"));
+        let at_rest = FileViewStore::open(counted.wrap(disk.dir(DIR)), quiet()).expect("open");
+        let opening = counted.count();
+        drop(at_rest);
         let steps = {
             let disk = disk.clone();
-            IoSteps::crash_at(counted.count() + 2, move || disk.crash())
+            IoSteps::crash_at(opening + 2, move || disk.crash())
         };
         let mut store = FileViewStore::open(steps.wrap(disk.dir(DIR)), quiet()).expect("open");
         // Records of one or two sectors, of a few, and of many.

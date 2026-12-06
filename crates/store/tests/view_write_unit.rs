@@ -352,7 +352,10 @@ fn a_journal_on_a_smaller_unit_takes_no_more_records_and_one_on_a_larger_unit_ke
                 })
                 .collect::<Vec<_>>()
         };
-        let before = files(&disk);
+        // The open adds its mark, an empty file, and changes nothing else.
+        let mut before = files(&disk);
+        before.push((MARK.to_string(), Vec::new()));
+        before.sort();
         let mut store = FileViewStore::open(disk.dir(DIR), ViewConfig::default()).unwrap();
         assert_eq!(read_back(&store), model, "made on {made}");
         assert_eq!(store.generation(), 0, "made on {made}");

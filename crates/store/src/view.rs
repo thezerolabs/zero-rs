@@ -304,21 +304,26 @@
 //! * A whole copy, with nothing but damaged copies between: the damage is a
 //!   write that a failed sync did not save, or a copy that an open could
 //!   not sync, and the copy stands for it. It must name the damaged record,
-//!   or, where the damage is a copy or has no header left, the last whole
-//!   record before it. Replaying goes on from the copy.
+//!   unless that one's header says it is a copy, or the last whole record
+//!   before it, whose batch it must then hold: a copy written after a copy
+//!   that a failed sync did not save can find the bytes that copy was
+//!   written over. Replaying goes on from the copy.
 //! * The header of the record of a batch, whole or not: the damage is in
 //!   the middle of the journal, and opening fails with
 //!   [`StoreError::Corrupt`].
 //! * Neither: it is a tail torn by a crash. The batch was never
 //!   acknowledged, and the file is cut back to where that record starts.
 //!
-//! The zeros after a record that another follows are checked, since they
-//! were synced with it; those after the last record are not, since a torn
-//! write may have left them otherwise. A copy right after the record it
-//! names, or after another copy of it, must hold the same batch, and is not
-//! applied again. A copy anywhere else, a damaged base file, a damaged
-//! journal header, a record that cannot be parsed and a checkpoint that
-//! goes backwards are [`StoreError::Corrupt`].
+//! The zeros after a record that the record of a batch follows are
+//! checked, since they were synced with it; those before a copy and those
+//! after the last record are not, since a write whose sync failed, or that
+//! a crash tore, may have left them otherwise. Where those after the last
+//! record are damaged, or the file stops before their end, the open writes
+//! them again before anything goes after them. A copy right after the
+//! record it names, or after another copy of it, must hold the same batch,
+//! and is not applied again. A copy anywhere else, a damaged base file, a
+//! damaged journal header, a record that cannot be parsed and a checkpoint
+//! that goes backwards are [`StoreError::Corrupt`].
 //!
 //! Then, before it cuts or writes a journal or creates one, opening makes
 //! the mark, unless it is there; a directory that refuses an empty file refuses the open, naming
@@ -332,10 +337,11 @@
 //! the last record after the end of the journal, padded to the unit, and
 //! syncs the journal (D514). It never writes over a record. The copy needs
 //! room: on a full disk the open is refused, naming the view, until there
-//! is room. An open that finds no mark writes nothing into the journal, and
-//! syncs it only to make a cut durable: the store before stopped cleanly,
-//! or a crash of the machine has emptied the cache since, and what the open
-//! read is on the device.
+//! is room. An open that finds no mark writes nothing into the journal but
+//! damaged or missing zeros after the last record, and syncs it only to
+//! make them or a cut durable: the store before stopped cleanly, or a crash
+//! of the machine has emptied the cache since, and what the open read is on
+//! the device.
 //!
 //! A journal laid out on a unit smaller than the directory's, which is
 //! every journal of version 1, is replayed and then retired: it takes no
@@ -1158,6 +1164,9 @@ struct OpenedJournal {
     retired: bool,
     /// Whether the file goes on after `end` with a tail torn by a crash.
     torn: bool,
+    /// Where the zeros after the last record start, when the file holds
+    /// them damaged or stops before their end: the open writes them again.
+    pad: Option<u64>,
     /// The last record replayed.
     last: Option<Last>,
 }
@@ -1177,9 +1186,10 @@ struct Last {
 }
 
 /// What a copy after the damaged record at `at` may name: the damaged
-/// record, if it was the record of a batch, or the record before it, if the
-/// damage was a copy of that record. Where nothing of its header is left,
-/// either.
+/// record, unless its header says it was a copy, or the record before it.
+/// A copy of that record stands where the damage is, or a later copy of it
+/// was written after a copy there that a failed sync did not save, which
+/// can leave the bytes that copy was written over.
 struct Damage {
     at: u64,
     names: [Option<u64>; 2],
@@ -1236,6 +1246,9 @@ fn open_journal(
     let mut end = layout.start;
     let mut last: Option<Last> = None;
     let mut torn = false;
+    // The record before `end`, if the zeros after it are damaged or the
+    // file stops before their end.
+    let mut unpadded: Option<u64> = None;
     {
         let mut reader = Reader::new(&*file, len, end, READ_BUFFER);
         let mut payload = Vec::new();
@@ -1260,14 +1273,23 @@ fn open_journal(
                     };
                     let before = last.map(|last| last.original);
                     let names = match record_kind_at(&*file, generation, end, len)? {
-                        Some(RecordKind::Batch) => [Some(end), None],
                         Some(RecordKind::Copy) => [before, None],
-                        None => [Some(end), before],
+                        _ => [Some(end), before],
                     };
                     reader = Reader::new(&*file, len, at + whole.total, READ_BUFFER);
                     (at, whole, Some(Damage { at: end, names }))
                 }
             };
+            if let Some(before) = unpadded
+                && whole.kind == RecordKind::Batch
+            {
+                // The zeros before the record of a batch were synced with
+                // the record before them, and nothing has written there
+                // since.
+                return Err(corrupt(format!(
+                    "the padding after the record at offset {before} is damaged"
+                )));
+            }
             last = Some(match whole.kind {
                 RecordKind::Batch => {
                     apply_record(&payload, state)
@@ -1330,17 +1352,15 @@ fn open_journal(
                     }
                 }
             });
+            // The zeros after the record, as far as the file holds them.
+            // They count only before the record of a batch: before a copy,
+            // and after the last record, a write whose sync failed or that
+            // a crash tore may have left them otherwise.
             let next = layout.next(at + whole.total);
-            if next < len {
-                // Another record follows: the zeros between the two were
-                // synced with this one, and nothing has written there since.
-                padding.resize((next - at - whole.total) as usize, 0);
-                if !reader.read(&mut padding)? || padding.iter().any(|&b| b != 0) {
-                    return Err(corrupt(format!(
-                        "the padding after the record at offset {at} is damaged"
-                    )));
-                }
-            }
+            padding.resize((next.min(len) - at - whole.total) as usize, 0);
+            let zeros =
+                next <= len && reader.read(&mut padding)? && padding.iter().all(|&b| b == 0);
+            unpadded = (!zeros).then_some(at);
             end = next;
         }
     }
@@ -1352,15 +1372,20 @@ fn open_journal(
         // commit moves the store to the next generation.
         retired: layout.unit < unit,
         torn,
+        pad: last
+            .filter(|_| unpadded.is_some())
+            .map(|last| last.offset + last.total),
         last,
     })
 }
 
 /// Makes what [`open_journal`] read durable before the store gives it out,
-/// once the mark is made: cuts off a torn tail, writes the last record
-/// again and syncs the journal. The record goes after the journal's end as
-/// a copy when the store before stopped otherwise than cleanly (`unclean`),
-/// and in place, the same bytes, in a retired journal, which takes no copy.
+/// once the mark is made: cuts off a torn tail, writes the zeros after the
+/// last record again where they are damaged or missing, writes the last
+/// record again and syncs the journal. The record goes after the journal's
+/// end as a copy when the store before stopped otherwise than cleanly
+/// (`unclean`), and in place, the same bytes, in a retired journal, which
+/// takes no copy.
 /// See the module documentation, Opening.
 fn repair_journal(
     opened: &mut OpenedJournal,
@@ -1394,11 +1419,22 @@ fn repair_journal(
         layout,
         retired,
         torn,
+        pad,
         last,
     } = opened;
     if *torn {
         file.set_len(*end)?;
     }
+    // The zeros after the last record, which the record of a batch after
+    // them needs whole. A retired journal gets them with its last record.
+    let padded = match *pad {
+        Some(from) if !*retired => {
+            file.write_at(from, &zeroed((*end - from) as usize)?)?;
+            true
+        }
+        _ => false,
+    };
+    let copied = matches!(*last, Some(_) if unclean && !*retired);
     let wrote = match *last {
         Some(last) if *retired => {
             // The record and the zeros after it, from where it starts: in a
@@ -1443,8 +1479,9 @@ fn repair_journal(
         }
         _ => false,
     };
-    if *torn || wrote {
-        file.sync().map_err(full)?;
+    if *torn || padded || wrote {
+        file.sync()
+            .map_err(|e| if copied { full(e) } else { StoreError::Io(e) })?;
     }
     Ok(())
 }
@@ -2007,6 +2044,7 @@ impl FileViewStore {
                     layout,
                     retired: false,
                     torn: false,
+                    pad: None,
                     last: None,
                 }
             }
