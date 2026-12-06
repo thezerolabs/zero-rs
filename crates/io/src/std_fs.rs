@@ -1490,6 +1490,50 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A lock this process holds keeps out its other takers by the process's
+    /// own record, not only by the file's lock, which a file system that
+    /// lets any close of the file drop it may not keep: with the file
+    /// removed under it, the lock is still refused, by either way of taking
+    /// it and through another path to the same directory, before a file is
+    /// opened. Let go, it is taken again; a lock of another name is its own.
+    #[test]
+    fn a_lock_held_in_this_process_is_kept_by_the_process_not_only_by_its_file() {
+        let root = temp_dir("lock-own");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        let held = dir.lock("lock").unwrap();
+        assert!(held.is_some(), "a directory of the system takes the lock");
+        fs::remove_file(root.join("lock")).unwrap();
+        match dir.lock("lock") {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}"),
+            Ok(_) => panic!("the lock was taken twice in one process once its file was removed"),
+        }
+        match dir.lock_anywhere("lock") {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}"),
+            Ok(_) => panic!("the lock was taken twice in one process once its file was removed"),
+        }
+        let link = root.with_extension("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let other = StdDir::open(&link, opts()).unwrap();
+        match other.lock("lock") {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}"),
+            Ok(_) => panic!("the lock was taken twice in one process through another path"),
+        }
+        assert!(
+            !root.join("lock").exists(),
+            "a refused lock opened its file"
+        );
+        let another = dir.lock("another").unwrap();
+        assert!(another.is_some(), "a lock of another name is its own");
+        drop(held);
+        let taken = other.lock("lock").unwrap();
+        assert!(taken.is_some(), "a lock let go is taken again");
+        assert!(dir.lock("lock").is_err());
+        drop((taken, another, other, dir));
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A lock belongs to the open file it was taken on, and is held while
     /// any handle of that open file is: a copy of the handle, such as a
     /// process forked without `exec` holds of each of its parent's, keeps

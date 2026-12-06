@@ -986,6 +986,39 @@ fn a_storage_allowed_where_its_lock_may_not_keep_out_another_machine_starts_and_
     }
 }
 
+/// A second runtime of this process is refused a storage the first holds
+/// even where the lock's file does not keep it out, as on a file system that
+/// lets any close of the file drop its lock: here the file is removed under
+/// the lock. Once the first has shut down, a runtime starts there again.
+#[test]
+fn a_second_runtime_of_this_process_is_kept_out_where_the_lock_file_does_not_keep_it_out() {
+    for group in [false, true] {
+        let (path, root) = system_dir(if group { "own-group" } else { "own" });
+        let remote = || DirStorage::new(Arc::new(Remote(root.clone()))).allow_not_local(true);
+        let runtime = match start_on(remote(), group, |_| {}, None) {
+            Ok(runtime) => runtime,
+            Err(e) => panic!("the runtime did not start on a storage allowed there: {e}"),
+        };
+        assert_eq!(deposit(&runtime.handle(), "a", 1), 1);
+        std::fs::remove_file(path.join("lock")).unwrap();
+        for second in [remote(), DirStorage::new(root.clone())] {
+            match start_on(second, group, |_| {}, None) {
+                Err(RuntimeError::StorageInUse(why)) => println!("refused: {why}"),
+                Err(other) => panic!("expected the storage to be in use, got {other}"),
+                Ok(_) => panic!("two runtimes of one process hold one storage"),
+            }
+        }
+        runtime.shutdown();
+        let again = match start_on(remote(), group, |_| {}, None) {
+            Ok(runtime) => runtime,
+            Err(e) => panic!("the runtime did not start once the first had shut down: {e}"),
+        };
+        assert_eq!(deposit(&again.handle(), "b", 2), 1);
+        again.shutdown();
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+}
+
 /// A thread a shutdown left running holds the storage until it ends: no
 /// runtime opens it meanwhile, and one does once it has ended.
 #[test]
