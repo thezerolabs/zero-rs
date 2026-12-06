@@ -29,13 +29,11 @@ const MS: Nanos = 1_000_000;
 const SETTLE: Nanos = 30_000 * MS;
 
 /// The seeds of each chaos scenario unless `ZR_SIM_SEEDS` says otherwise.
+/// A group of five meets a step-down with requests in hand, which it must
+/// reach, in about one seed in three, and a dozen seeds in a row may miss
+/// it; twenty-four meet it, and every other event counted, on both stores.
 const SEEDS_OF_THREE: u64 = 16;
-const SEEDS_OF_FIVE: u64 = 8;
-/// The seeds of the chaos of five whose queries go to a quorum. A step-down
-/// with requests in hand, which it must meet, comes in about one seed in
-/// three, and a dozen seeds in a row may miss it; these meet it, and every
-/// other event it counts, in several seeds each.
-const SEEDS_OF_FIVE_BY_QUORUM: u64 = 24;
+const SEEDS_OF_FIVE: u64 = 24;
 /// The steps of each seed unless `ZR_SIM_STEPS` says otherwise.
 const STEPS: u64 = 3000;
 
@@ -200,7 +198,7 @@ fn a_served_cluster_of_three_keeps_the_engine_rules_across_failovers() {
 
 #[test]
 fn a_served_cluster_of_five_keeps_the_engine_rules_across_failovers() {
-    chaos(5, 15_000_000, SEEDS_OF_FIVE_BY_QUORUM, cfg);
+    chaos(5, 15_000_000, SEEDS_OF_FIVE, cfg);
 }
 
 #[test]
