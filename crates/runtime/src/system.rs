@@ -39,12 +39,19 @@ use zr_io::Clock;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SystemEvent {
-    /// The entries the copy holds, by kind and key, each with its end: at
-    /// the start of the feed, and again when the copy started over from a
-    /// snapshot. It adds to what was handed out before and removes
-    /// nothing: the records after it, handed out next, bring the copy's
-    /// later changes, removals among them, in order.
-    Set(Vec<(u8, Vec<u8>, Timestamp)>),
+    /// The entries the copy holds, by kind and key, each with its end, as
+    /// of the record at `through`: at the start of the feed, and again when
+    /// the copy started over from a snapshot. The records after it, handed
+    /// out next, bring the copy's later changes, removals among them, in
+    /// order. A taker that keeps what it was handed drops what a set lacks
+    /// only if it means to mirror the copy: a set in the middle of the feed
+    /// may follow records that were never handed out.
+    Set {
+        /// The position of the last record the copy had applied.
+        through: Lsn,
+        /// The entries in force, by kind and key, each with its end.
+        entries: Vec<(u8, Vec<u8>, Timestamp)>,
+    },
     /// A system record the copy applied: an entry with end zero removes its
     /// key, any other keeps the later of the end held and its own.
     Applied(SystemApplied),
@@ -176,7 +183,7 @@ impl SystemShared {
         if self.taken.load(Ordering::Acquire)
             && self.generation.load(Ordering::Acquire) == generation
         {
-            if matches!(event, SystemEvent::Set(_)) {
+            if matches!(event, SystemEvent::Set { .. }) {
                 events.set_for = generation;
             }
             events.queue.push_back(event);
@@ -295,14 +302,16 @@ impl SystemSide {
     }
 }
 
-/// The entries `table` holds, as [`SystemEvent::Set`] hands them out.
-pub(crate) fn set_of(table: &SystemTable) -> SystemEvent {
-    SystemEvent::Set(
-        table
+/// The entries `table` holds as of the record at `through`, as
+/// [`SystemEvent::Set`] hands them out.
+pub(crate) fn set_of(table: &SystemTable, through: Lsn) -> SystemEvent {
+    SystemEvent::Set {
+        through,
+        entries: table
             .entries()
             .map(|(kind, key, end)| (kind, key.to_vec(), end))
             .collect(),
-    )
+    }
 }
 
 /// The system records of partition 0, for whoever runs over the runtime:

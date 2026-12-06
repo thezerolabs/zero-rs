@@ -498,14 +498,20 @@ impl<A: App> PartFollowers<A> {
         if generation != self.fed {
             replica.watch_system();
             let _ = replica.take_system();
-            system.push(generation, set_of(replica.core().system()));
+            system.push(
+                generation,
+                set_of(replica.core().system(), replica.core().applied()),
+            );
             self.fed = generation;
             moved = true;
         } else {
             let (rebuilt, applied) = replica.take_system();
             if rebuilt {
                 // The set holds what the records applied since hold.
-                system.push(generation, set_of(replica.core().system()));
+                system.push(
+                    generation,
+                    set_of(replica.core().system(), replica.core().applied()),
+                );
                 moved = true;
             } else {
                 for applied in applied {

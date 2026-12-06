@@ -1898,7 +1898,7 @@ impl Fed {
         let mut held = BTreeSet::new();
         for event in &self.events {
             match event {
-                SystemEvent::Set(entries) => {
+                SystemEvent::Set { entries, .. } => {
                     for (kind, key, _) in entries {
                         if *kind == 1 {
                             held.insert(key.clone());
@@ -1965,7 +1965,11 @@ fn every_replica_feeds_what_its_group_committed_and_a_backup_refuses_a_write_nam
             f.held() == keys(&[1, 2]) && f.is_fresh()
         });
         // The whole set came first, then the record itself, in order.
-        assert!(matches!(f.events[0], SystemEvent::Set(_)), "{:?}", f.events);
+        assert!(
+            matches!(f.events[0], SystemEvent::Set { .. }),
+            "{:?}",
+            f.events
+        );
         assert!(
             f.events
                 .iter()
