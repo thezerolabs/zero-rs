@@ -99,14 +99,15 @@ impl LogStore {
     }
 }
 
-/// One store, with the operation under way on it, if one is.
+/// One store, with the operation under way on it, if one is. Each store is
+/// boxed: both run to hundreds of bytes and differ by more than the
+/// operation beside them.
 enum Inner {
     Batches {
-        store: BatchStore,
+        store: Box<BatchStore>,
         log: Arc<dyn Dir>,
         pending: Option<batches::Pending>,
     },
-    /// The store of segments is boxed: it is twice the size of the other.
     Segments {
         store: Box<SegmentStore>,
         pending: Option<segments::Pending>,
@@ -205,7 +206,7 @@ impl ReplicaStore {
                 store.keep_snapshots(snap)?;
                 store.track_held();
                 let inner = Inner::Batches {
-                    store,
+                    store: Box::new(store),
                     log,
                     pending: None,
                 };
