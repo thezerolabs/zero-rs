@@ -971,7 +971,7 @@ mod tests {
             written(&[EXACT]),
             format!("{id}A").into_bytes(),
             format!("{id}=").into_bytes(),
-            id[..id.len() - 1].as_bytes().to_vec(),
+            id.as_bytes()[..id.len() - 1].to_vec(),
             b"A1:0:6".to_vec(),
         ] {
             assert_eq!(
