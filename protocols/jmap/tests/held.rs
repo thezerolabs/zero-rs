@@ -48,10 +48,7 @@ fn a_request_of_sixteen_calls_that_waits_on_the_engine_is_counted_by_the_budget(
             body: answer.clone(),
         };
         replies += answer.len();
-        let outbound = Outbound {
-            request: message.request,
-            reply,
-        };
+        let outbound = Outbound::new(message.request, reply);
         handler.outbound(outbound, &mut gateway, &mut out);
     }
     assert_eq!(gateway.messages.len(), 1, "the last call waits");
@@ -100,10 +97,7 @@ fn answer(handler: &mut GatewayHandler, gateway: &mut Recorder, body: &Bytes) ->
         body: body.clone(),
     };
     let mut out = Vec::new();
-    let outbound = Outbound {
-        request: message.request,
-        reply,
-    };
+    let outbound = Outbound::new(message.request, reply);
     handler.outbound(outbound, gateway, &mut out);
     out
 }

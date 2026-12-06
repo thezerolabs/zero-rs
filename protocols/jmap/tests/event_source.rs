@@ -143,7 +143,7 @@ impl Fixture {
 
     fn reply(&mut self, request: u64, reply: Reply) -> Vec<HttpOut> {
         let mut out = Vec::new();
-        let outbound = Outbound { request, reply };
+        let outbound = Outbound::new(request, reply);
         self.handler.outbound(outbound, &mut self.gateway, &mut out);
         out
     }
@@ -452,12 +452,7 @@ fn an_event_id_it_cannot_read_is_taken_as_no_id() {
 fn a_caller_the_checks_refuse_gets_the_refusal_and_no_stream() {
     let mut f = Fixture::new();
     let [subscribe, other] = f.subscribe("types=*&closeafter=no&ping=30", &[]);
-    let refusal = Refusal {
-        code: RefusalCode::Unauthorized,
-        retry_after_ms: 0,
-        detail: "who are you".to_string(),
-        leader: None,
-    };
+    let refusal = Refusal::new(RefusalCode::Unauthorized, "who are you");
     let out = f.reply(subscribe.request, Reply::Refused(refusal));
     match out.as_slice() {
         [

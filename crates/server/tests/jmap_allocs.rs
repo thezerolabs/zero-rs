@@ -109,10 +109,7 @@ fn per_push(types: &str) -> f64 {
     };
     for subscribe in &subscribes {
         let reply = Reply::Subscribed { position: at(1) };
-        let outbound = Outbound {
-            request: subscribe.request,
-            reply,
-        };
+        let outbound = Outbound::new(subscribe.request, reply);
         handler.outbound(outbound, &mut gateway, &mut out);
     }
     assert!(
@@ -121,13 +118,15 @@ fn per_push(types: &str) -> f64 {
     );
     let first = subscribes[0].request;
     let pushes: Vec<Outbound> = (0..WARM_UP + COUNTED)
-        .map(|i| Outbound {
-            request: first,
-            reply: Reply::Push {
-                topic: Bytes::new(),
-                position: at(2 + i as u64),
-                body: Bytes::from_static(CHANGE.as_bytes()),
-            },
+        .map(|i| {
+            Outbound::new(
+                first,
+                Reply::Push {
+                    topic: Bytes::new(),
+                    position: at(2 + i as u64),
+                    body: Bytes::from_static(CHANGE.as_bytes()),
+                },
+            )
         })
         .collect();
     let mut pushes = pushes.into_iter();

@@ -901,7 +901,9 @@ fn exchange(
                     let mut id = Vec::new();
                     filter.id(&at, &mut id);
                     let mut again = head.clone();
-                    again.headers.set("last-event-id", Bytes::copy_from_slice(&id));
+                    again
+                        .headers
+                        .set("last-event-id", Bytes::copy_from_slice(&id));
                     let resumed = match binding.start(again, &conn) {
                         Step::Events { messages, .. } => {
                             Some(messages.iter().map(|message| message.after).collect())
@@ -1208,7 +1210,10 @@ fn check_subscribed(request: &HttpRequest, outcome: &Outcome, topics: &[String])
         outcome.judged.is_none() && outcome.stored.is_empty() && outcome.loaded.is_empty(),
         "an event source of the settings' accounts only subscribes"
     );
-    assert_eq!(outcome.response.status, 0, "an event stream, not a response");
+    assert_eq!(
+        outcome.response.status, 0,
+        "an event stream, not a response"
+    );
     let keys: Vec<&[u8]> = outcome.messages.iter().map(|m| &m.key[..]).collect();
     let topics_sent: Vec<&[u8]> = topics.iter().map(|topic| topic.as_bytes()).collect();
     assert_eq!(keys, topics_sent, "a subscription to each account's topic");
@@ -1220,7 +1225,10 @@ fn check_subscribed(request: &HttpRequest, outcome: &Outcome, topics: &[String])
             assert!(message.credential.is_empty(), "a credential nobody sent");
         }
         if !resuming {
-            assert_eq!(message.after, None, "with no id, a subscription starts from now");
+            assert_eq!(
+                message.after, None,
+                "with no id, a subscription starts from now"
+            );
         }
     }
     let trip = outcome

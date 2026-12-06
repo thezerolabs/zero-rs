@@ -44,12 +44,7 @@ impl Check for Tokens {
 
     fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
         if message.credential.is_empty() {
-            return Verdict::Refuse(Refusal {
-                code: RefusalCode::Unauthorized,
-                retry_after_ms: 0,
-                detail: "who are you?".to_string(),
-                leader: None,
-            });
+            return Verdict::Refuse(Refusal::new(RefusalCode::Unauthorized, "who are you?"));
         }
         message.principal = message.credential.clone();
         Verdict::Pass

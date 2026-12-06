@@ -509,6 +509,8 @@ fn hold(origin: &mut Origin, bytes: usize, gateway: &dyn Dispatch) -> Result<(),
             retry_after_ms: 0,
             detail: TOO_LARGE_FOR_SHARE.to_string(),
             leader: None,
+            incarnation: None,
+            boundary: None,
         })
     } else {
         Err(Refusal {
@@ -516,6 +518,8 @@ fn hold(origin: &mut Origin, bytes: usize, gateway: &dyn Dispatch) -> Result<(),
             retry_after_ms: 1000,
             detail: SHORT_OF_MEMORY.to_string(),
             leader: None,
+            incarnation: None,
+            boundary: None,
         })
     }
 }
