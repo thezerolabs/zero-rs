@@ -462,15 +462,21 @@ fn nth_id(n: u64) -> [u8; 16] {
 fn a_revoke_a_full_table_turns_down_is_refused_with_its_reason_and_every_id_stays_held() {
     let runtime = runtime();
     let keys = Keys::new(1, &[0x11; 32]).unwrap();
-    // Without a cap no revoked id runs out: the table each edge starts
-    // with is full for good.
-    let mut auth = TokenAuth::new(keys.clone());
-    let now = wall();
-    for n in 0..MAX_REVOKED as u64 {
-        auth.revoke(TokenId::new(nth_id(n)), after(now, HOUR), now)
-            .unwrap();
+    // Without a cap no revoked id runs out: fill partition 0's system table
+    // so the table each edge starts with is full for good.
+    let system = runtime.system();
+    let mut n = 0u64;
+    while (n as usize) < MAX_REVOKED {
+        let end = (n + 128).min(MAX_REVOKED as u64);
+        let entries = (n..end)
+            .map(|i| (nth_id(i).to_vec(), Timestamp(u64::MAX)))
+            .collect();
+        system
+            .write(1, entries, Duration::from_secs(10))
+            .expect("the system table accepts up to MAX_REVOKED entries");
+        n = end;
     }
-    let server = serve_with(&runtime, auth);
+    let server = serve(&runtime, &keys);
     let mut spare = Vec::new();
     let mut clients = one_on_each_edge(&server, &mut spare);
     let token = token(&keys, 7, after(wall(), HOUR));
