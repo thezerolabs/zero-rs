@@ -652,22 +652,24 @@ impl Checks {
             .iter()
             .take_while(|(_, check)| check.credential_only())
             .count();
-        let lineup = Lineup {
-            authenticates: self
-                .checks
-                .iter()
-                .any(|(slot, _)| *slot == Slot::Authenticate),
-            anonymous: self
-                .checks
-                .iter()
-                .any(|(_, check)| check.allows_anonymous()),
-            authenticates_without_principal: self
-                .checks
-                .iter()
-                .any(|(_, check)| check.authenticates_without_principal()),
-        };
-        for (_, check) in &mut self.checks {
-            check.joined(lineup);
+        let authenticates = self
+            .checks
+            .iter()
+            .any(|(slot, _)| *slot == Slot::Authenticate);
+        let anonymous = self
+            .checks
+            .iter()
+            .any(|(_, check)| check.allows_anonymous());
+        let mut seen_unnamed = false;
+        for (slot, check) in &mut self.checks {
+            check.joined(Lineup {
+                authenticates,
+                anonymous,
+                authenticates_without_principal: seen_unnamed,
+            });
+            if *slot <= Slot::Tenant && check.authenticates_without_principal() {
+                seen_unnamed = true;
+            }
         }
     }
 
@@ -995,6 +997,17 @@ mod tests {
             lineup.authenticates && lineup.anonymous && !lineup.authenticates_without_principal,
             "{lineup:?}"
         );
+        // A check placed after the tenant check does not count for it.
+        checks.add(
+            Slot::Custom,
+            Box::new(Told {
+                anonymous: false,
+                unnamed: true,
+                lineup: std::sync::Arc::new(std::sync::Mutex::new(Lineup::default())),
+            }),
+        );
+        let lineup = *told.lock().unwrap();
+        assert!(!lineup.authenticates_without_principal, "{lineup:?}");
         checks.add(
             Slot::Authenticate,
             Box::new(Told {

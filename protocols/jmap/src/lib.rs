@@ -33,7 +33,7 @@
 //! | `Accepted` or `Answer` whose body is a JSON object | `[name, body, id]` |
 //! | `Rejected` whose body is a JSON object with a string `type` | `["error", body, id]` |
 //! | any other `Rejected` | the error `invalidArguments`, with the body as its `description` |
-//! | `Refused` as overloaded, stopped, shutting down, rate limited or too early | the error `serverUnavailable` |
+//! | `Refused` as overloaded, stopped, shutting down, rate limited, too early, not leader, unavailable or unknown | the error `serverUnavailable` |
 //! | `Refused` as unauthorized or forbidden | the error `forbidden` |
 //! | `Refused` as too large | the error `requestTooLarge` for a method ending in `/get` or `/set`, and `serverFail` with the refusal's detail otherwise |
 //! | `Refused` as not found or unsupported | the error `unknownMethod` |
