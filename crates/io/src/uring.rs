@@ -2671,7 +2671,7 @@ mod tests {
             );
             let entries = f.ring.as_ref().unwrap().params().sq_entries();
             assert_eq!(entries, super::entries(k));
-            assert!(entries as usize >= 2 * k + 1);
+            assert!(entries as usize > 2 * k);
             // Each outcome as it comes back, in the order begun, and a write
             // begun on the slot it leaves.
             for back in 0..total {
