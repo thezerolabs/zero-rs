@@ -19,6 +19,7 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
@@ -348,6 +349,15 @@ impl<T: Abandoned> Clone for SlotTx<T> {
 impl<T: Abandoned> PartialEq for SlotTx<T> {
     fn eq(&self, other: &SlotTx<T>) -> bool {
         Arc::ptr_eq(&self.slot, &other.slot) && self.generation == other.generation
+    }
+}
+
+impl<T: Abandoned> Eq for SlotTx<T> {}
+
+impl<T: Abandoned> Hash for SlotTx<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.slot).hash(state);
+        self.generation.hash(state);
     }
 }
 

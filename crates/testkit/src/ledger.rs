@@ -290,6 +290,14 @@ impl App for Ledger {
         }
     }
 
+    fn apply_timers(&self, fact: &Fact, key: &[u8], timers: &mut zr_core::TimerPlan) {
+        match fact {
+            Fact::ReminderSet { id, note, .. } => timers.set(*id, key.len(), note.len()),
+            Fact::ReminderForgotten { id } => timers.cancel(*id),
+            _ => {}
+        }
+    }
+
     fn query(&self, state: &State, query: &Query, ctx: &QueryCtx<'_>) -> Answer {
         Answer(match query {
             Query::Balance => state.balance(ctx.key),

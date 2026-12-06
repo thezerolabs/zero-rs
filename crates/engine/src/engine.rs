@@ -4,6 +4,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::Hash;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +17,7 @@ use zr_core::record::{
 use zr_core::{
     App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, Promise,
     QueryCtx, ReadSet, Records, Refusal, RefusalCode, Release, StateVersion, TableId, TableSpec,
-    Timer, Timestamp, limits,
+    Timer, TimerPlan, Timestamp, limits,
 };
 
 use crate::catchup::{CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
@@ -31,6 +32,7 @@ use crate::system::{SYSTEM_ENTRIES_MAX, SystemApplied};
 use crate::table::{
     Holding, Look, MISSES_MAX, Misses, Overlay, Reads, Sizes, Table, Writes, reserved,
 };
+use crate::timers::TimerLimits;
 
 /// The largest record the record format can frame: a fact's length and a
 /// record's fact count are written in four bytes of seven bits each.
@@ -174,6 +176,30 @@ pub struct EngineConfig {
     /// milliseconds, before it fires again after its command was dropped at
     /// a bound or after its runs missed.
     pub timer_retry_ms: u32,
+    /// Combined capacity target, in bytes, for the partition's four reusable
+    /// byte buffers (`building`, `encoded`, `reply` and `body`). Once
+    /// `buffer_shrink_turns` consecutive flushed records have needed no more
+    /// than this together, the buffers shrink so their combined capacity is at
+    /// most this bound.
+    pub buffer_keep_bytes: usize,
+    /// Consecutive flushed records whose combined batch buffer use stays at or
+    /// below `buffer_keep_bytes` before oversized reusable buffers give back
+    /// excess capacity. Zero disables periodic shrinking.
+    pub buffer_shrink_turns: usize,
+    /// The most subscriptions held for one routing key, those catching up from
+    /// the log included. A new subscription past this is refused as overloaded
+    /// and counted in [`EngineStats::key_subscription_refusals`].
+    pub max_subscriptions_per_key: usize,
+    /// The most durable timers held by this partition at once. A command that
+    /// would add a timer past this is refused as overloaded before anything is
+    /// written to the log. Replacing an existing timer identifier does not
+    /// increase the count.
+    pub max_timers: usize,
+    /// The most bytes one durable timer may hold: its routing key and payload
+    /// together (`key.len() + payload.len()`). A command that would set a
+    /// timer past this is refused as too large before anything is written to
+    /// the log.
+    pub max_timer_bytes: usize,
 }
 
 impl Default for EngineConfig {
@@ -204,6 +230,11 @@ impl Default for EngineConfig {
             loads_max: 1024,
             load_wait_ms: 2000,
             timer_retry_ms: 10,
+            buffer_keep_bytes: 256 << 10,
+            buffer_shrink_turns: 1_024,
+            max_subscriptions_per_key: 65_536,
+            max_timers: 65_536,
+            max_timer_bytes: 64 << 10,
         }
     }
 }
@@ -528,6 +559,12 @@ pub struct EngineStats {
     pub timer_retries: u64,
     /// Timers whose commands were dropped 100 times in a row.
     pub timers_stuck: u64,
+    /// Subscriptions refused because their routing key reached
+    /// `max_subscriptions_per_key`.
+    pub key_subscription_refusals: u64,
+    /// Commands or fired timers refused because a timer exceeded `max_timers`
+    /// or `max_timer_bytes`.
+    pub timer_refusals: u64,
     /// Requests set aside, now.
     pub parked: usize,
     /// Outcomes of requests waiting for the disk, now.
@@ -538,6 +575,11 @@ pub struct EngineStats {
     pub remembered: usize,
     /// Timers set, now.
     pub timers: usize,
+    /// The configured limit on durable timers held by this partition.
+    pub max_timers: usize,
+    /// The configured limit on the combined key and payload bytes of one
+    /// durable timer.
+    pub max_timer_bytes: usize,
     /// The last position given to a record.
     pub assigned: Lsn,
     /// The last position known durable.
@@ -675,12 +717,128 @@ struct Change {
     at: Lsn,
 }
 
+/// Tracks peak per-batch usage of the engine's four reusable byte buffers
+/// (`building`, `encoded`, `reply`, `body`) so excess capacity above
+/// `buffer_keep_bytes` is reclaimed after `buffer_shrink_turns` consecutive
+/// quiet records without shrinking any buffer below its peak during the quiet
+/// window.
+#[derive(Default)]
+struct BufferTrim {
+    quiet: usize,
+    batch_encoded: usize,
+    batch_reply: usize,
+    batch_body: usize,
+    win_building: usize,
+    win_encoded: usize,
+    win_reply: usize,
+    win_body: usize,
+}
+
+impl BufferTrim {
+    #[inline]
+    fn note_encoded(&mut self, len: usize) {
+        if len > self.batch_encoded {
+            self.batch_encoded = len;
+        }
+    }
+
+    #[inline]
+    fn note_reply(&mut self, len: usize) {
+        if len > self.batch_reply {
+            self.batch_reply = len;
+        }
+    }
+
+    #[inline]
+    fn note_body(&mut self, len: usize) {
+        if len > self.batch_body {
+            self.batch_body = len;
+        }
+    }
+
+    fn reset_batch(&mut self) {
+        self.batch_encoded = 0;
+        self.batch_reply = 0;
+        self.batch_body = 0;
+    }
+
+    fn reset_window(&mut self) {
+        self.quiet = 0;
+        self.win_building = 0;
+        self.win_encoded = 0;
+        self.win_reply = 0;
+        self.win_body = 0;
+    }
+
+    /// Advances the quiet window after flushing `records` records whose batch
+    /// buffer held `batch_building` payload bytes. Returns target capacities
+    /// `(building, encoded, reply, body)` whose sum is `keep` when the four
+    /// buffers should shrink.
+    fn on_flush(
+        &mut self,
+        records: usize,
+        batch_building: usize,
+        total_cap: usize,
+        keep: usize,
+        shrink_turns: usize,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let be = self.batch_encoded;
+        let br = self.batch_reply;
+        let bb = self.batch_body;
+        self.reset_batch();
+        if shrink_turns == 0 || total_cap <= keep {
+            self.reset_window();
+            return None;
+        }
+        let used = batch_building
+            .saturating_add(be)
+            .saturating_add(br)
+            .saturating_add(bb);
+        if used > keep {
+            self.reset_window();
+            return None;
+        }
+        let wb = self.win_building.max(batch_building);
+        let we = self.win_encoded.max(be);
+        let wr = self.win_reply.max(br);
+        let wy = self.win_body.max(bb);
+        let win_sum = wb.saturating_add(we).saturating_add(wr).saturating_add(wy);
+        if win_sum > keep {
+            self.quiet = records;
+            self.win_building = batch_building;
+            self.win_encoded = be;
+            self.win_reply = br;
+            self.win_body = bb;
+        } else {
+            self.quiet = self.quiet.saturating_add(records);
+            self.win_building = wb;
+            self.win_encoded = we;
+            self.win_reply = wr;
+            self.win_body = wy;
+        }
+        if self.quiet < shrink_turns {
+            return None;
+        }
+        let need = self.win_building + self.win_encoded + self.win_reply + self.win_body;
+        let slack = keep - need;
+        let share = slack / 4;
+        let targets = (
+            self.win_building + (slack - 3 * share),
+            self.win_encoded + share,
+            self.win_reply + share,
+            self.win_body + share,
+        );
+        self.reset_window();
+        Some(targets)
+    }
+}
+
 /// One partition: its state, its log, and everything decided but not yet
 /// released.
 ///
 /// `T` is the token that says where an outcome goes. The engine hands it
-/// back with the outcome and otherwise only compares it, to tell one
-/// subscriber from another.
+/// back with the outcome and otherwise only hashes and compares it, to tell
+/// one subscriber from another in constant time.
 pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     core: Core<A>,
     hooks: H,
@@ -772,6 +930,8 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// scope taken is never empty.
     scope: Vec<u8>,
     body: Vec<u8>,
+    buf_trim: BufferTrim,
+    timer_plan: TimerPlan,
     lagging: Vec<T>,
     stats: EngineStats,
     /// For an application with tables: the engine's table, its loads and
@@ -780,7 +940,7 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     tables: Option<Box<Tables<A, T>>>,
 }
 
-impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
+impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// Opens a partition: restores `snapshot` if there is one, then replays
     /// the log from there to its end.
     ///
@@ -942,6 +1102,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             reply: Vec::new(),
             scope: Vec::new(),
             body: Vec::new(),
+            buf_trim: BufferTrim::default(),
+            timer_plan: TimerPlan::new(),
             lagging: Vec::new(),
             stats: EngineStats::default(),
             cfg,
@@ -1036,7 +1198,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// A panic in a query does not poison the engine: see
     /// [`Engine::query`].
     pub fn is_poisoned(&self) -> bool {
-        self.inside
+        self.inside || (self.core.is_poisoned() && !self.waits_state())
     }
 
     /// Stops the engine if an earlier call into the application never
@@ -1096,7 +1258,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// afterwards: an append would fail and stop it.
     pub fn close(&mut self) -> Result<(), LogError> {
         self.check();
-        if self.stopped.is_some() {
+        if self.stopped.is_some() || self.is_poisoned() {
             return Err(LogError::Stopped);
         }
         if !self.is_idle() || self.tables.as_ref().is_some_and(|t| !t.park.is_empty()) {
@@ -1194,10 +1356,19 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// A reader of the log for another thread. A poisoned engine gives
     /// none ([`Engine::is_poisoned`]).
     pub fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
-        if self.inside {
+        if self.is_poisoned() {
             return Err(LogError::Stopped);
         }
         self.log.reader()
+    }
+
+    /// Combined capacity in bytes currently held by the engine's four reusable
+    /// byte buffers (`building`, `encoded`, `reply`, and `body`).
+    fn buffer_bytes(&self) -> usize {
+        self.building.capacity()
+            + self.encoded.capacity()
+            + self.reply.capacity()
+            + self.body.capacity()
     }
 
     /// Counters and gauges.
@@ -1207,6 +1378,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         s.subscriptions = self.subscriptions();
         s.remembered = self.core.idem.len();
         s.timers = self.core.timers.len();
+        s.max_timers = self.cfg.max_timers;
+        s.max_timer_bytes = self.cfg.max_timer_bytes;
         s.assigned = self.assigned;
         s.durable = self.durable;
         s.stopped = self.stopped.is_some();
@@ -1475,6 +1648,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.reply.clear();
         if idem.is_some() {
             self.core.app.encode_reply(&reply, &mut self.reply);
+            self.buf_trim.note_reply(self.reply.len());
         }
         let written = self.write_record(caller.key, place, None, caller.tenant);
         if self.reply.capacity() > ENCODED_KEEP {
@@ -1690,6 +1864,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 if self.subscriptions() >= self.cfg.max_subscriptions {
                     return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
                 }
+                if self.key_subscriptions(key) >= self.cfg.max_subscriptions_per_key {
+                    self.stats.key_subscription_refusals += 1;
+                    return self.refuse(token, self.key_sub_limit_refusal());
+                }
                 let at = Point::of(promise);
                 let gate = self.gate();
                 self.subs_at(at).add(key, token.clone(), gate);
@@ -1778,6 +1956,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             || self.jobs.len() >= self.cfg.max_catching_up
         {
             return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
+        }
+        if self.key_subscriptions(key) >= self.cfg.max_subscriptions_per_key {
+            self.stats.key_subscription_refusals += 1;
+            return self.refuse(token, self.key_sub_limit_refusal());
         }
         let key = Bytes::copy_from_slice(key);
         let id = self
@@ -2021,6 +2203,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if self.waits_state() {
             return Err(self.rebuilding());
         }
+        if self.core.is_poisoned() {
+            return Err(self.timer_poisoned());
+        }
         if self.assigned.0 >= u64::MAX - 1 {
             // No record takes the last position there is (D478).
             return Err(Refusal::new(
@@ -2046,7 +2231,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         // above it.
         let at = self.assigned.next();
         self.core
-            .commit(at, self.now, b"", None, None, b"", &[], false, None);
+            .commit(at, self.now, b"", None, None, b"", &[], false, None, None);
         self.assigned = at;
         self.stats.records += 1;
         if H::AFTER_COMMIT {
@@ -2056,6 +2241,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 facts: Vec::new(),
             });
         }
+        self.buf_trim.reset_batch();
         self.change = Some(Change {
             before: std::mem::take(&mut self.building),
             record,
@@ -2282,8 +2468,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             match self.log.begin_append(&self.building) {
                 Ok(()) => {
                     self.flying = Some(self.assigned);
-                    self.gather.began(self.now, self.building.len());
-                    self.building.clear();
+                    let records = self.building.len();
+                    let bytes = self.building.byte_len();
+                    self.gather.began(self.now, records);
+                    self.finish_batch(records, bytes);
                     progress = true;
                     // The due timers that found no room lead the batch begun
                     // now, which is empty: no command goes ahead of them.
@@ -2508,16 +2696,62 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
     }
 
+    /// Every subscription to `key`, in place or catching up.
+    fn key_subscriptions(&self, key: &[u8]) -> usize {
+        self.subs.key_len(key) + self.mem_subs.key_len(key) + self.jobs.key_len(key)
+    }
+
+    fn key_sub_limit_refusal(&self) -> Refusal {
+        Refusal {
+            detail: format!(
+                "the key is at its bound max_subscriptions_per_key ({})",
+                self.cfg.max_subscriptions_per_key
+            ),
+            ..Refusal::overloaded(self.cfg.retry_after_ms)
+        }
+    }
+
+    fn timer_limits(&self) -> TimerLimits {
+        TimerLimits {
+            max_timers: self.cfg.max_timers,
+            max_bytes: self.cfg.max_timer_bytes,
+        }
+    }
+
+    fn finish_batch(&mut self, records: usize, batch_bytes: usize) {
+        self.building.clear();
+        let total = self.buffer_bytes();
+        if let Some((tb, te, tr, ty)) = self.buf_trim.on_flush(
+            records,
+            batch_bytes,
+            total,
+            self.cfg.buffer_keep_bytes,
+            self.cfg.buffer_shrink_turns,
+        ) {
+            if self.building.capacity() > tb {
+                self.building.shrink_to(tb);
+            }
+            if self.encoded.capacity() > te {
+                self.encoded.clear();
+                self.encoded.shrink_to(te);
+            }
+            if self.reply.capacity() > tr {
+                self.reply.clear();
+                self.reply.shrink_to(tr);
+            }
+            if self.body.capacity() > ty {
+                self.body.clear();
+                self.body.shrink_to(ty);
+            }
+        }
+    }
+
     /// The point the subscription of `token` to `key` was made at, if there
     /// is one, in place or catching up.
     fn point_of_subscription(&self, token: &T, key: &[u8]) -> Option<Point> {
-        let has = |subs: &Subs<T>| {
-            subs.get(key)
-                .is_some_and(|sub| sub.tokens.iter().any(|(t, _)| t == token))
-        };
-        if has(&self.subs) {
+        if self.subs.contains(key, token) {
             Some(Point::Durable)
-        } else if has(&self.mem_subs) {
+        } else if self.mem_subs.contains(key, token) {
             Some(Point::Settled)
         } else {
             self.jobs.find(token, key).map(|id| self.point_of_job(id))
@@ -2550,7 +2784,17 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if self.waits_state() {
             return Some(self.rebuilding());
         }
+        if self.core.is_poisoned() {
+            return Some(self.timer_poisoned());
+        }
         None
+    }
+
+    fn timer_poisoned(&self) -> Refusal {
+        Refusal::new(
+            RefusalCode::Stopped,
+            "the partition state was left incomplete after an undeclared timer limit breach",
+        )
     }
 
     /// What a request is refused with while the engine waits for a copy of
@@ -2652,10 +2896,33 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 ),
             ));
         }
-        // The key's length is known before anything is written: a key that
-        // takes its record past what one append holds, whatever else the
-        // record has, is refused before a byte of it is copied.
-        let least = key.len().saturating_add(BARE_RECORD);
+        // Check declared timer changes before encoding a byte or touching state.
+        let timer_limits = self.timer_limits();
+        self.timer_plan.clear();
+        for fact in &self.facts {
+            self.core.app.apply_timers(fact, key, &mut self.timer_plan);
+        }
+        if let Some(err) = self
+            .core
+            .timers
+            .check_plan(timer, &self.timer_plan, timer_limits)
+        {
+            self.stats.timer_refusals += 1;
+            return Err((Cause::Record, err.refusal(self.cfg.retry_after_ms)));
+        }
+        // Check a strict lower bound on the framed record size before copying
+        // the key or reply or encoding any fact.
+        let min_head = BARE_RECORD
+            .saturating_add(if idem.is_some() { 16 } else { 0 })
+            .saturating_add(if idem.is_some() && self.cfg.idem_scope {
+                self.scope.len().saturating_add(1)
+            } else {
+                0
+            })
+            .saturating_add(if timer.is_some() { 8 } else { 0 })
+            .saturating_add(key.len())
+            .saturating_add(self.reply.len());
+        let least = min_head.saturating_add(self.facts.len().saturating_mul(4));
         if least > self.hard {
             return Err((Cause::Record, too_large(least, self.hard)));
         }
@@ -2664,11 +2931,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let start = self.building.byte_len();
         let hard = self.hard;
         let mut over = None;
+        let mut peak_encoded = 0usize;
         // Where the facts are in the record, for a print of the command.
         let (mut from, mut to) = (usize::MAX, 0);
         let scoped = idem.map(|place| (place.key(), &self.scope[..]));
         let (idem_scope, now, reply) = (self.cfg.idem_scope, self.now, &self.reply[..]);
         let (facts, app, encoded) = (&self.facts, &self.core.app, &mut self.encoded);
+        let mut used = min_head - 4;
         self.building.push_with(|out| {
             let mut writer = match scoped {
                 Some(_) if idem_scope => {
@@ -2681,18 +2950,29 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             // to the buffer it is handed, it reaches no byte of the batch: an
             // encoder written as if its buffer were empty is right, and none
             // can cut or overwrite the facts before its own, the record's head
-            // or the records before it. A fact that would take the record past
-            // what one append holds is not appended at all, so a fact too
-            // large to write is held once, in `encoded`, and never copied.
-            for fact in facts {
+            // or the records before it. Stop before encoding another fact once
+            // the remaining length prefixes alone cannot fit, and never append
+            // a fact that would push the record past what one append holds.
+            for (i, fact) in facts.iter().enumerate() {
+                let remaining_tags = (facts.len() - i).saturating_mul(4);
+                let floor = used.saturating_add(remaining_tags).saturating_add(4);
+                if floor > hard {
+                    over = Some(floor);
+                    break;
+                }
                 encoded.clear();
                 app.encode_fact(fact, encoded);
                 let encoded = &encoded[..];
+                if encoded.len() > peak_encoded {
+                    peak_encoded = encoded.len();
+                }
+                let after_tags = (facts.len() - i - 1).saturating_mul(4);
                 writer.fact(|out| {
                     // The record so far holds the fact's length already, and
                     // finishing the record adds nothing to it.
                     let framed = (out.len() - start)
                         .saturating_add(encoded.len())
+                        .saturating_add(after_tags)
                         .saturating_add(4);
                     if framed > hard {
                         over = Some(framed);
@@ -2700,6 +2980,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                         from = from.min(out.len() - start);
                         out.extend_from_slice(encoded);
                         to = out.len() - start;
+                        used = to;
                     }
                 });
                 if over.is_some() {
@@ -2708,6 +2989,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             }
             writer.finish();
         });
+        self.buf_trim.note_encoded(peak_encoded);
         if self.encoded.capacity() > ENCODED_KEEP {
             // The room of one rare large fact is not kept for every record
             // after it; the bound's room is, so that the facts near the bound
@@ -2740,7 +3022,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let lsn = self.assigned.next();
         if self.tables.is_none() {
             let scoped = idem.map(|place| (place, self.cfg.idem_scope.then_some(&self.scope[..])));
-            self.core.commit(
+            if let Some(breach) = self.core.commit(
                 lsn,
                 self.now,
                 key,
@@ -2750,7 +3032,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 &self.facts,
                 false,
                 None,
-            );
+                Some(timer_limits),
+            ) {
+                self.building.pop();
+                self.stats.timer_refusals += 1;
+                return Err((Cause::Limit, breach.refusal(self.cfg.retry_after_ms)));
+            }
         } else if let Err(refused) = self.apply_tables(lsn, key, idem, timer, (from, to), tenant) {
             // Nothing of the record is kept.
             self.building.pop();
@@ -2805,6 +3092,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let named = named.borrow();
         let core = &mut self.core;
         let (reply, facts_of) = (&self.reply, &self.facts);
+        let timer_limits = TimerLimits {
+            max_timers: self.cfg.max_timers,
+            max_bytes: self.cfg.max_timer_bytes,
+        };
         core.tally.reset();
         let mut count = 0;
         let ran = catch_unwind(AssertUnwindSafe(|| {
@@ -2828,6 +3119,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     facts_of,
                     false,
                     Some(writing),
+                    Some(timer_limits),
                 )
             } else {
                 let mut writes = Writes {
@@ -2850,6 +3142,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     facts_of,
                     false,
                     Some(writing),
+                    Some(timer_limits),
                 );
                 count = writes.count;
                 breach
@@ -2891,25 +3184,33 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         t.overlay.clear();
         t.held_timers.clear();
         // The print of the command: its idempotency key, or its facts. A
-        // timer's record has none.
-        let print = match (timer, scoped) {
-            (Some(_), _) => None,
-            (None, Some((place, _))) => Some(Breaches::print(
-                key,
-                &place.key().0.to_le_bytes(),
-                &self.scope,
-            )),
-            (None, None) => Some(Breaches::print(
-                key,
-                self.building
-                    .get(self.building.len() - 1)
-                    .get(from..to)
-                    .unwrap_or_default(),
-                b"",
-            )),
+        // timer's record and a transient overload breach (timer count) have
+        // none so callers can retry once timers drain.
+        let print = if breach.code() == RefusalCode::Overloaded {
+            None
+        } else {
+            match (timer, scoped) {
+                (Some(_), _) => None,
+                (None, Some((place, _))) => Some(Breaches::print(
+                    key,
+                    &place.key().0.to_le_bytes(),
+                    &self.scope,
+                )),
+                (None, None) => Some(Breaches::print(
+                    key,
+                    self.building
+                        .get(self.building.len() - 1)
+                        .get(from..to)
+                        .unwrap_or_default(),
+                    b"",
+                )),
+            }
         };
         t.breaches.record(print, breach, tenant, now);
         self.stats.limit_breaches += 1;
+        if breach.is_timer() {
+            self.stats.timer_refusals += 1;
+        }
         t.wait = Some(if window {
             // Only `State` may hold anything of the record.
             Wait::State
@@ -2919,10 +3220,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             self.stats.limit_rebuilds += 1;
             Wait::Rebuild
         });
-        Err((
-            Cause::Limit,
-            Refusal::new(RefusalCode::TooLarge, breach.detail()),
-        ))
+        Err((Cause::Limit, breach.refusal(self.cfg.retry_after_ms)))
     }
 
     /// Queues, for each subscriber of `key`, what the application publishes
@@ -2938,6 +3236,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         for fact in &facts {
             self.body.clear();
             if self.core.app.publish(fact, &mut self.body) {
+                self.buf_trim.note_body(self.body.len());
                 let body = Bytes::copy_from_slice(&self.body);
                 self.push_to_subscribers(key, position, body);
             }
@@ -2973,11 +3272,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 Point::Durable => &self.subs,
                 Point::Settled => &self.mem_subs,
             };
-            let Some(sub) = subs.get(key) else {
+            let Some((topic, sub)) = subs.get(key) else {
                 continue;
             };
-            let topic = sub.key.clone();
-            for (token, _) in &sub.tokens {
+            let topic = topic.clone();
+            for (token, _) in sub.iter() {
                 if self.pushes >= self.cfg.max_pushes {
                     self.lagging.push(token.clone());
                     continue;
@@ -3188,7 +3487,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// whose batch set aside and group record go first.
     fn fire_timers(&mut self, budget: usize) -> usize {
         let mut fired = 0;
-        while fired < budget && self.batch_has_room() && !self.waits_state() {
+        while fired < budget
+            && self.batch_has_room()
+            && !self.waits_state()
+            && !self.core.is_poisoned()
+        {
             let Some(timer) = self.due_timer().cloned() else {
                 break;
             };
@@ -3425,6 +3728,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
         self.starting.clear();
         self.building.clear();
+        self.buf_trim.reset_batch();
+        self.buf_trim.reset_window();
         self.flying = None;
         self.change = None;
         self.gather.end();
@@ -3990,7 +4295,7 @@ fn install_job(table: &mut Table, job: &LoadJob) -> bool {
     }
 }
 
-impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
+impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     // ---- the driver's side of the tables: not stable
 
     /// Gives the engine a version of the partition's tables its standby
@@ -5202,5 +5507,270 @@ mod tests {
             vec![(1, None), (2, None), (3, Some(RefusalCode::Overloaded))]
         );
         assert_eq!(e.assigned(), Lsn(2));
+    }
+
+    struct DiscardLog {
+        last: u64,
+        flying: Option<u64>,
+        max_batch: usize,
+    }
+
+    impl DiscardLog {
+        fn new(max_batch: usize) -> DiscardLog {
+            DiscardLog {
+                last: 0,
+                flying: None,
+                max_batch,
+            }
+        }
+    }
+
+    impl Log for DiscardLog {
+        fn last(&self) -> Lsn {
+            Lsn(self.last)
+        }
+
+        fn first(&self) -> Lsn {
+            Lsn(1)
+        }
+
+        fn max_batch(&self) -> usize {
+            self.max_batch
+        }
+
+        fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
+            if self.flying.is_some() {
+                return Err(LogError::Busy);
+            }
+            self.last += records.len() as u64;
+            self.flying = Some(self.last);
+            Ok(())
+        }
+
+        fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+            self.flying.take().map(|last| Ok(Lsn(last)))
+        }
+
+        fn replay(
+            &mut self,
+            _from: Lsn,
+            _visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+        ) -> Result<(), LogError> {
+            Ok(())
+        }
+
+        fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+            Ok(())
+        }
+
+        fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+            Ok(Box::new(DiscardReader))
+        }
+    }
+
+    struct DiscardReader;
+
+    impl LogReader for DiscardReader {
+        fn last(&self) -> Lsn {
+            Lsn(0)
+        }
+
+        fn read(
+            &mut self,
+            from: Lsn,
+            _max: usize,
+            _visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+        ) -> Result<Lsn, LogError> {
+            Ok(from)
+        }
+
+        fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+            Ok(())
+        }
+    }
+
+    struct PubEcho {
+        default_body: usize,
+        reply_len: usize,
+    }
+
+    impl App for PubEcho {
+        type Command = usize;
+        type Query = ();
+        type Fact = usize;
+        type Reply = usize;
+        type Answer = ();
+        type Rejection = ();
+        type State = ();
+
+        fn init(&self, _partition: PartitionId) {}
+
+        fn decide(
+            &self,
+            _state: &(),
+            cmd: &usize,
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<usize>,
+        ) -> Result<usize, ()> {
+            facts.push(*cmd);
+            Ok(self.reply_len)
+        }
+
+        fn apply(&self, _state: &mut (), _fact: &usize, _ctx: &mut zr_core::ApplyCtx<'_>) {}
+
+        fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
+
+        fn publish(&self, fact: &usize, out: &mut Vec<u8>) -> bool {
+            let len = if *fact == 0 { self.default_body } else { *fact };
+            out.resize(len, 0x5A);
+            true
+        }
+
+        fn encode_fact(&self, fact: &usize, out: &mut Vec<u8>) {
+            out.extend_from_slice(&(*fact as u64).to_le_bytes());
+        }
+
+        fn decode_fact(&self, bytes: &[u8]) -> Result<usize, zr_core::CodecError> {
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| zr_core::CodecError::new("expected 8 bytes"))?;
+            Ok(u64::from_le_bytes(arr) as usize)
+        }
+
+        fn encode_reply(&self, reply: &usize, out: &mut Vec<u8>) {
+            out.resize(out.len() + *reply, b'r');
+        }
+
+        fn decode_reply(&self, bytes: &[u8]) -> Result<usize, zr_core::CodecError> {
+            Ok(bytes.len())
+        }
+    }
+
+    fn drain_idle<A: App>(e: &mut Engine<A, u64, ()>) {
+        for _ in 0..1_000 {
+            e.tick();
+            while e.next_outcome().is_some() {}
+            if e.is_idle() {
+                return;
+            }
+        }
+        panic!("engine did not become idle");
+    }
+
+    #[test]
+    fn four_buffers_shrink_after_a_64_mib_record_and_10_000_small_ones() {
+        let cfg = EngineConfig::default();
+        let keep = cfg.buffer_keep_bytes;
+        let mut e: E = Engine::open(
+            Arc::new(Ledger),
+            (),
+            Box::new(DiscardLog::new(128 << 20)),
+            None,
+            cfg,
+        )
+        .unwrap();
+
+        e.command(1, &Caller::key(b"a"), None, Command::Pad(64 << 20));
+        drain_idle(&mut e);
+        assert!(
+            e.buffer_bytes() >= 64 << 20,
+            "expected >= 64 MiB right after large record, got {}",
+            e.buffer_bytes()
+        );
+
+        for i in 0..500u64 {
+            e.command(10 + i, &Caller::key(b"a"), None, Command::Deposit(1));
+            drain_idle(&mut e);
+        }
+        assert!(
+            e.buffer_bytes() >= 64 << 20,
+            "buffers shrunk before buffer_shrink_turns ({})",
+            e.buffer_bytes()
+        );
+
+        for i in 500..10_000u64 {
+            e.command(10 + i, &Caller::key(b"a"), None, Command::Deposit(1));
+            drain_idle(&mut e);
+        }
+        assert!(
+            e.buffer_bytes() <= keep,
+            "buffers kept {} bytes, expected <= {keep}",
+            e.buffer_bytes()
+        );
+
+        // Same invariant when small records arrive in batches of 64.
+        e.command(20_000, &Caller::key(b"a"), None, Command::Pad(64 << 20));
+        drain_idle(&mut e);
+        assert!(e.buffer_bytes() >= 64 << 20);
+        let mut sent = 0u64;
+        while sent < 10_000 {
+            for _ in 0..64 {
+                e.command(30_000 + sent, &Caller::key(b"a"), None, Command::Deposit(1));
+                sent += 1;
+            }
+            drain_idle(&mut e);
+        }
+        assert!(
+            e.buffer_bytes() <= keep,
+            "batched buffers kept {} bytes, expected <= {keep}",
+            e.buffer_bytes()
+        );
+    }
+
+    #[test]
+    fn publish_body_and_reply_buffers_shrink_without_thrashing_steady_batches() {
+        let cfg = EngineConfig {
+            buffer_keep_bytes: 128 << 10,
+            buffer_shrink_turns: 32,
+            idem_bytes: 1024,
+            ..EngineConfig::default()
+        };
+        let keep = cfg.buffer_keep_bytes;
+        let mut e: Engine<PubEcho, u64, ()> = Engine::open(
+            Arc::new(PubEcho {
+                default_body: 32,
+                reply_len: 16,
+            }),
+            (),
+            Box::new(DiscardLog::new(32 << 20)),
+            None,
+            cfg,
+        )
+        .unwrap();
+        e.subscribe(1, b"t");
+        drain_idle(&mut e);
+
+        e.command(2, &Caller::key(b"t"), Some(IdemKey(1)), 4 << 20);
+        drain_idle(&mut e);
+        assert!(e.buffer_bytes() >= 4 << 20);
+
+        for i in 0..32u64 {
+            e.command(
+                100 + i,
+                &Caller::key(b"t"),
+                Some(IdemKey(u128::from(i + 2))),
+                0,
+            );
+            drain_idle(&mut e);
+        }
+        assert!(
+            e.buffer_bytes() <= keep,
+            "got {}, expected <= {keep}",
+            e.buffer_bytes()
+        );
+
+        // Steady 80 KiB publish bodies under a 128 KiB target stay warm (>= 80 KiB).
+        e.command(500, &Caller::key(b"t"), None, 2 << 20);
+        drain_idle(&mut e);
+        for i in 0..32u64 {
+            e.command(600 + i, &Caller::key(b"t"), None, 80 << 10);
+            drain_idle(&mut e);
+        }
+        assert!(e.buffer_bytes() <= keep);
+        assert!(
+            e.buffer_bytes() >= 80 << 10,
+            "steady window shrunk below its 80 KiB peak: {}",
+            e.buffer_bytes()
+        );
     }
 }

@@ -22,6 +22,7 @@
 //! to build the engine from.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::hash::Hash;
 
 use bytes::Bytes;
 use zr_cluster::{Feed, OpenReader, Output, ReadPoint, Replica, Role, replicated};
@@ -74,7 +75,7 @@ struct Seat<A: App, T, H: Hooks<A>> {
 
 /// One replica of a partition's replication group, and the engine it runs
 /// while it is the primary of its view.
-pub struct Member<A: App, T: Clone + PartialEq, H: Hooks<A> = ()> {
+pub struct Member<A: App, T: Clone + Eq + Hash, H: Hooks<A> = ()> {
     cfg: EngineConfig,
     point: ReadPoint,
     open: OpenReader,
@@ -100,7 +101,7 @@ pub struct Member<A: App, T: Clone + PartialEq, H: Hooks<A> = ()> {
     _app: std::marker::PhantomData<A>,
 }
 
-impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
+impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
     /// A member with no engine yet. `point` is the read point of its
     /// replica's log, and `open` opens a reader of the replica's store:
     /// the engine reads its log through those, as the standby does.

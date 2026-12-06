@@ -224,6 +224,14 @@ impl<T: PartialEq> Jobs<T> {
         !self.by_id.is_empty() && self.by_key.contains_key(key)
     }
 
+    /// How many subscriptions to `key` are catching up.
+    pub(crate) fn key_len(&self, key: &[u8]) -> usize {
+        if self.by_id.is_empty() {
+            return 0;
+        }
+        self.by_key.get(key).map_or(0, Vec::len)
+    }
+
     /// Adds a job and returns the number that names it.
     pub(crate) fn add(&mut self, job: Job<T>) -> u64 {
         let id = self.next_id;

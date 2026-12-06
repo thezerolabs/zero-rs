@@ -1,5 +1,6 @@
 //! What travels from callers to a partition core.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -76,6 +77,33 @@ impl<A: App> PartialEq for Token<A> {
                 },
             ) => e1 == e2 && c1 == c2 && r1 == r2,
             _ => false,
+        }
+    }
+}
+
+impl<A: App> Eq for Token<A> {}
+
+impl<A: App> Hash for Token<A> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Token::Slot { tx, .. } => {
+                0u8.hash(state);
+                tx.hash(state);
+            }
+            Token::Stream(stream) => {
+                1u8.hash(state);
+                Arc::as_ptr(stream).hash(state);
+            }
+            Token::Edge {
+                edge,
+                conn,
+                request,
+            } => {
+                2u8.hash(state);
+                edge.hash(state);
+                conn.hash(state);
+                request.hash(state);
+            }
         }
     }
 }

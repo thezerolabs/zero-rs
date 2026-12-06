@@ -252,7 +252,7 @@ impl<A: App> PartitionTables<A> {
     /// say it changed: only after a breach, or once a timer was stuck. It
     /// is written with a try, and again at the next change of the counters
     /// if health held it.
-    pub(crate) fn note_health<T: Clone + PartialEq, H: Hooks<A>>(
+    pub(crate) fn note_health<T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         &mut self,
         engine: &Engine<A, T, H>,
         now: &EngineStats,
@@ -281,7 +281,7 @@ impl<A: App> PartitionTables<A> {
     /// Before the engine's turn: hands it the versions and the loads that
     /// came in, and a copy of the standby it waits for. Returns whether
     /// there were any.
-    pub(crate) fn before<T: Clone + PartialEq, H: Hooks<A>>(
+    pub(crate) fn before<T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         &mut self,
         engine: &mut Engine<A, T, H>,
     ) -> bool {
@@ -317,7 +317,7 @@ impl<A: App> PartitionTables<A> {
     /// asks for and whether it has requests set aside, and asks for a copy
     /// of the standby if it wants one. Returns whether it handed on any
     /// load.
-    pub(crate) fn after<T: Clone + PartialEq, H: Hooks<A>>(
+    pub(crate) fn after<T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         &mut self,
         engine: &mut Engine<A, T, H>,
         parked: bool,
@@ -732,7 +732,7 @@ pub(crate) struct TablesConfig {
 /// Links an engine's tables to the other threads, its loader's slot seeded
 /// with the version the engine was built with. `None` for an application
 /// with no tables; an error if the engine was built with no version.
-pub(crate) fn link<A: App, T: Clone + PartialEq, H: Hooks<A>>(
+pub(crate) fn link<A: App, T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
     engine: &Engine<A, T, H>,
     partition: PartitionId,
     cfg: &TablesConfig,

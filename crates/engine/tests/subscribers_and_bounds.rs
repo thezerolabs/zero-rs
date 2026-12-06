@@ -1,0 +1,893 @@
+//! Constant-time subscriber indexing, per-key subscription caps, shared push
+//! byte encoding, reusable buffer shrinkage, partition timer bounds, and
+//! bounded record encoding.
+
+use std::cell::Cell;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use zero_rs_engine::{Caller, CaughtUp, Engine, EngineConfig, Outcome};
+use zr_core::{
+    App, ApplyCtx, CodecError, DecideCtx, IdemKey, Lsn, PartitionId, Promise, QueryCtx,
+    RefusalCode, Timer, Timestamp,
+};
+use zr_testkit::MemLog;
+use zr_testkit::ledger::{Command, Ledger};
+
+// ---- counted token for subscriber compare checks
+
+thread_local! {
+    static TOKEN_EQ_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+fn reset_eq() {
+    TOKEN_EQ_COUNT.with(|c| c.set(0));
+}
+
+fn take_eq() -> u64 {
+    TOKEN_EQ_COUNT.with(|c| c.replace(0))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CountedToken(u64);
+
+impl PartialEq for CountedToken {
+    fn eq(&self, other: &CountedToken) -> bool {
+        TOKEN_EQ_COUNT.with(|c| c.set(c.get() + 1));
+        self.0 == other.0
+    }
+}
+
+impl Eq for CountedToken {}
+
+impl Hash for CountedToken {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+fn settle<A: App, T: Clone + Eq + Hash>(e: &mut Engine<A, T, ()>) -> Vec<(T, Outcome<A>)> {
+    let mut out = Vec::new();
+    for _ in 0..1_000 {
+        e.tick();
+        while let Some(item) = e.next_outcome() {
+            out.push(item);
+        }
+        if e.is_idle() {
+            return out;
+        }
+    }
+    panic!("engine did not become idle");
+}
+
+fn settle_drop<A: App, T: Clone + Eq + Hash>(e: &mut Engine<A, T, ()>) {
+    for _ in 0..1_000 {
+        e.tick();
+        while e.next_outcome().is_some() {}
+        if e.is_idle() {
+            return;
+        }
+    }
+    panic!("engine did not become idle");
+}
+
+// ---- subscriber index and per-key cap
+
+#[test]
+fn hundred_thousand_subscribers_add_and_remove_in_constant_compares() {
+    const N: u64 = 100_000;
+    let cfg = EngineConfig {
+        max_subscriptions: (N as usize) + 16,
+        max_subscriptions_per_key: N as usize,
+        ..EngineConfig::default()
+    };
+    let mut e: Engine<Ledger, CountedToken, ()> =
+        Engine::open(Arc::new(Ledger), (), Box::new(MemLog::new()), None, cfg).unwrap();
+
+    // First subscriber add and duplicate re-subscribe on the empty key.
+    reset_eq();
+    e.subscribe(CountedToken(0), b"hot");
+    let first_add = take_eq();
+    assert!(matches!(
+        e.next_outcome(),
+        Some((CountedToken(0), Outcome::Subscribed { .. }))
+    ));
+
+    reset_eq();
+    e.subscribe(CountedToken(0), b"hot");
+    let first_dup = take_eq();
+    assert!(matches!(
+        e.next_outcome(),
+        Some((CountedToken(0), Outcome::Subscribed { .. }))
+    ));
+
+    // Fill through N - 1, draining each Subscribed answer so `waiting` stays 0.
+    for i in 1..N - 1 {
+        e.subscribe(CountedToken(i), b"hot");
+        let _ = e.next_outcome();
+    }
+
+    // Add the 100,000th subscriber and re-subscribe it.
+    reset_eq();
+    e.subscribe(CountedToken(N - 1), b"hot");
+    let last_add = take_eq();
+    assert!(matches!(
+        e.next_outcome(),
+        Some((CountedToken(t), Outcome::Subscribed { .. })) if t == N - 1
+    ));
+
+    reset_eq();
+    e.subscribe(CountedToken(N - 1), b"hot");
+    let last_dup = take_eq();
+    assert!(matches!(
+        e.next_outcome(),
+        Some((CountedToken(t), Outcome::Subscribed { .. })) if t == N - 1
+    ));
+
+    assert!(
+        last_add <= first_add.saturating_mul(2),
+        "add #100,000 took {last_add} compares vs first {first_add}"
+    );
+    assert!(
+        last_dup <= first_dup.saturating_mul(2),
+        "dup #100,000 took {last_dup} compares vs first {first_dup}"
+    );
+    assert_eq!(e.stats().subscriptions, N as usize);
+
+    // Baseline single-subscriber unsubscribe and drop on a solo key.
+    e.subscribe(CountedToken(0), b"solo");
+    let _ = e.next_outcome();
+    reset_eq();
+    e.unsubscribe(CountedToken(0), b"solo");
+    let first_unsub = take_eq();
+    assert!(matches!(
+        e.next_outcome(),
+        Some((CountedToken(0), Outcome::Unsubscribed))
+    ));
+
+    e.subscribe(CountedToken(0), b"solo");
+    let _ = e.next_outcome();
+    reset_eq();
+    assert!(e.drop_subscription(&CountedToken(0), b"solo"));
+    let first_drop = take_eq();
+
+    // Remove the last subscriber and a middle subscriber from the 100,000-subscriber key.
+    reset_eq();
+    e.unsubscribe(CountedToken(N - 1), b"hot");
+    let last_unsub = take_eq();
+    assert!(matches!(
+        e.next_outcome(),
+        Some((CountedToken(t), Outcome::Unsubscribed)) if t == N - 1
+    ));
+
+    reset_eq();
+    assert!(e.drop_subscription(&CountedToken(N / 2), b"hot"));
+    let last_drop = take_eq();
+
+    assert!(
+        last_unsub <= first_unsub.saturating_mul(2),
+        "unsubscribe #100,000 took {last_unsub} compares vs first {first_unsub}"
+    );
+    assert!(
+        last_drop <= first_drop.saturating_mul(2),
+        "drop from 99,999 took {last_drop} compares vs first {first_drop}"
+    );
+    assert_eq!(e.stats().subscriptions, (N - 2) as usize);
+}
+
+#[test]
+fn per_key_subscription_cap_refuses_and_counts_across_modes() {
+    let cfg = EngineConfig {
+        max_subscriptions: 100,
+        max_subscriptions_per_key: 3,
+        ..EngineConfig::default()
+    };
+    let mut e: Engine<Ledger, u64, ()> =
+        Engine::open(Arc::new(Ledger), (), Box::new(MemLog::new()), None, cfg).unwrap();
+
+    e.command(100, &Caller::key(b"k"), None, Command::Deposit(1));
+    assert_eq!(settle(&mut e).len(), 1);
+
+    // Durable + Replicated + catching-up share the per-key cap of 3.
+    e.subscribe(1, b"k");
+    e.subscribe_with(2, b"k", Promise::Replicated);
+    e.subscribe_after(3, b"k", Lsn(0));
+    let out = settle(&mut e);
+    assert_eq!(out.len(), 3);
+    assert!(
+        out.iter()
+            .all(|(_, o)| matches!(o, Outcome::Subscribed { .. }))
+    );
+
+    // Fourth live subscription on the same key is refused and counted.
+    e.subscribe(4, b"k");
+    let (tok, outcome) = e.next_outcome().expect("refusal comes out immediately");
+    assert_eq!(tok, 4);
+    let refusal = outcome.refusal().expect("refused at per-key cap");
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert!(
+        refusal.detail.contains("max_subscriptions_per_key"),
+        "{refusal:?}"
+    );
+    assert_eq!(e.stats().key_subscription_refusals, 1);
+
+    // Fourth catching-up subscription on the same key is also refused and counted.
+    e.subscribe_after(5, b"k", Lsn(0));
+    let (tok, outcome) = e.next_outcome().expect("refusal comes out immediately");
+    assert_eq!(tok, 5);
+    let refusal = outcome.refusal().expect("refused at per-key cap");
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert!(
+        refusal.detail.contains("max_subscriptions_per_key"),
+        "{refusal:?}"
+    );
+    assert_eq!(e.stats().key_subscription_refusals, 2);
+
+    // Re-subscribing an existing subscriber stays allowed at the cap.
+    e.subscribe(1, b"k");
+    assert!(matches!(
+        e.next_outcome(),
+        Some((1, Outcome::Subscribed { .. }))
+    ));
+
+    // Another key is unaffected.
+    e.subscribe(4, b"other");
+    assert!(matches!(
+        e.next_outcome(),
+        Some((4, Outcome::Subscribed { .. }))
+    ));
+
+    // Dropping one subscriber frees its slot on `b"k"`.
+    assert!(e.drop_subscription(&2, b"k"));
+    e.subscribe(4, b"k");
+    assert!(matches!(
+        e.next_outcome(),
+        Some((4, Outcome::Subscribed { .. }))
+    ));
+    assert_eq!(e.stats().key_subscription_refusals, 2);
+}
+
+// ---- single encoding and shared bytes per push
+
+struct PubApp {
+    publishes: Arc<AtomicUsize>,
+    payload_len: usize,
+    reply_len: usize,
+}
+
+impl App for PubApp {
+    type Command = usize;
+    type Query = ();
+    type Fact = usize;
+    type Reply = usize;
+    type Answer = ();
+    type Rejection = ();
+    type State = ();
+
+    fn init(&self, _partition: PartitionId) {}
+
+    fn decide(
+        &self,
+        _state: &(),
+        cmd: &usize,
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<usize>,
+    ) -> Result<usize, ()> {
+        facts.push(*cmd);
+        Ok(self.reply_len)
+    }
+
+    fn apply(&self, _state: &mut (), _fact: &usize, _ctx: &mut ApplyCtx<'_>) {}
+
+    fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
+
+    fn publish(&self, fact: &usize, out: &mut Vec<u8>) -> bool {
+        self.publishes.fetch_add(1, Ordering::Relaxed);
+        let len = if *fact == 0 { self.payload_len } else { *fact };
+        out.resize(len, 0x5A);
+        true
+    }
+
+    fn encode_fact(&self, fact: &usize, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(*fact as u64).to_le_bytes());
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<usize, CodecError> {
+        let arr: [u8; 8] = bytes
+            .try_into()
+            .map_err(|_| CodecError::new("expected 8 bytes"))?;
+        Ok(u64::from_le_bytes(arr) as usize)
+    }
+
+    fn encode_reply(&self, reply: &usize, out: &mut Vec<u8>) {
+        out.resize(out.len() + *reply, b'r');
+    }
+
+    fn decode_reply(&self, bytes: &[u8]) -> Result<usize, CodecError> {
+        Ok(bytes.len())
+    }
+}
+
+#[test]
+fn pushed_item_is_encoded_once_and_bytes_are_shared_by_every_subscriber() {
+    let publishes = Arc::new(AtomicUsize::new(0));
+    let app = Arc::new(PubApp {
+        publishes: Arc::clone(&publishes),
+        payload_len: 128,
+        reply_len: 0,
+    });
+    let mut e: Engine<PubApp, u64, ()> = Engine::open(
+        app,
+        (),
+        Box::new(MemLog::new()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+
+    // Commit one record before anyone subscribes so `subscribe_after(0)` catches up.
+    e.command(9_000, &Caller::key(b"topic"), None, 16);
+    settle_drop(&mut e);
+    assert_eq!(publishes.load(Ordering::Relaxed), 0);
+
+    for t in 0..32u64 {
+        e.subscribe(t, b"topic");
+    }
+    for t in 32..64u64 {
+        e.subscribe_with(t, b"topic", Promise::Replicated);
+    }
+    e.subscribe_after(64, b"topic", Lsn(0));
+    e.subscribe_after(65, b"topic", Lsn(0));
+    settle_drop(&mut e);
+
+    let c1 = e.take_catch_up().expect("first catch-up job");
+    let c2 = e.take_catch_up().expect("second catch-up job");
+
+    // Publish one fact while 32 durable, 32 replicated, and 2 catching-up subscribers watch.
+    e.command(9_001, &Caller::key(b"topic"), None, 256);
+    let out = settle(&mut e);
+    assert_eq!(
+        publishes.load(Ordering::Relaxed),
+        1,
+        "item must be encoded once across all subscribers"
+    );
+
+    let mut shared_body_ptr = None;
+    let mut durable_key_ptr = None;
+    let mut durable_order = Vec::new();
+    let mut replicated_order = Vec::new();
+    for (tok, outcome) in out {
+        if let Outcome::Push { key, body, .. } = outcome {
+            assert_eq!(body.len(), 256);
+            let ptr = body.as_ptr();
+            match shared_body_ptr {
+                None => shared_body_ptr = Some(ptr),
+                Some(first) => assert_eq!(ptr, first, "body bytes must share one allocation"),
+            }
+            if tok < 32 {
+                durable_order.push(tok);
+                let kptr = key.as_ptr();
+                match durable_key_ptr {
+                    None => durable_key_ptr = Some(kptr),
+                    Some(first) => assert_eq!(kptr, first, "durable topic key is shared"),
+                }
+            } else {
+                replicated_order.push(tok);
+            }
+        }
+    }
+    assert_eq!(durable_order, (0..32).collect::<Vec<_>>());
+    assert_eq!(replicated_order, (32..64).collect::<Vec<_>>());
+
+    // Catching-up jobs splice their parked item with the very same backing allocation.
+    e.caught_up(c1.id(), Lsn(1), CaughtUp::Done);
+    e.caught_up(c2.id(), Lsn(1), CaughtUp::Done);
+    let spliced = settle(&mut e);
+    let mut spliced_tokens = Vec::new();
+    for (tok, outcome) in spliced {
+        if let Outcome::Push { body, .. } = outcome {
+            assert_eq!(Some(body.as_ptr()), shared_body_ptr);
+            spliced_tokens.push(tok);
+        }
+    }
+    assert_eq!(spliced_tokens, vec![64, 65]);
+}
+
+// ---- timer count and byte limits
+
+#[test]
+fn timer_count_and_byte_limits_refuse_before_writing_and_report_in_stats() {
+    let log = MemLog::new();
+    let cfg = EngineConfig {
+        max_timers: 3,
+        max_timer_bytes: 20,
+        ..EngineConfig::default()
+    };
+    let mut e: Engine<Ledger, u64, ()> = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log.reopen()),
+        None,
+        cfg.clone(),
+    )
+    .unwrap();
+    e.set_time(Timestamp(1_000));
+
+    let s = e.stats();
+    assert_eq!(
+        (s.timers, s.max_timers, s.max_timer_bytes, s.timer_refusals),
+        (0, 3, 20, 0)
+    );
+
+    // Fill all 3 timer slots right at the 20-byte limit (`b"acct"` = 4 + 16 = 20).
+    for id in 1..=3u64 {
+        e.command(
+            id,
+            &Caller::key(b"acct"),
+            None,
+            Command::Remind {
+                id,
+                after: 100 * id,
+                note: vec![b'n'; 16],
+            },
+        );
+    }
+    let out = settle(&mut e);
+    assert_eq!(out.len(), 3);
+    assert!(
+        out.iter()
+            .all(|(_, o)| matches!(o, Outcome::Accepted { .. }))
+    );
+    assert_eq!(e.stats().timers, 3);
+    assert_eq!(log.payloads().len(), 3);
+
+    // Timer one past `max_timers` is refused with named reason and nothing is written.
+    e.command(
+        4,
+        &Caller::key(b"acct"),
+        None,
+        Command::Remind {
+            id: 4,
+            after: 500,
+            note: b"hi".to_vec(),
+        },
+    );
+    let out = settle(&mut e);
+    assert_eq!(out.len(), 1);
+    let refusal = out[0].1.refusal().expect("4th timer refused");
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert!(refusal.detail.contains("timers"), "{refusal:?}");
+    assert_eq!(e.assigned(), Lsn(3));
+    assert_eq!(log.payloads().len(), 3);
+    assert!(!e.is_poisoned());
+    assert!(!e.is_stopped());
+    let s = e.stats();
+    assert_eq!((s.timers, s.max_timers, s.timer_refusals), (3, 3, 1));
+
+    // Replacing an existing timer within the byte limit succeeds at the count limit.
+    e.command(
+        5,
+        &Caller::key(b"acct"),
+        None,
+        Command::Remind {
+            id: 1,
+            after: 100,
+            note: b"again".to_vec(),
+        },
+    );
+    let out = settle(&mut e);
+    assert!(matches!(out[0].1, Outcome::Accepted { .. }));
+    assert_eq!(e.stats().timers, 3);
+
+    // One byte past `max_timer_bytes` (4 + 17 = 21 > 20) is refused even on replacement.
+    e.command(
+        6,
+        &Caller::key(b"acct"),
+        None,
+        Command::Remind {
+            id: 1,
+            after: 100,
+            note: vec![b'x'; 17],
+        },
+    );
+    let out = settle(&mut e);
+    let refusal = out[0].1.refusal().expect("oversize timer refused");
+    assert_eq!(refusal.code, RefusalCode::TooLarge);
+    assert!(refusal.detail.contains("timer bytes"), "{refusal:?}");
+    assert_eq!(e.assigned(), Lsn(4));
+    assert_eq!(log.payloads().len(), 4);
+    assert!(!e.is_poisoned());
+    assert_eq!(e.stats().timer_refusals, 2);
+
+    // Firing timer 1 (`note = "again"`) re-arms timer 1 while at `max_timers` (3).
+    e.set_time(Timestamp(1_100));
+    settle_drop(&mut e);
+    let s = e.stats();
+    assert_eq!((s.timers, s.timers_fired, s.timers_dropped), (3, 1, 0));
+
+    // Cancelling timer 2 frees a slot for timer 4.
+    e.command(7, &Caller::key(b"acct"), None, Command::Forget { id: 2 });
+    settle_drop(&mut e);
+    assert_eq!(e.stats().timers, 2);
+
+    // Strict durability: when slot 3 is filled by an undurable write, slot 4's refusal waits.
+    log.hold(true);
+    e.command(
+        8,
+        &Caller::key(b"acct"),
+        None,
+        Command::Remind {
+            id: 4,
+            after: 500,
+            note: b"ok".to_vec(),
+        },
+    );
+    e.command(
+        9,
+        &Caller::key(b"acct"),
+        None,
+        Command::Remind {
+            id: 5,
+            after: 600,
+            note: b"no".to_vec(),
+        },
+    );
+    e.tick();
+    assert!(
+        e.next_outcome().is_none(),
+        "refusal depending on undurable timer count must wait for durability"
+    );
+    log.hold(false);
+    let out = settle(&mut e);
+    assert_eq!(out.len(), 2);
+    assert!(matches!(out[0], (8, Outcome::Accepted { .. })));
+    assert_eq!(out[1].0, 9);
+    assert_eq!(out[1].1.refusal().unwrap().code, RefusalCode::Overloaded);
+    assert_eq!(e.stats().timers, 3);
+    assert_eq!(e.stats().timer_refusals, 3);
+
+    // Reopening with lower limits still replays all 3 durable timers; new ones are refused,
+    // while replacing an existing one within the new byte limit is allowed.
+    let tight = EngineConfig {
+        max_timers: 1,
+        max_timer_bytes: 5,
+        ..EngineConfig::default()
+    };
+    let mut reopened: Engine<Ledger, u64, ()> =
+        Engine::open(Arc::new(Ledger), (), Box::new(log.reopen()), None, tight).unwrap();
+    let s = reopened.stats();
+    assert_eq!((s.timers, s.max_timers, s.max_timer_bytes), (3, 1, 5));
+
+    reopened.command(
+        10,
+        &Caller::key(b"a"),
+        None,
+        Command::Remind {
+            id: 99,
+            after: 10,
+            note: b"x".to_vec(),
+        },
+    );
+    assert_eq!(
+        settle(&mut reopened)[0].1.refusal().unwrap().code,
+        RefusalCode::Overloaded
+    );
+    reopened.command(
+        11,
+        &Caller::key(b"a"),
+        None,
+        Command::Remind {
+            id: 4,
+            after: 10,
+            note: b"1234".to_vec(),
+        },
+    );
+    assert!(matches!(
+        settle(&mut reopened)[0].1,
+        Outcome::Accepted { .. }
+    ));
+}
+
+/// Application that sets timers directly inside `apply` without overriding
+/// `App::apply_timers`.
+struct UndeclaredTimers;
+
+impl App for UndeclaredTimers {
+    type Command = (u64, usize);
+    type Query = ();
+    type Fact = (u64, usize);
+    type Reply = ();
+    type Answer = u64;
+    type Rejection = ();
+    type State = u64;
+
+    fn init(&self, _partition: PartitionId) -> u64 {
+        0
+    }
+
+    fn decide(
+        &self,
+        _state: &u64,
+        cmd: &(u64, usize),
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<(u64, usize)>,
+    ) -> Result<(), ()> {
+        facts.push(*cmd);
+        Ok(())
+    }
+
+    fn apply(&self, state: &mut u64, fact: &(u64, usize), ctx: &mut ApplyCtx<'_>) {
+        *state += 1;
+        ctx.timers.set(Timer {
+            id: fact.0,
+            due: Timestamp(1_000 + fact.0),
+            key: ctx.key.to_vec(),
+            payload: vec![b'p'; fact.1],
+        });
+    }
+
+    fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {
+        *state
+    }
+
+    fn encode_fact(&self, fact: &(u64, usize), out: &mut Vec<u8>) {
+        out.extend_from_slice(&fact.0.to_le_bytes());
+        out.extend_from_slice(&(fact.1 as u64).to_le_bytes());
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<(u64, usize), CodecError> {
+        if bytes.len() != 16 {
+            return Err(CodecError::new("expected 16 bytes"));
+        }
+        let id = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        Ok((id, len))
+    }
+
+    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+
+    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn undeclared_timers_in_apply_are_still_enforced() {
+    let log = MemLog::new();
+    let cfg = EngineConfig {
+        max_timers: 2,
+        max_timer_bytes: 16,
+        ..EngineConfig::default()
+    };
+    let mut e: Engine<UndeclaredTimers, u64, ()> = Engine::open(
+        Arc::new(UndeclaredTimers),
+        (),
+        Box::new(log.reopen()),
+        None,
+        cfg.clone(),
+    )
+    .unwrap();
+
+    // Offer 3 timers in one batch before ticking: first 2 succeed, 3rd breaches count.
+    e.command(1, &Caller::key(b"k"), None, (1, 4));
+    e.command(2, &Caller::key(b"k"), None, (2, 4));
+    e.command(3, &Caller::key(b"k"), None, (3, 4));
+    let out = settle(&mut e);
+    assert_eq!(out.len(), 3);
+    assert!(matches!(out[0], (1, Outcome::Accepted { .. })));
+    assert!(matches!(out[1], (2, Outcome::Accepted { .. })));
+    let refusal = out[2].1.refusal().expect("3rd undeclared timer refused");
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert!(refusal.detail.contains("timers"), "{refusal:?}");
+    assert_eq!(log.payloads().len(), 2);
+    assert_eq!(e.stats().timers, 2);
+    assert_eq!(e.stats().max_timers, 2);
+    assert_eq!(e.stats().timer_refusals, 1);
+    assert!(e.is_poisoned());
+
+    // Subsequent commands are refused Stopped rather than exposing half-applied state.
+    e.command(4, &Caller::key(b"k"), None, (4, 1));
+    let (_, outcome) = e.next_outcome().expect("immediate Stopped refusal");
+    assert_eq!(outcome.refusal().unwrap().code, RefusalCode::Stopped);
+
+    // Byte limit is also enforced for undeclared timers.
+    let log2 = MemLog::new();
+    let mut e2: Engine<UndeclaredTimers, u64, ()> = Engine::open(
+        Arc::new(UndeclaredTimers),
+        (),
+        Box::new(log2.reopen()),
+        None,
+        cfg,
+    )
+    .unwrap();
+    e2.command(1, &Caller::key(b"kk"), None, (1, 15));
+    let out = settle(&mut e2);
+    let refusal = out[0]
+        .1
+        .refusal()
+        .expect("oversize undeclared timer refused");
+    assert_eq!(refusal.code, RefusalCode::TooLarge);
+    assert!(refusal.detail.contains("timer bytes"), "{refusal:?}");
+    assert!(log2.payloads().is_empty());
+    assert_eq!(e2.stats().timers, 0);
+    assert_eq!(e2.stats().timer_refusals, 1);
+}
+
+// ---- bounded record encoding
+
+struct MultiFactApp {
+    encode_calls: Arc<AtomicUsize>,
+    encoded_bytes: Arc<AtomicUsize>,
+}
+
+struct MultiCmd {
+    fact_sizes: Vec<usize>,
+    reply_size: usize,
+}
+
+impl App for MultiFactApp {
+    type Command = MultiCmd;
+    type Query = ();
+    type Fact = usize;
+    type Reply = usize;
+    type Answer = ();
+    type Rejection = ();
+    type State = ();
+
+    fn init(&self, _partition: PartitionId) {}
+
+    fn decide(
+        &self,
+        _state: &(),
+        cmd: &MultiCmd,
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<usize>,
+    ) -> Result<usize, ()> {
+        facts.extend_from_slice(&cmd.fact_sizes);
+        Ok(cmd.reply_size)
+    }
+
+    fn apply(&self, _state: &mut (), _fact: &usize, _ctx: &mut ApplyCtx<'_>) {}
+
+    fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
+
+    fn encode_fact(&self, len: &usize, out: &mut Vec<u8>) {
+        self.encode_calls.fetch_add(1, Ordering::Relaxed);
+        self.encoded_bytes.fetch_add(*len, Ordering::Relaxed);
+        out.resize(out.len() + *len, 0xCC);
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<usize, CodecError> {
+        Ok(bytes.len())
+    }
+
+    fn encode_reply(&self, len: &usize, out: &mut Vec<u8>) {
+        out.resize(out.len() + *len, 0xDD);
+    }
+
+    fn decode_reply(&self, bytes: &[u8]) -> Result<usize, CodecError> {
+        Ok(bytes.len())
+    }
+}
+
+#[test]
+fn record_encoding_stops_at_the_limit() {
+    const LIMIT: usize = 512;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let app = Arc::new(MultiFactApp {
+        encode_calls: Arc::clone(&calls),
+        encoded_bytes: Arc::clone(&bytes),
+    });
+    let log = MemLog::with_max_batch(LIMIT);
+    let mut e: Engine<MultiFactApp, u64, ()> = Engine::open(
+        app,
+        (),
+        Box::new(log.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+
+    // 16 facts of 64 bytes each (1,024 bytes total > 512): stops on first fact over limit.
+    e.command(
+        1,
+        &Caller::key(b"k"),
+        None,
+        MultiCmd {
+            fact_sizes: vec![64; 16],
+            reply_size: 0,
+        },
+    );
+    let out = settle(&mut e);
+    assert_eq!(out[0].1.refusal().unwrap().code, RefusalCode::TooLarge);
+    assert_eq!(e.assigned(), Lsn(0));
+    assert!(log.payloads().is_empty());
+    let used_calls = calls.swap(0, Ordering::Relaxed);
+    let used_bytes = bytes.swap(0, Ordering::Relaxed);
+    assert!(
+        used_calls < 16 && used_bytes <= LIMIT + 64,
+        "encoded {used_calls} facts ({used_bytes} bytes) against limit {LIMIT}"
+    );
+
+    // 100 facts of 64 bytes each: remaining length prefixes trigger early stop after 2 facts.
+    e.command(
+        2,
+        &Caller::key(b"k"),
+        None,
+        MultiCmd {
+            fact_sizes: vec![64; 100],
+            reply_size: 0,
+        },
+    );
+    let out = settle(&mut e);
+    assert_eq!(out[0].1.refusal().unwrap().code, RefusalCode::TooLarge);
+    let used_calls = calls.swap(0, Ordering::Relaxed);
+    let used_bytes = bytes.swap(0, Ordering::Relaxed);
+    assert!(
+        used_calls <= 3 && used_bytes <= LIMIT,
+        "encoded {used_calls} facts ({used_bytes} bytes) against limit {LIMIT}"
+    );
+
+    // 200 empty facts (200 * 4 = 800 bytes of tags > 512): refused with zero facts encoded.
+    e.command(
+        3,
+        &Caller::key(b"k"),
+        None,
+        MultiCmd {
+            fact_sizes: vec![0; 200],
+            reply_size: 0,
+        },
+    );
+    let out = settle(&mut e);
+    assert_eq!(out[0].1.refusal().unwrap().code, RefusalCode::TooLarge);
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 0);
+    assert_eq!(bytes.swap(0, Ordering::Relaxed), 0);
+
+    // Oversize reply (> 512) with an idempotency key: refused with zero facts encoded.
+    e.command(
+        4,
+        &Caller::key(b"k"),
+        Some(IdemKey(1)),
+        MultiCmd {
+            fact_sizes: vec![64; 4],
+            reply_size: 600,
+        },
+    );
+    let out = settle(&mut e);
+    assert_eq!(out[0].1.refusal().unwrap().code, RefusalCode::TooLarge);
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 0);
+    assert_eq!(bytes.swap(0, Ordering::Relaxed), 0);
+    assert_eq!(e.assigned(), Lsn(0));
+    assert!(log.payloads().is_empty());
+
+    // Exact tight boundary: when earlier facts consume the remaining room, the trailing
+    // fact is never handed to `encode_fact`.
+    let small_log = MemLog::with_max_batch(100);
+    let mut small: Engine<MultiFactApp, u64, ()> = Engine::open(
+        Arc::new(MultiFactApp {
+            encode_calls: Arc::clone(&calls),
+            encoded_bytes: Arc::clone(&bytes),
+        }),
+        (),
+        Box::new(small_log.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    small.command(
+        5,
+        &Caller::key(b"k"),
+        None,
+        MultiCmd {
+            fact_sizes: vec![35, 36, 1],
+            reply_size: 0,
+        },
+    );
+    let out = settle(&mut small);
+    assert_eq!(out[0].1.refusal().unwrap().code, RefusalCode::TooLarge);
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 2);
+    assert_eq!(bytes.swap(0, Ordering::Relaxed), 71);
+    assert!(small_log.payloads().is_empty());
+}

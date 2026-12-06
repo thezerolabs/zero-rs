@@ -903,11 +903,15 @@ pub(crate) struct AtomicEngineStats {
     window_nanos: AtomicU64,
     timer_retries: AtomicU64,
     timers_stuck: AtomicU64,
+    key_subscription_refusals: AtomicU64,
+    timer_refusals: AtomicU64,
     parked: AtomicUsize,
     waiting: AtomicUsize,
     subscriptions: AtomicUsize,
     remembered: AtomicUsize,
     timers: AtomicUsize,
+    max_timers: AtomicUsize,
+    max_timer_bytes: AtomicUsize,
     assigned: AtomicU64,
     durable: AtomicU64,
     stopped: AtomicBool,
@@ -949,11 +953,15 @@ impl AtomicEngineStats {
             window_nanos,
             timer_retries,
             timers_stuck,
+            key_subscription_refusals,
+            timer_refusals,
             parked,
             waiting,
             subscriptions,
             remembered,
             timers,
+            max_timers,
+            max_timer_bytes,
             assigned,
             durable,
             stopped,
@@ -985,11 +993,16 @@ impl AtomicEngineStats {
         self.window_nanos.store(*window_nanos, relaxed);
         self.timer_retries.store(*timer_retries, relaxed);
         self.timers_stuck.store(*timers_stuck, relaxed);
+        self.key_subscription_refusals
+            .store(*key_subscription_refusals, relaxed);
+        self.timer_refusals.store(*timer_refusals, relaxed);
         self.parked.store(*parked, relaxed);
         self.waiting.store(*waiting, relaxed);
         self.subscriptions.store(*subscriptions, relaxed);
         self.remembered.store(*remembered, relaxed);
         self.timers.store(*timers, relaxed);
+        self.max_timers.store(*max_timers, relaxed);
+        self.max_timer_bytes.store(*max_timer_bytes, relaxed);
         self.assigned.store(assigned.0, relaxed);
         self.durable.store(durable.0, relaxed);
         self.stopped.store(*stopped, relaxed);
@@ -1025,11 +1038,15 @@ impl AtomicEngineStats {
             window_nanos: self.window_nanos.load(relaxed),
             timer_retries: self.timer_retries.load(relaxed),
             timers_stuck: self.timers_stuck.load(relaxed),
+            key_subscription_refusals: self.key_subscription_refusals.load(relaxed),
+            timer_refusals: self.timer_refusals.load(relaxed),
             parked: self.parked.load(relaxed),
             waiting: self.waiting.load(relaxed),
             subscriptions: self.subscriptions.load(relaxed),
             remembered: self.remembered.load(relaxed),
             timers: self.timers.load(relaxed),
+            max_timers: self.max_timers.load(relaxed),
+            max_timer_bytes: self.max_timer_bytes.load(relaxed),
             assigned: Lsn(self.assigned.load(relaxed)),
             durable: Lsn(self.durable.load(relaxed)),
             stopped: self.stopped.load(relaxed),
@@ -1070,11 +1087,15 @@ mod tests {
             window_nanos: 31,
             timer_retries: 32,
             timers_stuck: 33,
+            key_subscription_refusals: 34,
+            timer_refusals: 35,
             parked: 28,
             waiting: 14,
             subscriptions: 15,
             remembered: 16,
             timers: 17,
+            max_timers: 36,
+            max_timer_bytes: 37,
             assigned: Lsn(18),
             durable: Lsn(19),
             stopped: true,

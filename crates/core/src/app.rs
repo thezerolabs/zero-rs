@@ -56,6 +56,13 @@ pub trait App: Send + Sync + Sized + 'static {
     ///
     /// Must not do I/O, read a clock or use randomness. Everything it may
     /// depend on is in `state`, `command` and `ctx`.
+    ///
+    /// Implementations must bound what they produce — the number and encoded
+    /// size of facts pushed onto `facts`, and the encoded size of the reply —
+    /// by the command they were given and within the log's append limit. The
+    /// engine checks record size before appending each encoded fact and stops
+    /// once a fact would cross the limit, so an unbounded `decide` still pays
+    /// to allocate and encode up to one fact past that limit before refusal.
     fn decide(
         &self,
         state: &Self::State,
@@ -175,6 +182,17 @@ pub trait App: Send + Sync + Sized + 'static {
     /// distinct keys a record, in tables marked
     /// [`TableSpec::read_by_apply`], by key only. The default names none.
     fn apply_reads(&self, _fact: &Self::Fact, _reads: &mut ReadSet) {}
+
+    /// Declares the timers `apply` sets or cancels for `fact` under routing
+    /// key `key`, so the engine can check partition timer limits before
+    /// encoding the record or calling `apply`.
+    ///
+    /// Reporting via [`TimerPlan::set`] and [`TimerPlan::cancel`] passes only
+    /// identifiers and byte counts (no allocations) and keeps the partition
+    /// healthy if a command is refused for passing a timer limit. The default
+    /// declares none; timers set inside `apply` without being declared here
+    /// are still enforced against the engine's timer limits when applied.
+    fn apply_timers(&self, _fact: &Self::Fact, _key: &[u8], _timers: &mut TimerPlan) {}
 
     // ---- what crosses the network (server mode only)
 
@@ -413,6 +431,68 @@ pub trait TimerOps {
     fn set(&mut self, timer: Timer);
     /// Cancels a timer. Returns whether it existed.
     fn cancel(&mut self, id: u64) -> bool;
+}
+
+/// One timer change declared ahead of `apply` through [`App::apply_timers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerChange {
+    /// Sets or replaces timer `id`, whose key and payload total `bytes`.
+    Set {
+        /// The timer identifier.
+        id: u64,
+        /// `key.len() + payload.len()`, saturating on overflow.
+        bytes: usize,
+    },
+    /// Cancels timer `id`.
+    Cancel(u64),
+}
+
+/// Timer changes collected across the facts of one record for pre-write limit
+/// checks.
+#[derive(Clone, Debug, Default)]
+pub struct TimerPlan {
+    changes: Vec<TimerChange>,
+}
+
+impl TimerPlan {
+    /// An empty plan.
+    pub fn new() -> TimerPlan {
+        TimerPlan::default()
+    }
+
+    /// Removes every declared change while keeping the buffer's capacity.
+    pub fn clear(&mut self) {
+        self.changes.clear();
+    }
+
+    /// Whether no timer changes were declared.
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    /// The number of declared changes.
+    pub fn len(&self) -> usize {
+        self.changes.len()
+    }
+
+    /// The declared changes, in order.
+    pub fn changes(&self) -> &[TimerChange] {
+        &self.changes
+    }
+
+    /// Declares that applying the fact sets or replaces timer `id` with a key
+    /// of `key_bytes` and a payload of `payload_bytes`.
+    pub fn set(&mut self, id: u64, key_bytes: usize, payload_bytes: usize) {
+        self.changes.push(TimerChange::Set {
+            id,
+            bytes: key_bytes.saturating_add(payload_bytes),
+        });
+    }
+
+    /// Declares that applying the fact cancels timer `id`.
+    pub fn cancel(&mut self, id: u64) {
+        self.changes.push(TimerChange::Cancel(id));
+    }
 }
 
 /// Extension points that run on the partition core around `decide`.

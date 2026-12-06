@@ -305,6 +305,10 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
         self.inner.apply_reads(fact, reads)
     }
 
+    fn apply_timers(&self, fact: &Self::Fact, key: &[u8], timers: &mut zr_core::TimerPlan) {
+        self.inner.apply_timers(fact, key, timers)
+    }
+
     fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {
         let sealed = self.sealing(Kind::Fact, out, |out| {
             self.inner.encode_fact(fact, out);

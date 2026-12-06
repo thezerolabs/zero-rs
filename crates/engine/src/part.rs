@@ -8,15 +8,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use zr_base::crc32c;
 use zr_core::record::{RecordView, SYSTEM_KEY_MAX, SystemBody, VarRefusal, put_var, read_var};
 use zr_core::{
-    App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, ReadSet, StateStore, StateVersion,
-    StateWrite, TableId, TableSpec, Timer, TimerOps, Timestamp, check_tables, hash64, limits,
+    App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode,
+    StateStore, StateVersion, StateWrite, TableId, TableSpec, Timer, TimerOps, Timestamp,
+    check_tables, hash64, limits,
 };
 use zr_state::MemStore;
 
 use crate::error::EngineError;
 use crate::idem::{IdemTable, Place};
 use crate::system::{SystemApplied, SystemTable};
-use crate::timers::Timers;
+use crate::timers::{TimerLimitError, TimerLimits, Timers, timer_bytes};
 
 /// The snapshot's first bytes, which end with its version. Version 2 holds
 /// the routing key of each remembered command, where version 1 held its
@@ -78,6 +79,9 @@ pub struct Core<A: App> {
     idem_entries: usize,
     idem_bytes: usize,
     scratch: Vec<A::Fact>,
+    /// Reusable buffer for timer operations staged during a live commit so a
+    /// record that breaches timer limits leaves `timers` unchanged.
+    staged_timers: Vec<TimerOp>,
     /// Set while the application applies a record's facts, and cleared once
     /// it has applied them all. A panic of the application in between
     /// leaves it set, with a state that holds half of the record (DX11210).
@@ -137,6 +141,7 @@ impl<A: App> Core<A> {
             idem_entries,
             idem_bytes,
             scratch: Vec::new(),
+            staged_timers: Vec::new(),
             poisoned: false,
             tally: Tally::default(),
             named: ReadSet::new(),
@@ -371,27 +376,69 @@ impl<A: App> Core<A> {
         facts: &[A::Fact],
         replay: bool,
         writing: Option<Writing<'_>>,
+        timer_limits: Option<TimerLimits>,
     ) -> Option<Breach> {
         debug_assert_eq!(lsn, self.applied.next());
+        let was_poisoned = self.poisoned;
         // Cleared below, once every fact is applied. If the application
-        // panics in between, the mark stays (DX11210).
+        // panics in between, the mark stays.
         self.poisoned = true;
         match writing {
-            None => {
-                if let Some(id) = timer {
-                    // The timer fired. Its facts may set it again.
-                    self.timers.remove(id);
-                    self.stamps.remove(id);
+            None => match timer_limits {
+                None => {
+                    if let Some(id) = timer {
+                        // The timer fired. Its facts may set it again.
+                        self.timers.remove(id);
+                        self.stamps.remove(id);
+                    }
+                    for fact in facts {
+                        let mut timers = Stamped {
+                            timers: &mut self.timers,
+                            stamps: &mut self.stamps,
+                            limits: None,
+                            breach: None,
+                        };
+                        let mut ctx = ApplyCtx::new(lsn, at, key, replay, &mut timers);
+                        self.app.apply(&mut self.state, fact, &mut ctx);
+                    }
                 }
-                for fact in facts {
-                    let mut timers = Stamped {
-                        timers: &mut self.timers,
-                        stamps: &mut self.stamps,
-                    };
-                    let mut ctx = ApplyCtx::new(lsn, at, key, replay, &mut timers);
-                    self.app.apply(&mut self.state, fact, &mut ctx);
+                Some(limits) => {
+                    let mut staged = std::mem::take(&mut self.staged_timers);
+                    staged.clear();
+                    let mut count = self.timers.len();
+                    if timer.is_some_and(|id| self.timers.contains(id)) {
+                        count -= 1;
+                    }
+                    let mut overrides: Option<HashMap<u64, bool>> = None;
+                    let mut timer_err: Option<TimerLimitError> = None;
+                    for fact in facts {
+                        let mut timers = StagedTimers {
+                            existing: &self.timers,
+                            fired: timer,
+                            list: &mut staged,
+                            overrides: &mut overrides,
+                            count: &mut count,
+                            limits,
+                            breach: &mut timer_err,
+                        };
+                        let mut ctx = ApplyCtx::new(lsn, at, key, replay, &mut timers);
+                        self.app.apply(&mut self.state, fact, &mut ctx);
+                        if let Some(err) = timer_err {
+                            staged.clear();
+                            self.staged_timers = staged;
+                            return Some(timer_breach(err));
+                        }
+                    }
+                    if let Some(id) = timer {
+                        self.timers.remove(id);
+                        self.stamps.remove(id);
+                    }
+                    if !staged.is_empty() {
+                        self.release_timers(&mut staged);
+                    }
+                    self.staged_timers = staged;
                 }
-            }
+            },
             Some(Writing {
                 store,
                 mut held,
@@ -399,10 +446,16 @@ impl<A: App> Core<A> {
             }) => {
                 let named = named.unwrap_or(&self.named);
                 self.tally.reset();
+                let mut held_count = self.timers.len();
                 match held.as_deref_mut() {
                     Some(list) => {
                         list.clear();
-                        list.extend(timer.map(TimerOp::Fired));
+                        if let Some(id) = timer {
+                            if self.timers.contains(id) {
+                                held_count -= 1;
+                            }
+                            list.push(TimerOp::Fired(id));
+                        }
                     }
                     None => {
                         if let Some(id) = timer {
@@ -419,6 +472,7 @@ impl<A: App> Core<A> {
                         tables,
                         named,
                     };
+                    let mut timer_err: Option<TimerLimitError> = None;
                     let mut stamped;
                     let mut holding;
                     let timers: &mut dyn TimerOps = match held.as_deref_mut() {
@@ -426,6 +480,9 @@ impl<A: App> Core<A> {
                             holding = Held {
                                 list,
                                 stamps: &self.stamps,
+                                count: &mut held_count,
+                                limits: timer_limits,
+                                breach: &mut timer_err,
                             };
                             &mut holding
                         }
@@ -433,6 +490,8 @@ impl<A: App> Core<A> {
                             stamped = Stamped {
                                 timers: &mut self.timers,
                                 stamps: &mut self.stamps,
+                                limits: timer_limits,
+                                breach: Some(&mut timer_err),
                             };
                             &mut stamped
                         }
@@ -441,6 +500,11 @@ impl<A: App> Core<A> {
                         ApplyCtx::new(lsn, at, key, replay, timers).with_store(&mut counted);
                     self.app.apply(&mut self.state, fact, &mut ctx);
                     if let Some(breach) = self.tally.breach {
+                        return Some(breach);
+                    }
+                    if let Some(err) = timer_err {
+                        let breach = timer_breach(err);
+                        self.tally.breach = Some(breach);
                         return Some(breach);
                     }
                 }
@@ -453,7 +517,7 @@ impl<A: App> Core<A> {
         if at > self.at {
             self.at = at;
         }
-        self.poisoned = false;
+        self.poisoned = was_poisoned;
         None
     }
 
@@ -634,10 +698,11 @@ impl<A: App> Core<A> {
                         held: None,
                         named: None,
                     }),
+                    None,
                 ),
             },
             None => self.commit(
-                lsn, view.at, view.key, idem, view.timer, view.reply, &facts, true, None,
+                lsn, view.at, view.key, idem, view.timer, view.reply, &facts, true, None, None,
             ),
         };
         facts.clear();
@@ -922,6 +987,7 @@ impl<A: App> Core<A> {
             idem_entries,
             idem_bytes,
             scratch: Vec::new(),
+            staged_timers: Vec::new(),
             poisoned: false,
             tally: Tally::default(),
             named: ReadSet::new(),
@@ -1009,21 +1075,158 @@ impl Stamps {
     }
 }
 
-/// The timers as `apply` sees them, stamping each `set`.
+/// The timers as `apply` sees them, stamping each `set` and optionally
+/// enforcing partition timer limits.
 struct Stamped<'a> {
     timers: &'a mut Timers,
     stamps: &'a mut Stamps,
+    limits: Option<TimerLimits>,
+    breach: Option<&'a mut Option<TimerLimitError>>,
 }
 
 impl TimerOps for Stamped<'_> {
     fn set(&mut self, timer: Timer) {
+        if let (Some(limits), Some(slot)) = (self.limits, self.breach.as_deref_mut()) {
+            if slot.is_some() {
+                return;
+            }
+            let bytes = timer_bytes(&timer);
+            if bytes > limits.max_bytes {
+                *slot = Some(TimerLimitError::Bytes {
+                    bytes,
+                    limit: limits.max_bytes,
+                });
+                return;
+            }
+            if !self.timers.contains(timer.id) && self.timers.len() >= limits.max_timers {
+                *slot = Some(TimerLimitError::Count {
+                    count: self.timers.len() + 1,
+                    limit: limits.max_timers,
+                });
+                return;
+            }
+        }
         self.stamps.set(timer.id);
         self.timers.set(timer);
     }
 
     fn cancel(&mut self, id: u64) -> bool {
+        if self.breach.as_deref().is_some_and(Option::is_some) {
+            return false;
+        }
         self.stamps.remove(id);
         self.timers.cancel(id)
+    }
+}
+
+/// Stages live timer operations until every fact of a record completes within
+/// the configured timer limits, leaving `existing` untouched on a breach.
+struct StagedTimers<'a> {
+    existing: &'a Timers,
+    fired: Option<u64>,
+    list: &'a mut Vec<TimerOp>,
+    overrides: &'a mut Option<HashMap<u64, bool>>,
+    count: &'a mut usize,
+    limits: TimerLimits,
+    breach: &'a mut Option<TimerLimitError>,
+}
+
+impl StagedTimers<'_> {
+    fn is_live(&self, id: u64) -> bool {
+        if let Some(map) = self.overrides.as_ref() {
+            return map
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| self.fired != Some(id) && self.existing.contains(id));
+        }
+        self.list
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                TimerOp::Set(timer) if timer.id == id => Some(true),
+                TimerOp::Cancel(i) | TimerOp::Fired(i) if *i == id => Some(false),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.fired != Some(id) && self.existing.contains(id))
+    }
+
+    fn note(&mut self, id: u64, live: bool) {
+        if let Some(map) = self.overrides.as_mut() {
+            map.insert(id, live);
+        } else if self.list.len() > 32 {
+            let mut map = HashMap::with_capacity(self.list.len() + 1);
+            for op in self.list.iter() {
+                match op {
+                    TimerOp::Set(t) => {
+                        map.insert(t.id, true);
+                    }
+                    TimerOp::Cancel(i) | TimerOp::Fired(i) => {
+                        map.insert(*i, false);
+                    }
+                }
+            }
+            map.insert(id, live);
+            *self.overrides = Some(map);
+        }
+    }
+}
+
+impl TimerOps for StagedTimers<'_> {
+    fn set(&mut self, timer: Timer) {
+        if self.breach.is_some() {
+            return;
+        }
+        let bytes = timer_bytes(&timer);
+        if bytes > self.limits.max_bytes {
+            *self.breach = Some(TimerLimitError::Bytes {
+                bytes,
+                limit: self.limits.max_bytes,
+            });
+            return;
+        }
+        let id = timer.id;
+        if !self.is_live(id) {
+            let next = *self.count + 1;
+            if next > self.limits.max_timers {
+                *self.breach = Some(TimerLimitError::Count {
+                    count: next,
+                    limit: self.limits.max_timers,
+                });
+                return;
+            }
+            *self.count = next;
+        }
+        self.list.push(TimerOp::Set(timer));
+        self.note(id, true);
+    }
+
+    fn cancel(&mut self, id: u64) -> bool {
+        if self.breach.is_some() {
+            return false;
+        }
+        let was_live = self.is_live(id);
+        if was_live {
+            *self.count -= 1;
+        }
+        self.list.push(TimerOp::Cancel(id));
+        self.note(id, false);
+        was_live
+    }
+}
+
+/// Converts a [`TimerLimitError`] into a [`Breach`].
+fn timer_breach(err: TimerLimitError) -> Breach {
+    match err {
+        TimerLimitError::Count { count, limit } => Breach {
+            limit: "timers",
+            count,
+            most: limit,
+        },
+        TimerLimitError::Bytes { bytes, limit } => Breach {
+            limit: "timer bytes",
+            count: bytes,
+            most: limit,
+        },
     }
 }
 
@@ -1053,16 +1256,14 @@ struct Held<'a> {
     /// Every timer set has a stamp in an application with tables, the only
     /// one with a window.
     stamps: &'a Stamps,
+    count: &'a mut usize,
+    limits: Option<TimerLimits>,
+    breach: &'a mut Option<TimerLimitError>,
 }
 
-impl TimerOps for Held<'_> {
-    fn set(&mut self, timer: Timer) {
-        self.list.push(TimerOp::Set(timer));
-    }
-
-    fn cancel(&mut self, id: u64) -> bool {
-        let set = self
-            .list
+impl Held<'_> {
+    fn is_live(&self, id: u64) -> bool {
+        self.list
             .iter()
             .rev()
             .find_map(|op| match op {
@@ -1070,7 +1271,47 @@ impl TimerOps for Held<'_> {
                 TimerOp::Cancel(i) | TimerOp::Fired(i) if *i == id => Some(false),
                 _ => None,
             })
-            .unwrap_or_else(|| self.stamps.get(id).is_some());
+            .unwrap_or_else(|| self.stamps.get(id).is_some())
+    }
+}
+
+impl TimerOps for Held<'_> {
+    fn set(&mut self, timer: Timer) {
+        if self.breach.is_some() {
+            return;
+        }
+        if let Some(limits) = self.limits {
+            let bytes = timer_bytes(&timer);
+            if bytes > limits.max_bytes {
+                *self.breach = Some(TimerLimitError::Bytes {
+                    bytes,
+                    limit: limits.max_bytes,
+                });
+                return;
+            }
+            if !self.is_live(timer.id) {
+                let next = *self.count + 1;
+                if next > limits.max_timers {
+                    *self.breach = Some(TimerLimitError::Count {
+                        count: next,
+                        limit: limits.max_timers,
+                    });
+                    return;
+                }
+                *self.count = next;
+            }
+        }
+        self.list.push(TimerOp::Set(timer));
+    }
+
+    fn cancel(&mut self, id: u64) -> bool {
+        if self.breach.is_some() {
+            return false;
+        }
+        let set = self.is_live(id);
+        if set && self.limits.is_some() {
+            *self.count -= 1;
+        }
         self.list.push(TimerOp::Cancel(id));
         set
     }
@@ -1086,12 +1327,37 @@ pub(crate) struct Breach {
 }
 
 impl Breach {
+    /// Whether this breach is a partition timer count or timer byte limit.
+    pub(crate) fn is_timer(&self) -> bool {
+        self.limit == "timers" || self.limit == "timer bytes"
+    }
+
+    /// The refusal code matching this limit.
+    pub(crate) fn code(&self) -> RefusalCode {
+        if self.limit == "timers" {
+            RefusalCode::Overloaded
+        } else {
+            RefusalCode::TooLarge
+        }
+    }
+
     /// What the refusal says.
     pub(crate) fn detail(&self) -> String {
         format!(
             "the record breaks its limit of {}: {} where the most is {}",
             self.limit, self.count, self.most
         )
+    }
+
+    /// Builds the refusal returned to the caller.
+    pub(crate) fn refusal(&self, retry_after_ms: u32) -> Refusal {
+        match self.code() {
+            RefusalCode::Overloaded => Refusal {
+                detail: self.detail(),
+                ..Refusal::overloaded(retry_after_ms)
+            },
+            code => Refusal::new(code, self.detail()),
+        }
     }
 }
 

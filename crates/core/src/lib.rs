@@ -17,7 +17,7 @@ mod scrub;
 mod state;
 mod store;
 
-pub use app::{App, ApplyCtx, DecideCtx, Hooks, QueryCtx, Timer, TimerOps};
+pub use app::{App, ApplyCtx, DecideCtx, Hooks, QueryCtx, Timer, TimerChange, TimerOps, TimerPlan};
 pub use error::{CodecError, LogError, Refusal, RefusalCode, RefusalRow, SinkError, StoreError};
 pub use ids::{
     IdemDeriver, IdemDomain, IdemKey, Lsn, Nanos, PartitionId, Partitioner, Position, RoutingHash,
