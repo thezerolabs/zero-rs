@@ -487,3 +487,51 @@ fn a_short_doubt_mark_is_not_an_error_and_keeps_copy_a() {
     let (_, after_crash, _) = start(&disk).unwrap();
     assert_eq!(after_crash.batches, after_death.batches);
 }
+
+#[test]
+fn a_rotted_bit_in_copy_b_of_the_doubt_mark_does_not_hide_a_replaced_batch() {
+    let frames = frames(TOP, 100);
+    let mut forgotten = 0u64;
+    let mut wrong = Vec::new();
+    for seed in 0..seeds() {
+        let (guard_disk, old_bytes) = setup_replace(3500 + seed, &frames);
+        lose_crash(&guard_disk);
+        let reverted = guard_disk.read_file(LOG, &batch_file(BELOW)).as_deref() == Some(&old_bytes);
+        forgotten += u64::from(reverted);
+
+        let (disk, _) = setup_replace(3500 + seed, &frames);
+        disk.crash_process();
+        assert!(
+            disk.corrupt(LOG, MARK, 4096 + 20, 0x01),
+            "seed {seed}: corrupt copy B"
+        );
+        let after_death = match start(&disk) {
+            Ok((_, found, _)) => found,
+            Err(e) => {
+                wrong.push(format!("seed {seed}: cache start failed: {e}"));
+                continue;
+            }
+        };
+        lose_crash(&disk);
+        match start(&disk) {
+            Ok((_, after_crash, _)) if after_crash.batches == after_death.batches => {}
+            Ok((_, after_crash, _)) => wrong.push(format!(
+                "seed {seed} (reverted {reverted}): cache start {:?}, crash start {:?}",
+                firsts(&after_death),
+                firsts(&after_crash)
+            )),
+            Err(e) => wrong.push(format!("seed {seed}: crash start failed: {e}")),
+        }
+    }
+    let seeds = seeds();
+    assert!(
+        forgotten > 0,
+        "no seed of {seeds} reverted batch {BELOW} on replace"
+    );
+    assert!(
+        wrong.is_empty(),
+        "of {seeds} seeds, {forgotten} reverted batch {BELOW}, and {} disagreed after copy-B rot:\n  {}",
+        wrong.len(),
+        wrong.join("\n  ")
+    );
+}

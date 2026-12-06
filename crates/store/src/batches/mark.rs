@@ -19,6 +19,10 @@ pub(crate) const MARK_CAP: usize = 62;
 const MAGIC: [u8; 8] = *b"zr-doubt";
 const VERSION: u16 = 1;
 const HEADER_LEN: usize = 16;
+/// Byte offset of copy B of the doubt mark, in its own 4 KiB block.
+pub(crate) const MARK_COPY_B: u64 = 4096;
+/// Total length of a complete two-copy `doubt.mark` file.
+pub(crate) const MARK_LEN: usize = MARK_COPY_B as usize + SECTOR;
 
 /// Which single-batch renames a directory marks before renaming.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,40 +112,49 @@ pub(crate) fn decode_mark_sector(slice: &[u8]) -> Option<Vec<u64>> {
     Some(out)
 }
 
-/// Reads `doubt.mark` from `dir` without writing anything.
+/// Reads both copies of `doubt.mark` in one read through [`File::read_at`].
+///
+/// A missing file yields the empty set. Copies past the end of a short file
+/// are treated as not whole (not an error). Any I/O error fails the start.
 pub(crate) fn read_mark(dir: &dyn Dir) -> io::Result<MarkRead> {
     let file = match dir.open(MARK) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(MarkRead::default()),
-        Err(_) => {
-            return Ok(MarkRead {
-                set: BTreeSet::new(),
-                existed: true,
-                needs_rewrite: true,
-                unread: true,
-            });
-        }
+        Err(e) => return Err(e),
     };
-    let mut buf = [0u8; SECTOR];
-    let got = match file.read_at(0, &mut buf) {
-        Ok(n) => n,
-        Err(_) => {
-            return Ok(MarkRead {
-                set: BTreeSet::new(),
-                existed: true,
-                needs_rewrite: true,
-                unread: true,
-            });
-        }
+    let len = file.len()?;
+    let want = len.min(MARK_LEN as u64) as usize;
+    let mut buf = vec![0u8; want];
+    let got = if want == 0 {
+        0
+    } else {
+        file.read_at(0, &mut buf)?
     };
-    match decode_mark_sector(&buf[..got]) {
-        Some(entries) => Ok(MarkRead {
-            set: entries.into_iter().collect(),
+    buf.truncate(got);
+    let copy_a = buf.get(0..SECTOR).and_then(decode_mark_sector);
+    let copy_b = buf
+        .get(MARK_COPY_B as usize..MARK_LEN)
+        .and_then(decode_mark_sector);
+    let short = len < MARK_LEN as u64 || got < MARK_LEN;
+    match (copy_a, copy_b) {
+        (Some(a), Some(b)) => {
+            let differ = a != b;
+            let mut set: BTreeSet<u64> = a.into_iter().collect();
+            set.extend(b);
+            Ok(MarkRead {
+                set,
+                existed: true,
+                needs_rewrite: differ || short,
+                unread: false,
+            })
+        }
+        (Some(one), None) | (None, Some(one)) => Ok(MarkRead {
+            set: one.into_iter().collect(),
             existed: true,
-            needs_rewrite: false,
+            needs_rewrite: true,
             unread: false,
         }),
-        None => Ok(MarkRead {
+        (None, None) => Ok(MarkRead {
             set: BTreeSet::new(),
             existed: true,
             needs_rewrite: true,
@@ -150,7 +163,8 @@ pub(crate) fn read_mark(dir: &dyn Dir) -> io::Result<MarkRead> {
     }
 }
 
-/// Writes the whole set to `doubt.mark` with no sync.
+/// Writes the whole set to copy A (offset 0) then copy B (offset 4096) with no
+/// sync. Copy B is not written if copy A fails.
 fn write_mark(dir: &dyn Dir, set: &BTreeSet<u64>) -> io::Result<()> {
     let sector = encode_mark_sector(set);
     let mut file = if dir.exists(MARK)? {
@@ -158,16 +172,26 @@ fn write_mark(dir: &dyn Dir, set: &BTreeSet<u64>) -> io::Result<()> {
     } else {
         dir.create(MARK)?
     };
-    file.write_at(0, &sector)
+    file.write_at(0, &sector)?;
+    file.write_at(MARK_COPY_B, &sector)
 }
 
 impl DoubtMark {
     /// Finalises the doubt mark after a start's directory sync (W4).
+    ///
+    /// Fails with `StorageFull` (leaving `doubt.mark` untouched) if the union
+    /// of both copies left more than [`MARK_CAP`] uncopied entries.
     pub(crate) fn finish_boot(
         dir: &dyn Dir,
         read: MarkRead,
         remaining: BTreeSet<u64>,
     ) -> io::Result<DoubtMark> {
+        if remaining.len() > MARK_CAP {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "more than 62 entries remain in the doubt mark after start copies",
+            ));
+        }
         let changed = remaining != read.set;
         if read.existed && (changed || read.needs_rewrite) {
             let _ = write_mark(dir, &remaining);
@@ -227,7 +251,9 @@ impl DoubtMark {
         }
         let mut next = self.set.clone();
         next.remove(&first);
-        let _ = write_mark(dir, &next);
+        if next.len() <= MARK_CAP {
+            let _ = write_mark(dir, &next);
+        }
         self.set = next;
     }
 }
