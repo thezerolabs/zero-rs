@@ -20,8 +20,9 @@ use zr_io::{Dir, File, MIN_WRITE_UNIT, check_write_unit};
 
 use super::block::{
     BLOCK_HEADER_BYTES, BlockError, DataBlock, DataBlockBuilder, FilterBlock, IndexBlock,
-    IndexBlockBuilder, MAX_BLOCK_BYTES, PendingIndexBlock, TOP_ENTRY_HEADER_BYTES, TopEntry,
-    TopIndexBlock, is_valid_unit, le_u16, shortest_separator, units_for_bytes,
+    IndexBlockBuilder, MAX_BLOCK_BYTES, MAX_SINGLE_BLOCK_UNITS, PendingIndexBlock,
+    TOP_ENTRY_HEADER_BYTES, TopEntry, TopIndexBlock, is_valid_unit, le_u16, shortest_separator,
+    units_for_bytes,
 };
 use super::filter::{
     BloomFilter, DEFAULT_FILTER_BITS, MAX_FILTER_BITS, encoded_payload_len, key_hash,
@@ -464,6 +465,8 @@ pub struct RunWriter {
     sealed_index_units: usize,
     /// Exact sum of `TOP_ENTRY_HEADER_BYTES + first_key.len()` across `sealed_indices`.
     sealed_top_payload_bytes: usize,
+    /// Poisoned after a failed write or seal so no write is retried and no partial run is finished.
+    failed: bool,
 }
 
 impl RunWriter {
@@ -522,6 +525,7 @@ impl RunWriter {
             sealed_indices: Vec::new(),
             sealed_index_units: 0,
             sealed_top_payload_bytes: 0,
+            failed: false,
         })
     }
 
@@ -581,7 +585,19 @@ impl RunWriter {
     ///
     /// Keys must be strictly ascending across the entire run.
     pub fn push(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), StoreError> {
+        if self.failed {
+            return Err(StoreError::Invalid(
+                "run writer failed on an earlier write and cannot continue".into(),
+            ));
+        }
         let value_len = value.map(<[u8]>::len);
+        if DataBlockBuilder::single_entry_units(key.len(), value_len, self.config.unit_bytes)
+            .is_none()
+        {
+            return Err(StoreError::Invalid(
+                "run entry exceeds maximum data block size".into(),
+            ));
+        }
         if self.entries > 0 && key <= self.last_key.as_slice() {
             return Err(StoreError::Invalid(
                 "run keys must be in strictly ascending order".into(),
@@ -626,6 +642,12 @@ impl RunWriter {
     /// If writing or syncing the temporary file fails before rename, removes
     /// the temporary file on a best-effort basis before returning the error.
     pub fn finish(mut self) -> Result<RunMeta, StoreError> {
+        if self.failed {
+            let _ = self.abort();
+            return Err(StoreError::Invalid(
+                "cannot finish a run writer that failed on an earlier write".into(),
+            ));
+        }
         if self.entries == 0 {
             let _ = self.abort();
             return Err(StoreError::Invalid("cannot finish an empty run".into()));
@@ -748,6 +770,14 @@ impl RunWriter {
     }
 
     fn seal_data_block(&mut self) -> Result<(), StoreError> {
+        let res = self.seal_data_block_inner();
+        if res.is_err() {
+            self.failed = true;
+        }
+        res
+    }
+
+    fn seal_data_block_inner(&mut self) -> Result<(), StoreError> {
         let data_entries = usize::from(self.data_builder.entries());
         let data_first = self
             .data_builder
@@ -764,7 +794,6 @@ impl RunWriter {
             .data_builder
             .finish(self.run, data_unit, &mut self.write_buf)?;
         self.advance_unit(data_units)?;
-        self.maybe_flush_write_buf()?;
 
         let separator: &[u8] = if self.index_builder.is_empty() {
             &data_first
@@ -788,6 +817,7 @@ impl RunWriter {
             self.index_builder.push(separator, data_unit, data_units)?;
         }
         self.prev_block_last_key = data_last;
+        self.maybe_flush_write_buf()?;
         Ok(())
     }
 
@@ -829,7 +859,10 @@ impl RunWriter {
             return Ok(());
         }
         let offset = u64::from(self.write_buf_unit) * self.config.unit_bytes as u64;
-        self.file.write_at(offset, &self.write_buf)?;
+        if let Err(err) = self.file.write_at(offset, &self.write_buf) {
+            self.failed = true;
+            return Err(err.into());
+        }
         self.bytes_written += self.write_buf.len() as u64;
         let units_flushed = (self.write_buf.len() / self.config.unit_bytes) as u32;
         self.write_buf_unit += units_flushed;
@@ -848,7 +881,9 @@ impl RunWriter {
         }
         let payload = encoded_payload_len(key_count, self.config.filter_bits)?;
         let used = BLOCK_HEADER_BYTES.checked_add(payload)?;
-        units_for_bytes(used, self.config.unit_bytes)
+        let _ = u32::try_from(used).ok()?;
+        let units = units_for_bytes(used, self.config.unit_bytes)?;
+        (units <= MAX_SINGLE_BLOCK_UNITS).then_some(units)
     }
 
     fn estimated_total_units(&self) -> Option<usize> {
@@ -1777,7 +1812,7 @@ impl RunIter<'_> {
             None => 0,
         };
         let ie = index.entry(entry_idx).expect("valid index entry");
-        if top_idx == 0 && entry_idx == 0 && ie.unit != 1 {
+        if top_idx == 0 && first_ie.unit != 1 {
             return Err(RunError::corrupt_reason(
                 self.reader.run,
                 te.index_unit,
@@ -1787,7 +1822,7 @@ impl RunIter<'_> {
             ));
         }
         let data = self.reader.read_data_block(ie.unit, ie.units)?;
-        self.check_data_against_index(&data, entry_idx, ie.key, ie.unit)?;
+        self.check_data_against_index(&index, &data, entry_idx, ie.key, ie.unit)?;
         let mut data_pos = match &self.start {
             StartBound::None => 0,
             StartBound::Included(k) => data.lower_bound(k),
@@ -1819,6 +1854,28 @@ impl RunIter<'_> {
         if need_next_index {
             self.top_idx += 1;
             if self.top_idx >= self.reader.top.len() {
+                if let Some(expected_unit) = self.expected_next_data_unit
+                    && expected_unit != self.reader.data_end_unit
+                {
+                    return Err(RunError::corrupt_reason(
+                        self.reader.run,
+                        self.reader.header.top_unit,
+                        self.reader.header.first_lsn,
+                        self.reader.header.last_lsn,
+                        "data blocks do not cover the run data region",
+                    ));
+                }
+                if let Some(prev) = &self.prev_block_last_key
+                    && prev.as_slice() != self.reader.top.last_key()
+                {
+                    return Err(RunError::corrupt_reason(
+                        self.reader.run,
+                        self.reader.header.top_unit,
+                        self.reader.header.first_lsn,
+                        self.reader.header.last_lsn,
+                        "last data block key does not match run last key",
+                    ));
+                }
                 return Ok(false);
             }
             let te = self
@@ -1862,7 +1919,7 @@ impl RunIter<'_> {
             ));
         }
         let data = self.reader.read_data_block(ie.unit, ie.units)?;
-        self.check_data_against_index(&data, entry_idx, ie.key, ie.unit)?;
+        self.check_data_against_index(index, &data, entry_idx, ie.key, ie.unit)?;
         if let Some(prev) = &self.prev_block_last_key
             && prev.as_slice() >= data.first_key()
         {
@@ -1895,6 +1952,7 @@ impl RunIter<'_> {
 
     fn check_data_against_index(
         &self,
+        index: &IndexBlock,
         data: &DataBlock,
         entry_idx: usize,
         sep: &[u8],
@@ -1917,6 +1975,35 @@ impl RunIter<'_> {
                 self.reader.header.first_lsn,
                 self.reader.header.last_lsn,
                 "data block first key precedes index separator",
+            ));
+        }
+        if let Some(next_ie) = index.entry(entry_idx + 1) {
+            if data.last_key() >= next_ie.key {
+                return Err(RunError::corrupt_reason(
+                    self.reader.run,
+                    data_unit,
+                    self.reader.header.first_lsn,
+                    self.reader.header.last_lsn,
+                    "data block last key reaches next index separator",
+                ));
+            }
+        } else if let Some(next_top) = self.reader.top.entry(self.top_idx + 1) {
+            if data.last_key() >= next_top.first_key {
+                return Err(RunError::corrupt_reason(
+                    self.reader.run,
+                    data_unit,
+                    self.reader.header.first_lsn,
+                    self.reader.header.last_lsn,
+                    "data block last key reaches next index block",
+                ));
+            }
+        } else if data.last_key() != self.reader.top.last_key() {
+            return Err(RunError::corrupt_reason(
+                self.reader.run,
+                data_unit,
+                self.reader.header.first_lsn,
+                self.reader.header.last_lsn,
+                "last data block key does not match run last key",
             ));
         }
         Ok(())

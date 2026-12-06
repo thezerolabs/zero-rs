@@ -1395,7 +1395,7 @@ impl<A: App> Edge<A> {
                     conn.label = Some(label);
                     self.counts.opened(label);
                     conn.hard_deadline = None;
-                } else if was_empty_sniff && !sniffed.is_empty() {
+                } else if !conn.link.wants_shutdown() && was_empty_sniff && !sniffed.is_empty() {
                     self.sniff_started.push((id, now));
                 }
             }
@@ -1593,19 +1593,15 @@ impl<A: App> Edge<A> {
         // What the link holds now, and what waits for the socket, is
         // charged until the edge next works on the connection.
         conn.charge_buffers();
+        let mut push_write = false;
+        let mut push_read = false;
         if self.pool.is_enabled() {
             let need_write = (conn.link.pool_write_blocked()
                 && (conn.writable || !conn.link.has_output()))
                 || flush_pool_blocked;
             if need_write && !conn.write_waiting() {
                 conn.set_write_waiting(true);
-                let cap = self.conns.len().saturating_mul(2).max(64);
-                if self.pool_write_waiters.len() > cap {
-                    let conns = &self.conns;
-                    self.pool_write_waiters
-                        .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
-                }
-                self.pool_write_waiters.push_back(id);
+                push_write = true;
             }
             let need_read = conn.readable
                 && !conn.read_eof()
@@ -1615,13 +1611,7 @@ impl<A: App> Edge<A> {
                 && conn.link.recv_tail_room(&self.pool) == 0;
             if need_read && !conn.read_waiting() {
                 conn.set_read_waiting(true);
-                let cap = self.conns.len().saturating_mul(2).max(64);
-                if self.pool_read_waiters.len() > cap {
-                    let conns = &self.conns;
-                    self.pool_read_waiters
-                        .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
-                }
-                self.pool_read_waiters.push_back(id);
+                push_read = true;
                 self.counts.pool_read_pauses += 1;
             }
         }
@@ -1636,6 +1626,28 @@ impl<A: App> Edge<A> {
                 conn.filed = Some(at);
             }
         }
+        if !yield_pool && should_queue && !conn.queued {
+            conn.queued = true;
+            self.ready.push(id);
+        }
+        if push_write {
+            let cap = self.conns.len().saturating_mul(2).max(64);
+            if self.pool_write_waiters.len() > cap {
+                let conns = &self.conns;
+                self.pool_write_waiters
+                    .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
+            }
+            self.pool_write_waiters.push_back(id);
+        }
+        if push_read {
+            let cap = self.conns.len().saturating_mul(2).max(64);
+            if self.pool_read_waiters.len() > cap {
+                let conns = &self.conns;
+                self.pool_read_waiters
+                    .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
+            }
+            self.pool_read_waiters.push_back(id);
+        }
         if yield_pool {
             self.wake_pool_waiters();
             if should_queue
@@ -1645,9 +1657,6 @@ impl<A: App> Edge<A> {
                 conn.queued = true;
                 self.ready.push(id);
             }
-        } else if should_queue && !conn.queued {
-            conn.queued = true;
-            self.ready.push(id);
         }
     }
 

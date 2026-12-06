@@ -556,7 +556,7 @@ impl DataBlockBuilder {
 
         // Release oversized capacity after a large single-entry block so memory stays bounded.
         let keep_cap = self.block_bytes.max(self.unit_bytes);
-        if self.buf.capacity() > keep_cap * 2 {
+        if self.buf.capacity() > keep_cap.saturating_mul(2) {
             self.buf = Vec::with_capacity(keep_cap);
         } else {
             self.buf.clear();
