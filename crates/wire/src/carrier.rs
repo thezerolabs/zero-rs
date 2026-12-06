@@ -195,6 +195,10 @@ pub struct WireCarrier {
     version: u8,
     /// The client sent a hello.
     hello: bool,
+    /// What the hello tells of how keys are placed: the number of
+    /// partitions, and the placement where the listener tells it.
+    partitions: Option<u32>,
+    routing_hash: Option<RoutingHash>,
     /// No frame has arrived since the preface: the next may be a hello.
     first_frame: bool,
     /// The frame that what is queued next may be gathered into.
@@ -262,6 +266,8 @@ impl WireCarrier {
             withheld: 0,
             version: 1,
             hello: false,
+            partitions: None,
+            routing_hash: None,
             first_frame: true,
             joinable: None,
             config,
@@ -291,8 +297,8 @@ impl WireCarrier {
 
     /// Tells the client, in the hello, the number of partitions keys are
     /// placed on. A server tells it on every native connection.
-    pub fn with_partitions(self, partitions: u32) -> WireCarrier {
-        let _ = partitions;
+    pub fn with_partitions(mut self, partitions: u32) -> WireCarrier {
+        self.partitions = Some(partitions);
         self
     }
 
@@ -300,8 +306,8 @@ impl WireCarrier {
     /// partitions, so that it can tell which partition a key is in. Only a
     /// listener the operator allows tells it: whoever has it can choose keys
     /// that land on one partition.
-    pub fn with_routing_hash(self, placement: RoutingHash) -> WireCarrier {
-        let _ = placement;
+    pub fn with_routing_hash(mut self, hash: RoutingHash) -> WireCarrier {
+        self.routing_hash = Some(hash);
         self
     }
 
@@ -824,10 +830,14 @@ impl WireCarrier {
             max_batch: limit(self.limits.max_batch),
             max_in_flight: limit(self.max_in_flight),
             max_subscriptions: limit(self.config.max_subscriptions),
+            partitions: self.partitions.map(u64::from),
+            routing: self.routing_hash,
+            idle_timeout_ms: Some(self.config.idle_timeout / MILLISECOND),
             capabilities: named,
             ..ServerHello::new()
         };
-        // Six fields of at most 12 bytes each fit the largest hello.
+        // Eight fields of at most 12 bytes each and a placement of at most
+        // 19 fit the largest hello.
         let _ = frame::put_server_hello(&mut self.out, &ours);
     }
 

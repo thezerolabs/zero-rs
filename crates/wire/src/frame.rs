@@ -406,6 +406,9 @@ const FIELD_MAX_BATCH_FRAME: u64 = 3;
 const FIELD_MAX_BATCH: u64 = 4;
 const FIELD_MAX_IN_FLIGHT: u64 = 5;
 const FIELD_MAX_SUBSCRIPTIONS: u64 = 6;
+const FIELD_PARTITIONS: u64 = 9;
+const FIELD_ROUTING: u64 = 10;
+const FIELD_IDLE_TIMEOUT: u64 = 11;
 
 /// A server's hello: the body of a [`HELLO`] frame.
 ///
@@ -468,7 +471,9 @@ impl ServerHello {
         }
     }
 
-    fn fields(&self) -> [(u64, Option<u64>); 6] {
+    /// The fields that are one integer each, but the idle timeout: those
+    /// before the placement.
+    fn fields(&self) -> [(u64, Option<u64>); 7] {
         [
             (FIELD_MAX_FRAME, self.max_frame),
             (FIELD_MAX_BLOB_FRAME, self.max_blob_frame),
@@ -476,13 +481,16 @@ impl ServerHello {
             (FIELD_MAX_BATCH, self.max_batch),
             (FIELD_MAX_IN_FLIGHT, self.max_in_flight),
             (FIELD_MAX_SUBSCRIPTIONS, self.max_subscriptions),
+            (FIELD_PARTITIONS, self.partitions),
         ]
     }
 
     /// Reads a server's hello from the body of a [`HELLO`] frame. A field
     /// whose id this version does not know is skipped; one that is cut
-    /// short, or a known field whose bytes are not one integer, is an
-    /// error.
+    /// short, or a known field other than the placement whose bytes are
+    /// not one integer, is an error. A placement of a scheme this version
+    /// does not know, or whose key is not as long as its scheme's, is taken
+    /// as not told.
     pub fn parse(body: &[u8]) -> Result<ServerHello, FrameError> {
         const NAME: &str = "HELLO";
         if body.len() < 5 {
@@ -521,6 +529,16 @@ impl ServerHello {
                 FIELD_MAX_BATCH => &mut hello.max_batch,
                 FIELD_MAX_IN_FLIGHT => &mut hello.max_in_flight,
                 FIELD_MAX_SUBSCRIPTIONS => &mut hello.max_subscriptions,
+                FIELD_PARTITIONS => &mut hello.partitions,
+                FIELD_IDLE_TIMEOUT => &mut hello.idle_timeout_ms,
+                FIELD_ROUTING => {
+                    // The one field that is not one integer: the scheme's
+                    // byte, then its key.
+                    hello.routing = value
+                        .split_first()
+                        .and_then(|(&scheme, key)| RoutingHash::from_parts(scheme, key));
+                    continue;
+                }
                 // A field of a later version.
                 _ => continue,
             };
@@ -550,16 +568,32 @@ pub fn put_server_hello(out: &mut Vec<u8>, hello: &ServerHello) -> Result<(), Fr
     out.push(hello.version);
     out.extend_from_slice(&hello.capabilities.to_le_bytes());
     for (id, value) in hello.fields() {
-        if let Some(value) = value {
-            // Every id is below 128 and every value takes at most 10 bytes,
-            // so each fits in one byte.
-            let len = (u64::BITS - value.leading_zeros()).div_ceil(7).max(1);
-            out.push(id as u8);
-            out.push(len as u8);
-            put_var(out, value);
-        }
+        put_field(out, id, value);
     }
+    if let Some(placement) = &hello.routing {
+        // A key of at most 16 bytes after the scheme's byte: its length
+        // fits in one byte.
+        let key = placement.key();
+        out.push(FIELD_ROUTING as u8);
+        out.push(1 + key.len() as u8);
+        out.push(placement.scheme());
+        out.extend_from_slice(key);
+    }
+    put_field(out, FIELD_IDLE_TIMEOUT, hello.idle_timeout_ms);
     end(out, start, 1 + MAX_HELLO)
+}
+
+/// Appends a field of a server's hello that is one integer, if it has a
+/// value.
+fn put_field(out: &mut Vec<u8>, id: u64, value: Option<u64>) {
+    if let Some(value) = value {
+        // Every id is below 128 and every value takes at most 10 bytes, so
+        // each fits in one byte.
+        let len = (u64::BITS - value.leading_zeros()).div_ceil(7).max(1);
+        out.push(id as u8);
+        out.push(len as u8);
+        put_var(out, value);
+    }
 }
 
 /// What a decoder that takes frames that are too large returns: see

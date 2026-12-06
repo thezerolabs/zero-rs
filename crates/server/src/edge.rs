@@ -1910,10 +1910,14 @@ fn make_carrier(
             Box::new(H2Carrier::new(handler(), shared.h2.clone())),
             Label::H2,
         ),
-        Choice::Native => (
-            Box::new(WireCarrier::new(shared.config.wire.clone())),
-            Label::Zr1,
-        ),
+        Choice::Native => {
+            let mut carrier =
+                WireCarrier::new(shared.config.wire.clone()).with_partitions(shared.partitions);
+            if shared.config.tell_routing.contains(&listener) {
+                carrier = carrier.with_routing_hash(shared.routing_hash);
+            }
+            (Box::new(carrier), Label::Zr1)
+        }
         Choice::Mqtt => (
             Box::new(MqttCarrier::new(shared.config.mqtt.clone())),
             Label::Mqtt,

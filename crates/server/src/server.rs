@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_base::CachePadded;
-use zr_core::{App, Timestamp};
+use zr_core::{App, RoutingHash, Timestamp};
 use zr_gateway::{Budget, ChangeRefusal, Checks, Refused, Revoke, Taken, Unrevoke};
 use zr_h1::H1Config;
 use zr_h2::H2Config;
@@ -80,6 +80,11 @@ pub(crate) struct Shared {
     pub(crate) recheck: Box<[Option<Arc<ClientCerts>>]>,
     /// The changes sent to each edge's checks, by edge.
     pub(crate) inboxes: Box<[CachePadded<Inbox>]>,
+    /// The number of partitions, which every native client is told.
+    pub(crate) partitions: u32,
+    /// How the runtime places keys, which the native clients of the
+    /// listeners in [`ServerConfig::tell_routing`] are told.
+    pub(crate) routing_hash: RoutingHash,
     /// The number of the last change sent to the checks. Held while a
     /// change is put into every edge's inbox, so that changes reach the
     /// edges in one order, the order of their numbers.
@@ -474,6 +479,26 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 &config.admin_listeners,
             ),
         ];
+        for &at in &config.tell_routing {
+            match config.listeners.get(at) {
+                None => {
+                    return Err(ServerError::Config(format!(
+                        "tell_routing names listener {at}, but there are only {}",
+                        config.listeners.len()
+                    )));
+                }
+                Some(listener)
+                    if !matches!(listener.protocol, Protocol::Native | Protocol::Https) =>
+                {
+                    return Err(ServerError::Config(format!(
+                        "tell_routing names listener {at}, which speaks {:?}: only native and \
+                         HTTPS listeners speak the native protocol",
+                        listener.protocol
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
         for (setting, path, listeners) in named {
             for &at in listeners {
                 match config.listeners.get(at) {
@@ -771,6 +796,8 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 .map(|_| CachePadded::new(Inbox::default()))
                 .collect(),
             changes: Mutex::new(0),
+            partitions: self.runtime.handle().partitions(),
+            routing_hash: self.runtime.handle().routing_hash(),
             #[cfg(test)]
             faults: Faults::default(),
             config,

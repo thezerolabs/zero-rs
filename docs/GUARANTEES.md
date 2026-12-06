@@ -99,6 +99,15 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   keys that all go to one partition. The seed is never in a message or a
   log line; a message names it by a fingerprint, a hash of it under a
   label of its own.
+- **The key that places keys is told only where the operator says:** a
+  native listener named in `ServerConfig::tell_routing` (none by default)
+  tells its clients, in the hello, the routing key the seed's subkey places
+  keys with, so that a client can send each key to its partition. Whoever
+  is told can choose keys that all go to one partition, for as long as the
+  data is kept, so name only listeners whose clients you trust. The seed,
+  and the key idempotency keys are derived with, are not told and cannot be
+  worked out from it. Every native client is told the number of
+  partitions.
 - **Every replica of a group places keys alike:** the group's seed is
   given to each node in its configuration (`GroupConfig::new`), and a node
   never makes one. A node whose disk was lost takes the seed it is given.

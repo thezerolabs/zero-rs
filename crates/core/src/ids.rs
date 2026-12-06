@@ -189,18 +189,21 @@ impl Partitioner {
     /// that server does. `partitions` is not 0.
     pub fn with_routing_hash(partitions: u32, placement: RoutingHash) -> Partitioner {
         debug_assert!(partitions > 0);
-        let _ = placement;
-        Partitioner {
-            partitions,
-            key: None,
-        }
+        let key = match placement {
+            RoutingHash::Hash64 => None,
+            RoutingHash::SipHash13(key) => Some(key),
+        };
+        Partitioner { partitions, key }
     }
 
     /// How keys are placed, as a native listener that tells routing tells
     /// it: [`RoutingHash::SipHash13`] under the seed's routing key, or
     /// [`RoutingHash::Hash64`] for a directory made before seeds.
     pub fn routing_hash(&self) -> RoutingHash {
-        RoutingHash::Hash64
+        match self.key {
+            Some(key) => RoutingHash::SipHash13(key),
+            None => RoutingHash::Hash64,
+        }
     }
 
     /// The number of partitions.

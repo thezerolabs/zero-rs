@@ -96,8 +96,10 @@
 //! A client of version 2 sends its hello as its first frame: a `PING` whose
 //! body is `ZRHI`, its version, its capabilities and the largest frame it
 //! takes ([`frame::ClientHello`]). A server of version 2 answers with a
-//! `HELLO` ([`frame::ServerHello`]): its version, its capabilities and its
-//! limits. Each side then speaks the lower of the two versions, and a
+//! `HELLO` ([`frame::ServerHello`]): its version, its capabilities, its
+//! limits, the number of partitions and its idle timeout, and, on a
+//! listener its operator lets tell it, how keys are placed on the
+//! partitions ([`zr_core::RoutingHash`]). Each side then speaks the lower of the two versions, and a
 //! capability is in use when both named it: [`frame::CAP_BATCHES`] and
 //! [`frame::CAP_NOT_LEADER`]. A server of version 1 answers the hello with a
 //! `PONG`, as it answers any ping; the connection then speaks version 1. A
@@ -232,7 +234,8 @@
 //!   than that waiting, the client is too slow for its subscriptions and
 //!   the server closes the connection without sending anything more.
 //! * If no complete frame arrives from the client for the idle timeout (60
-//!   seconds unless set otherwise), the server closes the connection
+//!   seconds unless set otherwise, and given in the server's hello), the
+//!   server closes the connection
 //!   without sending anything more. Time during which the client is waiting
 //!   for the server, with a request unanswered or output still on its way,
 //!   does not count. A client with nothing to say sends a `PING`; the

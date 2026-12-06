@@ -94,7 +94,8 @@
 //! A server closes a connection it has heard nothing from for some time. While
 //! a call is waiting for the server, the client sends a ping on its own
 //! whenever it has sent nothing else for a while: see
-//! [`Client::set_keepalive`]. A client that is not
+//! [`Client::set_keepalive`], within a third of the idle timeout the
+//! server's hello gives. A client that is not
 //! being called sends nothing, so a program that leaves a client unused for
 //! long should call [`Client::keep_alive`] now and then.
 //!
@@ -245,8 +246,8 @@ const SERVER_IDLE: Duration = Duration::from_secs(60);
 /// even when it is sent at twice the interval. Never less than
 /// [`MIN_KEEPALIVE`]. With none set, none.
 fn keepalive_within(set: Option<Duration>, idle_ms: Option<u64>) -> Option<Duration> {
-    let _ = (idle_ms, SERVER_IDLE);
-    set
+    let idle = idle_ms.map_or(SERVER_IDLE, Duration::from_millis);
+    set.map(|every| every.min(idle / 3).max(MIN_KEEPALIVE))
 }
 
 /// How long a new client waits for the server to answer its hello, when
@@ -874,9 +875,14 @@ impl Client {
     /// [`keep_alive`](Client::keep_alive). When the interval is longer than
     /// the wait set by [`set_pong_wait`](Client::set_pong_wait), a call
     /// that starts on a connection that has been quiet both ways for the
-    /// interval also sends one behind its request. The interval should be
-    /// well under half of the server's idle timeout. Without pings there is
+    /// interval also sends one behind its request. Without pings there is
     /// no telling that the server has gone.
+    ///
+    /// The interval in use is held to a third of the idle timeout the
+    /// server's hello gives, or of 60 seconds, a server's default, where it
+    /// gives none, so that a ping sent as late as twice the interval still
+    /// comes before the server closes the connection: 20 seconds at most
+    /// for a server that does not say. It is never less than a millisecond.
     pub fn set_keepalive(&mut self, interval: Option<Duration>) -> io::Result<()> {
         self.keepalive = nonzero(interval)?.map(|interval| interval.max(MIN_KEEPALIVE));
         Ok(())

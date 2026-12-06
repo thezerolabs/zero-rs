@@ -169,12 +169,16 @@ The body of a `HELLO`, at most 1024 bytes:
     ...     the value
 ```
 
-The fields are the server's limits, each a `var` that fills its value
-exactly. A field the server does not send has no announced value. A client
-skips a field whose id it does not know; a field cut short, or a known
-field whose value is not one `var`, is a protocol error.
+The fields are the server's limits and what a client needs to know of
+how the server places keys and how long it waits. Each is a `var` that
+fills its value exactly, but field 10. A field the server does not send has
+no announced value. A client skips a field whose id it does not know; a
+field cut short, or a known field other than 10 whose value is not one
+`var`, is a protocol error. A field 10 that is empty, names a scheme the
+client does not know, or has a key of another length than its scheme's is
+taken as not sent.
 
-| Id | Name | What it limits |
+| Id | Name | What it says |
 |---|---|---|
 | 1 | `max_frame` | the longest `MESSAGE` the server takes |
 | 2 | `max_blob_frame` | the longest `STORE_BLOB` the server takes |
@@ -184,8 +188,16 @@ field whose value is not one `var`, is a protocol error.
 | 6 | `max_subscriptions` | the most subscriptions the connection may have |
 | 7 | | kept for the largest payload of a message; not sent yet |
 | 8 | | reserved for the partition-affine connections; not sent |
+| 9 | `partitions` | the number of partitions keys are placed on |
+| 10 | `routing` | how keys are placed on the partitions, the one field that is not one `var`: a `u8` scheme, then its key. Scheme 0 has no key: a routing key's partition is its 64-bit FNV-1a hash, followed by MurmurHash3's 64-bit finalizer (`hash64` of `zero-rs-core`), modulo the number of partitions, as in a directory made before routing seeds. Scheme 1 has a 16-byte key: SipHash-1-3 of the routing key under it, with 64 bits of output, modulo the number of partitions |
+| 11 | `idle_timeout` | the server's idle timeout, in milliseconds (section 8.3); a client that is not sent it takes it to be 60 seconds, and sends a `PING` within a third of it |
 
-A server of this version sends fields 1 to 6.
+A server of this version sends fields 1 to 6, 9 and 11 on every
+connection, in the order of their ids, and field 10, between 9 and 11, only
+on the listeners its operator names in `tell_routing`, which are none by
+default. Whoever knows the scheme-1 key can choose routing keys that all go
+to one partition, which the routing seed is there to stop; the seed and the
+key that idempotency keys are derived with cannot be worked out from it.
 
 ### 4.3 Version and capabilities
 
@@ -625,8 +637,8 @@ A short list for a client written from this document:
 5. Take a refusal code you do not know as one that may pass later, and skip
    what follows its detail.
 6. Send a `PING` when you have sent nothing for a while, well within the
-   server's idle timeout; a missing `PONG` says the server or the path to
-   it has gone. Keep to the server's `max_in_flight` and the server answers
+   server's idle timeout (field 11 of its hello, 60 seconds if it sends
+   none); a missing `PONG` says the server or the path to it has gone. Keep to the server's `max_in_flight` and the server answers
    it however long its requests take (section 7.2).
 7. Send nothing under the id of a subscription but its unsubscribe:
    anything else is refused, and the refusal ends the subscription (section
