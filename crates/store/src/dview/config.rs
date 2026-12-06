@@ -17,7 +17,8 @@ use crate::view::MAX_BATCH_BYTES;
 /// and the refusal does not stop the store.
 #[derive(Clone, Debug)]
 pub struct DiskViewConfig {
-    /// The longest key a batch may put or delete, in bytes. Default 4096.
+    /// The longest key a batch may put or delete, in bytes. Default 4096; at
+    /// most 65535 (`u16::MAX`).
     pub max_key_bytes: usize,
     /// The longest value a batch may put, in bytes. Default 16 MiB.
     pub max_value_bytes: usize,
@@ -116,6 +117,13 @@ impl Default for DiskViewConfig {
 impl DiskViewConfig {
     /// Refuses settings no store can be opened with, whatever the device.
     pub(crate) fn check(&self) -> Result<(), StoreError> {
+        if self.max_key_bytes > usize::from(u16::MAX) {
+            return Err(StoreError::Invalid(format!(
+                "max_key_bytes of {} is over the limit of {}",
+                self.max_key_bytes,
+                u16::MAX
+            )));
+        }
         if self.max_batch_bytes > MAX_BATCH_BYTES {
             return Err(StoreError::Invalid(format!(
                 "max_batch_bytes of {} is over the limit of {MAX_BATCH_BYTES}",

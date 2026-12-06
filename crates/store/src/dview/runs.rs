@@ -42,8 +42,8 @@ use super::manifest::{
     journal_secret_bytes, manifest_file_name, parse_manifest_name, read_manifest,
 };
 use super::run::{
-    RunConfig, RunMeta, RunWriter, next_run_number, parse_run_name, parse_run_tmp_name,
-    run_file_name, run_tmp_name, unit_for_dir,
+    RunConfig, RunMeta, RunWriter, parse_run_name, parse_run_tmp_name, run_file_name, run_tmp_name,
+    unit_for_dir,
 };
 use super::table::{Change, Table, entry_size};
 use super::under_test::BackUnderTest;
@@ -63,6 +63,7 @@ const BACKUP_COPY_BYTES: usize = 1 << 20;
 /// Settings needed to open [`RunBack`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RunBackSettings {
+    pub max_key_bytes: usize,
     pub block_bytes: usize,
     pub run_bytes: u64,
     pub filter_bits: u32,
@@ -75,6 +76,7 @@ pub(crate) struct RunBackSettings {
 impl RunBackSettings {
     pub(crate) fn from_config(config: &DiskViewConfig) -> Self {
         Self {
+            max_key_bytes: config.max_key_bytes,
             block_bytes: config.block_bytes,
             run_bytes: config.run_bytes,
             filter_bits: config.filter_bits,
@@ -86,6 +88,13 @@ impl RunBackSettings {
     }
 
     pub(crate) fn validate_for_dir(&self, dir: &dyn Dir) -> Result<usize, StoreError> {
+        if self.max_key_bytes > usize::from(u16::MAX) {
+            return Err(StoreError::Invalid(format!(
+                "max_key_bytes of {} exceeds maximum of {}",
+                self.max_key_bytes,
+                u16::MAX
+            )));
+        }
         if self.l0_stop == 0 {
             return Err(StoreError::Invalid(
                 "l0_stop of 0 leaves no room for a level-0 run".into(),
@@ -206,12 +215,6 @@ impl PendingFlush {
     }
 }
 
-/// Obsolete runs kept on disk until the superseded [`RunVersion`] is dropped.
-struct Retired {
-    version: Weak<RunVersion>,
-    runs: Vec<u64>,
-}
-
 /// Disk-backed sorted-run implementation of [`Back`].
 pub(crate) struct RunBack {
     dir: Arc<dyn Dir>,
@@ -221,7 +224,10 @@ pub(crate) struct RunBack {
     version: Arc<RunVersion>,
     next_run: u64,
     flush: Option<PendingFlush>,
-    retired: Vec<Retired>,
+    /// Superseded non-empty versions that may still be held by active readers.
+    old_versions: Vec<Weak<RunVersion>>,
+    /// Run numbers dropped by newer manifests and awaiting unlink once unpinned.
+    pending_unlinks: BTreeSet<u64>,
     stopped: bool,
     created_fresh: bool,
     installs: u64,
@@ -344,21 +350,17 @@ impl RunBack {
             .iter()
             .map(|r| r.meta.header.run)
             .collect();
-        let obsolete: Vec<u64> = self
-            .manifest
-            .runs
-            .iter()
-            .map(|r| r.meta.header.run)
-            .filter(|id| !new_run_set.contains(id))
-            .collect();
+        for run in &self.manifest.runs {
+            let id = run.meta.header.run;
+            if !new_run_set.contains(&id) {
+                self.pending_unlinks.insert(id);
+            }
+        }
 
         let new_version = RunVersion::from_manifest(&self.dir, &new_manifest, Some(&self.version));
         let old_version = mem::replace(&mut self.version, new_version);
-        if !obsolete.is_empty() {
-            self.retired.push(Retired {
-                version: Arc::downgrade(&old_version),
-                runs: obsolete,
-            });
+        if !old_version.is_empty() {
+            self.old_versions.push(Arc::downgrade(&old_version));
         }
         drop(old_version);
         self.manifest = new_manifest;
@@ -366,9 +368,10 @@ impl RunBack {
         self.sweep_after_manifest()
     }
 
-    /// Sweeps `MANIFEST.tmp`, older manifests, orphan `.run.tmp` files, and any
-    /// `.run` file neither named by the current manifest nor pinned by a live
-    /// retired [`RunVersion`]. Called only when no `RunWriter` is open.
+    /// Sweeps `MANIFEST.tmp`, older manifests, orphan `.run.tmp` files, any
+    /// zero-numbered manifest/run files, and any `.run` file neither named by
+    /// the current manifest nor pinned by a live superseded [`RunVersion`].
+    /// Called only when no `RunWriter` is open.
     fn sweep_after_manifest(&mut self) -> Result<(), BackError> {
         let names = match self.dir.list() {
             Ok(n) => n,
@@ -382,10 +385,13 @@ impl RunBack {
         let mut old_manifests = Vec::new();
         let mut orphan_runs = Vec::new();
         let mut orphan_tmps = Vec::new();
+        let mut zero_names = Vec::new();
         let mut has_manifest_tmp = false;
         for name in names {
             if name == MANIFEST_TMP {
                 has_manifest_tmp = true;
+            } else if is_zero_manifest_name(&name) || is_zero_run_name(&name) {
+                zero_names.push(name);
             } else if let Some(g) = parse_manifest_name(&name)
                 && g != current_gen
             {
@@ -401,6 +407,7 @@ impl RunBack {
         old_manifests.sort_unstable();
         orphan_runs.sort_unstable();
         orphan_tmps.sort_unstable();
+        zero_names.sort();
 
         let mut removed = false;
         if has_manifest_tmp {
@@ -413,17 +420,23 @@ impl RunBack {
         }
         for r in orphan_runs.into_iter().rev() {
             self.remove_or_stop(&run_file_name(r))?;
+            self.pending_unlinks.remove(&r);
             removed = true;
         }
+        // Any remaining unpinned ID was already absent from `dir.list()`.
+        self.pending_unlinks.retain(|r| keep.contains(r));
         for r in orphan_tmps.into_iter().rev() {
             self.remove_or_stop(&run_tmp_name(r))?;
+            removed = true;
+        }
+        for name in zero_names {
+            self.remove_or_stop(&name)?;
             removed = true;
         }
         if removed && let Err(e) = self.dir.sync() {
             self.stopped = true;
             return Err(BackError::Store(StoreError::Io(e)));
         }
-        self.retired.retain(|r| r.version.strong_count() > 0);
         Ok(())
     }
 
@@ -436,32 +449,43 @@ impl RunBack {
     }
 
     /// Set of run numbers that must stay on disk right now: current manifest
-    /// runs plus runs held by any still-alive retired [`RunVersion`].
-    fn live_run_set(&self) -> BTreeSet<u64> {
+    /// runs plus every run held by any still-alive superseded [`RunVersion`].
+    ///
+    /// Upgrades each weak pointer and prunes dead entries in the same pass so
+    /// a version dropped concurrently cannot be both kept in `keep` and
+    /// forgotten before its runs are unlinked.
+    fn live_run_set(&mut self) -> BTreeSet<u64> {
         let mut keep: BTreeSet<u64> = self
             .manifest
             .runs
             .iter()
             .map(|r| r.meta.header.run)
             .collect();
-        for retired in &self.retired {
-            if retired.version.strong_count() > 0 {
-                keep.extend(retired.runs.iter().copied());
+        self.old_versions.retain(|weak| {
+            if let Some(version) = weak.upgrade() {
+                keep.extend(version.run_ids());
+                true
+            } else {
+                false
             }
-        }
+        });
         keep
     }
 
     /// Finishes `writer`, removing both its `.run.tmp` and `.run` files on error
-    /// since no manifest names the run yet.
-    fn finish_writer(&self, writer: RunWriter) -> Result<RunMeta, StoreError> {
+    /// since no manifest names the run yet. Any `file.sync`, `dir.rename`, or
+    /// `dir.sync` failure stops the backend regardless of error kind.
+    fn finish_writer(&mut self, writer: RunWriter) -> Result<RunMeta, StoreError> {
         let run_num = writer.run();
-        match writer.finish() {
+        match writer.finish_checked() {
             Ok(meta) => Ok(meta),
             Err(err) => {
+                if err.sync_or_rename {
+                    self.stopped = true;
+                }
                 let _ = remove_if_present(&*self.dir, &run_tmp_name(run_num));
                 let _ = remove_if_present(&*self.dir, &run_file_name(run_num));
-                Err(err)
+                Err(err.error)
             }
         }
     }
@@ -476,71 +500,67 @@ impl RunBack {
             self.flush = Some(flush);
             return Ok(owed);
         }
+        let changes = Arc::clone(&flush.changes);
         let run_cfg = self.run_config();
         let mut spent = 0u64;
         let mut paused = false;
 
         let res: Result<(), StoreError> = (|| {
-            loop {
-                let next_item = {
-                    let from = match flush.cursor.as_deref() {
-                        Some(k) => Bound::Excluded(k),
-                        None => Bound::Unbounded,
-                    };
-                    flush
-                        .changes
-                        .range(from)
-                        .next()
-                        .map(|(k, c)| (k.to_vec(), c.value().map(<[u8]>::to_vec)))
-                };
-                let Some((key, val)) = next_item else {
-                    break;
-                };
-                let val_ref = val.as_deref();
+            let from = match flush.cursor.as_deref() {
+                Some(k) => Bound::Excluded(k),
+                None => Bound::Unbounded,
+            };
+            let mut iter = changes.range(from).peekable();
+            let mut last_pushed: Option<&[u8]> = None;
+
+            while let Some((key, change)) = iter.next() {
+                let val_ref = change.value();
                 let val_len = val_ref.map(<[u8]>::len);
 
-                if let Some(writer) = &flush.writer
-                    && !writer.has_room_for(key.len(), val_len)
-                {
-                    let w = flush.writer.take().expect("writer checked Some");
-                    let meta = self.finish_writer(w)?;
-                    let run_bytes = u64::from(meta.header.units) * run_cfg.unit_bytes as u64;
-                    flush.written_runs.push(meta);
-                    spent = spent.saturating_add(run_bytes);
-                    if spent >= budget {
-                        paused = true;
-                        break;
+                if let Some(w) = flush.writer.take() {
+                    if !w.has_room_for(key.len(), val_len) {
+                        let meta = self.finish_writer(w)?;
+                        let run_bytes = u64::from(meta.header.units) * run_cfg.unit_bytes as u64;
+                        flush.written_runs.push(meta);
+                        spent = spent.saturating_add(run_bytes);
+                        if spent >= budget {
+                            paused = true;
+                            break;
+                        }
+                    } else {
+                        flush.writer = Some(w);
                     }
                 }
-                if flush.writer.is_none() {
-                    let run_num = self.alloc_run_number()?;
-                    let w = RunWriter::create(
-                        Arc::clone(&self.dir),
-                        run_num,
-                        flush.first_lsn,
-                        flush.upto,
-                        run_cfg,
-                    )?;
-                    flush.writer = Some(w);
-                }
-                let writer = flush.writer.as_mut().expect("writer initialized");
-                writer.push(&key, val_ref)?;
+                let mut w = match flush.writer.take() {
+                    Some(w) => w,
+                    None => {
+                        let run_num = self.alloc_run_number()?;
+                        RunWriter::create(
+                            Arc::clone(&self.dir),
+                            run_num,
+                            flush.first_lsn,
+                            flush.upto,
+                            run_cfg,
+                        )?
+                    }
+                };
+                let push_res = w.push(key, val_ref);
+                flush.writer = Some(w);
+                push_res?;
+                last_pushed = Some(key);
                 let sz = entry_size(key.len(), val_len.unwrap_or(0));
                 flush.bytes_done = flush.bytes_done.saturating_add(sz);
                 spent = spent.saturating_add(sz);
-                let has_more = spent >= budget
-                    && flush
-                        .changes
-                        .range(Bound::Excluded(key.as_slice()))
-                        .next()
-                        .is_some();
-                flush.cursor = Some(key);
-                if has_more {
+                if spent >= budget && iter.peek().is_some() {
                     paused = true;
                     break;
                 }
             }
-            if !paused && let Some(w) = flush.writer.take() {
+            if paused {
+                if let Some(k) = last_pushed {
+                    flush.cursor = Some(k.to_vec());
+                }
+            } else if let Some(w) = flush.writer.take() {
                 let meta = self.finish_writer(w)?;
                 flush.written_runs.push(meta);
             }
@@ -548,7 +568,7 @@ impl RunBack {
         })();
 
         if let Err(err) = res {
-            let retry = is_no_room(&err).then(|| flush.reset_copy());
+            let retry = (!self.stopped && is_no_room(&err)).then(|| flush.reset_copy());
             flush.cleanup_files(&*self.dir);
             if let Some(fresh) = retry {
                 self.flush = Some(fresh);
@@ -606,22 +626,22 @@ impl RunBack {
     /// level-1 runs when `wait` finds level 0 at `l0_stop`.
     fn drain_l0(&mut self) -> Result<(), BackError> {
         let levels = self.version.levels();
-        if levels[0].is_empty() {
+        let Some(first_l0) = levels[0].last() else {
             return Ok(());
-        }
+        };
         let l0_newest_first: Vec<_> = levels[0].iter().rev().cloned().collect();
-        let l0_min = l0_newest_first
-            .iter()
-            .map(|r| r.first_key())
-            .min()
-            .expect("non-empty L0")
-            .to_vec();
-        let l0_max = l0_newest_first
-            .iter()
-            .map(|r| r.last_key())
-            .max()
-            .expect("non-empty L0")
-            .to_vec();
+        let mut l0_min = first_l0.first_key();
+        let mut l0_max = first_l0.last_key();
+        for r in &l0_newest_first[1..] {
+            if r.first_key() < l0_min {
+                l0_min = r.first_key();
+            }
+            if r.last_key() > l0_max {
+                l0_max = r.last_key();
+            }
+        }
+        let l0_min = l0_min.to_vec();
+        let l0_max = l0_max.to_vec();
 
         let mut overlapping_l1 = Vec::new();
         let mut drop_ids = BTreeSet::new();
@@ -654,32 +674,40 @@ impl RunBack {
         let merge_res: Result<(), BackError> = (|| {
             while let Some((key, val)) = iter.next()? {
                 let val_len = val.map(<[u8]>::len);
-                if let Some(w) = &writer
-                    && !w.has_room_for(key.len(), val_len)
-                {
-                    let finished = self.finish_writer(writer.take().expect("writer Some"))?;
-                    outputs.push(finished);
-                }
-                if writer.is_none() {
-                    let run_num = self.alloc_run_number()?;
-                    writer = Some(RunWriter::create(
-                        Arc::clone(&self.dir),
-                        run_num,
-                        first_lsn,
-                        last_lsn,
-                        run_cfg,
-                    )?);
-                }
-                writer
-                    .as_mut()
-                    .expect("writer initialized")
-                    .push(key, val)?;
+                let mut w = match writer.take() {
+                    Some(w) if w.has_room_for(key.len(), val_len) => w,
+                    Some(w) => {
+                        outputs.push(self.finish_writer(w)?);
+                        let run_num = self.alloc_run_number()?;
+                        RunWriter::create(
+                            Arc::clone(&self.dir),
+                            run_num,
+                            first_lsn,
+                            last_lsn,
+                            run_cfg,
+                        )?
+                    }
+                    None => {
+                        let run_num = self.alloc_run_number()?;
+                        RunWriter::create(
+                            Arc::clone(&self.dir),
+                            run_num,
+                            first_lsn,
+                            last_lsn,
+                            run_cfg,
+                        )?
+                    }
+                };
+                let push_res = w.push(key, val);
+                writer = Some(w);
+                push_res?;
             }
             if let Some(w) = writer.take() {
                 outputs.push(self.finish_writer(w)?);
             }
             Ok(())
         })();
+        drop(iter);
 
         if let Err(err) = merge_res {
             if let Some(w) = writer {
@@ -730,8 +758,7 @@ impl Back for RunBack {
         let dir_unit = settings.validate_for_dir(&*dir)?;
         let requested_id = ManifestIdentity::from_identity(identity);
         // Validate identity length before creating any file.
-        let mut check_buf = Vec::new();
-        requested_id.encode(&mut check_buf)?;
+        requested_id.encoded_len()?;
 
         // O1: list directory.
         let names = dir.list()?;
@@ -741,6 +768,7 @@ impl Back for RunBack {
         let mut runs = BTreeSet::new();
         let mut run_tmps = Vec::new();
         let mut zero_run = false;
+        let mut zero_names = Vec::new();
         let mut has_map_view = false;
 
         for name in &names {
@@ -748,10 +776,12 @@ impl Back for RunBack {
                 has_manifest_tmp = true;
             } else if is_zero_manifest_name(name) {
                 zero_manifest = true;
+                zero_names.push(name.clone());
             } else if let Some(g) = parse_manifest_name(name) {
                 manifests.push(g);
             } else if is_zero_run_name(name) {
                 zero_run = true;
+                zero_names.push(name.clone());
             } else if let Some(r) = parse_run_name(name) {
                 runs.insert(r);
             } else if let Some(r) = parse_run_tmp_name(name) {
@@ -761,8 +791,9 @@ impl Back for RunBack {
             }
         }
 
-        // O2: no manifest present.
-        if manifests.is_empty() {
+        // O2: read the highest-generation manifest only; never fall back to an older one.
+        manifests.sort_unstable();
+        let Some(&highest) = manifests.last() else {
             if has_map_view && runs.is_empty() && run_tmps.is_empty() && !zero_manifest && !zero_run
             {
                 return Err(StoreError::Invalid(
@@ -782,14 +813,11 @@ impl Back for RunBack {
                     .unwrap_or(0);
                 return Err(BackError::Damage(open_damage(file, Lsn(0))));
             }
-            match dir.open_subdir(JOURNAL_DIR) {
-                Ok(Some(_)) => {
-                    // A journal with no manifest is damage, never an empty view.
-                    return Err(BackError::Damage(open_damage(0, Lsn(0))));
-                }
-                Ok(None) => {}
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
-                Err(e) => return Err(BackError::Store(StoreError::Io(e))),
+            // Refuse directories that cannot probe `journal/` without creating it so
+            // `MANIFEST-1` is never written alongside an undetected journal.
+            if dir.open_subdir(JOURNAL_DIR)?.is_some() {
+                // A journal with no manifest is damage, never an empty view.
+                return Err(BackError::Damage(open_damage(0, Lsn(0))));
             }
 
             let mut manifest = Manifest::initial(
@@ -822,16 +850,13 @@ impl Back for RunBack {
                 version,
                 next_run: 1,
                 flush: None,
-                retired: Vec::new(),
+                old_versions: Vec::new(),
+                pending_unlinks: BTreeSet::new(),
                 stopped: false,
                 created_fresh: true,
                 installs: 0,
             });
-        }
-
-        // O2: read the highest-generation manifest only; never fall back to an older one.
-        manifests.sort_unstable();
-        let highest = *manifests.last().expect("non-empty manifests");
+        };
         let manifest = read_manifest(&*dir, highest, FoundBy::Open)?;
 
         let manifest_unit = manifest.header.unit_bytes as usize;
@@ -873,18 +898,11 @@ impl Back for RunBack {
             ))
             .into());
         }
-        if manifest.header.journal_seq > 0 {
-            match dir.open_subdir(JOURNAL_DIR) {
-                Ok(None) => {
-                    return Err(BackError::Damage(open_damage(
-                        highest,
-                        manifest.header.position,
-                    )));
-                }
-                Ok(Some(_)) => {}
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
-                Err(e) => return Err(BackError::Store(StoreError::Io(e))),
-            }
+        if manifest.header.journal_seq > 0 && dir.open_subdir(JOURNAL_DIR)?.is_none() {
+            return Err(BackError::Damage(open_damage(
+                highest,
+                manifest.header.position,
+            )));
         }
 
         // O3: check every named run exists in the listing without opening any run file.
@@ -908,7 +926,15 @@ impl Back for RunBack {
         // O4: sync the directory BEFORE removing anything so an unsynced rename
         // of the newest manifest becomes durable before any older manifest goes.
         dir.sync()?;
-        let next_run = next_run_number(&*dir, manifest.header.next_run)?;
+        let mut next_run = manifest.header.next_run.max(1);
+        for num in runs.iter().copied().chain(run_tmps.iter().copied()) {
+            let after = num
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Full("run numbers are exhausted".into()))?;
+            if after > next_run {
+                next_run = after;
+            }
+        }
 
         let mut orphan_runs: Vec<u64> = runs
             .into_iter()
@@ -916,6 +942,7 @@ impl Back for RunBack {
             .collect();
         orphan_runs.sort_unstable();
         run_tmps.sort_unstable();
+        zero_names.sort();
 
         let mut removed = false;
         if has_manifest_tmp {
@@ -936,6 +963,10 @@ impl Back for RunBack {
             remove_if_present(&*dir, &run_tmp_name(r))?;
             removed = true;
         }
+        for name in zero_names {
+            remove_if_present(&*dir, &name)?;
+            removed = true;
+        }
         if removed {
             dir.sync()?;
         }
@@ -951,7 +982,8 @@ impl Back for RunBack {
             version,
             next_run,
             flush: None,
-            retired: Vec::new(),
+            old_versions: Vec::new(),
+            pending_unlinks: BTreeSet::new(),
             stopped: false,
             created_fresh: false,
             installs: 0,
@@ -1039,6 +1071,16 @@ impl Back for RunBack {
     fn backup(&self, to: &dyn Dir, _anchor: Option<LogAnchor>) -> Result<BackupInfo, BackError> {
         let mut copy_manifest = self.manifest.clone();
         let encoded = copy_manifest.encode()?;
+        let unit_bytes = u64::from(copy_manifest.header.unit_bytes);
+        let backup_damage = |entry: &ManifestRun, unit: u64| Damage {
+            found_by: FoundBy::Backup,
+            file: entry.meta.header.run,
+            unit,
+            first: entry.meta.header.first_lsn,
+            last: entry.meta.header.last_lsn,
+            expected: 0,
+            found: 0,
+        };
         let mut buf = Vec::new();
 
         let mut keep_runs = BTreeSet::new();
@@ -1046,9 +1088,6 @@ impl Back for RunBack {
             let num = entry.meta.header.run;
             keep_runs.insert(num);
             let final_name = run_file_name(num);
-            if to.exists(&final_name)? {
-                continue;
-            }
             if buf.is_empty() {
                 buf = zeroed(BACKUP_COPY_BYTES)?;
             }
@@ -1059,39 +1098,48 @@ impl Back for RunBack {
             let src = match self.dir.open(&final_name) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Err(BackError::Damage(Damage {
-                        found_by: FoundBy::Backup,
-                        file: num,
-                        unit: 0,
-                        first: entry.meta.header.first_lsn,
-                        last: entry.meta.header.last_lsn,
-                        expected: 0,
-                        found: 0,
-                    }));
+                    return Err(BackError::Damage(backup_damage(entry, 0)));
                 }
                 Err(e) => return Err(BackError::Store(StoreError::Io(e))),
             };
+            let expected_len = u64::from(entry.meta.header.units)
+                .checked_mul(unit_bytes)
+                .ok_or_else(|| BackError::Damage(backup_damage(entry, 0)))?;
             let len = src.len()?;
+            if len != expected_len {
+                return Err(BackError::Damage(backup_damage(entry, 0)));
+            }
             let mut dst = to.create(&tmp_name)?;
-            let copied: io::Result<()> = (|| {
+            let copied: Result<(), BackError> = (|| {
                 let mut offset = 0u64;
                 while offset < len {
-                    let chunk = ((len - offset) as usize).min(buf.len());
-                    if !read_full(&*src, offset, &mut buf[..chunk])? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "run file shrank during backup copy",
-                        ));
+                    let chunk = (len - offset).min(buf.len() as u64) as usize;
+                    match read_full(&*src, offset, &mut buf[..chunk]) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(BackError::Damage(backup_damage(
+                                entry,
+                                offset / unit_bytes,
+                            )));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                            return Err(BackError::Damage(backup_damage(
+                                entry,
+                                offset / unit_bytes,
+                            )));
+                        }
+                        Err(e) => return Err(BackError::Store(StoreError::Io(e))),
                     }
                     dst.write_at(offset, &buf[..chunk])?;
                     offset += chunk as u64;
                 }
-                dst.sync()
+                dst.sync()?;
+                Ok(())
             })();
             drop(dst);
-            if let Err(e) = copied {
+            if let Err(err) = copied {
                 let _ = remove_if_present(to, &tmp_name);
-                return Err(BackError::Store(StoreError::Io(e)));
+                return Err(err);
             }
             to.rename(&tmp_name, &final_name)?;
         }
@@ -1111,23 +1159,55 @@ impl Back for RunBack {
         to.rename(MANIFEST_TMP, &manifest_file_name(gen_num))?;
         to.sync()?;
 
-        // Clean up superseded manifests and runs in the target backup directory.
-        let mut removed = false;
+        // Clean up superseded manifests and runs in the target backup directory,
+        // highest number first.
+        let mut old_manifests = Vec::new();
+        let mut old_runs = Vec::new();
+        let mut old_tmps = Vec::new();
+        let mut zero_names = Vec::new();
+        let mut has_manifest_tmp = false;
         for name in to.list()? {
-            if let Some(g) = parse_manifest_name(&name)
+            if name == MANIFEST_TMP {
+                has_manifest_tmp = true;
+            } else if is_zero_manifest_name(&name) || is_zero_run_name(&name) {
+                zero_names.push(name);
+            } else if let Some(g) = parse_manifest_name(&name)
                 && g != gen_num
             {
-                remove_if_present(to, &name)?;
-                removed = true;
+                old_manifests.push(g);
             } else if let Some(r) = parse_run_name(&name)
                 && !keep_runs.contains(&r)
             {
-                remove_if_present(to, &name)?;
-                removed = true;
-            } else if parse_run_tmp_name(&name).is_some() || name == MANIFEST_TMP {
-                remove_if_present(to, &name)?;
-                removed = true;
+                old_runs.push(r);
+            } else if let Some(r) = parse_run_tmp_name(&name) {
+                old_tmps.push(r);
             }
+        }
+        old_manifests.sort_unstable();
+        old_runs.sort_unstable();
+        old_tmps.sort_unstable();
+        zero_names.sort();
+
+        let mut removed = false;
+        if has_manifest_tmp {
+            remove_if_present(to, MANIFEST_TMP)?;
+            removed = true;
+        }
+        for g in old_manifests.into_iter().rev() {
+            remove_if_present(to, &manifest_file_name(g))?;
+            removed = true;
+        }
+        for r in old_runs.into_iter().rev() {
+            remove_if_present(to, &run_file_name(r))?;
+            removed = true;
+        }
+        for r in old_tmps.into_iter().rev() {
+            remove_if_present(to, &run_tmp_name(r))?;
+            removed = true;
+        }
+        for name in zero_names {
+            remove_if_present(to, &name)?;
+            removed = true;
         }
         if removed {
             to.sync()?;
@@ -1155,30 +1235,30 @@ impl Back for RunBack {
     }
 
     fn reap(&mut self) -> Result<(), BackError> {
-        if self.stopped || !self.retired.iter().any(|r| r.version.strong_count() == 0) {
+        if self.stopped {
+            return Ok(());
+        }
+        if self.pending_unlinks.is_empty() {
+            self.old_versions.retain(|w| w.strong_count() > 0);
             return Ok(());
         }
         let keep = self.live_run_set();
-        let mut to_remove = BTreeSet::new();
-        for retired in &self.retired {
-            if retired.version.strong_count() == 0 {
-                for &run in &retired.runs {
-                    if !keep.contains(&run) {
-                        to_remove.insert(run);
-                    }
-                }
-            }
-        }
+        let to_remove: Vec<u64> = self
+            .pending_unlinks
+            .iter()
+            .copied()
+            .filter(|r| !keep.contains(r))
+            .collect();
         let mut removed = false;
         for run in to_remove.into_iter().rev() {
             self.remove_or_stop(&run_file_name(run))?;
+            self.pending_unlinks.remove(&run);
             removed = true;
         }
         if removed && let Err(e) = self.dir.sync() {
             self.stopped = true;
             return Err(BackError::Store(StoreError::Io(e)));
         }
-        self.retired.retain(|r| r.version.strong_count() > 0);
         Ok(())
     }
 
@@ -1188,6 +1268,10 @@ impl Back for RunBack {
 
     fn created_fresh(&self) -> bool {
         self.created_fresh
+    }
+
+    fn unit_bytes(&self) -> Option<usize> {
+        Some(self.manifest.header.unit_bytes as usize)
     }
 }
 
@@ -1579,6 +1663,10 @@ impl Back for TestRunBack {
     fn created_fresh(&self) -> bool {
         self.inner.created_fresh()
     }
+
+    fn unit_bytes(&self) -> Option<usize> {
+        self.inner.unit_bytes()
+    }
 }
 
 struct TestRunVersion {
@@ -1662,6 +1750,7 @@ mod tests {
 
     fn test_settings(l0_stop: usize) -> RunBackSettings {
         RunBackSettings {
+            max_key_bytes: 4096,
             block_bytes: 4096,
             run_bytes: 16384,
             filter_bits: 10,
@@ -1719,5 +1808,148 @@ mod tests {
         assert!(!names.contains(&run_file_name(2)), "{names:?}");
         assert!(names.contains(&run_file_name(3)), "{names:?}");
         assert!(names.contains(&run_file_name(4)), "{names:?}");
+    }
+
+    #[test]
+    fn pinned_version_survives_flush_then_drain() {
+        let disk = SimDisk::new(2, SimClock::new(0));
+        let dir = disk.dir("view");
+        let mut back =
+            RunBack::open(Arc::clone(&dir), &test_identity(), &test_settings(2)).expect("open");
+
+        let mut t1 = Table::default();
+        t1.put(b"k1", b"v1");
+        back.install(Arc::new(t1), Lsn(1), JournalMark { epoch: 1, seq: 1 })
+            .expect("install 1");
+        back.step(u64::MAX).expect("flush 1");
+        let v1 = back.version();
+
+        // Second flush retires zero runs; v1 must still stay tracked.
+        let mut t2 = Table::default();
+        t2.put(b"k2", b"v2");
+        back.install(Arc::new(t2), Lsn(2), JournalMark { epoch: 1, seq: 2 })
+            .expect("install 2");
+        back.step(u64::MAX).expect("flush 2");
+
+        // Drain replaces both run 1 and run 2 while only v1 is pinned (v2 is dropped).
+        back.wait().expect("drain");
+        let names = dir.list().expect("list");
+        assert!(names.contains(&run_file_name(1)), "{names:?}");
+        assert!(!names.contains(&run_file_name(2)), "{names:?}");
+        assert!(names.contains(&run_file_name(3)), "{names:?}");
+        assert_eq!(
+            v1.get(b"k1").expect("v1 get"),
+            Some(Change::Put(b"v1".to_vec()))
+        );
+
+        drop(v1);
+        back.reap().expect("reap");
+        let names = dir.list().expect("list");
+        assert!(!names.contains(&run_file_name(1)), "{names:?}");
+        assert!(names.contains(&run_file_name(3)), "{names:?}");
+        assert!(back.pending_unlinks.is_empty());
+        assert!(back.old_versions.is_empty());
+    }
+
+    #[test]
+    fn pinned_version_survives_two_disjoint_drains() {
+        let disk = SimDisk::new(3, SimClock::new(0));
+        let dir = disk.dir("view");
+        let mut back =
+            RunBack::open(Arc::clone(&dir), &test_identity(), &test_settings(2)).expect("open");
+
+        let big_a = vec![1u8; 3000];
+        let big_m = vec![2u8; 3000];
+        for (seq, (k, v)) in [(&b"a/01"[..], &big_a), (&b"m/01"[..], &big_m)]
+            .into_iter()
+            .enumerate()
+        {
+            let seq = (seq + 1) as u64;
+            let mut t = Table::default();
+            t.put(k, v);
+            back.install(Arc::new(t), Lsn(seq), JournalMark { epoch: 1, seq })
+                .expect("install");
+            back.step(u64::MAX).expect("flush");
+        }
+        // Drain splits into two disjoint L1 runs because run_bytes = 16 KiB.
+        back.wait().expect("initial drain");
+        let l1 = &back.version.levels()[1];
+        assert_eq!(l1.len(), 2, "expected two disjoint L1 runs");
+        let r_left = l1[0].run();
+        let r_right = l1[1].run();
+        let v1 = back.version();
+
+        // Drain 1 overlaps only r_left; v2 carries r_right forward and is then dropped.
+        for (seq, k) in [(3u64, &b"a/00"[..]), (4, &b"a/02"[..])] {
+            let mut t = Table::default();
+            t.put(k, b"small");
+            back.install(Arc::new(t), Lsn(seq), JournalMark { epoch: 1, seq })
+                .expect("install left");
+            back.step(u64::MAX).expect("flush left");
+        }
+        back.wait().expect("left drain");
+
+        // Drain 2 overlaps only r_right while v2 is dead and v1 is still alive.
+        for (seq, k) in [(5u64, &b"m/00"[..]), (6, &b"m/02"[..])] {
+            let mut t = Table::default();
+            t.put(k, b"small");
+            back.install(Arc::new(t), Lsn(seq), JournalMark { epoch: 1, seq })
+                .expect("install right");
+            back.step(u64::MAX).expect("flush right");
+        }
+        back.wait().expect("right drain");
+
+        let names = dir.list().expect("list");
+        assert!(names.contains(&run_file_name(r_left)), "{names:?}");
+        assert!(names.contains(&run_file_name(r_right)), "{names:?}");
+        assert_eq!(v1.get(b"a/01").expect("get left"), Some(Change::Put(big_a)));
+        assert_eq!(
+            v1.get(b"m/01").expect("get right"),
+            Some(Change::Put(big_m))
+        );
+
+        drop(v1);
+        back.reap().expect("reap");
+        let names = dir.list().expect("list");
+        assert!(!names.contains(&run_file_name(r_left)), "{names:?}");
+        assert!(!names.contains(&run_file_name(r_right)), "{names:?}");
+        assert!(back.pending_unlinks.is_empty());
+        assert!(back.old_versions.is_empty());
+    }
+
+    #[test]
+    fn run_back_rejects_max_key_bytes_over_u16_max_and_sweeps_zero_names() {
+        let disk = SimDisk::new(4, SimClock::new(0));
+        let dir = disk.dir("view");
+        let bad = RunBackSettings {
+            max_key_bytes: usize::from(u16::MAX) + 1,
+            ..test_settings(2)
+        };
+        let err = RunBack::open(Arc::clone(&dir), &test_identity(), &bad).err();
+        assert!(matches!(
+            err,
+            Some(BackError::Store(StoreError::Invalid(_)))
+        ));
+        assert!(dir.list().expect("list").is_empty());
+
+        let back =
+            RunBack::open(Arc::clone(&dir), &test_identity(), &test_settings(2)).expect("open");
+        drop(back);
+
+        // Stray zero-numbered files alongside a valid manifest are swept on open.
+        for zero in [
+            "MANIFEST-00000000000000000000",
+            "00000000000000000000.run",
+            "00000000000000000000.run.tmp",
+        ] {
+            let mut f = dir.create(zero).expect("create zero");
+            f.sync().expect("sync zero");
+        }
+        dir.sync().expect("dir sync");
+
+        let _reopened =
+            RunBack::open(Arc::clone(&dir), &test_identity(), &test_settings(2)).expect("reopen");
+        let names = dir.list().expect("list");
+        assert_eq!(names, vec![manifest_file_name(1)]);
     }
 }

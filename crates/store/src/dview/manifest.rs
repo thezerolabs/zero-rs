@@ -168,13 +168,14 @@ impl ManifestIdentity {
                 || self.app_version == other.app_version)
     }
 
-    /// Encodes this identity block, enforcing [`MAX_IDENTITY_BYTES`].
-    pub fn encode(&self, out: &mut Vec<u8>) -> Result<usize, StoreError> {
+    /// Validates field lengths against [`MAX_IDENTITY_BYTES`] and returns the
+    /// encoded byte length without allocating.
+    pub(crate) fn encoded_len(&self) -> Result<usize, StoreError> {
         let name_bytes = self.name.as_bytes();
         let ver_bytes = self.app_version.as_bytes();
-        let name_len = u16::try_from(name_bytes.len())
+        let _ = u16::try_from(name_bytes.len())
             .map_err(|_| StoreError::Invalid("manifest identity name exceeds u16 length".into()))?;
-        let ver_len = u16::try_from(ver_bytes.len()).map_err(|_| {
+        let _ = u16::try_from(ver_bytes.len()).map_err(|_| {
             StoreError::Invalid("manifest identity app_version exceeds u16 length".into())
         })?;
         let total = IDENTITY_FIXED_BYTES
@@ -186,6 +187,16 @@ impl ManifestIdentity {
                 "manifest identity of {total} bytes exceeds maximum of {MAX_IDENTITY_BYTES}"
             )));
         }
+        Ok(total)
+    }
+
+    /// Encodes this identity block, enforcing [`MAX_IDENTITY_BYTES`].
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<usize, StoreError> {
+        let total = self.encoded_len()?;
+        let name_bytes = self.name.as_bytes();
+        let ver_bytes = self.app_version.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let ver_len = ver_bytes.len() as u16;
         out.extend_from_slice(&self.partition.to_le_bytes());
         out.extend_from_slice(&self.cluster.to_le_bytes());
         out.push(self.declared);
@@ -392,9 +403,7 @@ impl ManifestHeader {
         }
         let run_count = le_u32(raw, 88);
         let identity_len = le_u32(raw, 92);
-        if (identity_len as usize) < IDENTITY_FIXED_BYTES
-            || (identity_len as usize) > MAX_IDENTITY_BYTES
-        {
+        if !(IDENTITY_FIXED_BYTES..=MAX_IDENTITY_BYTES).contains(&(identity_len as usize)) {
             return Err(ManifestError::at(
                 "manifest identity length out of range",
                 0,
@@ -549,13 +558,42 @@ impl Manifest {
         let run_count = u32::try_from(self.runs.len())
             .map_err(|_| StoreError::Invalid("manifest run count exceeds u32".into()))?;
 
-        let mut body = Vec::new();
-        let identity_len = self.identity.encode(&mut body)?;
+        let identity_len = self.identity.encoded_len()?;
         let identity_len_u32 = u32::try_from(identity_len)
             .map_err(|_| StoreError::Invalid("manifest identity length exceeds u32".into()))?;
 
         validate_run_list(&self.runs, self.header.next_run, self.header.position)
             .map_err(|e| StoreError::Invalid(e.reason.to_string()))?;
+
+        let mut expected_body_len = identity_len;
+        for entry in &self.runs {
+            expected_body_len = expected_body_len
+                .checked_add(MANIFEST_RUN_FIXED_BYTES)
+                .and_then(|n| n.checked_add(entry.meta.first_key.len()))
+                .and_then(|n| n.checked_add(entry.meta.last_key.len()))
+                .ok_or_else(|| StoreError::Invalid("manifest body length overflows".into()))?;
+        }
+        let body_len = u32::try_from(expected_body_len)
+            .map_err(|_| StoreError::Invalid("manifest body length exceeds u32".into()))?;
+        let used = MANIFEST_HEADER_BYTES
+            .checked_add(expected_body_len)
+            .ok_or_else(|| StoreError::Invalid("manifest total length overflows".into()))?;
+        let units = units_for_bytes(used, unit_bytes)
+            .ok_or_else(|| StoreError::Invalid("manifest unit count overflows".into()))?;
+        let padded_len = units
+            .checked_mul(unit_bytes)
+            .ok_or_else(|| StoreError::Invalid("manifest padded length overflows".into()))?;
+        if (padded_len as u64) > MAX_MANIFEST_BYTES {
+            return Err(StoreError::Full(format!(
+                "manifest of {padded_len} bytes exceeds maximum of {MAX_MANIFEST_BYTES}"
+            )));
+        }
+
+        let mut body = Vec::new();
+        body.try_reserve_exact(expected_body_len)
+            .map_err(|_| StoreError::Full("manifest body allocation failed".into()))?;
+        let written_id_len = self.identity.encode(&mut body)?;
+        debug_assert_eq!(written_id_len, identity_len);
 
         for entry in &self.runs {
             let h = &entry.meta.header;
@@ -576,22 +614,7 @@ impl Manifest {
             body.extend_from_slice(&entry.meta.first_key);
             body.extend_from_slice(&entry.meta.last_key);
         }
-
-        let body_len = u32::try_from(body.len())
-            .map_err(|_| StoreError::Invalid("manifest body length exceeds u32".into()))?;
-        let used = MANIFEST_HEADER_BYTES
-            .checked_add(body.len())
-            .ok_or_else(|| StoreError::Invalid("manifest total length overflows".into()))?;
-        let units = units_for_bytes(used, unit_bytes)
-            .ok_or_else(|| StoreError::Invalid("manifest unit count overflows".into()))?;
-        let padded_len = units
-            .checked_mul(unit_bytes)
-            .ok_or_else(|| StoreError::Invalid("manifest padded length overflows".into()))?;
-        if (padded_len as u64) > MAX_MANIFEST_BYTES {
-            return Err(StoreError::Full(format!(
-                "manifest of {padded_len} bytes exceeds maximum of {MAX_MANIFEST_BYTES}"
-            )));
-        }
+        debug_assert_eq!(body.len(), expected_body_len);
 
         let body_crc = crc32c(&body);
         self.header.run_count = run_count;
@@ -836,7 +859,7 @@ fn validate_single_run(
             "manifest run last position exceeds manifest position",
         ));
     }
-    if h.top_unit < 3 || h.top_unit >= h.units {
+    if !(3..h.units).contains(&h.top_unit) {
         return Err(ManifestError::new(
             "manifest run top index unit out of range",
         ));
@@ -1071,6 +1094,10 @@ pub(crate) fn read_manifest(
 }
 
 /// Reads and validates only the 108-byte header of `MANIFEST-<generation>`.
+///
+/// Missing files ([`io::ErrorKind::NotFound`]) and other storage I/O failures
+/// are returned as [`StoreError::Io`], while truncated or invalid headers are
+/// returned as [`StoreError::Corrupt`].
 pub fn read_manifest_header(dir: &dyn Dir, generation: u64) -> Result<ManifestHeader, StoreError> {
     let file = dir.open(&manifest_file_name(generation))?;
     let mut hdr = [0u8; MANIFEST_HEADER_BYTES];

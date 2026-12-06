@@ -506,6 +506,7 @@ impl Journal {
         view: &dyn Dir,
         settings: &JournalSettings,
         after: u64,
+        unit_bytes: Option<usize>,
         replay: &mut dyn FnMut(u64, &[u8]) -> bool,
     ) -> Result<Journal, BackError> {
         let dir = view.subdir(JOURNAL_DIR)?;
@@ -519,11 +520,13 @@ impl Journal {
             .filter_map(|name| parse_segment_name(name.as_str()))
             .collect();
         numbers.sort_unstable();
+        let had_segments = !numbers.is_empty();
         let secret = LogSecret::new(settings.secret);
-        if numbers.is_empty() {
-            return Journal::start(dir, settings, after);
+        if !had_segments {
+            return Journal::start(dir, settings, after, unit_bytes, false);
         }
-        let layout = layout_for(dir.write_unit(), secret)?;
+        let unit = unit_bytes.unwrap_or_else(|| dir.write_unit());
+        let layout = layout_for(unit, secret)?;
         let units = segment_units(layout, settings.segment_bytes, settings.max_batch_bytes)?;
 
         let mut reading = Reading {
@@ -566,7 +569,7 @@ impl Journal {
             if !spare.is_empty() {
                 dir.sync()?;
             }
-            return Journal::start(dir, settings, after);
+            return Journal::start(dir, settings, after, unit_bytes, had_segments);
         };
         let pos = walk.pos().unwrap_or(0);
         let (last, hash) = if pos >= after {
@@ -618,6 +621,8 @@ impl Journal {
         dir: Arc<dyn Dir>,
         settings: &JournalSettings,
         after: u64,
+        unit_bytes: Option<usize>,
+        had_segments: bool,
     ) -> Result<Journal, BackError> {
         if after > 0 {
             // The store behind holds records of a journal, and there is no
@@ -627,7 +632,8 @@ impl Journal {
         let secret = LogSecret::new(settings.secret);
         // Settings the directory's unit does not take are refused before
         // anything is made.
-        let layout = layout_for(dir.write_unit(), secret)?;
+        let unit = unit_bytes.unwrap_or_else(|| dir.write_unit());
+        let layout = layout_for(unit, secret)?;
         let units = segment_units(layout, settings.segment_bytes, settings.max_batch_bytes)?;
         let name = segment_name(1);
         remove_if_present(&*dir, &name)?;
@@ -666,7 +672,7 @@ impl Journal {
             hash: 0,
             written: 1,
             anchored: false,
-            had_segments: false,
+            had_segments,
             records: Records::new(),
             plain: Vec::new(),
             out,
@@ -1169,7 +1175,7 @@ mod tests {
         after: u64,
     ) -> Result<(Journal, Replayed), BackError> {
         let mut replayed = Replayed::new();
-        let journal = Journal::open(view, settings, after, &mut |seq, record| {
+        let journal = Journal::open(view, settings, after, None, &mut |seq, record| {
             replayed.push((seq, record.to_vec()));
             true
         })?;
@@ -1718,5 +1724,23 @@ mod tests {
         );
         let (_, replayed) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
         assert_eq!(replayed.len(), 6);
+    }
+
+    #[test]
+    fn spare_only_journal_still_reports_had_segments() {
+        let disk = SimDisk::new(12, SimClock::new(0));
+        let jdir = disk.dir(VIEW).subdir(JOURNAL_DIR).expect("subdir");
+        let mut spare = jdir.create(&segment_name(1)).expect("create");
+        spare
+            .write_at(0, &vec![0u8; smallest().segment_bytes as usize])
+            .expect("write");
+        spare.sync().expect("sync");
+        drop(spare);
+        jdir.sync().expect("jdir sync");
+        disk.dir(VIEW).sync().expect("view sync");
+
+        let (journal, replayed) = open_after(&*disk.dir(VIEW), &smallest(), 0).expect("open");
+        assert!(replayed.is_empty());
+        assert!(journal.had_segments());
     }
 }

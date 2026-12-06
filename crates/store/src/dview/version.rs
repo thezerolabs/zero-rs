@@ -125,21 +125,26 @@ impl LazyRun {
             .reader
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_none() {
-            let opened = RunReader::open_expected(&*self.dir, &self.meta, self.unit_bytes)
-                .map_err(|e| map_run_error(e, &self.meta, found_by))?;
-            *guard = Some(opened);
-        }
-        let reader = guard.as_ref().expect("reader initialized");
+        let reader = match guard.take() {
+            Some(r) => r,
+            None => RunReader::open_expected(&*self.dir, &self.meta, self.unit_bytes)
+                .map_err(|e| map_run_error(e, &self.meta, found_by))?,
+        };
         match reader.get(key, &self.filter_key) {
-            Ok(found) => Ok(found),
+            Ok(found) => {
+                *guard = Some(reader);
+                Ok(found)
+            }
             Err(RunError::Io(e)) => {
                 // Drop a handle that errored so a subsequent read does not stay
                 // pinned to a stale handle; never retry the failed call here.
-                *guard = None;
+                drop(reader);
                 Err(map_run_error(RunError::Io(e), &self.meta, found_by))
             }
-            Err(other) => Err(map_run_error(other, &self.meta, found_by)),
+            Err(other) => {
+                *guard = Some(reader);
+                Err(map_run_error(other, &self.meta, found_by))
+            }
         }
     }
 
@@ -194,8 +199,7 @@ impl RunVersion {
         for entry in &manifest.runs {
             let shared = match reusable.get(&entry.meta.header.run) {
                 Some(existing)
-                    if existing.level() == entry.level
-                        && existing.meta().header == entry.meta.header =>
+                    if existing.level() == entry.level && existing.meta() == &entry.meta =>
                 {
                     Arc::clone(existing)
                 }
@@ -220,6 +224,15 @@ impl RunVersion {
     #[inline]
     pub(crate) fn l0_count(&self) -> usize {
         self.levels[0].len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.all_runs.is_empty()
+    }
+
+    pub(crate) fn run_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.all_runs.iter().map(|r| r.run())
     }
 
     #[inline]

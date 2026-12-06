@@ -310,6 +310,14 @@ pub(crate) trait Back: Send {
     fn created_fresh(&self) -> bool {
         false
     }
+
+    /// Fixed on-disk unit size recorded by the back, if any.
+    ///
+    /// Used when opening the journal so a store created with a larger write
+    /// unit can be reopened on a directory whose write unit is smaller.
+    fn unit_bytes(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// A back as it was at one moment.

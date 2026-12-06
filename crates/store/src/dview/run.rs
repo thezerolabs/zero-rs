@@ -377,6 +377,31 @@ pub enum RunError {
     Corrupt(RunDamage),
 }
 
+/// Error produced by [`RunWriter::finish_checked`], distinguishing pre-sync
+/// write or allocation failures from `file.sync`, `dir.rename`, or `dir.sync`
+/// failures that must stop the backend regardless of [`io::ErrorKind`].
+#[derive(Debug)]
+pub(crate) struct FinishError {
+    pub(crate) error: StoreError,
+    pub(crate) sync_or_rename: bool,
+}
+
+impl FinishError {
+    fn write(error: StoreError) -> Self {
+        Self {
+            error,
+            sync_or_rename: false,
+        }
+    }
+
+    fn sync_or_rename(error: io::Error) -> Self {
+        Self {
+            error: StoreError::Io(error),
+            sync_or_rename: true,
+        }
+    }
+}
+
 impl RunError {
     fn corrupt(file: u64, unit: u32, first: Lsn, last: Lsn, err: BlockError) -> Self {
         Self::Corrupt(RunDamage {
@@ -641,16 +666,25 @@ impl RunWriter {
     ///
     /// If writing or syncing the temporary file fails before rename, removes
     /// the temporary file on a best-effort basis before returning the error.
-    pub fn finish(mut self) -> Result<RunMeta, StoreError> {
+    pub fn finish(self) -> Result<RunMeta, StoreError> {
+        self.finish_checked().map_err(|e| e.error)
+    }
+
+    /// Like [`Self::finish`], while tagging `file.sync`, `dir.rename`, and
+    /// `dir.sync` failures so callers stop the backend even when the error kind
+    /// reports out of space.
+    pub(crate) fn finish_checked(mut self) -> Result<RunMeta, FinishError> {
         if self.failed {
             let _ = self.abort();
-            return Err(StoreError::Invalid(
+            return Err(FinishError::write(StoreError::Invalid(
                 "cannot finish a run writer that failed on an earlier write".into(),
-            ));
+            )));
         }
         if self.entries == 0 {
             let _ = self.abort();
-            return Err(StoreError::Invalid("cannot finish an empty run".into()));
+            return Err(FinishError::write(StoreError::Invalid(
+                "cannot finish an empty run".into(),
+            )));
         }
         let header = match self.finish_temp_file() {
             Ok(header) => header,
@@ -668,8 +702,9 @@ impl RunWriter {
         let first_key = self.first_key;
         let last_key = self.last_key;
         drop(self.file);
-        dir.rename(&tmp_name, &final_name)?;
-        dir.sync()?;
+        dir.rename(&tmp_name, &final_name)
+            .map_err(FinishError::sync_or_rename)?;
+        dir.sync().map_err(FinishError::sync_or_rename)?;
         Ok(RunMeta {
             header,
             first_key,
@@ -677,12 +712,12 @@ impl RunWriter {
         })
     }
 
-    fn finish_temp_file(&mut self) -> Result<RunHeader, StoreError> {
+    fn finish_temp_file(&mut self) -> Result<RunHeader, FinishError> {
         if !self.data_builder.is_empty() {
-            self.seal_data_block()?;
+            self.seal_data_block().map_err(FinishError::write)?;
         }
         if !self.index_builder.is_empty() {
-            self.seal_index_block()?;
+            self.seal_index_block().map_err(FinishError::write)?;
         }
 
         let index_count = self.sealed_indices.len();
@@ -698,10 +733,11 @@ impl RunWriter {
                     unit,
                     self.config.unit_bytes,
                     &mut self.write_buf,
-                )?;
-                self.advance_unit(units)?;
+                )
+                .map_err(FinishError::write)?;
+                self.advance_unit(units).map_err(FinishError::write)?;
                 filter_spans.push((unit, units));
-                self.maybe_flush_write_buf()?;
+                self.maybe_flush_write_buf().map_err(FinishError::write)?;
             }
         } else {
             filter_spans.resize(index_count, (0u32, 0u16));
@@ -713,11 +749,13 @@ impl RunWriter {
         for pending in indices {
             let first_key = pending.first_key().to_vec();
             let unit = self.next_unit;
-            let units = pending.encode(self.run, unit, &mut self.write_buf)?;
-            self.advance_unit(units)?;
+            let units = pending
+                .encode(self.run, unit, &mut self.write_buf)
+                .map_err(FinishError::write)?;
+            self.advance_unit(units).map_err(FinishError::write)?;
             top_keys.push(first_key);
             index_spans.push((unit, units));
-            self.maybe_flush_write_buf()?;
+            self.maybe_flush_write_buf().map_err(FinishError::write)?;
         }
 
         let top_entries: Vec<TopEntry<'_>> = (0..index_count)
@@ -737,17 +775,20 @@ impl RunWriter {
             top_unit,
             self.config.unit_bytes,
             &mut self.write_buf,
-        )?;
-        self.advance_unit(top_units)?;
+        )
+        .map_err(FinishError::write)?;
+        self.advance_unit(top_units).map_err(FinishError::write)?;
 
         // Flush units 1..next_unit and make them durable before writing unit 0.
-        self.flush_write_buf()?;
-        self.file.sync()?;
+        self.flush_write_buf().map_err(FinishError::write)?;
+        self.file.sync().map_err(FinishError::sync_or_rename)?;
 
-        let first_key_len = u16::try_from(self.first_key.len())
-            .map_err(|_| StoreError::Invalid("first key length exceeds u16".into()))?;
-        let last_key_len = u16::try_from(self.last_key.len())
-            .map_err(|_| StoreError::Invalid("last key length exceeds u16".into()))?;
+        let first_key_len = u16::try_from(self.first_key.len()).map_err(|_| {
+            FinishError::write(StoreError::Invalid("first key length exceeds u16".into()))
+        })?;
+        let last_key_len = u16::try_from(self.last_key.len()).map_err(|_| {
+            FinishError::write(StoreError::Invalid("last key length exceeds u16".into()))
+        })?;
         let mut header = RunHeader {
             run: self.run,
             entries: self.entries,
@@ -761,11 +802,15 @@ impl RunWriter {
             last_key_len,
             crc: 0,
         };
-        let (header_bytes, crc) = header.encode(self.config.unit_bytes)?;
+        let (header_bytes, crc) = header
+            .encode(self.config.unit_bytes)
+            .map_err(FinishError::write)?;
         header.crc = crc;
-        self.file.write_at(0, &header_bytes)?;
+        self.file
+            .write_at(0, &header_bytes)
+            .map_err(|e| FinishError::write(StoreError::Io(e)))?;
         self.bytes_written += header_bytes.len() as u64;
-        self.file.sync()?;
+        self.file.sync().map_err(FinishError::sync_or_rename)?;
         Ok(header)
     }
 

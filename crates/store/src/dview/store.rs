@@ -341,6 +341,7 @@ impl DiskViewStore {
             &*dir,
             &journal_settings,
             mark.seq,
+            back.unit_bytes(),
             &mut |_, record| match replay(record, &mut active) {
                 Some(at) if at >= checkpoint => {
                     checkpoint = at;
@@ -463,7 +464,11 @@ impl DiskViewStore {
     /// a mark of damage included. Commits are then refused until it is
     /// opened again.
     pub fn is_failed(&self) -> bool {
-        self.shared.health.stopped() || self.front.as_ref().is_some_and(|front| front.failed)
+        self.shared.health.stopped()
+            || self
+                .front
+                .as_ref()
+                .is_some_and(|front| front.failed || front.back.is_stopped())
     }
 
     /// The store's figures. A store that reads nothing of its view has
@@ -741,34 +746,40 @@ impl Front {
     /// last look, in a wait or by work of its own between two calls: that
     /// table is let go of first. A table is never handed on while the one
     /// before it is owed, whatever the store behind says of itself.
-    fn maintain(&mut self, stepping: bool) -> Result<(), BackError> {
-        self.settle()?;
+    fn maintain(&mut self, stepping: bool) -> Result<(), MaintainError> {
+        self.settle().map_err(MaintainError::Failed)?;
         if self.may_hand_on() {
-            self.hand_on()?;
+            self.hand_on().map_err(MaintainError::from_fatal)?;
         }
-        let owed = self.back.step(self.config.step_cap_bytes)?;
+        let owed = match self.back.step(self.config.step_cap_bytes) {
+            Ok(owed) => owed,
+            Err(BackError::Store(e)) if no_room(&e) && !self.back.is_stopped() => {
+                return Err(MaintainError::NoRoom(e));
+            }
+            Err(other) => return Err(MaintainError::from_fatal(other)),
+        };
         self.owed_bytes = owed.bytes;
-        self.settle()?;
-        self.journal.tend(stepping)?;
+        self.settle().map_err(MaintainError::Failed)?;
+        self.journal.tend(stepping).map_err(MaintainError::Failed)?;
         Ok(())
     }
 
     /// The share of work of the store behind, with no commit. The caller
     /// has asked whether the view is known to be damaged.
     fn step(&mut self) -> Result<u64, StoreError> {
-        if self.failed {
+        if self.failed || self.back.is_stopped() {
             return Err(stopped("view"));
         }
         let done = self.maintain(true);
         self.note_peaks();
         match done {
             Ok(()) => Ok(self.owed_bytes),
-            Err(BackError::Store(e)) if no_room(&e) && !self.back.is_stopped() => Err(e),
-            Err(BackError::Store(e)) => {
+            Err(MaintainError::NoRoom(e)) => Err(e),
+            Err(MaintainError::Failed(e)) => {
                 self.failed = true;
                 Err(e)
             }
-            Err(BackError::Damage(damage)) => {
+            Err(MaintainError::Damage(damage)) => {
                 Err(self.shared.health.record(damage, self.shared.checkpoint()))
             }
         }
@@ -785,7 +796,7 @@ impl Front {
     /// A commit, step by step. The caller has asked whether the view is
     /// known to be damaged.
     fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
-        if self.failed {
+        if self.failed || self.back.is_stopped() {
             return Err(stopped("view"));
         }
         let current = self.shared.checkpoint();
@@ -829,10 +840,12 @@ impl Front {
                 // No room on the disk: nothing was written, and the store
                 // goes on. The wait may have made the table it owed durable
                 // before it found no room; if so, it is let go of here.
-                Err(BackError::Store(e)) if no_room(&e) => match self.settle() {
-                    Ok(()) => return Err(e),
-                    Err(settle_error) => Err(settle_error),
-                },
+                Err(BackError::Store(e)) if no_room(&e) && !self.back.is_stopped() => {
+                    match self.settle() {
+                        Ok(()) => return Err(e),
+                        Err(settle_error) => Err(settle_error),
+                    }
+                }
                 Err(BackError::Store(e)) => Err(e),
                 // Recorded before it is told. Nothing was written, and
                 // every call from now on is refused by its name.
@@ -869,15 +882,32 @@ impl Front {
         // finds at its work is recorded before this returns, and every
         // call after this one is refused by its name.
         match self.maintain(false) {
-            Ok(()) => {}
-            Err(BackError::Store(e)) if no_room(&e) && !self.back.is_stopped() => {}
-            Err(BackError::Store(_)) => self.failed = true,
-            Err(BackError::Damage(damage)) => {
+            Ok(()) | Err(MaintainError::NoRoom(_)) => {}
+            Err(MaintainError::Failed(_)) => self.failed = true,
+            Err(MaintainError::Damage(damage)) => {
                 self.shared.health.record(damage, checkpoint);
             }
         }
         self.note_peaks();
         Ok(())
+    }
+}
+
+/// Outcome distinguishing recoverable out-of-space errors reported strictly by
+/// `Back::step` (while the backend remains running) from fatal maintenance
+/// errors in `settle`, `hand_on`, `journal.tend`, or a stopped backend.
+enum MaintainError {
+    NoRoom(StoreError),
+    Failed(StoreError),
+    Damage(Damage),
+}
+
+impl MaintainError {
+    fn from_fatal(err: BackError) -> Self {
+        match err {
+            BackError::Store(e) => Self::Failed(e),
+            BackError::Damage(d) => Self::Damage(d),
+        }
     }
 }
 

@@ -108,28 +108,30 @@ impl LazyRunIter {
         if self.done {
             return Ok(None);
         }
-        if self.iter.is_none() {
-            match self
+        let mut iter = match self.iter.take() {
+            Some(iter) => iter,
+            None => match self
                 .run
                 .open_iter(self.from.as_ref(), self.to.as_ref(), self.found_by)
             {
-                Ok(iter) => self.iter = Some(iter),
+                Ok(iter) => iter,
                 Err(e) => {
                     self.done = true;
                     return Err(e);
                 }
-            }
-        }
-        let iter = self.iter.as_mut().expect("iterator opened");
+            },
+        };
         match iter.next_entry() {
-            Ok(Some((key, val))) => Ok(Some((key.to_vec(), val.map(<[u8]>::to_vec)))),
+            Ok(Some((key, val))) => {
+                let owned = (key.to_vec(), val.map(<[u8]>::to_vec));
+                self.iter = Some(iter);
+                Ok(Some(owned))
+            }
             Ok(None) => {
-                self.iter = None;
                 self.done = true;
                 Ok(None)
             }
             Err(e) => {
-                self.iter = None;
                 self.done = true;
                 Err(map_run_error(e, self.run.meta(), self.found_by))
             }
@@ -146,6 +148,14 @@ struct LevelRunIter {
     current: Option<LazyRunIter>,
 }
 
+enum Step {
+    Entry(OwnedEntry),
+    /// Current run finished; the next disjoint run starts at `>= lower` and
+    /// remains unopened until the merge reaches that key.
+    NextRun(Vec<u8>),
+    Done,
+}
+
 impl LevelRunIter {
     fn new(runs: Vec<Arc<LazyRun>>, from: OwnedBound, to: OwnedBound, found_by: FoundBy) -> Self {
         Self {
@@ -158,25 +168,49 @@ impl LevelRunIter {
         }
     }
 
-    fn next_owned(&mut self) -> Result<Option<OwnedEntry>, BackError> {
-        loop {
-            if let Some(cur) = &mut self.current {
-                match cur.next_owned()? {
-                    Some(entry) => return Ok(Some(entry)),
-                    None => self.current = None,
+    fn next_unopened(&self) -> Step {
+        match self.runs.get(self.pos) {
+            Some(next_run) => {
+                Step::NextRun(lower_bound_key(next_run.first_key(), self.from.as_ref()))
+            }
+            None => Step::Done,
+        }
+    }
+
+    fn poison(&mut self) {
+        self.current = None;
+        self.pos = self.runs.len();
+    }
+
+    fn step(&mut self) -> Result<Step, BackError> {
+        if let Some(cur) = &mut self.current {
+            return match cur.next_owned() {
+                Ok(Some(entry)) => Ok(Step::Entry(entry)),
+                Ok(None) => {
+                    self.current = None;
+                    Ok(self.next_unopened())
                 }
+                Err(e) => {
+                    self.poison();
+                    Err(e)
+                }
+            };
+        }
+        let Some(run) = self.runs.get(self.pos).cloned() else {
+            return Ok(Step::Done);
+        };
+        self.pos += 1;
+        let mut cur = LazyRunIter::new(run, self.from.clone(), self.to.clone(), self.found_by);
+        match cur.next_owned() {
+            Ok(Some(entry)) => {
+                self.current = Some(cur);
+                Ok(Step::Entry(entry))
             }
-            if self.pos >= self.runs.len() {
-                return Ok(None);
+            Ok(None) => Ok(self.next_unopened()),
+            Err(e) => {
+                self.poison();
+                Err(e)
             }
-            let run = Arc::clone(&self.runs[self.pos]);
-            self.pos += 1;
-            self.current = Some(LazyRunIter::new(
-                run,
-                self.from.clone(),
-                self.to.clone(),
-                self.found_by,
-            ));
         }
     }
 }
@@ -187,10 +221,13 @@ enum MergeSource {
 }
 
 impl MergeSource {
-    fn next_owned(&mut self) -> Result<Option<OwnedEntry>, BackError> {
+    fn step(&mut self) -> Result<Step, BackError> {
         match self {
-            Self::Single(it) => it.next_owned(),
-            Self::Level(it) => it.next_owned(),
+            Self::Single(it) => match it.next_owned()? {
+                Some(entry) => Ok(Step::Entry(entry)),
+                None => Ok(Step::Done),
+            },
+            Self::Level(it) => it.step(),
         }
     }
 }
@@ -244,11 +281,34 @@ impl BufferedSource {
     }
 
     fn advance(&mut self) -> Result<(), BackError> {
-        match self.source.next_owned()? {
-            Some((k, v)) => self.head = Head::Loaded(k, v),
-            None => self.head = Head::Done,
+        match self.source.step() {
+            Ok(Step::Entry((k, v))) => {
+                self.head = Head::Loaded(k, v);
+                Ok(())
+            }
+            Ok(Step::NextRun(lower)) => {
+                self.head = Head::Unopened(lower);
+                Ok(())
+            }
+            Ok(Step::Done) => {
+                self.head = Head::Done;
+                Ok(())
+            }
+            Err(e) => {
+                self.head = Head::Done;
+                Err(e)
+            }
         }
-        Ok(())
+    }
+
+    fn take_loaded(&mut self) -> Option<OwnedEntry> {
+        if matches!(self.head, Head::Loaded(_, _))
+            && let Head::Loaded(k, v) = mem::replace(&mut self.head, Head::NeedAdvance)
+        {
+            Some((k, v))
+        } else {
+            None
+        }
     }
 }
 
@@ -411,10 +471,9 @@ impl ChangeIter for MergeIter {
                 }
                 continue;
             }
-            let Head::Loaded(key, val) =
-                mem::replace(&mut self.sources[winner].head, Head::NeedAdvance)
-            else {
-                unreachable!("winner verified loaded");
+            let Some((key, val)) = self.sources[winner].take_loaded() else {
+                self.done = true;
+                return Ok(None);
             };
             // Mark every older loaded source carrying the same key as shadowed.
             // Every remaining Unopened source has lower bound strictly > key.
@@ -432,5 +491,137 @@ impl ChangeIter for MergeIter {
             self.cur_val = val;
             return Ok(Some((self.cur_key.as_slice(), self.cur_val.as_deref())));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    use zr_core::Lsn;
+    use zr_io::{Dir, DirLock, File, Pending, SimClock, SimDisk};
+
+    use super::*;
+    use crate::dview::run::{RunConfig, RunWriter, parse_run_name};
+
+    struct CountOpens {
+        inner: Arc<dyn Dir>,
+        opens: Arc<AtomicUsize>,
+    }
+
+    impl Dir for CountOpens {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            if parse_run_name(name).is_some() {
+                self.opens.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            self.inner.open(name)
+        }
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.inner.create(name)
+        }
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            self.inner.subdir(name)
+        }
+        fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+            self.inner.open_subdir(name)
+        }
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+            self.inner.begin_prepare(name, len)
+        }
+        fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+            self.inner.lock(name)
+        }
+        fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    fn write_run(
+        dir: &Arc<dyn Dir>,
+        num: u64,
+        level: u8,
+        entries: &[(&[u8], &[u8])],
+    ) -> Arc<LazyRun> {
+        let cfg = RunConfig {
+            unit_bytes: 4096,
+            block_bytes: 4096,
+            run_bytes: 32 << 10,
+            filter_bits: 0,
+            filter_key: [0u8; 16],
+            write_buffer_bytes: 4096,
+        };
+        let mut w = RunWriter::create(Arc::clone(dir), num, Lsn(1), Lsn(1), cfg).expect("create");
+        for &(k, v) in entries {
+            w.push(k, Some(v)).expect("push");
+        }
+        let meta = w.finish().expect("finish");
+        Arc::new(LazyRun::new(Arc::clone(dir), level, meta, 4096, [0u8; 16]))
+    }
+
+    #[test]
+    fn level_run_iter_poisons_after_error() {
+        let disk = SimDisk::new(1, SimClock::new(0));
+        let dir = disk.dir("v");
+        let r1 = write_run(&dir, 1, 1, &[(b"a", b"1")]);
+        let r2 = write_run(&dir, 2, 1, &[(b"z", b"2")]);
+        dir.remove("00000000000000000001.run").expect("remove");
+
+        let mut it = LevelRunIter::new(
+            vec![r1, r2],
+            OwnedBound::Unbounded,
+            OwnedBound::Unbounded,
+            FoundBy::Scan,
+        );
+        assert!(matches!(it.step(), Err(BackError::Damage(_))));
+        assert!(matches!(it.step(), Ok(Step::Done)));
+    }
+
+    #[test]
+    fn merge_iter_defers_opening_next_disjoint_level_run() {
+        let disk = SimDisk::new(2, SimClock::new(0));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let dir: Arc<dyn Dir> = Arc::new(CountOpens {
+            inner: disk.dir("v"),
+            opens: Arc::clone(&opens),
+        });
+        let l1_first = write_run(&dir, 1, 1, &[(b"a", b"1")]);
+        let l1_second = write_run(&dir, 2, 1, &[(b"m", b"2")]);
+        let l0_mid = write_run(&dir, 3, 0, &[(b"c", b"3")]);
+
+        let mut merge = MergeIter::from_l0_and_l1(
+            vec![l0_mid],
+            vec![l1_first, l1_second],
+            FoundBy::Scan,
+            false,
+        );
+        assert_eq!(opens.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(merge.next().expect("a"), Some((&b"a"[..], Some(&b"1"[..]))));
+        assert_eq!(opens.load(AtomicOrdering::Relaxed), 1);
+        // Advancing past l1_first must transition l1 to Unopened("m") without opening run 2.
+        assert_eq!(merge.next().expect("c"), Some((&b"c"[..], Some(&b"3"[..]))));
+        assert_eq!(opens.load(AtomicOrdering::Relaxed), 2);
+        // Reaching "m" opens run 2.
+        assert_eq!(merge.next().expect("m"), Some((&b"m"[..], Some(&b"2"[..]))));
+        assert_eq!(opens.load(AtomicOrdering::Relaxed), 3);
+        assert_eq!(merge.next().expect("end"), None);
     }
 }
