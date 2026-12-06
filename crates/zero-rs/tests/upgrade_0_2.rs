@@ -24,7 +24,7 @@
 //! layout that this build wrote from nothing; and for each, what this build
 //! reads from it (`upgraded.txt`, `opened.txt`, `fresh.txt`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,12 +34,14 @@ use std::time::{Duration, Instant};
 
 use zero_rs::base::crc32c;
 use zero_rs::blob::{BlobConfig, FileBlobStore};
+use zero_rs::engine::Core;
 use zero_rs::io::{Dir, StdDir, StdOptions};
-use zero_rs::store::{FileViewStore, ViewConfig};
+use zero_rs::store::{DEFAULT_KEEP, FileSnapshotStore, FileViewStore, ViewConfig};
 use zero_rs::wal::{Wal, WalConfig};
 use zero_rs::{
-    App, BlobRef, BlobStore, DirStorage, Handle, IdemKey, Log, Lsn, Outcome, PartitionId, Position,
-    Projection, Runtime, RuntimeError, Sink, Timestamp, ViewBatch, ViewStore, hash64,
+    App, BlobRef, BlobStore, DirStorage, EngineConfig, Handle, IdemKey, Log, Lsn, Outcome,
+    PartitionId, Position, Projection, Runtime, RuntimeError, Sink, SnapshotStore, Timestamp,
+    ViewBatch, ViewStore, hash64,
 };
 use zr_sinks::{JsonlConfig, JsonlSink, Shared};
 use zr_testkit::Ledger;
@@ -362,6 +364,93 @@ fn copy_dir(from: &Path, to: &Path) {
 
 fn std_dir(path: &Path) -> Arc<dyn Dir> {
     StdDir::open(path, StdOptions::default()).unwrap()
+}
+
+/// Every file and directory under a directory, by its path from there: a
+/// file with its bytes, a directory with none.
+type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+fn tree(dir: &Path) -> Tree {
+    fn walk(root: &Path, rel: &Path, out: &mut Tree) {
+        for entry in fs::read_dir(root.join(rel)).unwrap() {
+            let entry = entry.unwrap();
+            let path = rel.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                out.insert(path.clone(), None);
+                walk(root, &path, out);
+            } else {
+                out.insert(path, Some(fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    let mut out = Tree::new();
+    walk(dir, Path::new(""), &mut out);
+    out
+}
+
+/// The paths that differ from one tree to the other, and how.
+fn changes(before: &Tree, after: &Tree) -> Vec<String> {
+    let mut out = Vec::new();
+    for (path, was) in before {
+        match after.get(path) {
+            None => out.push(format!("{} removed", path.display())),
+            Some(now) if now != was => out.push(format!("{} changed", path.display())),
+            Some(_) => {}
+        }
+    }
+    for path in after.keys().filter(|path| !before.contains_key(*path)) {
+        out.push(format!("{} added", path.display()));
+    }
+    out
+}
+
+/// Checks that `after` is `before` but for what the sink adds when this
+/// build opens it on 0.2.0's files for the first time: its lock file, empty,
+/// and the file it begins at once because the newest of 0.2.0's files has no
+/// checksums, which holds its header alone. Those two are written when the
+/// sink opens, before the runtime starts.
+fn assert_unchanged_but_the_sink(before: &Tree, after: &Tree, what: &str) {
+    let sink = Path::new("sink");
+    let lock = sink.join(format!("{SINK}.lock"));
+    let newest = before
+        .keys()
+        .filter_map(|path| {
+            let name = path.strip_prefix(sink).ok()?.to_str()?;
+            name.strip_prefix(&format!("{SINK}-"))?
+                .strip_suffix(".jsonl")?
+                .parse::<u64>()
+                .ok()
+        })
+        .max()
+        .expect("the files of 0.2.0's sink");
+    let begun = sink.join(format!("{SINK}-{:06}.jsonl", newest + 1));
+    let mut rest = after.clone();
+    if !before.contains_key(&lock) {
+        assert_eq!(
+            rest.remove(&lock),
+            Some(Some(Vec::new())),
+            "{what}: the sink's lock file"
+        );
+    }
+    if !before.contains_key(&begun) {
+        let header = rest
+            .remove(&begun)
+            .flatten()
+            .unwrap_or_else(|| panic!("{what}: the sink began no file {}", begun.display()));
+        let header = String::from_utf8(header).unwrap();
+        assert!(
+            header.starts_with("{\"positions\":[")
+                && header.contains(",\"crc32c\":\"")
+                && header.ends_with("\"}\n")
+                && header.lines().count() == 1,
+            "{what}: the file the sink began holds {header:?}"
+        );
+    }
+    assert_eq!(
+        changes(before, &rest),
+        Vec::<String>::new(),
+        "{what}: this build changed what 0.2.0 wrote"
+    );
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
@@ -754,11 +843,19 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
         assert_eq!(digest(&records), log.digest, "p{p}: the records read back");
     }
 
-    // A runtime of this build answers what 0.2.0 answered.
+    // A runtime of this build answers what 0.2.0 answered. Stopped with
+    // nothing appended, it leaves every file as it found it, the logs with
+    // their records of a close in order and the snapshots among them.
     let mut holds = x.holds.clone();
+    let before = tree(&data);
     let open = Open::start(&data, &x, Snapshots::Never)
         .unwrap_or_else(|e| panic!("this build does not open the directory of 0.2.0: {e}"));
     open.check(&holds, "opened");
+    open.stop();
+    assert_unchanged_but_the_sink(&before, &tree(&data), "opened and stopped");
+    let open = Open::start(&data, &x, Snapshots::Never)
+        .unwrap_or_else(|e| panic!("this build does not open the directory again: {e}"));
+    open.check(&holds, "opened and stopped, then opened again");
 
     // New commands. The last of each partition changes the view, so that
     // the view's checkpoint reaches it.
@@ -831,7 +928,7 @@ fn keep(upgraded: &Path, holds: &Holds, x: &Expected) {
     let opened = to.join("opened");
     let _ = fs::remove_dir_all(&opened);
     copy_fixture(&opened);
-    let open = Open::start(&opened, x, Snapshots::OnShutdown).unwrap();
+    let open = Open::start(&opened, x, Snapshots::Never).unwrap();
     open.check(&x.holds, "opened with nothing appended");
     open.stop();
     fs::write(to.join("opened.txt"), x.holds.lines()).unwrap();
@@ -880,18 +977,34 @@ fn keep(upgraded: &Path, holds: &Holds, x: &Expected) {
 /// Copies the fixture to a directory of its own, `name`, changes it with
 /// `change`, and opens it with this build: returns what the open refused
 /// with.
+///
+/// A refusal changes nothing: every file is as it was, but for what the sink
+/// adds when it opens, before the runtime starts, which it adds once. The
+/// open that refuses has written nothing before, the record of the close in
+/// order of each log among it.
 fn refused(name: &str, change: impl FnOnce(&Path)) -> String {
     let x = Expected::load();
     let scratch = Scratch::new(name);
     let data = scratch.copy("data");
     change(&data);
-    match Open::start(&data, &x, Snapshots::Never) {
+    let before = tree(&data);
+    let refusal = || match Open::start(&data, &x, Snapshots::Never) {
         Ok(open) => {
             open.stop();
             panic!("this build opened a directory that holds a later version of a format");
         }
         Err(e) => e.to_string(),
-    }
+    };
+    let said = refusal();
+    let after = tree(&data);
+    assert_unchanged_but_the_sink(&before, &after, name);
+    assert_eq!(refusal(), said, "{name}: refused again");
+    assert_eq!(
+        changes(&after, &tree(&data)),
+        Vec::<String>::new(),
+        "{name}: refused again, this build changed what it had left"
+    );
+    said
 }
 
 /// The newest file in `dir` whose name ends with `suffix`.
@@ -1018,14 +1131,359 @@ fn a_blob_file_of_a_later_version_is_refused_and_named() {
         set_u32(b, 4, 2);
         seal(b, 48);
     });
+    let before = tree(&data);
     let store = FileBlobStore::open(std_dir(&data.join("blobs")), BlobConfig::default()).unwrap();
     let mut buf = vec![0u8; 4096];
     let said = match store.read(&blob, 0, &mut buf) {
         Ok(n) => panic!("this build read {n} bytes of a blob file of a later version"),
         Err(e) => e.to_string(),
     };
+    drop(store);
+    assert_eq!(
+        changes(&before, &tree(&data)),
+        Vec::<String>::new(),
+        "the blob store changed the directory it refused a file of"
+    );
     assert!(
         said.contains("has format version 2; this code reads version 1"),
         "{said}"
     );
+}
+
+/// What 0.2.0 read of one partition's state, restored from the newest
+/// snapshot and replayed with its own engine, as `read-by-0.2.0.txt` says.
+#[derive(Debug, Default)]
+struct StateRead {
+    applied: Lsn,
+    accounts: usize,
+    total: u64,
+    padded: u64,
+    balances: BTreeMap<String, u64>,
+}
+
+/// The state lines of `read-by-0.2.0.txt`: `p0 state: ok applied 185, 8
+/// accounts, total 7755, padded 1081`, then `p0 state balance acct-00 1393`
+/// for each account.
+fn read_by_0_2_0() -> BTreeMap<PartitionId, StateRead> {
+    let path = fixtures().join("read-by-0.2.0.txt");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut states: BTreeMap<PartitionId, StateRead> = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let w: Vec<&str> = line
+            .split([' ', ','])
+            .filter(|word| !word.is_empty())
+            .collect();
+        let Some(p) = w
+            .first()
+            .and_then(|word| word.strip_prefix('p')?.parse().ok())
+        else {
+            continue;
+        };
+        let state = states.entry(p).or_default();
+        match w[1..] {
+            [
+                "state:",
+                "ok",
+                "applied",
+                applied,
+                accounts,
+                "accounts",
+                "total",
+                total,
+                "padded",
+                padded,
+            ] => {
+                state.applied = Lsn(number(applied, line));
+                state.accounts = number(accounts, line);
+                state.total = number(total, line);
+                state.padded = number(padded, line);
+            }
+            ["state", "balance", key, balance] => {
+                state
+                    .balances
+                    .insert(key.to_string(), number(balance, line));
+            }
+            _ => {}
+        }
+    }
+    states
+}
+
+/// A partition's state as this build's engine makes it: restored from the
+/// newest snapshot of the partition and replayed with `records` after it, up
+/// to `upto`. Returns the position of the snapshot too.
+fn replayed(
+    data: &Path,
+    p: PartitionId,
+    records: &[(Lsn, Vec<u8>)],
+    upto: Lsn,
+) -> (Lsn, Core<Ledger>) {
+    let mut store = FileSnapshotStore::open(
+        std_dir(&data.join(format!("p{p:04}")).join("snap")),
+        DEFAULT_KEEP,
+    )
+    .unwrap();
+    let (at, bytes) = store
+        .latest()
+        .unwrap_or_else(|e| panic!("p{p}: this build does not read the snapshot: {e}"))
+        .unwrap_or_else(|| panic!("p{p}: no snapshot"));
+    let config = EngineConfig::default();
+    let mut core = Core::restore(
+        Arc::new(Ledger),
+        p,
+        config.idem_entries,
+        config.idem_bytes,
+        at,
+        &bytes,
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "p{p}: this build does not restore the snapshot at {}: {e}",
+            at.0
+        )
+    });
+    for (lsn, payload) in records {
+        if *lsn > core.applied() && *lsn <= upto {
+            core.apply_record(*lsn, payload).unwrap_or_else(|e| {
+                panic!("p{p}: this build does not apply record {}: {e}", lsn.0)
+            });
+        }
+    }
+    assert_eq!(core.applied(), upto, "p{p}: the records replayed");
+    (at, core)
+}
+
+#[test]
+fn the_whole_state_of_each_partition_reads_back_as_0_2_0_read_it() {
+    let x = Expected::load();
+    let scratch = Scratch::new("state");
+    let data = scratch.copy("data");
+    let read = read_by_0_2_0();
+
+    // 0.2.0's read has no line for the reminders. They come from the
+    // commands: each was set for an hour and, but the ones never forgotten,
+    // forgotten at once, so none came due, and those never forgotten are
+    // the timers pending.
+    let commands = fs::read_to_string(fixtures().join("commands.txt")).unwrap();
+    let (mut set, mut pending) = (0, BTreeSet::new());
+    for line in commands.lines().filter(|l| l.contains(" -> accepted ")) {
+        let w: Vec<&str> = line.split(' ').collect();
+        match w[3] {
+            "remind" => {
+                assert_eq!(w[5], "3600000", "{line}");
+                set += 1;
+                pending.insert((w[1], w[4]));
+            }
+            "forget" => {
+                pending.remove(&(w[1], w[4]));
+            }
+            _ => {}
+        }
+    }
+    assert!(set > 0, "commands.txt sets no reminder");
+
+    let mut timers = 0;
+    for p in 0..x.partitions {
+        let snap = data.join(format!("p{p:04}")).join("snap");
+        let files = names_in(&snap);
+        let (_, _, records) = read_log(&data, p, x.segment_size);
+        let (at, core) = replayed(&data, p, &records, x.logs[&p].last);
+        assert_eq!(
+            at, x.snapshots[&p],
+            "p{p}: the snapshot restored is not the newest"
+        );
+        assert_eq!(
+            names_in(&snap),
+            files,
+            "p{p}: reading the newest snapshot passed over a file or removed one"
+        );
+        let state = core.state();
+        let by = read
+            .get(&p)
+            .unwrap_or_else(|| panic!("read-by-0.2.0.txt: no state of p{p}"));
+        assert_eq!(
+            (
+                core.applied(),
+                state.accounts.len(),
+                state.total(),
+                state.padded
+            ),
+            (by.applied, by.accounts, by.total, by.padded),
+            "p{p}: applied, accounts, total and padded, against 0.2.0's read"
+        );
+        let balances: BTreeMap<String, u64> = state
+            .accounts
+            .iter()
+            .map(|(key, balance)| (String::from_utf8_lossy(key).into_owned(), *balance))
+            .collect();
+        assert_eq!(balances, by.balances, "p{p}: the balances");
+        for (key, (at, balance)) in &x.holds.accounts {
+            if *at == p {
+                assert_eq!(state.balance(key.as_bytes()), *balance, "p{p}: {key}");
+            }
+        }
+        assert_eq!(
+            (state.reminded, state.last_note.as_slice()),
+            (0, &b""[..]),
+            "p{p}: a reminder came due"
+        );
+        timers += core.timers();
+    }
+    assert_eq!(timers, pending.len(), "the timers pending");
+}
+
+/// A runtime of this build over a data directory with its logs, its
+/// snapshots and its blobs, and no view or sink.
+fn start_bare(dir: &Path, x: &Expected) -> Runtime<Ledger> {
+    let storage = DirStorage::open(dir).unwrap().segment_size(x.segment_size);
+    let blobs = FileBlobStore::open(std_dir(&dir.join("blobs")), BlobConfig::default()).unwrap();
+    Runtime::builder(Ledger)
+        .partitions(x.partitions)
+        .configure(|c| (c.snapshot_every, c.snapshot_on_shutdown) = (0, false))
+        .storage(storage)
+        .blobs(blobs)
+        .start()
+        .unwrap_or_else(|e| panic!("this build does not open the directory: {e}"))
+}
+
+fn balance_of(handle: &Handle<Ledger>, key: &str) -> u64 {
+    match handle.query(key.as_bytes(), Query::Balance).wait() {
+        Outcome::Answer {
+            answer: Answer(n), ..
+        } => n,
+        outcome => panic!("{key}: answered {outcome:?}"),
+    }
+}
+
+/// The batches of a log segment of format 1, after its header of 64 bytes:
+/// where each starts, its length, and how many records it holds.
+fn batches_of_format_1(segment: &[u8]) -> Vec<(usize, usize, u64)> {
+    let u32_at = |at: usize| u32::from_le_bytes(segment[at..at + 4].try_into().unwrap());
+    let mut batches = Vec::new();
+    let mut at = 64;
+    while at + 32 <= segment.len() && &segment[at..at + 4] == b"ZRB1" {
+        let len = 32 + u32_at(at + 16) as usize;
+        batches.push((at, len, u64::from(u32_at(at + 4))));
+        at += len;
+    }
+    batches
+}
+
+#[test]
+fn a_data_directory_of_0_2_0_whose_logs_were_not_closed_in_order_opens_as_after_a_crash() {
+    let x = Expected::load();
+    let scratch = Scratch::new("crash");
+    let data = scratch.copy("data");
+    for p in 0..x.partitions {
+        fs::remove_file(log_dir(&data, p).join("closed")).unwrap();
+    }
+    let open = Open::start(&data, &x, Snapshots::Never)
+        .unwrap_or_else(|e| panic!("this build does not open the directory: {e}"));
+    open.check(&x.holds, "opened as after a crash");
+    open.stop();
+    for p in 0..x.partitions {
+        let (first, last, records) = read_log(&data, p, x.segment_size);
+        let log = &x.logs[&p];
+        assert_eq!(
+            (first, last, records.len()),
+            (log.first, log.last, log.records),
+            "p{p}"
+        );
+        assert_eq!(digest(&records), log.digest, "p{p}: the records read back");
+    }
+}
+
+#[test]
+fn a_last_batch_of_0_2_0_torn_in_its_write_is_dropped_and_nothing_before_it() {
+    // What a crash leaves when it cuts the last write of a log short: the
+    // sectors of the batch it did not reach as the segment had them, zeros,
+    // and no record of a close. The batch was never acknowledged, and the
+    // view and the sink, which follow only what is durable, never saw it;
+    // so the directory is opened without them.
+    let x = Expected::load();
+    let scratch = Scratch::new("torn");
+    let raw = scratch.copy("raw");
+    let data = scratch.copy("data");
+    let mut ends = BTreeMap::new();
+    for p in 0..x.partitions {
+        let (_, _, records) = read_log(&raw, p, x.segment_size);
+        let log = &x.logs[&p];
+        assert_eq!(records.len(), log.records, "p{p}");
+        let segs = &x.segments[&p];
+        let last = segs[segs.len() - 2];
+        let path = log_dir(&data, p).join(format!("{last:010}.seg"));
+        let mut segment = fs::read(&path).unwrap();
+        let &(start, len, count) = batches_of_format_1(&segment)
+            .last()
+            .unwrap_or_else(|| panic!("p{p}: no batch in segment {last}"));
+        let from = start + 32 + (len - 32) / 2;
+        assert!(
+            segment[from..start + len].iter().any(|&b| b != 0),
+            "p{p}: the half of the last batch to be lost is zeros already"
+        );
+        segment[from..start + len].fill(0);
+        fs::write(&path, &segment).unwrap();
+        fs::remove_file(log_dir(&data, p).join("closed")).unwrap();
+        let end = Lsn(log.last.0 - count);
+        assert!(
+            x.snapshots[&p] <= end,
+            "p{p}: the newest snapshot is past the batch that is torn"
+        );
+        let kept = records.len() - count as usize;
+        ends.insert(p, (end, records[..kept].to_vec()));
+    }
+
+    // Each balance is what this build's engine makes of the records before
+    // the torn batch.
+    let runtime = start_bare(&data, &x);
+    let handle = runtime.handle();
+    for (p, (end, records)) in &ends {
+        let (_, core) = replayed(&raw, *p, records, *end);
+        let state = core.state();
+        for (key, (at, _)) in &x.holds.accounts {
+            if at == p {
+                assert_eq!(
+                    balance_of(&handle, key),
+                    state.balance(key.as_bytes()),
+                    "p{p}: {key}"
+                );
+            }
+        }
+    }
+    // The next record takes the position of the first one dropped.
+    let mut added: BTreeMap<PartitionId, Vec<u8>> = BTreeMap::new();
+    for (key, (p, _)) in &x.holds.accounts {
+        if added.contains_key(p) {
+            continue;
+        }
+        let command = Ledger.decode_command("deposit", b"1").unwrap();
+        let Outcome::Accepted { position, .. } = handle.command(key.as_bytes(), command).wait()
+        else {
+            panic!("{key}: a deposit after the torn batch was not accepted");
+        };
+        assert_eq!(
+            position,
+            Position {
+                partition: *p,
+                lsn: ends[p].0.next(),
+            },
+            "{key}"
+        );
+        added.insert(*p, key.as_bytes().to_vec());
+    }
+    assert_eq!(added.len(), x.partitions as usize);
+    drop(handle);
+    runtime.shutdown();
+
+    // The log holds every record before the torn batch, as 0.2.0 wrote it,
+    // and the one appended after.
+    for (p, (end, records)) in &ends {
+        let (first, last, now) = read_log(&data, *p, x.segment_size);
+        assert_eq!((first, last), (x.logs[p].first, end.next()), "p{p}");
+        assert_eq!(
+            digest(&now[..records.len()]),
+            digest(records),
+            "p{p}: the records before the torn batch"
+        );
+    }
 }

@@ -967,7 +967,8 @@ fn fill(wal: &mut Wal, clock: &SimClock, model: &mut Vec<Vec<u8>>, n: usize) {
 }
 
 #[test]
-fn a_log_closed_in_order_opens_without_writing_and_syncs_only_its_close_record() {
+fn a_log_closed_in_order_opens_without_writing_or_syncing_and_its_first_append_removes_the_close_record()
+ {
     let (disk, clock) = sim(60);
     let mut wal = open(&disk).unwrap();
     let mut model = Vec::new();
@@ -982,22 +983,22 @@ fn a_log_closed_in_order_opens_without_writing_and_syncs_only_its_close_record()
     let after = disk.stats_in("wal");
     assert_eq!(
         (after.writes, after.syncs),
-        (before.writes, before.syncs + 1),
-        "the open after a close in order wrote a file or synced more than its close record"
+        (before.writes, before.syncs),
+        "the open after a close in order wrote or synced a file"
     );
     assert_eq!(
         all_names(&disk),
-        names
-            .iter()
-            .filter(|n| *n != "closed")
-            .cloned()
-            .collect::<Vec<_>>(),
-        "the segment prepared before the close was not kept as it was"
+        names,
+        "the segment prepared before the close, or the record of the close, was not kept as it \
+         was"
     );
     assert_holds(&mut wal, &model);
 
-    // The log goes on as before, onto the segment that was kept.
-    fill(&mut wal, &clock, &mut model, 7);
+    // The log goes on as before, onto the segment that was kept, and the
+    // record of the close is gone.
+    fill(&mut wal, &clock, &mut model, 1);
+    assert!(!closed_is_durable(&disk) && !all_names(&disk).iter().any(|n| n == "closed"));
+    fill(&mut wal, &clock, &mut model, 6);
     assert_holds(&mut wal, &model);
     disk.crash();
     let mut wal = open(&disk).unwrap();
@@ -1005,7 +1006,7 @@ fn a_log_closed_in_order_opens_without_writing_and_syncs_only_its_close_record()
 }
 
 #[test]
-fn an_empty_log_closed_in_order_opens_without_writing_and_syncs_only_its_close_record() {
+fn an_empty_log_closed_in_order_opens_without_writing_or_syncing() {
     let (disk, clock) = sim(66);
     let mut wal = open(&disk).unwrap();
     wal.close().unwrap();
@@ -1016,18 +1017,10 @@ fn an_empty_log_closed_in_order_opens_without_writing_and_syncs_only_its_close_r
     let after = disk.stats_in("wal");
     assert_eq!(
         (after.writes, after.syncs),
-        (before.writes, before.syncs + 1),
-        "the open of an empty log closed in order wrote a file or synced more than its close \
-         record"
+        (before.writes, before.syncs),
+        "the open of an empty log closed in order wrote or synced a file"
     );
-    assert_eq!(
-        all_names(&disk),
-        names
-            .iter()
-            .filter(|n| *n != "closed")
-            .cloned()
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(all_names(&disk), names);
     assert_eq!((wal.last(), wal.first()), (Lsn::ZERO, Lsn(1)));
     let mut model = Vec::new();
     fill(&mut wal, &clock, &mut model, 7);
@@ -1051,11 +1044,12 @@ fn a_close_is_durable_and_its_record_is_gone_before_anything_is_appended() {
     drop(wal);
 
     let mut wal = open(&disk).unwrap();
+    fill(&mut wal, &clock, &mut model, 1);
     assert!(
         !closed_is_durable(&disk),
-        "the record of the close outlived the open"
+        "the record of the close outlived the first append"
     );
-    fill(&mut wal, &clock, &mut model, 2);
+    fill(&mut wal, &clock, &mut model, 1);
     disk.crash();
     let mut wal = open(&disk).unwrap();
     assert_holds(&mut wal, &model);

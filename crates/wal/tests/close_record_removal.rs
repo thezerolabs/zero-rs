@@ -1,9 +1,10 @@
 //! The record of a close in order, when its removal does not reach the disk.
 //!
-//! An open after a close in order removes the record and syncs the directory
-//! before it returns. If that sync fails, the removal may never reach the
-//! disk, while the process after it, on a machine that stayed up, finds no
-//! record, trusts nothing, and appends. A power failure later can bring the
+//! The first append after a close in order removes the record and syncs the
+//! directory before its batch. If that sync fails, the append fails and the
+//! log stops, and the removal may never reach the disk, while the process
+//! after it, on a machine that stayed up, finds no record, trusts nothing,
+//! and appends. A power failure later can bring the
 //! record back. Should the first batch appended after the close be torn, the
 //! sector of its header lost and the rest written, the log ends exactly where
 //! the record says, and an open that trusted the record would leave what the
@@ -80,8 +81,9 @@ fn read_all(wal: &Wal) -> Vec<Vec<u8>> {
     out
 }
 
-/// A log of three records closed in order, and an open after it whose
-/// directory sync failed and whose removal of the record the disk forgot.
+/// A log of three records closed in order, and a first append after it
+/// whose directory sync failed and whose removal of the record the disk
+/// forgot.
 /// The disk, its clock, the records and the record of the close.
 fn record_left_on_the_disk() -> (SimDisk, SimClock, Vec<Vec<u8>>, Vec<u8>) {
     for seed in 0..64 {
@@ -98,14 +100,22 @@ fn record_left_on_the_disk() -> (SimDisk, SimClock, Vec<Vec<u8>>, Vec<u8>) {
         let closed = disk
             .read_file(DIR, "closed")
             .expect("the close left a record");
+        // The open writes nothing, and leaves the record to the first
+        // append.
+        let mut wal = open(&disk).unwrap();
+        assert!(disk.dir(DIR).exists("closed").unwrap());
         disk.fail_next_dir_syncs_in(DIR, 1);
+        let mut records = Records::new();
+        records.push(b"refused");
         assert!(
-            open(&disk).is_err(),
-            "the open whose directory sync failed opened the log"
+            wal.begin_append(&records).is_err(),
+            "the append whose directory sync failed went on"
         );
+        assert!(wal.is_stopped());
+        drop(wal);
         assert!(
             !disk.dir(DIR).exists("closed").unwrap(),
-            "the open did not remove the record"
+            "the append did not remove the record"
         );
         if disk.durable_names(DIR).iter().any(|n| n == "closed") {
             return (disk, clock, model, closed);

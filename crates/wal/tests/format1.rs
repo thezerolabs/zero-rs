@@ -396,15 +396,16 @@ fn a_log_of_format_1_closed_in_order_opens_from_its_closed_file() {
     let after = disk.stats_in("wal");
     assert_eq!(
         (after.writes, after.syncs),
-        (before.writes, before.syncs + 1),
-        "the open after a close in order wrote a file or synced more than its close record"
+        (before.writes, before.syncs),
+        "the open after a close in order wrote or synced a file"
     );
-    assert!(!disk.dir("wal").exists("closed").unwrap());
+    assert!(disk.dir("wal").exists("closed").unwrap());
     assert_eq!(wal.last(), Lsn(8));
 
     // The segment prepared before the close takes the first batch of
-    // format 3.
+    // format 3, and the record of the close is gone before it.
     append(&mut wal, &clock, &[b"new".to_vec()]).unwrap();
+    assert!(!disk.dir("wal").exists("closed").unwrap());
     model.push(b"new".to_vec());
     let third = disk.read_file("wal", &name(3)).unwrap();
     assert_eq!(&third[..8], b"ZRWAL\0\0\x03");
