@@ -1,0 +1,616 @@
+//! A projection that reads its own view while it projects, and the bound on
+//! how much a view follower gathers in one step.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use zr_core::{
+    Log, LogError, LogReader, Lsn, Projection, StoreError, Timestamp, ViewBatch, ViewRead,
+    ViewReader, ViewStore,
+};
+use zr_io::{SimClock, SimDisk};
+use zr_store::{FileViewStore, MemViewStore};
+use zr_testkit::MemLog;
+use zr_testkit::ledger::{Command, Fact, Ledger};
+
+use zero_rs_engine::{
+    Caller, Engine, EngineConfig, EngineError, Follower, SharedView, ViewFollower, view_checkpoint,
+    view_get,
+};
+
+type E = Engine<Ledger, u64>;
+
+/// The most bytes of changes a view follower gathers before it stops taking
+/// records in a step.
+const CAP: usize = 4 << 20;
+
+fn open(log: &MemLog) -> E {
+    Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap()
+}
+
+fn settle(e: &mut E) {
+    for _ in 0..1000 {
+        e.tick();
+        while e.next_outcome().is_some() {}
+        if e.is_idle() {
+            return;
+        }
+    }
+    panic!("the engine never became idle");
+}
+
+/// Runs `commands` on `account`, one record each.
+fn run(e: &mut E, account: &[u8], commands: impl IntoIterator<Item = Command>) {
+    for (i, command) in commands.into_iter().enumerate() {
+        e.command(i as u64, &Caller::key(account), None, command);
+        if i % 64 == 63 {
+            settle(e);
+        }
+    }
+    settle(e);
+}
+
+fn follower(
+    log: &MemLog,
+    projection: Box<dyn Projection<Ledger>>,
+    store: &SharedView,
+) -> ViewFollower<Ledger> {
+    let reader = log.reopen().reader().unwrap();
+    ViewFollower::new(Arc::new(Ledger), projection, store.clone(), reader)
+}
+
+/// Runs a follower until it has nothing more to do.
+fn catch_up(follower: &mut dyn Follower) {
+    for _ in 0..10_000 {
+        if !follower.step().unwrap() {
+            return;
+        }
+    }
+    panic!("the follower never caught up");
+}
+
+fn take_one(left: &AtomicU32) -> bool {
+    left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+// ---- projections
+
+fn count_key(account: &[u8]) -> Vec<u8> {
+    [&b"count/"[..], account].concat()
+}
+
+fn number(value: Option<Vec<u8>>) -> u64 {
+    value.map_or(0, |bytes| {
+        String::from_utf8(bytes).unwrap().parse().unwrap()
+    })
+}
+
+/// Counts the deposits on each account under `count/<account>`: for each
+/// one it reads the count and puts it back one higher.
+struct Count {
+    /// The store as committed, which is all `project` can read: the way a
+    /// projection read its view before it was given the view to read.
+    committed: SharedView,
+    /// The position of each fact it was given, in order.
+    seen: Arc<Mutex<Vec<Lsn>>>,
+    /// Whether a read that fails counts from zero instead of failing.
+    lets_errors_go: bool,
+    /// How many calls are still to fail with an error of the projection's
+    /// own.
+    refusals: Arc<AtomicU32>,
+}
+
+impl Count {
+    fn new(store: &SharedView) -> Count {
+        Count {
+            committed: store.clone(),
+            seen: Arc::default(),
+            lets_errors_go: false,
+            refusals: Arc::default(),
+        }
+    }
+}
+
+impl Projection<Ledger> for Count {
+    fn name(&self) -> &str {
+        "count"
+    }
+
+    fn project(&mut self, lsn: Lsn, _at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        self.seen.lock().unwrap().push(lsn);
+        if let Fact::Deposited(_) = fact {
+            let now = view_get(&self.committed, &count_key(key)).ok().flatten();
+            out.put(count_key(key), (number(now) + 1).to_string());
+        }
+    }
+
+    fn project_read(
+        &mut self,
+        view: &dyn ViewRead,
+        lsn: Lsn,
+        _at: Timestamp,
+        key: &[u8],
+        fact: &Fact,
+        out: &mut ViewBatch,
+    ) -> Result<(), StoreError> {
+        self.seen.lock().unwrap().push(lsn);
+        if take_one(&self.refusals) {
+            return Err(StoreError::Invalid("the projection refused".into()));
+        }
+        if let Fact::Deposited(_) = fact {
+            let now = match view.get(&count_key(key)) {
+                Ok(now) => now,
+                Err(_) if self.lets_errors_go => None,
+                Err(e) => return Err(e),
+            };
+            out.put(count_key(key), (number(now) + 1).to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Counts as [`Count`] does, through a reader of the store that was taken
+/// where the view was made, as in the closure given to the runtime's
+/// builder.
+struct ClosureCount {
+    reader: Arc<dyn ViewReader>,
+}
+
+impl Projection<Ledger> for ClosureCount {
+    fn name(&self) -> &str {
+        "count"
+    }
+
+    fn project(&mut self, _lsn: Lsn, _at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        if let Fact::Deposited(_) = fact {
+            let now = self.reader.get(&count_key(key)).unwrap();
+            out.put(count_key(key), (number(now) + 1).to_string());
+        }
+    }
+}
+
+fn entry(account: &[u8], lsn: u64) -> Vec<u8> {
+    [account, format!("/{lsn:08}").as_bytes()].concat()
+}
+
+/// Puts the bytes of each padded fact into the view: under the account and
+/// the position, or, with `slots`, under one of that many keys in turn.
+struct Copies {
+    slots: Option<u64>,
+}
+
+impl Projection<Ledger> for Copies {
+    fn name(&self) -> &str {
+        "copies"
+    }
+
+    fn project(&mut self, lsn: Lsn, _at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        if let Fact::Padded(bytes) = fact {
+            let at = match self.slots {
+                None => entry(key, lsn.0),
+                Some(slots) => format!("slot/{}", lsn.0 % slots).into_bytes(),
+            };
+            out.put(at, bytes.clone());
+        }
+    }
+}
+
+// ---- stores and readers
+
+/// A view store with no reader of its own, so that its follower reads it
+/// under its lock. Its reads fail while `failing` is above zero.
+#[derive(Default)]
+struct Plain {
+    map: BTreeMap<Vec<u8>, Vec<u8>>,
+    checkpoint: Lsn,
+    commits: Arc<AtomicU64>,
+    failing: Arc<AtomicU32>,
+}
+
+impl ViewStore for Plain {
+    fn checkpoint(&self) -> Lsn {
+        self.checkpoint
+    }
+
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        for (k, v) in &batch.puts {
+            self.map.insert(k.clone(), v.clone());
+        }
+        for k in &batch.deletes {
+            self.map.remove(k);
+        }
+        self.checkpoint = checkpoint;
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if take_one(&self.failing) {
+            return Err(StoreError::Io(std::io::Error::other(
+                "injected read failure",
+            )));
+        }
+        Ok(self.map.get(key).cloned())
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        for (k, v) in self.map.range(prefix.to_vec()..) {
+            if !k.starts_with(prefix) || !visit(k, v) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What one commit gave its store.
+#[derive(Debug)]
+struct Commit {
+    checkpoint: Lsn,
+    /// The batch's size as the map view counts it: 8 bytes and the key and
+    /// value for each put, 4 bytes and the key for each removal.
+    bytes: usize,
+    keys: Vec<Vec<u8>>,
+}
+
+/// Passes everything on to the store inside it, and notes each commit.
+struct Recorded {
+    inner: Box<dyn ViewStore>,
+    commits: Arc<Mutex<Vec<Commit>>>,
+}
+
+impl ViewStore for Recorded {
+    fn checkpoint(&self) -> Lsn {
+        self.inner.checkpoint()
+    }
+
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        let puts = batch.puts.iter().map(|(k, v)| 8 + k.len() + v.len());
+        let deletes = batch.deletes.iter().map(|k| 4 + k.len());
+        self.commits.lock().unwrap().push(Commit {
+            checkpoint,
+            bytes: puts.chain(deletes).sum(),
+            keys: batch.puts.iter().map(|(k, _)| k.clone()).collect(),
+        });
+        self.inner.commit(batch, checkpoint)
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        self.inner.scan(prefix, visit)
+    }
+
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        self.inner.reader()
+    }
+}
+
+/// A log reader that counts the records it hands out.
+struct Counted {
+    inner: Box<dyn LogReader>,
+    visited: Arc<AtomicU64>,
+}
+
+impl LogReader for Counted {
+    fn last(&self) -> Lsn {
+        self.inner.last()
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        let visited = &self.visited;
+        self.inner.read(from, max, &mut |lsn, payload| {
+            visited.fetch_add(1, Ordering::SeqCst);
+            visit(lsn, payload)
+        })
+    }
+
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
+        self.inner.release_before(lsn)
+    }
+}
+
+// ---- a projection that reads its view
+
+/// Two deposits on account `a`, in two records that one step of the
+/// follower reads, each counted by `projection` into `store`. Returns the
+/// count the view ends with.
+fn count_two_deposits(
+    store: &SharedView,
+    projection: impl FnOnce(&SharedView) -> Box<dyn Projection<Ledger>>,
+) -> Option<Vec<u8>> {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(&mut e, b"a", [Command::Deposit(5), Command::Deposit(7)]);
+    assert_eq!(e.durable(), Lsn(2));
+    let mut f = follower(&log, projection(store), store);
+    assert!(f.step().unwrap());
+    assert_eq!(f.settled(), Lsn(2), "one step takes both records");
+    assert!(!f.step().unwrap());
+    view_get(store, &count_key(b"a")).unwrap()
+}
+
+fn counted(store: &SharedView) -> Box<dyn Projection<Ledger>> {
+    Box::new(Count::new(store))
+}
+
+#[test]
+fn two_deposits_in_one_step_count_two_in_a_view_kept_in_memory() {
+    let store = SharedView::new(Box::new(MemViewStore::new()));
+    assert_eq!(count_two_deposits(&store, counted), Some(b"2".to_vec()));
+}
+
+#[test]
+fn two_deposits_in_one_step_count_two_in_the_map_view() {
+    let disk = SimDisk::new(16, SimClock::new(0));
+    let view = FileViewStore::new(disk.dir("view")).unwrap();
+    let store = SharedView::new(Box::new(view));
+    assert_eq!(count_two_deposits(&store, counted), Some(b"2".to_vec()));
+}
+
+#[test]
+fn two_deposits_in_one_step_count_two_in_a_view_read_under_its_lock() {
+    let store = SharedView::new(Box::new(Plain::default()));
+    assert_eq!(count_two_deposits(&store, counted), Some(b"2".to_vec()));
+}
+
+#[test]
+fn a_count_read_through_a_reader_taken_where_the_view_is_made_loses_one_of_two_deposits() {
+    // What reading through `project_read` mends, and what it leaves as it
+    // was for a projection that still reads around it: both deposits read
+    // the count as committed before the step, and the second puts back the
+    // same number as the first.
+    let disk = SimDisk::new(16, SimClock::new(0));
+    let stores: [Box<dyn ViewStore>; 2] = [
+        Box::new(MemViewStore::new()),
+        Box::new(FileViewStore::new(disk.dir("view")).unwrap()),
+    ];
+    for store in stores {
+        let reader = store.reader().expect("the store has a reader");
+        let store = SharedView::new(store);
+        let count = count_two_deposits(&store, |_| {
+            Box::new(ClosureCount { reader }) as Box<dyn Projection<Ledger>>
+        });
+        assert_eq!(count, Some(b"1".to_vec()));
+    }
+}
+
+#[test]
+fn a_read_of_the_view_that_fails_fails_the_step_and_the_next_step_is_given_the_same_records() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(&mut e, b"a", [Command::Deposit(5), Command::Deposit(7)]);
+    let commits = Arc::new(AtomicU64::new(0));
+    let store = SharedView::new(Box::new(Plain {
+        commits: commits.clone(),
+        failing: Arc::new(AtomicU32::new(1)),
+        ..Plain::default()
+    }));
+    let count = Count::new(&store);
+    let seen = count.seen.clone();
+    let mut f = follower(&log, Box::new(count), &store);
+
+    match f.step() {
+        Err(EngineError::Store(StoreError::Io(e))) => {
+            assert_eq!(e.to_string(), "injected read failure")
+        }
+        other => panic!("the step should fail with the read's error: {other:?}"),
+    }
+    assert_eq!(*seen.lock().unwrap(), [Lsn(1)]);
+    assert_eq!(commits.load(Ordering::SeqCst), 0);
+    assert_eq!(f.settled(), Lsn::ZERO);
+    assert_eq!(view_checkpoint(&store), Lsn::ZERO);
+
+    assert!(f.step().unwrap());
+    assert_eq!(*seen.lock().unwrap(), [Lsn(1), Lsn(1), Lsn(2)]);
+    assert_eq!(view_get(&store, b"count/a").unwrap(), Some(b"2".to_vec()));
+    assert_eq!(f.settled(), Lsn(2));
+}
+
+#[test]
+fn a_read_that_fails_fails_the_step_even_when_the_projection_lets_the_error_go() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(&mut e, b"a", [Command::Deposit(5), Command::Deposit(7)]);
+    let commits = Arc::new(AtomicU64::new(0));
+    let store = SharedView::new(Box::new(Plain {
+        commits: commits.clone(),
+        failing: Arc::new(AtomicU32::new(1)),
+        ..Plain::default()
+    }));
+    let count = Count {
+        lets_errors_go: true,
+        ..Count::new(&store)
+    };
+    let seen = count.seen.clone();
+    let mut f = follower(&log, Box::new(count), &store);
+
+    // The projection counted the first deposit from zero and carried on;
+    // the step fails all the same, at the fact whose read failed.
+    assert!(matches!(
+        f.step(),
+        Err(EngineError::Store(StoreError::Io(_)))
+    ));
+    assert_eq!(*seen.lock().unwrap(), [Lsn(1)]);
+    assert_eq!(commits.load(Ordering::SeqCst), 0);
+    assert_eq!(view_get(&store, b"count/a").unwrap(), None);
+
+    catch_up(&mut f);
+    assert_eq!(*seen.lock().unwrap(), [Lsn(1), Lsn(1), Lsn(2)]);
+    assert_eq!(view_get(&store, b"count/a").unwrap(), Some(b"2".to_vec()));
+    assert_eq!(f.settled(), Lsn(2));
+}
+
+#[test]
+fn an_error_the_projection_returns_fails_the_step_and_the_next_step_is_given_the_same_records() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(&mut e, b"a", [Command::Deposit(5), Command::Deposit(7)]);
+    let store = SharedView::new(Box::new(MemViewStore::new()));
+    let count = Count::new(&store);
+    count.refusals.store(1, Ordering::SeqCst);
+    let seen = count.seen.clone();
+    let mut f = follower(&log, Box::new(count), &store);
+
+    assert!(matches!(
+        f.step(),
+        Err(EngineError::Store(StoreError::Invalid(_)))
+    ));
+    assert_eq!(*seen.lock().unwrap(), [Lsn(1)]);
+    assert_eq!(view_checkpoint(&store), Lsn::ZERO);
+
+    catch_up(&mut f);
+    assert_eq!(*seen.lock().unwrap(), [Lsn(1), Lsn(1), Lsn(2)]);
+    assert_eq!(view_get(&store, b"count/a").unwrap(), Some(b"2".to_vec()));
+}
+
+// ---- the bound on a step
+
+#[test]
+fn a_step_of_a_thousand_and_twenty_four_small_records_commits_them_all_at_once() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(&mut e, b"a", (0..1024).map(|_| Command::Pad(16)));
+    assert_eq!(e.durable(), Lsn(1024));
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let store = SharedView::new(Box::new(Recorded {
+        inner: Box::new(MemViewStore::new()),
+        commits: commits.clone(),
+    }));
+    let mut f = follower(&log, Box::new(Copies { slots: None }), &store);
+
+    assert!(f.step().unwrap());
+    assert!(!f.step().unwrap());
+    let commits = commits.lock().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].checkpoint, Lsn(1024));
+    assert_eq!(commits[0].keys.len(), 1024);
+}
+
+#[test]
+fn records_whose_changes_pass_the_cap_are_committed_in_steps_that_each_end_at_the_last_record_taken()
+ {
+    const RECORDS: u64 = 24;
+    const PAD: usize = 600 << 10;
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(&mut e, b"a", (0..RECORDS).map(|_| Command::Pad(PAD)));
+    assert_eq!(e.durable(), Lsn(RECORDS));
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let store = SharedView::new(Box::new(Recorded {
+        inner: Box::new(MemViewStore::new()),
+        commits: commits.clone(),
+    }));
+    let mut f = follower(&log, Box::new(Copies { slots: None }), &store);
+    catch_up(&mut f);
+
+    // The changes of one record. Six stay under the cap and seven pass it,
+    // so each step takes seven records but the last.
+    let one = 8 + entry(b"a", 1).len() + PAD;
+    assert!(6 * one < CAP && 7 * one >= CAP);
+    let commits = commits.lock().unwrap();
+    let checkpoints: Vec<u64> = commits.iter().map(|c| c.checkpoint.0).collect();
+    assert_eq!(checkpoints, [7, 14, 21, 24]);
+    let mut before = 0;
+    for commit in commits.iter() {
+        assert!(
+            commit.bytes < CAP + one,
+            "a step passes the cap by less than one record: {commit:?}"
+        );
+        // A commit holds the records after the one before it, up to its
+        // checkpoint and no further.
+        let want: Vec<Vec<u8>> = (before + 1..=commit.checkpoint.0)
+            .map(|lsn| entry(b"a", lsn))
+            .collect();
+        assert_eq!(commit.keys, want);
+        before = commit.checkpoint.0;
+    }
+
+    // The view ends as one big step would have left it.
+    assert_eq!(view_checkpoint(&store), Lsn(RECORDS));
+    for lsn in 1..=RECORDS {
+        let value = view_get(&store, &entry(b"a", lsn)).unwrap();
+        assert_eq!(value, Some(vec![0xAB; PAD]), "the entry of record {lsn}");
+    }
+}
+
+#[test]
+fn after_a_step_that_stops_at_the_cap_the_next_reads_at_most_twice_the_records_that_step_took() {
+    const RECORDS: u64 = 200;
+    const PAD: usize = 128 << 10;
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(&mut e, b"a", (0..RECORDS).map(|_| Command::Pad(PAD)));
+    assert_eq!(e.durable(), Lsn(RECORDS));
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let store = SharedView::new(Box::new(Recorded {
+        inner: Box::new(MemViewStore::new()),
+        commits: commits.clone(),
+    }));
+    let visited = Arc::new(AtomicU64::new(0));
+    let reader = Box::new(Counted {
+        inner: log.reopen().reader().unwrap(),
+        visited: visited.clone(),
+    });
+    // Four keys, each put over and over: the cap counts every put, so a
+    // step stops at the cap though its batch holds four entries.
+    let projection = Box::new(Copies { slots: Some(4) });
+    let mut f = ViewFollower::new(Arc::new(Ledger), projection, store.clone(), reader);
+
+    // For each step: the records the log handed out, and those the step
+    // took, which its checkpoint says.
+    let mut steps = Vec::new();
+    for _ in 0..100 {
+        let (read, at) = (visited.load(Ordering::SeqCst), f.settled());
+        if !f.step().unwrap() {
+            break;
+        }
+        steps.push((visited.load(Ordering::SeqCst) - read, f.settled().0 - at.0));
+    }
+
+    // A record's changes are 8 bytes, a key of 6 and 128 KiB: 31 of them
+    // stay under the cap and 32 pass it.
+    let taken: Vec<u64> = steps.iter().map(|&(_, taken)| taken).collect();
+    assert_eq!(taken, [32, 32, 32, 32, 32, 32, 8]);
+    assert!(commits.lock().unwrap().iter().all(|c| c.keys.len() <= 4));
+    // The first step reads as far as a step may; each after a step that
+    // stopped at the cap reads no more than twice what that step took.
+    assert_eq!(steps[0].0, RECORDS);
+    for pair in steps.windows(2) {
+        assert!(
+            pair[1].0 <= 2 * pair[0].1,
+            "a step read {} records after one that took {}",
+            pair[1].0,
+            pair[0].1
+        );
+    }
+    assert_eq!(view_checkpoint(&store), Lsn(RECORDS));
+    for slot in 0..4u64 {
+        let value = view_get(&store, format!("slot/{slot}").as_bytes()).unwrap();
+        assert_eq!(value, Some(vec![0xAB; PAD]));
+    }
+}
