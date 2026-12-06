@@ -55,7 +55,7 @@ use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
 
 use files::{BatchFiles, FileJob};
 
-mod files;
+pub(crate) mod files;
 
 /// Where a batch starts in its file. The sector before it holds the
 /// persist record.
@@ -65,7 +65,8 @@ pub const BATCH_AT: u64 = 512;
 /// is written to, until it is checked and installed.
 pub const RECEIVED_SNAPSHOT: &str = "received.part";
 
-const SECTOR: usize = 512;
+/// The size of a file's persist record.
+pub(crate) const SECTOR: usize = 512;
 
 /// The file a start copies the file of the log's last batch into before it
 /// renames the copy over that file. The start then makes it again, of
@@ -140,7 +141,8 @@ pub enum Held {
     },
 }
 
-fn read_all(file: &dyn File) -> io::Result<Vec<u8>> {
+/// All the bytes of `file`.
+pub(crate) fn read_all(file: &dyn File) -> io::Result<Vec<u8>> {
     let len = file.len()? as usize;
     let mut bytes = vec![0u8; len];
     let mut got = 0;

@@ -27,7 +27,7 @@ const SPARE_CHUNK: usize = 64 * 1024;
 
 /// What the persist record of a file holds.
 #[derive(Debug, PartialEq, Eq)]
-enum Record {
+pub(crate) enum Record {
     /// Zeros: it was never written.
     Zero,
     /// The header of the batch the file is for.
@@ -36,7 +36,9 @@ enum Record {
     Damaged,
 }
 
-fn record_of(bytes: &[u8], first: u64) -> Record {
+/// What the persist record of the file of the batch at `first` holds,
+/// given the file's bytes.
+pub(crate) fn record_of(bytes: &[u8], first: u64) -> Record {
     let sector = &bytes[..bytes.len().min(SECTOR)];
     if sector.iter().all(|b| *b == 0) {
         return Record::Zero;
@@ -52,7 +54,7 @@ fn record_of(bytes: &[u8], first: u64) -> Record {
 }
 
 /// The sector that records `frame` as complete: its header, then zeros.
-fn record_for(frame: &[u8]) -> [u8; SECTOR] {
+pub(crate) fn record_for(frame: &[u8]) -> [u8; SECTOR] {
     let mut sector = [0u8; SECTOR];
     let n = frame.len().min(BATCH_HEADER);
     sector[..n].copy_from_slice(&frame[..n]);

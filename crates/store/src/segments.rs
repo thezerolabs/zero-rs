@@ -74,6 +74,8 @@ use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::util::{parse_number, read_full, remove_if_present};
 use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
 
+mod park;
+
 /// The most units a segment may have: where a frame starts in its segment,
 /// and how long it is, are kept in 16 bits each of the index readers use.
 pub const MAX_SEGMENT_UNITS: u32 = u16::MAX as u32;
@@ -4384,6 +4386,434 @@ mod tests {
         assert_eq!(read, DiskDone::Read(Some(Bytes::new())));
         // Past the log's last position no batch starts.
         assert_eq!(store.run(DiskOp::Read { first: 5 }), DiskDone::Read(None));
+    }
+
+    /// The park's directory, as the simulated disk names it.
+    const PARKED: &str = "log/park";
+
+    /// Puts `bytes` into the park as the file of the batch at `first`,
+    /// durable with its name.
+    fn park_raw(disk: &SimDisk, first: u64, bytes: &[u8]) {
+        let dir = disk.dir(PARKED);
+        let mut file = dir.create(&crate::batches::batch_file(first)).unwrap();
+        file.write_at(0, bytes).unwrap();
+        file.sync().unwrap();
+        dir.sync().unwrap();
+    }
+
+    /// Parks the batch at `first` as the store parks one: `frame` after its
+    /// record, or, for a batch whose header is lost, the record that says
+    /// so.
+    fn park_at(disk: &SimDisk, first: u64, frame: Option<&[u8]>) {
+        park_raw(disk, first, &park::entry(frame));
+    }
+
+    /// The bytes of the park's file of the batch at `first`, if it has one.
+    fn parked_bytes(disk: &SimDisk, first: u64) -> Option<Vec<u8>> {
+        disk.read_file(PARKED, &crate::batches::batch_file(first))
+    }
+
+    /// The superblock of a replica that has committed and released
+    /// everything up to `base`, where the chain hash is `hash`.
+    fn based(base: u64, hash: u64) -> SuperblockState {
+        SuperblockState {
+            cluster_id: 9,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: Lsn(base),
+            commit_chain_hash: hash,
+            base: Lsn(base),
+            base_chain_hash: hash,
+            ..SuperblockState::default()
+        }
+    }
+
+    /// Starts a store on segments of sixteen units, stopped right after it
+    /// issued its step number `stop`, before the step is durable. Returns
+    /// whether it got through before that.
+    fn started(disk: &SimDisk, stop: u64) -> bool {
+        let start = SegmentStore::start(disk.dir(LOG), disk.dir(META), shape(16), Some(stop));
+        start.unwrap().is_some()
+    }
+
+    /// A release whose base falls inside a parked batch without a header
+    /// keeps the positions after the base. The superblock that sets the
+    /// base is durable before the file is named again after it, and a crash
+    /// between leaves the file under a name at or below the base: the start
+    /// names it again before it removes what was released, so the log goes
+    /// on from the position after the base. That holds with the segments
+    /// released before or by the superblock alone, with the new name made
+    /// and the sync that would keep it failed, and wherever a start is
+    /// stopped.
+    #[test]
+    fn a_release_inside_a_parked_run_without_a_header_keeps_what_follows_the_base() {
+        // Batches 1 to 4 in the segments; in the park, a run without a
+        // header from 5 to 8 and a whole batch at 9; and the superblock of a
+        // release through 6, with nothing done after it.
+        let parked = |seed: u64, released: bool| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 4, b"segments");
+            if released {
+                release(&mut store, &frames, 4);
+            }
+            let (nine, _) = frame(9, 0x9, b"parked");
+            park_at(&disk, 5, None);
+            park_at(&disk, 9, Some(&nine));
+            let op = DiskOp::Superblock(based(6, 0x6));
+            assert_eq!(store.run(op), DiskDone::Done);
+            drop(store);
+            disk.crash();
+            (disk, nine)
+        };
+        let reported = |found: &Boot| found_as(found) == vec![(7, false, false), (9, true, true)];
+        for (seed, released) in [(1590, true), (1591, false)] {
+            let (disk, nine) = parked(seed, released);
+            let (mut store, found, _) = boot(&disk);
+            assert!(reported(&found), "{released}: {:?}", found_as(&found));
+            assert_eq!(parked_bytes(&disk, 5), None, "{released}");
+            assert_eq!(parked_bytes(&disk, 7), Some(park::entry(None)));
+            let empty = DiskDone::Read(Some(Bytes::new()));
+            assert_eq!(store.run(DiskOp::Read { first: 7 }), empty);
+            assert_eq!(store.run(DiskOp::Read { first: 8 }), empty);
+            let whole = DiskDone::Read(Some(nine.clone()));
+            assert_eq!(store.run(DiskOp::Read { first: 9 }), whole);
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            assert!(
+                reported(&found),
+                "{released}, again: {:?}",
+                found_as(&found)
+            );
+        }
+        // The new name made, and the sync of the park that would keep it
+        // failed: a crash keeps either name.
+        for seed in 1592..1600 {
+            let (disk, _) = parked(seed, true);
+            let dir = disk.dir(PARKED);
+            let (from, to) = (crate::batches::batch_file(5), crate::batches::batch_file(7));
+            dir.rename(&from, &to).unwrap();
+            disk.fail_next_dir_syncs_in(PARKED, 1);
+            assert!(dir.sync().is_err());
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            assert!(reported(&found), "seed {seed}: {:?}", found_as(&found));
+        }
+        // The machine stops right after each step a start issues, before
+        // the step is durable.
+        for stop in 0.. {
+            let (disk, _) = parked(1600, false);
+            let through = started(&disk, stop);
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            assert!(reported(&found), "stop {stop}: {:?}", found_as(&found));
+            if through {
+                break;
+            }
+        }
+        // The run without a header is the park's last file, so nothing says
+        // where it ends: it is named after the base all the same.
+        let disk = formatted(1601);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 4, b"segments");
+        park_at(&disk, 5, None);
+        let op = DiskOp::Superblock(based(6, 0x6));
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        for _ in 0..2 {
+            let (_, found, _) = boot(&disk);
+            assert_eq!(found_as(&found), vec![(7, false, false)]);
+            assert_eq!(parked_bytes(&disk, 5), None);
+            assert_eq!(parked_bytes(&disk, 7), Some(park::entry(None)));
+            disk.crash();
+        }
+    }
+
+    /// A parked batch without a header that ends at or below the base was
+    /// released, and a start removes it: it empties the file and syncs it
+    /// before the name goes. Wherever the start is stopped, a crash that
+    /// brings the name back once the file was emptied brings back no bytes,
+    /// and no start reports the batch.
+    #[test]
+    fn a_released_parked_run_without_a_header_is_emptied_before_it_goes_and_never_comes_back() {
+        // Batches 1 to 4 in the segments, released; in the park, a run
+        // without a header from 5 to 6 and a whole batch at 7; and the
+        // superblock of a release of 6.
+        let parked = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 4, b"segments");
+            release(&mut store, &frames, 4);
+            let (seven, _) = frame(7, 0x7, b"parked");
+            park_at(&disk, 5, None);
+            park_at(&disk, 7, Some(&seven));
+            let op = DiskOp::Superblock(based(6, 0x6));
+            assert_eq!(store.run(op), DiskDone::Done);
+            drop(store);
+            disk.crash();
+            disk
+        };
+        let mut emptied = false;
+        for stop in 0.. {
+            let disk = parked(1610);
+            let through = started(&disk, stop);
+            disk.crash();
+            let left = parked_bytes(&disk, 5).map_or(0, |bytes| bytes.len());
+            if emptied {
+                assert_eq!(left, 0, "stop {stop}: the run's bytes came back");
+            }
+            emptied |= left == 0;
+            let (_, found, _) = boot(&disk);
+            assert_eq!(found_as(&found), vec![(7, true, true)], "stop {stop}");
+            assert_eq!(parked_bytes(&disk, 5), None, "stop {stop}");
+            if through {
+                break;
+            }
+        }
+        assert!(emptied, "no start removed the run");
+    }
+
+    /// Between the segments' end and the park's first batch no batch
+    /// starts, and a read there finds none. Inside a parked batch without a
+    /// header a batch may start, and a read there finds one with no bytes it
+    /// can vouch for, as a read inside such a batch in the segments does. A
+    /// parked batch is read whole, by the store and by a reader, which goes
+    /// on from the segments into the park.
+    #[test]
+    fn a_read_in_the_gap_before_the_park_finds_nothing_and_inside_a_parked_run_finds_no_bytes() {
+        let disk = formatted(1620);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 4, b"segments");
+        drop(store);
+        // Positions 5 and 6 are a gap; 7 and 8 one batch; 9 to 11 a run
+        // without a header; 12 a batch.
+        let (seven, _) = batch(7, 0x7, &[&b"seven"[..], &b"eight"[..]]);
+        let (twelve, _) = frame(12, 0xc, b"twelve");
+        park_at(&disk, 7, Some(&seven));
+        park_at(&disk, 9, None);
+        park_at(&disk, 12, Some(&twelve));
+        disk.crash();
+        let (mut store, found, _) = boot(&disk);
+        let mut wanted: Vec<(u64, bool, bool)> = (1..=4).map(|first| (first, true, true)).collect();
+        wanted.extend([(7, true, true), (9, false, false), (12, true, true)]);
+        assert_eq!(found_as(&found), wanted);
+        let empty = Some(Bytes::new());
+        let reads = [
+            (5, None),
+            (6, None),
+            (7, Some(seven.clone())),
+            (8, None),
+            (9, empty.clone()),
+            (10, empty.clone()),
+            (11, empty),
+            (12, Some(twelve.clone())),
+            (13, None),
+        ];
+        for (first, expected) in reads {
+            let got = store.run(DiskOp::Read { first });
+            assert_eq!(got, DiskDone::Read(expected), "a read at {first}");
+        }
+        let mut reader = store.reader();
+        assert_eq!(read(&mut reader, 1, 100).unwrap(), (records_of(&frames), 5));
+        assert_eq!(read(&mut reader, 5, 10).unwrap(), (Vec::new(), 5));
+        let parked = records_of(&[seven, twelve]);
+        assert_eq!(read(&mut reader, 7, 2).unwrap(), (parked[..2].to_vec(), 9));
+        assert!(matches!(
+            read(&mut reader, 9, 1),
+            Err(LogError::Corrupt { lsn: Lsn(9), .. })
+        ));
+        assert_eq!(
+            read(&mut reader, 12, 10).unwrap(),
+            (parked[2..].to_vec(), 13)
+        );
+    }
+
+    /// A start removes the park's copies of batches the segments hold, as
+    /// a removal that a crash cut short before its cut leaves them: whole,
+    /// torn, or the park's last file with neither its record nor the header
+    /// of its frame left, which says nothing of where it ends. Each is
+    /// emptied before its name goes, wherever the start is stopped. Where
+    /// the segments end in a write torn at the first position of a parked
+    /// batch, as a move back that a crash cut short leaves them, the parked
+    /// batch is reported in its place, the segments are not written, and a
+    /// read and a reader find the parked batch.
+    #[test]
+    fn a_start_removes_parked_copies_and_reports_a_parked_batch_over_a_torn_write_at_its_first() {
+        // Copies of 4, torn and without its record, and of 5 and 6, whole,
+        // below a parked batch at 8.
+        let copies = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 6, b"segments");
+            drop(store);
+            let torn = [&[0; 512][..], &frames[3][..frames[3].len() - 1]].concat();
+            park_raw(&disk, 4, &torn);
+            park_at(&disk, 5, Some(&frames[4]));
+            park_at(&disk, 6, Some(&frames[5]));
+            let (eight, _) = frame(8, 0x8, b"parked");
+            park_at(&disk, 8, Some(&eight));
+            disk.crash();
+            (disk, frames, eight)
+        };
+        let mut wanted: Vec<(u64, bool, bool)> = (1..=6).map(|first| (first, true, true)).collect();
+        wanted.push((8, true, true));
+        for stop in 0.. {
+            let (disk, frames, eight) = copies(1630);
+            let through = started(&disk, stop);
+            disk.crash();
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(found_as(&found), wanted, "stop {stop}");
+            for first in 4..=6 {
+                assert_eq!(parked_bytes(&disk, first), None, "stop {stop}: {first}");
+            }
+            let got = store.run(DiskOp::Read { first: 5 });
+            assert_eq!(got, DiskDone::Read(Some(frames[4].clone())), "stop {stop}");
+            let got = store.run(DiskOp::Read { first: 8 });
+            assert_eq!(got, DiskDone::Read(Some(eight)), "stop {stop}");
+            if through {
+                break;
+            }
+        }
+        // The park's last file is a copy of 6 that lost its record and the
+        // header of its frame.
+        for stop in 0.. {
+            let disk = formatted(1631);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 6, b"segments");
+            drop(store);
+            park_at(&disk, 5, Some(&frames[4]));
+            let lost = [&[0x33; 512][..], &frames[5][..20]].concat();
+            park_raw(&disk, 6, &lost);
+            disk.crash();
+            let through = started(&disk, stop);
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            assert_eq!(report(&found), want(&frames), "stop {stop}");
+            assert!(found.batches.iter().all(|b| b.intact), "stop {stop}");
+            for first in 5..=6 {
+                assert_eq!(parked_bytes(&disk, first), None, "stop {stop}: {first}");
+            }
+            if through {
+                break;
+            }
+        }
+        // The frame of 2 and the mark that covers it are lost: the segments
+        // end in a batch without a header at 2, which the park holds whole.
+        let disk = formatted(1632);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 2, b"moved back");
+        assert_eq!(place(&store, 2), (1, 5, 1));
+        drop(store);
+        for unit in [5, 6] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        park_at(&disk, 2, Some(&frames[1]));
+        disk.crash();
+        let before = file_bytes(&disk, 1);
+        for _ in 0..2 {
+            let (mut store, found, _) = boot_n(&disk, 12);
+            assert_eq!(report(&found), want(&frames));
+            assert!(found.batches.iter().all(|b| b.intact));
+            let got = store.run(DiskOp::Read { first: 2 });
+            assert_eq!(got, DiskDone::Read(Some(frames[1].clone())));
+            let mut reader = store.reader();
+            assert_eq!(read(&mut reader, 1, 2).unwrap(), (records_of(&frames), 3));
+            drop(store);
+            disk.crash();
+        }
+        assert_eq!(file_bytes(&disk, 1), before);
+        assert_eq!(parked_bytes(&disk, 2), Some(park::entry(Some(&frames[1]))));
+    }
+
+    /// A parked frame that is whole under a record never written is
+    /// recorded at start and reported whole. The park's last file, with no
+    /// record and a frame that fails its checks, is a write a crash cut
+    /// short: a start drops it, and empties it before its name goes. Both
+    /// hold wherever the start is stopped.
+    #[test]
+    fn a_start_records_a_whole_parked_frame_and_drops_a_torn_last_one_without_a_record() {
+        let parked = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 4, b"segments");
+            drop(store);
+            let (seven, _) = frame(7, 0x7, b"unrecorded");
+            let (nine, _) = frame(9, 0x9, b"torn");
+            park_raw(&disk, 7, &[&[0; 512][..], &seven[..]].concat());
+            park_raw(&disk, 9, &[&[0; 512][..], &nine[..nine.len() - 1]].concat());
+            disk.crash();
+            (disk, seven)
+        };
+        let mut wanted: Vec<(u64, bool, bool)> = (1..=4).map(|first| (first, true, true)).collect();
+        wanted.push((7, true, true));
+        for stop in 0.. {
+            let (disk, seven) = parked(1640);
+            let through = started(&disk, stop);
+            disk.crash();
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(found_as(&found), wanted, "stop {stop}");
+            let recorded = Some(park::entry(Some(&seven)));
+            assert_eq!(parked_bytes(&disk, 7), recorded, "stop {stop}");
+            assert_eq!(parked_bytes(&disk, 9), None, "stop {stop}");
+            let got = store.run(DiskOp::Read { first: 7 });
+            assert_eq!(got, DiskDone::Read(Some(seven)), "stop {stop}");
+            if through {
+                break;
+            }
+        }
+    }
+
+    /// A parked batch that starts inside a batch of the segments and ends
+    /// past them is a file no crash leaves: the start is refused, with
+    /// nothing changed.
+    #[test]
+    fn a_parked_batch_that_starts_inside_a_batch_of_the_segments_and_ends_past_them_is_refused() {
+        let disk = formatted(1650);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 2, b"segments");
+        let parent = check_batch(&frames[1]).unwrap().hash();
+        let (three, _) = batch(3, parent, &[&b"three"[..], &b"four"[..]]);
+        let op = DiskOp::Append {
+            first: 3,
+            frame: three,
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        let (four, _) = batch(4, 0x4, &[&b"four"[..], &b"five"[..]]);
+        park_at(&disk, 4, Some(&four));
+        disk.crash();
+        let before = file_bytes(&disk, 1);
+        let refused = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(16));
+        let kind = refused.err().map(|e| e.kind());
+        assert_eq!(kind, Some(io::ErrorKind::InvalidData));
+        assert_eq!(file_bytes(&disk, 1), before);
+        assert_eq!(parked_bytes(&disk, 4), Some(park::entry(Some(&four))));
+    }
+
+    /// While the park holds a batch, a release and a cut are refused, with
+    /// nothing changed, and the store stops.
+    #[test]
+    fn a_release_or_a_cut_is_refused_while_the_park_holds_a_batch() {
+        let disk = formatted(1660);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 4, b"segments");
+        drop(store);
+        let (seven, _) = frame(7, 0x7, b"parked");
+        park_at(&disk, 7, Some(&seven));
+        disk.crash();
+        for op in [DiskOp::Release { upto: 2 }, DiskOp::Truncate { after: 2 }] {
+            let (mut store, _, _) = boot(&disk);
+            assert_eq!(store.run(op), DiskDone::Failed);
+            assert!(store.stopped());
+            drop(store);
+            disk.crash();
+        }
+        let (_, found, _) = boot(&disk);
+        let mut wanted = want(&frames);
+        wanted.extend(want(&[seven]));
+        assert_eq!(report(&found), wanted);
     }
 
     #[test]
