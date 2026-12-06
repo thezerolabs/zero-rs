@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use zr_core::{Log, LogError, LogReader, Lsn, Records};
+use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, Records};
 use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
@@ -1674,6 +1674,10 @@ impl Log for Wal {
     /// through handles of its own and takes none of the log's locks.
     fn scrubber(&self) -> Option<Box<dyn zr_core::Scrub>> {
         Some(Box::new(crate::scrub::WalScrub::new(self.shared.clone())))
+    }
+
+    fn halt_handle(&self) -> Option<LogHalt> {
+        Some(LogHalt::new(Arc::new(AtomicBool::new(false))))
     }
 }
 

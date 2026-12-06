@@ -16,11 +16,11 @@ use zero_rs_runtime::{
     DirStorage, GroupConfig, Handle, Health, Inbound, Outcome, PeerLinks, ReplicaConfig, Runtime,
     RuntimeConfig, RuntimeError,
 };
-use zr_core::{Committed, IdemKey, Lsn, PartitionId, RefusalCode, Sink, SinkError};
+use zr_core::{Committed, Hooks, IdemKey, Lsn, PartitionId, RefusalCode, Sink, SinkError};
 use zr_io::{
     Dir, DirLock, Doorbell, Faults, File, IoBuf, Pending, SimClock, SimDisk, StdDir, StdOptions,
 };
-use zr_testkit::ledger::{Balance, Command, Ledger};
+use zr_testkit::ledger::{Balance, Command, Fact, Ledger};
 
 const MS: u64 = 1_000_000;
 
@@ -74,6 +74,8 @@ struct Gate {
     shut: Mutex<bool>,
     opened: Condvar,
     holding: AtomicUsize,
+    /// Writes-and-syncs held so far, in a directory that does not block.
+    held: AtomicUsize,
     made: Mutex<Made>,
 }
 
@@ -120,6 +122,12 @@ impl Gate {
     /// How many threads wait at the gate now.
     fn holding(&self) -> usize {
         self.holding.load(Ordering::SeqCst)
+    }
+
+    /// How many writes-and-syncs have been held so far, in a directory that
+    /// does not block.
+    fn held(&self) -> usize {
+        self.held.load(Ordering::SeqCst)
     }
 
     /// Waits until no thread waits at the gate.
@@ -293,6 +301,7 @@ impl File for StuckFile {
             self.gate.pass();
         } else if self.log && self.gate.is_shut() {
             self.held = Some((offset, buf));
+            self.gate.held.fetch_add(1, Ordering::SeqCst);
             return Ok(());
         }
         let done = self.inner.begin_write_sync(offset, buf);
@@ -1002,6 +1011,97 @@ fn what_a_partition_left_at_shutdown_says_as_it_ends_is_told_beside_that_it_was_
         reason.contains("left running at shutdown") && reason.contains("gave up"),
         "{:?}",
         left.ended
+    );
+}
+
+/// Hooks whose `after_commit` waits at a gate: the application's code,
+/// holding the partition's thread for as long as the gate is shut.
+struct HeldHooks(Arc<Gate>);
+
+impl Hooks<Ledger> for HeldHooks {
+    const AFTER_COMMIT: bool = true;
+
+    fn after_commit(&mut self, _lsn: Lsn, _key: &[u8], _facts: &[Fact]) {
+        self.0.pass();
+    }
+}
+
+/// A partition's thread left at shutdown in the application's code, an
+/// `after_commit` hook that does not return, with a batch built behind the
+/// one the hook is told of: once the hook returns, the thread writes
+/// nothing more, the batch built included.
+#[test]
+fn a_partition_left_at_shutdown_in_a_hook_writes_nothing_once_the_hook_returns() {
+    let disk = disk();
+    let gate = Arc::new(Gate::default());
+    let _opens = Opens(gate.clone());
+    let hook = Arc::new(Gate::default());
+    let _returns = Opens(hook.clone());
+    let runtime = {
+        let hook = hook.clone();
+        Runtime::builder(Ledger)
+            .partitions(1)
+            .configure(|cfg| {
+                cfg.shutdown_grace = GRACE;
+                cfg.stall_after = STALL_AFTER;
+            })
+            .storage(DirStorage::new(StuckDir::wrap(
+                disk.dir("data"),
+                &gate,
+                false,
+            )))
+            .hooks(move |_| HeldHooks(hook.clone()))
+            .start()
+            .unwrap()
+    };
+    let handle = runtime.handle();
+    assert_eq!(deposit(&handle, "a", 1), 1);
+
+    // The first batch is held by the disk, and the second is built behind
+    // it.
+    gate.shut();
+    hook.shut();
+    let _first = handle.command_once("a", IdemKey(2), Command::Deposit(1));
+    let start = Instant::now();
+    while gate.held() == 0 {
+        assert!(start.elapsed() < PATIENCE, "the first write never began");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _second = handle.command_once("b", IdemKey(3), Command::Deposit(1));
+    let waiting = || handle.stats_snapshot(0).unwrap().engine.waiting;
+    while waiting() < 2 {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the second batch was never built"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // The disk answers once the shutdown has begun: the hook told of the
+    // first batch holds the thread past the shutdown's bound.
+    let opener = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            gate.open();
+        })
+    };
+    shut_down(runtime, &gate);
+    opener.join().unwrap();
+    assert_eq!(hook.holding(), 1, "the thread was not held in the hook");
+    let while_left = handle.health();
+    assert_eq!(while_left.left_running, 1, "{while_left:?}");
+    let at_shutdown = gate.made();
+
+    hook.open();
+    hook.wait_empty();
+    wait_left_ended(&handle);
+    std::thread::sleep(Duration::from_millis(200));
+    let made = gate.made();
+    println!("at the shutdown {at_shutdown:?}, once the thread ended {made:?}");
+    assert_eq!(
+        made, at_shutdown,
+        "the thread left wrote to the log once the hook it was held in returned"
     );
 }
 

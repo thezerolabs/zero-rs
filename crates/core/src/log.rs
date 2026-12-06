@@ -3,6 +3,8 @@
 use crate::error::LogError;
 use crate::ids::Lsn;
 use crate::scrub::Scrub;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// A batch of record payloads laid end to end in one buffer.
@@ -246,6 +248,38 @@ pub trait Log: Send + 'static {
     /// log that has none; then nothing is read back.
     fn scrubber(&self) -> Option<Box<dyn Scrub>> {
         None
+    }
+
+    /// A handle that halts this log from another thread, if it can be
+    /// halted so. The default is `None`.
+    fn halt_handle(&self) -> Option<LogHalt> {
+        None
+    }
+}
+
+/// Halts a log from another thread than the one that writes it.
+///
+/// From the call on, the log begins nothing more on the disk: no write, no
+/// sync, no file made, removed or cut. Every later append, and a close,
+/// fails with [`LogError::Stopped`]. What it had begun already goes on to
+/// its end. A log that is halted stays so until it is opened again.
+///
+/// A runtime halts the log of a partition whose thread a shutdown left
+/// running: once the call the thread is held in returns, be it the disk's
+/// or the application's, the thread makes no other of the disk.
+#[derive(Clone, Debug)]
+pub struct LogHalt(Arc<AtomicBool>);
+
+impl LogHalt {
+    /// A handle that sets `flag`. The log reads it before each thing it
+    /// begins on the disk.
+    pub fn new(flag: Arc<AtomicBool>) -> LogHalt {
+        LogHalt(flag)
+    }
+
+    /// Halts the log.
+    pub fn halt(&self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
