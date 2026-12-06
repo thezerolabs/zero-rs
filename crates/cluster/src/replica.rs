@@ -746,6 +746,12 @@ pub struct Replica {
     /// nothing frees it of that (D382).
     kept_until: Nanos,
     primary_commit: u64,
+    /// No later than the head of the log its view started with, as far as
+    /// it knows: the head a primary started its view with, and for a
+    /// backup the least head the primary of its view has shown it, which
+    /// the start of the view gives exactly. Every batch any view before
+    /// this one committed is at or before it. `u64::MAX` until known.
+    view_head: u64,
     seen_round: u64,
     sent_ack: u64,
     echo: bool,
@@ -880,6 +886,7 @@ impl Replica {
             promised_until: 0,
             kept_until: 0,
             primary_commit: 0,
+            view_head: u64::MAX,
             seen_round: 0,
             sent_ack: 0,
             echo: false,
@@ -1712,6 +1719,52 @@ impl Replica {
         (self.status == Status::Normal).then(|| self.primary_of(self.view))
     }
 
+    /// The latest time, on its own clock, as of which it holds every batch
+    /// its group had committed a message's delay before, once its log is
+    /// applied through its commit point. `None` while it cannot say: outside
+    /// normal status, before its commit point has reached the head its view
+    /// started with (every batch an earlier view committed is at or before
+    /// that head, though the commit point a view starts with may be behind
+    /// it), and for a backup whose commit point is behind the primary's
+    /// latest it has heard of.
+    ///
+    /// A backup's is its last word from the primary of its view: the primary
+    /// sent it in that view, so no later view had begun, and with it the
+    /// primary's commit point, which the backup's has reached. A primary's is
+    /// the latest time by which f backups had answered it in this view (or
+    /// the view's start, which f + 1 replicas took part in), so that no
+    /// later view could have begun without one of them. A group of one
+    /// replica is its own quorum: [`Nanos::MAX`].
+    ///
+    /// A primary cut off from its quorum keeps sending to the backups it
+    /// still reaches until it gives its view up, twice the election timeout
+    /// after its last quorum, later under leases while those it counts on
+    /// last: a backup that hears it goes on answering with that word until
+    /// then, though a later view may have begun among the others.
+    pub fn confirmed(&self) -> Option<Nanos> {
+        if self.status != Status::Normal {
+            return None;
+        }
+        if !self.is_primary() {
+            return (self.primary_commit >= self.view_head && self.commit >= self.primary_commit)
+                .then_some(self.last_heard);
+        }
+        if self.commit < self.view_head {
+            return None;
+        }
+        if self.f == 0 {
+            return Some(Nanos::MAX);
+        }
+        // The f-th latest answer of the others, with no allocation: the
+        // latest time that at least f of them have answered at or after.
+        let me = self.cfg.replica as usize;
+        let others = || (0..self.heard.len()).filter(move |&j| j != me);
+        others()
+            .map(|j| self.heard[j])
+            .filter(|&t| others().filter(|&k| self.heard[k] >= t).count() >= self.f)
+            .max()
+    }
+
     // ----- Helpers -----
 
     fn primary_of(&self, view: u64) -> u16 {
@@ -2185,6 +2238,7 @@ impl Replica {
         self.sent.clear();
         self.blocked_since = None;
         self.primary_commit = 0;
+        self.view_head = u64::MAX;
         self.seen_round = 0;
         self.sent_ack = 0;
         self.echo = false;
@@ -2520,6 +2574,7 @@ impl Replica {
             return;
         }
         self.primary_commit = self.primary_commit.max(commit);
+        self.view_head = self.view_head.min(head);
         self.seen_round = self.seen_round.max(round);
         self.echo = true;
         if let Some(s) = self.sync.as_mut() {
@@ -2540,6 +2595,7 @@ impl Replica {
             return;
         }
         self.primary_commit = self.primary_commit.max(commit);
+        self.view_head = self.view_head.min(head);
         if let Some(s) = self.sync.as_mut() {
             s.goal = s.goal.max(head);
         }
@@ -3051,6 +3107,7 @@ impl Replica {
         self.leases.fill(0);
         self.heard.fill(now);
         self.sent.clear();
+        self.view_head = self.log.head();
         self.counters.views_started += 1;
         out.push(Output::Role {
             view: self.view,
@@ -3144,6 +3201,7 @@ impl Replica {
         self.clear_view_state(out);
         self.become_backup(now, out);
         self.primary_commit = commit;
+        self.view_head = self.view_head.min(head);
         if let Some(s) = self.sync.as_mut() {
             s.goal = head;
         }
