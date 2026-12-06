@@ -138,9 +138,19 @@ pub trait ViewReader: Send + Sync + 'static {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
 
     /// Calls `visit` with every entry whose key starts with `prefix`, in key
-    /// order, until it returns `false`. A commit that is ready to show its
-    /// batch may wait until `visit` is done, so `visit` should be quick, and
-    /// it must not read the same view.
+    /// order, until it returns `false`.
+    ///
+    /// A scan visits keys in ascending order, each once at most, and every
+    /// entry it visits had been committed when the store read it. It need
+    /// not show the view as it was at one moment: a store may read the
+    /// range a part at a time and call `visit` between the parts, and a
+    /// batch committed meanwhile then shows in the parts after it and not
+    /// in those before. A store may read the disk on the caller's thread.
+    ///
+    /// The readers of `MemViewStore` and `FileViewStore` call `visit` with
+    /// no lock held, so no commit waits for it, however long it takes, and
+    /// it may read the same view. A store that holds its commits back while
+    /// `visit` runs says so.
     fn scan(
         &self,
         prefix: &[u8],
@@ -153,21 +163,46 @@ pub trait ViewReader: Send + Sync + 'static {
 /// A projection is given the facts of each record in order, and its changes
 /// are committed to the view a batch of records at a time, together with
 /// the position they reach ([`ViewStore::commit`]). It may be given the
-/// same facts again: after a read of the log that failed, after a commit
-/// that failed, after a panic in `project`, and after a restart, it starts
-/// once more from the last position that was committed, and every fact
-/// after that position comes a second time. Changes that were not
-/// committed are dropped, so the view holds a fact's changes once however
-/// often the fact was projected, as long as `project` asks for the same
-/// changes each time.
+/// same facts again: after a read of the log or of the view that failed,
+/// after a commit that failed, after a panic in the projection, and after a
+/// restart, it starts once more from the last position that was committed,
+/// and every fact after that position comes a second time. Changes that
+/// were not committed are dropped, so the view holds a fact's changes once
+/// however often the fact was projected, as long as the projection asks
+/// for the same changes each time.
 ///
-/// `project` must therefore depend only on its arguments and on what the
-/// projection has committed to its view. A value it keeps in `self` from
-/// one call to the next and adds to, such as a running total, counts the
-/// repeated facts twice, and nothing tells a projection that a batch was
-/// committed or dropped. A put or a removal that follows from the fact's
-/// own content is always safe: it gives the same view however often it is
-/// asked for.
+/// A projection must therefore depend only on its arguments, the view it is
+/// given to read included. A value it keeps in `self` from one call to the
+/// next and adds to, such as a running total, counts the repeated facts
+/// twice, and nothing tells a projection that a batch was committed or
+/// dropped. A put or a removal that follows from the fact's own content is
+/// always safe: it gives the same view however often it is asked for.
+///
+/// # Reading the view
+///
+/// A projection whose changes depend on what its view holds, such as one
+/// that adds to a count, keeps a balance or moves an entry of an index,
+/// implements [`Projection::project_read`] and reads the view it is given
+/// there, and nowhere else. That view is the view as it stands after every
+/// fact before the one being projected, the changes of facts in the same
+/// batch included, which are not committed yet.
+///
+/// A reader of the store taken elsewhere, as in the closure that makes the
+/// projection and its store, shows only what is committed. Two facts on
+/// one key in one batch then both read the value from before the batch,
+/// and the change the second makes is made over that value, so the first
+/// is lost. A batch can hold many records, so this happens with any store
+/// and at any size of view.
+///
+/// A projection that reads its view only through `project_read`, and
+/// depends on nothing else but its arguments (no state kept from one call
+/// to the next, no clock, no blob store), builds the same view from the
+/// same log on every replica. A view store that can be repaired from
+/// another replica's copy of the view asks the application to declare
+/// this where the view is defined: the disk view's setting
+/// `reads_only_through_step`. Only a view that declares it is repaired
+/// that way, so a declaration that is not true gives replicas views that
+/// differ.
 pub trait Projection<A: App>: Send + 'static {
     /// A stable name, used for the projection's files.
     fn name(&self) -> &str;
@@ -175,7 +210,9 @@ pub trait Projection<A: App>: Send + 'static {
     /// Turns one committed fact into changes to the view.
     ///
     /// May be called again with a fact it was given before, as the trait's
-    /// documentation says, and must then ask for the same changes.
+    /// documentation says, and must then ask for the same changes. Whoever
+    /// drives a projection calls [`Projection::project_read`], whose
+    /// default calls this.
     fn project(&mut self, lsn: Lsn, at: Timestamp, key: &[u8], fact: &A::Fact, out: &mut ViewBatch);
 
     /// As [`Projection::project`], with `view` to read: the view as it

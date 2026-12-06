@@ -690,9 +690,15 @@ pub fn view_get(view: &SharedView, key: &[u8]) -> Result<Option<Vec<u8>>, StoreE
 }
 
 /// Visits the entries of a shared view whose keys start with `prefix`, in
-/// key order, until `visit` returns false. The view's follower may wait for
-/// `visit` to finish before it can show its next batch, so `visit` should be
-/// quick, and it must not read the same view.
+/// key order, until `visit` returns false.
+///
+/// With a store that has a reader ([`ViewStore::reader`]), this is the
+/// reader's scan ([`ViewReader::scan`]): with the stores of this
+/// workspace, the follower does not wait for `visit`, and `visit` may read
+/// the same view. With a store that has none, the scan runs under the
+/// follower's lock of the store: the follower waits for `visit` to finish
+/// before it can commit its next batch, so `visit` should be quick, and it
+/// must not read the same view.
 pub fn view_scan(
     view: &SharedView,
     prefix: &[u8],
