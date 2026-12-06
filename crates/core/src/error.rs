@@ -308,6 +308,7 @@ impl fmt::Display for Refusal {
                 write!(f, " (incarnation {incarnation}, which kept to {boundary})")?
             }
             (Some(incarnation), None) => write!(f, " (incarnation {incarnation})")?,
+            (None, Some(at)) if self.code == RefusalCode::Damaged => write!(f, " (at {at})")?,
             (None, _) => {}
         }
         if !self.detail.is_empty() {

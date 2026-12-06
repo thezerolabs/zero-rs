@@ -202,7 +202,10 @@
 //! is `zr1 reads 13` ([`frame::NOT_LEADER_PING`]), as clients did before
 //! the hello. To any other it sends code 2, `Stopped`, whose detail names
 //! the primary: like `NotLeader`, it leaves the outcome of a command that
-//! was waiting unknown (D360).
+//! was waiting unknown (D360). The same holds for code 16, `Damaged`, which
+//! ends a subscription that resumed from a position where the log cannot
+//! read back the history: any other client is sent code 12, `Internal`,
+//! whose detail names the position.
 //!
 //! ## Limits and what happens at them
 //!

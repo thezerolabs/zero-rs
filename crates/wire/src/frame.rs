@@ -115,9 +115,10 @@ pub const MAX_HELLO: usize = 1024;
 pub const CAP_BATCHES: u32 = 1;
 
 /// A capability: a client that names it reads the refusal code 13,
-/// `NotLeader`, with its hint. A server sends that code only to a client
-/// that named it, and `Stopped` to any other, since a zero-rs 0.2 client
-/// cannot read it (D360).
+/// `NotLeader`, with its hint, and the code 16, `Damaged`, with its
+/// position. A server sends those codes only to a client that named it, and
+/// `Stopped` and `Internal` in their place to any other, since a zero-rs
+/// 0.2 client cannot read them (D360).
 pub const CAP_NOT_LEADER: u32 = 2;
 
 /// A capability: a client that names it reads which promise an answer

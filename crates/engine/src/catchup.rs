@@ -85,7 +85,7 @@ pub enum CaughtUp {
     /// Every item of the part was handed to the subscriber.
     Done,
     /// The log no longer holds a record the part needed (D48), or could not
-    /// read it.
+    /// read it for another reason than damage, such as an I/O error.
     Released,
     /// The log holds a record the part needed and cannot read it back: it
     /// is damaged at this position. The subscriber is told so, as it is not
@@ -714,13 +714,23 @@ impl<T> CatchUpFollower<T> {
             Ok(_) => last.is_some(),
             Err(error) => {
                 let failed = failed_at(&error);
+                // Damage is not a history let go: resuming from the same
+                // position meets it again, so the subscriber is told what
+                // it is, and the driver shows it in health.
+                let how = match &error {
+                    EngineError::Log(LogError::Corrupt { lsn, .. }) => CaughtUp::Damaged(*lsn),
+                    _ => CaughtUp::Released,
+                };
                 let mut over: Vec<usize> = cohort
                     .into_iter()
                     .filter(|&k| failed.is_none_or(|at| self.jobs[k].next <= at))
                     .collect();
+                if !over.is_empty() && matches!(how, CaughtUp::Damaged(_)) {
+                    self.damage = Some(error.to_string());
+                }
                 over.sort_unstable();
                 for k in over.into_iter().rev() {
-                    self.finish(k, CaughtUp::Released);
+                    self.finish(k, how);
                 }
                 true
             }

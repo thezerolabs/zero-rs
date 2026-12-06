@@ -39,6 +39,10 @@ struct Cursor {
     next: Lsn,
     /// The chain hash that batch has to name for the batch before it.
     parent: u64,
+    /// The segment after this one in the log, as the last seek found it:
+    /// its sequence number and the position it starts at. No batch of this
+    /// segment may hold a record at or past that position (D481).
+    until: Option<(u64, Lsn)>,
 }
 
 /// Follows a [`Wal`](crate::Wal) from another thread. It only ever reads
@@ -63,25 +67,33 @@ impl WalReader {
         }
     }
 
-    /// Puts the cursor at or before the batch that holds `lsn`.
+    /// Puts the cursor at or before the batch that holds `lsn`, and tells it
+    /// where the segment after its own starts, as the log's list of
+    /// segments says now.
     fn seek(&mut self, lsn: Lsn) -> Result<(), LogError> {
-        let info = {
+        let (info, until) = {
             let segs = self.shared.segments();
             match segs.first() {
                 Some(first) if lsn >= first.first => {}
                 _ => return Err(LogError::OutOfRange(lsn)),
             }
-            segs[segs.partition_point(|s| s.first <= lsn) - 1]
+            let at = segs.partition_point(|s| s.first <= lsn) - 1;
+            (
+                segs[at],
+                segs.get(at + 1).map(|next| (next.seq, next.first)),
+            )
         };
-        if self
-            .cursor
-            .as_ref()
-            .is_some_and(|c| c.seq == info.seq && c.next <= lsn)
+        if let Some(c) = self.cursor.as_mut()
+            && c.seq == info.seq
+            && c.next <= lsn
         {
+            c.until = until;
             return Ok(());
         }
         // The cursor read an earlier segment past where this one starts, so
-        // the two hold the same positions, which no log writes (D481).
+        // the two hold the same positions, which no log writes (D481). The
+        // check of each batch against where the next segment starts stops a
+        // read before it gets here; this one stays as a backstop.
         if let Some(c) = self.cursor.as_ref()
             && c.seq < info.seq
             && c.next > info.first
@@ -130,6 +142,7 @@ impl WalReader {
             offset: SEG_HEADER as u64,
             next: info.first,
             parent: info.prev_chain_hash,
+            until,
         });
         Ok(())
     }
@@ -177,6 +190,24 @@ impl WalReader {
                         return Err(LogError::Corrupt {
                             lsn: c.next,
                             detail: why,
+                        });
+                    }
+                    // A batch that holds a record at or past where the next
+                    // segment starts is read no further than its header,
+                    // and none of its records is handed out, not even those
+                    // before that position: a batch is written whole and
+                    // read whole, and this one is in doubt (D481). The error
+                    // names where the next segment starts, as the check on
+                    // the way into it does.
+                    if let Some((seq, starts)) = c.until
+                        && batch.first.0 + batch.count as u64 > starts.0
+                    {
+                        return Err(LogError::Corrupt {
+                            lsn: starts,
+                            detail: format!(
+                                "segment {} runs past position {starts}, where segment {seq} starts",
+                                c.seq
+                            ),
                         });
                     }
                     let chained = c.format.chained();

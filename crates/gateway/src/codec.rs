@@ -30,8 +30,10 @@
 //!                  for code 13 (not leader) a var leader hint: 0 for none,
 //!                  n + 1 for replica n; for code 14 (position lost) a var
 //!                  incarnation and a u64 boundary; for code 15 (not caught
-//!                  up) a var incarnation; after a code this version does
-//!                  not know, whatever that code defines, which is skipped
+//!                  up) a var incarnation; for code 16 (damaged) a u64
+//!                  position, where the damage was met; after a code this
+//!                  version does not know, whatever that code defines, which
+//!                  is skipped
 //!   10 blob stored 32 bytes hash, u64 length
 //!   11 blob        32 bytes hash, u64 length, var+bytes body
 //!   14 promised    var incarnation, var durable_through, u8 inner tag, then
@@ -45,8 +47,8 @@
 //! wire: the gateway sets them.
 //!
 //! A decoder of zero-rs 0.2 fails on a refusal code it does not know, so
-//! code 13 goes only to a client that has said it reads it, and any other
-//! is sent what [`for_older_client`] makes of it (D360).
+//! codes 13 and 16 go only to a client that has said it reads them, and any
+//! other is sent what [`for_older_client`] makes of them (D360).
 //!
 //! A message's flag bits are of two classes. Bits 0 to 3 must be
 //! understood: a message with one this version does not know, like a
@@ -257,15 +259,23 @@ fn put_message(m: &Message, promised: bool, out: &mut Vec<u8>) {
 /// becomes one with code 2, `Stopped`: the one code it reads that, like
 /// `NotLeader`, leaves the outcome of a command that was waiting unknown.
 /// Its detail says what happened and names the primary, for a person to
-/// read (D360). Every other outbound is sent as it is: `None`.
+/// read (D360). One with code 16, `Damaged`, which ends a subscription and
+/// answers no command, becomes one with code 12, `Internal`, whose detail
+/// names the position of the damage. Every other outbound is sent as it
+/// is: `None`.
 pub fn for_older_client(outbound: &Outbound) -> Option<Outbound> {
-    match &outbound.reply {
-        Reply::Refused(refusal) if refusal.code == RefusalCode::NotLeader => Some(Outbound::new(
-            outbound.request,
-            Reply::Refused(Refusal::new(RefusalCode::Stopped, refusal.to_string())),
-        )),
-        _ => None,
-    }
+    let Reply::Refused(refusal) = &outbound.reply else {
+        return None;
+    };
+    let older = match refusal.code {
+        RefusalCode::NotLeader => RefusalCode::Stopped,
+        RefusalCode::Damaged => RefusalCode::Internal,
+        _ => return None,
+    };
+    Some(Outbound::new(
+        outbound.request,
+        Reply::Refused(Refusal::new(older, refusal.to_string())),
+    ))
 }
 
 /// The tag of a reply.
@@ -352,6 +362,9 @@ fn put_reply(reply: &Reply, out: &mut Vec<u8>) {
                     out.extend_from_slice(&r.boundary.unwrap_or(Lsn::ZERO).0.to_le_bytes());
                 }
                 RefusalCode::NotCaughtUp => put_var(out, u64::from(r.incarnation.unwrap_or(0))),
+                RefusalCode::Damaged => {
+                    out.extend_from_slice(&r.boundary.unwrap_or(Lsn::ZERO).0.to_le_bytes())
+                }
                 _ => {}
             }
         }
@@ -650,6 +663,7 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
                     boundary = Some(Lsn(r.u64()?));
                 }
                 RefusalCode::NotCaughtUp => incarnation = Some(r.incarnation()?),
+                RefusalCode::Damaged => boundary = Some(Lsn(r.u64()?)),
                 RefusalCode::Unknown => {
                     // A code from a newer peer may carry fields this version
                     // cannot read. The refusal is still a refusal (D303).

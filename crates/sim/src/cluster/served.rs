@@ -717,6 +717,10 @@ impl Served {
                 break;
             }
         }
+        // A part that met damage in the log ends its subscription with the
+        // damage and its position, which the history checks as it checks any
+        // end; the simulator keeps no health, so the error's text is not
+        // taken.
         while let Some((id, through, how)) = follower.take_done() {
             engine.caught_up(id, through, how);
         }

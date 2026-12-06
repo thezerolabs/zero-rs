@@ -1453,6 +1453,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         worked |= follower.step(&*shared.app, &mut |token, key, position, body| {
             deliver_item(shared, token, key, position, body, touched)
         });
+        // A part that met damage in the log ends its subscription with the
+        // damage and its position (`CaughtUp::Damaged`). This path keeps no
+        // notes of its followers in health, so the error's text, which
+        // `take_damage` would give, is not shown.
         while let Some((id, through, how)) = follower.take_done() {
             engine.caught_up(id, through, how);
             worked = true;

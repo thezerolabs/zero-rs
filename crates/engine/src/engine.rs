@@ -280,7 +280,10 @@ pub enum Outcome<A: App> {
     /// The subscription was ended by the engine because the partition
     /// stopped, or because its replica stopped being the primary of the
     /// partition's replication group, which the refusal says with
-    /// `NotLeader`. Nothing more follows for it.
+    /// `NotLeader`, or because the log is damaged where the history of a
+    /// subscription that resumed from a position is, which the refusal says
+    /// with `Damaged` and the position of the damage. Nothing more follows
+    /// for it.
     ///
     /// Like `Lagged`, this can reach a subscriber whose `Subscribed` never
     /// did, if the partition stopped before that was durable. A notice for a
@@ -2910,8 +2913,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
     /// Ends a catch-up no follower has a part of, and tells its subscriber
     /// what it has to hear: nothing if it has gone, `Lagged` if it fell
-    /// behind or its history is gone, and `Unsubscribed` for each
-    /// unsubscribe that waited (D276, D277).
+    /// behind or its history is gone, `Ended` with `Damaged` if the log is
+    /// damaged where its history is, and `Unsubscribed` for each unsubscribe
+    /// that waited (D276, D277).
     fn end_catch_up(&mut self, id: u64, how: CaughtUp) {
         let at = self.point_of_job(id);
         let Some(job) = self.remove_job(id) else {
@@ -2919,6 +2923,27 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         };
         let gate = self.gate();
         let released = how == CaughtUp::Released;
+        if let CaughtUp::Damaged(damaged) = how
+            && !job.dropped
+            && !job.lagged
+            && job.unsubscribes == 0
+        {
+            // Not `Lagged`: its history was not let go, and a resume from
+            // where it got to meets the same damage, which this names.
+            self.push_held(
+                at,
+                gate,
+                Class::Notice,
+                job.token.clone(),
+                Outcome::Ended {
+                    key: job.key.clone(),
+                    refusal: Refusal::damaged(
+                        damaged,
+                        "the log cannot read back a record this subscription needs",
+                    ),
+                },
+            );
+        }
         if !job.dropped && (job.lagged || (released && job.unsubscribes == 0)) {
             // Nothing published after the position was sent. For a history
             // that is gone, it is the first position the log holds (D48).
