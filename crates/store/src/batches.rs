@@ -2144,9 +2144,12 @@ mod tests {
             assert!(found.batches.iter().all(|b| b.intact), "round {round}");
             assert_eq!(found.batches[2].header, check_batch(&frame).ok());
             // The unsynced doubt mark created for the overwrite may lose its
-            // bytes across a machine crash; every other boot counter is zero.
+            // bytes or keep the pre-clear entry across a machine crash; every
+            // other boot counter is zero.
+            assert!(stats.in_doubt <= 1 && stats.marks_unread <= 1);
             assert_eq!(
                 BootStats {
+                    in_doubt: 0,
                     marks_unread: 0,
                     ..stats
                 },

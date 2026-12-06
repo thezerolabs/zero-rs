@@ -19,7 +19,7 @@ use common::{each, one_seed, soak_seeds, soak_steps, total};
 use zero_rs_sim::{
     BATCH_AT, CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR, ClusterConfig, ClusterFailure,
     ClusterPlan, ClusterReport, ClusterRule, ClusterWorld, LogStore, NetFaults, SIM_CLUSTER,
-    batch_file, run_cluster,
+    batch_file, batch_of, run_cluster,
 };
 use zr_cluster::{Body, Message, QueryMode, Role};
 use zr_core::{Lsn, Nanos};
@@ -2771,6 +2771,7 @@ fn a_write_that_hangs_on_a_backups_disk_holds_its_acknowledgement_while_the_grou
 /// a crash would undo.
 fn directory_in_doubt(cfg: ClusterConfig) -> bool {
     let seed = cfg.seed;
+    let is_batches = matches!(cfg.store, LogStore::Batches);
     let mut world = started(cfg);
     let p = world.primary().expect("a settled group has a primary");
     commit_writes(&mut world, p, 3);
@@ -2784,9 +2785,11 @@ fn directory_in_doubt(cfg: ClusterConfig) -> bool {
         crash_keep_cache: (1, 1),
         ..faults.clone()
     });
-    disk.fail_next_dir_syncs_in(CLUSTER_LOG_DIR, 1);
+    // The batch store retries a failed directory sync once before stopping.
+    let fail = if is_batches { 2 } else { 1 };
+    disk.fail_next_dir_syncs_in(CLUSTER_LOG_DIR, fail);
     let mut ms = 0;
-    while disk.stats_in(CLUSTER_LOG_DIR).failed_dir_syncs == 0 {
+    while disk.stats_in(CLUSTER_LOG_DIR).failed_dir_syncs < u64::from(fail) {
         assert!(
             ms < 2_000,
             "seed {seed}: replica {b} never synced its log's directory\n{}",
@@ -2801,14 +2804,19 @@ fn directory_in_doubt(cfg: ClusterConfig) -> bool {
         ms += 1;
     }
     // The replica has stopped and not started again yet.
+    let keep_name = |name: &String| !is_batches || batch_of(name).is_some();
     let shown: std::collections::BTreeSet<String> = disk
         .dir(CLUSTER_LOG_DIR)
         .list()
         .expect("a simulated directory lists its names")
         .into_iter()
+        .filter(keep_name)
         .collect();
-    let kept: std::collections::BTreeSet<String> =
-        disk.durable_names(CLUSTER_LOG_DIR).into_iter().collect();
+    let kept: std::collections::BTreeSet<String> = disk
+        .durable_names(CLUSTER_LOG_DIR)
+        .into_iter()
+        .filter(keep_name)
+        .collect();
     let doubted = shown != kept;
     settle(&mut world);
     disk.set_faults(Faults {
