@@ -328,6 +328,31 @@ mod tests {
     }
 
     #[test]
+    fn the_peers_refused_for_placing_keys_otherwise_are_counted_and_not_named() {
+        let server = ServerHealth {
+            edges: 1,
+            ..ServerHealth::default()
+        };
+        let mut health = serving();
+        for at in ["10.0.0.3", "10.0.0.4"] {
+            health.peers_refused.push(format!(
+                "replica 2 at {at} places keys over 8 partitions with no routing seed, and this \
+                 node over 4 partitions with no routing seed"
+            ));
+        }
+        // The rest of the group goes on without such a peer.
+        assert!(health.is_ok());
+        let body = health_json(&health, &server);
+        assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
+        assert!(
+            body.contains(",\"blobs\":0},\"peers_refused\":2,\"edges\":1,"),
+            "{body}"
+        );
+        // Where the group's replicas are is not told to whoever asks.
+        assert!(!body.contains("10.0.0."), "{body}");
+    }
+
+    #[test]
     fn a_stalled_partition_makes_the_server_degraded_and_says_how_long_it_has_waited() {
         let server = ServerHealth {
             edges: 1,
@@ -419,7 +444,7 @@ mod tests {
             "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
-             \"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":null,\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
+             \"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":null,\"peers_refused\":0,\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
     }
 
@@ -438,7 +463,7 @@ mod tests {
             "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
-             \"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":null,\"edges\":2,\"udp\":[],\
+             \"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":null,\"peers_refused\":0,\"edges\":2,\"udp\":[],\
              \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
         );
         // A UDP socket whose reads fail does not stop a server, and neither
