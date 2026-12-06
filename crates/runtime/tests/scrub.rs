@@ -3,10 +3,14 @@
 //! rate the configuration bounds; damage they find is in the health and in
 //! the counters, and nothing is repaired.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use zero_rs_runtime::{DirStorage, Handle, Outcome, Runtime, RuntimeError, Storage};
-use zr_core::{BlobRef, Log, PartitionId, SnapshotStore, StoreError};
+use zero_rs_runtime::{DirStorage, Handle, Outcome, ReplicaDirs, Runtime, RuntimeError, Storage};
+use zr_core::{
+    BlobRef, Log, LogError, LogReader, Lsn, PartitionId, Records, Scrub, SnapshotStore, StoreError,
+};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_store::MemSnapshotStore;
 use zr_testkit::MemLog;
@@ -242,6 +246,247 @@ fn a_scrub_rate_of_nought_reads_nothing_and_finds_nothing() {
         0x40
     ));
     std::thread::sleep(Duration::from_millis(300));
+    let stats = handle.stats_snapshot(0).unwrap();
+    assert_eq!((stats.scrub_passes, stats.scrub_bytes), (0, 0));
+    let health = handle.health();
+    assert!(health.is_ok(), "{health:?}");
+    runtime.shutdown();
+}
+
+/// What the logs of a [`Watched`] storage do: whether their readers may read
+/// yet, how many reads have returned, the furthest position a reader handed
+/// on, and the last position written.
+#[derive(Default)]
+struct Reads {
+    held: Mutex<bool>,
+    let_go: Condvar,
+    returned: AtomicU64,
+    furthest: AtomicU64,
+    written: AtomicU64,
+}
+
+impl Reads {
+    /// From now on a read waits until [`Reads::let_go`].
+    fn hold(&self) {
+        *self.held.lock().unwrap() = true;
+    }
+
+    fn let_go(&self) {
+        *self.held.lock().unwrap() = false;
+        self.let_go.notify_all();
+    }
+
+    /// Waits until the reads are let go, or for [`LONG`]: a test that fails
+    /// without letting them go fails on its assertions, not by hanging.
+    fn wait_until_let_go(&self) {
+        let held = self.held.lock().unwrap();
+        drop(
+            self.let_go
+                .wait_timeout_while(held, LONG, |held| *held)
+                .unwrap(),
+        );
+    }
+
+    fn returned(&self) -> u64 {
+        self.returned.load(Ordering::SeqCst)
+    }
+
+    fn furthest(&self) -> Lsn {
+        Lsn(self.furthest.load(Ordering::SeqCst))
+    }
+}
+
+/// Lets the reads go when a test ends, however it ends, so that a runtime
+/// dropped in a failing test does not wait for a reader that is held.
+struct LetGo(Arc<Reads>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        self.0.let_go();
+    }
+}
+
+/// Storage on a disk whose logs' readers are watched through [`Reads`]:
+/// the copy that snapshots are taken from and the subscriptions that catch
+/// up read through them. Everything else is the inner storage's.
+struct Watched {
+    inner: DirStorage,
+    reads: Arc<Reads>,
+}
+
+impl Storage for Watched {
+    fn check_partitions(&mut self, partitions: u32) -> Result<(), StoreError> {
+        self.inner.check_partitions(partitions)
+    }
+
+    fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
+        Ok(Box::new(WatchedLog {
+            log: self.inner.log(partition)?,
+            reads: self.reads.clone(),
+        }))
+    }
+
+    fn snapshots(
+        &mut self,
+        partition: PartitionId,
+    ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
+        self.inner.snapshots(partition)
+    }
+
+    fn replica(&mut self, partition: PartitionId) -> Result<ReplicaDirs, RuntimeError> {
+        self.inner.replica(partition)
+    }
+
+    fn write_direct(&mut self) -> Result<(), String> {
+        self.inner.write_direct()
+    }
+}
+
+struct WatchedLog {
+    log: Box<dyn Log>,
+    reads: Arc<Reads>,
+}
+
+impl Log for WatchedLog {
+    fn last(&self) -> Lsn {
+        self.log.last()
+    }
+
+    fn durable(&self) -> Lsn {
+        self.log.durable()
+    }
+
+    fn first(&self) -> Lsn {
+        self.log.first()
+    }
+
+    fn max_batch(&self) -> usize {
+        self.log.max_batch()
+    }
+
+    fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
+        self.log.begin_append(records)
+    }
+
+    fn begin_change(&mut self, record: &[u8]) -> Result<(), LogError> {
+        self.log.begin_change(record)
+    }
+
+    fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+        let done = self.log.poll_append();
+        if let Some(Ok(last)) = &done {
+            self.reads.written.fetch_max(last.0, Ordering::SeqCst);
+        }
+        done
+    }
+
+    fn wait_append(&mut self, timeout: Duration) {
+        self.log.wait_append(timeout);
+    }
+
+    fn wait_ends_on_bell(&self) -> bool {
+        self.log.wait_ends_on_bell()
+    }
+
+    fn shares_full_flushes(&self) -> bool {
+        self.log.shares_full_flushes()
+    }
+
+    fn replay(
+        &mut self,
+        from: Lsn,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        self.log.replay(from, visit)
+    }
+
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
+        self.log.release_before(lsn)
+    }
+
+    fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+        Ok(Box::new(WatchedReader {
+            reader: self.log.reader()?,
+            reads: self.reads.clone(),
+        }))
+    }
+
+    fn close(&mut self) -> Result<(), LogError> {
+        self.log.close()
+    }
+
+    fn scrubber(&self) -> Option<Box<dyn Scrub>> {
+        self.log.scrubber()
+    }
+}
+
+struct WatchedReader {
+    reader: Box<dyn LogReader>,
+    reads: Arc<Reads>,
+}
+
+impl LogReader for WatchedReader {
+    fn last(&self) -> Lsn {
+        self.reader.last()
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        self.reads.wait_until_let_go();
+        let furthest = &self.reads.furthest;
+        let read = self.reader.read(from, max, &mut |lsn, payload| {
+            visit(lsn, payload)?;
+            furthest.fetch_max(lsn.0, Ordering::SeqCst);
+            Ok(())
+        });
+        self.reads.returned.fetch_add(1, Ordering::SeqCst);
+        read
+    }
+
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
+        self.reader.release_before(lsn)
+    }
+}
+
+/// The copy that snapshots are taken from reads the log too. Held behind
+/// the damage until it is made, it reads it after: what the scrub at a rate
+/// of nought does is the same.
+#[test]
+fn a_scrub_rate_of_nought_reads_nothing_and_finds_nothing_while_a_follower_reads_behind_the_damage()
+{
+    let disk = disk();
+    let reads = Arc::new(Reads::default());
+    reads.hold();
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(Watched {
+            inner: DirStorage::new(disk.dir("node")).segment_size(SEGMENT),
+            reads: reads.clone(),
+        })
+        .configure(|cfg| {
+            cfg.scrub_interval = Duration::from_millis(1);
+            cfg.scrub_rate = 0;
+        })
+        .start()
+        .unwrap();
+    let _let_go = LetGo(reads.clone());
+    let handle = runtime.handle();
+    fill(&handle, &disk, 5);
+    assert_eq!(reads.furthest(), Lsn::ZERO, "a reader read while held");
+    assert!(disk.corrupt(
+        "node/p0000/log",
+        &segments(&disk)[0],
+        SEG_HEADER + FRAME_HEADER + 1,
+        0x40
+    ));
+    reads.let_go();
+    // Two reads have returned, so the first is over and the follower thread
+    // has done what it does after it.
+    wait_for("two reads", LONG, || reads.returned() >= 2);
     let stats = handle.stats_snapshot(0).unwrap();
     assert_eq!((stats.scrub_passes, stats.scrub_bytes), (0, 0));
     let health = handle.health();
