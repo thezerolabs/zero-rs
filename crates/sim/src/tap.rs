@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, Records};
+use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenDamage, Records, Scrub};
 
 /// Every record the engine has handed to the log, in order. Record `n` is at
 /// index `n - 1`. Shared between the tap and the history.
@@ -19,7 +19,9 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Sits between the engine and its log.
+/// Sits between the engine and its log, and hands the log every call of
+/// the trait: one left to the trait's default would give the default in
+/// place of what the log gives.
 pub(crate) struct Tap {
     inner: Box<dyn Log>,
     written: Written,
@@ -43,6 +45,10 @@ impl Log for Tap {
         self.inner.last()
     }
 
+    fn durable(&self) -> Lsn {
+        self.inner.durable()
+    }
+
     fn first(&self) -> Lsn {
         self.inner.first()
     }
@@ -62,6 +68,22 @@ impl Log for Tap {
         let result = self.inner.begin_append(records);
         if result.is_ok() {
             self.end += records.len() as u64;
+        }
+        result
+    }
+
+    fn begin_change(&mut self, record: &[u8]) -> Result<(), LogError> {
+        {
+            // A group record takes the next position, as a record of a
+            // batch does, and is copied before the log is asked for the
+            // same reason.
+            let mut written = lock(&self.written);
+            written.truncate(self.end as usize);
+            written.push(record.to_vec());
+        }
+        let result = self.inner.begin_change(record);
+        if result.is_ok() {
+            self.end += 1;
         }
         result
     }
@@ -102,14 +124,22 @@ impl Log for Tap {
         self.inner.close()
     }
 
+    fn scrubber(&self) -> Option<Box<dyn Scrub>> {
+        self.inner.scrubber()
+    }
+
     fn halt_handle(&self) -> Option<LogHalt> {
         self.inner.halt_handle()
+    }
+
+    fn damage_at_open(&self) -> Option<OpenDamage> {
+        self.inner.damage_at_open()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use zr_core::{OpenDamage, Scrub, ScrubDamage, ScrubStep};
+    use zr_core::{ScrubDamage, ScrubStep};
 
     use super::*;
 
