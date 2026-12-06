@@ -111,6 +111,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
             commit: 2,
             head: 6,
             head_hash: 5,
+            whole: true,
         },
         Body::StartView { commit: 2, head: 6 },
         Body::HeadersRequest { after: 4 },
