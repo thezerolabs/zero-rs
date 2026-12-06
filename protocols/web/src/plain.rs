@@ -270,7 +270,8 @@ impl PlainBinding {
             | Reply::Push { .. }
             | Reply::Lagged { .. }
             | Reply::Durable { .. }
-            | Reply::Boundaries { .. } => {
+            | Reply::Boundaries { .. }
+            | Reply::Withheld { .. } => {
                 error_response(500, "internal", "the reply does not fit the request")
             }
         }

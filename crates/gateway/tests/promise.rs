@@ -64,6 +64,10 @@ fn positioned() -> Vec<Reply> {
             topic: "room-9".into(),
             position: pos(2, 6),
         },
+        Reply::Withheld {
+            position: pos(4, 12),
+            len: 1 << 20,
+        },
     ]
 }
 

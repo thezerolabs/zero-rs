@@ -111,6 +111,31 @@ pub fn get_var(input: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
+/// Why [`read_var`] refused the front of its input. Every reader of the
+/// `var` form, the log's and the wire's, refuses for these reasons and no
+/// others, so each can say which. They are every way the form can be
+/// refused, so the set is closed: a reader matches it without a wildcard,
+/// and a reason added would be a change each reader has to take up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VarRefusal {
+    /// The input ends before the integer does.
+    EndsFirst,
+    /// The integer is in a longer form than its shortest: its last byte,
+    /// after the first, is zero.
+    NotShortest,
+    /// The integer is past 64 bits: its tenth byte is above one, or does
+    /// not end it.
+    Past64,
+}
+
+/// Reads an unsigned LEB128 integer from the front of `input` as
+/// [`get_var`] does, the value and the number of bytes used, and when it
+/// refuses says why.
+#[inline]
+pub fn read_var(input: &[u8]) -> Result<(u64, usize), VarRefusal> {
+    get_var(input).ok_or(VarRefusal::EndsFirst)
+}
+
 /// Reads a fact count or a fact length in the one form [`RecordWriter`]
 /// writes them: four bytes, the first three with the continuation bit and
 /// the last without. Any other form is refused.

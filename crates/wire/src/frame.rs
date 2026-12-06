@@ -131,6 +131,12 @@ pub const CAP_NOT_LEADER: u32 = 2;
 /// not among [`CAPABILITIES`]: a server of this version does not name it.
 pub const CAP_PROMISE: u32 = 8;
 
+/// A capability: a client that names it reads the reply `Withheld` (tag 17),
+/// which a server sends in place of the reply to a command it carried out
+/// when that reply does not fit a frame the client takes. To any other
+/// client it sends the refusal `Internal`, whose outcome is not known.
+pub const CAP_WITHHELD: u32 = 32;
+
 /// The capabilities this crate has.
 pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER;
 
@@ -2355,11 +2361,21 @@ mod tests {
             detail(parse_batch(&[1, 0, 0, 0, 0], &limits)),
             "entry 0 is 0 bytes; an entry is 1 to 63 bytes"
         );
+        // A length that does not end, that is past 64 bits, or that is in a
+        // longer form than its shortest: each is told as what it is.
+        assert_eq!(
+            detail(parse_batch(&[1, 0, 0, 0, 0x81], &limits)),
+            "entry 0 of 1 is missing its length"
+        );
         let mut body = vec![1, 0, 0, 0];
         body.extend_from_slice(&[0xff; 11]);
         assert_eq!(
             detail(parse_batch(&body, &limits)),
-            "entry 0 of 1 is missing its length"
+            "entry 0 of 1 has a length past 64 bits"
+        );
+        assert_eq!(
+            detail(parse_batch(&[1, 0, 0, 0, 0x81, 0x00, 7], &limits)),
+            "entry 0 of 1 has a length not in its shortest form"
         );
         // An entry of an outbound batch is held to the body of an OUTBOUND.
         let limits = FrameLimits {

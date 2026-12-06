@@ -126,7 +126,7 @@ fn the_hello_says_the_version_the_capabilities_and_the_largest_frame_taken() {
     assert_eq!(hello.version, VERSION);
     assert_eq!(
         hello.capabilities,
-        frame::CAP_BATCHES | frame::CAP_NOT_LEADER
+        frame::CAP_BATCHES | frame::CAP_NOT_LEADER | frame::CAP_WITHHELD
     );
     assert_eq!(hello.max_frame as usize, config.limits.max_outbound());
     assert!(codec.awaiting_hello());
@@ -143,7 +143,10 @@ fn the_hello_says_the_version_the_capabilities_and_the_largest_frame_taken() {
     };
     let (_, body) = greeting(small);
     let hello = ClientHello::parse(&body).unwrap();
-    assert_eq!(hello.capabilities, frame::CAP_NOT_LEADER);
+    assert_eq!(
+        hello.capabilities,
+        frame::CAP_NOT_LEADER | frame::CAP_WITHHELD
+    );
 
     // The hello goes first or not at all.
     let mut codec = ClientCodec::new(ClientConfig::default());
@@ -177,7 +180,7 @@ fn a_batch_goes_whole_only_to_a_server_that_said_it_takes_batches() {
     assert_eq!(codec.version(), VERSION);
     assert_eq!(
         codec.capabilities(),
-        frame::CAP_BATCHES | frame::CAP_NOT_LEADER
+        frame::CAP_BATCHES | frame::CAP_NOT_LEADER | frame::CAP_WITHHELD
     );
     codec.request_batch(&mut two_queries()).unwrap();
     assert_eq!(messages_and_batches(&sent(&mut codec)), (2, 1));
@@ -213,7 +216,7 @@ fn both_sides_speak_the_lower_of_their_two_versions() {
         // Capabilities this side does not have are not in use.
         assert_eq!(
             codec.capabilities(),
-            frame::CAP_BATCHES | frame::CAP_NOT_LEADER
+            frame::CAP_BATCHES | frame::CAP_NOT_LEADER | frame::CAP_WITHHELD
         );
         assert_eq!(codec.server_hello(), Some(&hello));
     }
@@ -474,4 +477,34 @@ fn a_field_of_a_servers_hello_this_version_does_not_know_is_skipped() {
     let mut zero = ours.encode();
     zero[4] = 0;
     assert_eq!(ClientHello::parse(&zero), None);
+}
+
+#[test]
+fn a_servers_hello_says_whether_a_fields_id_or_length_is_cut_overlong_or_past_64_bits() {
+    let why = |body: &[u8]| match ServerHello::parse(body) {
+        Err(FrameError::BadBody { detail, .. }) => detail,
+        other => panic!("expected a bad body, got {other:?}"),
+    };
+    let head = [2, 3, 0, 0, 0];
+    let with = |field: &[u8]| [&head[..], field].concat();
+    let mut past = vec![0xff; 9];
+    past.extend_from_slice(&[0x02, 0]);
+    for (field, want) in [
+        // An id, then a length, that ends with the body.
+        (&[0x81][..], "a field is cut short"),
+        (&[1, 0x81][..], "a field is cut short"),
+        // An id, then a length, in a longer form than its shortest.
+        (
+            &[0x81, 0x00, 1, 7][..],
+            "a field's id or length is not in its shortest form",
+        ),
+        (
+            &[1, 0x81, 0x00, 7][..],
+            "a field's id or length is not in its shortest form",
+        ),
+        // An id past 64 bits.
+        (&past[..], "a field's id or length is past 64 bits"),
+    ] {
+        assert_eq!(why(&with(field)), want, "{field:02x?}");
+    }
 }

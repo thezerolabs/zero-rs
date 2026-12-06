@@ -1,7 +1,7 @@
 //! The varints and lengths of the record format: each value has one
 //! encoding, and what the writer writes reads back as it was written.
 
-use zero_rs_core::record::{RecordView, RecordWriter, get_var, put_var};
+use zero_rs_core::record::{RecordView, RecordWriter, VarRefusal, get_var, put_var, read_var};
 use zero_rs_core::{IdemKey, Timestamp};
 
 /// `v` as an unsigned LEB128 integer of exactly `n` bytes, which is longer
@@ -73,6 +73,77 @@ fn every_value_reads_back_in_its_shortest_form() {
         );
         assert_eq!(get_var(&b), Some((v, b.len())), "{v}");
         assert_eq!(get_var(&b[..b.len() - 1]), None, "{v} cut short");
+    }
+}
+
+#[test]
+fn read_var_takes_what_get_var_takes_and_says_why_it_refuses_the_rest() {
+    for v in [0, 1, 127, 128, 16_383, 16_384, 1 << 63, u64::MAX] {
+        let mut b = Vec::new();
+        put_var(&mut b, v);
+        let n = b.len();
+        assert_eq!(read_var(&b), Ok((v, n)), "{v}");
+        b.push(0x05);
+        assert_eq!(read_var(&b), Ok((v, n)), "{v}, and more");
+        for cut in 0..n {
+            assert_eq!(
+                read_var(&b[..cut]),
+                Err(VarRefusal::EndsFirst),
+                "{v} cut to {cut} bytes"
+            );
+        }
+    }
+    // A longer form than the shortest, up to ten bytes, whatever follows.
+    for v in [0, 1, 127, 128, 16_383] {
+        let mut shortest = Vec::new();
+        put_var(&mut shortest, v);
+        for n in shortest.len() + 1..=10 {
+            let mut overlong = padded(v, n);
+            assert_eq!(
+                read_var(&overlong),
+                Err(VarRefusal::NotShortest),
+                "{v} in {n} bytes"
+            );
+            overlong.push(0x05);
+            assert_eq!(
+                read_var(&overlong),
+                Err(VarRefusal::NotShortest),
+                "{v} in {n} bytes, and more"
+            );
+        }
+    }
+    // A tenth byte above one, or one that says more follows.
+    for last in 2..=u8::MAX {
+        for low in [0x80, 0xff] {
+            let mut bytes = vec![low; 9];
+            bytes.push(last);
+            assert_eq!(
+                read_var(&bytes),
+                Err(VarRefusal::Past64),
+                "a tenth byte of {last:#04x}"
+            );
+            bytes.push(0x05);
+            assert_eq!(
+                read_var(&bytes),
+                Err(VarRefusal::Past64),
+                "{last:#04x}, and more"
+            );
+        }
+    }
+    assert_eq!(read_var(&[0xff; 9]), Err(VarRefusal::EndsFirst));
+    assert_eq!(read_var(&[0xff; 11]), Err(VarRefusal::Past64));
+    // Every input of two bytes, each told apart.
+    for a in 0..=u8::MAX {
+        for b in 0..=u8::MAX {
+            let want = match (a & 0x80, b) {
+                (0, _) => Ok((u64::from(a), 1)),
+                (_, 0) => Err(VarRefusal::NotShortest),
+                (_, 0x80..) => Err(VarRefusal::EndsFirst),
+                _ => Ok((u64::from(a & 0x7f) | (u64::from(b) << 7), 2)),
+            };
+            assert_eq!(read_var(&[a, b]), want, "{a:#04x} {b:#04x}");
+            assert_eq!(read_var(&[a, b]).ok(), get_var(&[a, b]));
+        }
     }
 }
 

@@ -40,6 +40,7 @@
 //!                  the inner tag's fields, without a request id
 //!   15 durable     var incarnation, u32 partition, u64 position
 //!   16 boundaries  var count, then for each: var incarnation, u64 boundary
+//!   17 withheld    u32 partition, u64 position, u64 length
 //! ```
 //!
 //! Integers are little-endian; `var` is an unsigned LEB128 integer. The
@@ -64,7 +65,7 @@
 //! a message's flag bit 4 asks for the memory point ([`Promise::Replicated`])
 //! and its bit 5 brings the incarnation of "after", a `var` of at most 32
 //! bits after the payload; the kinds 6 and 7 may be sent; and every reply
-//! that names a position (tags 1, 3, 5, 7 and 8) comes wrapped in tag 14,
+//! that names a position (tags 1, 3, 5, 7, 8 and 17) comes wrapped in tag 14,
 //! with the incarnation and the durable point it was sent with.
 //! [`decode_message_promised`], [`refusable_request_promised`],
 //! [`encode_message_promised`] and [`encode_promised`] read and write those
@@ -105,15 +106,19 @@ const DURABLE: u8 = 15;
 /// The tag of the answer to a boundaries request.
 const BOUNDARIES: u8 = 16;
 
+/// The tag of a command's reply that was not sent because it does not fit
+/// a frame the client takes.
+const WITHHELD: u8 = 17;
+
 /// Whether this version reads an outbound of tag `tag`.
 fn known_tag(tag: u8) -> bool {
-    matches!(tag, 1..=11 | PROMISED..=BOUNDARIES)
+    matches!(tag, 1..=11 | PROMISED..=WITHHELD)
 }
 
 /// Whether a reply of tag `tag` names a position, so that it comes wrapped
 /// where promises are read.
 fn names_position(tag: u8) -> bool {
-    matches!(tag, 1 | 3 | 5 | 7 | 8)
+    matches!(tag, 1 | 3 | 5 | 7 | 8 | WITHHELD)
 }
 
 /// Whether a kind is sent only where promises are read.
@@ -294,6 +299,7 @@ fn tag_of(reply: &Reply) -> u8 {
         Reply::Blob { .. } => 11,
         Reply::Durable { .. } => DURABLE,
         Reply::Boundaries { .. } => BOUNDARIES,
+        Reply::Withheld { .. } => WITHHELD,
     }
 }
 
@@ -390,6 +396,10 @@ fn put_reply(reply: &Reply, out: &mut Vec<u8>) {
                 put_var(out, u64::from(*incarnation));
                 out.extend_from_slice(&boundary.0.to_le_bytes());
             }
+        }
+        Reply::Withheld { position, len } => {
+            put_position(out, *position);
+            out.extend_from_slice(&len.to_le_bytes());
         }
     }
 }
@@ -713,6 +723,13 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
             }
             Reply::Boundaries { boundaries }
         }
+        WITHHELD => {
+            let position = r.position()?;
+            Reply::Withheld {
+                position,
+                len: r.u64()?,
+            }
+        }
         _ => return Err(CodecError::new("unknown outbound tag")),
     };
     r.end()?;
@@ -794,6 +811,10 @@ mod tests {
                 blob,
                 body: "data".into(),
             },
+            Reply::Withheld {
+                position: pos(4, 99),
+                len: 70_000,
+            },
         ];
         replies
             .into_iter()
@@ -810,6 +831,37 @@ mod tests {
             let got = decode_message(&Bytes::from(buf)).unwrap();
             assert_eq!(got, m);
         }
+    }
+
+    #[test]
+    fn an_integer_in_another_form_is_refused_for_its_form_and_a_message_cut_short_as_truncated() {
+        let mut bytes = Vec::new();
+        encode_message(&Message::command(7, "deposit", "acct-1", "5"), &mut bytes);
+        // The kind, the flags, then the request's id, 7, in one byte.
+        assert_eq!(bytes[2], 7);
+        let with_id = |id: &[u8]| Bytes::from([&bytes[..2], id, &bytes[3..]].concat());
+        let why = |src: Bytes| decode_message(&src).unwrap_err().0;
+        assert_eq!(decode_message(&with_id(&[7])).unwrap().request, 7);
+        assert_eq!(
+            why(with_id(&[0x87, 0x00])),
+            "message holds an integer not in its shortest form"
+        );
+        let mut past = vec![0xff; 9];
+        past.push(0x02);
+        assert_eq!(why(with_id(&past)), "message holds an integer past 64 bits");
+        assert_eq!(
+            why(Bytes::from(vec![bytes[0], bytes[1], 0x87])),
+            "message truncated"
+        );
+        // An outbound's alike.
+        let mut out = Vec::new();
+        encode_outbound(&Outbound::new(7, Reply::Signalled), &mut out);
+        assert_eq!(out[1], 7);
+        let overlong = Bytes::from([&out[..1], &[0x87, 0x00][..], &out[2..]].concat());
+        assert_eq!(
+            decode_outbound(&overlong).unwrap_err().0,
+            "message holds an integer not in its shortest form"
+        );
     }
 
     #[test]

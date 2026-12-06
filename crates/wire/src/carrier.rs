@@ -1201,7 +1201,8 @@ impl WireCarrier {
             | Reply::BlobStored { .. }
             | Reply::Blob { .. }
             | Reply::Durable { .. }
-            | Reply::Boundaries { .. } => self.release(),
+            | Reply::Boundaries { .. }
+            | Reply::Withheld { .. } => self.release(),
         }
     }
 

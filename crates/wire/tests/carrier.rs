@@ -14,6 +14,7 @@ use zero_rs_wire::{
 use zr_core::{
     BlobRef, IdemKey, Lsn, Nanos, PartitionId, Position, Refusal, RefusalCode, RoutingHash,
 };
+use zr_gateway::message::Promised;
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
     BLOB_LOAD, BLOB_STORE, Backend, Budget, Carrier, Checks, CloseReason, ConnEvent, ConnInfo,
@@ -1349,9 +1350,11 @@ fn an_oversize_frame_is_refused_from_its_header_alone() {
         max_blob_frame: 5000,
         ..WireConfig::default()
     };
-    // A message or a blob to store up to four times its limit is refused on
-    // its own, once its body has been passed over: see
-    // a_message_one_byte_over_the_frame_limit_is_refused_and_the_others_are_answered.
+    // A message up to four times its limit, and the first blob to store up
+    // to twice its limit, is refused on its own, once its body has been
+    // passed over: see
+    // a_message_one_byte_over_the_frame_limit_is_refused_and_the_others_are_answered
+    // and a_first_blob_to_store_up_to_twice_its_limit_is_refused_alone_and_the_connection_stays.
     let cases = [
         (header(8001, frame::MESSAGE), "over the limit of 2000"),
         (header(20001, frame::STORE_BLOB), "over the limit of 5000"),
@@ -4576,6 +4579,72 @@ fn a_message_one_byte_over_the_frame_limit_is_refused_and_the_others_are_answere
     assert!(rig.carrier.is_open());
 }
 
+/// The limits of the tests of blobs to store that are too large.
+fn blob_limits() -> WireConfig {
+    WireConfig {
+        max_frame: 2000,
+        max_blob_frame: 5000,
+        ..WireConfig::default()
+    }
+}
+
+/// The goodbye's detail for a `STORE_BLOB` of `len` over the limit of 5000.
+fn blob_over(len: usize) -> String {
+    format!(
+        "frame of type {} has length {len}, over the limit of 5000",
+        frame::STORE_BLOB
+    )
+}
+
+#[test]
+fn a_first_blob_to_store_up_to_twice_its_limit_is_refused_alone_and_the_connection_stays() {
+    let mut rig = Rig::open(blob_limits());
+    // Exactly twice the limit, then a command.
+    let mut bytes = blob_frame(1, 10_000 - 11);
+    assert_eq!(bytes.len() - 4, 10_000);
+    bytes.extend_from_slice(&message_frame(&command(2)));
+    for piece in bytes.chunks(700) {
+        rig.send(piece);
+    }
+    let events = rig.read();
+    assert_eq!(refusal_code(&events, 1), Some(RefusalCode::TooLarge));
+    assert_eq!(rig.gateway.messages, vec![command(2)]);
+    assert!(rig.gateway.stored.is_empty());
+    assert!(rig.carrier.is_open());
+    // A message too large is not a blob: it is still refused alone.
+    let mut message = Message::command(3, "n", "k", Vec::new());
+    let overhead = message_frame(&message).len() - 4;
+    message.payload = Bytes::from(vec![3u8; 2000 - overhead]);
+    rig.send(&message_frame(&message));
+    assert_eq!(refusal_code(&rig.read(), 3), Some(RefusalCode::TooLarge));
+    assert!(rig.carrier.is_open());
+}
+
+#[test]
+fn a_blob_to_store_of_more_than_twice_its_limit_ends_the_connection_at_its_header() {
+    let mut rig = Rig::open(blob_limits());
+    rig.send(&header(10_001, frame::STORE_BLOB));
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+    assert!(before.is_empty(), "{before:?}");
+    assert_eq!(detail, blob_over(10_001));
+}
+
+#[test]
+fn a_second_blob_to_store_over_its_limit_ends_the_connection_at_its_header() {
+    let mut rig = Rig::open(blob_limits());
+    // One byte over, refused alone; a command; then the header of a second
+    // one byte over.
+    let mut bytes = blob_frame(1, 5001 - 11);
+    assert_eq!(bytes.len() - 4, 5001);
+    bytes.extend_from_slice(&message_frame(&command(2)));
+    bytes.extend_from_slice(&header(5001, frame::STORE_BLOB));
+    rig.send(&bytes);
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+    assert_eq!(refusal_code(&before, 1), Some(RefusalCode::TooLarge));
+    assert_eq!(detail, blob_over(5001));
+    assert_eq!(rig.gateway.messages, vec![command(2)]);
+}
+
 #[test]
 fn the_largest_requests_the_default_gateway_limits_allow_fit_the_default_frames() {
     let gateway = Limits::default();
@@ -4667,7 +4736,7 @@ fn the_server_speaks_the_lower_of_its_version_and_the_clients_and_says_its_limit
             server_hello(&mut rig),
             ServerHello {
                 version: VERSION,
-                capabilities: frame::CAP_BATCHES | frame::CAP_NOT_LEADER,
+                capabilities: frame::CAP_BATCHES | frame::CAP_NOT_LEADER | frame::CAP_WITHHELD,
                 max_frame: n(limits.max_frame),
                 max_blob_frame: n(limits.max_blob_frame),
                 max_batch_frame: n(limits.max_batch_frame),
@@ -4798,6 +4867,135 @@ fn not_leader_goes_to_a_client_whose_hello_names_it_and_to_no_other() {
         rig.drive();
         assert_eq!(rig.read(), vec![reply_event(1, Reply::Refused(got))]);
     }
+}
+
+/// A connection to a server set to name `server`, whose client says hello
+/// naming `capabilities` and taking frames of up to 4096 bytes.
+fn taking_4096(server: u32, capabilities: u32) -> Rig {
+    let mut rig = Rig::open(WireConfig {
+        capabilities: server,
+        ..WireConfig::default()
+    });
+    let hello = ClientHello {
+        version: VERSION,
+        capabilities,
+        max_frame: 4096,
+    };
+    rig.send(&ping_frame(&hello.encode()));
+    server_hello(&mut rig);
+    rig
+}
+
+/// The reply to a command carried out, of `len` bytes, at position 7.
+fn accepted(len: usize) -> Reply {
+    Reply::Accepted {
+        position: position(7),
+        body: Bytes::from(vec![b'r'; len]),
+    }
+}
+
+#[test]
+fn a_reply_to_a_command_carried_out_that_does_not_fit_is_withheld_to_a_client_that_reads_it() {
+    let mut rig = taking_4096(WireConfig::default().capabilities, frame::CAP_WITHHELD);
+    for request in 1..=3 {
+        rig.send(&message_frame(&command(request)));
+    }
+    // The reply; the same reply again, as the server answers the command
+    // sent again with its key; and a reply that fits, which goes as it is.
+    rig.deliver(1, accepted(5000));
+    rig.deliver(2, accepted(5000));
+    rig.deliver(3, accepted(100));
+    let withheld = Reply::Withheld {
+        position: position(7),
+        len: 5000,
+    };
+    assert_eq!(
+        rig.read(),
+        vec![
+            reply_event(1, withheld.clone()),
+            reply_event(2, withheld),
+            reply_event(3, accepted(100)),
+        ]
+    );
+    // It is not a reply withheld for want of the promise capability.
+    assert_eq!(rig.carrier.withheld(), 0);
+    assert_eq!(rig.counts(), (0, 0));
+    assert!(rig.carrier.is_open());
+}
+
+#[test]
+fn a_reply_to_a_command_carried_out_that_does_not_fit_is_refused_as_internal_where_withheld_is_not_read()
+ {
+    // A client that does not name it, and a server that does not.
+    let without = frame::CAP_BATCHES | frame::CAP_NOT_LEADER;
+    for mut rig in [
+        taking_4096(WireConfig::default().capabilities, frame::CAP_NOT_LEADER),
+        taking_4096(without, frame::CAP_NOT_LEADER | frame::CAP_WITHHELD),
+    ] {
+        rig.send(&message_frame(&command(1)));
+        rig.deliver(1, accepted(5000));
+        let events = rig.read();
+        assert_eq!(
+            refusal_code(&events, 1),
+            Some(RefusalCode::Internal),
+            "{events:?}"
+        );
+        assert!(rig.carrier.is_open());
+    }
+    // A client of version 1, which says no hello.
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&command(1)));
+    rig.deliver(1, accepted(frame::LEGACY_MAX_OUTBOUND));
+    let events = rig.read_all();
+    assert_eq!(refusal_code(&events, 1), Some(RefusalCode::Internal));
+}
+
+#[test]
+fn a_withheld_reply_goes_to_a_client_that_does_not_read_it_as_internal() {
+    let mut rig = taking_4096(WireConfig::default().capabilities, frame::CAP_NOT_LEADER);
+    rig.send(&message_frame(&command(1)));
+    rig.deliver(
+        1,
+        Reply::Withheld {
+            position: position(7),
+            len: 5000,
+        },
+    );
+    let events = rig.read();
+    assert_eq!(
+        refusal_code(&events, 1),
+        Some(RefusalCode::Internal),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_withheld_reply_is_wrapped_with_where_its_partition_stood_where_promises_are_read() {
+    let server = WireConfig::default().capabilities | frame::CAP_PROMISE;
+    let mut rig = taking_4096(server, frame::CAP_PROMISE | frame::CAP_WITHHELD);
+    rig.send(&message_frame(&command(1)));
+    let promised = Promised {
+        incarnation: 2,
+        durable_through: Lsn(5),
+    };
+    let out = Outbound {
+        request: 1,
+        reply: accepted(5000),
+        promised: Some(promised),
+    };
+    rig.carrier
+        .deliver(&mut rig.server, &mut rig.gateway, out, rig.now);
+    assert_eq!(
+        rig.read(),
+        vec![ClientEvent::Outbound(Outbound {
+            request: 1,
+            reply: Reply::Withheld {
+                position: position(7),
+                len: 5000,
+            },
+            promised: Some(promised),
+        })]
+    );
 }
 
 #[test]

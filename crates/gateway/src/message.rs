@@ -431,6 +431,18 @@ pub enum Reply {
         /// The incarnations and their boundaries.
         boundaries: Vec<(u32, Lsn)>,
     },
+    /// The command was accepted and its facts are durable, as
+    /// [`Reply::Accepted`] says, but its reply does not fit a frame the
+    /// client takes, so it is not sent. A carrier sends this in place of
+    /// the reply only to a client that has said it reads it. Sending the
+    /// command again with the same idempotency key gets the same answer and
+    /// does not carry it out again.
+    Withheld {
+        /// Where its record is in the log.
+        position: Position,
+        /// The length of the reply that was not sent, in bytes.
+        len: u64,
+    },
 }
 
 impl Reply {
@@ -442,16 +454,17 @@ impl Reply {
 
     /// The position of a reply that names one from the log, which a client
     /// that reads promises gets with where the partition stood: an accepted
-    /// command, an answer, a subscription, a push and a lag. `None` for every
-    /// other reply, [`Reply::Durable`] among them, which carries its
-    /// incarnation itself.
+    /// command, an answer, a subscription, a push, a lag and a withheld
+    /// reply. `None` for every other reply, [`Reply::Durable`] among them,
+    /// which carries its incarnation itself.
     pub fn position(&self) -> Option<Position> {
         match self {
             Reply::Accepted { position, .. }
             | Reply::Answer { position, .. }
             | Reply::Subscribed { position }
             | Reply::Push { position, .. }
-            | Reply::Lagged { position, .. } => Some(*position),
+            | Reply::Lagged { position, .. }
+            | Reply::Withheld { position, .. } => Some(*position),
             Reply::Rejected { .. }
             | Reply::Signalled
             | Reply::Unsubscribed
