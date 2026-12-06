@@ -343,10 +343,19 @@ impl HttpBinding for PlainBinding {
         })
     }
 
-    fn start(&self, request: HttpRequest, _conn: &ConnInfo) -> Step {
+    fn start(&self, request: HttpRequest, conn: &ConnInfo) -> Step {
         let Some(route) = Route::of(&request.path) else {
             return Step::Respond(error_response(404, "notfound", "no such resource"));
         };
+        if !matches!(route, Route::Health)
+            && conn.verified_name.is_some()
+            && has_malformed_authorization(&request.headers)
+        {
+            return Step::Respond(
+                error_response(401, "unauthorized", "invalid credential")
+                    .header("www-authenticate", "Bearer"),
+            );
+        }
         let method = request.method_str();
         let reading = matches!(method, "GET" | "HEAD");
         let outcome = match route {
@@ -565,6 +574,24 @@ pub fn bearer_token(headers: &Headers) -> Bytes {
         return Bytes::new();
     }
     value.slice_ref(trimmed[space..].trim_ascii_start())
+}
+
+/// Whether the request carries one or more `authorization` headers that do not
+/// form a single non-empty `Bearer <token>` credential.
+fn has_malformed_authorization(headers: &Headers) -> bool {
+    let mut all = headers.get_all("authorization");
+    let Some(first) = all.next() else {
+        return false;
+    };
+    if all.next().is_some() {
+        return true;
+    }
+    let trimmed = first.trim_ascii();
+    let Some(space) = trimmed.iter().position(|&b| b == b' ') else {
+        return true;
+    };
+    !trimmed[..space].eq_ignore_ascii_case(b"bearer")
+        || trimmed[space..].trim_ascii_start().is_empty()
 }
 
 /// Reads a position written as `<partition>:<lsn>`, both in decimal.

@@ -14,7 +14,9 @@ use zr_gateway::{
 use crate::failures::{DEFAULT_FAILURE_LIMIT, DEFAULT_MAX_SOURCES, FailureLimit, Failures, Source};
 use crate::keys::Keys;
 use crate::revoked::{FOREVER, RevokeError, Revoked};
-use crate::token::{self, MAX_AUDIENCE_LEN, MAX_RAW_LEN, TokenError, TokenId, View};
+use crate::token::{
+    self, MAX_AUDIENCE_LEN, MAX_PRINCIPAL_LEN, MAX_RAW_LEN, TokenError, TokenId, View,
+};
 
 /// The most listeners a [`TokenAuth`] keeps a name for.
 pub const MAX_AUDIENCES: usize = 64;
@@ -726,10 +728,16 @@ impl Check for TokenAuth {
         if message.credential.is_empty() {
             if self.trust_client_certs
                 && let Some(name) = ctx.conn.verified_name.as_deref()
-                && !name.as_str().is_empty()
-                && !name.as_str().chars().any(char::is_control)
             {
-                message.principal = name.to_string().into_bytes().into();
+                let raw = name.as_str();
+                if raw.is_empty() || raw.chars().any(char::is_control) {
+                    return refuse(DETAIL_INVALID);
+                }
+                let typed = name.to_string();
+                if typed.len() > MAX_PRINCIPAL_LEN {
+                    return refuse(DETAIL_INVALID);
+                }
+                message.principal = typed.into_bytes().into();
                 return Verdict::Pass;
             }
             if !self.anonymous {

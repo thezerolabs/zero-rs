@@ -35,7 +35,7 @@ use std::time::Instant;
 
 use mio::Waker;
 use zr_core::Timestamp;
-use zr_gateway::{ChangeRefusal, ConnInfo, Reply};
+use zr_gateway::{ChangeRefusal, ConnInfo, Message, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_transport::{CertTable, ClientCerts, ServerCerts};
 use zr_web::error::{error_response, json_string, refusal_name};
@@ -512,11 +512,20 @@ enum TokenOutcome {
     },
 }
 
+const MAX_REFUSAL_DETAIL: usize = 2048;
+
+fn cap_detail(mut detail: String) -> String {
+    if detail.len() > MAX_REFUSAL_DETAIL {
+        detail.truncate(detail.floor_char_boundary(MAX_REFUSAL_DETAIL));
+    }
+    detail
+}
+
 fn outcome_of_change(result: Result<Applied, ChangeError>) -> TokenOutcome {
     match result {
         Ok(applied) => TokenOutcome::Applied(applied),
         Err(err) => {
-            let detail = err.to_string();
+            let detail = cap_detail(err.to_string());
             let (reason, refusal_code, leader, unwritten_keys) = match err {
                 ChangeError::Refused {
                     reason: ChangeRefusal::Full,
@@ -575,7 +584,7 @@ fn outcome_of_reload(result: Result<Applied, ReloadKeysError>) -> TokenOutcome {
             refusal_code: None,
             leader: None,
             unwritten_keys: Vec::new(),
-            detail: why,
+            detail: cap_detail(why),
         },
         Err(ReloadKeysError::Change(err)) => outcome_of_change(Err(err)),
     }
@@ -611,6 +620,9 @@ impl Admin {
     /// that reload reads the files after the request came.
     fn ask_tls(&self, job: Job) -> Option<u64> {
         let mut queue = self.queue();
+        if queue.stop || queue.exited {
+            return None;
+        }
         if let Some(Work::Tls(number, waiting)) = queue.work.back()
             && *waiting == job
         {
@@ -632,6 +644,9 @@ impl Admin {
     /// `None` if too many token jobs are already queued.
     fn ask_token(&self, kind: TokenOpKind, job: TokenJob) -> Option<u64> {
         let mut queue = self.queue();
+        if queue.stop || queue.exited {
+            return None;
+        }
         if kind == TokenOpKind::Rotate
             && let Some(Work::Token(TokenOpKind::Rotate, number, TokenJob::Rotate)) =
                 queue.work.back()
@@ -696,7 +711,20 @@ impl Admin {
                 }
                 Work::Token(kind, number, job) => {
                     let outcome = match job {
-                        TokenJob::Rotate => outcome_of_reload(tokens.reload_token_keys()),
+                        TokenJob::Rotate => {
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                tokens.reload_token_keys()
+                            })) {
+                                Ok(res) => outcome_of_reload(res),
+                                Err(_) => TokenOutcome::Refused {
+                                    reason: "load_failed",
+                                    refusal_code: None,
+                                    leader: None,
+                                    unwritten_keys: Vec::new(),
+                                    detail: "token key loader panicked".to_string(),
+                                },
+                            }
+                        }
                         TokenJob::Retire(keys) => {
                             outcome_of_change(tokens.retire_token_keys(&keys))
                         }
@@ -786,6 +814,20 @@ impl Admin {
                     return HttpResponse::json(200, format_token_report(state, Some(id), outcome));
                 }
                 if id > state.done {
+                    if queue.exited {
+                        let exited = TokenOutcome::Refused {
+                            reason: "exited",
+                            refusal_code: None,
+                            leader: None,
+                            unwritten_keys: Vec::new(),
+                            detail: "the admin worker stopped before finishing this job"
+                                .to_string(),
+                        };
+                        return HttpResponse::json(
+                            200,
+                            format_token_report(state, Some(id), &exited),
+                        );
+                    }
                     return HttpResponse::json(
                         200,
                         format!(
@@ -924,7 +966,8 @@ fn job_of(request: &HttpRequest) -> Result<Job, HttpResponse> {
 
 /// Ensures a `POST` carrying a JSON payload declares `content-type: application/json`.
 fn require_json_content_type(request: &HttpRequest) -> Result<(), HttpResponse> {
-    let Some(raw) = request.headers.get("content-type") else {
+    let mut all = request.headers.get_all("content-type");
+    let (Some(raw), None) = (all.next(), all.next()) else {
         return Err(error_response(
             415,
             "unsupportedmediatype",
@@ -1147,7 +1190,16 @@ fn token_job_of(kind: TokenOpKind, request: &HttpRequest) -> Result<TokenJob, Ht
         ));
     }
     match kind {
-        TokenOpKind::Rotate => Ok(TokenJob::Rotate),
+        TokenOpKind::Rotate => {
+            if !request.body.is_empty() {
+                return Err(error_response(
+                    413,
+                    "payloadtoolarge",
+                    "rotate-token-keys takes no request body",
+                ));
+            }
+            Ok(TokenJob::Rotate)
+        }
         TokenOpKind::Retire => {
             require_json_content_type(request)?;
             let mut cursor = JsonCursor::new(&request.body).map_err(bad_json)?;
@@ -1221,9 +1273,88 @@ fn token_job_of(kind: TokenOpKind, request: &HttpRequest) -> Result<TokenJob, Ht
     }
 }
 
+impl AdminBinding {
+    /// Checks route existence, browser origin, operator credentials, method,
+    /// CSRF header, early-data safety, query absence, and JSON content type
+    /// before reading a request body or returning a body-limit response.
+    fn check_head(&self, head: &HttpRequest, conn: &ConnInfo) -> Result<Route, HttpResponse> {
+        let Some(route) = Route::from_path(head.path_str()) else {
+            return Err(error_response(404, "notfound", "no such resource")
+                .header("cache-control", "no-store"));
+        };
+        if head.headers.get("origin").is_some() {
+            // A browser sends it with a request a page made, of this site
+            // or another: no page has a say here.
+            return Err(error_response(
+                403,
+                "forbidden",
+                "the operator's path takes no request a browser sends for a page",
+            )
+            .header("cache-control", "no-store"));
+        }
+        if !self.proved(head, conn) {
+            return Err(error_response(
+                401,
+                "unauthorized",
+                "the operator's path needs the operator's token or certificate",
+            )
+            .header("www-authenticate", "Bearer")
+            .header("cache-control", "no-store"));
+        }
+        match head.method_str() {
+            "POST" => {
+                if head.headers.get(OPERATOR_HEADER).is_none() {
+                    return Err(error_response(
+                        403,
+                        "forbidden",
+                        "a request that changes something carries the header x-zr-admin",
+                    )
+                    .header("cache-control", "no-store"));
+                }
+                if head.early {
+                    return Err(error_response(
+                        425,
+                        "tooearly",
+                        "a request that changes something cannot be sent as early data",
+                    )
+                    .header("cache-control", "no-store"));
+                }
+                if let Route::Token(kind) = route {
+                    if !head.query.is_empty() {
+                        return Err(error_response(
+                            400,
+                            "badrequest",
+                            "token admin POST requests take no query parameters",
+                        )
+                        .header("cache-control", "no-store"));
+                    }
+                    if kind != TokenOpKind::Rotate
+                        && let Err(resp) = require_json_content_type(head)
+                    {
+                        return Err(resp.header("cache-control", "no-store"));
+                    }
+                }
+                Ok(route)
+            }
+            "GET" | "HEAD" => Ok(route),
+            _ => Err(error_response(
+                405,
+                "methodnotallowed",
+                "use POST to submit an operator job, GET to inspect its status",
+            )
+            .header("allow", "GET, HEAD, POST")
+            .header("cache-control", "no-store")),
+        }
+    }
+}
+
 impl HttpBinding for AdminBinding {
     fn matches(&self, head: &HttpRequest) -> bool {
         Route::from_path(head.path_str()).is_some()
+    }
+
+    fn head(&self, head: &HttpRequest, conn: &ConnInfo) -> Result<Option<Message>, HttpResponse> {
+        self.check_head(head, conn).map(|_| None)
     }
 
     /// Strict per-route body limit. Certificate and token key reloads take no
@@ -1242,81 +1373,43 @@ impl HttpBinding for AdminBinding {
     }
 
     fn start(&self, request: HttpRequest, conn: &ConnInfo) -> Step {
-        let Some(route) = Route::from_path(request.path_str()) else {
-            return Step::Respond(
-                error_response(404, "notfound", "no such resource")
-                    .header("cache-control", "no-store"),
-            );
+        let route = match self.check_head(&request, conn) {
+            Ok(route) => route,
+            Err(resp) => return Step::Respond(resp),
         };
-        let answer = if request.headers.get("origin").is_some() {
-            // A browser sends it with a request a page made, of this site
-            // or another: no page has a say here.
-            error_response(
-                403,
-                "forbidden",
-                "the operator's path takes no request a browser sends for a page",
-            )
-        } else if !self.proved(&request, conn) {
-            error_response(
-                401,
-                "unauthorized",
-                "the operator's path needs the operator's token or certificate",
-            )
-            .header("www-authenticate", "Bearer")
-        } else {
-            match request.method_str() {
-                "POST" if request.headers.get(OPERATOR_HEADER).is_none() => error_response(
-                    403,
-                    "forbidden",
-                    "a request that changes something carries the header x-zr-admin",
-                ),
-                "POST" if request.early => error_response(
-                    425,
-                    "tooearly",
-                    "a request that changes something cannot be sent as early data",
-                ),
-                "POST" => match route {
-                    Route::ReloadTls => match job_of(&request) {
-                        Err(refused) => refused,
-                        Ok(job) => match self.admin.ask_tls(job) {
-                            Some(number) => {
-                                HttpResponse::json(202, format!("{{\"reload\":{number}}}"))
-                            }
-                            None => error_response(
-                                503,
-                                "unavailable",
-                                "too many reloads with files of their own wait already",
-                            ),
-                        },
-                    },
-                    Route::Token(kind) => match token_job_of(kind, &request) {
-                        Err(refused) => refused,
-                        Ok(job) => match self.admin.ask_token(kind, job) {
-                            Some(number) => {
-                                HttpResponse::json(202, format!("{{\"job\":{number}}}"))
-                            }
-                            None => error_response(
-                                503,
-                                "unavailable",
-                                "too many token admin jobs wait already",
-                            ),
-                        },
+        let answer = match request.method_str() {
+            "POST" => match route {
+                Route::ReloadTls => match job_of(&request) {
+                    Err(refused) => refused,
+                    Ok(job) => match self.admin.ask_tls(job) {
+                        Some(number) => HttpResponse::json(202, format!("{{\"reload\":{number}}}")),
+                        None => error_response(
+                            503,
+                            "unavailable",
+                            "too many reloads with files of their own wait already",
+                        ),
                     },
                 },
-                "GET" | "HEAD" => match route {
-                    Route::ReloadTls => HttpResponse::json(200, self.admin.report_tls()),
-                    Route::Token(kind) => match query_job_id(&request) {
-                        Err(refused) => refused,
-                        Ok(id) => self.admin.report_token(kind, id),
+                Route::Token(kind) => match token_job_of(kind, &request) {
+                    Err(refused) => refused,
+                    Ok(job) => match self.admin.ask_token(kind, job) {
+                        Some(number) => HttpResponse::json(202, format!("{{\"job\":{number}}}")),
+                        None => error_response(
+                            503,
+                            "unavailable",
+                            "too many token admin jobs wait already",
+                        ),
                     },
                 },
-                _ => error_response(
-                    405,
-                    "methodnotallowed",
-                    "use POST to submit an operator job, GET to inspect its status",
-                )
-                .header("allow", "GET, HEAD, POST"),
-            }
+            },
+            "GET" | "HEAD" => match route {
+                Route::ReloadTls => HttpResponse::json(200, self.admin.report_tls()),
+                Route::Token(kind) => match query_job_id(&request) {
+                    Err(refused) => refused,
+                    Ok(id) => self.admin.report_token(kind, id),
+                },
+            },
+            _ => unreachable!("validated by check_head"),
         };
         Step::Respond(answer.header("cache-control", "no-store"))
     }

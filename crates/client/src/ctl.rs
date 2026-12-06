@@ -1436,6 +1436,11 @@ fn token_admin(
                 .unwrap_or_else(|| Failed(unexpected("GET", addr, &poll, &seen))));
         }
         let report = report_of(&seen)?;
+        if count_at(&report, "job") != Some(number) {
+            return Err(Failed(format!(
+                "{addr} returned a report for another job when polling {poll}"
+            )));
+        }
         let result = report.get("result").and_then(Json::as_str).unwrap_or("");
         match result {
             "pending" => {

@@ -585,9 +585,12 @@ impl TokenOps {
     }
 
     pub(crate) fn retire_token_keys(&self, keys: &[u32]) -> Result<Applied, ChangeError> {
+        let mut unique = keys.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
         let Some(revokes) = &self.revokes else {
             let mut last = None;
-            for &key in keys {
+            for key in unique {
                 last = Some(self.change_checks(Arc::new(RetireKey::new(key)))?);
             }
             return match last {
@@ -595,9 +598,6 @@ impl TokenOps {
                 None => self.idle_applied(),
             };
         };
-        let mut unique = keys.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
         let todo = revokes.unretired(unique);
         if todo.is_empty() {
             return self.idle_applied();

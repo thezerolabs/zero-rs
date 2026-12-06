@@ -779,7 +779,13 @@ impl HttpBinding for JmapBinding {
         }
     }
 
-    fn head(&self, head: &HttpRequest, _conn: &ConnInfo) -> Result<Option<Message>, HttpResponse> {
+    fn head(&self, head: &HttpRequest, conn: &ConnInfo) -> Result<Option<Message>, HttpResponse> {
+        if conn.verified_name.is_some() && has_malformed_authorization(&head.headers) {
+            return Err(refused(&Refusal::new(
+                RefusalCode::Unauthorized,
+                "invalid credential",
+            )));
+        }
         match self.route(head) {
             Route::Respond(response) => Err(response),
             Route::Api => Self::api_head(head),
@@ -817,7 +823,13 @@ impl HttpBinding for JmapBinding {
         self.start_in(request, conn, None)
     }
 
-    fn start_in(&self, request: HttpRequest, _conn: &ConnInfo, share: Option<usize>) -> Step {
+    fn start_in(&self, request: HttpRequest, conn: &ConnInfo, share: Option<usize>) -> Step {
+        if conn.verified_name.is_some() && has_malformed_authorization(&request.headers) {
+            return Step::Respond(refused(&Refusal::new(
+                RefusalCode::Unauthorized,
+                "invalid credential",
+            )));
+        }
         let capped = self.capped_max(share);
         match self.route(&request) {
             Route::Respond(response) => Step::Respond(response),
@@ -1174,6 +1186,24 @@ fn bearer_token(headers: &Headers) -> Bytes {
         return Bytes::new();
     }
     value.slice_ref(trimmed[space..].trim_ascii_start())
+}
+
+/// Whether the request carries one or more `authorization` headers that do not
+/// form a single non-empty `Bearer <token>` credential.
+fn has_malformed_authorization(headers: &Headers) -> bool {
+    let mut all = headers.get_all("authorization");
+    let Some(first) = all.next() else {
+        return false;
+    };
+    if all.next().is_some() {
+        return true;
+    }
+    let trimmed = first.trim_ascii();
+    let Some(space) = trimmed.iter().position(|&byte| byte == b' ') else {
+        return true;
+    };
+    !trimmed[..space].eq_ignore_ascii_case(b"bearer")
+        || trimmed[space..].trim_ascii_start().is_empty()
 }
 
 /// The `accountId` of the arguments of a call, if it is there and a string.

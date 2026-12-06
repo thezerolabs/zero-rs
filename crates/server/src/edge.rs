@@ -1419,8 +1419,17 @@ impl<A: App> Edge<A> {
                             if certs.is_some() {
                                 info.client_certificate = conn.link.client_chain().is_some();
                             }
-                            info.verified_name =
-                                taken_name(&self.shared, conn.link.verified_name()).map(Arc::new);
+                            let app_cert = self
+                                .shared
+                                .config
+                                .client_auth
+                                .iter()
+                                .any(|&(at, _)| at == conn.listener);
+                            info.verified_name = if app_cert {
+                                taken_name(&self.shared, conn.link.verified_name()).map(Arc::new)
+                            } else {
+                                None
+                            };
                             *conn.state.info_mut() = info.clone();
                             // A certificate checked before a reload whose
                             // sweep came while the handshake went on is
@@ -2120,8 +2129,17 @@ impl<A: App> Edge<A> {
                 // the carrier sees a request that is not early data. The
                 // carrier was made before the handshake, so a certificate
                 // is no credential on the operator's path over HTTP/3.
-                q.state
-                    .set_verified_name(taken_name(&self.shared, conn.verified_name()));
+                let app_cert = self
+                    .shared
+                    .config
+                    .client_auth
+                    .iter()
+                    .any(|&(at, _)| at == listener);
+                q.state.set_verified_name(if app_cert {
+                    taken_name(&self.shared, conn.verified_name())
+                } else {
+                    None
+                });
                 // As over TCP, one checked before a reload whose sweep came
                 // while the handshake went on is checked again. Only then
                 // is its chain copied out of the connection.
