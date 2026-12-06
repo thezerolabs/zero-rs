@@ -3060,7 +3060,7 @@ mod tests {
     }
 
     #[test]
-    fn one_appended_batch_counts_a_creation_two_writes_two_file_syncs_and_a_directory_sync() {
+    fn one_appended_batch_counts_a_creation_two_writes_one_file_sync_and_a_directory_sync() {
         let disk = SimDisk::new(22, SimClock::new(0));
         BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 9, 0).unwrap();
         let tally = Arc::new(AtomicDiskStats::default());
@@ -3083,28 +3083,27 @@ mod tests {
         assert_eq!(run_op(&mut store, &tally, op), DiskDone::Done);
         let one = tally.load();
         assert_eq!(one.appends, 1);
-        // The file of the batch is created; its body is written and synced;
-        // the record that says the body is durable is written and synced;
-        // and the directory is synced, for the file's name.
+        // The temporary part file is created; its header-copy sector and body
+        // are written and synced once; it is renamed into place; and the
+        // directory is synced for the file's name.
         let calls = DiskCalls {
             creates: 1,
             writes: 2,
-            file_syncs: 2,
+            file_syncs: 1,
             dir_syncs: 1,
             write_syncs: 0,
             prepares: 0,
             lists: 0,
-            durable_writes: 2,
+            durable_writes: 1,
         };
         assert_eq!(one.append_calls, calls);
-        assert_eq!(one.append_calls.waits(), 3);
+        assert_eq!(one.append_calls.waits(), 2);
         assert_eq!(one.append.count(), 1);
-        let order: [(DiskCall, u32, u64); 6] = [
+        let order: [(DiskCall, u32, u64); 5] = [
             (DiskCall::Create, 1, 1),
             (DiskCall::Write, 1, 1),
-            (DiskCall::FileSync, 1, 1),
             (DiskCall::Write, 2, 1),
-            (DiskCall::FileSync, 2, 1),
+            (DiskCall::FileSync, 1, 1),
             (DiskCall::DirSync, 1, 1),
         ];
         assert_eq!(steps(&one), order);
@@ -3119,8 +3118,8 @@ mod tests {
         assert_eq!(run_op(&mut store, &tally, op), DiskDone::Done);
         let two = tally.load();
         assert_eq!(two.appends, 2);
-        assert_eq!(two.append_calls.durable_writes, 4);
-        assert_eq!(two.append_calls.waits(), 6);
+        assert_eq!(two.append_calls.durable_writes, 2);
+        assert_eq!(two.append_calls.waits(), 4);
         assert_eq!(steps(&two), order.map(|(call, nth, _)| (call, nth, 2)));
         assert_eq!(two.unplaced, 0);
 

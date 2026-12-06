@@ -184,6 +184,9 @@ struct Cluster {
     nodes: Vec<Option<Node>>,
     packets: Vec<Packet>,
     cut: [bool; N],
+    /// Replica that lost its disk and has not yet finished re-anchoring on
+    /// disk; a second replica never loses its disk simultaneously (`f = 1`).
+    disk_lost: Option<usize>,
     drop_packets: bool,
     /// Ground truth of every committed record body observed on any replica,
     /// keyed by LSN (checked for agreement if seen more than once).
@@ -327,6 +330,7 @@ impl Cluster {
             nodes: (0..N).map(|_| None).collect(),
             packets: Vec::new(),
             cut: [false; N],
+            disk_lost: None,
             drop_packets: true,
             committed_log: BTreeMap::new(),
             max_commit: Lsn::ZERO,
@@ -921,13 +925,24 @@ impl Cluster {
                     self.cut[target] = true;
                 }
             }
+            if let Some(lost) = self.disk_lost
+                && self.nodes[lost].as_ref().is_some_and(|n| {
+                    n.replica.settled() && n.disk_ops.is_empty() && n.replica.view() > 0
+                })
+            {
+                self.disk_lost = None;
+            }
             let all_joined = self.nodes.iter().all(|n| {
                 n.as_ref()
                     .is_some_and(|n| matches!(n.replica.role(), Role::Primary | Role::Backup))
             });
             if self.rng.chance(1, 140) && all_joined && self.cut.iter().all(|&c| !c) {
                 let target = self.rng.below(N as u64) as usize;
-                let lose_disk = self.rng.chance(1, 3);
+                let lose_disk =
+                    self.rng.chance(1, 3) && self.disk_lost.is_none_or(|lost| lost == target);
+                if lose_disk {
+                    self.disk_lost = Some(target);
+                }
                 self.crash(target, lose_disk);
             }
             if self.rng.chance(1, 45) {

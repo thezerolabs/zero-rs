@@ -314,11 +314,11 @@ impl BatchFiles {
     /// the doubt mark.
     pub(crate) fn boot(
         &mut self,
+        listed: Vec<String>,
         base: u64,
         stats: &mut BootStats,
     ) -> io::Result<(Vec<Found>, Vec<Held>)> {
         let log = &*self.dir;
-        let listed = log.list()?;
         let mut parts: Vec<(u64, String)> = Vec::new();
         let mut names: Vec<(u64, String)> = Vec::new();
         for name in listed {

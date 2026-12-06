@@ -117,12 +117,12 @@ pub(crate) fn legacy_batch_of(name: &str) -> Option<u64> {
     numbered(name, ".batch")
 }
 
-/// Refuses a directory that holds any `<20 digits>.batch` file from an
-/// earlier development layout without writing anything.
-pub(crate) fn refuse_legacy(dir: &dyn Dir) -> io::Result<()> {
+/// Lists `dir` and refuses it without writing anything if it holds any
+/// `<20 digits>.batch` file from an earlier development layout.
+pub(crate) fn list_without_legacy(dir: &dyn Dir) -> io::Result<Vec<String>> {
     let mut names = dir.list()?;
     names.sort_unstable();
-    if let Some(name) = names.into_iter().find(|n| legacy_batch_of(n).is_some()) {
+    if let Some(name) = names.iter().find(|n| legacy_batch_of(n).is_some()) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
@@ -133,6 +133,13 @@ pub(crate) fn refuse_legacy(dir: &dyn Dir) -> io::Result<()> {
             ),
         ));
     }
+    Ok(names)
+}
+
+/// Refuses a directory that holds any `<20 digits>.batch` file from an
+/// earlier development layout without writing anything.
+pub(crate) fn refuse_legacy(dir: &dyn Dir) -> io::Result<()> {
+    list_without_legacy(dir)?;
     Ok(())
 }
 
@@ -422,7 +429,7 @@ impl BatchStore {
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
     ) -> io::Result<(BatchStore, Boot, BootStats)> {
-        refuse_legacy(&*log)?;
+        let listed = list_without_legacy(&*log)?;
         let mut stats = BootStats::default();
         let mut superblock = match Superblock::open(meta.clone()) {
             Ok(sb) => sb,
@@ -447,7 +454,7 @@ impl BatchStore {
             0
         };
         let mut files = BatchFiles::new(log, MarkPolicy::BelowHighest);
-        let (batches, held) = files.boot(base, &mut stats)?;
+        let (batches, held) = files.boot(listed, base, &mut stats)?;
         let boot = Boot {
             superblock: trusted.then(|| *superblock.state()),
             batches,
