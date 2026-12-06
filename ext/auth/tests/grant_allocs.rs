@@ -1,6 +1,8 @@
 //! Asking a token check what it granted, alone or through the checks of an
-//! edge core, allocates nothing. The allocator counts for the whole
-//! process, so this binary holds this one test only.
+//! edge core, allocates nothing. The allocator counts this test's own thread
+//! alone: the test harness's thread may allocate while the test runs, once it
+//! has started it. The counter is still one for the whole process, so this
+//! binary holds this one test only.
 
 use zero_rs_auth::token::TokenId;
 use zero_rs_auth::{Claims, Keys, TokenAuth, issue};
@@ -39,7 +41,7 @@ fn asking_for_a_grant_allocates_nothing() {
     assert_eq!(checks.grant(), want);
 
     let mut granted = 0u64;
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for _ in 0..ROUNDS {
         granted += u64::from(std::hint::black_box(checks.grant()) == want);
     }
