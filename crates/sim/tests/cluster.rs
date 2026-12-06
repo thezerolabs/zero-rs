@@ -3174,7 +3174,7 @@ fn a_replica_on_segments_repairs_a_middle_gap_and_chain_break_preserving_later_b
             .list()
             .unwrap()
             .into_iter()
-            .filter(|n| n.ends_with(".batch"))
+            .filter(|n| n.ends_with(".frame") || n.ends_with(".part"))
             .collect();
         assert!(
             park_left.is_empty(),
