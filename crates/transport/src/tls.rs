@@ -1735,6 +1735,27 @@ pub(crate) fn certificate_name(cert: &CertificateDer<'_>) -> Option<VerifiedName
     }
 }
 
+/// Every DNS name in the subject alternative name extension of `cert`, in the
+/// order the certificate lists them.
+///
+/// Returns `Some(Vec::new())` when `cert` is well-formed and carries no DNS
+/// alternative names. Returns `None` if `cert` fails certificate parsing,
+/// repeats the subject alternative name extension, has malformed or trailing
+/// DER bytes in its extensions, or contains a DNS entry that is empty,
+/// non-ASCII, or holds a control character.
+///
+/// Use this only to count or classify names already presented in `cert`;
+/// checking whether `cert` is valid for a specific server name remains the
+/// TLS library's judgement (`rustls::client::verify_server_name`).
+pub fn certificate_dns_names(cert: &CertificateDer<'_>) -> Option<Vec<String>> {
+    ParsedCertificate::try_from(cert).ok()?;
+    let tbs = der::tbs(cert)?;
+    match tbs.extensions {
+        Some(extensions) => der::dns_names(extensions),
+        None => Some(Vec::new()),
+    }
+}
+
 /// Seconds since the Unix epoch now.
 fn unix_now() -> i64 {
     i64::try_from(UnixTime::now().as_secs()).unwrap_or(i64::MAX)
@@ -2213,6 +2234,59 @@ mod der {
         None
     }
 
+    /// Every DNS name (`dNSName`, context tag 2) in the subject alternative
+    /// name extension among `extensions`.
+    ///
+    /// Fails closed (`None`) if the extension sequence has malformed or
+    /// trailing bytes, repeats the subject alternative name extension, or
+    /// holds an empty, non-ASCII, or control-character DNS entry.
+    pub(super) fn dns_names(extensions: &[u8]) -> Option<Vec<String>> {
+        let list = inside(extensions, SEQUENCE)?;
+        let mut exts = Elements(list);
+        let mut found: Option<Vec<String>> = None;
+        for (tag, extension) in exts.by_ref() {
+            if tag != SEQUENCE {
+                return None;
+            }
+            let mut parts = Elements(extension);
+            let (OBJECT_ID, id) = parts.next()? else {
+                return None;
+            };
+            if id != SUBJECT_ALT_NAME {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let (mut tag, mut value) = parts.next()?;
+            if tag == BOOLEAN {
+                (tag, value) = parts.next()?;
+            }
+            if tag != OCTET_STRING || !parts.0.is_empty() {
+                return None;
+            }
+            let names_seq = inside(value, SEQUENCE)?;
+            let mut names = Elements(names_seq);
+            let mut dns = Vec::new();
+            for (tag, name) in names.by_ref() {
+                if tag == DNS {
+                    if !name.is_ascii() {
+                        return None;
+                    }
+                    dns.push(text(name)?);
+                }
+            }
+            if !names.0.is_empty() {
+                return None;
+            }
+            found = Some(dns);
+        }
+        if !exts.0.is_empty() {
+            return None;
+        }
+        Some(found.unwrap_or_default())
+    }
+
     /// The first common name of a distinguished name.
     pub(super) fn common_name(name: &[u8]) -> Option<String> {
         for (tag, set) in Elements(name) {
@@ -2579,5 +2653,58 @@ mod tests {
         assert_eq!(read_all(&mut client), 60_000);
         assert_eq!(client.buffered(), 0);
         assert_eq!(server.buffered(), 0);
+    }
+
+    #[test]
+    fn certificate_dns_names_lists_every_dns_san_and_fails_closed_on_malformed_der() {
+        use rcgen::SanType;
+        let issue = |sans: Vec<SanType>| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.subject_alt_names = sans;
+            let key = rcgen::KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().der().clone()
+        };
+
+        let none = issue(Vec::new());
+        assert_eq!(certificate_dns_names(&none), Some(Vec::new()));
+
+        let mixed = issue(vec![
+            SanType::IpAddress("10.0.0.1".parse().unwrap()),
+            SanType::DnsName(ia5("n0.cluster.test")),
+            SanType::Rfc822Name(ia5("ops@cluster.test")),
+            SanType::DnsName(ia5("*.cluster.test")),
+            SanType::URI(ia5("spiffe://cluster.test/node/0")),
+            SanType::DnsName(ia5("other.example.net")),
+        ]);
+        assert_eq!(
+            certificate_dns_names(&mixed),
+            Some(vec![
+                "n0.cluster.test".to_string(),
+                "*.cluster.test".to_string(),
+                "other.example.net".to_string(),
+            ])
+        );
+
+        let cut = CertificateDer::from(mixed.as_ref()[..mixed.len() / 2].to_vec());
+        assert_eq!(certificate_dns_names(&cut), None);
+        let mut trailing = mixed.as_ref().to_vec();
+        trailing.push(0);
+        assert_eq!(certificate_dns_names(&CertificateDer::from(trailing)), None);
+
+        // Two subject alternative name extensions in one extension sequence are refused.
+        let one_san: &[u8] = &[
+            0x30, 0x0e, // Extension SEQUENCE
+            0x06, 0x03, 0x55, 0x1d, 0x11, // OID 2.5.29.17
+            0x04, 0x07, // OCTET STRING
+            0x30, 0x05, // GeneralNames SEQUENCE
+            0x82, 0x03, b'a', b'.', b'b', // dNSName "a.b"
+        ];
+        let mut single_ext = vec![0x30, one_san.len() as u8];
+        single_ext.extend_from_slice(one_san);
+        assert_eq!(der::dns_names(&single_ext), Some(vec!["a.b".to_string()]));
+        let mut dup_ext = vec![0x30, (one_san.len() * 2) as u8];
+        dup_ext.extend_from_slice(one_san);
+        dup_ext.extend_from_slice(one_san);
+        assert_eq!(der::dns_names(&dup_ext), None);
     }
 }

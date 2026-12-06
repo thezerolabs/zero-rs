@@ -12,8 +12,8 @@ use bytes::Bytes;
 use zero_rs_server::{PeerTls, ServerError, TlsLinks, TlsSettings};
 use zr_core::{IdemKey, RefusalCode};
 use zr_runtime::{
-    GroupConfig, Inbound, KeyPlacement, LinkConfig, LinkStats, Outcome, PeerLinks, ReplicaConfig,
-    Runtime, TcpLinks,
+    GroupConfig, Inbound, KeyPlacement, LinkConfig, LinkRefusal, LinkStats, Outcome, PeerLinks,
+    ReplicaConfig, Runtime, TcpLinks,
 };
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
 use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -1976,4 +1976,466 @@ fn a_replicas_address_gets_a_kept_slot_while_other_addresses_fill_the_room_for_c
         (3, 4),
         "{stats:?}"
     );
+}
+
+const SUFFIX: &str = "zr.cluster.test";
+
+fn suffix_peer(ca: &Authority, me: u16) -> PeerTls {
+    let name = format!("n{me}.{SUFFIX}");
+    PeerTls::with_suffix(me, SUFFIX, ca.der(), ca.issue(&[name.as_str()])).unwrap()
+}
+
+fn closed_addr() -> (SocketAddr, socket2::Socket) {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    socket.bind(&SockAddr::from(loopback)).unwrap();
+    let addr = socket.local_addr().unwrap().as_socket().unwrap();
+    (addr, socket)
+}
+
+#[test]
+fn tls_suffix_certificate_rule_accepts_valid_node_names_and_refuses_bad_certificates() {
+    let ours = Authority::new("ours");
+    let n0 = format!("n0.{SUFFIX}");
+    let n1 = format!("n1.{SUFFIX}");
+    let n2 = format!("n2.{SUFFIX}");
+    let star = format!("*.{SUFFIX}");
+    let n_star = format!("n*.{SUFFIX}");
+    let reserved = format!("n65535.{SUFFIX}");
+    let api = format!("api.{SUFFIX}");
+
+    // Valid: canonical name, uppercase variant, and extra names outside the
+    // suffix or non-node labels without wildcards under the suffix.
+    assert_eq!(
+        PeerTls::with_suffix(0, SUFFIX, ours.der(), ours.issue(&[&n0]))
+            .unwrap()
+            .me(),
+        0
+    );
+    assert!(
+        PeerTls::with_suffix(0, SUFFIX, ours.der(), ours.issue(&["N0.ZR.CLUSTER.TEST"])).is_ok()
+    );
+    assert!(
+        PeerTls::with_suffix(
+            0,
+            SUFFIX,
+            ours.der(),
+            ours.issue(&[&n0, &api, "other.example.net", "*.other.example.net"]),
+        )
+        .is_ok()
+    );
+
+    // Refused at PeerTls construction.
+    let bad_certs: &[&[&str]] = &[
+        &[&n0, &n1],
+        &[&n0, "N1.ZR.CLUSTER.TEST"],
+        &[&star],
+        &[&n0, &star],
+        &[&n0, &n_star],
+        &[&n2],
+        &[&reserved],
+        &[&api],
+    ];
+    for names in bad_certs {
+        assert!(
+            matches!(
+                PeerTls::with_suffix(0, SUFFIX, ours.der(), ours.issue(names)),
+                Err(ServerError::Tls(_))
+            ),
+            "expected TLS error for {names:?}"
+        );
+    }
+    assert!(matches!(
+        PeerTls::with_suffix(u16::MAX, SUFFIX, ours.der(), ours.issue(&[&n0])),
+        Err(ServerError::Config(_))
+    ));
+    assert!(matches!(
+        PeerTls::with_suffix(0, "*.cluster.test", ours.der(), ours.issue(&[&n0])),
+        Err(ServerError::Config(_))
+    ));
+
+    // PEM file constructor under suffix.
+    let dir = std::env::temp_dir().join(format!("zr-peer-suffix-pem-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (ca_p, cert_p, key_p) = (
+        dir.join("ca.pem"),
+        dir.join("node.pem"),
+        dir.join("key.pem"),
+    );
+    let (node_cert, node_key) = ours.make(&[&n2], |_| {});
+    std::fs::write(&ca_p, ours.cert.pem()).unwrap();
+    std::fs::write(&cert_p, node_cert.pem()).unwrap();
+    std::fs::write(&key_p, node_key.serialize_pem()).unwrap();
+    let from_files =
+        PeerTls::from_pem_files_with_suffix(2, SUFFIX, &ca_p, &cert_p, &key_p).unwrap();
+    assert_eq!(from_files.me(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Live inbound enforcement on node 1.
+    let lb = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 1),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    let cb = Arc::new(Collect::default());
+    lb.start(cb.clone()).unwrap();
+
+    let cases: [(&[&str], u16); 7] = [
+        (&[&n0, &n2], 0),
+        (&[&star], 0),
+        (&[&n0, &star], 0),
+        (&[&n0, &n_star], 0),
+        (&[&n2], 0),
+        (&[&n1], 1),
+        (&[&reserved], 0),
+    ];
+    for (idx, (names, says)) in cases.into_iter().enumerate() {
+        let (said, _conn) = intrude(
+            lb.local_addr(),
+            client(&ours, Some(ours.issue(names))),
+            &n1,
+            says,
+            &frame(&[message(says, 1)]),
+        );
+        assert_eq!(said, None, "expected refusal for {names:?}");
+        wait_for(|| lb.stats().refused == idx as u64 + 1);
+    }
+    assert_eq!(cb.count(), 0);
+
+    // Outbound enforcement: node 0 refuses a server presenting two node names
+    // or a wildcard under the cluster suffix even though the server name fits.
+    for bad_server in [&[n1.as_str(), n2.as_str()][..], &[star.as_str()][..]] {
+        let fake = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fake_addr = fake.local_addr().unwrap().to_string();
+        let identity = ours.issue(bad_server);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ours.cert.der().clone()).unwrap();
+        let srv_cfg = zr_transport::mutual_server_config(
+            identity.cert_chain,
+            identity.key,
+            roots,
+            zr_transport::Crls::default(),
+            &[b"zr-peer"],
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = fake.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            let _ = stream.read(&mut [0u8; 2]);
+        });
+        let cfg = LinkConfig {
+            max_backoff: Duration::from_secs(10),
+            ..LinkConfig::default()
+        };
+        let la = TlsLinks::listen(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            suffix_peer(&ours, 0),
+            cfg,
+        )
+        .unwrap();
+        la.peer(1, Some(&fake_addr));
+        la.start(Arc::new(Collect::default())).unwrap();
+        assert!(la.send(1, AT, message(0, 1)));
+        wait_for(|| la.stats().failed >= 1);
+        assert_eq!((la.stats().connects, la.stats().sent), (0, 0));
+        la.stop();
+        server.join().unwrap();
+    }
+
+    // TlsLinks::new with suffix mode takes any peer list length containing `me`.
+    let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peers = vec![l0.local_addr().unwrap(), l1.local_addr().unwrap()];
+    let la = TlsLinks::new(l0, peers, suffix_peer(&ours, 0), LinkConfig::default()).unwrap();
+    la.peer(1, Some(&lb.local_addr().to_string()));
+    la.start(Arc::new(Collect::default())).unwrap();
+    assert!(la.send(1, AT, message(0, 9)));
+    wait_for(|| cb.count() == 1);
+    assert_eq!(view(&cb.got()[0]), 9);
+    la.stop();
+    lb.stop();
+    drop(l1);
+}
+
+#[test]
+fn tls_links_refuse_peers_with_no_shared_version_at_both_ends() {
+    let ours = Authority::new("ours");
+    let old = zr_cluster::Versions::RELEASED.highest();
+    let new = zr_cluster::Versions::rehearse();
+    let v_old = zr_cluster::Versions::new(old, old).unwrap();
+    let v_new = zr_cluster::Versions::new(new, new).unwrap();
+
+    let la = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 0),
+        LinkConfig {
+            versions: v_old,
+            max_backoff: Duration::from_millis(20),
+            ..LinkConfig::default()
+        },
+    )
+    .unwrap();
+    let lb = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 1),
+        LinkConfig {
+            versions: v_new,
+            max_backoff: Duration::from_millis(20),
+            ..LinkConfig::default()
+        },
+    )
+    .unwrap();
+    la.peer(1, Some(&lb.local_addr().to_string()));
+    let ca = Arc::new(Collect::default());
+    let cb = Arc::new(Collect::default());
+    la.start(ca.clone()).unwrap();
+    lb.start(cb.clone()).unwrap();
+
+    let mut out = Vec::new();
+    zr_cluster::Message::new(0, 0, 0, 1, zr_cluster::Body::StartViewChange)
+        .encode_at(old, &mut out)
+        .unwrap();
+    let msg = Bytes::from(out);
+    let expected_a = LinkRefusal::NoSharedVersion {
+        ours: v_old,
+        theirs: v_new,
+    };
+    let expected_b = LinkRefusal::NoSharedVersion {
+        ours: v_new,
+        theirs: v_old,
+    };
+    wait_for(|| {
+        la.send(1, old, msg.clone());
+        la.refusals()
+            .iter()
+            .any(|r| r.dialled && r.peer == Some(1) && r.why == expected_a)
+            && lb
+                .refusals()
+                .iter()
+                .any(|r| !r.dialled && r.peer == Some(0) && r.why == expected_b)
+    });
+    la.stop();
+    lb.stop();
+    assert_eq!((ca.count(), cb.count()), (0, 0));
+    assert_eq!((la.stats().connects, lb.stats().received), (0, 0));
+    assert!(la.stats().versions_refused >= 1 && lb.stats().versions_refused >= 1);
+}
+
+#[test]
+fn over_tls_a_backup_answers_a_learner_and_a_retired_node_sends_its_notice() {
+    let ours = Authority::new("ours");
+    let backup = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 1),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    let cb = Arc::new(Collect::default());
+    backup.start(cb.clone()).unwrap();
+
+    let learner_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let learner_addr = learner_l.local_addr().unwrap().to_string();
+    let learner =
+        TlsLinks::listen(learner_l, suffix_peer(&ours, 42), LinkConfig::default()).unwrap();
+    learner.peer(42, Some(&learner_addr));
+    learner.peer(1, Some(&backup.local_addr().to_string()));
+    let cl = Arc::new(Collect::default());
+    learner.start(cl.clone()).unwrap();
+
+    assert!(learner.send(1, AT, message(42, 1)));
+    wait_for(|| cb.count() == 1);
+    assert_eq!((sender(&cb.got()[0]), view(&cb.got()[0])), (42, 1));
+    // Over TLS the learner is proven immediately and no longer counts as unproven.
+    wait_for(|| backup.stats().inbound == 1 && backup.stats().inbound_unproven == 0);
+
+    // Backup answers learner without any record naming node 42.
+    assert!(backup.send(42, AT, message(1, 2)));
+    wait_for(|| cl.count() == 1);
+    assert_eq!((sender(&cl.got()[0]), view(&cl.got()[0])), (1, 2));
+
+    // When learner's connection closes, its said entry is dropped.
+    learner.stop();
+    wait_for(|| backup.stats().inbound == 0);
+    assert!(!backup.send(42, AT, message(1, 3)));
+    backup.stop();
+
+    // Retired node with no standing peers replies with its notice.
+    let retired = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 99),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    let c_ret = Arc::new(Collect::default());
+    retired.start(c_ret.clone()).unwrap();
+
+    let rep_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rep_addr = rep_l.local_addr().unwrap().to_string();
+    let replica = TlsLinks::listen(rep_l, suffix_peer(&ours, 0), LinkConfig::default()).unwrap();
+    replica.peer(0, Some(&rep_addr));
+    replica.peer(99, Some(&retired.local_addr().to_string()));
+    let c_rep = Arc::new(Collect::default());
+    replica.start(c_rep.clone()).unwrap();
+
+    assert!(replica.send(99, AT, message(0, 10)));
+    wait_for(|| c_ret.count() == 1);
+    assert!(retired.send(0, AT, message(99, 11)));
+    wait_for(|| c_rep.count() == 1);
+    assert_eq!((sender(&c_rep.got()[0]), view(&c_rep.got()[0])), (99, 11));
+
+    replica.stop();
+    retired.stop();
+}
+
+#[test]
+fn over_tls_a_moved_member_is_reached_at_its_said_address_after_its_record_address_fails() {
+    let ours = Authority::new("ours");
+    let (dead_addr, _held_dead) = closed_addr();
+
+    let lb = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 1),
+        LinkConfig {
+            max_backoff: Duration::from_millis(20),
+            ..LinkConfig::default()
+        },
+    )
+    .unwrap();
+    // Node 1's record still points to node 0's old, dead address.
+    lb.peer(0, Some(&dead_addr.to_string()));
+    let cb = Arc::new(Collect::default());
+    lb.start(cb.clone()).unwrap();
+
+    // Node 0 moved to a new address and announces it over TLS.
+    let moved_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let moved_addr = moved_l.local_addr().unwrap().to_string();
+    let moved = TlsLinks::listen(moved_l, suffix_peer(&ours, 0), LinkConfig::default()).unwrap();
+    moved.peer(0, Some(&moved_addr));
+    moved.peer(1, Some(&lb.local_addr().to_string()));
+    let c_moved = Arc::new(Collect::default());
+    moved.start(c_moved.clone()).unwrap();
+
+    assert!(moved.send(1, AT, message(0, 1)));
+    wait_for(|| cb.count() == 1);
+
+    // Node 1 tries the dead record address, falls back to the TLS-proven said
+    // address, and reaches node 0.
+    assert!(lb.send(0, AT, message(1, 55)));
+    wait_for(|| c_moved.count() == 1);
+    assert_eq!(view(&c_moved.got()[0]), 55);
+
+    // Updating the record to the new address keeps the connection seamlessly.
+    lb.peer(0, Some(&moved_addr));
+    assert!(lb.send(0, AT, message(1, 56)));
+    wait_for(|| c_moved.count() == 2);
+    assert_eq!(lb.stats().connects, 1);
+
+    // Resetting the record back to dead and stopping node 0 drops the said
+    // entry so subsequent sends fail on the dead record address alone.
+    lb.peer(0, Some(&dead_addr.to_string()));
+    moved.stop();
+    wait_for(|| lb.stats().inbound == 0);
+    let failed_before = lb.stats().failed;
+    wait_for(|| {
+        lb.send(0, AT, message(1, 57));
+        lb.stats().failed > failed_before
+    });
+    lb.stop();
+}
+
+#[test]
+fn over_tls_the_way_back_table_caps_entries_per_source_address_and_max_peers() {
+    let ours = Authority::new("ours");
+    let lb = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 1),
+        LinkConfig {
+            max_peers: 3,
+            ..LinkConfig::default()
+        },
+    )
+    .unwrap();
+    let cb = Arc::new(Collect::default());
+    lb.start(cb.clone()).unwrap();
+
+    let start_peer = |id: u16| {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let links = TlsLinks::listen(l, suffix_peer(&ours, id), LinkConfig::default()).unwrap();
+        links.peer(id, Some(&addr));
+        links.peer(1, Some(&lb.local_addr().to_string()));
+        let got = Arc::new(Collect::default());
+        links.start(got.clone()).unwrap();
+        (links, got)
+    };
+
+    let (p10, c10) = start_peer(10);
+    let (p11, c11) = start_peer(11);
+    let (p12, _c12) = start_peer(12);
+
+    assert!(p10.send(1, AT, message(10, 1)));
+    wait_for(|| cb.count() == 1);
+    assert!(p11.send(1, AT, message(11, 2)));
+    wait_for(|| cb.count() == 2);
+    // Third said entry from 127.0.0.1 is refused even though max_peers is 3.
+    assert!(p12.send(1, AT, message(12, 3)));
+    wait_for(|| cb.count() == 3);
+    assert_eq!(lb.peers_refused(), 1);
+    assert!(!lb.send(12, AT, message(1, 12)));
+
+    // Honest peers 10 and 11 are kept and reachable.
+    assert!(lb.send(10, AT, message(1, 10)));
+    assert!(lb.send(11, AT, message(1, 11)));
+    wait_for(|| c10.count() == 1 && c11.count() == 1);
+
+    p10.stop();
+    p11.stop();
+    p12.stop();
+    lb.stop();
+
+    // Separate node testing max_peers = 2 across one record peer and one said peer:
+    // a second said peer from 127.0.0.1 is refused even though the per-IP said cap is 2.
+    let lc = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 1),
+        LinkConfig {
+            max_peers: 2,
+            ..LinkConfig::default()
+        },
+    )
+    .unwrap();
+    lc.peer(0, Some("127.0.0.1:1"));
+    let cc = Arc::new(Collect::default());
+    lc.start(cc.clone()).unwrap();
+
+    let start_for_c = |id: u16| {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let links = TlsLinks::listen(l, suffix_peer(&ours, id), LinkConfig::default()).unwrap();
+        links.peer(id, Some(&addr));
+        links.peer(1, Some(&lc.local_addr().to_string()));
+        let got = Arc::new(Collect::default());
+        links.start(got.clone()).unwrap();
+        (links, got)
+    };
+
+    let (q10, cq10) = start_for_c(10);
+    let (q11, _cq11) = start_for_c(11);
+    assert!(q10.send(1, AT, message(10, 1)));
+    wait_for(|| cc.count() == 1);
+    assert!(q11.send(1, AT, message(11, 2)));
+    wait_for(|| cc.count() == 2);
+    assert_eq!(lc.peers_refused(), 1);
+    assert!(!lc.send(11, AT, message(1, 11)));
+    assert!(lc.send(10, AT, message(1, 10)));
+    wait_for(|| cq10.count() == 1);
+
+    q10.stop();
+    q11.stop();
+    lc.stop();
 }

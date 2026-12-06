@@ -109,10 +109,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -209,6 +209,17 @@ pub trait PeerLinks: Send + Sync + 'static {
     /// newest release, as this default says.
     fn versions(&self, into: &mut [u16]) {
         into.fill(Versions::RELEASED.highest());
+    }
+
+    /// Sets or changes the peer address of `node` (text `"host:port"`, at
+    /// most 128 ASCII bytes), or drops `node`'s configured address when
+    /// `address` is `None`.
+    ///
+    /// Called with this node's own number, sets (or clears) the listening
+    /// address this node says in its opening hello when dialling peers.
+    /// Does nothing by default, for test doubles that hold no table of peers.
+    fn peer(&self, node: u16, address: Option<&str>) {
+        let _ = (node, address);
     }
 
     /// Stops carrying messages. The link threads end soon after.
@@ -358,6 +369,12 @@ pub struct LinkConfig {
     /// the group's, or the runtime does not start; links used without a
     /// runtime say the cluster given here.
     pub cluster_id: u64,
+    /// The most peers this node may keep in its table at once, whether named
+    /// by configuration ([`PeerLinks::peer`]) or remembered from a proven
+    /// connection's said address. A newcomer past this bound is refused and
+    /// counted ([`TcpLinks::peers_refused`]); nothing already in the table is
+    /// put out.
+    pub max_peers: usize,
 }
 
 impl Default for LinkConfig {
@@ -371,6 +388,7 @@ impl Default for LinkConfig {
             reserved_for_proven: 16,
             versions: Versions::RELEASED,
             cluster_id: 0,
+            max_peers: DEFAULT_MAX_PEERS,
         }
     }
 }
@@ -575,6 +593,8 @@ pub enum LinkRefusal {
         /// How the peer places keys.
         theirs: KeyPlacement,
     },
+    /// The peer's hello named this node's own node number.
+    SelfNode(u16),
     /// The peer did not open with a hello, or sent one that is not whole
     /// and sound: a node of a release before hellos, or no node at all.
     NoHello,
@@ -621,6 +641,9 @@ impl fmt::Display for LinkRefusal {
                 ours.partitions,
                 seed_name(ours.fingerprint),
             ),
+            LinkRefusal::SelfNode(node) => {
+                write!(f, "the peer claims this node's own node number {node}")
+            }
             LinkRefusal::NoHello => f.write_str("the peer did not open with a hello"),
             LinkRefusal::NoAnswer(Unanswered::Late) => {
                 f.write_str("the peer gave no answer to the hello within two seconds")
@@ -677,8 +700,23 @@ const NODE_HEAD: usize = 6;
 /// The bytes of a hello's fixed part: the cluster, the node, the replica it
 /// is meant for, and the lowest and highest versions.
 const HELLO_FIXED: usize = 16;
-/// The identifier of the hello field that carries how the node places keys
-/// (id 1 is kept for the address a node says it listens at).
+/// The node number reserved to mean no node (65,535).
+const NO_NODE: u16 = u16::MAX;
+/// The default cap on entries in a node's peer table (named or said).
+const DEFAULT_MAX_PEERS: usize = 256;
+/// The most way-back (said) entries remembered from one source IP address.
+const MAX_SAID_PER_ADDRESS: usize = 2;
+/// The most resolved socket addresses tried for one text address per dial.
+const MAX_RESOLVED_ADDRS: usize = 8;
+/// Lock-free version cache size covering node numbers `0..FAST_VERSIONS`.
+const FAST_VERSIONS: usize = 16;
+
+/// The identifier of the hello field that carries the listening address the
+/// dialler says (`"host:port"`, 1 to 128 ASCII bytes).
+const FIELD_ADDRESS: u8 = 1;
+/// The longest peer address accepted in a hello or by [`PeerLinks::peer`].
+const MAX_ADDRESS_LEN: usize = 128;
+/// The identifier of the hello field that carries how the node places keys.
 const FIELD_PLACEMENT: u8 = 2;
 /// The bytes of a key placement field's value: the number of partitions
 /// (four bytes) and the routing seed's fingerprint (eight), little-endian.
@@ -686,29 +724,72 @@ const PLACEMENT_LEN: usize = 12;
 /// The bytes of a key placement field in a hello, identifier and length
 /// included.
 const HELLO_PLACEMENT: usize = 2 + PLACEMENT_LEN;
-/// A hello with its key placement field, its length included.
+/// A hello with only its key placement field, its length included.
 const HELLO_BYTES: usize = 4 + NODE_HEAD + HELLO_FIXED + HELLO_PLACEMENT;
+/// The longest hello this node writes, its length included.
+const MAX_HELLO_BYTES: usize = HELLO_BYTES + (2 + MAX_ADDRESS_LEN);
+
+/// Whether `addr` is a well-formed `"host:port"` peer address of at most
+/// [`MAX_ADDRESS_LEN`] ASCII bytes with no whitespace or control characters.
+/// When `require_port` is true (as for a said address on the wire), port 0 is
+/// refused.
+fn valid_address(addr: &str, require_port: bool) -> bool {
+    if addr.is_empty() || addr.len() > MAX_ADDRESS_LEN {
+        return false;
+    }
+    if addr
+        .bytes()
+        .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Some((host, port_str)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || (port_str.len() > 1 && port_str.starts_with('0'))
+    {
+        return false;
+    }
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    if require_port && port == 0 {
+        return false;
+    }
+    if let Some(bracketed) = host.strip_prefix('[') {
+        let Some(inner) = bracketed.strip_suffix(']') else {
+            return false;
+        };
+        inner.parse::<Ipv6Addr>().is_ok()
+    } else {
+        !host.is_empty() && !host.contains(':') && !host.contains('[') && !host.contains(']')
+    }
+}
 
 /// What a node says first on each connection to another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Hello {
     cluster_id: u64,
     node: u16,
-    /// The replica the hello is meant for: the one dialled, or, in an
-    /// answer, the one that dialled.
+    /// The node the hello is meant for: the one dialled, or, in an answer,
+    /// the one that dialled.
     to: u16,
     versions: Versions,
+    /// The listening address the dialler says (field 1; absent in answers and
+    /// when the dialler has set none).
+    address: Option<String>,
     /// How the node places keys on its partitions (field 2; defaults to
     /// [`KeyPlacement::default`] when omitted).
     placement: KeyPlacement,
 }
 
 impl Hello {
-    /// The hello on the wire, with its key placement field.
-    fn bytes(&self) -> [u8; HELLO_BYTES] {
-        let mut out = [0u8; HELLO_BYTES];
-        let len = (NODE_HEAD + HELLO_FIXED + HELLO_PLACEMENT) as u32 | NODE_FRAME;
-        out[..4].copy_from_slice(&len.to_le_bytes());
+    /// Encodes the hello into a stack buffer with no allocation, returning
+    /// the buffer and the encoded byte length.
+    fn encode(&self) -> ([u8; MAX_HELLO_BYTES], usize) {
+        let mut out = [0u8; MAX_HELLO_BYTES];
         out[4] = HELLO;
         out[5] = HELLO_VERSION;
         out[10..18].copy_from_slice(&self.cluster_id.to_le_bytes());
@@ -716,19 +797,38 @@ impl Hello {
         out[20..22].copy_from_slice(&self.to.to_le_bytes());
         out[22..24].copy_from_slice(&self.versions.lowest().to_le_bytes());
         out[24..26].copy_from_slice(&self.versions.highest().to_le_bytes());
-        out[26] = FIELD_PLACEMENT;
-        out[27] = PLACEMENT_LEN as u8;
-        out[28..32].copy_from_slice(&self.placement.partitions.to_le_bytes());
-        out[32..40].copy_from_slice(&self.placement.fingerprint.to_le_bytes());
-        let crc = zr_base::crc32c(&out[4 + NODE_HEAD..]);
+        let mut at = 26;
+        if let Some(addr) = &self.address {
+            let bytes = addr.as_bytes();
+            debug_assert!(!bytes.is_empty() && bytes.len() <= MAX_ADDRESS_LEN);
+            out[at] = FIELD_ADDRESS;
+            out[at + 1] = bytes.len() as u8;
+            out[at + 2..at + 2 + bytes.len()].copy_from_slice(bytes);
+            at += 2 + bytes.len();
+        }
+        out[at] = FIELD_PLACEMENT;
+        out[at + 1] = PLACEMENT_LEN as u8;
+        out[at + 2..at + 6].copy_from_slice(&self.placement.partitions.to_le_bytes());
+        out[at + 6..at + 14].copy_from_slice(&self.placement.fingerprint.to_le_bytes());
+        at += HELLO_PLACEMENT;
+        let len = (at - 4) as u32 | NODE_FRAME;
+        out[..4].copy_from_slice(&len.to_le_bytes());
+        let crc = zr_base::crc32c(&out[4 + NODE_HEAD..at]);
         out[6..10].copy_from_slice(&crc.to_le_bytes());
-        out
+        (out, at)
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> Vec<u8> {
+        let (buf, len) = self.encode();
+        buf[..len].to_vec()
     }
 
     /// Reads a hello from what follows the length of a frame of the node.
     /// None if it is not one: another kind, version 0 of the kind, a CRC
-    /// that does not match, a fixed part cut short, a range of no versions,
-    /// a placement field of the wrong length or repeated, or fields that do
+    /// that does not match, a fixed part cut short, node number 65,535, a
+    /// range of no versions, a repeated or malformed address field, a
+    /// placement field of the wrong length or repeated, or fields that do
     /// not fill the frame. Unknown fields are skipped.
     fn read(frame: &[u8]) -> Option<Hello> {
         let (head, rest) = frame.split_at_checked(NODE_HEAD)?;
@@ -736,21 +836,35 @@ impl Hello {
             return None;
         }
         let (fixed, mut fields) = rest.split_at_checked(HELLO_FIXED)?;
+        let mut address = None;
         let mut placement = None;
         while let [id, len, more @ ..] = fields {
             let (value, tail) = more.split_at_checked(usize::from(*len))?;
-            if *id == FIELD_PLACEMENT {
-                if placement.is_some() || value.len() != PLACEMENT_LEN {
-                    return None;
+            match *id {
+                FIELD_ADDRESS => {
+                    if address.is_some() {
+                        return None;
+                    }
+                    let text = std::str::from_utf8(value).ok()?;
+                    if !valid_address(text, true) {
+                        return None;
+                    }
+                    address = Some(text.to_string());
                 }
-                let mut partitions = [0u8; 4];
-                partitions.copy_from_slice(&value[..4]);
-                let mut fingerprint = [0u8; 8];
-                fingerprint.copy_from_slice(&value[4..]);
-                placement = Some(KeyPlacement {
-                    partitions: u32::from_le_bytes(partitions),
-                    fingerprint: u64::from_le_bytes(fingerprint),
-                });
+                FIELD_PLACEMENT => {
+                    if placement.is_some() || value.len() != PLACEMENT_LEN {
+                        return None;
+                    }
+                    let mut partitions = [0u8; 4];
+                    partitions.copy_from_slice(&value[..4]);
+                    let mut fingerprint = [0u8; 8];
+                    fingerprint.copy_from_slice(&value[4..]);
+                    placement = Some(KeyPlacement {
+                        partitions: u32::from_le_bytes(partitions),
+                        fingerprint: u64::from_le_bytes(fingerprint),
+                    });
+                }
+                _ => {}
             }
             fields = tail;
         }
@@ -760,11 +874,17 @@ impl Hello {
         let u16_at = |at: usize| u16::from_le_bytes([fixed[at], fixed[at + 1]]);
         let mut cluster = [0u8; 8];
         cluster.copy_from_slice(&fixed[..8]);
+        let node = u16_at(8);
+        let to = u16_at(10);
+        if node == NO_NODE || to == NO_NODE {
+            return None;
+        }
         Some(Hello {
             cluster_id: u64::from_le_bytes(cluster),
-            node: u16_at(8),
-            to: u16_at(10),
+            node,
+            to,
             versions: Versions::new(u16_at(12), u16_at(14))?,
+            address,
             placement: placement.unwrap_or_default(),
         })
     }
@@ -817,9 +937,359 @@ fn seed_name(fingerprint: u64) -> String {
 /// a tag of one byte, the cluster of eight and the partition of four.
 const SENDER_AT: usize = 13;
 
+/// Addresses a peer's sender thread may dial.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Target {
+    record: Option<String>,
+    said: Option<String>,
+}
+
+/// A way-back listening address supplied by one proven inbound connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SaidEntry {
+    /// Slot number of the inbound connection that supplied this address.
+    slot: u64,
+    /// Canonical source IP address of that connection.
+    from: IpAddr,
+    /// Listening address (`"host:port"`) announced in field 1 of the hello.
+    address: String,
+}
+
+/// Everything the table keeps for one peer node.
+struct PeerEntry {
+    /// Unique identifier for this sender instance, distinguishing a peer that
+    /// is removed and added again.
+    id: u64,
+    /// Address from configuration or a group record, if any.
+    record: Option<String>,
+    /// Literal IP of `record`, if it parsed as a [`SocketAddr`], tracked in
+    /// [`Admission::replicas_at`].
+    record_ip: Option<IpAddr>,
+    /// Way-back address from a live proven inbound connection, if any.
+    said: Option<SaidEntry>,
+    /// Bounded outbound queue to this peer's sender thread.
+    tx: SyncSender<Queued>,
+    /// Queue receiver waiting until [`PeerLinks::start`] spawns the thread.
+    pending_rx: Option<Receiver<Queued>>,
+    /// Signals this peer's sender thread to end when the entry is removed.
+    stop: Arc<AtomicBool>,
+    /// Version of the peer protocol last agreed on this peer's link.
+    version: Arc<AtomicU16>,
+    /// Shared target snapshot read by the sender thread when `target_gen` moves.
+    target: Arc<Mutex<Target>>,
+    /// Bumped whenever `target` changes; checked with a relaxed load per send.
+    target_gen: Arc<AtomicU64>,
+}
+
+impl PeerEntry {
+    /// Synchronizes `target` with `record` and `said`, bumping `target_gen`
+    /// only when the snapshot changes.
+    fn sync_target(&self) {
+        let next = Target {
+            record: self.record.clone(),
+            said: self.said.as_ref().map(|s| s.address.clone()),
+        };
+        let mut cur = lock(&self.target);
+        if *cur != next {
+            *cur = next;
+            self.target_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// Everything needed to spawn one peer's sender thread outside
+/// [`State::peers`].
+struct SpawnSpec {
+    to: u16,
+    id: u64,
+    rx: Receiver<Queued>,
+    stop: Arc<AtomicBool>,
+    version: Arc<AtomicU16>,
+    target: Arc<Mutex<Target>>,
+    target_gen: Arc<AtomicU64>,
+    node: Node,
+}
+
+/// Sender resources returned for signalling and dropping outside
+/// [`State::peers`].
+struct RemovedPeer {
+    stop: Arc<AtomicBool>,
+    tx: SyncSender<Queued>,
+}
+
+/// Outcome of recording a peer's said (way-back) address.
+enum SaidOutcome {
+    /// Over plain TCP the node already has a configured record address, so
+    /// the said address is ignored (not stored and not counted as refused).
+    Ignored,
+    /// Stored under this connection's slot; spawns a sender thread if `Some`.
+    Stored(Option<SpawnSpec>),
+    /// Refused because the source IP already holds two said entries, the peer
+    /// table already holds [`LinkConfig::max_peers`] entries, or over plain
+    /// TCP another source IP already holds a live said entry for that node.
+    Refused,
+}
+
+/// A live dynamic sender thread, joined when done or at [`PeerLinks::stop`].
+struct SenderThread {
+    done: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+/// Result of setting or updating a peer's configured record address.
+struct RecordUpdate {
+    old_ip: Option<IpAddr>,
+    new_ip: Option<IpAddr>,
+    spawn: Option<SpawnSpec>,
+}
+
+/// Table sizing and initial version copied from [`LinkConfig`].
+#[derive(Clone, Copy, Default)]
+struct PeerLimits {
+    max_peers: usize,
+    queue: usize,
+    default_version: u16,
+}
+
+/// Bounded map from node number to peer entry, holding both configured
+/// (record) peers and live way-back (said) peers.
+#[derive(Default)]
+struct PeerTable {
+    me: u16,
+    limits: PeerLimits,
+    next_id: u64,
+    entries: HashMap<u16, PeerEntry>,
+    /// Live said entries per canonical source IP address (each `1..=2`).
+    said_by_ip: HashMap<IpAddr, usize>,
+    /// Node settings once [`PeerLinks::start`] has run.
+    started: Option<Node>,
+}
+
+impl PeerTable {
+    fn dec_said_ip(&mut self, from: IpAddr) {
+        if let Some(here) = self.said_by_ip.get_mut(&from) {
+            *here -= 1;
+            if *here == 0 {
+                self.said_by_ip.remove(&from);
+            }
+        }
+    }
+
+    fn make_entry(
+        &mut self,
+        to: u16,
+        record: Option<String>,
+        record_ip: Option<IpAddr>,
+        said: Option<SaidEntry>,
+    ) -> (PeerEntry, Option<SpawnSpec>) {
+        self.next_id += 1;
+        let id = self.next_id;
+        let (tx, rx) = sync_channel(self.limits.queue.max(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let version = Arc::new(AtomicU16::new(self.limits.default_version));
+        let target = Arc::new(Mutex::new(Target {
+            record: record.clone(),
+            said: said.as_ref().map(|s| s.address.clone()),
+        }));
+        let target_gen = Arc::new(AtomicU64::new(0));
+        let (pending_rx, spec) = match self.started.clone() {
+            Some(node) => (
+                None,
+                Some(SpawnSpec {
+                    to,
+                    id,
+                    rx,
+                    stop: stop.clone(),
+                    version: version.clone(),
+                    target: target.clone(),
+                    target_gen: target_gen.clone(),
+                    node,
+                }),
+            ),
+            None => (Some(rx), None),
+        };
+        let entry = PeerEntry {
+            id,
+            record,
+            record_ip,
+            said,
+            tx,
+            pending_rx,
+            stop,
+            version,
+            target,
+            target_gen,
+        };
+        (entry, spec)
+    }
+
+    /// Sets or updates `node`'s configured record address. Over plain TCP,
+    /// any existing said address for `node` is cleared immediately.
+    ///
+    /// Returns `Err(())` when `node` is a newcomer and the table is already
+    /// at `max_peers`, leaving existing entries untouched.
+    fn set_record(&mut self, node: u16, addr: String, tls: bool) -> Result<RecordUpdate, ()> {
+        let new_ip = addr.parse::<SocketAddr>().ok().map(address);
+        if let Some(entry) = self.entries.get_mut(&node) {
+            let old_ip = entry.record_ip;
+            entry.record = Some(addr);
+            entry.record_ip = new_ip;
+            let cleared_ip = if !tls {
+                entry.said.take().map(|old| old.from)
+            } else {
+                None
+            };
+            entry.sync_target();
+            if let Some(from) = cleared_ip {
+                self.dec_said_ip(from);
+            }
+            return Ok(RecordUpdate {
+                old_ip,
+                new_ip,
+                spawn: None,
+            });
+        }
+        if self.entries.len() >= self.limits.max_peers {
+            return Err(());
+        }
+        let (entry, spawn) = self.make_entry(node, Some(addr), new_ip, None);
+        self.entries.insert(node, entry);
+        Ok(RecordUpdate {
+            old_ip: None,
+            new_ip,
+            spawn,
+        })
+    }
+
+    /// Clears `node`'s configured record address, removing the entry if no
+    /// live said address backs it.
+    fn clear_record(&mut self, node: u16) -> (Option<IpAddr>, Option<RemovedPeer>) {
+        let Some(entry) = self.entries.get_mut(&node) else {
+            return (None, None);
+        };
+        let old_ip = entry.record_ip.take();
+        entry.record = None;
+        entry.sync_target();
+        if entry.said.is_some() {
+            return (old_ip, None);
+        }
+        let removed = self.entries.remove(&node).map(|e| RemovedPeer {
+            stop: e.stop,
+            tx: e.tx,
+        });
+        (old_ip, removed)
+    }
+
+    /// Reverts a newly inserted record-only entry if spawning its sender
+    /// thread failed.
+    fn rollback_record(&mut self, node: u16, id: u64) -> Option<IpAddr> {
+        let matches = self
+            .entries
+            .get(&node)
+            .is_some_and(|e| e.id == id && e.said.is_none());
+        if !matches {
+            return None;
+        }
+        self.entries.remove(&node).and_then(|e| e.record_ip)
+    }
+
+    /// Records `addr` as the way-back address of `node` from proven inbound
+    /// connection `slot` at canonical source IP `from`.
+    fn set_said(
+        &mut self,
+        node: u16,
+        slot: u64,
+        from: IpAddr,
+        addr: String,
+        tls: bool,
+    ) -> SaidOutcome {
+        if node == self.me || node == NO_NODE {
+            return SaidOutcome::Refused;
+        }
+        if let Some(entry) = self.entries.get(&node) {
+            if !tls && entry.record.is_some() {
+                return SaidOutcome::Ignored;
+            }
+            if !tls
+                && let Some(existing) = &entry.said
+                && existing.from != from
+            {
+                return SaidOutcome::Refused;
+            }
+            let same_ip = entry.said.as_ref().is_some_and(|s| s.from == from);
+            if !same_ip && count(&self.said_by_ip, from) >= MAX_SAID_PER_ADDRESS {
+                return SaidOutcome::Refused;
+            }
+            let old_from = self
+                .entries
+                .get_mut(&node)
+                .and_then(|e| e.said.take())
+                .map(|old| old.from);
+            if let Some(old_from) = old_from {
+                self.dec_said_ip(old_from);
+            }
+            *self.said_by_ip.entry(from).or_insert(0) += 1;
+            if let Some(entry) = self.entries.get_mut(&node) {
+                entry.said = Some(SaidEntry {
+                    slot,
+                    from,
+                    address: addr,
+                });
+                entry.sync_target();
+            }
+            return SaidOutcome::Stored(None);
+        }
+        if count(&self.said_by_ip, from) >= MAX_SAID_PER_ADDRESS
+            || self.entries.len() >= self.limits.max_peers
+        {
+            return SaidOutcome::Refused;
+        }
+        *self.said_by_ip.entry(from).or_insert(0) += 1;
+        let said = SaidEntry {
+            slot,
+            from,
+            address: addr,
+        };
+        let (entry, spec) = self.make_entry(node, None, None, Some(said));
+        self.entries.insert(node, entry);
+        SaidOutcome::Stored(spec)
+    }
+
+    /// Removes `node`'s way-back address when supplied by `slot`, dropping
+    /// the entry too if no configured record address backs it.
+    fn clear_said(&mut self, node: u16, slot: u64) -> Option<RemovedPeer> {
+        let old_from = {
+            let entry = self.entries.get_mut(&node)?;
+            if entry.said.as_ref()?.slot != slot {
+                return None;
+            }
+            let old = entry.said.take()?;
+            entry.sync_target();
+            old.from
+        };
+        self.dec_said_ip(old_from);
+        if self.entries.get(&node).is_some_and(|e| e.record.is_none()) {
+            return self.entries.remove(&node).map(|e| RemovedPeer {
+                stop: e.stop,
+                tx: e.tx,
+            });
+        }
+        None
+    }
+}
+
+/// Inbound slot accounting paired with the admission limits so one lock
+/// governs both.
+#[derive(Debug, Default)]
+struct InboundGate {
+    held: Held,
+    admission: Admission,
+}
+
 #[derive(Default)]
 struct State {
     stop: AtomicBool,
+    secured: AtomicBool,
     sent: AtomicU64,
     received: AtomicU64,
     dropped: AtomicU64,
@@ -833,15 +1303,71 @@ struct State {
     taken_into_reserve: AtomicU64,
     versions_refused: AtomicU64,
     skipped: AtomicU64,
-    /// The connections from peers being read.
-    held: Mutex<Held>,
-    /// The version the link to each replica speaks, by its number.
-    versions: Box<[AtomicU16]>,
+    peers_refused: AtomicU64,
+    /// Initial peer-protocol version copied from [`LinkConfig::versions`].
+    default_version: u16,
+    /// Dynamic table of peers, behind an [`RwLock`] so `send` takes only a
+    /// shared read lock on the steady-state path.
+    peers: RwLock<PeerTable>,
+    /// The listening address this node announces in field 1 of its hello.
+    said_address: RwLock<Option<String>>,
+    /// Bumped whenever `said_address` changes.
+    said_gen: AtomicU64,
+    /// Inbound connections being read and admission rules for new ones.
+    inbound: Mutex<InboundGate>,
+    /// Lock-free cache of agreed peer-protocol versions for node numbers
+    /// `0..FAST_VERSIONS`.
+    fast_versions: [AtomicU16; FAST_VERSIONS],
     /// The newest refusals, oldest first, at most [`REFUSALS_KEPT`].
     refusals: Mutex<VecDeque<LinkRefused>>,
+    /// Live sender threads (reaped as new ones start, joined at stop).
+    senders: Mutex<Vec<SenderThread>>,
 }
 
 impl State {
+    fn has_record(&self, node: u16) -> bool {
+        read_lock(&self.peers)
+            .entries
+            .get(&node)
+            .is_some_and(|entry| entry.record.is_some())
+    }
+
+    fn said_address(&self) -> Option<String> {
+        read_lock(&self.said_address).clone()
+    }
+
+    fn set_version(&self, to: u16, id: u64, slot: &AtomicU16, version: u16) {
+        slot.store(version, Ordering::Relaxed);
+        if let Some(fast) = self.fast_versions.get(usize::from(to)) {
+            let current = read_lock(&self.peers)
+                .entries
+                .get(&to)
+                .is_some_and(|e| e.id == id);
+            if current {
+                fast.store(version, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn reset_fast_version(&self, to: u16) {
+        if let Some(fast) = self.fast_versions.get(usize::from(to)) {
+            fast.store(self.default_version, Ordering::Relaxed);
+        }
+    }
+
+    fn update_replica_ip(&self, old_ip: Option<IpAddr>, new_ip: Option<IpAddr>) {
+        if old_ip == new_ip {
+            return;
+        }
+        let mut gate = lock(&self.inbound);
+        if let Some(old) = old_ip {
+            gate.admission.remove_replica_at(old);
+        }
+        if let Some(new) = new_ip {
+            gate.admission.add_replica_at(new);
+        }
+    }
+
     /// Counts and records a link refused at its hello. A refusal equal to
     /// one recorded, of the same peer at the same end for the same reason,
     /// raises that one's count and becomes the newest, so that a peer tried
@@ -888,7 +1414,7 @@ impl State {
 /// to as many at once as there are replicas at that address. Addresses are
 /// compared without their port, an IPv4 address written as IPv6 being the
 /// IPv4 address.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Admission {
     /// [`LinkConfig::max_inbound`].
     max_inbound: usize,
@@ -908,6 +1434,7 @@ impl Admission {
     /// What decides for replica `me` of a group whose replicas listen at
     /// `peers`, under `cfg`. Refuses settings that [`LinkConfig::check`]
     /// refuses.
+    #[cfg(test)]
     fn new(me: u16, peers: &[SocketAddr], cfg: &LinkConfig) -> io::Result<Admission> {
         cfg.check()?;
         let mut replicas_at = HashMap::new();
@@ -923,6 +1450,31 @@ impl Admission {
             kept: cfg.kept(),
             replicas_at,
         })
+    }
+
+    /// What decides for a node starting with an empty peer table under `cfg`.
+    fn empty(cfg: &LinkConfig) -> io::Result<Admission> {
+        cfg.check()?;
+        Ok(Admission {
+            max_inbound: cfg.max_inbound,
+            per_address: cfg.per_address(),
+            open: cfg.unproven_room(),
+            kept: cfg.kept(),
+            replicas_at: HashMap::new(),
+        })
+    }
+
+    fn add_replica_at(&mut self, from: IpAddr) {
+        *self.replicas_at.entry(from).or_insert(0) += 1;
+    }
+
+    fn remove_replica_at(&mut self, from: IpAddr) {
+        if let Some(here) = self.replicas_at.get_mut(&from) {
+            *here -= 1;
+            if *here == 0 {
+                self.replicas_at.remove(&from);
+            }
+        }
     }
 
     /// How many replicas of the group, other than this node, listen at
@@ -1072,20 +1624,24 @@ struct Slot {
     from: IpAddr,
     /// Where it held its place until it proved which replica it is.
     pool: Pool,
-    /// Its number, by which the table of proven connections knows it.
+    /// Its number, by which the tables of proven connections and said
+    /// addresses know it.
     number: u64,
     /// A handle on its connection's socket, which the table of proven
     /// connections takes once it proves a replica.
     socket: Option<TcpStream>,
-    /// The replica it proved, once it has.
+    /// The node it proved for inbound slot accounting, once it has.
     proven: Option<u16>,
+    /// The node whose way-back address this connection installed, if any.
+    said: Option<u16>,
 }
 
 impl Slot {
     /// Takes a slot for a connection from `from`, if there is room.
-    fn take(state: &Arc<State>, from: IpAddr, admission: &Admission) -> Result<Slot, Crowded> {
+    fn take(state: &Arc<State>, from: IpAddr) -> Result<Slot, Crowded> {
         let (pool, number) = {
-            let mut held = lock(&state.held);
+            let mut gate = lock(&state.inbound);
+            let InboundGate { held, admission } = &mut *gate;
             let pool = held.take(from, admission)?;
             held.next += 1;
             (pool, held.next)
@@ -1100,6 +1656,7 @@ impl Slot {
             number,
             socket: None,
             proven: None,
+            said: None,
         })
     }
 
@@ -1113,13 +1670,13 @@ impl Slot {
         }
         self.proven = Some(replica);
         let older = {
-            let mut held = lock(&self.state.held);
-            held.prove(self.from, self.pool);
+            let mut gate = lock(&self.state.inbound);
+            gate.held.prove(self.from, self.pool);
             let proven = Proven {
                 slot: self.number,
                 socket: self.socket.take(),
             };
-            held.replace(replica, proven)
+            gate.held.replace(replica, proven)
         };
         // Its reader finds the end of the stream, and gives its slot back.
         if let Some(older) = older {
@@ -1131,12 +1688,23 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         let socket = {
-            let mut held = lock(&self.state.held);
-            held.close(self.from, self.pool, self.proven.is_some());
+            let mut gate = lock(&self.state.inbound);
+            gate.held.close(self.from, self.pool, self.proven.is_some());
             self.proven
-                .and_then(|replica| held.forget(replica, self.number))
+                .and_then(|replica| gate.held.forget(replica, self.number))
         };
+        let removed = self.said.and_then(|node| {
+            let removed = write_lock(&self.state.peers).clear_said(node, self.number);
+            if removed.is_some() {
+                self.state.reset_fast_version(node);
+            }
+            removed
+        });
         drop(socket);
+        if let Some(removed) = removed {
+            removed.stop.store(true, Ordering::Release);
+            drop(removed.tx);
+        }
     }
 }
 
@@ -1150,37 +1718,49 @@ fn address(at: SocketAddr) -> IpAddr {
 #[derive(Clone)]
 struct Node {
     me: u16,
-    /// How many replicas the group has.
-    replicas: usize,
     cfg: LinkConfig,
-    admission: Arc<Admission>,
     security: Option<Arc<dyn LinkSecurity>>,
     /// How the node places keys, as its hello says.
     placement: KeyPlacement,
 }
 
 impl Node {
-    /// Whether `replica` is a replica of the group other than this node.
-    fn is_peer(&self, replica: u16) -> bool {
-        replica != self.me && usize::from(replica) < self.replicas
+    /// Whether `node` is a valid node number other than this node (`0..=65534`
+    /// and not `self.me`).
+    fn is_other_node(&self, node: u16) -> bool {
+        node != self.me && node != NO_NODE
     }
 
-    /// The hello this node says to replica `to`.
-    fn hello(&self, to: u16) -> Hello {
+    /// The hello this node sends when dialling node `to`, including its said
+    /// listening address (field 1) when set via [`PeerLinks::peer`].
+    fn dial_hello(&self, to: u16, state: &State) -> Hello {
         Hello {
             cluster_id: self.cfg.cluster_id,
             node: self.me,
             to,
             versions: self.cfg.versions,
+            address: state.said_address(),
+            placement: self.placement,
+        }
+    }
+
+    /// The hello this node sends in answer to node `to`'s opening hello.
+    fn answer_hello(&self, to: u16) -> Hello {
+        Hello {
+            cluster_id: self.cfg.cluster_id,
+            node: self.me,
+            to,
+            versions: self.cfg.versions,
+            address: None,
             placement: self.placement,
         }
     }
 
     /// The version a link whose other end said `theirs` speaks, or why it
-    /// is refused; with `expected`, the replica the other end must be. A
-    /// hello meant for another replica than this node is refused before
-    /// anything else of the node is looked at, so that a connection that
-    /// reached the wrong node proves nothing there.
+    /// is refused; with `expected`, the node the other end must be. A hello
+    /// meant for another node than this node is refused before anything else
+    /// of the node is looked at, so that a connection that reached the wrong
+    /// node proves nothing there.
     fn judge(&self, theirs: &Hello, expected: Option<u16>) -> Result<u16, LinkRefusal> {
         if theirs.cluster_id != self.cfg.cluster_id {
             return Err(LinkRefusal::OtherCluster {
@@ -1193,6 +1773,9 @@ impl Node {
                 expected: theirs.to,
                 said: self.me,
             });
+        }
+        if theirs.node == self.me {
+            return Err(LinkRefusal::SelfNode(self.me));
         }
         if let Some(expected) = expected
             && theirs.node != expected
@@ -1218,43 +1801,41 @@ impl Node {
     }
 }
 
-/// Links over TCP: a listener for the peers, and a connection to each of
-/// them made by a thread of its own.
+/// Links over TCP: a listener for the peers, and a connection to each peer in
+/// the node's table made by a thread of its own.
 ///
 /// A group across hosts runs them secured: [`TcpLinks::secured`] sets up
 /// each connection with a [`LinkSecurity`], as `zero-rs-server`'s TLS links
-/// do to encrypt it and prove which replica is at each end (D392). As
-/// [`TcpLinks::bind`] and [`TcpLinks::new`] make them, nothing is encrypted
-/// or authenticated: whoever can reach the peer address can speak as any
-/// replica, so plain links are the choice for a network the group trusts
-/// (D351).
+/// do to encrypt it and prove which node is at each end (D392). As
+/// [`TcpLinks::bind`], [`TcpLinks::new`] and [`TcpLinks::listen`] make them,
+/// nothing is encrypted or authenticated: whoever can reach the peer address
+/// can speak as any node, so plain links are the choice for a network the
+/// group trusts (D351).
 ///
 /// Each connection opens with a hello each way, which says the cluster, the
-/// node, the versions of the peer protocol it speaks, and how it places
-/// keys; the link speaks the highest version both hold. A message then goes
-/// on the wire as its length, four bytes little-endian, then the message.
+/// node, the versions of the peer protocol it speaks, how it places keys, and
+/// (when set on the dialler via [`PeerLinks::peer`] with its own node number)
+/// the address the dialler listens at; the link speaks the highest version
+/// both hold. A message then goes on the wire as its length, four bytes
+/// little-endian, then the message.
 pub struct TcpLinks {
     me: u16,
-    peers: Vec<SocketAddr>,
     cfg: LinkConfig,
     /// The cluster the hello says: the settings' own, or the group's that
     /// [`PeerLinks::cluster`] gave in place of a 0.
     cluster: AtomicU64,
-    admission: Arc<Admission>,
     local: SocketAddr,
     listener: Mutex<Option<TcpListener>>,
-    queues: Vec<Option<SyncSender<Queued>>>,
-    receivers: Mutex<Vec<Option<Receiver<Queued>>>>,
     security: Option<Arc<dyn LinkSecurity>>,
     state: Arc<State>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    acceptor: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl TcpLinks {
-    /// Links for replica `me` of a group whose replicas listen at `peers`,
-    /// in the order of their numbers. Listens at `peers[me]` at once. They
-    /// are plain, for a network the group trusts, until
-    /// [`TcpLinks::secured`] is given a security.
+    /// Links for node `me` of a group whose nodes listen at `peers`, in the
+    /// order of their numbers. Listens at `peers[me]` at once. They are
+    /// plain, for a network the group trusts, until [`TcpLinks::secured`] is
+    /// given a security.
     pub fn bind(me: u16, peers: Vec<SocketAddr>, cfg: LinkConfig) -> io::Result<TcpLinks> {
         let at = peers
             .get(usize::from(me))
@@ -1263,14 +1844,59 @@ impl TcpLinks {
         TcpLinks::new(me, TcpListener::bind(at)?, peers, cfg)
     }
 
-    /// Links for replica `me`, which listens on `listener`, of a group whose
-    /// replicas listen at `peers`. For a group whose listeners are bound
-    /// before their addresses are known, as on port 0. They are plain, as
-    /// [`TcpLinks::bind`] makes them. Settings under which one address could
-    /// hold every slot are refused with an error of kind
-    /// [`io::ErrorKind::InvalidInput`] (see [`LinkConfig::max_inbound`]), as
-    /// are a [`LinkConfig::max_message`] of 2^31 or more and
-    /// [`LinkConfig::versions`] this build cannot encode.
+    /// Links for node `me`, which listens on `listener`, starting with an
+    /// empty table of peers to be populated with [`PeerLinks::peer`]. Refuses
+    /// node number `65,535` (reserved for no node) and any settings that
+    /// [`TcpLinks::new`] refuses.
+    pub fn listen(me: u16, listener: TcpListener, cfg: LinkConfig) -> io::Result<TcpLinks> {
+        if me == NO_NODE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "node number 65535 is reserved for no node",
+            ));
+        }
+        let admission = Admission::empty(&cfg)?;
+        let local = listener.local_addr()?;
+        let default_version = cfg.versions.highest();
+        let limits = PeerLimits {
+            max_peers: cfg.max_peers,
+            queue: cfg.queue.max(1),
+            default_version,
+        };
+        Ok(TcpLinks {
+            me,
+            cfg,
+            cluster: AtomicU64::new(cfg.cluster_id),
+            local,
+            listener: Mutex::new(Some(listener)),
+            security: None,
+            state: Arc::new(State {
+                default_version,
+                peers: RwLock::new(PeerTable {
+                    me,
+                    limits,
+                    ..PeerTable::default()
+                }),
+                inbound: Mutex::new(InboundGate {
+                    held: Held::default(),
+                    admission,
+                }),
+                fast_versions: std::array::from_fn(|_| AtomicU16::new(default_version)),
+                ..State::default()
+            }),
+            acceptor: Mutex::new(None),
+        })
+    }
+
+    /// Links for node `me`, which listens on `listener`, of a group whose
+    /// nodes listen at `peers` (formation shorthand where `peers[i]` is node
+    /// `i`). For a group whose listeners are bound before their addresses are
+    /// known, as on port 0. They are plain, as [`TcpLinks::bind`] makes them.
+    /// Settings under which one address could hold every slot are refused
+    /// with an error of kind [`io::ErrorKind::InvalidInput`] (see
+    /// [`LinkConfig::max_inbound`]), as are a [`LinkConfig::max_message`] of
+    /// 2^31 or more, [`LinkConfig::versions`] this build cannot encode, and
+    /// more peers than [`LinkConfig::max_peers`].
     pub fn new(
         me: u16,
         listener: TcpListener,
@@ -1289,48 +1915,32 @@ impl TcpLinks {
                 "more peers than there are replica numbers",
             ));
         }
-        let admission = Arc::new(Admission::new(me, &peers, &cfg)?);
-        let local = listener.local_addr()?;
-        let peers_len = peers.len();
-        let mut queues = Vec::with_capacity(peers.len());
-        let mut receivers = Vec::with_capacity(peers.len());
-        for at in 0..peers.len() {
-            if at == usize::from(me) {
-                queues.push(None);
-                receivers.push(None);
-            } else {
-                let (tx, rx) = sync_channel(cfg.queue.max(1));
-                queues.push(Some(tx));
-                receivers.push(Some(rx));
+        let peer_count = peers.len() - 1;
+        if peer_count > cfg.max_peers {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "peer count ({peer_count}) exceeds max_peers ({})",
+                    cfg.max_peers
+                ),
+            ));
+        }
+        let links = TcpLinks::listen(me, listener, cfg)?;
+        for (at, addr) in peers.into_iter().enumerate() {
+            if at != usize::from(me) {
+                links.peer(at as u16, Some(&addr.to_string()));
             }
         }
-        Ok(TcpLinks {
-            me,
-            peers,
-            cfg,
-            cluster: AtomicU64::new(cfg.cluster_id),
-            admission,
-            local,
-            listener: Mutex::new(Some(listener)),
-            queues,
-            receivers: Mutex::new(receivers),
-            security: None,
-            state: Arc::new(State {
-                versions: (0..peers_len)
-                    .map(|_| AtomicU16::new(cfg.versions.highest()))
-                    .collect(),
-                ..State::default()
-            }),
-            threads: Mutex::new(Vec::new()),
-        })
+        Ok(links)
     }
 
     /// The same links, with each connection set up by `security` before a
-    /// message goes over it. A peer must prove which replica it is, and each
-    /// message it sends must name that replica as its sender (D394). It
-    /// takes the place of any security given before, and is for links that
-    /// have not started.
+    /// message goes over it. A peer must prove which node it is, and each
+    /// message it sends must name that node as its sender (D394). It takes
+    /// the place of any security given before, and is for links that have not
+    /// started.
     pub fn secured(mut self, security: Arc<dyn LinkSecurity>) -> TcpLinks {
+        self.state.secured.store(true, Ordering::Release);
         self.security = Some(security);
         self
     }
@@ -1338,6 +1948,14 @@ impl TcpLinks {
     /// The address this node listens at.
     pub fn local_addr(&self) -> SocketAddr {
         self.local
+    }
+
+    /// How many peer or said-address entries were refused because the peer
+    /// table already held [`LinkConfig::max_peers`] entries, a source IP
+    /// address already held two said addresses, or (over plain TCP) another
+    /// source IP already held a live said address for that node.
+    pub fn peers_refused(&self) -> u64 {
+        self.state.peers_refused.load(Ordering::Relaxed)
     }
 
     /// The links refused at their hello, and the hellos this node said that
@@ -1353,8 +1971,11 @@ impl TcpLinks {
     pub fn stats(&self) -> LinkStats {
         let s = &self.state;
         let (inbound, inbound_unproven) = {
-            let held = lock(&s.held);
-            (held.all as u64, (held.open + held.kept) as u64)
+            let gate = lock(&s.inbound);
+            (
+                gate.held.all as u64,
+                (gate.held.open + gate.held.kept) as u64,
+            )
         };
         LinkStats {
             sent: s.sent.load(Ordering::Relaxed),
@@ -1380,39 +2001,123 @@ fn spawn(name: String, run: impl FnOnce() + Send + 'static) -> io::Result<JoinHa
     zr_io::thread::spawn(&name, None, run)
 }
 
+/// Spawns one peer's sender thread under `state.senders`, reaping any threads
+/// that have already exited outside the lock. Returns `Err` if the links are
+/// stopping or the OS refused to start the thread.
+fn spawn_sender(state: &Arc<State>, spec: SpawnSpec) -> io::Result<()> {
+    let finished: Vec<JoinHandle<()>> = {
+        let mut senders = lock(&state.senders);
+        let mut reaped = Vec::new();
+        let mut idx = 0;
+        while idx < senders.len() {
+            if senders[idx].done.load(Ordering::Acquire) {
+                reaped.push(senders.swap_remove(idx).handle);
+            } else {
+                idx += 1;
+            }
+        }
+        reaped
+    };
+    for handle in finished {
+        let _ = handle.join();
+    }
+    let mut senders = lock(&state.senders);
+    if state.stop.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the links are stopping",
+        ));
+    }
+    let name = format!("zr-link-{}-{}", spec.node.me, spec.to);
+    let state2 = state.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let done2 = done.clone();
+    let handle = spawn(name, move || {
+        send(&state2, spec);
+        done2.store(true, Ordering::Release);
+    })?;
+    senders.push(SenderThread { done, handle });
+    Ok(())
+}
+
+/// Records `addr` as `peer`'s way-back address for `slot`, spawning a sender
+/// thread outside [`State::peers`] when `peer` is a newcomer.
+fn install_said(state: &Arc<State>, slot: &mut Slot, peer: u16, addr: String, tls: bool) {
+    let outcome = write_lock(&state.peers).set_said(peer, slot.number, slot.from, addr, tls);
+    match outcome {
+        SaidOutcome::Ignored => {
+            if !tls {
+                slot.prove(peer);
+            }
+        }
+        SaidOutcome::Refused => {
+            state.peers_refused.fetch_add(1, Ordering::Relaxed);
+        }
+        SaidOutcome::Stored(None) => {
+            slot.said = Some(peer);
+        }
+        SaidOutcome::Stored(Some(spec)) => {
+            if spawn_sender(state, spec).is_ok() {
+                slot.said = Some(peer);
+            } else {
+                let removed = write_lock(&state.peers).clear_said(peer, slot.number);
+                if let Some(removed) = removed {
+                    state.reset_fast_version(peer);
+                    removed.stop.store(true, Ordering::Release);
+                    drop(removed.tx);
+                }
+                if !state.stop.load(Ordering::Relaxed) {
+                    state.peers_refused.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
 impl PeerLinks for TcpLinks {
     fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
         let Some(listener) = lock(&self.listener).take() else {
             return Err(io::Error::other("the links have started already"));
         };
         listener.set_nonblocking(true)?;
-        let mut threads = lock(&self.threads);
         let me = self.me;
         let node = Node {
             me,
-            replicas: self.peers.len(),
             cfg: LinkConfig {
                 cluster_id: self.cluster.load(Ordering::Relaxed),
                 ..self.cfg
             },
-            admission: self.admission.clone(),
             security: self.security.clone(),
             placement: inbound.placement(),
         };
         let (state, accepting) = (self.state.clone(), node.clone());
-        threads.push(spawn(format!("zr-links-{me}"), move || {
+        let handle = spawn(format!("zr-links-{me}"), move || {
             accept(&state, &listener, &inbound, &accepting)
-        })?);
-        let mut receivers = lock(&self.receivers);
-        for (at, rx) in receivers.iter_mut().enumerate() {
-            let Some(rx) = rx.take() else { continue };
-            let (state, sending) = (self.state.clone(), node.clone());
-            let addr = self.peers[at];
-            // `new` holds the peers to the replica numbers.
-            let to = at as u16;
-            threads.push(spawn(format!("zr-link-{me}-{at}"), move || {
-                send(&state, to, addr, &rx, &sending)
-            })?);
+        })?;
+        *lock(&self.acceptor) = Some(handle);
+        let initial: Vec<SpawnSpec> = {
+            let mut table = write_lock(&self.state.peers);
+            table.started = Some(node.clone());
+            table
+                .entries
+                .iter_mut()
+                .filter_map(|(&to, entry)| {
+                    let rx = entry.pending_rx.take()?;
+                    Some(SpawnSpec {
+                        to,
+                        id: entry.id,
+                        rx,
+                        stop: entry.stop.clone(),
+                        version: entry.version.clone(),
+                        target: entry.target.clone(),
+                        target_gen: entry.target_gen.clone(),
+                        node: node.clone(),
+                    })
+                })
+                .collect()
+        };
+        for spec in initial {
+            spawn_sender(&self.state, spec)?;
         }
         Ok(())
     }
@@ -1429,10 +2134,11 @@ impl PeerLinks for TcpLinks {
     }
 
     fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
-        let Some(Some(tx)) = self.queues.get(usize::from(to)) else {
+        let table = read_lock(&self.state.peers);
+        let Some(entry) = table.entries.get(&to) else {
             return false;
         };
-        match tx.try_send((version, message)) {
+        match entry.tx.try_send((version, message)) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.state.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1442,23 +2148,89 @@ impl PeerLinks for TcpLinks {
     }
 
     fn versions(&self, into: &mut [u16]) {
-        let versions = &self.state.versions;
-        for (at, version) in into.iter_mut().enumerate() {
-            *version = versions
-                .get(at)
-                .map_or(self.cfg.versions.highest(), |v| v.load(Ordering::Relaxed));
+        let fast_len = into.len().min(FAST_VERSIONS);
+        for (at, version) in into[..fast_len].iter_mut().enumerate() {
+            *version = self.state.fast_versions[at].load(Ordering::Relaxed);
+        }
+        if into.len() > FAST_VERSIONS {
+            let table = read_lock(&self.state.peers);
+            let fallback = self.cfg.versions.highest();
+            for (offset, version) in into[FAST_VERSIONS..].iter_mut().enumerate() {
+                let at = FAST_VERSIONS + offset;
+                *version = u16::try_from(at)
+                    .ok()
+                    .and_then(|node| table.entries.get(&node))
+                    .map_or(fallback, |entry| entry.version.load(Ordering::Relaxed));
+            }
+        }
+    }
+
+    fn peer(&self, node: u16, address: Option<&str>) {
+        if node == NO_NODE {
+            return;
+        }
+        if node == self.me {
+            let next = match address {
+                Some(addr) if valid_address(addr, true) => Some(addr),
+                Some(_) => return,
+                None => None,
+            };
+            let mut said = write_lock(&self.state.said_address);
+            if said.as_deref() != next {
+                *said = next.map(str::to_string);
+                self.state.said_gen.fetch_add(1, Ordering::Release);
+            }
+            return;
+        }
+        match address {
+            Some(addr) => {
+                if !valid_address(addr, false) {
+                    return;
+                }
+                let tls = self.state.secured.load(Ordering::Acquire);
+                let update = write_lock(&self.state.peers).set_record(node, addr.to_string(), tls);
+                let Ok(update) = update else {
+                    self.state.peers_refused.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                self.state.update_replica_ip(update.old_ip, update.new_ip);
+                if let Some(spec) = update.spawn {
+                    let id = spec.id;
+                    if spawn_sender(&self.state, spec).is_err() {
+                        let reverted = write_lock(&self.state.peers).rollback_record(node, id);
+                        self.state.update_replica_ip(reverted, None);
+                        if !self.state.stop.load(Ordering::Relaxed) {
+                            self.state.peers_refused.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            None => {
+                let (old_ip, removed) = write_lock(&self.state.peers).clear_record(node);
+                if removed.is_some() {
+                    self.state.reset_fast_version(node);
+                }
+                self.state.update_replica_ip(old_ip, None);
+                if let Some(removed) = removed {
+                    removed.stop.store(true, Ordering::Release);
+                    drop(removed.tx);
+                }
+            }
         }
     }
 
     fn stop(&self) {
         self.state.stop.store(true, Ordering::SeqCst);
-        let threads: Vec<JoinHandle<()>> = lock(&self.threads).drain(..).collect();
-        for handle in threads {
+        if let Some(handle) = lock(&self.acceptor).take() {
             let _ = handle.join();
+        }
+        let senders: Vec<SenderThread> = lock(&self.state.senders).drain(..).collect();
+        for sender in senders {
+            let _ = sender.handle.join();
         }
         // The readers end within a poll; they hold nothing to wait for.
         let deadline = Instant::now() + 4 * POLL;
-        while lock(&self.state.held).all > 0 && Instant::now() < deadline {
+        while lock(&self.state.inbound).held.all > 0 && Instant::now() < deadline {
             std::thread::sleep(POLL / 10);
         }
     }
@@ -1474,12 +2246,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn read_lock<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_lock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The body of the thread that takes connections from peers.
 fn accept(state: &Arc<State>, listener: &TcpListener, inbound: &Arc<dyn Inbound>, node: &Node) {
     while !state.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, at)) => {
-                let slot = match Slot::take(state, address(at), &node.admission) {
+                let slot = match Slot::take(state, address(at)) {
                     Ok(slot) => slot,
                     Err(crowded) => {
                         state.refused.fetch_add(1, Ordering::Relaxed);
@@ -1521,24 +2301,32 @@ fn prepare(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)
 }
 
+/// Per-connection opening state handed from [`take`] to [`read`].
+struct ReadConn {
+    peer: u16,
+    tls: bool,
+    version: u16,
+    said_address: Option<String>,
+    setup_deadline: Instant,
+}
+
 /// The body of a thread that takes one connection from a peer: it sets the
 /// connection up as the node's security says, reads the peer's hello and
 /// answers it, then reads its messages.
 ///
-/// The setup and the hello must end within [`SETUP_TIMEOUT`], so that a
-/// connection that says nothing gives its slot back, over plain TCP as
-/// over a security (D397). The answer goes whether the link is taken or
-/// not, once a whole hello is read, so that the dialler can name why it
-/// was refused. Over a security, the hello must name the replica the setup
-/// proved, which the connection then proves; over plain TCP, a hello that
-/// names a replica of the group other than this node proves the
-/// connection, which then takes the place of any older connection of that
-/// replica, and one that names no such replica leaves it unproven, to be
-/// read as any other. A proven connection is cut off at the first message
-/// that names another sender. A setup the peer ended, by closing the
-/// connection or giving up on it, is counted as abandoned; one this node
-/// would not take, as refused.
-fn take(state: &State, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut slot: Slot) {
+/// The setup and the hello (and, over plain TCP, the first whole valid
+/// message) must end within [`SETUP_TIMEOUT`], so that a connection that says
+/// nothing gives its slot back, over plain TCP as over a security (D397).
+/// The answer goes whether the link is taken or not, once a whole hello is
+/// read, so that the dialler can name why it was refused. Over a security,
+/// the hello must name the node the setup proved, which immediately proves
+/// the connection and records any said address under the way-back rules. Over
+/// plain TCP, nothing an unproven connection says enters the peer table until
+/// its first whole message arrives naming the hello's node as sender; a node
+/// named by a record then proves its slot without storing a said address,
+/// while an unconfigured node keeps its slot in the unproven pool and stores
+/// its said address under the way-back bounds.
+fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut slot: Slot) {
     match tcp.try_clone() {
         Ok(socket) => slot.socket = Some(socket),
         Err(_) => {
@@ -1552,9 +2340,8 @@ fn take(state: &State, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut s
         Some(security) => {
             let give_up = || state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
             match security.accept(tcp, &give_up) {
-                // A peer that proves to be this node, or no replica of the
-                // group, is not one of its peers.
-                Ok((stream, peer)) if node.is_peer(peer) => (stream, Some(peer)),
+                // Any valid node number other than this node may open.
+                Ok((stream, peer)) if node.is_other_node(peer) => (stream, Some(peer)),
                 _ if state.stop.load(Ordering::Relaxed) => return,
                 Err(e) if peer_left(&e) => {
                     state.abandoned.fetch_add(1, Ordering::Relaxed);
@@ -1588,8 +2375,10 @@ fn take(state: &State, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut s
         }
     };
     let verdict = node.judge(&hello, proved);
-    let answer = node.hello(hello.node).bytes();
-    let answered = stream.write_all(&answer).and_then(|()| stream.flush());
+    let (answer_buf, answer_len) = node.answer_hello(hello.node).encode();
+    let answered = stream
+        .write_all(&answer_buf[..answer_len])
+        .and_then(|()| stream.flush());
     let version = match (verdict, answered) {
         (Err(why), _) => {
             state.refused.fetch_add(1, Ordering::Relaxed);
@@ -1612,14 +2401,30 @@ fn take(state: &State, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut s
         }
         (Ok(version), Ok(())) => version,
     };
-    // Over plain TCP nothing is proved, but a hello that names a replica of
-    // the group holds the connection to it as a setup would: each message
-    // must then name that replica as its sender.
-    let peer = proved.or(node.is_peer(hello.node).then_some(hello.node));
-    if let Some(peer) = peer {
+    let conn = if let Some(peer) = proved {
         slot.prove(peer);
-    }
-    read(state, &mut *stream, peer, version, inbound, node);
+        if let Some(addr) = hello.address {
+            install_said(state, &mut slot, peer, addr, true);
+        }
+        ReadConn {
+            peer,
+            tls: true,
+            version,
+            said_address: None,
+            setup_deadline: deadline,
+        }
+    } else {
+        // Over plain TCP nothing changes in any table until the first whole
+        // message names `hello.node` as its sender within `deadline`.
+        ReadConn {
+            peer: hello.node,
+            tls: false,
+            version,
+            said_address: hello.address,
+            setup_deadline: deadline,
+        }
+    };
+    read(state, &mut *stream, &mut slot, conn, inbound, node);
 }
 
 /// Why a read fell short of filling its buffer.
@@ -1716,30 +2521,46 @@ fn fill_up<S: Read + ?Sized>(
     Ok(())
 }
 
-/// Fills `buf` from a connection already set up, waiting out read timeouts
-/// until the links stop. Returns false at the end of the stream, on an
-/// error or at a stop. Bytes the stream could not take count the
-/// connection as refused.
-fn fill<S: Read + ?Sized>(state: &State, stream: &mut S, buf: &mut [u8]) -> bool {
-    match fill_up(state, stream, buf, None) {
+/// Fills `buf` from a connection after its hello, waiting out read timeouts
+/// until the links stop or `by` passes. Counts bad stream bytes as refused,
+/// and counts a timeout (`Short::Late`) as refused when `refuse_late` is true
+/// (unproven connection waiting for its first whole message).
+fn fill_frame<S: Read + ?Sized>(
+    state: &State,
+    stream: &mut S,
+    buf: &mut [u8],
+    by: Option<Instant>,
+    refuse_late: bool,
+) -> bool {
+    match fill_up(state, stream, buf, by) {
         Ok(()) => true,
-        Err(short) => {
-            if short == Short::Bad {
+        Err(Short::Bad) => {
+            state.refused.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        Err(Short::Late) => {
+            if refuse_late {
                 state.refused.fetch_add(1, Ordering::Relaxed);
             }
             false
         }
+        Err(_) => false,
     }
 }
 
 /// Reads and drops `len` bytes of a frame that is skipped, a piece at a
-/// time, so that its length allocates nothing. Returns false as
-/// [`fill`] does.
-fn skip<S: Read + ?Sized>(state: &State, stream: &mut S, mut len: usize) -> bool {
+/// time, so that its length allocates nothing.
+fn skip<S: Read + ?Sized>(
+    state: &State,
+    stream: &mut S,
+    mut len: usize,
+    by: Option<Instant>,
+    refuse_late: bool,
+) -> bool {
     let mut piece = [0u8; 1024];
     while len > 0 {
         let n = len.min(piece.len());
-        if !fill(state, stream, &mut piece[..n]) {
+        if !fill_frame(state, stream, &mut piece[..n], by, refuse_late) {
             return false;
         }
         len -= n;
@@ -1747,30 +2568,36 @@ fn skip<S: Read + ?Sized>(state: &State, stream: &mut S, mut len: usize) -> bool
     true
 }
 
-/// The replica a message says it is from.
+/// The node a message says it is from.
 fn sender(message: &[u8]) -> Option<u16> {
     let at = message.get(SENDER_AT..SENDER_AT + 2)?;
     Some(u16::from_le_bytes([at[0], at[1]]))
 }
 
-/// Reads the frames of one connection once its hello has been read, over a
-/// link that speaks `version`. With `peer`, the replica the connection
-/// proved it is, or over plain TCP the replica of the group its hello
-/// named, each message must name it as its sender: the connection is held
-/// to that replica, but the runtime believes the sender a message names
-/// (D394). A frame of length 0 is skipped, as is a frame of the node, by
-/// its length, and counted: this node knows no kind of them once a
-/// connection is set up, and both are what a newer node may add.
+/// Reads the frames of one connection once its hello has been read.
+///
+/// Every message must name `conn.peer` as its sender at bytes 13..15 (D394).
+/// Over plain TCP (`!conn.tls`), the connection remains unproven until its
+/// first whole valid message arrives before `conn.setup_deadline`: empty
+/// frames and skipped node frames prove nothing, record no said address, and
+/// do not extend `conn.setup_deadline`.
 fn read<S: Read + ?Sized>(
-    state: &State,
+    state: &Arc<State>,
     stream: &mut S,
-    peer: Option<u16>,
-    version: u16,
+    slot: &mut Slot,
+    conn: ReadConn,
     inbound: &dyn Inbound,
     node: &Node,
 ) {
+    let mut verified = conn.tls;
+    let mut said_address = conn.said_address;
     let mut head = [0u8; 4];
-    while fill(state, stream, &mut head) {
+    loop {
+        let by = (!verified).then_some(conn.setup_deadline);
+        let refuse_late = !verified;
+        if !fill_frame(state, stream, &mut head, by, refuse_late) {
+            return;
+        }
         let word = u32::from_le_bytes(head);
         let len = (word & !NODE_FRAME) as usize;
         if len > node.cfg.max_message {
@@ -1778,7 +2605,7 @@ fn read<S: Read + ?Sized>(
             return;
         }
         if word & NODE_FRAME != 0 {
-            if !skip(state, stream, len) {
+            if !skip(state, stream, len, by, refuse_late) {
                 return;
             }
             state.skipped.fetch_add(1, Ordering::Relaxed);
@@ -1790,41 +2617,133 @@ fn read<S: Read + ?Sized>(
             continue;
         }
         let mut body = vec![0u8; len];
-        if !fill(state, stream, &mut body) {
+        if !fill_frame(state, stream, &mut body, by, refuse_late) {
             return;
         }
-        if peer.is_some_and(|peer| sender(&body) != Some(peer)) {
+        if sender(&body) != Some(conn.peer) {
             state.refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        if !verified {
+            verified = true;
+            // Proof and way-back installation happen before delivery so a
+            // receiver that immediately replies already sees the route.
+            if state.has_record(conn.peer) {
+                slot.prove(conn.peer);
+                said_address = None;
+            } else if let Some(addr) = said_address.take() {
+                install_said(state, slot, conn.peer, addr, false);
+            }
+        }
         state.received.fetch_add(1, Ordering::Relaxed);
-        inbound.deliver(version, Bytes::from(body));
+        inbound.deliver(conn.version, Bytes::from(body));
     }
 }
 
-/// The body of the thread that sends to replica `to`, at `addr`. It opens a
-/// connection when it has something to send and none, and writes each
-/// message encoded at the version its connection speaks; one encoded at
-/// another is dropped as stale.
-fn send(state: &State, to: u16, addr: SocketAddr, rx: &Receiver<Queued>, node: &Node) {
-    let mut conn: Option<(Box<dyn LinkStream>, u16)> = None;
+/// An open outbound connection owned by one peer's sender thread.
+struct OutConn {
+    stream: Box<dyn LinkStream>,
+    version: u16,
+    addr: String,
+    used_said: bool,
+    target_gen: u64,
+    said_gen: u64,
+}
+
+impl OutConn {
+    /// Checks whether target or local said-address changes require dropping
+    /// this connection. On the steady-state path this executes only two
+    /// relaxed atomic loads.
+    fn still_valid(
+        &mut self,
+        state: &State,
+        target: &Mutex<Target>,
+        target_gen: &AtomicU64,
+    ) -> bool {
+        let sgen = state.said_gen.load(Ordering::Acquire);
+        if sgen != self.said_gen {
+            return false;
+        }
+        let tgen = target_gen.load(Ordering::Acquire);
+        if tgen == self.target_gen {
+            return true;
+        }
+        let snap = lock(target).clone();
+        self.target_gen = tgen;
+        if snap.record.as_deref() == Some(self.addr.as_str()) {
+            self.used_said = false;
+            return true;
+        }
+        if self.used_said
+            && snap.said.as_deref() == Some(self.addr.as_str())
+            && snap.record.is_none()
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// The body of the thread that sends to node `spec.to`. It opens a connection
+/// when it has something to send and none, resolving text addresses at dial
+/// time, trying the configured record address first and (over a security) the
+/// peer's said address if the record address fails.
+fn send(state: &State, spec: SpawnSpec) {
+    let SpawnSpec {
+        to,
+        id,
+        rx,
+        stop: peer_stop,
+        version: version_slot,
+        target,
+        target_gen,
+        node,
+    } = spec;
+    let mut conn: Option<OutConn> = None;
     let mut backoff = FIRST_BACKOFF;
     let mut retry_at = Instant::now();
     let mut buf = Vec::new();
-    while !state.stop.load(Ordering::Relaxed) {
+    let is_stopping = || state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
+    while !is_stopping() {
         let first = match rx.recv_timeout(POLL) {
             Ok(message) => message,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(active) = conn.as_mut()
+                    && !active.still_valid(state, &target, &target_gen)
+                {
+                    conn = None;
+                    backoff = FIRST_BACKOFF;
+                    retry_at = Instant::now();
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        if let Some(active) = conn.as_mut()
+            && !active.still_valid(state, &target, &target_gen)
+        {
+            conn = None;
+            backoff = FIRST_BACKOFF;
+            retry_at = Instant::now();
+        }
         if conn.is_none() {
             let opened = if Instant::now() < retry_at {
                 None
             } else {
-                match open(state, to, addr, node) {
-                    Ok(opened) => Some(opened),
+                let tgen = target_gen.load(Ordering::Acquire);
+                let sgen = state.said_gen.load(Ordering::Acquire);
+                let snap = lock(&target).clone();
+                match open_target(state, to, &snap, &node, &peer_stop) {
+                    Ok((stream, version, addr, used_said)) => Some(OutConn {
+                        stream,
+                        version,
+                        addr,
+                        used_said,
+                        target_gen: tgen,
+                        said_gen: sgen,
+                    }),
                     Err(_) => {
-                        if !state.stop.load(Ordering::Relaxed) {
+                        if !is_stopping() {
                             state.failed.fetch_add(1, Ordering::Relaxed);
                         }
                         // The pause counts from the failure, which a setup
@@ -1835,25 +2754,23 @@ fn send(state: &State, to: u16, addr: SocketAddr, rx: &Receiver<Queued>, node: &
                     }
                 }
             };
-            let Some((stream, version)) = opened else {
-                let count = gather(rx, first, |_, _| {});
+            let Some(opened) = opened else {
+                let count = gather(&rx, first, |_, _| {});
                 state.dropped.fetch_add(count, Ordering::Relaxed);
                 continue;
             };
             state.connects.fetch_add(1, Ordering::Relaxed);
             backoff = FIRST_BACKOFF;
-            if let Some(spoken) = state.versions.get(usize::from(to)) {
-                spoken.store(version, Ordering::Relaxed);
-            }
-            conn = Some((stream, version));
+            state.set_version(to, id, &version_slot, opened.version);
+            conn = Some(opened);
         }
-        let Some((stream, version)) = conn.as_mut() else {
+        let Some(active) = conn.as_mut() else {
             continue;
         };
-        let version = *version;
+        let version = active.version;
         buf.clear();
         let mut stale = 0u64;
-        let handed = gather(rx, first, |at, message| {
+        let handed = gather(&rx, first, |at, message| {
             if at == version {
                 put(&mut buf, message);
             } else {
@@ -1868,7 +2785,12 @@ fn send(state: &State, to: u16, addr: SocketAddr, rx: &Receiver<Queued>, node: &
         if count == 0 {
             continue;
         }
-        if stream.write_all(&buf).and_then(|()| stream.flush()).is_ok() {
+        if active
+            .stream
+            .write_all(&buf)
+            .and_then(|()| active.stream.flush())
+            .is_ok()
+        {
             state.sent.fetch_add(count, Ordering::Relaxed);
         } else {
             conn = None;
@@ -1876,6 +2798,87 @@ fn send(state: &State, to: u16, addr: SocketAddr, rx: &Receiver<Queued>, node: &
             state.dropped.fetch_add(count, Ordering::Relaxed);
         }
     }
+}
+
+/// Resolves `"host:port"` into up to [`MAX_RESOLVED_ADDRS`] socket addresses,
+/// taking a numeric address without consulting DNS.
+fn resolve(addr: &str) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return Ok(vec![sock]);
+    }
+    let resolved: Vec<SocketAddr> = addr.to_socket_addrs()?.take(MAX_RESOLVED_ADDRS).collect();
+    if resolved.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("no socket address resolved for {addr:?}"),
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Dials a text address `"host:port"`, trying each resolved socket address in
+/// order until one opens or the links stop.
+fn dial_addr(
+    state: &State,
+    to: u16,
+    addr: &str,
+    node: &Node,
+    peer_stop: &AtomicBool,
+) -> io::Result<(Box<dyn LinkStream>, u16)> {
+    let addrs = resolve(addr)?;
+    let mut last_err = None;
+    for sock in addrs {
+        if state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the links are stopping",
+            ));
+        }
+        match open(state, to, sock, node, peer_stop) {
+            Ok(opened) => return Ok(opened),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("dial failed")))
+}
+
+/// Dials `to` using `target`: tries the record address first and, over a
+/// [`LinkSecurity`], falls back to the peer's said address if the record
+/// address fails. Over plain TCP a peer with a record address never has a
+/// said address.
+fn open_target(
+    state: &State,
+    to: u16,
+    target: &Target,
+    node: &Node,
+    peer_stop: &AtomicBool,
+) -> io::Result<(Box<dyn LinkStream>, u16, String, bool)> {
+    if let Some(rec) = &target.record {
+        match dial_addr(state, to, rec, node, peer_stop) {
+            Ok((stream, version)) => return Ok((stream, version, rec.clone(), false)),
+            Err(err) => {
+                let stopping =
+                    state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
+                if node.security.is_some()
+                    && !stopping
+                    && let Some(said) = &target.said
+                    && said != rec
+                {
+                    let (stream, version) = dial_addr(state, to, said, node, peer_stop)?;
+                    return Ok((stream, version, said.clone(), true));
+                }
+                return Err(err);
+            }
+        }
+    }
+    if let Some(said) = &target.said {
+        let (stream, version) = dial_addr(state, to, said, node, peer_stop)?;
+        return Ok((stream, version, said.clone(), true));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotConnected,
+        "peer has no address",
+    ))
 }
 
 /// Hands `first`, and what follows it in `rx` up to what one write
@@ -1897,10 +2900,10 @@ fn gather(rx: &Receiver<Queued>, first: Queued, mut each: impl FnMut(u16, &Bytes
     count
 }
 
-/// Makes a connection to replica `to`, at `addr`, sets it up as the node's
+/// Makes a connection to node `to`, at `addr`, sets it up as the node's
 /// security says, and opens it with this node's hello. Returns it with the
 /// version of the peer protocol it speaks, once the answer has come and
-/// names the replica dialled, of this node's cluster, speaking a version in
+/// names the node dialled, of this node's cluster, speaking a version in
 /// common with this node. An answer this node would not take is recorded
 /// with why, as is a hello that got no answer: the peer closed the
 /// connection, or said nothing within the setup time. A connection that
@@ -1911,25 +2914,25 @@ fn open(
     to: u16,
     addr: SocketAddr,
     node: &Node,
+    peer_stop: &AtomicBool,
 ) -> io::Result<(Box<dyn LinkStream>, u16)> {
     let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     tcp.set_nodelay(true)?;
     tcp.set_write_timeout(Some(WRITE_TIMEOUT))?;
     tcp.set_read_timeout(Some(POLL))?;
     let deadline = Instant::now() + SETUP_TIMEOUT;
+    let stopping = || state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
     let mut stream: Box<dyn LinkStream> = match node.security.as_deref() {
         None => Box::new(tcp),
-        Some(security) => security.dial(to, tcp, &|| {
-            state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline
-        })?,
+        Some(security) => security.dial(to, tcp, &|| stopping() || Instant::now() >= deadline)?,
     };
     let refused = |why: LinkRefusal| {
         state.refuse(Some(to), address(addr), true, why);
         io::Error::new(io::ErrorKind::ConnectionRefused, why.to_string())
     };
-    let stopping = || state.stop.load(Ordering::Relaxed);
+    let (hello_buf, hello_len) = node.dial_hello(to, state).encode();
     let said = stream
-        .write_all(&node.hello(to).bytes())
+        .write_all(&hello_buf[..hello_len])
         .and_then(|()| stream.flush());
     match said {
         Ok(()) => {}
@@ -2414,9 +3417,9 @@ mod tests {
         put(&mut bytes, &message_from(0));
         raw.write_all(&bytes).unwrap();
         wait_for(|| lb.stats().refused == 1);
-        // One that proves it is this node, or no replica of the group, is
-        // refused before anything it sends is read.
-        for (n, name) in [1u16, 3].into_iter().enumerate() {
+        // One that proves it is this node or 65,535 is refused before its
+        // hello; one for another node that sends no hello is refused too.
+        for (n, name) in [1u16, 3, NO_NODE].into_iter().enumerate() {
             let mut raw = TcpStream::connect(lb.local_addr()).unwrap();
             let mut bytes = name.to_le_bytes().to_vec();
             put(&mut bytes, &message_from(name));
@@ -2430,18 +3433,19 @@ mod tests {
         la.stop();
         lb.stop();
         assert_eq!(lb.stats().received, 2);
-        assert_eq!(lb.stats().refused, 3);
+        assert_eq!(lb.stats().refused, 4);
     }
 
-    /// The hello of replica `node` of cluster `cluster_id` meant for replica
-    /// `to`, speaking the versions a node speaks unless told otherwise, with
-    /// the default placement.
+    /// The hello of node `node` of cluster `cluster_id` meant for node `to`,
+    /// speaking the versions a node speaks unless told otherwise, with no said
+    /// address and the default placement.
     fn hello(cluster_id: u64, node: u16, to: u16) -> Hello {
         Hello {
             cluster_id,
             node,
             to,
             versions: Versions::RELEASED,
+            address: None,
             placement: KeyPlacement::default(),
         }
     }
@@ -2457,6 +3461,7 @@ mod tests {
             node: 3,
             to: 4,
             versions: Versions::new(1, 2).unwrap(),
+            address: None,
             placement: KeyPlacement {
                 partitions: 0x090a_0b0c,
                 fingerprint: 0x1112_1314_1516_1718,
@@ -2477,7 +3482,17 @@ mod tests {
             )
             .replace(' ', "")
         );
-        assert_eq!(Hello::read(&bytes[4..]), Some(said));
+        assert_eq!(Hello::read(&bytes[4..]), Some(said.clone()));
+
+        // Field 1 carries the listening address the dialler says.
+        for addr in ["127.0.0.1:7071", "[::1]:7071", "n3.cluster.test:7071"] {
+            let with_addr = Hello {
+                address: Some(addr.to_string()),
+                ..said.clone()
+            };
+            let encoded = with_addr.bytes();
+            assert_eq!(Hello::read(&encoded[4..]), Some(with_addr));
+        }
 
         // A bare hello with no field reads back the default placement.
         let mut bare = bytes[4..4 + NODE_HEAD + HELLO_FIXED].to_vec();
@@ -2487,7 +3502,7 @@ mod tests {
             Hello::read(&bare),
             Some(Hello {
                 placement: KeyPlacement::default(),
-                ..said
+                ..said.clone()
             })
         );
 
@@ -2500,9 +3515,39 @@ mod tests {
             frame[2..6].copy_from_slice(&crc);
             frame
         };
-        assert_eq!(Hello::read(&with(&[1, 2, 0xaa, 0xbb, 9, 0])), Some(said));
-        assert_eq!(Hello::read(&with(&[1, 3, 0xaa, 0xbb])), None);
-        assert_eq!(Hello::read(&with(&[1])), None);
+        assert_eq!(
+            Hello::read(&with(&[8, 2, 0xaa, 0xbb, 9, 0])),
+            Some(said.clone())
+        );
+        assert_eq!(Hello::read(&with(&[8, 3, 0xaa, 0xbb])), None);
+        assert_eq!(Hello::read(&with(&[8])), None);
+        // Malformed, empty, oversized, port-zero, non-UTF-8, or repeated
+        // field 1 (said address) is refused.
+        assert_eq!(Hello::read(&with(&[FIELD_ADDRESS, 0])), None);
+        assert_eq!(Hello::read(&with(&[FIELD_ADDRESS, 2, 0xaa, 0xbb])), None);
+        let port_zero = b"127.0.0.1:0";
+        let mut bad_addr = vec![FIELD_ADDRESS, port_zero.len() as u8];
+        bad_addr.extend_from_slice(port_zero);
+        assert_eq!(Hello::read(&with(&bad_addr)), None);
+        let too_long = format!("{}:7071", "a".repeat(124));
+        assert_eq!(too_long.len(), MAX_ADDRESS_LEN + 1);
+        let mut long_addr = vec![FIELD_ADDRESS, too_long.len() as u8];
+        long_addr.extend_from_slice(too_long.as_bytes());
+        assert_eq!(Hello::read(&with(&long_addr)), None);
+        let good = b"127.0.0.1:7071";
+        let mut dup_addr = vec![FIELD_ADDRESS, good.len() as u8];
+        dup_addr.extend_from_slice(good);
+        dup_addr.extend_from_slice(&[FIELD_ADDRESS, good.len() as u8]);
+        dup_addr.extend_from_slice(good);
+        assert_eq!(Hello::read(&with(&dup_addr)), None);
+        // Node number 65,535 is reserved for no node.
+        for at in [14usize, 16] {
+            let mut reserved = bytes[4..].to_vec();
+            reserved[at..at + 2].copy_from_slice(&NO_NODE.to_le_bytes());
+            let crc = zr_base::crc32c(&reserved[NODE_HEAD..]).to_le_bytes();
+            reserved[2..6].copy_from_slice(&crc);
+            assert_eq!(Hello::read(&reserved), None, "NO_NODE at {at}");
+        }
         // A repeated placement field, or one of another length, is no hello.
         assert_eq!(
             Hello::read(&with(&[
@@ -2980,7 +4025,7 @@ mod tests {
 
     /// `said` on the wire with `fields` after its fixed part.
     fn hello_with(said: Hello, fields: &[u8]) -> Vec<u8> {
-        let mut out = said.bytes().to_vec();
+        let mut out = said.bytes();
         out.extend_from_slice(fields);
         let len = (out.len() - 4) as u32 | NODE_FRAME;
         out[..4].copy_from_slice(&len.to_le_bytes());
@@ -3067,5 +4112,162 @@ mod tests {
         let stats = links.stats();
         assert_eq!((stats.connects, stats.sent), (0, 0), "{stats:?}");
         links.stop();
+    }
+
+    #[test]
+    fn valid_address_accepts_ipv4_ipv6_and_dns_and_refuses_malformed_inputs() {
+        for good in [
+            "127.0.0.1:7071",
+            "[::1]:7071",
+            "[::ffff:127.0.0.1]:7071",
+            "n1.cluster.test:7071",
+            "localhost:1",
+            "a.b:65535",
+        ] {
+            assert!(valid_address(good, true), "{good}");
+            assert!(valid_address(good, false), "{good}");
+        }
+        assert!(!valid_address("127.0.0.1:0", true));
+        assert!(valid_address("127.0.0.1:0", false));
+        for bad in [
+            "",
+            "localhost",
+            ":7071",
+            "127.0.0.1:",
+            "127.0.0.1:+7071",
+            "127.0.0.1:07",
+            "127.0.0.1:65536",
+            "::1:7071",
+            "[::1:7071",
+            "[not-ipv6]:7071",
+            "127.0.0.1:7071 ",
+            "127.0.0.1:7071\n",
+            "n1.café:7071",
+        ] {
+            assert!(!valid_address(bad, true), "{bad:?}");
+            assert!(!valid_address(bad, false), "{bad:?}");
+        }
+        let max = format!("{}:7071", "a".repeat(MAX_ADDRESS_LEN - 5));
+        assert_eq!(max.len(), MAX_ADDRESS_LEN);
+        assert!(valid_address(&max, true));
+        let over = format!("a{max}");
+        assert!(!valid_address(&over, true));
+    }
+
+    #[test]
+    fn peer_table_enforces_source_cap_max_peers_lifetime_and_plain_record_precedence() {
+        let mut table = PeerTable {
+            me: 0,
+            limits: PeerLimits {
+                max_peers: 3,
+                queue: 4,
+                default_version: AT,
+            },
+            ..PeerTable::default()
+        };
+        let ip1 = IpAddr::from([10, 0, 0, 1]);
+        let ip2 = IpAddr::from([10, 0, 0, 2]);
+
+        // Node 1 has a configured record address.
+        assert!(table.set_record(1, "10.0.0.11:7000".into(), false).is_ok());
+
+        // Rule 4 (plain): said address for a record-named node is ignored.
+        assert!(matches!(
+            table.set_said(1, 10, ip1, "10.0.0.99:7000".into(), false),
+            SaidOutcome::Ignored
+        ));
+        assert!(table.entries[&1].said.is_none());
+        assert!(table.said_by_ip.is_empty());
+
+        // Rule 4 (TLS): said address for a record-named node is stored beside record.
+        assert!(matches!(
+            table.set_said(1, 11, ip1, "10.0.0.99:7000".into(), true),
+            SaidOutcome::Stored(None)
+        ));
+        assert_eq!(
+            table.entries[&1].said.as_ref().map(|s| s.address.as_str()),
+            Some("10.0.0.99:7000")
+        );
+        assert_eq!(table.said_by_ip.get(&ip1), Some(&1));
+
+        // Rule 3: second entry from ip1 succeeds; third from ip1 is refused
+        // without evicting existing entries.
+        assert!(matches!(
+            table.set_said(2, 12, ip1, "10.0.0.12:7000".into(), false),
+            SaidOutcome::Stored(None)
+        ));
+        assert!(matches!(
+            table.set_said(3, 13, ip1, "10.0.0.13:7000".into(), false),
+            SaidOutcome::Refused
+        ));
+        assert!(!table.entries.contains_key(&3));
+        assert_eq!(table.said_by_ip.get(&ip1), Some(&2));
+
+        // Plain cross-IP overwrite of live said entry is refused.
+        assert!(matches!(
+            table.set_said(2, 14, ip2, "10.0.0.88:7000".into(), false),
+            SaidOutcome::Refused
+        ));
+        assert_eq!(
+            table.entries[&2].said.as_ref().map(|s| s.address.as_str()),
+            Some("10.0.0.12:7000")
+        );
+
+        // Third total peer (from ip2) hits max_peers = 3; fourth is refused.
+        assert!(matches!(
+            table.set_said(3, 15, ip2, "10.0.0.13:7000".into(), false),
+            SaidOutcome::Stored(None)
+        ));
+        assert!(matches!(
+            table.set_said(4, 16, ip2, "10.0.0.14:7000".into(), false),
+            SaidOutcome::Refused
+        ));
+        assert!(table.set_record(4, "10.0.0.14:7000".into(), false).is_err());
+        assert_eq!(table.entries.len(), 3);
+
+        // Rule 2: stale slot number clears nothing; active slot clears entry.
+        assert!(table.clear_said(2, 999).is_none());
+        assert!(table.entries.contains_key(&2));
+        assert!(table.clear_said(2, 12).is_some());
+        assert!(!table.entries.contains_key(&2));
+        assert_eq!(table.said_by_ip.get(&ip1), Some(&1));
+
+        // Promoting a plain said peer to a record peer clears its said slot.
+        assert!(table.set_record(3, "10.0.0.33:7000".into(), false).is_ok());
+        assert!(table.entries[&3].said.is_none());
+        assert!(!table.said_by_ip.contains_key(&ip2));
+
+        // Clearing node 1's said entry keeps node 1 because its record stays.
+        assert!(table.clear_said(1, 11).is_none());
+        assert!(table.entries.contains_key(&1));
+        assert!(table.said_by_ip.is_empty());
+        assert!(table.clear_record(1).1.is_some());
+        assert!(!table.entries.contains_key(&1));
+    }
+
+    #[test]
+    fn links_refuse_reserved_node_number_and_peer_lists_past_max_peers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err = TcpLinks::listen(NO_NODE, listener, LinkConfig::default())
+            .err()
+            .expect("node 65535 must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let cfg = LinkConfig {
+            max_peers: 1,
+            ..LinkConfig::default()
+        };
+        let err = TcpLinks::new(0, listener, vec![at, at, at], cfg)
+            .err()
+            .expect("2 peers past max_peers=1 must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("max_peers"), "{err}");
+
+        // LinkConfig remains Copy after adding max_peers.
+        let copy_a = cfg;
+        let copy_b = cfg;
+        assert_eq!(copy_a, copy_b);
     }
 }

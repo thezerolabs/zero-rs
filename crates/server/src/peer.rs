@@ -13,7 +13,9 @@ use bytes::Bytes;
 use zr_runtime::{
     Inbound, LinkConfig, LinkRefused, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks,
 };
-use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, ServerName, UnixTime};
+use zr_transport::pki_types::{
+    CertificateDer, CertificateRevocationListDer, DnsName, ServerName, UnixTime,
+};
 use zr_transport::rustls;
 use zr_transport::rustls::client::WebPkiServerVerifier;
 use zr_transport::rustls::client::danger::ServerCertVerifier;
@@ -21,7 +23,8 @@ use zr_transport::rustls::client::verify_server_name;
 use zr_transport::rustls::server::ParsedCertificate;
 use zr_transport::rustls::server::danger::ClientCertVerifier;
 use zr_transport::{
-    CertTable, Crls, check_crls, mutual_client_config, mutual_server_config, mutual_verifiers,
+    CertTable, Crls, certificate_dns_names, check_crls, mutual_client_config, mutual_server_config,
+    mutual_verifiers,
 };
 
 use crate::config::{TlsSettings, read_crls, read_roots};
@@ -68,9 +71,40 @@ pub(crate) const LAST_UNTRUSTED: usize = 16;
 #[derive(Clone)]
 pub struct PeerTls {
     me: u16,
-    names: Arc<[ServerName<'static>]>,
+    naming: Naming,
     /// What the links set up connections with now, shared by every clone.
     now: Arc<Slot>,
+}
+
+/// The node number reserved to mean no node (65,535).
+const NO_NODE: u16 = u16::MAX;
+
+/// How the certificates of a cluster or fixed group name their nodes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Naming {
+    /// A fixed list of distinct DNS names or IP addresses, indexed by replica
+    /// number.
+    List(Arc<[ServerName<'static>]>),
+    /// A cluster DNS suffix: node `n` (`0..=65,534`) is named `n<n>.<suffix>`,
+    /// and a certificate must carry exactly one such DNS name under the suffix
+    /// and no wildcard that could match one.
+    Suffix(Arc<str>),
+}
+
+impl Naming {
+    fn name_of(&self, node: u16) -> Option<ServerName<'static>> {
+        match self {
+            Naming::List(names) => names.get(usize::from(node)).cloned(),
+            Naming::Suffix(suffix) => node_server_name(node, suffix),
+        }
+    }
+
+    fn node_of(&self, cert: &CertificateDer<'_>) -> Option<u16> {
+        match self {
+            Naming::List(names) => replica_of(cert, names),
+            Naming::Suffix(suffix) => node_of_suffix(cert, suffix),
+        }
+    }
 }
 
 /// What a node's links set up their next connections with, which a reload
@@ -153,14 +187,14 @@ impl Slot {
 
     /// Checks every open link against `state`, and shuts those it no
     /// longer passes.
-    fn sweep(&self, state: &PeerState, names: &[ServerName<'static>]) {
+    fn sweep(&self, state: &PeerState, naming: &Naming) {
         let open: Vec<Arc<Open>> = {
             let mut open = self.open();
             open.retain(|weak| weak.strong_count() > 0);
             open.iter().filter_map(Weak::upgrade).collect()
         };
         for link in open {
-            if !state.trusts(&link, names) {
+            if !state.trusts(&link, naming) {
                 self.close_untrusted(&link);
             }
         }
@@ -213,17 +247,17 @@ pub(crate) struct PeerState {
 impl PeerState {
     /// Whether the certificate of the open link `link` passes the checks of
     /// this state.
-    fn trusts(&self, link: &Open, names: &[ServerName<'static>]) -> bool {
+    fn trusts(&self, link: &Open, naming: &Naming) -> bool {
         let Some((own, intermediates)) = link.chain.split_first() else {
             return false;
         };
         let now = UnixTime::now();
         if link.dialled {
-            let Some(name) = names.get(usize::from(link.peer)) else {
+            let Some(name) = naming.name_of(link.peer) else {
                 return false;
             };
             self.dials
-                .verify_server_cert(own, intermediates, name, &[], now)
+                .verify_server_cert(own, intermediates, &name, &[], now)
                 .is_ok()
         } else {
             self.accepts
@@ -293,7 +327,7 @@ impl PeerTls {
         ca: Vec<CertificateDer<'static>>,
         identity: TlsSettings,
     ) -> Result<PeerTls, ServerError> {
-        let names = group_names(me, names)?;
+        let naming = Naming::List(group_names(me, names)?);
         let source = Source {
             ca,
             ca_file: None,
@@ -302,10 +336,10 @@ impl PeerTls {
             crls_file: None,
             allow_stale: false,
         };
-        let state = build(me, &names, source)?;
+        let state = build(me, &naming, source)?;
         Ok(PeerTls {
             me,
-            names,
+            naming,
             now: Slot::new(state),
         })
     }
@@ -322,7 +356,7 @@ impl PeerTls {
         key: impl AsRef<Path>,
     ) -> Result<PeerTls, ServerError> {
         let ca = ca.as_ref();
-        let names = group_names(me, names)?;
+        let naming = Naming::List(group_names(me, names)?);
         let source = Source {
             ca: read_roots(ca)?,
             ca_file: Some(ca.to_path_buf()),
@@ -331,10 +365,74 @@ impl PeerTls {
             crls_file: None,
             allow_stale: false,
         };
-        let state = build(me, &names, source)?;
+        let state = build(me, &naming, source)?;
         Ok(PeerTls {
             me,
-            names,
+            naming,
+            now: Slot::new(state),
+        })
+    }
+
+    /// The TLS of node `me` (`0..=65,534`) in a cluster whose nodes are named
+    /// `n<number>.<suffix>`, trusting authority `ca` and presenting
+    /// `identity`.
+    ///
+    /// A certificate proves node `n` only when it chains to `ca`, is valid
+    /// for `n<n>.<suffix>`, carries exactly one DNS subject alternative name
+    /// of the form `n<number>.<suffix>` (case-insensitive, canonical decimal
+    /// without leading zeros, `0..=65,534`), and carries no wildcard DNS name
+    /// under `suffix` that could match such a name. DNS names outside `suffix`
+    /// and non-node labels without wildcards under `suffix` are not counted.
+    ///
+    /// Fails if `me` is `65,535`, if `suffix` is not a valid DNS name (or is
+    /// too long for `n65534.<suffix>`), or if peers would refuse `identity`
+    /// now.
+    pub fn with_suffix(
+        me: u16,
+        suffix: &str,
+        ca: Vec<CertificateDer<'static>>,
+        identity: TlsSettings,
+    ) -> Result<PeerTls, ServerError> {
+        let naming = Naming::Suffix(cluster_suffix(me, suffix)?);
+        let source = Source {
+            ca,
+            ca_file: None,
+            identity,
+            crls: Vec::new(),
+            crls_file: None,
+            allow_stale: false,
+        };
+        let state = build(me, &naming, source)?;
+        Ok(PeerTls {
+            me,
+            naming,
+            now: Slot::new(state),
+        })
+    }
+
+    /// Reads the TLS of node `me` under cluster DNS `suffix` from PEM files.
+    /// See [`PeerTls::with_suffix`]. A reload of the files reads them again.
+    pub fn from_pem_files_with_suffix(
+        me: u16,
+        suffix: &str,
+        ca: impl AsRef<Path>,
+        cert: impl AsRef<Path>,
+        key: impl AsRef<Path>,
+    ) -> Result<PeerTls, ServerError> {
+        let ca = ca.as_ref();
+        let naming = Naming::Suffix(cluster_suffix(me, suffix)?);
+        let source = Source {
+            ca: read_roots(ca)?,
+            ca_file: Some(ca.to_path_buf()),
+            identity: TlsSettings::from_pem_files(cert, key)?,
+            crls: Vec::new(),
+            crls_file: None,
+            allow_stale: false,
+        };
+        let state = build(me, &naming, source)?;
+        Ok(PeerTls {
+            me,
+            naming,
             now: Slot::new(state),
         })
     }
@@ -420,7 +518,7 @@ impl PeerTls {
 
     /// Builds `source` and puts it in place.
     fn put(&self, source: Source) -> Result<(), ServerError> {
-        let state = build(self.me, &self.names, source)?;
+        let state = build(self.me, &self.naming, source)?;
         self.install(Arc::new(state));
         Ok(())
     }
@@ -450,11 +548,11 @@ impl PeerTls {
         &self,
         other: &PeerTls,
     ) -> Result<(Arc<PeerState>, bool), ServerError> {
-        if other.me != self.me || other.names != self.names {
+        if other.me != self.me || other.naming != self.naming {
             return Err(ServerError::Config(format!(
                 "the links run as replica {} of a group named {:?}, and the new settings are \
                  for replica {} of a group named {:?}",
-                self.me, self.names, other.me, other.names
+                self.me, self.naming, other.me, other.naming
             )));
         }
         let (now, new) = (self.now.current(), other.now.current());
@@ -481,7 +579,7 @@ impl PeerTls {
         let again = source.read_again()?;
         let changed = !now.source.same(&again);
         Ok(Some((
-            Arc::new(build(self.me, &self.names, again)?),
+            Arc::new(build(self.me, &self.naming, again)?),
             changed,
         )))
     }
@@ -493,10 +591,45 @@ impl PeerTls {
     pub(crate) fn install(&self, state: Arc<PeerState>) {
         let old = self.now.replace(state.clone());
         if !old.source.same_trust(&state.source) {
-            self.now.sweep(&state, &self.names);
+            self.now.sweep(&state, &self.naming);
         }
         drop(old);
     }
+}
+
+/// Validates node number `me` and cluster DNS suffix `suffix`, returning the
+/// lowercased suffix.
+fn cluster_suffix(me: u16, suffix: &str) -> Result<Arc<str>, ServerError> {
+    if me == NO_NODE {
+        return Err(ServerError::Config(
+            "node number 65535 is reserved for no node".to_string(),
+        ));
+    }
+    if suffix.is_empty() || suffix.contains('*') || suffix.starts_with('.') || suffix.ends_with('.')
+    {
+        return Err(ServerError::Config(format!(
+            "{suffix:?} is not a valid cluster DNS suffix"
+        )));
+    }
+    let dns = DnsName::try_from(suffix)
+        .map_err(|_| ServerError::Config(format!("{suffix:?} is not a DNS name")))?
+        .to_lowercase_owned();
+    let lower = dns.as_ref();
+    if node_server_name(NO_NODE - 1, lower).is_none() {
+        return Err(ServerError::Config(format!(
+            "cluster DNS suffix {suffix:?} is too long for node names"
+        )));
+    }
+    Ok(Arc::from(lower))
+}
+
+/// Builds the canonical [`ServerName`] `n<node>.<suffix>` for `node < 65535`.
+fn node_server_name(node: u16, suffix: &str) -> Option<ServerName<'static>> {
+    if node == NO_NODE {
+        return None;
+    }
+    let dns = DnsName::try_from(format!("n{node}.{suffix}")).ok()?;
+    Some(ServerName::DnsName(dns))
 }
 
 /// The names of a group's replicas, parsed and checked.
@@ -524,9 +657,9 @@ fn group_names(me: u16, names: &[&str]) -> Result<Arc<[ServerName<'static>]>, Se
     Ok(parsed.into())
 }
 
-/// The TLS of replica `me` of the group named `names`, built from `source`
-/// and checked as its peers will check it.
-fn build(me: u16, names: &[ServerName<'static>], source: Source) -> Result<PeerState, ServerError> {
+/// The TLS of node `me` under `naming`, built from `source` and checked as its
+/// peers will check it.
+fn build(me: u16, naming: &Naming, source: Source) -> Result<PeerState, ServerError> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in &source.ca {
         roots
@@ -570,15 +703,18 @@ fn build(me: u16, names: &[ServerName<'static>], source: Source) -> Result<PeerS
     let would_refuse =
         |e: rustls::Error| ServerError::Tls(format!("the certificate would be refused: {e}"));
     let (intermediates, now) = (&chain[1..], UnixTime::now());
+    let own_name = naming
+        .name_of(me)
+        .ok_or_else(|| ServerError::Config(format!("no name for node {me}")))?;
     accepts
         .verify_client_cert(own, intermediates, now)
         .map_err(would_refuse)?;
     dials
-        .verify_server_cert(own, intermediates, &names[usize::from(me)], &[], now)
+        .verify_server_cert(own, intermediates, &own_name, &[], now)
         .map_err(would_refuse)?;
-    if replica_of(own, names) != Some(me) {
+    if naming.node_of(own) != Some(me) {
         return Err(ServerError::Tls(
-            "the certificate names another replica of the group too".to_string(),
+            "the certificate must name this node alone without a matching wildcard".to_string(),
         ));
     }
     Ok(PeerState {
@@ -595,10 +731,13 @@ fn build(me: u16, names: &[ServerName<'static>], source: Source) -> Result<PeerS
 impl fmt::Debug for PeerTls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let now = self.now.current();
-        f.debug_struct("PeerTls")
-            .field("me", &self.me)
-            .field("names", &self.names)
-            .field("crls", &now.source.crls.len())
+        let mut s = f.debug_struct("PeerTls");
+        s.field("me", &self.me);
+        match &self.naming {
+            Naming::List(names) => s.field("names", names),
+            Naming::Suffix(suffix) => s.field("suffix", suffix),
+        };
+        s.field("crls", &now.source.crls.len())
             .field("allow_stale_crls", &now.source.allow_stale)
             .field("closed_untrusted", &self.closed_untrusted())
             .finish_non_exhaustive()
@@ -705,16 +844,31 @@ impl TlsLinks {
         TlsLinks::new(TcpListener::bind(at)?, peers, tls, cfg)
     }
 
+    /// Links for the node `tls` is for, which listens on `listener`, starting
+    /// with an empty peer table populated via [`PeerLinks::peer`].
+    pub fn listen(listener: TcpListener, tls: PeerTls, cfg: LinkConfig) -> io::Result<TlsLinks> {
+        let links = TcpLinks::listen(tls.me, listener, cfg)?;
+        tls.now.linked.store(true, Ordering::Release);
+        Ok(TlsLinks {
+            links: links.secured(Arc::new(Secured(tls))),
+        })
+    }
+
     /// Links for the replica `tls` is for, which listens on `listener`, of a
     /// group whose replicas listen at `peers`. For a group whose listeners
-    /// are bound before their addresses are known, as on port 0.
+    /// are bound before their addresses are known, as on port 0. When `tls`
+    /// uses a fixed name list ([`PeerTls::new`]), `peers` must have as many
+    /// addresses as names; under a cluster suffix ([`PeerTls::with_suffix`]),
+    /// `peers` may have any length containing `tls.me()`.
     pub fn new(
         listener: TcpListener,
         peers: Vec<SocketAddr>,
         tls: PeerTls,
         cfg: LinkConfig,
     ) -> io::Result<TlsLinks> {
-        if peers.len() != tls.names.len() {
+        if let Naming::List(names) = &tls.naming
+            && peers.len() != names.len()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the group has not as many addresses as names",
@@ -730,6 +884,12 @@ impl TlsLinks {
     /// The address this node listens at.
     pub fn local_addr(&self) -> SocketAddr {
         self.links.local_addr()
+    }
+
+    /// How many peer or said-address entries were refused because the peer
+    /// table or per-source-IP way-back cap was reached.
+    pub fn peers_refused(&self) -> u64 {
+        self.links.peers_refused()
     }
 
     /// What the links have done.
@@ -760,6 +920,10 @@ impl PeerLinks for TlsLinks {
         self.links.versions(into);
     }
 
+    fn peer(&self, node: u16, address: Option<&str>) {
+        self.links.peer(node, address);
+    }
+
     fn stop(&self) {
         self.links.stop();
     }
@@ -775,10 +939,9 @@ impl LinkSecurity for Secured {
         tcp: TcpStream,
         give_up: &dyn Fn() -> bool,
     ) -> io::Result<Box<dyn LinkStream>> {
-        let PeerTls { me, names, now } = &self.0;
-        let name = names
-            .get(usize::from(to))
-            .cloned()
+        let PeerTls { me, naming, now } = &self.0;
+        let name = naming
+            .name_of(to)
             .ok_or_else(|| refused("no such replica"))?;
         // What is in use now, read once for the connection.
         let state = now.read();
@@ -789,14 +952,14 @@ impl LinkSecurity for Secured {
             open: None,
         };
         stream.handshake(give_up)?;
-        if stream.replica(names)? != to {
+        if stream.replica(naming)? != to {
             return Err(refused("the certificate names another replica"));
         }
         stream.say(*me, give_up)?;
         if stream.hear(give_up)? != to {
             return Err(refused("the peer says it is another replica"));
         }
-        stream.register(now, names, &state, to, true)?;
+        stream.register(now, naming, &state, to, true)?;
         Ok(Box::new(stream))
     }
 
@@ -805,7 +968,7 @@ impl LinkSecurity for Secured {
         tcp: TcpStream,
         give_up: &dyn Fn() -> bool,
     ) -> io::Result<(Box<dyn LinkStream>, u16)> {
-        let PeerTls { me, names, now } = &self.0;
+        let PeerTls { me, naming, now } = &self.0;
         // What is in use now, read once for the connection.
         let state = now.read();
         let conn = rustls::ServerConnection::new(state.server.clone()).map_err(tls_error)?;
@@ -815,8 +978,8 @@ impl LinkSecurity for Secured {
             open: None,
         };
         stream.handshake(give_up).map_err(turned_down)?;
-        let peer = stream.replica(names)?;
-        if peer == *me {
+        let peer = stream.replica(naming)?;
+        if peer == *me || peer == NO_NODE {
             return Err(refused("the certificate names this node"));
         }
         if stream.hear(give_up).map_err(turned_down)? != peer {
@@ -825,9 +988,59 @@ impl LinkSecurity for Secured {
             ));
         }
         stream.say(*me, give_up)?;
-        stream.register(now, names, &state, peer, false)?;
+        stream.register(now, naming, &state, peer, false)?;
         Ok((Box::new(stream), peer))
     }
+}
+
+/// The single leftmost label of `dns` when `dns` lies directly under `suffix`
+/// (case-insensitive ASCII, ignoring one optional trailing dot).
+fn label_under_suffix<'a>(dns: &'a str, suffix: &str) -> Option<&'a str> {
+    let dns = dns.strip_suffix('.').unwrap_or(dns);
+    let (label, rest) = dns.split_once('.')?;
+    (!label.is_empty() && rest.eq_ignore_ascii_case(suffix)).then_some(label)
+}
+
+/// Parses a canonical node label `n<number>` (case-insensitive `n`, decimal
+/// digits without leading zeros, `0..=65,534`).
+fn parse_node_label(label: &str) -> Option<u16> {
+    let digits = label.strip_prefix(['n', 'N'])?;
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    let node: u16 = digits.parse().ok()?;
+    (node != NO_NODE).then_some(node)
+}
+
+/// The node a certificate names under cluster DNS `suffix`: exactly one DNS
+/// subject alternative name has the form `n<number>.<suffix>`, no DNS entry
+/// directly under `suffix` contains a wildcard `*`, and the TLS library judges
+/// the certificate valid for `n<number>.<suffix>`.
+fn node_of_suffix(cert: &CertificateDer<'_>, suffix: &str) -> Option<u16> {
+    let parsed = ParsedCertificate::try_from(cert).ok()?;
+    let dns_names = certificate_dns_names(cert)?;
+    let mut found: Option<u16> = None;
+    for dns in &dns_names {
+        let Some(label) = label_under_suffix(dns, suffix) else {
+            continue;
+        };
+        if label.contains('*') {
+            return None;
+        }
+        if let Some(node) = parse_node_label(label) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(node);
+        }
+    }
+    let node = found?;
+    let expected = node_server_name(node, suffix)?;
+    verify_server_name(&parsed, &expected).ok()?;
+    Some(node)
 }
 
 /// The replica a certificate names: the one name of the group it is valid
@@ -911,7 +1124,7 @@ impl TlsStream {
     fn register(
         &mut self,
         slot: &Slot,
-        names: &[ServerName<'static>],
+        naming: &Naming,
         used: &Arc<PeerState>,
         peer: u16,
         dialled: bool,
@@ -931,7 +1144,7 @@ impl TlsStream {
         let now = slot.current();
         if !Arc::ptr_eq(&now, used)
             && !now.source.same_trust(&used.source)
-            && !now.trusts(&open, names)
+            && !now.trusts(&open, naming)
         {
             slot.close_untrusted(&open);
             return Err(refused("the certificate is no longer trusted"));
@@ -1005,17 +1218,17 @@ impl TlsStream {
         write_out(&mut self.tls, &mut io)
     }
 
-    /// The replica the peer's certificate names, once the peer has agreed
-    /// to speak the links' protocol.
-    fn replica(&self, names: &[ServerName<'static>]) -> io::Result<u16> {
+    /// The node the peer's certificate names, once the peer has agreed to
+    /// speak the links' protocol.
+    fn replica(&self, naming: &Naming) -> io::Result<u16> {
         if self.tls.alpn_protocol() != Some(ALPN) {
             return Err(refused("the peer does not speak the protocol of the links"));
         }
         self.tls
             .peer_certificates()
             .and_then(|chain| chain.first())
-            .and_then(|cert| replica_of(cert, names))
-            .ok_or_else(|| refused("the certificate names no one replica of the group"))
+            .and_then(|cert| naming.node_of(cert))
+            .ok_or_else(|| refused("the certificate names no single node of the cluster"))
     }
 
     /// Says which replica this end is.
@@ -1282,5 +1495,91 @@ mod tests {
         // socket has no more.
         assert_eq!(read.map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock));
         assert_eq!(io.reads, 1, "the socket is read once");
+    }
+
+    #[test]
+    fn suffix_certificate_rule_accepts_one_canonical_node_name_and_refuses_wildcards_and_duplicates()
+     {
+        let issue = |names: &[&str]| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let list: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
+            let params = rcgen::CertificateParams::new(list).unwrap();
+            params.self_signed(&key).unwrap().der().clone()
+        };
+        let suffix = "zr.example.test";
+
+        assert_eq!(
+            node_of_suffix(&issue(&["n0.zr.example.test"]), suffix),
+            Some(0)
+        );
+        assert_eq!(
+            node_of_suffix(&issue(&["N42.ZR.EXAMPLE.TEST"]), suffix),
+            Some(42)
+        );
+        assert_eq!(
+            node_of_suffix(&issue(&["n65534.zr.example.test"]), suffix),
+            Some(65534)
+        );
+        // Names outside the suffix and non-node labels without wildcards do not count.
+        assert_eq!(
+            node_of_suffix(
+                &issue(&[
+                    "n7.zr.example.test",
+                    "api.zr.example.test",
+                    "other.example.net",
+                    "*.other.example.net",
+                    "sub.n8.zr.example.test",
+                ]),
+                suffix,
+            ),
+            Some(7)
+        );
+
+        // Refused: two node names, duplicate, wildcards under suffix, reserved 65535,
+        // leading zeros, non-node only, empty.
+        for bad in [
+            &[][..],
+            &["api.zr.example.test"],
+            &["n0.other.example.test"],
+            &["n0.zr.example.test", "n1.zr.example.test"],
+            &["n0.zr.example.test", "N1.ZR.EXAMPLE.TEST"],
+            &["n0.zr.example.test", "n0.zr.example.test"],
+            &["*.zr.example.test"],
+            &["n0.zr.example.test", "*.zr.example.test"],
+            &["n0.zr.example.test", "n*.zr.example.test"],
+            &["*0.zr.example.test"],
+            &["n65535.zr.example.test"],
+            &["n65536.zr.example.test"],
+            &["n00.zr.example.test"],
+            &["n01.zr.example.test"],
+            &["n.zr.example.test"],
+            &["10.0.0.1"],
+        ] {
+            assert_eq!(
+                node_of_suffix(&issue(bad), suffix),
+                None,
+                "expected refusal for {bad:?}"
+            );
+        }
+
+        // Suffix validation refuses reserved node 65535, wildcards, dots, IPs, and empty.
+        assert!(cluster_suffix(NO_NODE, suffix).is_err());
+        for bad_suffix in [
+            "",
+            "*.example.test",
+            ".example.test",
+            "example.test.",
+            "127.0.0.1",
+        ] {
+            assert!(
+                cluster_suffix(0, bad_suffix).is_err(),
+                "expected suffix refusal for {bad_suffix:?}"
+            );
+        }
+        let too_long = format!(
+            "{}.test",
+            "a".repeat(60) + "." + &"b".repeat(60) + "." + &"c".repeat(60) + "." + &"d".repeat(60)
+        );
+        assert!(cluster_suffix(0, &too_long).is_err());
     }
 }

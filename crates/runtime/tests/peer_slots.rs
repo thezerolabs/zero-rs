@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use zero_rs_runtime::{Inbound, LinkConfig, PeerLinks, TcpLinks};
+use zero_rs_runtime::{Inbound, LinkConfig, LinkRefusal, PeerLinks, TcpLinks};
 
 /// Far longer than anything here takes when it works.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -321,4 +321,382 @@ fn a_newer_plain_connection_from_a_replica_replaces_the_older() {
         (1, 0, 0),
         "{stats:?}"
     );
+}
+
+/// A hello optionally carrying field 1 (the dialler's said address).
+fn hello_with_address(from: u16, to: u16, addr: Option<&str>) -> Vec<u8> {
+    let versions = zr_cluster::Versions::RELEASED;
+    let mut rest = 0u64.to_le_bytes().to_vec();
+    rest.extend_from_slice(&from.to_le_bytes());
+    rest.extend_from_slice(&to.to_le_bytes());
+    rest.extend_from_slice(&versions.lowest().to_le_bytes());
+    rest.extend_from_slice(&versions.highest().to_le_bytes());
+    if let Some(addr) = addr {
+        rest.push(1);
+        rest.push(addr.len() as u8);
+        rest.extend_from_slice(addr.as_bytes());
+    }
+    // Field 2: default key placement (0 partitions, fingerprint 0).
+    rest.extend_from_slice(&[2, 12]);
+    rest.extend_from_slice(&0u32.to_le_bytes());
+    rest.extend_from_slice(&0u64.to_le_bytes());
+    let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
+    let mut out = len.to_le_bytes().to_vec();
+    out.extend_from_slice(&[1, 1]);
+    out.extend_from_slice(&zr_base::crc32c(&rest).to_le_bytes());
+    out.extend_from_slice(&rest);
+    out
+}
+
+/// Opens a plain connection to `links` (node `to`) saying node `from` and
+/// optional listening address `addr`, verifies the 40-byte answer hello, and
+/// returns the stream.
+#[track_caller]
+fn greet(links: &TcpLinks, from: u16, to: u16, addr: Option<&str>) -> TcpStream {
+    let mut conn = TcpStream::connect(links.local_addr()).unwrap();
+    conn.write_all(&hello_with_address(from, to, addr)).unwrap();
+    conn.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut answer = [0u8; 40];
+    conn.read_exact(&mut answer).unwrap();
+    assert_eq!(answer[..], hello(to, from)[..]);
+    conn
+}
+
+#[test]
+fn an_unproven_plain_connection_puts_nothing_in_the_peer_table_and_times_out() {
+    let (_la, _ca, lb, cb) = pair(LinkConfig::default());
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_addr = target.local_addr().unwrap().to_string();
+
+    // Saying a hello with a said address without sending a first whole
+    // message proves nothing: the address is not in any table, and the
+    // connection is closed after the two-second setup timeout.
+    let began = Instant::now();
+    let mut silent = greet(&lb, 10, 1, Some(&target_addr));
+    assert_eq!(lb.stats().inbound_unproven, 1);
+    assert!(!lb.send(10, AT, message(1, 1)));
+    closed(&mut silent);
+    let held = began.elapsed();
+    assert!(
+        held >= Duration::from_millis(1900) && held < CLOSE_WITHIN,
+        "{held:?}"
+    );
+    wait_for(|| lb.stats().refused == 1 && lb.stats().inbound == 0);
+    assert!(!lb.send(10, AT, message(1, 2)));
+
+    // A first message whose sender disagrees with the hello is refused and
+    // leaves nothing in the peer table.
+    let mut wrong_sender = greet(&lb, 10, 1, Some(&target_addr));
+    wrong_sender.write_all(&frame(&[message(9, 1)])).unwrap();
+    closed(&mut wrong_sender);
+    wait_for(|| lb.stats().refused == 2 && lb.stats().inbound == 0);
+    assert!(!lb.send(10, AT, message(1, 3)));
+
+    // Claiming this node's own number or the reserved number 65,535 is refused.
+    let mut self_claim = greet(&lb, 1, 1, None);
+    closed(&mut self_claim);
+    wait_for(|| lb.stats().refused == 3);
+    assert!(
+        lb.refusals()
+            .iter()
+            .any(|r| r.why == LinkRefusal::SelfNode(1))
+    );
+
+    let mut reserved = TcpStream::connect(lb.local_addr()).unwrap();
+    reserved.write_all(&hello(u16::MAX, 1)).unwrap();
+    closed(&mut reserved);
+    wait_for(|| lb.stats().refused == 4);
+    assert!(lb.refusals().iter().any(|r| r.why == LinkRefusal::NoHello));
+    assert_eq!(cb.count(), 0);
+}
+
+#[test]
+fn a_backup_answers_a_learner_no_record_names_and_drops_the_route_on_close() {
+    let (_la, _ca, lb, cb) = pair(LinkConfig::default());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let learner_addr = listener.local_addr().unwrap().to_string();
+    let learner = TcpLinks::listen(10, listener, LinkConfig::default()).unwrap();
+    learner.peer(10, Some(&learner_addr));
+    learner.peer(1, Some(&lb.local_addr().to_string()));
+    let cl = Arc::new(Collect::default());
+    learner.start(cl.clone()).unwrap();
+
+    assert!(learner.send(1, AT, message(10, 1)));
+    wait_for(|| cb.count() == 1);
+
+    // Backup has no configured record for node 10, yet reaches it via the way back.
+    assert!(lb.send(10, AT, message(1, 42)));
+    wait_for(|| cl.count() == 1);
+    assert_eq!(cl.0.lock().unwrap()[0], message(1, 42));
+
+    // When the learner's inbound connection closes, its said entry goes too.
+    learner.stop();
+    wait_for(|| lb.stats().inbound == 0);
+    assert!(!lb.send(10, AT, message(1, 43)));
+    lb.stop();
+}
+
+#[test]
+fn a_retired_nodes_notice_reaches_a_replica_that_dials_it() {
+    let retired_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let retired_addr = retired_listener.local_addr().unwrap().to_string();
+    let retired = TcpLinks::listen(2, retired_listener, LinkConfig::default()).unwrap();
+    let c_ret = Arc::new(Collect::default());
+    retired.start(c_ret.clone()).unwrap();
+
+    let replica_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let replica_addr = replica_listener.local_addr().unwrap().to_string();
+    let replica = TcpLinks::listen(0, replica_listener, LinkConfig::default()).unwrap();
+    replica.peer(0, Some(&replica_addr));
+    replica.peer(2, Some(&retired_addr));
+    let c_rep = Arc::new(Collect::default());
+    replica.start(c_rep.clone()).unwrap();
+
+    assert!(replica.send(2, AT, message(0, 1)));
+    wait_for(|| c_ret.count() == 1);
+
+    // Retired node keeps no standing peers, yet sends its notice back.
+    assert!(retired.send(0, AT, message(2, 99)));
+    wait_for(|| c_rep.count() == 1);
+    assert_eq!(c_rep.0.lock().unwrap()[0], message(2, 99));
+
+    replica.stop();
+    retired.stop();
+}
+
+#[test]
+fn the_way_back_table_caps_entries_per_source_address_and_max_peers_without_evicting_honest_peers()
+{
+    let cfg = LinkConfig {
+        max_peers: 10,
+        max_unproven_per_address: 6,
+        max_inbound: 16,
+        ..LinkConfig::default()
+    };
+    let lb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let lb = TcpLinks::listen(1, lb_listener, cfg).unwrap();
+    let cb = Arc::new(Collect::default());
+    lb.start(cb.clone()).unwrap();
+
+    let start_peer = |id: u16| {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let links = TcpLinks::listen(id, l, LinkConfig::default()).unwrap();
+        links.peer(id, Some(&addr));
+        links.peer(1, Some(&lb.local_addr().to_string()));
+        let got = Arc::new(Collect::default());
+        links.start(got.clone()).unwrap();
+        (links, got)
+    };
+
+    let (p10, c10) = start_peer(10);
+    let (p11, c11) = start_peer(11);
+    let (p12, _c12) = start_peer(12);
+
+    assert!(p10.send(1, AT, message(10, 1)));
+    wait_for(|| cb.count() == 1);
+    assert!(p11.send(1, AT, message(11, 2)));
+    wait_for(|| cb.count() == 2);
+    // Third entry from the same source IP (127.0.0.1) is refused.
+    assert!(p12.send(1, AT, message(12, 3)));
+    wait_for(|| cb.count() == 3);
+    assert_eq!(lb.peers_refused(), 1);
+    assert!(!lb.send(12, AT, message(1, 12)));
+
+    // Neither honest peer was evicted.
+    assert!(lb.send(10, AT, message(1, 10)));
+    assert!(lb.send(11, AT, message(1, 11)));
+    wait_for(|| c10.count() == 1 && c11.count() == 1);
+
+    // Dropping node 10 frees one source-IP slot for node 13.
+    p10.stop();
+    wait_for(|| !lb.send(10, AT, message(1, 100)));
+    let (p13, c13) = start_peer(13);
+    assert!(p13.send(1, AT, message(13, 4)));
+    wait_for(|| cb.count() == 4);
+    assert!(lb.send(13, AT, message(1, 13)));
+    wait_for(|| c13.count() == 1);
+
+    p11.stop();
+    p12.stop();
+    p13.stop();
+    lb.stop();
+
+    // Now test max_peers = 2: one configured peer + one said peer fill it.
+    let small_cfg = LinkConfig {
+        max_peers: 2,
+        max_unproven_per_address: 6,
+        max_inbound: 16,
+        ..LinkConfig::default()
+    };
+    let sm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sm = TcpLinks::listen(1, sm_listener, small_cfg).unwrap();
+    let c_sm = Arc::new(Collect::default());
+    let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p0_addr = l0.local_addr().unwrap().to_string();
+    let p0 = TcpLinks::listen(0, l0, LinkConfig::default()).unwrap();
+    let c0 = Arc::new(Collect::default());
+    p0.start(c0.clone()).unwrap();
+    sm.peer(0, Some(&p0_addr));
+    sm.start(c_sm.clone()).unwrap();
+
+    let l20 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p20_addr = l20.local_addr().unwrap().to_string();
+    let p20 = TcpLinks::listen(20, l20, LinkConfig::default()).unwrap();
+    p20.peer(20, Some(&p20_addr));
+    p20.peer(1, Some(&sm.local_addr().to_string()));
+    let c20 = Arc::new(Collect::default());
+    p20.start(c20.clone()).unwrap();
+    assert!(p20.send(1, AT, message(20, 1)));
+    wait_for(|| c_sm.count() == 1);
+
+    // Second said entry from 127.0.0.1 fits the per-IP cap (2), yet exceeds max_peers (2).
+    let l21 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p21_addr = l21.local_addr().unwrap().to_string();
+    let mut c21 = greet(&sm, 21, 1, Some(&p21_addr));
+    c21.write_all(&frame(&[message(21, 2)])).unwrap();
+    wait_for(|| c_sm.count() == 2);
+    assert_eq!(sm.peers_refused(), 1);
+    assert!(!sm.send(21, AT, message(1, 21)));
+
+    // Adding a configured peer past max_peers is refused too.
+    sm.peer(22, Some(&p21_addr));
+    assert_eq!(sm.peers_refused(), 2);
+    assert!(!sm.send(22, AT, message(1, 22)));
+
+    // Existing record peer 0 and said peer 20 stay intact.
+    assert!(sm.send(0, AT, message(1, 1)));
+    assert!(sm.send(20, AT, message(1, 2)));
+    wait_for(|| c0.count() == 1 && c20.count() == 1);
+
+    drop(c21);
+    drop(l21);
+    p0.stop();
+    p20.stop();
+    sm.stop();
+}
+
+#[test]
+fn over_plain_links_no_said_address_is_stored_for_a_node_a_record_names() {
+    // Node 2 listens at the address node 1's record assigns to node 0, so
+    // node 1's dial to the record address fails; even then, node 1 must never
+    // store or dial the decoy address said over plain TCP.
+    let wrong_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let wrong_addr = wrong_l.local_addr().unwrap().to_string();
+    let wrong = TcpLinks::listen(2, wrong_l, LinkConfig::default()).unwrap();
+    wrong.start(Arc::new(Collect::default())).unwrap();
+
+    let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
+    decoy.set_nonblocking(true).unwrap();
+    let decoy_addr = decoy.local_addr().unwrap().to_string();
+
+    let cfg = LinkConfig {
+        max_backoff: Duration::from_millis(20),
+        ..LinkConfig::default()
+    };
+    let lb_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let lb = TcpLinks::listen(1, lb_l, cfg).unwrap();
+    lb.peer(0, Some(&wrong_addr));
+    let cb = Arc::new(Collect::default());
+    lb.start(cb.clone()).unwrap();
+
+    let mut claimed = greet(&lb, 0, 1, Some(&decoy_addr));
+    claimed.write_all(&frame(&[message(0, 1)])).unwrap();
+    wait_for(|| cb.count() == 1);
+    assert_eq!(lb.peers_refused(), 0);
+
+    wait_for(|| {
+        lb.send(0, AT, message(1, 7));
+        lb.stats().failed >= 1
+    });
+    assert_eq!(
+        decoy.accept().err().map(|e| e.kind()),
+        Some(io::ErrorKind::WouldBlock),
+        "plain link must never dial a said address for a record-named node"
+    );
+
+    // Updating a peer to its real address clears any earlier said address and
+    // delivers to the record address.
+    let real_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let real_addr = real_l.local_addr().unwrap().to_string();
+    let real = TcpLinks::listen(0, real_l, LinkConfig::default()).unwrap();
+    let c_real = Arc::new(Collect::default());
+    real.start(c_real.clone()).unwrap();
+
+    lb.peer(0, Some(&real_addr));
+    wait_for(|| {
+        lb.send(0, AT, message(1, 8));
+        c_real.count() >= 1
+    });
+    assert_eq!(
+        decoy.accept().err().map(|e| e.kind()),
+        Some(io::ErrorKind::WouldBlock)
+    );
+
+    // Reverse order: said address first (node 15 unconfigured), then a record
+    // address is set, which clears the said address immediately.
+    let mut c15 = greet(&lb, 15, 1, Some(&decoy_addr));
+    c15.write_all(&frame(&[message(15, 1)])).unwrap();
+    wait_for(|| cb.count() == 2);
+    let r15_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let r15_addr = r15_l.local_addr().unwrap().to_string();
+    let r15 = TcpLinks::listen(15, r15_l, LinkConfig::default()).unwrap();
+    let c_r15 = Arc::new(Collect::default());
+    r15.start(c_r15.clone()).unwrap();
+    lb.peer(15, Some(&r15_addr));
+    assert!(lb.send(15, AT, message(1, 15)));
+    wait_for(|| c_r15.count() == 1);
+    assert_eq!(
+        decoy.accept().err().map(|e| e.kind()),
+        Some(io::ErrorKind::WouldBlock)
+    );
+
+    drop((claimed, c15));
+    real.stop();
+    r15.stop();
+    wrong.stop();
+    lb.stop();
+}
+
+#[test]
+fn peer_adds_updates_and_removes_peers_while_links_run() {
+    let la = TcpLinks::listen(
+        0,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    la.start(Arc::new(Collect::default())).unwrap();
+    assert!(!la.send(1, AT, message(0, 1)));
+
+    let lb1 = TcpLinks::listen(
+        1,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    let c1 = Arc::new(Collect::default());
+    lb1.start(c1.clone()).unwrap();
+    la.peer(1, Some(&lb1.local_addr().to_string()));
+    assert!(la.send(1, AT, message(0, 2)));
+    wait_for(|| c1.count() == 1);
+
+    let lb2 = TcpLinks::listen(
+        1,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    let c2 = Arc::new(Collect::default());
+    lb2.start(c2.clone()).unwrap();
+    la.peer(1, Some(&lb2.local_addr().to_string()));
+    assert!(la.send(1, AT, message(0, 3)));
+    wait_for(|| c2.count() == 1);
+
+    la.peer(1, None);
+    assert!(!la.send(1, AT, message(0, 4)));
+
+    la.stop();
+    lb1.stop();
+    lb2.stop();
 }
