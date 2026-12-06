@@ -2040,6 +2040,11 @@ impl Dir for StepDir {
         Ok(self.steps.wrap(self.inner.subdir(name)?))
     }
 
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        self.steps.read()?;
+        Ok(self.inner.open_subdir(name)?.map(|d| self.steps.wrap(d)))
+    }
+
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         match self.steps.step(StepKind::Prepare) {
             Ok(()) => self.inner.begin_prepare(name, len),
