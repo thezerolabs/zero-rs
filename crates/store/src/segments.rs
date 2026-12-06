@@ -14134,9 +14134,15 @@ mod tests {
         );
         let mut reader = store.reader();
         assert_eq!(reader.batch(1).unwrap().unwrap().first.0, 1);
-        assert_eq!(&reader.frame[..], &f1[..]);
+        assert_eq!(
+            replica_frame_batch(&reader.frame, shape.layout).as_deref(),
+            Some(&f1[..])
+        );
         assert_eq!(reader.batch(4).unwrap().unwrap().first.0, 4);
-        assert_eq!(&reader.frame[..], &f4_new[..]);
+        assert_eq!(
+            replica_frame_batch(&reader.frame, shape.layout).as_deref(),
+            Some(&f4_new[..])
+        );
         drop(store);
 
         let (store, found, _) = boot_n(&disk, n);
