@@ -577,6 +577,8 @@ fn a_put_with_the_head_in_the_node_and_one_allocation_with_keys_in_order() {
 
 #[test]
 fn each_layout_orders_keys_as_their_bytes_do() {
+    // Its allocations would be counted by a measurement running beside it.
+    let _serial = serial();
     // Keys shorter than the head, keys that end in zeros, keys whose heads
     // are equal, and keys that differ only past the head.
     let mut keys: Vec<Vec<u8>> = vec![
