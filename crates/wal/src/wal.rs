@@ -311,6 +311,10 @@ pub struct Wal {
     /// does, the next segment's header is written and synced on its own
     /// before the batch that opens it (DX11314).
     keyed: bool,
+    /// Whether the record of a close in order is still on disk: the open
+    /// wrote nothing and left it. The first append removes it before its
+    /// batch, and a close keeps it if it says what the close would write.
+    marked: bool,
 }
 
 impl Drop for Wal {
@@ -462,6 +466,23 @@ fn last_chain_of(
         ));
     }
     Ok(chain)
+}
+
+/// Removes the record of a close in order, durably, before anything is
+/// written to the log it describes: a batch torn later at the same place
+/// must not find it and be left unwiped (D201). It is emptied and synced
+/// first. A directory sync that fails can leave the removal off the disk
+/// while this machine's cache shows the name gone, and a power failure after
+/// the next process appended would bring the record back; emptied, it comes
+/// back as no record, and its name has the next open remove it again
+/// (DX20308).
+fn unmark(dir: &dyn Dir) -> io::Result<()> {
+    let mut file = dir.open(CLOSED_NAME)?;
+    file.set_len(0)?;
+    file.sync()?;
+    drop(file);
+    dir.remove(CLOSED_NAME)?;
+    dir.sync()
 }
 
 /// What a close in order recorded, if the file holds a whole record.
@@ -675,11 +696,13 @@ impl Wal {
     /// After a close in order none of that is needed, and none of it is
     /// done: the end of the log and the segment prepared after it are taken
     /// as the close left them (D201). Unless the log is empty and its first
-    /// segment has no header yet, such an open writes nothing, and syncs
-    /// only the record of the close, which it empties before it removes it
-    /// (DX20308), and any prepared segment other than the one the close
-    /// recorded as ready at the size the log is opened with, which is
-    /// emptied, synced and removed as at any open. A log that ends below
+    /// segment has no header yet, such an open writes nothing but any
+    /// prepared segment other than the one the close recorded as ready at
+    /// the size the log is opened with, which is emptied, synced and removed
+    /// as at any open. The record of the close goes before anything is
+    /// written, emptied before it is removed (DX20308): at the open if the
+    /// open writes, and otherwise at the first append, so that an open with
+    /// no append after it changes nothing. A log that ends below
     /// the position the close recorded is an error, whatever its segments
     /// show (DX20305).
     ///
@@ -1025,6 +1048,11 @@ impl Wal {
         // here while the disk may hold it whole. That is a new change and a
         // sync of it, not a failed sync tried again. Whether the removal
         // reaches the disk does not matter after it (DX11322).
+        // Whether the open writes anything. One that writes nothing leaves
+        // the record of a close in order where it is, for the first append
+        // to remove: so an open that is followed by no append, or that a
+        // later check of the store refuses, changes nothing.
+        let mut wrote = !emptied.is_empty();
         for seq in &emptied {
             let name = segment_name(*seq);
             let mut file = dir.open(&name)?;
@@ -1056,6 +1084,7 @@ impl Wal {
             }
             // Emptied even when it reads empty: the process that emptied it
             // may have stopped on a failed sync, as for a released one.
+            wrote = true;
             let name = segment_name(*seq);
             let mut file = dir.open(&name)?;
             file.set_len(0)?;
@@ -1072,6 +1101,7 @@ impl Wal {
             (Some(info), Some(end)) => {
                 let mut file = end.file;
                 if !end.trusted {
+                    wrote = true;
                     settle_tail(&mut *file, end.last_start, end.offset, info.size)?;
                 }
                 let align = pad_align(&*file);
@@ -1095,6 +1125,7 @@ impl Wal {
                 (active, Lsn(end.next.0 - 1), end.chain, true)
             }
             _ => {
+                wrote = true;
                 let mut file = match kept_first {
                     Some(file) => file,
                     None => {
@@ -1147,21 +1178,14 @@ impl Wal {
                 (active, Lsn::ZERO, 0, false)
             }
         };
-        if marked {
-            // Gone, and durably, before the first append: a batch torn later
-            // at the same place must not find it and be left unwiped (D201).
-            // It is emptied and synced first. A directory sync that fails
-            // can leave the removal off the disk while this machine's cache
-            // shows the name gone, and a power failure after the next
-            // process appended would bring the record back; emptied, it
-            // comes back as no record, and its name has the next open remove
-            // it again (DX20308).
-            let mut file = dir.open(CLOSED_NAME)?;
-            file.set_len(0)?;
-            file.sync()?;
-            drop(file);
-            dir.remove(CLOSED_NAME)?;
-            dir.sync()?;
+        // The record of a close in order describes the log as long as
+        // nothing is written to it. An open that writes, here or in
+        // preparing the next segment, removes it now; one that writes
+        // nothing leaves it to the first append, and to a close, which then
+        // finds it saying what it would write.
+        let kept_mark = marked && trusted && !wrote && !matches!(spare, Spare::None);
+        if marked && !kept_mark {
+            unmark(&*dir)?;
         }
 
         let shared = Arc::new(Shared {
@@ -1191,6 +1215,7 @@ impl Wal {
             secret,
             // A new log's first segment has just been given it.
             keyed: on_disk.is_some() || !found,
+            marked: kept_mark,
         };
         if matches!(wal.spare, Spare::None) {
             wal.prepare_spare();
@@ -1361,6 +1386,18 @@ impl Wal {
             )));
         };
         let last = Lsn(after - 1);
+        if self.marked {
+            // The open left the record of the close in order, having written
+            // nothing; it goes before the first batch. A failure stops the
+            // log, as a failed write or sync of the log does: the removal is
+            // in doubt, and a sync is not tried again.
+            if let Err(e) = unmark(&*self.shared.dir) {
+                self.stopped = true;
+                self.shared.halted.store(true, Ordering::Release);
+                return Err(LogError::Io(e));
+            }
+            self.marked = false;
+        }
         // Built where the file writes it from, with room for a segment's
         // header and the most padding there can be.
         let mut buf = std::mem::take(&mut self.buf);
@@ -1617,6 +1654,15 @@ impl Log for Wal {
             },
         };
         let dir = &self.shared.dir;
+        if self.marked {
+            // Nothing was appended since the open, which left the record
+            // it found. One that says what this one would is kept as it is.
+            if read_closed(&**dir)? == Some(closed) {
+                return Ok(());
+            }
+            unmark(&**dir)?;
+            self.marked = false;
+        }
         let mut file = dir.create(CLOSED_NAME)?;
         file.write_at(0, &closed.encode())?;
         file.sync()?;

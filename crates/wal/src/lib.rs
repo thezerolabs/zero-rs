@@ -180,9 +180,13 @@
 //! An open that finds the log ending exactly there takes the end of the last
 //! segment, and the segment prepared after it, as they are, instead of
 //! wiping the tail and preparing again. The file is removed, and the removal
-//! synced, before the open returns, so that it can describe only a log that
-//! nothing was appended to since. A dropped log that was not closed is
-//! opened as after a crash. The file is the same whatever the format of the
+//! synced, before anything is written to the log, so that it can describe
+//! only a log that nothing was appended to since: by the open, if the open
+//! writes, and otherwise by the first append, before its batch. An open that
+//! writes nothing leaves the file, so an open that is followed by no append,
+//! or that a later check refuses, changes nothing; a close then finds the
+//! file saying what it would write, and keeps it. A dropped log that was not
+//! closed is opened as after a crash. The file is the same whatever the format of the
 //! segments (D295).
 //!
 //! # The superblock
