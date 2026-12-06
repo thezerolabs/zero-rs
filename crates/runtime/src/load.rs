@@ -307,7 +307,7 @@ impl<A: App> PartitionTables<A> {
 
     /// Retires any version the engine already let go of, before another turn
     /// overwrites its retired slot.
-    pub(crate) fn retire_from<T: Clone + PartialEq, H: Hooks<A>>(
+    pub(crate) fn retire_from<T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         &mut self,
         engine: &mut Engine<A, T, H>,
     ) {
@@ -340,7 +340,7 @@ impl<A: App> PartitionTables<A> {
     /// Clears the active engine generation once the replica's engine has left
     /// its view or stopped, returning its hints and unsent loads to the loader
     /// thread and its versions to the follower thread.
-    pub(crate) fn on_leave<T: Clone + PartialEq, H: Hooks<A>>(
+    pub(crate) fn on_leave<T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         &mut self,
         member: &mut Member<A, T, H>,
     ) {
@@ -401,14 +401,14 @@ impl<A: App> PartitionTables<A> {
     /// Before a group partition's turn: hands incoming versions and matching
     /// loads to `engine`, or drains stragglers back to the follower and loader
     /// threads while no engine is mounted.
-    pub(crate) fn before_group<T: Clone + PartialEq, H: Hooks<A>>(
+    pub(crate) fn before_group<T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         &mut self,
         engine: Option<&mut Engine<A, T, H>>,
     ) -> bool {
         self.before_with(engine)
     }
 
-    fn before_with<T: Clone + PartialEq, H: Hooks<A>>(
+    fn before_with<T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         &mut self,
         mut engine: Option<&mut Engine<A, T, H>>,
     ) -> bool {
@@ -477,7 +477,7 @@ impl<A: App> PartitionTables<A> {
     /// After a group partition's turn: drains retired versions, returned hints
     /// and stale jobs, and hands on any loads asked by `engine`. Returns
     /// whether anything was handed to the loader.
-    pub(crate) fn after_group<T: Clone + PartialEq, H: Hooks<A>>(
+    pub(crate) fn after_group<T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         &mut self,
         engine: Option<&mut Engine<A, T, H>>,
         parked: bool,
@@ -485,7 +485,7 @@ impl<A: App> PartitionTables<A> {
         self.after_with(engine, parked)
     }
 
-    fn after_with<T: Clone + PartialEq, H: Hooks<A>>(
+    fn after_with<T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         &mut self,
         mut engine: Option<&mut Engine<A, T, H>>,
         parked: bool,

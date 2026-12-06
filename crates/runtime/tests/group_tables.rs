@@ -70,7 +70,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 enum Node {
-    Waiting(VecDeque<Bytes>),
+    Waiting(VecDeque<(u16, Bytes)>),
     Running(Arc<dyn Inbound>),
     Stopped,
 }
@@ -121,13 +121,17 @@ impl PeerLinks for NetLinks {
             };
             waiting
         };
-        for message in waiting {
-            inbound.deliver(message);
+        for (version, message) in waiting {
+            inbound.deliver(version, message);
         }
         Ok(())
     }
 
-    fn send(&self, to: u16, message: Bytes) -> bool {
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+        Ok(())
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         {
             let cut = lock(&self.net.cut);
             if cut[usize::from(self.me)] || cut.get(usize::from(to)).is_none_or(|&c| c) {
@@ -139,13 +143,13 @@ impl PeerLinks for NetLinks {
             match nodes.get_mut(usize::from(to)) {
                 Some(Node::Running(inbound)) => inbound.clone(),
                 Some(Node::Waiting(waiting)) if waiting.len() < 4096 => {
-                    waiting.push_back(message);
+                    waiting.push_back((version, message));
                     return true;
                 }
                 _ => return false,
             }
         };
-        inbound.deliver(message);
+        inbound.deliver(version, message);
         true
     }
 
