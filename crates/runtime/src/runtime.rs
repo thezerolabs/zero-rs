@@ -2529,6 +2529,8 @@ impl View {
     }
 }
 
+type RecordedRuns = (Vec<(Run, RunHistory)>, Option<String>);
+
 /// Checks each partition's opened log against earlier booked runs in parallel
 /// (one scoped thread per partition), writes this run's book entry once via
 /// [`Storage::runs`], and returns each partition's [`Run`] and [`RunHistory`]
@@ -2543,7 +2545,7 @@ fn record_runs(
     readers: &mut [Box<dyn LogReader>],
     nonce: u64,
     durability: Durability,
-) -> Result<(Vec<(Run, RunHistory)>, Option<String>), RuntimeError> {
+) -> Result<RecordedRuns, RuntimeError> {
     let partitions = opened.len();
     let mut links: Vec<Option<usize>> = vec![None; partitions];
     let mut read_errors: Vec<String> = Vec::new();

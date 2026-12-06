@@ -185,6 +185,31 @@ impl App for ServedLedger {
     }
 }
 
+/// Converts a [`ServedLedger`] outcome into a [`Ledger`] outcome; both apps
+/// share identical reply, answer, and rejection types.
+fn ledger_outcome(outcome: Outcome<ServedLedger>) -> Outcome<Ledger> {
+    match outcome {
+        Outcome::Accepted {
+            position,
+            reply,
+            duplicate,
+        } => Outcome::Accepted {
+            position,
+            reply,
+            duplicate,
+        },
+        Outcome::Rejected(rejection) => Outcome::Rejected(rejection),
+        Outcome::Answer { position, answer } => Outcome::Answer { position, answer },
+        Outcome::Signalled => Outcome::Signalled,
+        Outcome::Subscribed { mark } => Outcome::Subscribed { mark },
+        Outcome::Unsubscribed => Outcome::Unsubscribed,
+        Outcome::Push { key, place, body } => Outcome::Push { key, place, body },
+        Outcome::Lagged { key, position } => Outcome::Lagged { key, position },
+        Outcome::Ended { key, refusal } => Outcome::Ended { key, refusal },
+        Outcome::Refused(refusal) => Outcome::Refused(refusal),
+    }
+}
+
 /// What runs beside one replica while it is up.
 struct Host {
     member: Member<ServedLedger, u64>,
@@ -1276,7 +1301,7 @@ impl Served {
                 let resumed = after.is_some();
                 if let Some(c) = c {
                     let client = &mut self.clients[c];
-                    client.follow.subscribed(mark);
+                    client.follow.subscribed(*mark);
                     if !resumed {
                         client.first = Some(mark.lsn());
                         client.last = Some(mark.place);
@@ -1323,7 +1348,7 @@ impl Served {
             ),
         }
         if c.is_none() {
-            self.direct.insert(token, outcome);
+            self.direct.insert(token, ledger_outcome(outcome));
         }
     }
 
