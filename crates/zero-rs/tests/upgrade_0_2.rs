@@ -955,7 +955,7 @@ fn a_snapshot_file_of_a_later_version_is_refused_and_named() {
 }
 
 #[test]
-fn a_partition_snapshot_of_a_later_version_is_refused() {
+fn a_partition_snapshot_of_a_later_version_is_refused_and_named() {
     let said = refused("refused-payload", |data| {
         let snap = newest(&data.join("p0001/snap"), ".snap");
         patch(&snap, |b| {
@@ -975,8 +975,10 @@ fn a_partition_snapshot_of_a_later_version_is_refused() {
             seal(b, 28);
         });
     });
-    // It does not name the version.
-    assert!(said.contains("not a snapshot of this version"), "{said}");
+    assert!(
+        said.contains("format version 4; this code reads versions 2 and 3"),
+        "{said}"
+    );
 }
 
 #[test]

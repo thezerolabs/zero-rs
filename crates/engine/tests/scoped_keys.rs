@@ -467,6 +467,54 @@ fn a_snapshot_of_the_third_version_that_remembers_a_command_of_an_unknown_kind_i
     }
 }
 
+#[test]
+fn a_snapshot_of_another_version_is_refused_with_the_version_it_has_and_those_that_are_read() {
+    let log = log_of(&[DEPOSIT_V1]);
+    for (version, said) in [
+        (1u8, "format version 1; this code reads versions 2 and 3"),
+        (4, "format version 4; this code reads versions 2 and 3"),
+        (0xff, "format version 255; this code reads versions 2 and 3"),
+    ] {
+        let mut other = SNAPSHOT_V2.to_vec();
+        other[7] = version;
+        let body = other.len() - 4;
+        let crc = zr_base::crc32c(&other[..body]);
+        other[body..].copy_from_slice(&crc.to_le_bytes());
+        let opened = Engine::open(
+            Arc::new(Ledger),
+            (),
+            Box::new(log.reopen()),
+            Some((Lsn(1), &other)),
+            EngineConfig::default(),
+        );
+        let Err(error) = opened.map(|_: E| ()) else {
+            panic!("a snapshot of version {version} restores");
+        };
+        let error = error.to_string();
+        assert!(error.contains(said), "{error}");
+    }
+    // Bytes that do not begin as a partition's snapshot are not taken for
+    // one of another version.
+    let mut stranger = SNAPSHOT_V2.to_vec();
+    stranger[..8].copy_from_slice(b"ZRSTRANG");
+    let body = stranger.len() - 4;
+    let crc = zr_base::crc32c(&stranger[..body]);
+    stranger[body..].copy_from_slice(&crc.to_le_bytes());
+    let opened = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log.reopen()),
+        Some((Lsn(1), &stranger)),
+        EngineConfig::default(),
+    );
+    let Err(error) = opened.map(|_: E| ()) else {
+        panic!("bytes that are not a partition's snapshot restore");
+    };
+    let error = error.to_string();
+    assert!(error.contains("not a partition's snapshot"), "{error}");
+    assert!(!error.contains("version"), "{error}");
+}
+
 /// The record of a deposit of `amount` into `key` at [`NOW`] with the
 /// idempotency key `idem`, answered `reply`: of version 2 for `scope`, and of
 /// version 1 for `None`.
