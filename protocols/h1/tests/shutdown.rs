@@ -153,11 +153,13 @@ fn shutdown_with_unread_head_request_sends_503_without_body() {
 #[test]
 fn shutdown_while_previous_response_flushes_refuses_pipelined_next_request() {
     let mut h = Harness::new();
-    h.client.set_window(16);
-    h.send(
-        "GET /hello HTTP/1.1\r\nHost: h\r\n\r\n\
-         GET /later HTTP/1.1\r\nHost: h\r\n\r\n",
+    h.client.write_all(
+        StreamId::SINGLE,
+        b"GET /hello HTTP/1.1\r\nHost: h\r\n\r\n\
+          GET /later HTTP/1.1\r\nHost: h\r\n\r\n",
     );
+    h.client.set_window(16);
+    h.drive();
     assert_eq!(h.paths(), ["/hello"]);
     assert!(stop(&mut h));
     assert!(!h.carrier.is_done());

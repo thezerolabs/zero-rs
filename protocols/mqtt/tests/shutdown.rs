@@ -15,15 +15,17 @@ fn stop(h: &mut Harness) -> bool {
 #[test]
 fn shutdown_drains_in_flight_qos1_publishes_and_stops_reading_new_ones() {
     let mut h = Harness::connected(MqttConfig::default());
-    h.send(&publish1("orders", 1, "first"));
-    h.send(&publish1("orders", 2, "second"));
+    h.send(&publish1("c/pay/acct-1", 1, "first"));
+    h.send(&publish1("c/pay/acct-1", 2, "second"));
     assert!(stop(&mut h));
     assert!(!h.carrier.is_done());
     assert!(stop(&mut h));
 
     // A later publish written after shutdown must not be submitted to the gateway.
-    h.client
-        .write_all(StreamId::SINGLE, &encoded(&publish1("orders", 3, "late")));
+    h.client.write_all(
+        StreamId::SINGLE,
+        &encoded(&publish1("c/pay/acct-1", 3, "late")),
+    );
     h.drive();
     let answered = h.answer_all();
     assert_eq!(answered.len(), 2);

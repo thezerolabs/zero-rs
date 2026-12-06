@@ -72,6 +72,9 @@ impl Rig {
         let mut input = &bytes[..];
         let mut events = Vec::new();
         while let Some(got) = self.decoder.decode(&mut input).expect("valid server frame") {
+            if got.kind == frame::HELLO {
+                continue;
+            }
             if got.kind == frame::OUTBOUND_BATCH {
                 let batch = OutboundBatch::parse(got, &self.limits).expect("valid batch");
                 for outbound in batch {
