@@ -547,14 +547,28 @@ fn an_edge_subscriber_gets_its_history_before_live_items_and_can_end_it_at_any_p
     assert_eq!(subscriptions(&handle), 1);
 
     // An unsubscribe in the middle of the history is answered after the
-    // last item handed out, and nothing comes after the answer.
+    // last item handed out, and nothing comes after the answer. The port is
+    // flushed, as an edge does at the end of each turn of its loop, so that
+    // a partition at rest is woken for the unsubscribe; and it is read again
+    // only once the catch-up has ended. Until then no more of the history
+    // goes out than the port has room for, however late the partition comes
+    // to the unsubscribe, so the catch-up can only have ended because of it.
     port.subscribe_after(2, 200, alice(), Lsn::ZERO).unwrap();
     assert!(matches!(
         next(&mut port),
         (2, 200, Outcome::Subscribed { .. })
     ));
     assert!(matches!(next(&mut port), (2, 200, Outcome::Push { .. })));
+    // Counted in what the partition publishes, so that the wait below is for
+    // this catch-up to end.
+    wait_for("the catch-up to be counted", || subscriptions(&handle) == 2);
     port.unsubscribe(2, 200, alice()).unwrap();
+    port.flush();
+    // Sent at once, not kept at the port until it is read.
+    assert_eq!(port.undropped(), 0);
+    wait_for("the unsubscribed catch-up to stop", || {
+        subscriptions(&handle) == 1
+    });
     let mut items = 1;
     loop {
         match next(&mut port) {
