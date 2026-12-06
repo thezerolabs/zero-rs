@@ -15,9 +15,14 @@
 //! `push` or the name the binding gives. Any other body is sent as base64
 //! in an event named `push-base64`, or that name with `-base64` after it.
 //! The id of an event is what the binding's filter writes for it. By
-//! default it is the position each subscription of the stream has got to,
-//! `<partition>:<lsn>`, with a comma between two: for a stream of one
-//! subscription, the position of the item.
+//! default, for an unfiltered single-feed stream under [`EventIds::Marks`],
+//! the stream begins with an id-only block for its `Subscribed` mark, each
+//! record item carries `<partition>:<lsn>:<index>[@<run>]`, a signal carries
+//! `<partition>:<lsn>[@<run>]`, and an immediate `lagged` event carries a
+//! terminal id `<partition>:<lsn>!` (answered `204 No Content` on reconnect).
+//! Under [`EventIds::Compatible`], record items carry `<partition>:<lsn - 1>`
+//! and signals carry `<partition>:<lsn>` with no run suffix. Multi-feed
+//! streams carry comma-separated positions.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};

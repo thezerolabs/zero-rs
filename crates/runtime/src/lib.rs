@@ -26,8 +26,8 @@
 //!   only writer of its log. It never blocks: requests reach it through a
 //!   bounded queue, and when the queue is full the sender is refused.
 //! * Follower threads. They read the log behind the partitions and do the
-//!   work that may take time: snapshots, views, sinks, and the history of a
-//!   subscriber that resumes from a position
+//!   work that may take time: snapshots, views, sinks, and the history and
+//!   floor checks of a subscriber that resumes from a mark or position
 //!   ([`Handle::subscribe_after`]).
 //! * Blob workers, when a blob store is configured: four by default, so
 //!   that a large blob being stored does not hold up the others.
@@ -44,9 +44,11 @@
 //!   refused from then on, and [`Runtime::health`] says so.
 //! * Nothing queues without bound. A slow subscriber is cut off and told so
 //!   rather than held for.
-//! * A subscriber that resumes after a position gets everything published
-//!   for its key since, then the live items, with no gap and nothing twice;
-//!   or, if the log no longer holds what it missed, it is told it lagged.
+//! * A subscriber that resumes after a mark or position gets everything
+//!   published for its key since, including the remaining facts of a record
+//!   cut in two, then the live items, with no gap and nothing twice; or, if
+//!   the log no longer holds what it missed or the mark's run no longer
+//!   holds, it is told it lagged.
 //! * A partition's counters are read without asking it
 //!   ([`Handle::stats_snapshot`]), so a full queue, a full engine or a
 //!   stopped partition does not keep anyone from reading them.

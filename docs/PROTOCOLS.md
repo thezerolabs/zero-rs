@@ -292,9 +292,9 @@ run over HTTP/3 by `scripts/conformance/http3.sh`.
 | What | Checked by |
 |---|---|
 | `POST /c/{name}` a command, `GET` or `POST /q/{name}` a query, `POST /s/{name}` a signal, `GET /sub?key=K` a subscription as server-sent events, `GET /ws` a WebSocket, `POST /blobs` and `GET /blobs/{id}` blobs, `GET /healthz`. `HEAD` wherever `GET` is, except `/sub` and `/ws`. | `protocols/web/tests/handler.rs`, `end_to_end.rs`; over HTTP/3, `scripts/conformance/http3.sh` (`/healthz`, a command, a query) |
-| The routing key in `key` or `zr-key`, a bearer token in `authorization`, an idempotency key in `idempotency-key` (32 hex digits are the key; the gateway derives the key of any other value, trimmed), and `after=<partition>:<lsn>` on queries and subscriptions; every accepted command and answered query names its position in `zr-position`. | `protocols/web/tests/handler.rs` |
-| Subscriptions that resume from `Last-Event-ID` or `after`: what was published after that position first, from the log, then the live items. | `protocols/web/tests/events.rs` |
-| The WebSocket over all three versions (the upgrade over HTTP/1.1, extended `CONNECT` over HTTP/2 and HTTP/3), binary messages in the gateway's encoding, two subprotocol versions, a ping every 15 s. | `protocols/web/tests/websocket.rs`; `scripts/conformance/websocket.sh` (the framing of RFC 6455, over HTTP/1.1) |
+| The routing key in `key` or `zr-key`, a bearer token in `authorization`, an idempotency key in `idempotency-key` (32 hex digits are the key; the gateway derives the key of any other value, trimmed), `after=<partition>:<lsn>` on queries, and `after=<partition>:<lsn>[:<fact>][@<run>]` on subscriptions; every accepted command and answered query names its position in `zr-position`. | `protocols/web/tests/handler.rs` |
+| Subscriptions that resume from `Last-Event-ID` or `after` (position or mark, with opening id-only block, terminal `<partition>:<lsn>!` id answered 204, and optional compatible ids): what was published after that mark first, from the log, then the live items. | `protocols/web/tests/events.rs` |
+| The WebSocket over all three versions (the upgrade over HTTP/1.1, extended `CONNECT` over HTTP/2 and HTTP/3), binary messages in the gateway's encoding, three subprotocol versions (`zr.v1`, `zr.v2`, `zr.v3`), a ping every 15 s. | `protocols/web/tests/websocket.rs`; `scripts/conformance/websocket.sh` (the framing of RFC 6455, over HTTP/1.1) |
 | An origin policy for each listener: by default a WebSocket handshake, or a request with any method but GET, HEAD, OPTIONS and TRACE, whose `Origin` is not the server's own is answered 403; an `https` origin is let in on a request that arrived as `http`, for a proxy in front that ends TLS. A listener can let in more origins or any, name the hosts it answers for, and require a media type for commands. | `protocols/web/tests/policy.rs` |
 | Refusals of the gateway as HTTP statuses with one JSON body, `{"error": ..., "detail": ...}`, and retry hints in `retry-after` and `zr-retry-after-ms`. | `protocols/web/tests/handler.rs` |
 
@@ -372,13 +372,30 @@ Setting the origin policy:
   a command is sent again only with the same `idempotency-key`.
 - To read its own writes, send `after` with the `zr-position` of the command
   on the query.
-- On a dropped event stream, reconnect with `Last-Event-ID` (a browser does
-  it by itself); on a dropped WebSocket, subscribe again with `after` set to
-  the last position received. After `lagged`, read the state again and
-  subscribe after its position.
+- **On a dropped event stream,** reconnect with `Last-Event-ID`. A browser does
+  it by itself, even before the first event.
+- **A stream answered 204 on a reconnect** was told to read the state. Read it,
+  and open a new stream after its position.
+- **On a dropped WebSocket (`zr.v3`),** subscribe again with `after` set to the
+  mark of the last push received: its position and index, and the run its
+  `Subscribed` gave.
+- **On a session that is not `zr.v3`** (a `zr.v2` session, or a `zr.v3` offer
+  that an older server answered with `zr.v2`), subscribe again after the
+  position before your last push's. Pushes there carry no index, so that record
+  comes again from its start: some items twice, none missed.
+- **After `lagged`:**
+  - if nothing came since `subscribed`, read the state again and subscribe
+    after its position;
+  - otherwise, reconnect after your last event, or read the state.
 - A browser page served from another origin than the API needs the listener
   to let that origin in; requests from programs that send no `Origin` are
   not checked.
+
+A listener can send compatible event ids (`EventIds::Compatible`). An older
+server reads them too, so they are for the time a fleet is being upgraded or
+rolled back. A reconnect then gets the record of its last event again from its
+start. Set it back to marks (`EventIds::Marks`) once every node runs this
+version.
 
 ## MQTT 3.1.1
 

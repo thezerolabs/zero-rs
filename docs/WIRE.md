@@ -258,7 +258,7 @@ The body of a `MESSAGE`, and each entry of a `MESSAGE_BATCH`:
   var       request id
   u128      idempotency key          if flag bit 0
   position  "after"                  if flag bit 1
-  mark tail "after" mark tail        if flag bit 2 (section 7.4)
+  mark tail "after" mark tail        if flag bit 2 (section 7.3.1)
   bytes     name, which is UTF-8
   bytes     key
   bytes     credential
@@ -289,7 +289,7 @@ The flags:
 |---|---|
 | 0 | An idempotency key follows (section 7.4). |
 | 1 | An "after" position follows: a subscribe receives what was published for its key after that position (section 7.3). |
-| 2 | The "after" position is followed by the rest of a mark (section 7.4). Valid only on a subscribe and only with bit 1; otherwise `BadMessage`. Where `CAP_MARKS` is not in use, refused `Unsupported`. It must be understood. |
+| 2 | The "after" position is followed by the rest of a mark (section 7.3.1). Valid only on a subscribe and only with bit 1; otherwise `BadMessage`. Where `CAP_MARKS` is not in use, refused `Unsupported`. It must be understood. |
 | 3 | Not defined. It must be understood. |
 | 4 | The memory point, where `CAP_PROMISE` is in use. On a command: an answer once the command is held in the memory of the partition's replicas is enough (section 6, tag 14). On a query or a subscribe: read at the memory point. It brings no bytes. |
 | 5 | The incarnation of "after", where `CAP_PROMISE` is in use: a `var` of at most 32 bits follows the payload. Set only with bit 1. |
@@ -340,7 +340,7 @@ The body of an `OUTBOUND`, and each entry of an `OUTBOUND_BATCH`:
 | 10 | `BlobStored` | 32 bytes hash, `u64` length | a blob to store |
 | 11 | `Blob` | 32 bytes hash, `u64` length, `bytes` content | a blob to load |
 | 12 | `Push` with its fact | `bytes` topic, `position`, `var` fact, `bytes` body | nothing: a push of a record's item, with the 0-based index of its fact, where `CAP_MARKS` is in use (a signal's push is tag 7) |
-| 13 | `Subscribed` with its mark | `position`, mark tail (section 7.4) | a subscribe, with its mark and run token, where `CAP_MARKS` is in use |
+| 13 | `Subscribed` with its mark | `position`, mark tail (section 7.3.1) | a subscribe, with its mark and run token, where `CAP_MARKS` is in use |
 | 14 | `Promised` | `var` incarnation, `var` durable_through, `u8` inner tag, then the inner tag's fields after its request id | what the inner tag answers, with the server's incarnation and its durable point when it was sent. Reserved, with `CAP_PROMISE` |
 | 15 | `Durable` | `var` incarnation, `position` | a wait durable: the position is durable in that incarnation. Reserved, with `CAP_PROMISE` |
 | 16 | `Boundaries` | `var` count, then for each: `var` incarnation, `u64` boundary | a boundaries request: each incarnation after the one asked for, with the last sequence number it kept. Reserved, with `CAP_PROMISE` |
@@ -481,28 +481,104 @@ until a final reply for that id: `Unsubscribed`, `Lagged` or `Refused`.
   `Lagged` for the subscription is still sent the answer to the
   unsubscribe after it.
 
-A subscribe with an "after" position receives first what was published for
-its key after that position, read from the server's log, then the live
-pushes, each once and in order. The pushes of one record share its
-position. A client that lost its connection subscribes again after the
-position of the last push it had: it misses no push of a later record and
-gets none twice, but if the connection was lost between two pushes of one
-record, the rest of that record's pushes do not come. If the log no longer
-holds what came after that position, the subscription ends at once with
-`Lagged`; the client reads the state again and subscribes from its
-position. If the log holds it but cannot read it back, because it is
-damaged, or reads a record of it back whole and cannot decode it, the
-subscription ends with the refusal `Damaged` (code 16), after the pushes
-of every record before the damage. The refusal names the position of the
-damage; a single node also reports it in its health, until the log no
-longer holds that position. A subscribe from before that position ends the
-same way each time; the records from there on are lost to it, not
-released.
+**What a push carries.** Each push from a record carries the record's position.
+Where capability 4 (`CAP_MARKS`) is in use, it also carries the index in the
+record of the fact it was published for (tag 12).
 
-Signals are the exception. A signal is passed to the subscribers of its key
-as it happens and is never written (section 5), so no subscribe reads it
-from the log: the signals sent while a client was away from a subscription
-are not sent again when it subscribes again.
+* The pushes of one record come in the order of their facts.
+* Their indexes come from the record, so they are the same whether the push is
+  live or read from the log, on any member of a group and after a restart.
+* Where capability 4 is in use, a push without an index (tag 7) is a signal's.
+* Signals are not in the log, and those pushed while a client is away are not
+  had.
+
+**The mark.** A subscriber's mark is where it is.
+
+* It starts at what its `Subscribed` says.
+* Each push moves it to that push's position and index. A signal's push moves
+  it to the signal's position, as a whole record.
+* It never moves back.
+* A mark without an index stands for the whole record.
+
+**Resuming.** A client that lost its connection subscribes again after its mark
+(flag 2). It gets, in order:
+
+1. the pushes of the facts after the mark's index, in the mark's record;
+2. those of every later record;
+3. the live ones.
+
+None is missed and none is had twice, however often the connection is lost. If
+the log no longer holds what came after that mark, the subscription ends at
+once with `Lagged`; the client reads the state again and subscribes from its
+position. If the log holds it but cannot read it back, because it is damaged,
+or reads a record of it back whole and cannot decode it, the subscription ends
+with the refusal `Damaged` (code 16), after the pushes of every record before
+the damage. The refusal names the position of the damage; a single node also
+reports it in its health, until the log no longer holds that position. A
+subscribe from before that position ends the same way each time; the records
+from there on are lost to it, not released.
+
+**The run.** Every `Subscribed` with a mark carries the run that answered it,
+and the mark carries the run back. The run is what the server needs to tell
+whether the record at a mark is still the one the subscriber had.
+
+* A run ends at a restart or a change of primary. A log restored from a backup
+  within the runs a node keeps is told apart by the chain hash where the run
+  began. `docs/GUARANTEES.md` lists what is not checked.
+* If the record at the mark may since have been lost or replaced, the
+  subscription is answered `Subscribed`, giving back the mark and run it was
+  asked with, and at once `Lagged`. It is never resumed past a record the
+  subscriber did not have.
+* If that `Lagged` is lost on the way, the next resume is told again.
+
+**Reading `Lagged`.** One rule applies:
+
+* A `Lagged` with no push since the last `Subscribed` means: read the state
+  again from its position, and subscribe after that.
+* Any other `Lagged` means the subscriber fell behind. It may subscribe again
+  after its mark, or read the state.
+
+**Without capability 4.** Where capability 4 is not in use, a client gets
+pushes without an index, and cannot tell a record's push from a signal's.
+
+* After a push of record `P`, its mark is the whole record before `P`. Its
+  resume therefore gets record `P`'s pushes again from their start: some twice,
+  none missed.
+* A client writes a mark with flag 2 only once the server's answer to its hello
+  names capability 4.
+
+#### 7.3.1 The mark tail
+
+In tag 13 (`Subscribed` with its mark) and in a subscribe with flag bit 2
+(`HAS_MARK`), the `position` is followed by the rest of the mark (at most 32
+bytes):
+
+| Field | Present | Meaning |
+|-------|---------|---------|
+| `var` fact + 1 | always | 0: the whole record; `f + 1`: 0-based fact index `f` |
+| `u8` run kind | always | 0: none; 1: strict; 2: relaxed; 3: a group's view, strict; 4: a group's view, relaxed; any other value is refused `BadMessage` |
+| `var` floor | if the kind is not 0 | where the run began |
+| `u64` id (LE) | if the kind is not 0 | the run's nonce, or the view |
+| `u64` hash (LE) | if the kind is not 0 | the log's chain hash at the floor |
+
+#### 7.3.2 Event streams
+
+Over HTTP server-sent events:
+
+* **Ids.** An event's id is `<partition>:<lsn>:<index>` for a record's item and
+  `<partition>:<lsn>` for a signal. When the subscription carries a run, each
+  is followed by `@<run>`: the run, in the binary form of section 7.3.1 from
+  its kind byte on, in unpadded base64url.
+* **The opening block.** An unfiltered stream opens with an id-only block
+  (`id: <mark>\n\n`), which a browser keeps and dispatches nothing for.
+* **A terminal id.** A `lagged` event that means "read the state" has the id
+  `<partition>:<lsn>!`. A reconnect carrying it is answered `204 No Content`,
+  which ends the stream.
+* **What is read.** `Last-Event-ID` and `after` take any of these forms.
+* **Compatible ids.** A listener set to compatible ids sends
+  `<partition>:<lsn - 1>` for an item of record `lsn`, `<partition>:<lsn>` for
+  a signal, and no run. A reconnect then gets that record again from its start,
+  from this server or from an older one.
 
 ### 7.4 Idempotency keys and what may be sent again
 
@@ -570,9 +646,11 @@ replaced. In place of the reply to a command that was carried out, a
 client that reads `Withheld` is sent `Withheld`, with the command's
 position and the length of the reply, and any other client the refusal
 `Internal`, whose outcome it then takes as not known. In place of any
-other reply, the refusal `TooLarge`. A push that would be longer
-ends the connection with a `GOAWAY` of the code `TooLarge`, since dropping
-it would leave a gap the client could not see.
+other reply, the refusal `TooLarge`. Where capability 4 (`CAP_MARKS`) is in
+use, a push's length includes the index of its fact, a varint of 1 to 5 bytes.
+A push that would be longer than the frame ends the connection with a `GOAWAY`
+of the code `TooLarge`, since dropping it would leave a gap the client could
+not see.
 
 Where `CAP_PROMISE` is in use, a reply that names a position comes wrapped
 (section 6), which adds at most 16 bytes to it: the tag, an incarnation of
@@ -663,9 +741,10 @@ A short list for a client written from this document:
    (section 7.3).
 8. After a `GOAWAY`, or a connection lost in any other way, take the outcome
    of every unanswered request as not known. Send again only what is safe
-   to (section 7.4), and subscribe again after the last position you had;
-   the rest of a record whose pushes the loss cut in two, and the signals
-   sent while you were away, do not come (section 7.3).
+   to (section 7.4), and subscribe again after the mark of the last push you
+   had, with the run its `Subscribed` gave (section 7.3). Nothing published to
+   the log is missed or had twice. Signals sent while you were away do not
+   come. After `Lagged`, follow the rule in section 7.3.
    What is sent again on a new connection may keep its request ids if it
    goes in the order of its ids and before anything new, which then has
    higher ids: a subscribe sent again keeps the rule of section 7.1.
