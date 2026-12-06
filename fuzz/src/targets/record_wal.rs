@@ -28,17 +28,26 @@
 //! could have forged a checksum, every record that reads back is the one
 //! written at its position, and a log nothing was done to must open and
 //! read back whole. Superblocks are built, opened, written and opened again
-//! the same way.
+//! the same way: two files of one copy each, whole, damaged, of the other
+//! file's parity, with bytes this build does not understand, of a later
+//! version or of an earlier format, and a group area or none. A refused open
+//! must leave the files as they were, the area carried for later fields must
+//! be kept, and a write, given a group area or not, may be cut by a crash
+//! after any of its calls, under each way a crash treats what was not synced.
+
+use std::io::ErrorKind;
+use std::sync::Arc;
 
 use zr_base::chain::siphash24;
+use zr_base::crc::crc32c_append;
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::record::{
     RecordView, RecordWriter, SYSTEM_KEY_MAX, put_group_record, put_system_record,
 };
 use zr_core::{IdemKey, Log, LogError, Lsn, Records, Timestamp};
-use zr_io::{Dir, SimClock, SimDisk};
+use zr_io::{Dir, Faults, SimClock, SimDisk};
 use zr_wal::fuzzing::{self, FramePeek, SegmentHeader};
-use zr_wal::{LogSecret, Superblock, SuperblockState, Wal, WalConfig};
+use zr_wal::{GROUP_AREA_MAX, LogSecret, Superblock, SuperblockState, Wal, WalConfig};
 
 use crate::input::{Input, Script};
 use crate::work::{Linear, counted};
@@ -78,7 +87,7 @@ const SEAL_KEY: [u8; 8] = *b"ZRB3seal";
 /// secret it likes.
 const SECRET: u64 = 0x0b5e_55ed_5ec2_e700;
 const CLOSED_MAGIC: [u8; 8] = *b"ZRWALC\0\x01";
-const SUPERBLOCK_MAGIC: [u8; 8] = *b"ZRSUP\0\0\x01";
+const SUPERBLOCK_MAGIC: [u8; 8] = *b"ZRSUP\0\0\x04";
 
 /// Runs one input.
 pub fn run(data: &[u8]) {
@@ -672,9 +681,15 @@ fn records_in(body: &[u8]) -> Option<u32> {
 
 // Superblocks.
 
-/// A state of each of the superblock's three versions: one that released
-/// nothing, written in version 1 as before releases were made; one that
-/// released, in version 2; and one that is recovering, in version 3.
+/// The length of a copy of the superblock, and of each of its two files.
+const SUPERBLOCK_COPY: usize = 12_288;
+
+/// The two files of the superblock: the copies of even generations, and
+/// those of odd ones.
+const SUPERBLOCK_NAMES: [&str; 2] = ["superblock", "superblock.1"];
+
+/// A state of a replica that released nothing, of one that released, and of
+/// one that is recovering.
 fn superblock_state(input: &mut Input<'_>) -> SuperblockState {
     let state = SuperblockState {
         cluster_id: input.u64(),
@@ -701,137 +716,472 @@ fn superblock_state(input: &mut Input<'_>) -> SuperblockState {
     }
 }
 
-/// Whether a copy of `state` is written in version 2 or 3, which give bytes
-/// 64..80 their meaning: the state records a release or is recovering.
-fn superblock_extended(state: &SuperblockState) -> bool {
-    state.recovering || state.base != Lsn::ZERO || state.base_chain_hash != 0
+/// Writes into a copy of version 4, or of a later version, the CRC-32C of
+/// every other byte of its file at 4092.
+fn superblock_seal(b: &mut [u8]) {
+    let crc = crc32c_append(crc32c(&b[..4092]), &b[4096..]);
+    b[4092..4096].copy_from_slice(&crc.to_le_bytes());
 }
 
-/// Writes a copy of the superblock at `generation` into `copy`.
-fn superblock_copy(copy: &mut [u8], generation: u64, state: &SuperblockState) {
-    copy.fill(0);
-    let version = if state.recovering {
-        3
-    } else if superblock_extended(state) {
-        2
-    } else {
-        1
+/// The area carried for later fields that the whole copies built hold:
+/// zeros for a `seed` of 0, as in the seeds written before it was set.
+fn superblock_carried(seed: u8) -> Vec<u8> {
+    (0..2044u32)
+        .map(|i| if seed == 0 { 0 } else { (i % 251) as u8 ^ seed })
+        .collect()
+}
+
+/// The area carried for later fields of the whole copy of `generation` in
+/// its file, if the file holds that copy.
+fn superblock_carried_in(disk: &SimDisk, generation: u64) -> Option<Vec<u8>> {
+    let b = disk.read_file("replica", SUPERBLOCK_NAMES[(generation % 2) as usize])?;
+    let whole = b.len() == SUPERBLOCK_COPY
+        && b[..8] == SUPERBLOCK_MAGIC
+        && u64_at(&b, 8) == generation
+        && crc32c_append(crc32c(&b[..4092]), &b[4096..]) == u32_at(&b, 4092);
+    whole.then(|| b[2048..4092].to_vec())
+}
+
+/// One of the four ways a crash treats every write that was not synced:
+/// lost, kept, torn by sectors of 512 bytes, or torn by blocks of 4 KiB.
+fn superblock_way(n: u8) -> Faults {
+    let torn = Faults {
+        crash_keep: (0, 1),
+        crash_tear: (1, 1),
+        crash_scramble: (1, 1),
+        ..Faults::default()
     };
+    match n % 4 {
+        0 => Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        },
+        1 => Faults {
+            crash_keep: (1, 1),
+            ..Faults::default()
+        },
+        2 => torn,
+        _ => Faults {
+            crash_tear_block: (1, 1),
+            ..torn
+        },
+    }
+}
+
+/// A copy of version 4 at `generation`, holding `state`, the area carried
+/// for later fields `carried` and the group area `area`.
+fn superblock_copy(
+    generation: u64,
+    state: &SuperblockState,
+    carried: &[u8],
+    area: &[u8],
+) -> Vec<u8> {
+    let mut b = vec![0u8; SUPERBLOCK_COPY];
+    b[..8].copy_from_slice(&SUPERBLOCK_MAGIC);
+    b[8..16].copy_from_slice(&generation.to_le_bytes());
+    b[16..24].copy_from_slice(&state.cluster_id.to_le_bytes());
+    b[24..28].copy_from_slice(&state.partition.to_le_bytes());
+    b[29] = u8::from(state.recovering);
+    b[32..40].copy_from_slice(&state.view.to_le_bytes());
+    b[40..48].copy_from_slice(&state.voted_view.to_le_bytes());
+    b[48..56].copy_from_slice(&state.commit_lsn.0.to_le_bytes());
+    b[56..64].copy_from_slice(&state.commit_chain_hash.to_le_bytes());
+    b[64..72].copy_from_slice(&state.base.0.to_le_bytes());
+    b[72..80].copy_from_slice(&state.base_chain_hash.to_le_bytes());
+    b[80..84].copy_from_slice(&(area.len() as u32).to_le_bytes());
+    b[2048..4092].copy_from_slice(carried);
+    b[4096..4096 + area.len()].copy_from_slice(area);
+    superblock_seal(&mut b);
+    b
+}
+
+/// A file of the formats before 4: 1,024 bytes, with a copy of `version`
+/// in one of its two places of 512 bytes.
+fn superblock_old(version: u8, slot: usize, state: &SuperblockState) -> Vec<u8> {
+    let mut b = vec![0u8; 1024];
+    let copy = &mut b[slot * 512..][..512];
     copy[..8].copy_from_slice(&SUPERBLOCK_MAGIC);
     copy[7] = version;
-    copy[8..16].copy_from_slice(&generation.to_le_bytes());
+    copy[8..16].copy_from_slice(&(2 + slot as u64).to_le_bytes());
     copy[16..24].copy_from_slice(&state.cluster_id.to_le_bytes());
-    copy[24..28].copy_from_slice(&state.partition.to_le_bytes());
     copy[32..40].copy_from_slice(&state.view.to_le_bytes());
-    copy[40..48].copy_from_slice(&state.voted_view.to_le_bytes());
-    copy[48..56].copy_from_slice(&state.commit_lsn.0.to_le_bytes());
-    copy[56..64].copy_from_slice(&state.commit_chain_hash.to_le_bytes());
-    if superblock_extended(state) {
-        copy[64..72].copy_from_slice(&state.base.0.to_le_bytes());
-        copy[72..80].copy_from_slice(&state.base_chain_hash.to_le_bytes());
-    }
     seal(copy);
+    b
+}
+
+/// What the input put in one file of the superblock, as an open must read
+/// it.
+enum Built {
+    /// No file.
+    Missing,
+    /// No copy: bytes of another length, or a copy that is damaged or in
+    /// the file of the other parity.
+    NoCopy,
+    /// A whole copy of version 4: its generation, its state and its group
+    /// area.
+    Whole(u64, SuperblockState, Vec<u8>),
+    /// What every open refuses: a whole copy with a byte this build does
+    /// not understand, a copy of a later version, or a `superblock` of an
+    /// earlier format.
+    Refused,
+    /// Bytes from the input, which may hold anything.
+    Unknown,
+}
+
+/// What opening the superblock must give, when that is known: for a copy
+/// taken, its generation after the open, its state, its group area and the
+/// area carried for later fields.
+enum Opened {
+    Unknown,
+    Refused,
+    Damaged,
+    Taken(u64, SuperblockState, Vec<u8>, Vec<u8>),
+}
+
+/// Builds the file of copy `copy` from the input, and says what it holds. A
+/// copy built holds `carried`. `superblock` is cut a byte short or made a
+/// byte long as `how` says.
+fn superblock_file(
+    input: &mut Input<'_>,
+    copy: usize,
+    how: u8,
+    carried: &[u8],
+) -> (Option<Vec<u8>>, Built) {
+    let (mut bytes, mut built) = match input.byte() % 6 {
+        0 => return (None, Built::Missing),
+        1 => return (Some(input.take(SUPERBLOCK_COPY).to_vec()), Built::Unknown),
+        _ => {
+            let generation = input.u64();
+            let state = superblock_state(input);
+            let len = usize::from(input.u16()) % (GROUP_AREA_MAX + 1);
+            let area = vec![input.byte() | 1; len];
+            let mut b = superblock_copy(generation, &state, carried, &area);
+            let placed = generation % 2 == copy as u64;
+            let lie = input.byte();
+            let built = match lie % 4 {
+                0 if placed => Built::Whole(generation, state, area),
+                0 => Built::NoCopy,
+                1 => {
+                    // A byte this build does not understand, sealed in.
+                    match (lie >> 2) % 7 {
+                        0 => b[28] = 2 + input.byte() % 254,
+                        1 => b[29] |= 2 << (input.byte() % 7),
+                        2 => b[30 + usize::from(input.byte() % 2)] = 1,
+                        3 => b[84 + usize::from(input.byte() % 4)] = 1,
+                        4 => b[88 + input.below(2048 - 88)] = 1,
+                        5 if len < GROUP_AREA_MAX => {
+                            b[4096 + len + input.below(GROUP_AREA_MAX - len)] = 1
+                        }
+                        _ => {
+                            let over = GROUP_AREA_MAX as u32 + 1 + u32::from(input.u16());
+                            b[80..84].copy_from_slice(&over.to_le_bytes());
+                        }
+                    }
+                    superblock_seal(&mut b);
+                    if placed {
+                        Built::Refused
+                    } else {
+                        Built::NoCopy
+                    }
+                }
+                2 => {
+                    // One bit flipped, which the CRC-32C always finds.
+                    let bit = input.below(SUPERBLOCK_COPY * 8);
+                    b[bit / 8] ^= 1 << (bit % 8);
+                    Built::NoCopy
+                }
+                _ => {
+                    if input.bool() {
+                        // A later version, in a file of one to six blocks,
+                        // of either parity.
+                        b[7] = 5 + input.byte() % 251;
+                        b.resize(4096 * (1 + usize::from(input.byte() % 6)), 0);
+                        superblock_seal(&mut b);
+                        Built::Refused
+                    } else {
+                        // An earlier format, refused in `superblock` only.
+                        let version = 1 + input.byte() % 3;
+                        b = superblock_old(version, usize::from(input.byte() % 2), &state);
+                        if copy == 0 {
+                            Built::Refused
+                        } else {
+                            Built::NoCopy
+                        }
+                    }
+                }
+            };
+            (b, built)
+        }
+    };
+    // A `superblock` a byte short or a byte long holds no copy: it is
+    // refused if it is a file of formats 1 to 3, whatever its length, and
+    // one of whole blocks, made from the input alone, may hold anything.
+    let cut = (how >> 1) % 4;
+    if copy == 0 && (cut == 1 || cut == 2) && !bytes.is_empty() {
+        let len = bytes.len();
+        bytes.resize(if cut == 1 { len - 1 } else { len + 1 }, 0);
+        built = if superblock_of_old_format(&bytes) {
+            Built::Refused
+        } else if bytes.len().is_multiple_of(4096) {
+            Built::Unknown
+        } else {
+            Built::NoCopy
+        };
+    }
+    (Some(bytes), built)
+}
+
+/// Whether eight bytes are the magic of formats 1 to 3.
+fn superblock_old_magic(b: &[u8]) -> bool {
+    b.len() >= 8 && b[..7] == SUPERBLOCK_MAGIC[..7] && (1..=3).contains(&b[7])
+}
+
+/// Whether `superblock` is a file of formats 1 to 3, as every open reads
+/// it: its first eight bytes are the magic of one; or they are not the
+/// magic of format 4 or later, the file is two units of a power of two from
+/// 512 bytes to 64 KiB long, and the eight bytes at half its length are.
+fn superblock_of_old_format(b: &[u8]) -> bool {
+    if superblock_old_magic(b) {
+        return true;
+    }
+    let newer = b.len() >= 8 && b[..7] == SUPERBLOCK_MAGIC[..7] && b[7] >= 4;
+    let half = b.len() / 2;
+    !newer
+        && b.len().is_multiple_of(2)
+        && half.is_power_of_two()
+        && (512..=65_536).contains(&half)
+        && superblock_old_magic(&b[half..])
+}
+
+/// What opening the superblock must give for the files built, whose whole
+/// copies hold `carried`.
+fn superblock_expected(mut files: [Built; 2], with_area: bool, carried: &[u8]) -> Opened {
+    // A copy that holds a group area is refused by an open that reads none.
+    for built in &mut files {
+        if matches!(built, Built::Whole(_, _, area) if !area.is_empty() && !with_area) {
+            *built = Built::Refused;
+        }
+    }
+    if files.iter().any(|b| matches!(b, Built::Refused)) {
+        return Opened::Refused;
+    }
+    if files.iter().any(|b| matches!(b, Built::Unknown)) {
+        return Opened::Unknown;
+    }
+    // The whole copy of the highest generation is taken. Above generation 0,
+    // and below the last, its state is written over the other copy at the
+    // next generation, unless the other is whole and holds the same but
+    // the commit point: the same fields relied on and the same group area
+    // (every copy built holds the same store and carried bytes).
+    let [first, twin] = files;
+    let (taken, other) = match (first, twin) {
+        (Built::Whole(a, sa, xa), Built::Whole(b, sb, xb)) => {
+            if b > a {
+                ((b, sb, xb), Some((sa, xa)))
+            } else {
+                ((a, sa, xa), Some((sb, xb)))
+            }
+        }
+        (Built::Whole(a, sa, xa), _) => ((a, sa, xa), None),
+        (_, Built::Whole(b, sb, xb)) => ((b, sb, xb), None),
+        // With no `superblock`, a new one is made.
+        (Built::Missing, _) => return superblock_made(),
+        _ => return Opened::Damaged,
+    };
+    let (t, state, area) = taken;
+    let holds = other.is_some_and(|(s, x)| relied(&s) == relied(&state) && x == area);
+    let after = if t == 0 || holds {
+        t
+    } else {
+        t.checked_add(1).unwrap_or(t)
+    };
+    Opened::Taken(after, state, area, carried.to_vec())
+}
+
+/// The fields of `s` a replica relies on: all but the commit point.
+fn relied(s: &SuperblockState) -> SuperblockState {
+    SuperblockState {
+        commit_lsn: Lsn::ZERO,
+        commit_chain_hash: 0,
+        ..*s
+    }
+}
+
+/// What an open that makes a new superblock gives.
+fn superblock_made() -> Opened {
+    Opened::Taken(
+        0,
+        SuperblockState::default(),
+        Vec::new(),
+        superblock_carried(0),
+    )
 }
 
 fn superblock(input: &mut Input<'_>) {
-    const COPY: usize = 512;
     let disk = SimDisk::new(0, SimClock::new(0));
-    // The copies built here are laid out on a unit of their own size.
-    disk.set_write_unit(COPY);
     let dir = disk.dir("replica");
     let how = input.byte();
-    // What the superblock must open with, when that is known: with no file,
-    // a new one; with copies all built here, the sound one of the highest
-    // generation, or none.
-    let mut expected = Some(Some((0, SuperblockState::default())));
+    let with_area = how & 8 != 0;
+    // The bits above, which the seeds written before them left 0, set the
+    // area carried for later fields.
+    let carried = superblock_carried(how >> 4);
+    let open = |dir: &Arc<dyn Dir>, with_area: bool| {
+        if with_area {
+            Superblock::open_with_area(dir.clone())
+        } else {
+            Superblock::open(dir.clone())
+        }
+    };
+    let seen = || {
+        let mut names = dir.list().expect("a directory can be listed");
+        names.sort();
+        (
+            names,
+            SUPERBLOCK_NAMES.map(|name| disk.read_file("replica", name)),
+        )
+    };
+    // With no file, a new superblock is made.
+    let mut expected = superblock_made();
     if how & 1 != 0 {
-        let mut bytes = vec![0u8; 2 * COPY];
-        let mut sound = Vec::new();
-        for slot in 0..2u64 {
-            let copy = &mut bytes[slot as usize * COPY..][..COPY];
-            match input.byte() % 4 {
-                // Never written.
-                0 => {}
-                1 => {
-                    let raw = input.take(COPY);
-                    copy[..raw.len()].copy_from_slice(raw);
-                    expected = None;
-                }
-                _ => {
-                    let generation = input.u64();
-                    let state = superblock_state(input);
-                    superblock_copy(copy, generation, &state);
-                    let lie = input.byte();
-                    if lie & 1 != 0 {
-                        // A byte that must be zero is not: in versions 2
-                        // and 3, bytes 64..80 hold the release.
-                        let known = if superblock_extended(&state) { 80 } else { 64 };
-                        let at = if lie & 2 != 0 {
-                            28 + usize::from(lie >> 2) % 4
-                        } else {
-                            known + usize::from(lie >> 2)
-                        };
-                        copy[at] = 1;
-                        seal(copy);
-                    } else if generation % 2 == slot {
-                        sound.push((generation, state));
-                    }
-                }
+        let files = [0, 1].map(|copy| {
+            let (bytes, built) = superblock_file(input, copy, how, &carried);
+            if let Some(bytes) = bytes {
+                put(&*dir, SUPERBLOCK_NAMES[copy], &bytes);
             }
-        }
-        let len = match (how >> 1) % 4 {
-            1 => 2 * COPY - 1,
-            2 => 2 * COPY + 1,
-            _ => 2 * COPY,
-        };
-        bytes.resize(len, 0);
-        put(&*dir, "superblock", &bytes);
-        if len != 2 * COPY {
-            expected = Some(None);
-        } else if expected.is_some() {
-            expected = Some(sound.into_iter().max_by_key(|(generation, _)| *generation));
-        }
+            built
+        });
+        expected = superblock_expected(files, with_area, &carried);
     }
-    let opened = Superblock::open(dir.clone());
-    if let Some(expected) = expected {
-        match (&opened, expected) {
-            (Ok(sb), Some(copy)) => assert_eq!((sb.generation(), *sb.state()), copy),
-            (Err(_), None) => {}
-            (Ok(sb), None) => panic!(
-                "a superblock with no sound copy opens at {}",
-                sb.generation()
-            ),
-            (Err(e), Some(copy)) => {
-                panic!("a superblock with a sound copy at {} fails: {e}", copy.0)
-            }
+    let before = seen();
+    let opened = open(&dir, with_area);
+    match (&opened, expected) {
+        (_, Opened::Unknown) => {}
+        (Ok(sb), Opened::Taken(generation, state, area, kept)) => {
+            assert_eq!((sb.generation(), *sb.state()), (generation, state));
+            assert_eq!(sb.area(), &area[..], "the group area taken");
+            assert_eq!(
+                superblock_carried_in(&disk, generation),
+                Some(kept),
+                "the area carried for later fields taken"
+            );
         }
+        // An open that refuses, or finds no whole copy, writes nothing.
+        (Err(LogError::Io(e)), Opened::Refused) if e.kind() == ErrorKind::Unsupported => {
+            assert!(seen() == before, "a refused open wrote");
+        }
+        (Err(LogError::Corrupt { .. }), Opened::Damaged) => {
+            assert!(seen() == before, "an open that found no whole copy wrote");
+        }
+        (Ok(sb), _) => panic!(
+            "a superblock opens at {} where it must not",
+            sb.generation()
+        ),
+        (Err(e), _) => panic!("a superblock fails to open: {e}"),
     }
     let Ok(mut sb) = opened else {
         return;
     };
     let generation = sb.generation();
     let held = *sb.state();
-    let state = superblock_state(input);
-    let written = sb.write(&state);
-    let (generation, state) = match generation.checked_add(1) {
-        Some(next) => {
-            let written = written.expect("a superblock on a sound disk takes a write");
-            assert_eq!(written, next);
-            (next, state)
+    let area = sb.area().to_vec();
+    let kept = superblock_carried_in(&disk, generation).expect("the copy taken is in its file");
+    // A write of the commit point alone, or of a state from the input.
+    let commit_only = input.bool();
+    let state = if commit_only {
+        SuperblockState {
+            commit_lsn: Lsn(input.u64()),
+            commit_chain_hash: input.u64(),
+            ..held
         }
-        // No write follows the last generation.
-        None => {
-            assert!(
-                matches!(written, Err(LogError::Corrupt { .. })),
-                "a write after the last generation: {written:?}"
-            );
-            assert_eq!((sb.generation(), *sb.state()), (generation, held));
-            (generation, held)
+    } else {
+        superblock_state(input)
+    };
+    // Read after every byte the seeds written before them hold, which so
+    // read zeros here: a group area given to the write, empty or not, or
+    // none; and a crash after some of the write's calls, under one of the
+    // four ways, or none.
+    let given = match input.byte() % 3 {
+        0 => None,
+        1 => Some(Vec::new()),
+        _ => {
+            let fill = input.byte() | 1;
+            Some(vec![fill; usize::from(input.u16()) % (GROUP_AREA_MAX + 1)])
         }
     };
+    let crash = input.byte();
+    // A write that changes nothing but the commit point, and is given no
+    // area, may go to one copy; every other goes to both. None passes the
+    // last generation.
+    let one = relied(&state) == relied(&held) && !state.recovering && given.is_none();
+    let next_area = given.clone().unwrap_or_else(|| area.clone());
+    let mut written = None;
+    let tried = match sb.begin_write(&state, given.as_deref()) {
+        Ok(()) => {
+            // With a crash, it comes after `crash - 1` calls, or once the
+            // write is done.
+            let mut calls = 0u8;
+            while crash == 0 || calls < crash - 1 {
+                match sb.write_step() {
+                    Ok(Some(g)) => {
+                        written = Some(g);
+                        break;
+                    }
+                    Ok(None) => calls += 1,
+                    Err(e) => panic!("a superblock on a sound disk fails a write: {e}"),
+                }
+            }
+            if let Some(g) = written {
+                assert!(
+                    generation.checked_add(2) == Some(g)
+                        || (one && generation.checked_add(1) == Some(g)),
+                    "a write after generation {generation} wrote {g}"
+                );
+            }
+            Some((state, next_area.clone()))
+        }
+        Err(LogError::Corrupt { .. }) => {
+            assert!(
+                generation.checked_add(2).is_none(),
+                "a write after generation {generation} is refused"
+            );
+            assert_eq!((sb.generation(), *sb.state()), (generation, held));
+            None
+        }
+        Err(e) => panic!("a superblock on a sound disk fails a write: {e}"),
+    };
     drop(sb);
-    let sb = Superblock::open(dir).expect("a superblock just written opens");
-    assert_eq!((sb.generation(), *sb.state()), (generation, state));
+    if crash != 0 {
+        disk.set_faults(superblock_way(input.byte()));
+        disk.crash();
+    }
+    // Only an open that reads a group area takes a copy that holds one.
+    let sb =
+        open(&dir, with_area || !next_area.is_empty()).expect("a superblock just written opens");
+    let got = (*sb.state(), sb.area().to_vec());
+    match (written, tried) {
+        (Some(g), Some(tried)) => {
+            assert!(got == tried, "the write done is not what opens");
+            assert!(sb.generation() >= g);
+        }
+        // A write cut short by the crash: its state or the one before.
+        (None, Some(tried)) => {
+            assert!(
+                got == tried || got == (held, area),
+                "a write cut short opens as neither its state nor the one before"
+            );
+            assert!(sb.generation() >= generation);
+        }
+        _ => {
+            assert!(got == (held, area), "a write refused changed the state");
+            assert!(sb.generation() >= generation);
+        }
+    }
+    assert_eq!(
+        superblock_carried_in(&disk, sb.generation()),
+        Some(kept),
+        "the area carried for later fields kept"
+    );
 }
 
 // Whole logs.
@@ -1783,8 +2133,8 @@ fn test_state(script: &mut Script) -> &mut Script {
         .byte(0)
 }
 
-/// The state of the superblock's own tests, released at 900 (version 2), or
-/// recovering with its log from 900 on (version 3).
+/// The state of the superblock's own tests, released at 900, or recovering
+/// with its log from 900 on.
 fn test_state_released(script: &mut Script, recovering: bool) -> &mut Script {
     script
         .u64(0x0c1a_57e4)
@@ -1798,39 +2148,143 @@ fn test_state_released(script: &mut Script, recovering: bool) -> &mut Script {
         .u64(0x0dd_ba11)
 }
 
+/// A file holding a copy at `generation` of the state of the superblock's
+/// own tests, with a group area of `area` bytes, damaged as `lie` says.
+fn test_copy(script: &mut Script, generation: u64, area: u16, lie: u8) -> &mut Script {
+    script.byte(2).u64(generation);
+    test_state(script).u16(area).byte(0x5a).byte(lie)
+}
+
 fn superblock_seeds(seeds: &mut Vec<Vec<u8>>) {
     // A new superblock, written once.
-    seeds.push(test_state(Script::new().byte(6).byte(0)).build());
-    // Two sound copies, at generations 4 and 5.
+    seeds.push(test_state(Script::new().byte(6).byte(0).byte(0)).build());
+    // Two whole copies, at generations 4 and 5, then a state written over
+    // them, and then the commit point alone.
     let mut both = Script::new();
-    both.byte(6).byte(1).byte(2).u64(4);
-    test_state(&mut both).byte(0).byte(2).u64(5);
-    test_state(&mut both).byte(0);
-    seeds.push(test_state(&mut both).build());
-    // The newer copy with a byte set that must be zero.
+    both.byte(6).byte(1);
+    test_copy(&mut both, 4, 0, 0);
+    test_copy(&mut both, 5, 0, 0);
+    let mut commit = both.clone();
+    seeds.push(test_state(both.byte(0)).build());
+    seeds.push(commit.byte(1).u64(1002).u64(0xabad_cafe).build());
+    // The newer copy with its incarnation set.
     let mut lie = Script::new();
-    lie.byte(6).byte(1).byte(2).u64(4);
-    test_state(&mut lie).byte(0).byte(2).u64(5);
-    test_state(&mut lie).byte(3);
-    seeds.push(test_state(&mut lie).build());
-    // Never written, and a byte too short.
-    seeds.push(Script::new().byte(6).byte(1).byte(0).byte(0).build());
+    lie.byte(6).byte(1);
+    test_copy(&mut lie, 4, 0, 0);
+    seeds.push(test_copy(&mut lie, 5, 0, 1 | (3 << 2)).byte(0).build());
+    // The newer copy with a bit flipped, in byte 40.
+    let mut flipped = Script::new();
+    flipped.byte(6).byte(1);
+    test_copy(&mut flipped, 4, 0, 0);
+    test_copy(&mut flipped, 5, 0, 2).u32(8 * 40);
+    seeds.push(test_state(flipped.byte(0)).build());
+    // A copy in the file of the other parity, and a whole one at 3.
+    let mut misplaced = Script::new();
+    misplaced.byte(6).byte(1);
+    test_copy(&mut misplaced, 5, 0, 0);
+    test_copy(&mut misplaced, 3, 0, 0);
+    seeds.push(test_state(misplaced.byte(0)).build());
+    // Never written, and a `superblock` a byte too short.
+    seeds.push(test_state(Script::new().byte(6).byte(1).byte(0).byte(0).byte(0)).build());
     let mut short = Script::new();
-    short.byte(6).byte(3).byte(2).u64(4);
-    seeds.push(test_state(&mut short).byte(0).byte(0).build());
+    short.byte(6).byte(3);
+    seeds.push(test_copy(&mut short, 4, 0, 0).byte(0).build());
     // A copy that released at generation 4 and a recovering one at 5, then
     // a released state written over them.
     let mut kept = Script::new();
     kept.byte(6).byte(1).byte(2).u64(4);
-    test_state_released(&mut kept, false).byte(0).byte(2).u64(5);
-    test_state_released(&mut kept, true).byte(0);
-    seeds.push(test_state_released(&mut kept, false).build());
-    // The newer, released copy with a byte past its release set.
-    let mut lie = Script::new();
-    lie.byte(6).byte(1).byte(2).u64(4);
-    test_state(&mut lie).byte(0).byte(2).u64(5);
-    test_state_released(&mut lie, false).byte(1);
-    seeds.push(test_state(&mut lie).build());
+    test_state_released(&mut kept, false)
+        .u16(0)
+        .byte(0x5a)
+        .byte(0);
+    kept.byte(2).u64(5);
+    test_state_released(&mut kept, true)
+        .u16(0)
+        .byte(0x5a)
+        .byte(0);
+    seeds.push(test_state_released(kept.byte(0), false).build());
+    // Copies with a group area, under an open that reads it and under one
+    // that does not.
+    for how in [9, 1] {
+        let mut area = Script::new();
+        area.byte(6).byte(how);
+        test_copy(&mut area, 4, 100, 0);
+        test_copy(&mut area, 5, 100, 0);
+        seeds.push(area.byte(1).u64(1002).u64(0xabad_cafe).build());
+    }
+    // A `superblock` of version 3, and a `superblock.1` of version 5.
+    let mut old = Script::new();
+    old.byte(6).byte(1);
+    seeds.push(
+        test_copy(&mut old, 4, 0, 3)
+            .byte(0)
+            .byte(2)
+            .byte(0)
+            .byte(0)
+            .build(),
+    );
+    let mut later = Script::new();
+    later.byte(6).byte(1);
+    test_copy(&mut later, 4, 0, 0);
+    seeds.push(
+        test_copy(&mut later, 5, 0, 3)
+            .byte(1)
+            .byte(0)
+            .byte(2)
+            .build(),
+    );
+    // Copies at the last two generations, and a write after them.
+    let mut last = Script::new();
+    last.byte(6).byte(1);
+    test_copy(&mut last, u64::MAX - 1, 0, 0);
+    test_copy(&mut last, u64::MAX, 0, 0);
+    seeds.push(test_state(last.byte(0)).build());
+    // Copies that carry an area for later fields, and a state written over
+    // them with a group area of 300 bytes, under an open that reads none.
+    let mut carried = Script::new();
+    carried.byte(6).byte(1 | (5 << 4));
+    test_copy(&mut carried, 4, 0, 0);
+    test_copy(&mut carried, 5, 0, 0);
+    seeds.push(
+        test_state(carried.byte(0))
+            .byte(2)
+            .byte(0x33)
+            .u16(300)
+            .build(),
+    );
+    // A state written over two whole copies and cut by a crash: after the
+    // write of its first half, torn by sectors; after that of its second
+    // half, torn by blocks; and, given an empty group area, after the sync
+    // of its first half, with what was not synced lost.
+    for (given, calls, way) in [(0, 1, 2), (0, 3, 3), (1, 2, 0)] {
+        let mut cut = Script::new();
+        cut.byte(6).byte(1);
+        test_copy(&mut cut, 4, 0, 0);
+        test_copy(&mut cut, 5, 0, 0);
+        seeds.push(
+            test_state(cut.byte(0))
+                .byte(given)
+                .byte(calls + 1)
+                .byte(way)
+                .build(),
+        );
+    }
+    // The commit point alone, cut after its write and before its sync, with
+    // the write kept.
+    let mut single = Script::new();
+    single.byte(6).byte(1);
+    test_copy(&mut single, 4, 0, 0);
+    test_copy(&mut single, 5, 0, 0);
+    seeds.push(
+        single
+            .byte(1)
+            .u64(1002)
+            .u64(0xabad_cafe)
+            .byte(0)
+            .byte(2)
+            .byte(1)
+            .build(),
+    );
 }
 
 fn log_seeds(seeds: &mut Vec<Vec<u8>>) {
