@@ -334,15 +334,24 @@ impl IdemTable {
                 .sort_unstable_by_key(|&(lsn, seq, _)| (lsn, seq));
             self.legacy_ordered = true;
         }
+        let mut dropped = false;
         while let Some(&(lsn, seq, k)) = self.legacy_order.front() {
             if !legacy_expired(lsn, current, max) {
                 break;
             }
             self.legacy_order.pop_front();
             self.take(seq, k);
+            dropped = true;
         }
         if self.len() == 0 {
             self.order.clear();
+        } else if dropped && self.order.len() > 2 * self.len() + 64 {
+            let (map, waiting) = (&self.map, &self.waiting);
+            self.order
+                .retain(|&(seq, k)| Self::find(map, waiting, seq, k).is_some());
+        }
+        if dropped && self.legacy_order.capacity() > 4 * self.legacy + 128 {
+            self.legacy_order.shrink_to(2 * self.legacy + 64);
         }
     }
 
@@ -629,7 +638,10 @@ impl IdemTable {
             self.order
                 .retain(|&(seq, k)| Self::find(map, waiting, seq, k).is_some());
         }
-        if self.legacy_max_records.is_some() && self.legacy_order.len() > 2 * self.legacy + 64 {
+        if self.legacy > 0
+            && self.legacy_max_records.is_some()
+            && self.legacy_order.len() > 2 * self.legacy + 64
+        {
             let (map, waiting) = (&self.map, &self.waiting);
             self.legacy_order
                 .retain(|&(_, seq, k)| Self::find(map, waiting, seq, k).is_some());
