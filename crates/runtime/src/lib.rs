@@ -152,6 +152,7 @@
 mod blob;
 mod catchup;
 mod config;
+pub mod dir_tools;
 mod edge;
 mod error;
 mod follow;
@@ -182,7 +183,7 @@ pub use links::{
     LinkStream, PeerLinks, TcpLinks, Unanswered,
 };
 pub use runtime::{BreachWindow, Builder, Handle, Health, Runtime, View};
-pub use shared::{DroppedMessage, Sleeps};
+pub use shared::{DroppedMessage, ReleaseHold, Sleeps};
 pub use slot::Call;
 pub use stats::{
     DiskCall, DiskCalls, DiskStats, DiskStep, FollowerKind, FollowerLag, GroupStats, HandOffs,

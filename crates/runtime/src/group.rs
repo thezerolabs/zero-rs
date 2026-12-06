@@ -1593,9 +1593,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// they asked through their readers (D366).
     fn keep(&mut self, now: Nanos) {
         self.replica.snapshot_saved(self.inbox.newest());
-        let wanted = self.member.point().release_wanted();
-        self.replica
-            .release(now, Lsn(wanted.0.saturating_sub(1)), &mut self.out);
+        let gate = Arc::clone(&self.shared.release_hold);
+        let _release_guard = gate.try_enter();
+        if _release_guard.is_some() {
+            let wanted = self.member.point().release_wanted();
+            self.replica
+                .release(now, Lsn(wanted.0.saturating_sub(1)), &mut self.out);
+        }
         if !self.out.is_empty() {
             self.after();
         }
@@ -2757,6 +2761,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         left_running: lease.left(),
         peers_refused: Mutex::new(Vec::new()),
         peer_drops: PeerDrops::default(),
+        release_hold: Arc::default(),
         cfg,
         system: Arc::new(SystemShared::new(group.fresh_within())),
     });

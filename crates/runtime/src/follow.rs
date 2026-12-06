@@ -1015,6 +1015,9 @@ impl<A: App> PartFollowers<A> {
         if upto <= self.released {
             return;
         }
+        let Some(_release_guard) = shared.release_hold.try_enter() else {
+            return;
+        };
         let result = replica.release(others).map(|()| true);
         if self.left_at_shutdown(shared) {
             // A release that the halt ended is not told of: health says

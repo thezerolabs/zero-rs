@@ -139,15 +139,27 @@ const HTTP_1_1: &[u8] = b"http/1.1";
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
                           [--tls --roots FILE [--server-name NAME] [--cert FILE --key FILE]] \
                           [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
-                          <health|stats|reload-tls>";
+                          <health|stats|reload-tls>\n\
+                          \x20      zr-ctl [--json] [--blobs DIR] [--view DIR]... [--keyed-blobs] \
+                          verify <DIR>\n\
+                          \x20      zr-ctl [--json] [--blobs DIR] [--view DIR]... [--keyed-blobs] \
+                          [--live] backup <SRC> <DST>\n\
+                          \x20      zr-ctl [--json] restore <BACKUP> <DST>\n\
+                          \x20      zr-ctl [--json] [--partition N] drop-prepared-above-gap <DIR>";
 #[cfg(not(feature = "tls"))]
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
                           [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
-                          <health|stats|reload-tls>";
+                          <health|stats|reload-tls>\n\
+                          \x20      zr-ctl [--json] [--blobs DIR] [--view DIR]... [--keyed-blobs] \
+                          verify <DIR>\n\
+                          \x20      zr-ctl [--json] [--blobs DIR] [--view DIR]... [--keyed-blobs] \
+                          [--live] backup <SRC> <DST>\n\
+                          \x20      zr-ctl [--json] restore <BACKUP> <DST>\n\
+                          \x20      zr-ctl [--json] [--partition N] drop-prepared-above-gap <DIR>";
 
 /// What help says before the usage line.
-const HELP_HEAD: &str = "zr-ctl: asks a running zero-rs server how it is, or has it read its \
-                         certificates again, over one of its HTTP listeners.\n";
+const HELP_HEAD: &str = "zr-ctl: inspects a running zero-rs server over HTTP, or verifies, backs \
+                         up, restores, and maintains a data directory at rest.\n";
 
 /// What help says of the commands and of the options every build has.
 const HELP_OPTIONS: &str = "
@@ -157,6 +169,11 @@ const HELP_OPTIONS: &str = "
   reload-tls     has the server read its certificates' files again, and waits
                  until it has (POST /admin/reload-tls, served only on the
                  listeners named in admin_listeners)
+  verify         verify a stopped data directory strictly read-only (never writes)
+  backup         copy a snapshot and log range per partition with a checksummed manifest
+  restore        restore a fresh directory from a backup (marks replicas recovering)
+  drop-prepared-above-gap
+                 remove blank prepared segment(s) left above a gap by an earlier build
 
   --addr         the listener: 127.0.0.1:8080 unless given
   --timeout      how long to wait for the answer, in seconds: 5 unless given
@@ -166,6 +183,13 @@ const HELP_OPTIONS: &str = "
   --client-crls  for reload-tls: a file of revocation lists, on the server's
                  machine, for the client roots, read from then on
   --peer-crls    for reload-tls: the same for the links to the server's group
+  --blobs        for verify/backup: explicit blob store directory
+  --view         for verify/backup: additional view directory (repeatable)
+  --keyed-blobs  for verify/backup: skip shared content-hash filename match for
+                 tenant-keyed blob stores
+  --live         for backup: allow copying a directory locked by a running node
+                 (hold a release hold while copying)
+  --partition    for drop-prepared-above-gap: partition index inside a data directory
 ";
 
 /// What help says of TLS.
@@ -186,9 +210,9 @@ This zr-ctl was built without TLS: it asks plain HTTP listeners only.
 
 /// What help says last.
 const HELP_EXIT: &str = "
-exit status: 0 answered and well; 1 a partition has stopped or a follower is
-failing, or the reload was refused; 2 a wrong command line, or files that
-cannot be used; 3 no answer; 4 the credential was refused
+exit status: 0 ok / clean; 1 unwell, reload refused, directory damage found, or
+backup/restore/cleanup refused; 2 wrong command line or unusable input; 3 no
+answer or I/O error; 4 credential refused
 ";
 
 /// Runs `zr-ctl` with `args`, the command line without the program's name.
@@ -213,6 +237,9 @@ where
             return USAGE;
         }
     };
+    if options.command.is_dir() {
+        return run_dir(&options, out, err);
+    }
     // What the command line names has to be usable before the server is
     // asked anything, so that a file that cannot be read is not taken for a
     // server that does not answer.
@@ -241,6 +268,9 @@ where
             Err(Failed(why)) => Err(why),
             Ok(answer) => Ok(answer),
         },
+        Command::Verify | Command::Backup | Command::Restore | Command::DropPreparedAboveGap => {
+            unreachable!("handled above")
+        }
     };
     match answered {
         Ok((text, status)) => match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
@@ -274,6 +304,24 @@ struct Options {
     /// What asking over TLS takes, if the listener is to be asked so.
     #[cfg(feature = "tls")]
     tls: Option<TlsOptions>,
+    /// Positional directory arguments for directory commands.
+    #[cfg_attr(not(feature = "dir"), allow(dead_code))]
+    paths: Vec<String>,
+    /// Explicit blob store directory for `verify` and `backup`.
+    #[cfg_attr(not(feature = "dir"), allow(dead_code))]
+    blobs: Option<String>,
+    /// Additional view store directories for `verify` and `backup`.
+    #[cfg_attr(not(feature = "dir"), allow(dead_code))]
+    views: Vec<String>,
+    /// Tenant-keyed blob verification mode (skips content-hash filename match).
+    #[cfg_attr(not(feature = "dir"), allow(dead_code))]
+    keyed_blobs: bool,
+    /// Allow `backup` against a directory locked by a running node.
+    #[cfg_attr(not(feature = "dir"), allow(dead_code))]
+    live: bool,
+    /// Explicit partition index for `drop-prepared-above-gap`.
+    #[cfg_attr(not(feature = "dir"), allow(dead_code))]
+    partition: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +329,19 @@ enum Command {
     Health,
     Stats,
     ReloadTls,
+    Verify,
+    Backup,
+    Restore,
+    DropPreparedAboveGap,
+}
+
+impl Command {
+    fn is_dir(self) -> bool {
+        matches!(
+            self,
+            Command::Verify | Command::Backup | Command::Restore | Command::DropPreparedAboveGap
+        )
+    }
 }
 
 /// What an address says of its listener by how it starts.
@@ -317,7 +378,9 @@ impl Options {
     /// Reads the command line. `None` means help was asked for.
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
         let mut addr = DEFAULT_ADDR.to_string();
+        let mut addr_given = false;
         let mut timeout = DEFAULT_TIMEOUT;
+        let mut timeout_given = false;
         let mut json = false;
         let mut tls = false;
         let mut roots = None;
@@ -327,8 +390,26 @@ impl Options {
         let mut key = None;
         let mut client_crls = None;
         let mut peer_crls = None;
+        let mut blobs = None;
+        let mut views = Vec::new();
+        let mut keyed_blobs = false;
+        let mut live = false;
+        let mut partition = None;
+        let mut paths = Vec::new();
+        let mut after_double_dash = false;
         let mut command = None;
         while let Some(arg) = args.next() {
+            if after_double_dash {
+                if command.is_some_and(Command::is_dir) {
+                    paths.push(arg);
+                    continue;
+                }
+                return Err(format!("{arg}: not understood"));
+            }
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
             // `--name=value` is taken as well as `--name value`.
             let (name, inline) = match arg.split_once('=') {
                 Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
@@ -338,8 +419,14 @@ impl Options {
                 "-h" | "--help" | "help" if inline.is_none() => return Ok(None),
                 "--json" if inline.is_none() => json = true,
                 "--tls" if inline.is_none() => tls = true,
-                "--addr" => addr = value(name, inline, &mut args)?,
-                "--timeout" => timeout = seconds(&value(name, inline, &mut args)?)?,
+                "--addr" => {
+                    addr = value(name, inline, &mut args)?;
+                    addr_given = true;
+                }
+                "--timeout" => {
+                    timeout = seconds(&value(name, inline, &mut args)?)?;
+                    timeout_given = true;
+                }
                 "--roots" => roots = Some(value(name, inline, &mut args)?),
                 "--server-name" => server_name = Some(value(name, inline, &mut args)?),
                 "--token-file" => token_file = Some(value(name, inline, &mut args)?),
@@ -347,13 +434,116 @@ impl Options {
                 "--key" => key = Some(value(name, inline, &mut args)?),
                 "--client-crls" => client_crls = Some(value(name, inline, &mut args)?),
                 "--peer-crls" => peer_crls = Some(value(name, inline, &mut args)?),
+                "--blobs" => blobs = Some(value(name, inline, &mut args)?),
+                "--view" => views.push(value(name, inline, &mut args)?),
+                "--keyed-blobs" if inline.is_none() => keyed_blobs = true,
+                "--live" if inline.is_none() => live = true,
+                "--partition" => {
+                    let raw = value(name, inline, &mut args)?;
+                    let parsed: u32 = raw.parse().map_err(|_| {
+                        format!("--partition {raw}: give a non-negative integer partition index")
+                    })?;
+                    partition = Some(parsed);
+                }
                 "health" if command.is_none() => command = Some(Command::Health),
                 "stats" if command.is_none() => command = Some(Command::Stats),
                 "reload-tls" if command.is_none() => command = Some(Command::ReloadTls),
+                "verify" if command.is_none() => command = Some(Command::Verify),
+                "backup" if command.is_none() => command = Some(Command::Backup),
+                "restore" if command.is_none() => command = Some(Command::Restore),
+                "drop-prepared-above-gap" if command.is_none() => {
+                    command = Some(Command::DropPreparedAboveGap);
+                }
+                _ if command.is_some_and(Command::is_dir) && !arg.starts_with('-') => {
+                    paths.push(arg);
+                }
                 _ => return Err(format!("{arg}: not understood")),
             }
         }
-        let command = command.ok_or("say what to ask: health, stats or reload-tls")?;
+        let command = command.ok_or(
+            "say what to do: health, stats, reload-tls, verify, backup, restore, or \
+             drop-prepared-above-gap",
+        )?;
+        if command.is_dir() {
+            if addr_given
+                || timeout_given
+                || tls
+                || roots.is_some()
+                || server_name.is_some()
+                || token_file.is_some()
+                || cert.is_some()
+                || key.is_some()
+                || client_crls.is_some()
+                || peer_crls.is_some()
+            {
+                return Err(
+                    "HTTP/TLS options cannot be used with local directory commands".to_string(),
+                );
+            }
+            #[cfg(not(feature = "dir"))]
+            return Err(
+                "this zr-ctl was built without the `dir` feature, so local directory commands \
+                 are unavailable"
+                    .to_string(),
+            );
+            #[cfg(feature = "dir")]
+            {
+                if live && command != Command::Backup {
+                    return Err("--live is only for backup".to_string());
+                }
+                if partition.is_some() && command != Command::DropPreparedAboveGap {
+                    return Err("--partition is only for drop-prepared-above-gap".to_string());
+                }
+                if (blobs.is_some() || !views.is_empty() || keyed_blobs)
+                    && !matches!(command, Command::Verify | Command::Backup)
+                {
+                    return Err(
+                        "--blobs, --view, and --keyed-blobs are only for verify and backup"
+                            .to_string(),
+                    );
+                }
+                let expected = match command {
+                    Command::Verify | Command::DropPreparedAboveGap => 1,
+                    Command::Backup | Command::Restore => 2,
+                    _ => unreachable!(),
+                };
+                if paths.len() != expected {
+                    return Err(match command {
+                        Command::Verify => "verify requires <DIR>".to_string(),
+                        Command::Backup => "backup requires <SRC> <DST>".to_string(),
+                        Command::Restore => "restore requires <BACKUP> <DST>".to_string(),
+                        Command::DropPreparedAboveGap => {
+                            "drop-prepared-above-gap requires <DIR>".to_string()
+                        }
+                        _ => unreachable!(),
+                    });
+                }
+                return Ok(Some(Options {
+                    addr,
+                    timeout,
+                    json,
+                    command,
+                    token_file: None,
+                    client_crls: None,
+                    peer_crls: None,
+                    #[cfg(feature = "tls")]
+                    tls: None,
+                    paths,
+                    blobs,
+                    views,
+                    keyed_blobs,
+                    live,
+                    partition,
+                }));
+            }
+        }
+        if blobs.is_some() || !views.is_empty() || keyed_blobs || live || partition.is_some() {
+            return Err(
+                "--blobs, --view, --keyed-blobs, --live, and --partition are for local directory \
+                 commands"
+                    .to_string(),
+            );
+        }
         let (addr, scheme) = listener(&addr)?;
         if command != Command::ReloadTls && (client_crls.is_some() || peer_crls.is_some()) {
             return Err("--client-crls and --peer-crls are for reload-tls".to_string());
@@ -434,6 +624,12 @@ impl Options {
             peer_crls,
             #[cfg(feature = "tls")]
             tls,
+            paths,
+            blobs,
+            views,
+            keyed_blobs,
+            live,
+            partition,
         }))
     }
 
@@ -563,6 +759,120 @@ fn listener(addr: &str) -> Result<(String, Option<Scheme>), String> {
         return Err(format!("{addr}: give the listener as HOST:PORT"));
     }
     Ok((bare.to_string(), scheme))
+}
+
+/// Runs a local directory command (`verify`, `backup`, `restore`, or
+/// `drop-prepared-above-gap`).
+#[cfg(feature = "dir")]
+fn run_dir(options: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    use std::path::{Path, PathBuf};
+    use zr_runtime::dir_tools::{
+        BackupOptions, DropPreparedOptions, VerifyOptions, backup_dir, drop_prepared_above_gap,
+        restore_dir, verify_dir,
+    };
+
+    let map_err = |e: io::Error| -> (String, i32) {
+        let code = match e.kind() {
+            io::ErrorKind::InvalidData
+            | io::ErrorKind::AlreadyExists
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::InvalidInput => UNWELL,
+            _ => NO_ANSWER,
+        };
+        (e.to_string(), code)
+    };
+
+    let outcome: Result<(String, i32), (String, i32)> = match options.command {
+        Command::Verify => {
+            let opts = VerifyOptions {
+                blobs: options.blobs.as_ref().map(PathBuf::from),
+                views: options.views.iter().map(PathBuf::from).collect(),
+                keyed_blobs: options.keyed_blobs,
+            };
+            verify_dir(Path::new(&options.paths[0]), &opts)
+                .map(|report| {
+                    let code = if report.is_clean() { OK } else { UNWELL };
+                    let text = if options.json {
+                        report.render_json()
+                    } else {
+                        report.render_text()
+                    };
+                    (text, code)
+                })
+                .map_err(map_err)
+        }
+        Command::Backup => {
+            let opts = BackupOptions {
+                blobs: options.blobs.as_ref().map(PathBuf::from),
+                views: options.views.iter().map(PathBuf::from).collect(),
+                allow_live: options.live,
+                keyed_blobs: options.keyed_blobs,
+            };
+            backup_dir(
+                Path::new(&options.paths[0]),
+                Path::new(&options.paths[1]),
+                &opts,
+            )
+            .map(|manifest| {
+                let text = if options.json {
+                    manifest.render_json()
+                } else {
+                    manifest.render_text()
+                };
+                (text, OK)
+            })
+            .map_err(map_err)
+        }
+        Command::Restore => restore_dir(Path::new(&options.paths[0]), Path::new(&options.paths[1]))
+            .map(|report| {
+                let text = if options.json {
+                    report.render_json()
+                } else {
+                    report.render_text()
+                };
+                (text, OK)
+            })
+            .map_err(map_err),
+        Command::DropPreparedAboveGap => {
+            let opts = DropPreparedOptions {
+                partition: options.partition,
+            };
+            drop_prepared_above_gap(Path::new(&options.paths[0]), &opts)
+                .map(|report| {
+                    let text = if options.json {
+                        report.render_json()
+                    } else {
+                        report.render_text()
+                    };
+                    (text, OK)
+                })
+                .map_err(map_err)
+        }
+        _ => unreachable!(),
+    };
+
+    match outcome {
+        Ok((text, code)) => match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            Ok(()) => code,
+            Err(e) => {
+                let _ = writeln!(err, "zr-ctl: could not write the answer: {e}");
+                NO_ANSWER
+            }
+        },
+        Err((why, code)) => {
+            let _ = writeln!(err, "zr-ctl: {why}");
+            code
+        }
+    }
+}
+
+#[cfg(not(feature = "dir"))]
+fn run_dir(_options: &Options, _out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let _ = writeln!(
+        err,
+        "zr-ctl: this binary was built without the `dir` feature"
+    );
+    USAGE
 }
 
 /// Asks for the health report and says what it holds.

@@ -310,48 +310,7 @@ impl DirStorage {
     /// The number of partitions and the routing seed the directory records,
     /// or `None` if it records none.
     fn read_partitions(&self) -> Result<Option<(u32, RoutingSeed)>, StoreError> {
-        if !self.root.exists(PARTITIONS)? {
-            return Ok(None);
-        }
-        let file = self.root.open(PARTITIONS)?;
-        let mut buf = [0u8; PARTITIONS_MAX + 1];
-        let mut n = 0;
-        while n < buf.len() {
-            match file.read_at(n as u64, &mut buf[n..])? {
-                0 => break,
-                read => n += read,
-            }
-        }
-        let damaged =
-            || StoreError::Corrupt("the file that records the number of partitions".to_string());
-        if n > PARTITIONS_MAX {
-            return Err(damaged());
-        }
-        let text = std::str::from_utf8(&buf[..n]).map_err(|_| damaged())?;
-        let (count, rest) = text.split_once('\n').unwrap_or((text, ""));
-        let count: u32 = count.trim().parse().map_err(|_| damaged())?;
-        // As 0.2.0 wrote it.
-        if rest.trim().is_empty() {
-            return Ok(Some((count, RoutingSeed::NONE)));
-        }
-        let line = rest
-            .strip_suffix('\n')
-            .filter(|line| !line.contains('\n'))
-            .ok_or_else(damaged)?;
-        let mut words = line.split(' ');
-        let (Some(SEED_WORD), Some(scheme), Some(hex), None) =
-            (words.next(), words.next(), words.next(), words.next())
-        else {
-            return Err(damaged());
-        };
-        if scheme != ROUTING_SCHEME {
-            return Err(StoreError::Invalid(format!(
-                "the file that records the number of partitions places keys by {scheme:?}, \
-                 which this build does not know: a later build made it"
-            )));
-        }
-        let seed = seed_from_hex(hex).ok_or_else(damaged)?;
-        Ok(Some((count, seed)))
+        read_partitions_file(&*self.root)
     }
 
     /// Records the number of partitions and the routing seed, in one write:
@@ -384,6 +343,54 @@ impl DirStorage {
     pub fn partition_dir(&self, partition: PartitionId) -> std::io::Result<Arc<dyn Dir>> {
         made_in(&*self.root, &format!("p{partition:04}"))
     }
+}
+
+/// Reads the `partitions` file in `root` strictly read-only, returning
+/// `(count, seed)` or `None` if absent.
+pub(crate) fn read_partitions_file(
+    root: &dyn Dir,
+) -> Result<Option<(u32, RoutingSeed)>, StoreError> {
+    if !root.exists(PARTITIONS)? {
+        return Ok(None);
+    }
+    let file = root.open(PARTITIONS)?;
+    let mut buf = [0u8; PARTITIONS_MAX + 1];
+    let mut n = 0;
+    while n < buf.len() {
+        match file.read_at(n as u64, &mut buf[n..])? {
+            0 => break,
+            read => n += read,
+        }
+    }
+    let damaged =
+        || StoreError::Corrupt("the file that records the number of partitions".to_string());
+    if n > PARTITIONS_MAX {
+        return Err(damaged());
+    }
+    let text = std::str::from_utf8(&buf[..n]).map_err(|_| damaged())?;
+    let (count, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let count: u32 = count.trim().parse().map_err(|_| damaged())?;
+    if rest.trim().is_empty() {
+        return Ok(Some((count, RoutingSeed::NONE)));
+    }
+    let line = rest
+        .strip_suffix('\n')
+        .filter(|line| !line.contains('\n'))
+        .ok_or_else(damaged)?;
+    let mut words = line.split(' ');
+    let (Some(SEED_WORD), Some(scheme), Some(hex), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return Err(damaged());
+    };
+    if scheme != ROUTING_SCHEME {
+        return Err(StoreError::Invalid(format!(
+            "the file that records the number of partitions places keys by {scheme:?}, \
+             which this build does not know: a later build made it"
+        )));
+    }
+    let seed = seed_from_hex(hex).ok_or_else(damaged)?;
+    Ok(Some((count, seed)))
 }
 
 /// A routing seed for a new directory or a new group: 128 bits from the

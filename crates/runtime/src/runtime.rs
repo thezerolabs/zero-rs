@@ -759,6 +759,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             left_running: lease.left(),
             peers_refused: Mutex::new(Vec::new()),
             peer_drops: PeerDrops::default(),
+            release_hold: Arc::default(),
             cfg,
             system: Arc::new(SystemShared::new(0)),
         });
@@ -1198,6 +1199,29 @@ impl<A: App> Runtime<A> {
             .parts
             .get(partition as usize)
             .map(|part| part.latency.snapshot())
+    }
+
+    /// Acquires a release hold preventing log segments and replica batch files
+    /// from being removed while a live filesystem backup is copied.
+    ///
+    /// Waits for any release operation currently in flight to complete before
+    /// returning. Release resumes automatically when all guards are dropped.
+    pub fn hold_release(&self) -> crate::shared::ReleaseHold {
+        crate::shared::ReleaseGate::acquire(Arc::clone(&self.shared.release_hold))
+    }
+
+    /// Takes a consistent live filesystem backup of `src` into `dst` while
+    /// holding [`Runtime::hold_release`].
+    pub fn backup(
+        &self,
+        src: impl AsRef<Path>,
+        dst: impl AsRef<Path>,
+        opts: &crate::dir_tools::BackupOptions,
+    ) -> std::io::Result<crate::dir_tools::BackupManifest> {
+        let _hold = self.hold_release();
+        let mut live = opts.clone();
+        live.allow_live = true;
+        crate::dir_tools::backup_dir(src.as_ref(), dst.as_ref(), &live)
     }
 
     /// Stops the runtime: requests still queued are refused, what was
@@ -2276,6 +2300,29 @@ impl<A: App> Handle<A> {
     /// How the partitions and their followers are doing.
     pub fn health(&self) -> Health {
         health(&self.shared)
+    }
+
+    /// Acquires a release hold preventing log segments and replica batch files
+    /// from being removed while a live filesystem backup is copied.
+    ///
+    /// Waits for any release operation currently in flight to complete before
+    /// returning. Release resumes automatically when all guards are dropped.
+    pub fn hold_release(&self) -> crate::shared::ReleaseHold {
+        crate::shared::ReleaseGate::acquire(Arc::clone(&self.shared.release_hold))
+    }
+
+    /// Takes a consistent live filesystem backup of `src` into `dst` while
+    /// holding [`Handle::hold_release`].
+    pub fn backup(
+        &self,
+        src: impl AsRef<Path>,
+        dst: impl AsRef<Path>,
+        opts: &crate::dir_tools::BackupOptions,
+    ) -> std::io::Result<crate::dir_tools::BackupManifest> {
+        let _hold = self.hold_release();
+        let mut live = opts.clone();
+        live.allow_live = true;
+        crate::dir_tools::backup_dir(src.as_ref(), dst.as_ref(), &live)
     }
 }
 

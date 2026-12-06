@@ -611,6 +611,99 @@ pub(crate) struct Shared<A: App> {
     pub(crate) system: Arc<SystemShared>,
     /// The messages from peers dropped because they could not be read.
     pub(crate) peer_drops: PeerDrops,
+    /// Coordinates log-release holds for consistent live filesystem backups.
+    pub(crate) release_hold: Arc<ReleaseGate>,
+}
+
+/// Gate that pauses log release across all follower threads while one or more
+/// [`ReleaseHold`] guards are alive, waiting for any in-flight release to
+/// finish before handing out a hold.
+#[derive(Default)]
+pub(crate) struct ReleaseGate {
+    holds: AtomicUsize,
+    active: Mutex<usize>,
+    done: std::sync::Condvar,
+}
+
+impl ReleaseGate {
+    pub(crate) fn acquire(gate: Arc<ReleaseGate>) -> ReleaseHold {
+        gate.holds.fetch_add(1, Ordering::AcqRel);
+        let mut active = gate
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active > 0 {
+            active = gate
+                .done
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        drop(active);
+        ReleaseHold { gate }
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.holds.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn try_enter(&self) -> Option<ReleaseGuard<'_>> {
+        if self.is_held() {
+            return None;
+        }
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_held() {
+            return None;
+        }
+        *active += 1;
+        Some(ReleaseGuard { gate: self })
+    }
+}
+
+/// Active follower log-release scope guarded against concurrent [`ReleaseHold`]
+/// acquisition.
+pub(crate) struct ReleaseGuard<'a> {
+    gate: &'a ReleaseGate,
+}
+
+impl Drop for ReleaseGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .gate
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.gate.done.notify_all();
+        }
+    }
+}
+
+/// RAII guard preventing the runtime from releasing log segments or replica
+/// batch files while a filesystem backup is being copied.
+///
+/// Acquired via [`Runtime::hold_release`](crate::Runtime::hold_release) or
+/// [`Handle::hold_release`](crate::Handle::hold_release). Log release resumes
+/// automatically once all active guards are dropped.
+pub struct ReleaseHold {
+    gate: Arc<ReleaseGate>,
+}
+
+impl std::fmt::Debug for ReleaseHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReleaseHold")
+            .field("active_holds", &self.gate.holds.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Drop for ReleaseHold {
+    fn drop(&mut self) {
+        self.gate.holds.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// The time `by` after `at`, or the latest that can be told before it: a
