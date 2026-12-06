@@ -7,9 +7,9 @@
 //! `ZR_MEM_SCAN_ENTRIES` sets another number, and otherwise they use a few
 //! thousand, enough to check that they work.
 //!
-//! The allocator counts for the whole process, so every test here takes one
-//! lock first, and the count of allocations allows for the test harness's
-//! own.
+//! The allocator counts the counting thread's own allocations alone, but its
+//! counter is one for the whole process, and the last two tests time what
+//! they run, so every test here takes one lock first.
 
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,7 +131,7 @@ fn a_scan_allocates_a_few_times_however_many_entries_it_visits() {
     let store = filled(Order::Random, entries);
     let mut visited = 0u64;
     let mut bytes = 0usize;
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     store
         .scan(b"", &mut |key, value| {
             visited += 1;
