@@ -61,7 +61,7 @@ use bytes::Bytes;
 use zr_cluster::{Boot, DiskDone, DiskOp, Found, OpenReader};
 use zr_core::{LogError, LogReader, Lsn};
 use zr_io::{Dir, File};
-use zr_wal::batch::{BatchHeader, batch_records, decode_batch_header};
+use zr_wal::batch::{BatchHeader, batch_records, check_batch, decode_batch_header};
 use zr_wal::segments::{
     Anchor, HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, MIN_UNIT, Mark, ReplicaSegment, Step,
     check_replica_frame, class_log_with, encode_replica_frame, frame_fits, replica_frame_batch,
@@ -70,9 +70,12 @@ use zr_wal::segments::{
 use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
 pub use crate::batches::{BootStats, Held, RECEIVED_SNAPSHOT, StoreStats};
+use crate::batches::{batch_file, read_all};
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::util::{parse_number, read_full, remove_if_present};
 use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
+
+use park::{PARK, Park, frame_of};
 
 mod park;
 
@@ -274,11 +277,24 @@ struct Shared {
     /// a segment is added, removed or given a new index; a reader when it
     /// moves to another segment, or finds nothing where it looked.
     segs: Mutex<Vec<Arc<SegIndex>>>,
+    /// The directory of the park.
+    park: Arc<dyn Dir>,
+    /// How many batches the park holds: a reader that finds nothing in the
+    /// segments looks in the park only when it holds one.
+    parked: AtomicUsize,
+    /// The batches the park holds, given anew whenever that changes.
+    park_view: Mutex<Arc<park::View>>,
 }
 
 impl Shared {
     fn segs(&self) -> MutexGuard<'_, Vec<Arc<SegIndex>>> {
         self.segs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The batches the park holds now.
+    fn park_view(&self) -> Arc<park::View> {
+        let view = self.park_view.lock().unwrap_or_else(|e| e.into_inner());
+        view.clone()
     }
 }
 
@@ -337,6 +353,18 @@ enum Io {
     /// Whatever is being prepared has come to an end. A preparation that
     /// failed fails it.
     Quiet,
+    /// One write to the park's file of the batch at `first`, then a sync
+    /// of the file.
+    ParkWrite { first: u64, at: u64, bytes: Vec<u8> },
+    /// The park's file of the batch at `first` emptied, then a sync of the
+    /// file.
+    ParkEmpty { first: u64 },
+    /// The removals of the park's files of the batches at `firsts`, then
+    /// one sync of the park.
+    ParkUnlink { firsts: Vec<u64> },
+    /// The park's file of the batch at `from` named for the batch at `to`,
+    /// then a sync of the park.
+    ParkRename { from: u64, to: u64 },
 }
 
 /// The files of the log and the steps taken on them.
@@ -357,6 +385,10 @@ struct Disk {
     polled: bool,
     /// The segment whose file has a write-and-sync in flight.
     in_flight: Option<u64>,
+    /// The directory of the park.
+    park: Arc<dyn Dir>,
+    /// The park's files open now, by the first position of their batch.
+    parked: BTreeMap<u64, Box<dyn File>>,
 }
 
 impl Disk {
@@ -364,6 +396,14 @@ impl Disk {
         match self.files.entry(seq) {
             Entry::Occupied(e) => Ok(e.into_mut()),
             Entry::Vacant(e) => Ok(e.insert(self.dir.open(&segment_file(seq))?)),
+        }
+    }
+
+    /// The park's file of the batch at `first`.
+    fn parked(&mut self, first: u64) -> io::Result<&mut Box<dyn File>> {
+        match self.parked.entry(first) {
+            Entry::Occupied(e) => Ok(e.into_mut()),
+            Entry::Vacant(e) => Ok(e.insert(self.park.open(&batch_file(first))?)),
         }
     }
 
@@ -497,6 +537,20 @@ impl Disk {
                 }
             }
             Io::Quiet => Ok(()),
+            Io::ParkWrite { first, at, bytes } => self.parked(*first)?.write_at(*at, bytes),
+            Io::ParkEmpty { first } => self.parked(*first)?.set_len(0),
+            Io::ParkUnlink { firsts } => {
+                for first in firsts {
+                    self.parked.remove(first);
+                    self.park.remove(&batch_file(*first))?;
+                }
+                Ok(())
+            }
+            Io::ParkRename { from, to } => {
+                self.parked.remove(from);
+                self.parked.remove(to);
+                self.park.rename(&batch_file(*from), &batch_file(*to))
+            }
         }
     }
 
@@ -543,6 +597,14 @@ impl Disk {
                     Spare::Failed { seq: failed } => Err(self.failed(failed)),
                     Spare::None | Spare::Ready(_) => Ok(true),
                 }
+            }
+            Io::ParkWrite { first, .. } | Io::ParkEmpty { first } => {
+                self.parked(*first)?.sync()?;
+                Ok(true)
+            }
+            Io::ParkUnlink { .. } | Io::ParkRename { .. } => {
+                self.park.sync()?;
+                Ok(true)
             }
         }
     }
@@ -754,6 +816,8 @@ pub struct SegmentStore {
     /// batch of theirs is in the index, and they stay until the repair that
     /// closes the end, or a cut, takes them.
     beyond: Vec<u64>,
+    /// The batches kept outside the segments, above what they hold.
+    park: Park,
 }
 
 impl SegmentStore {
@@ -801,7 +865,9 @@ impl SegmentStore {
     /// each step durable before the next. Then the segments that hold
     /// nothing above the base of a superblock that can be trusted are
     /// removed. Everything reported is durable when this returns, and the
-    /// batches reported are those above that base.
+    /// batches reported are those above that base. The park, where batches
+    /// are kept outside the segments above what they hold, is read the same
+    /// way after them, and its batches are reported after theirs.
     ///
     /// The body of a batch is read and checked only above the commit
     /// point of a superblock that can be trusted: one damaged below it is
@@ -891,6 +957,9 @@ impl SegmentStore {
         let unit = shape.unit();
         let n = shape.segment_units;
 
+        // The park is made, if it is not there, by every start: the sync of
+        // the log's directory that follows makes it durable.
+        let park = log.subdir(PARK)?;
         log.sync()?;
         let mut seqs: Vec<u64> = log
             .list()?
@@ -995,6 +1064,8 @@ impl SegmentStore {
             counters: SegmentCounters::default(),
             polled: false,
             in_flight: None,
+            park: park.clone(),
+            parked: BTreeMap::new(),
         };
         // What the rule asks for, as steps.
         let mut ios: Vec<Io> = passed
@@ -1136,6 +1207,9 @@ impl SegmentStore {
             layout,
             start: AtomicU64::new(1),
             segs: Mutex::new(Vec::new()),
+            park,
+            parked: AtomicUsize::new(0),
+            park_view: Mutex::new(Arc::default()),
         });
         let mut store = SegmentStore {
             disk,
@@ -1155,6 +1229,7 @@ impl SegmentStore {
             tail,
             fresh_from: seqs.last().map_or(1, |seq| seq.saturating_add(1)),
             beyond: classed.beyond.iter().map(|i| scans[*i].seq).collect(),
+            park: Park::default(),
         };
         store.publish();
 
@@ -1165,6 +1240,30 @@ impl SegmentStore {
             return Ok(None);
         }
         store.disk.files.clear();
+
+        // The park, beside what the segments hold now.
+        let ends = park::Ends {
+            base: store.base,
+            closed: match (store.last, store.open) {
+                (Some(last), false) => last,
+                (Some(last), true) => last.saturating_sub(1),
+                (None, _) => 0,
+            },
+            open_at: store.last.filter(|_| store.open),
+        };
+        let walked = park::walk(&*store.disk.park, &ends, |first| {
+            store.find(first).is_some()
+        })?;
+        if !store.disk.carry(&walked.ios, &mut done, stop)? {
+            return Ok(None);
+        }
+        store.disk.parked.clear();
+        store.park = walked.park;
+        store.publish_park();
+        stats.leftovers += walked.leftovers;
+        stats.empty += walked.empty;
+        stats.dropped += walked.dropped;
+        stats.recorded += walked.recorded;
         store.disk.counters.start_steps = done;
 
         let kept: BTreeSet<(usize, u32)> = classed.batches.iter().map(|b| (b.seg, b.at)).collect();
@@ -1175,20 +1274,30 @@ impl SegmentStore {
             stats.dropped += scan.items.iter().filter(dropped).count() as u64;
         }
         let mut batches = Vec::new();
-        for kept in classed.batches.iter().filter(|kept| kept.first > base) {
-            if !kept.intact {
+        // The segments' last batch, whose end nothing says, is not reported
+        // where the park holds it with its header.
+        let reported =
+            |kept: &&zr_wal::segments::Kept| kept.first > base && Some(kept.first) != walked.hidden;
+        let segments = classed.batches.iter().filter(reported).map(|kept| Found {
+            first: kept.first,
+            header: kept.header,
+            intact: kept.intact,
+        });
+        let parked = store.park.entries.iter().map(|(first, parked)| Found {
+            first: *first,
+            header: parked.header,
+            intact: parked.intact,
+        });
+        for found in segments.chain(parked) {
+            if !found.intact {
                 stats.faulty += 1;
-            } else if let Some(h) = kept.header {
+            } else if let Some(h) = found.header {
                 store.held.push(Held::Durable {
-                    first: kept.first,
+                    first: found.first,
                     hash: h.hash(),
                 });
             }
-            batches.push(Found {
-                first: kept.first,
-                header: kept.header,
-                intact: kept.intact,
-            });
+            batches.push(found);
         }
         // Where the units do not show the last batch to be one batch at its
         // own first position, the superblock is not reported.
@@ -1354,6 +1463,19 @@ impl SegmentStore {
         *self.shared.segs() = list;
     }
 
+    /// Gives readers the park as it is now. The count follows the view,
+    /// so that a reader that finds it above zero finds the view it counts.
+    fn publish_park(&self) {
+        let view = Arc::new(self.park.view());
+        *self
+            .shared
+            .park_view
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = view;
+        let count = self.park.entries.len();
+        self.shared.parked.store(count, Ordering::Release);
+    }
+
     /// The sequence number of the segment the next one to be made gets.
     fn next_seq(&self) -> u64 {
         match (self.segs.last(), self.disk.spare.seq()) {
@@ -1429,6 +1551,11 @@ impl SegmentStore {
                     return Ok(Job::Unfit);
                 }
             },
+            // Neither a cut nor a release takes the park into account yet:
+            // while it holds a batch, both are refused.
+            DiskOp::Truncate { .. } | DiskOp::Release { .. } if !self.park.entries.is_empty() => {
+                return Err(refuse("a cut or a release while the park holds a batch"));
+            }
             DiskOp::Truncate { after } => {
                 self.held.push(Held::Above { after });
                 (self.plan_cut(after), After::Nothing)
@@ -2380,11 +2507,26 @@ impl SegmentStore {
     /// whose units are not known as nothing at all.
     fn read(&mut self, first: u64) -> io::Result<DiskDone> {
         self.stats.read += 1;
-        let Some((si, bi)) = self.find(first) else {
+        let found = self.find(first);
+        // A parked batch stands in for one of the segments whose header is
+        // lost.
+        let headed = found.is_some_and(|(si, bi)| self.segs[si].batches[bi].header.is_some());
+        if !headed && self.park.entries.contains_key(&first) {
+            match self.disk.park.open(&batch_file(first)) {
+                Ok(file) => {
+                    let bytes = read_all(&*file)?;
+                    let frame = Bytes::copy_from_slice(frame_of(&bytes));
+                    return Ok(DiskDone::Read(Some(frame)));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let Some((si, bi)) = found else {
             // Inside a batch without a header a batch may start: the store
             // has no bytes it can vouch for, and does not say none starts
             // there.
-            let inside = self.inside_lost(first);
+            let inside = self.inside_lost(first) || self.park.inside_lost(first);
             return Ok(DiskDone::Read(inside.then(Bytes::new)));
         };
         let shape = self.disk.shape;
@@ -2507,6 +2649,36 @@ impl SegmentReader {
         }
     }
 
+    /// Reads the parked batch that holds `lsn` into the buffer.
+    fn parked(&mut self, lsn: u64) -> io::Result<Got> {
+        if self.shared.parked.load(Ordering::Acquire) == 0 {
+            return Ok(Got::Nothing);
+        }
+        let view = self.shared.park_view();
+        let Some((&first, &last)) = view.range(..=lsn).next_back() else {
+            return Ok(Got::Nothing);
+        };
+        if last.is_some_and(|last| last < lsn) {
+            return Ok(Got::Nothing);
+        }
+        let file = match self.shared.park.open(&batch_file(first)) {
+            Ok(file) => file,
+            // Gone since the view was given.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Got::Nothing),
+            Err(e) => return Err(e),
+        };
+        let bytes = read_all(&*file)?;
+        let frame = frame_of(&bytes);
+        match check_batch(frame) {
+            Ok(header) if header.first.0 == first => {
+                self.frame.clear();
+                self.frame.extend_from_slice(frame);
+                Ok(Got::Hit(header))
+            }
+            _ => Ok(Got::Bad(first, "it fails its checks in the park")),
+        }
+    }
+
     /// Reads the batch that holds `lsn` into the buffer and returns what
     /// its header says, or `None` if the log holds no such batch.
     fn batch(&mut self, lsn: u64) -> Result<Option<BatchHeader>, LogError> {
@@ -2520,6 +2692,16 @@ impl SegmentReader {
         // once: the batch may lie in another segment by now.
         if !looked && !matches!(got, Got::Hit(_)) && self.resolve(lsn)? {
             got = self.attempt(lsn)?;
+        }
+        // Then in the park: a batch found there stands in for one of the
+        // segments whose header is lost, and one that cannot be read there
+        // is said only where the segments hold nothing.
+        if !matches!(got, Got::Hit(_)) {
+            match self.parked(lsn)? {
+                Got::Nothing => {}
+                Got::Bad(..) if !matches!(got, Got::Nothing) => {}
+                there => got = there,
+            }
         }
         match got {
             Got::Hit(header) => Ok(Some(header)),
