@@ -125,6 +125,26 @@ impl<A: App> PartShared<A> {
         }
     }
 
+    /// How many requests have been sent to the partition so far. Read by
+    /// the partition's thread just before it reads the time, it counts only
+    /// requests sent before that time: one the thread takes past the count
+    /// may have been sent after it, and is decided at a new reading, so that
+    /// no command is stamped with a time from before it was sent.
+    pub(crate) fn sent(&self) -> u64 {
+        let sent = self.tx.pushed();
+        // Nothing read after the count, the time least of all, is read
+        // before it.
+        fence(Ordering::Acquire);
+        sent
+    }
+
+    /// How many requests the partition's thread has taken from its queue,
+    /// counted as [`PartShared::sent`] counts them. Exact on that thread,
+    /// which is the one that counts them.
+    pub(crate) fn taken(&self) -> u64 {
+        self.tx.taken()
+    }
+
     /// Publishes what the rings of the calling thread, the one that writes
     /// the partition's log, entered again, if it changed since `seen`, the
     /// figures it published last: a read of the thread's own counts and a

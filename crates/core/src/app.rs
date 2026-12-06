@@ -207,7 +207,10 @@ pub trait App: Send + Sync + Sized + 'static {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct DecideCtx<'a> {
-    /// The time stamped on this command's record.
+    /// The time stamped on this command's record. The runtime reads it from
+    /// its clock after the command was put in the partition's queue, so a
+    /// time reckoned from it, as a timer's due time, is no earlier than one
+    /// reckoned on the same clock from when the command was sent.
     pub now: Timestamp,
     /// The partition deciding the command.
     pub partition: PartitionId,

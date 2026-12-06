@@ -952,6 +952,9 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// it has taken more since, the answer to `current` is the member's to
     /// give (DX11202).
     taken: u64,
+    /// How many requests had been sent when the member's time was last
+    /// read. See [`GroupPart::read_time`].
+    sent_by_time: u64,
     reported_stop: bool,
     published: EngineStats,
 }
@@ -1108,6 +1111,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.member.engine().is_none_or(|e| e.can_accept())
     }
 
+    /// Gives the member the time, noting first how many requests had been
+    /// sent by then, as a single node's partition does: a request taken
+    /// past that count is decided at a new reading, never at a time from
+    /// before it was sent.
+    fn read_time(&mut self) {
+        self.sent_by_time = self.shared.parts[self.id as usize].sent();
+        self.member.set_time(self.shared.clock.wall());
+    }
+
     /// One round of work. Returns whether there was any.
     fn turn(&mut self) -> bool {
         std::mem::swap(&mut *lock(&self.inbox.disk), &mut self.dones);
@@ -1119,7 +1131,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // Read once what arrived is taken: under leases, a backup's promise
         // runs from a time after every message it answers arrived (D382).
         let now = self.now();
-        self.member.set_time(self.shared.clock.wall());
+        self.read_time();
         self.count_taken(delivered, refused);
         let mut worked = false;
         while let Some((done, _)) = self.dones.pop_front() {
@@ -1153,6 +1165,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let (mut taken, mut embedded) = (0, 0);
         while taken < self.shared.cfg.intake_burst && self.can_accept() {
             let Some(request) = self.rx.pop() else { break };
+            if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
+                self.read_time();
+            }
             embedded += usize::from(from_embedding(&request));
             self.offer(request, now);
             taken += 1;
@@ -2049,6 +2064,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             touched: Vec::new(),
             current: None,
             taken: 0,
+            sent_by_time: 0,
             reported_stop: false,
             published: EngineStats::default(),
         };

@@ -44,6 +44,9 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// it has taken one more since, the answer to `current` is the engine's
     /// to give (DX11201).
     taken: u64,
+    /// How many requests had been sent when the engine's time was last
+    /// read. See [`Partition::read_time`].
+    sent_by_time: u64,
     reported_stop: bool,
     /// Whether a request has come in while an append was on its way to the
     /// disk, since the engine was last idle. Then more are likely to come
@@ -94,6 +97,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             touched: Vec::new(),
             current: None,
             taken: 0,
+            sent_by_time: 0,
             reported_stop: false,
             arriving: false,
             published: EngineStats::default(),
@@ -253,10 +257,22 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         }
     }
 
+    /// Gives the engine the time, noting first how many requests had been
+    /// sent by then. A command is decided at the time the engine has when it
+    /// is taken; one taken past that count may have been sent after the
+    /// time was read, by however long the thread was held up in between, so
+    /// the time is read again for it. With more queued than a turn takes,
+    /// the clock is read once a turn; with a queue that runs dry as it is
+    /// taken, at most once a request.
+    fn read_time(&mut self) {
+        self.sent_by_time = self.shared.parts[self.id as usize].sent();
+        self.engine.set_time(self.shared.clock.wall());
+    }
+
     /// One round of work. Returns whether there was any.
     fn turn(&mut self, intake: bool) -> bool {
         let mut worked = false;
-        self.engine.set_time(self.shared.clock.wall());
+        self.read_time();
         let link = &self.shared.parts[self.id as usize].catch_up;
         if link.has_reports() {
             // What a follower handed a subscriber is in its queue already,
@@ -283,6 +299,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             let (mut taken, mut embedded) = (0, 0);
             while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
                 let Some(request) = self.rx.pop() else { break };
+                if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
+                    self.read_time();
+                }
                 embedded += usize::from(from_embedding(&request));
                 self.offer(request);
                 taken += 1;
