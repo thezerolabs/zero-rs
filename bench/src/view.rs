@@ -900,6 +900,10 @@ impl ViewStore for Timed {
     fn reader(&self) -> Option<Arc<dyn ViewReader>> {
         self.inner.reader()
     }
+
+    fn commit_count(&self) -> Option<u64> {
+        self.inner.commit_count()
+    }
 }
 
 /// Opens the view store named `kind`, in `dir` where it keeps files.

@@ -1293,6 +1293,8 @@ pub struct FileViewStore {
     /// commit moves the store to the next generation first.
     retired: bool,
     failed: bool,
+    /// The commits this store has taken since it was opened.
+    commits: u64,
 }
 
 impl FileViewStore {
@@ -1390,6 +1392,7 @@ impl FileViewStore {
             compaction: None,
             retired: opened.retired,
             failed: false,
+            commits: 0,
         })
     }
 
@@ -1620,6 +1623,7 @@ impl ViewStore for FileViewStore {
         }
         let size = self.check(batch)?;
         if batch.is_empty() && checkpoint.0 == current {
+            self.commits += 1;
             return Ok(());
         }
         if self.retired {
@@ -1714,10 +1718,19 @@ impl ViewStore for FileViewStore {
         }
         state.checkpoint = checkpoint.0;
         drop(state);
+        self.commits += 1;
         if self.buf.capacity() > WRITE_BUFFER {
             self.buf = Vec::new();
         }
         Ok(())
+    }
+
+    /// The commits this store has taken since it was opened. A store
+    /// opened on the same directory while this one is open would write the
+    /// same files, and its commits would not be counted here: one store at
+    /// a time writes a view.
+    fn commit_count(&self) -> Option<u64> {
+        Some(self.commits)
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {

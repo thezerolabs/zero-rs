@@ -359,8 +359,9 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// keeps none of its changes, and the next step projects again the
 /// records it was given; a follower made anew, after a restart, projects
 /// every fact after the view's checkpoint. And a record the bound of a
-/// step leaves out (below) is projected again only if, between the two
-/// steps, anything else committed to the view.
+/// step leaves out (below) is projected again unless the store's count of
+/// commits ([`ViewStore::commit_count`]) shows that nothing else committed
+/// to the view between the two steps.
 ///
 /// The changes of many facts go to the store in one batch. They count in
 /// the order of the facts: a key that one fact removes and a later fact
@@ -377,11 +378,15 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// A step takes at most 1,024 records, whose changes come to at most
 /// 4 MiB, and a record whose changes alone pass that goes in a step of its
 /// own. A record that would take a step past 4 MiB is left to the next
-/// step, which takes the changes it was projected to as they are, since
-/// they were made against the view that the step commits; if anything else
-/// has committed to the view in between, which its checkpoint shows, the
-/// next step projects the record again instead. A step's checkpoint is the
-/// last record it took.
+/// step. That step takes the changes the record was projected to as they
+/// are, since they were made against the view the step before committed,
+/// if the store's count of commits is still the one the follower read
+/// when it last committed, or when it was made if it has not committed
+/// since. If the count moved, something else committed to the view in
+/// between, whatever its checkpoint says; and if the store gives no
+/// count, nothing shows that nothing did. Either way the next step
+/// projects the record again, against the view as it then is. A step's
+/// checkpoint is the last record it took.
 pub struct ViewFollower<A: App> {
     app: Arc<A>,
     name: String,
@@ -392,6 +397,10 @@ pub struct ViewFollower<A: App> {
     at: Lsn,
     /// The checkpoint in the store.
     stored: Lsn,
+    /// The store's count of commits, as it was right after this follower's
+    /// last commit, or when the follower was made if it has not committed
+    /// since: none if the store does not count them.
+    commits: Option<u64>,
     /// The changes of one fact.
     fact: ViewBatch,
     /// The changes of the record being projected, in the order the facts
@@ -401,8 +410,8 @@ pub struct ViewFollower<A: App> {
     record: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// The record the last step left out at the bound, and the bytes of its
     /// changes, which wait in `record`: the next step takes them as they
-    /// are, without projecting the record again, if the view is still as
-    /// the last step left it.
+    /// are, without projecting the record again, if the store's count of
+    /// commits is still `commits`.
     held: Option<(Lsn, usize)>,
     /// The last change to each key in the records taken so far: a value to
     /// put, or none to remove the key.
@@ -439,7 +448,10 @@ impl<A: App> ViewFollower<A> {
         store: SharedView,
         reader: Box<dyn LogReader>,
     ) -> ViewFollower<A> {
-        let at = lock(&store).checkpoint();
+        let (at, commits) = {
+            let store = lock(&store);
+            (store.checkpoint(), store.commit_count())
+        };
         let name = projection.name().to_string();
         ViewFollower {
             app,
@@ -449,6 +461,7 @@ impl<A: App> ViewFollower<A> {
             reader,
             at,
             stored: at,
+            commits,
             fact: ViewBatch::new(),
             record: Vec::new(),
             held: None,
@@ -484,15 +497,16 @@ impl<A: App> Follower for ViewFollower<A> {
             // committed. Its changes still hold if nothing else has
             // committed to the view since. Only this follower commits
             // through its `SharedView`, but whoever holds the store itself,
-            // or another handle on what it keeps, can commit to it too.
-            // Every commit sets the store's checkpoint, so one that left it
-            // other than this follower wrote it is seen here, and the
-            // record is projected again against the view as it now is. A
-            // commit that changed the view and left the checkpoint where
-            // this follower put it is not seen; it would break the rule
-            // this follower resumes by, that a view holds what its
-            // projection makes of the log up to its checkpoint.
-            if lsn == self.at.next() && lock(&self.store).checkpoint() == self.stored {
+            // or another handle on what it keeps, can commit to it too, at
+            // any checkpoint, this follower's own included. Every commit
+            // raises the store's count of commits, so if the count is the
+            // one this follower read after its own last commit, nothing
+            // else has committed. If it moved, or the store does not count
+            // its commits, the record is projected again against the view
+            // as it now is.
+            let unchanged =
+                self.commits.is_some() && lock(&self.store).commit_count() == self.commits;
+            if lsn == self.at.next() && unchanged {
                 for (key, change) in self.record.drain(..) {
                     self.changes.insert(key, change);
                 }
@@ -600,7 +614,12 @@ impl<A: App> Follower for ViewFollower<A> {
                     None => self.batch.deletes.push(key),
                 }
             }
-            lock(&self.store).commit(&self.batch, last)?;
+            // The count is read under the same lock as the commit, so that
+            // no other commit can come between them unseen.
+            let mut store = lock(&self.store);
+            store.commit(&self.batch, last)?;
+            self.commits = store.commit_count();
+            drop(store);
             self.stored = last;
             self.batch.clear();
         }

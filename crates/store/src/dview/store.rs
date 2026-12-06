@@ -176,6 +176,8 @@ pub struct DiskViewStore {
     /// its view: the view was marked as damaged, or was found damaged
     /// while it was opened.
     front: Option<Front>,
+    /// The commits this store has taken since it was opened.
+    commits: u64,
 }
 
 /// The journal, the store behind and the bounds: all of a store that takes
@@ -353,6 +355,7 @@ impl DiskViewStore {
         Ok(DiskViewStore {
             shared,
             front: Some(front),
+            commits: 0,
         })
     }
 
@@ -369,6 +372,7 @@ impl DiskViewStore {
         DiskViewStore {
             shared: Arc::new(shared),
             front: None,
+            commits: 0,
         }
     }
 
@@ -795,7 +799,17 @@ impl ViewStore for DiskViewStore {
     /// where it is. When this returns an error, nothing that can be read
     /// has changed.
     fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
-        self.front_mut()?.commit(batch, checkpoint)
+        self.front_mut()?.commit(batch, checkpoint)?;
+        self.commits += 1;
+        Ok(())
+    }
+
+    /// The commits this store has taken since it was opened. The commits
+    /// of a second store open over the same view would not be counted
+    /// here: one store at a time may have a view open, as opening one
+    /// says.
+    fn commit_count(&self) -> Option<u64> {
+        Some(self.commits)
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {

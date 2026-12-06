@@ -182,7 +182,8 @@ pub trait ViewReader: Send + Sync + 'static {
 /// restart, it starts once more from the last position that was committed,
 /// and every fact after that position comes a second time. A record left to
 /// the next batch, to keep a batch within its bound in bytes, has its facts
-/// given again there if the view was changed by anything else in between.
+/// given again there if anything else committed to the view in between, or
+/// if the store does not count its commits ([`ViewStore::commit_count`]).
 /// Changes that were not committed are dropped, so the view holds a
 /// fact's changes once however often the fact was projected, as long as
 /// the projection asks for the same changes each time.

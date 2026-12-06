@@ -242,6 +242,12 @@ impl ViewStore for MemViewStore {
         Ok(())
     }
 
+    /// The commits taken through this store and every clone of it, as
+    /// [`MemViewStore::commits`] gives them.
+    fn commit_count(&self) -> Option<u64> {
+        Some(self.lock().commits)
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.lock().entries.get(key).cloned())
     }
