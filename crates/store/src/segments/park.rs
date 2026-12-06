@@ -83,6 +83,10 @@ pub(super) struct Parked {
     pub(super) header: Option<BatchHeader>,
     /// Whether it passed its checks.
     pub(super) intact: bool,
+    /// Size of its file in the park, in bytes.
+    pub(super) bytes: u64,
+    /// Value of `StoreStats::appended` when this entry entered the park.
+    pub(super) since: u64,
 }
 
 /// What a reader is given of the park: the first position of each parked
@@ -162,6 +166,7 @@ struct Entry {
     first: u64,
     header: Option<BatchHeader>,
     intact: bool,
+    bytes: u64,
     /// The record to write for a whole frame that lacks one.
     record: Option<[u8; SECTOR]>,
 }
@@ -218,11 +223,13 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
     let mut gone = Vec::new();
     for (first, bytes) in &files {
         let first = *first;
+        let file_bytes = bytes.len() as u64;
         if bytes[..] == NO_HEADER[..] {
             entries.push(Entry {
                 first,
                 header: None,
                 intact: false,
+                bytes: file_bytes,
                 record: None,
             });
             continue;
@@ -235,6 +242,7 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
                 first,
                 header: Some(h),
                 intact: true,
+                bytes: file_bytes,
                 record: (record != Record::Whole(h)).then(|| record_for(frame)),
             }),
             _ => {
@@ -251,6 +259,7 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
                     first,
                     header,
                     intact: false,
+                    bytes: file_bytes,
                     record: None,
                 });
             }
@@ -333,6 +342,8 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
         let parked = Parked {
             header: entry.header,
             intact: entry.intact,
+            bytes: entry.bytes,
+            since: 0,
         };
         walked.park.entries.insert(entry.first, parked);
     }

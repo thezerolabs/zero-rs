@@ -805,6 +805,7 @@ enum After {
         first: u64,
         header: BatchHeader,
         intact: bool,
+        bytes: u64,
         wrote: ParkWrote,
     },
     Repair {
@@ -859,6 +860,12 @@ enum Then {
     RemovePark {
         firsts: Vec<u64>,
     },
+    /// Cuts the segments after `after` once parked entries above `after` are
+    /// durably removed.
+    CutSegments {
+        after: u64,
+        hidden_dup: bool,
+    },
 }
 
 enum Job {
@@ -893,6 +900,12 @@ enum Job {
     /// Finishes the un-park entry currently under way, then runs `op`.
     FinishTidy {
         op: Option<DiskOp>,
+    },
+    /// Drains chaining parked entries at or below `after` whole, then
+    /// removes parked entries above `after` highest first and cuts the
+    /// segments.
+    TruncatePark {
+        after: u64,
     },
     /// A batch that does not take the place of the one it was to be
     /// written over: nothing is written.
@@ -1703,9 +1716,10 @@ impl SegmentStore {
         *self.shared.segs() = list;
     }
 
-    /// Gives readers the park as it is now. The count follows the view,
-    /// so that a reader that finds it above zero finds the view it counts.
-    fn publish_park(&self) {
+    /// Gives readers the park as it is now and refreshes the park counters.
+    /// The count follows the view, so that a reader that finds it above zero
+    /// finds the view it counts.
+    fn publish_park(&mut self) {
         let view = Arc::new(self.park.view());
         *self
             .shared
@@ -1714,6 +1728,28 @@ impl SegmentStore {
             .unwrap_or_else(|e| e.into_inner()) = view;
         let count = self.park.entries.len();
         self.shared.parked.store(count, Ordering::Release);
+        let counters = &mut self.disk.counters;
+        counters.park_entries = count as u64;
+        counters.park_bytes = self.park.entries.values().map(|p| p.bytes).sum();
+        counters.park_oldest_age = self
+            .park
+            .entries
+            .values()
+            .map(|p| p.since)
+            .min()
+            .map_or(0, |since| self.stats.appended.saturating_sub(since));
+    }
+
+    /// Refreshes only the age of the oldest parked entry after a segment
+    /// append while the park is non-empty.
+    fn refresh_park_age(&mut self) {
+        self.disk.counters.park_oldest_age = self
+            .park
+            .entries
+            .values()
+            .map(|p| p.since)
+            .min()
+            .map_or(0, |since| self.stats.appended.saturating_sub(since));
     }
 
     /// The sequence number of the segment the next one to be made gets.
@@ -2031,13 +2067,11 @@ impl SegmentStore {
                     return Ok(Job::Unfit);
                 }
             },
-            // Neither a cut nor a release takes the park into account yet:
-            // while it holds a batch, both are refused.
-            DiskOp::Truncate { .. } | DiskOp::Release { .. } if !self.park.entries.is_empty() => {
-                return Err(refuse("a cut or a release while the park holds a batch"));
-            }
             DiskOp::Truncate { after } => {
                 self.held.push(Held::Above { after });
+                if !self.park.entries.is_empty() {
+                    return Ok(Job::TruncatePark { after });
+                }
                 (self.plan_cut(after), After::Nothing, Then::None)
             }
             DiskOp::Remove { first, last } => match self.plan_remove(first, last)? {
@@ -2049,8 +2083,7 @@ impl SegmentStore {
             },
             DiskOp::Release { upto } => {
                 self.held.push(Held::Below { upto });
-                let (ios, hidden, _) = self.release(upto);
-                self.stats.released += hidden;
+                let ios = self.plan_release(upto);
                 (ios, After::Nothing, Then::None)
             }
             DiskOp::Read { first } => return Ok(Job::Read { first }),
@@ -2140,7 +2173,74 @@ impl SegmentStore {
                 self.drop_park(&firsts);
                 Ok(Some((park::remove_ios(firsts), After::Nothing, Then::None)))
             }
+            Then::CutSegments { after, hidden_dup } => {
+                let ios = self.plan_cut(after);
+                if hidden_dup {
+                    self.stats.removed = self.stats.removed.saturating_sub(1);
+                }
+                Ok(Some((ios, After::Nothing, Then::None)))
+            }
         }
+    }
+
+    /// Releases through `upto` across both the segments and the park: a
+    /// headerless parked run spanning the new base is renamed to `base + 1`
+    /// first, and released park files are emptied lowest first before their
+    /// names go.
+    fn plan_release(&mut self, upto: u64) -> Vec<Io> {
+        let new_base = self.base.max(upto);
+        let hidden_dup = self.open
+            && self
+                .segs
+                .last()
+                .and_then(|seg| seg.batches.last())
+                .is_some_and(|b| b.first <= new_base && self.park.entries.contains_key(&b.first));
+        let (mut ios, hidden, _) = self.release(upto);
+        let base = self.base;
+        if self.park.entries.is_empty() {
+            self.stats.released += hidden;
+            return ios;
+        }
+        let entries: Vec<(u64, park::Parked)> =
+            self.park.entries.iter().map(|(&k, &v)| (k, v)).collect();
+        let ends_of: Vec<Option<u64>> = (0..entries.len())
+            .map(|i| match entries[i].1.header {
+                Some(h) => Some(h.last().0),
+                None => entries.get(i + 1).map(|(next, _)| next.saturating_sub(1)),
+            })
+            .collect();
+        if self.base_hash.is_none() {
+            self.base_hash = entries
+                .iter()
+                .find_map(|(_, p)| p.header.filter(|h| h.last().0 == base).map(|h| h.hash()));
+        }
+        let mut changed = false;
+        if let Some(i) = entries.iter().rposition(|(first, _)| *first <= base)
+            && entries[i].1.header.is_none()
+            && ends_of[i].is_none_or(|end| end > base)
+        {
+            let from = entries[i].0;
+            let to = base.saturating_add(1);
+            ios.push(Io::ParkRename { from, to });
+            if let Some(parked) = self.park.entries.remove(&from) {
+                self.park.entries.insert(to, parked);
+                changed = true;
+            }
+        }
+        let gone: Vec<u64> = self.park.entries.range(..=base).map(|(&k, _)| k).collect();
+        let park_hidden = (gone.len() as u64).saturating_sub(u64::from(hidden_dup));
+        if !gone.is_empty() {
+            for first in &gone {
+                self.park.entries.remove(first);
+            }
+            ios.extend(park::remove_ios(gone));
+            changed = true;
+        }
+        if changed {
+            self.publish_park();
+        }
+        self.stats.released += hidden + park_hidden;
+        ios
     }
 
     /// Removes `firsts` from the in-memory park index before their files are
@@ -2167,12 +2267,17 @@ impl SegmentStore {
 
     /// Reads `batch` from segment `seq` and encodes its file for the park.
     fn read_for_park(&self, seq: u64, batch: Batch) -> io::Result<(Vec<u8>, park::Parked)> {
+        let since = self.stats.appended;
         let Some(header) = batch.header else {
+            let bytes = park::NO_HEADER.to_vec();
+            let len = bytes.len() as u64;
             return Ok((
-                park::NO_HEADER.to_vec(),
+                bytes,
                 park::Parked {
                     header: None,
                     intact: false,
+                    bytes: len,
+                    since,
                 },
             ));
         };
@@ -2184,11 +2289,15 @@ impl SegmentStore {
             if let Some(frame) = &extracted
                 && check_batch(frame).is_ok_and(|bh| bh == header)
             {
+                let bytes = park::entry_for(Some(&header), frame);
+                let len = bytes.len() as u64;
                 return Ok((
-                    park::entry_for(Some(&header), frame),
+                    bytes,
                     park::Parked {
                         header: Some(header),
                         intact: true,
+                        bytes: len,
+                        since,
                     },
                 ));
             }
@@ -2198,19 +2307,27 @@ impl SegmentStore {
             } else {
                 &damaged[..]
             };
+            let bytes = park::entry_for(Some(&header), payload);
+            let len = bytes.len() as u64;
             return Ok((
-                park::entry_for(Some(&header), payload),
+                bytes,
                 park::Parked {
                     header: Some(header),
                     intact: false,
+                    bytes: len,
+                    since,
                 },
             ));
         }
+        let bytes = park::entry_for(Some(&header), &[]);
+        let len = bytes.len() as u64;
         Ok((
-            park::entry_for(Some(&header), &[]),
+            bytes,
             park::Parked {
                 header: Some(header),
                 intact: false,
+                bytes: len,
+                since,
             },
         ))
     }
@@ -2380,6 +2497,7 @@ impl SegmentStore {
             first,
             header,
             intact,
+            bytes: BATCH_AT + frame.len() as u64,
             wrote: ParkWrote::Appended,
         };
         Ok((ios, after))
@@ -2462,6 +2580,7 @@ impl SegmentStore {
             first,
             header,
             intact,
+            bytes: BATCH_AT + frame.len() as u64,
             wrote,
         };
         Ok(Some((ios, after)))
@@ -3317,7 +3436,12 @@ impl SegmentStore {
                 self.open = false;
                 self.tail = Some(tail);
                 match kind {
-                    AppendAs::Append => self.stats.appended += 1,
+                    AppendAs::Append => {
+                        self.stats.appended += 1;
+                        if !self.park.entries.is_empty() {
+                            self.refresh_park_age();
+                        }
+                    }
                     AppendAs::Overwrite => self.stats.overwritten += 1,
                     AppendAs::Unpark => {}
                 }
@@ -3339,21 +3463,39 @@ impl SegmentStore {
                 first,
                 header,
                 intact,
+                bytes,
                 wrote,
             } => {
+                let since = match wrote {
+                    ParkWrote::Appended => {
+                        self.stats.appended += 1;
+                        self.stats.appended
+                    }
+                    ParkWrote::Replaced => {
+                        self.stats.replaced += 1;
+                        self.park
+                            .entries
+                            .get(&first)
+                            .map_or(self.stats.appended, |p| p.since)
+                    }
+                    ParkWrote::Overwritten => {
+                        self.stats.overwritten += 1;
+                        self.park
+                            .entries
+                            .get(&first)
+                            .map_or(self.stats.appended, |p| p.since)
+                    }
+                };
                 self.park.entries.insert(
                     first,
                     park::Parked {
                         header: Some(header),
                         intact,
+                        bytes,
+                        since,
                     },
                 );
                 self.publish_park();
-                match wrote {
-                    ParkWrote::Appended => self.stats.appended += 1,
-                    ParkWrote::Replaced => self.stats.replaced += 1,
-                    ParkWrote::Overwritten => self.stats.overwritten += 1,
-                }
                 self.held.push(Held::Durable {
                     first,
                     hash: header.hash(),
@@ -3449,6 +3591,51 @@ impl SegmentStore {
                         Ok(None)
                     }
                 }
+            }
+            Job::TruncatePark { after } => {
+                let after = *after;
+                if self.tidy.is_some() {
+                    if !self.step_tidy_piece()? {
+                        pending.waiting = true;
+                    }
+                    return Ok(None);
+                }
+                if self.can_unpark_front(Some(after)) && self.start_tidy_front()? {
+                    return Ok(None);
+                }
+                let mut above: Vec<u64> = if after == u64::MAX {
+                    Vec::new()
+                } else {
+                    self.park
+                        .entries
+                        .range((after + 1)..)
+                        .map(|(&at, _)| at)
+                        .collect()
+                };
+                if !above.is_empty() {
+                    // Highest first, so every crash leaves a prefix.
+                    above.reverse();
+                    let hidden_dup = self.open
+                        && self
+                            .segs
+                            .last()
+                            .and_then(|seg| seg.batches.last())
+                            .is_some_and(|b| above.contains(&b.first));
+                    self.drop_park(&above);
+                    pending.job = self.steps_job(
+                        park::remove_ios(above),
+                        After::Nothing,
+                        Then::CutSegments { after, hidden_dup },
+                    )?;
+                    return Ok(None);
+                }
+                let cut_ios = self.plan_cut(after);
+                if cut_ios.is_empty() {
+                    self.disk.parked.clear();
+                    return Ok(Some(DiskDone::Done));
+                }
+                pending.job = self.steps_job(cut_ios, After::Nothing, Then::None)?;
+                Ok(None)
             }
             Job::Steps {
                 ios,
