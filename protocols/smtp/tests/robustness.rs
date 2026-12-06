@@ -44,6 +44,9 @@ fn session_output() -> String {
     )
 }
 
+/// A command's idempotency key, or what one is derived from.
+type Idem = (Option<IdemKey>, Option<IdemInput>);
+
 /// What came of a session: what the server said, what it had stored, and
 /// the routing key, payload, and idempotency key or what one is derived
 /// from, of each command.
@@ -51,7 +54,7 @@ fn session_output() -> String {
 struct Outcome {
     output: String,
     contents: Vec<Bytes>,
-    commands: Vec<(Bytes, Bytes, (Option<IdemKey>, Option<IdemInput>))>,
+    commands: Vec<(Bytes, Bytes, Idem)>,
 }
 
 /// Lets a gateway that stores and accepts everything answer, and the
