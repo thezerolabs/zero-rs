@@ -199,9 +199,11 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   reaches no client, and travels only between the members of a group,
   which share the seed. So no client can send another's derived key as a
   key of its own, and one value sent over two protocols gives two keys.
-  What keeps two callers' derived keys apart is the seed together with the
-  scoping above: the same value sent over the same protocol, to the same
-  routing key and by the same principal, gives the same key, by design.
+  The seed does not keep apart two callers who send the same value over
+  the same protocol: they get the same key, by design, and meet as any two
+  callers with one key do, under one routing key, and where keys are
+  remembered for the caller's scope (`idem_scope`, on by default) only
+  within one tenant and principal.
 - **A directory made before seeds derives keys as 0.2.0 did,** so that a
   command sent before an upgrade and again after it is still a repeat.
   Those keys are a hash that anyone can compute, the same for HTTP, MQTT
