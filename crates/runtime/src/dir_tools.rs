@@ -12,20 +12,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use zr_blob::{BlobReport, StreamSha256, verify_blobs};
 use zr_core::{Lsn, RoutingSeed};
-use zr_io::{Dir, ReadOnlyDir, StdDir, StdOptions};
-use zr_store::batches::{batch_of, inspect_batch_file, verify_batches};
-use zr_store::segments::{segment_of, verify_segments};
+use zr_io::{Dir, DirLock, ReadOnlyDir, StdDir, StdOptions};
+use zr_store::batches::{
+    DOUBT_MARK, batch_of, inspect_batch_file, legacy_batch_of, verify_batches,
+};
+use zr_store::segments::{PARK_DIR, segment_of, verify_segments};
 use zr_store::{
     ReplicaLogReport, SnapshotReport, ViewReport, latest_intact_snapshot, verify_snapshots,
     verify_view,
 };
 use zr_wal::{
     CopyStatus, LogSecret, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, StoreKind, SuperblockReport,
-    SuperblockState, WalReport, list_segments, mark_superblock_recovering, read_segment_header,
+    SuperblockState, WalReport, list_headed_segments, mark_superblock_recovering,
     scan_copied_segment, verify_superblock, verify_wal,
 };
 
@@ -36,6 +39,7 @@ const MANIFEST_NAME: &str = "manifest";
 const MANIFEST_TMP: &str = "manifest.tmp";
 const MANIFEST_HEADER: &str = "ZRBK 1";
 const MAX_MANIFEST_BYTES: u64 = 64 << 20;
+const MAX_REPORTED_MISSING_PARTITIONS: usize = 64;
 const LOCK_NAME: &str = "lock";
 const PARTITIONS_NAME: &str = "partitions";
 const PARTITIONS_TMP: &str = "partitions.tmp";
@@ -435,6 +439,7 @@ impl VerifyReport {
 /// Opens every file with read-only permissions through [`ReadOnlyDir`] and
 /// never writes, creates, locks, renames, removes, syncs, or repairs anything.
 pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport> {
+    ensure_real_dir(root)?;
     let ro_root = ReadOnlyDir::open(root)?;
     let mut report = VerifyReport::default();
 
@@ -495,26 +500,59 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
         }
     }
 
-    let mut to_check = BTreeSet::new();
     if let Some(count) = report.partitions {
-        for id in 0..count {
-            to_check.insert(id);
-        }
-        for &id in &discovered_parts {
-            if id >= count {
+        let present_in_range = discovered_parts.range(..count).count() as u64;
+        let missing_total = u64::from(count).saturating_sub(present_in_range);
+        if missing_total > 0 {
+            let mut emitted = 0usize;
+            let mut cursor = 0u64;
+            for &id in discovered_parts.range(..count) {
+                let id_u64 = u64::from(id);
+                while cursor < id_u64 && emitted < MAX_REPORTED_MISSING_PARTITIONS {
+                    report.findings.push(DirFinding::new(
+                        format!("p{cursor:04}"),
+                        0,
+                        "partition directory is missing",
+                    ));
+                    cursor += 1;
+                    emitted += 1;
+                }
+                if emitted >= MAX_REPORTED_MISSING_PARTITIONS {
+                    break;
+                }
+                cursor = id_u64 + 1;
+            }
+            while cursor < u64::from(count) && emitted < MAX_REPORTED_MISSING_PARTITIONS {
                 report.findings.push(DirFinding::new(
-                    format!("p{id:04}"),
+                    format!("p{cursor:04}"),
                     0,
-                    format!("unexpected partition directory (configured count is {count})"),
+                    "partition directory is missing",
                 ));
-                to_check.insert(id);
+                cursor += 1;
+                emitted += 1;
+            }
+            let omitted = missing_total.saturating_sub(emitted as u64);
+            if omitted > 0 {
+                report.findings.push(DirFinding::new(
+                    PARTITIONS_NAME,
+                    0,
+                    format!(
+                        "{omitted} additional partition directories are missing \
+                         (configured count is {count})"
+                    ),
+                ));
             }
         }
-    } else {
-        to_check.extend(&discovered_parts);
+        for &id in discovered_parts.range(count..) {
+            report.findings.push(DirFinding::new(
+                format!("p{id:04}"),
+                0,
+                format!("unexpected partition directory (configured count is {count})"),
+            ));
+        }
     }
 
-    for id in to_check {
+    for id in discovered_parts {
         let pname = format!("p{id:04}");
         let Some(pdir) = ro_root.open_subdir(&pname)? else {
             report
@@ -661,8 +699,9 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
 
             if let Some(st) = active_state
                 && st.base.0 > 0
-                && let Some(sr) = &rsnap
-                && sr.latest.is_none_or(|l| l.0 < st.base.0)
+                && rsnap
+                    .as_ref()
+                    .is_none_or(|sr| sr.latest.is_none_or(|l| l.0 < st.base.0))
             {
                 report.findings.push(DirFinding::new(
                     format!("{pname}/replica/snap"),
@@ -713,6 +752,7 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
         }
     };
     if let Some((label, path)) = blob_target {
+        ensure_real_dir(&path)?;
         let bdir = ReadOnlyDir::open(&path)?;
         let br = verify_blobs(&*bdir, opts.keyed_blobs)?;
         for f in &br.findings {
@@ -893,6 +933,9 @@ impl BackupManifest {
     pub fn decode(text: &str) -> io::Result<Self> {
         let bad =
             |msg: &str| io::Error::new(io::ErrorKind::InvalidData, format!("manifest: {msg}"));
+        if text.contains('\r') {
+            return Err(bad("must use LF line endings only"));
+        }
         let Some(without_nl) = text.strip_suffix('\n') else {
             return Err(bad("missing trailing newline"));
         };
@@ -919,7 +962,7 @@ impl BackupManifest {
             ));
         }
 
-        let mut lines = body.lines();
+        let mut lines = body.strip_suffix('\n').unwrap_or(body).split('\n');
         if lines.next() != Some(MANIFEST_HEADER) {
             return Err(bad("unsupported or missing header (expected `ZRBK 1`)"));
         }
@@ -927,29 +970,47 @@ impl BackupManifest {
         let mut routing = None;
         let mut live = None;
         let mut partition_entries = Vec::new();
+        let mut seen_partitions = BTreeSet::new();
         let mut files = Vec::new();
         let mut seen_paths = BTreeSet::new();
 
         for line in lines {
             if let Some(rest) = line.strip_prefix("partitions ") {
+                if partitions.is_some() {
+                    return Err(bad("duplicate partitions line"));
+                }
                 let n: u32 = rest.parse().map_err(|_| bad("invalid partition count"))?;
                 if n == 0 {
                     return Err(bad("partition count must be at least 1"));
                 }
                 partitions = Some(n);
             } else if let Some(rest) = line.strip_prefix("routing ") {
+                if routing.is_some() {
+                    return Err(bad("duplicate routing line"));
+                }
                 if rest.is_empty() {
                     return Err(bad("empty routing line"));
                 }
                 routing = Some(rest.to_string());
             } else if let Some(rest) = line.strip_prefix("mode ") {
+                if live.is_some() {
+                    return Err(bad("duplicate mode line"));
+                }
                 live = Some(match rest {
                     "live" => true,
                     "stopped" => false,
                     _ => return Err(bad("unknown backup mode")),
                 });
             } else if let Some(rest) = line.strip_prefix("partition ") {
-                partition_entries.push(parse_partition_line(rest)?);
+                let entry = parse_partition_line(rest)?;
+                let key = (
+                    entry.partition,
+                    matches!(entry.kind, PartitionKind::Replica),
+                );
+                if !seen_partitions.insert(key) {
+                    return Err(bad("duplicate partition entry"));
+                }
+                partition_entries.push(entry);
             } else if let Some(rest) = line.strip_prefix("file ") {
                 let mut parts = rest.splitn(3, ' ');
                 let (Some(len_s), Some(sha), Some(path)) =
@@ -990,9 +1051,12 @@ impl BackupManifest {
         })
     }
 
-    /// Total bytes across all copied data files in the manifest.
+    /// Total bytes across all copied data files in the manifest (saturating at
+    /// `u64::MAX`).
     pub fn total_bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.len).sum()
+        self.files
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.len))
     }
 
     /// Formats a human-readable summary of the backup.
@@ -1181,21 +1245,26 @@ pub fn drop_prepared_above_gap(
     path: &Path,
     opts: &DropPreparedOptions,
 ) -> io::Result<DropPreparedReport> {
+    ensure_real_dir(path)?;
     let ro = ReadOnlyDir::open(path)?;
+    let mut held_locks: Vec<DirLock> = Vec::new();
     let (partition, log_dir) = if ro.exists(PARTITIONS_NAME)? {
-        if StdDir::is_locked(path, LOCK_NAME)? {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "directory is locked by a running node; stop the node first",
-            ));
-        }
+        held_locks.push(acquire_exclusive_node_lock(path)?);
         let part = opts.partition.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "pass --partition N when running drop-prepared-above-gap on a data directory",
             )
         })?;
-        let candidate = path.join(format!("p{part:04}")).join("log");
+        let part_dir = path.join(format!("p{part:04}"));
+        let pmeta = fs::symlink_metadata(&part_dir)?;
+        if !pmeta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("partition p{part:04} directory does not exist"),
+            ));
+        }
+        let candidate = part_dir.join("log");
         let meta = fs::symlink_metadata(&candidate)?;
         if !meta.file_type().is_dir() {
             return Err(io::Error::new(
@@ -1211,11 +1280,40 @@ pub fn drop_prepared_above_gap(
                 "--partition applies only to a node data directory containing a `partitions` file",
             ));
         }
+        // Hold any local or enclosing node `lock` across cleanup so a direct
+        // `<data>/p0000/log` invocation cannot mutate a live node's WAL.
+        let mut lock_dirs: Vec<PathBuf> = Vec::new();
+        let canon = fs::canonicalize(path)?;
+        if path_entry_exists(&canon.join(LOCK_NAME))? {
+            lock_dirs.push(canon.clone());
+        }
+        if let Some(parent) = canon.parent() {
+            if path_entry_exists(&parent.join(LOCK_NAME))? {
+                lock_dirs.push(parent.to_path_buf());
+            }
+            if let Some(grand) = parent.parent() {
+                let is_partition_log = canon.file_name().and_then(|n| n.to_str()) == Some("log")
+                    && parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(parse_partition_dir_name)
+                        .is_some();
+                if path_entry_exists(&grand.join(LOCK_NAME))?
+                    || (is_partition_log && path_entry_exists(&grand.join(PARTITIONS_NAME))?)
+                {
+                    lock_dirs.push(grand.to_path_buf());
+                }
+            }
+        }
+        for ldir in lock_dirs {
+            held_locks.push(acquire_exclusive_node_lock(&ldir)?);
+        }
         (None, path.to_path_buf())
     };
 
     let dir = StdDir::open(&log_dir, StdOptions::default())?;
     let removed_segments = zr_wal::drop_prepared_above_gap(&*dir)?;
+    drop(held_locks);
     Ok(DropPreparedReport {
         partition,
         log_dir,
@@ -1229,24 +1327,43 @@ pub fn drop_prepared_above_gap(
 /// Refuses to run against a locked source directory unless `opts.allow_live` is
 /// `true` (for live backups, hold [`ReleaseHold`](crate::ReleaseHold) via
 /// [`Runtime::backup`](crate::Runtime::backup) or
-/// [`Handle::backup`](crate::Handle::backup)). Refuses to write into a
-/// non-empty `dst`.
+/// [`Handle::backup`](crate::Handle::backup)). Holds a shared lock on an
+/// existing `<src>/lock` file throughout offline backups. Refuses to write into
+/// a non-empty `dst` or a `dst` overlapping `src`, `opts.blobs`, or `opts.views`.
 pub fn backup_dir(src: &Path, dst: &Path, opts: &BackupOptions) -> io::Result<BackupManifest> {
+    ensure_real_dir(src)?;
     let ro_src = ReadOnlyDir::open(src)?;
-    if !opts.allow_live && StdDir::is_locked(src, LOCK_NAME)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "source directory is locked by a running node; stop the node or acquire a release \
-             hold and pass --live",
-        ));
-    }
+    let _shared_lock = if !opts.allow_live {
+        StdDir::try_lock_shared_existing(src, LOCK_NAME).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "source directory is locked by a running node; stop the node or acquire a \
+                     release hold and pass --live",
+                )
+            } else {
+                e
+            }
+        })?
+    } else {
+        None
+    };
 
     ensure_distinct_paths(src, dst)?;
+    if let Some(blobs) = &opts.blobs {
+        ensure_real_dir(blobs)?;
+        ensure_distinct_paths(blobs, dst)?;
+    }
+    for view in &opts.views {
+        ensure_real_dir(view)?;
+        ensure_distinct_paths(view, dst)?;
+    }
+
     let mut staging = TargetDir::prepare(dst)?;
     let result = backup_into(src, &ro_src, &mut staging, opts);
     match result {
         Ok(manifest) => {
-            staging.sync_all_dirs()?;
+            staging.sync_root_and_ancestors()?;
             Ok(manifest)
         }
         Err(e) => {
@@ -1280,13 +1397,41 @@ fn backup_into(
             "source directory records 0 partitions",
         ));
     }
+
+    // Pre-check partition directory presence in O(|dir|) so a corrupt/huge
+    // partition count never spins looping through missing ids.
+    let mut discovered = BTreeSet::new();
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        if let Ok(name) = entry.file_name().into_string()
+            && let Some(id) = parse_partition_dir_name(&name)
+            && entry.file_type()?.is_dir()
+        {
+            discovered.insert(id);
+        }
+    }
+    if (discovered.range(..count).count() as u64) < u64::from(count) {
+        let mut missing = 0u32;
+        for &id in discovered.range(..count) {
+            if id != missing {
+                break;
+            }
+            missing = id.saturating_add(1);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("partition directory p{missing:04} is missing"),
+        ));
+    }
+
     let routing = routing_label(seed);
     let mut buf = vec![0u8; COPY_BUF];
     let mut files = Vec::new();
     let mut partition_entries = Vec::new();
 
     files.push(copy_file_hashed(
-        &src.join(PARTITIONS_NAME),
+        src,
+        PARTITIONS_NAME,
         dst,
         PARTITIONS_NAME,
         &mut buf,
@@ -1403,8 +1548,14 @@ fn backup_into(
         partition_entries,
         files,
     };
+    // Sync every subdirectory holding copied files BEFORE atomically
+    // publishing `manifest`, so a crash after rename cannot leave `manifest`
+    // referencing an unsynced subdirectory entry.
+    dst.sync_subdirs()?;
+
     let encoded = manifest.encode();
     let tmp_path = dst.root.join(MANIFEST_TMP);
+    dst.note_file(tmp_path.clone());
     let mut mf = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1412,7 +1563,9 @@ fn backup_into(
     mf.write_all(encoded.as_bytes())?;
     mf.sync_all()?;
     drop(mf);
-    fs::rename(&tmp_path, dst.root.join(MANIFEST_NAME))?;
+    let final_path = dst.root.join(MANIFEST_NAME);
+    dst.note_file(final_path.clone());
+    fs::rename(&tmp_path, final_path)?;
     Ok(manifest)
 }
 
@@ -1440,25 +1593,23 @@ fn backup_single_partition(
                 ));
             }
         }
-        let snap_src_root = src.join(pname).join("snap");
         let attempts = if live { 3 } else { 1 };
         let mut picked = None;
         for _ in 0..attempts {
             let Some((lsn, name)) = latest_intact_snapshot(&*sdir)? else {
                 break;
             };
-            let full = snap_src_root.join(&name);
-            match fs::File::open(&full) {
-                Ok(file) => {
-                    picked = Some((lsn, name, file));
+            let rel = format!("{pname}/snap/{name}");
+            match open_file_under_no_symlinks(src, &rel) {
+                Ok((file, _)) => {
+                    picked = Some((lsn, rel, file));
                     break;
                 }
                 Err(e) if live && e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             }
         }
-        if let Some((lsn, name, file)) = picked {
-            let rel = format!("{pname}/snap/{name}");
+        if let Some((lsn, rel, file)) = picked {
             let entry = copy_open_file_hashed(file, dst, &rel, buf)?;
             let dst_snap_ro = ReadOnlyDir::open(dst.root.join(pname).join("snap"))?;
             let sr = verify_snapshots(&*dst_snap_ro)?;
@@ -1492,17 +1643,7 @@ fn backup_single_partition(
         }
     }
 
-    let mut headed = Vec::new();
-    for (seq, name) in list_segments(&*ldir)? {
-        let file = match ldir.open(&name) {
-            Ok(f) => f,
-            Err(e) if live && e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if let Some(summary) = read_segment_header(&*file, seq)? {
-            headed.push((summary, name));
-        }
-    }
+    let headed = list_headed_segments(&*ldir, live)?;
     if headed.is_empty() {
         return Ok(PartitionBackup {
             partition,
@@ -1520,7 +1661,12 @@ fn backup_single_partition(
     // Keep only segments starting from the snapshot position (same boundary as release_before).
     let mut start_idx = 0;
     if snap_lsn.0 > 0 {
-        while start_idx + 1 < headed.len() && headed[start_idx + 1].0.first.0 <= snap_lsn.0 + 1 {
+        while start_idx + 1 < headed.len()
+            && snap_lsn
+                .0
+                .checked_add(1)
+                .is_none_or(|next| headed[start_idx + 1].0.first.0 <= next)
+        {
             start_idx += 1;
         }
     }
@@ -1528,7 +1674,6 @@ fn backup_single_partition(
 
     let log_dst_path = dst.ensure_subdir(&format!("{pname}/log"))?;
     let dst_std_log = StdDir::open(&log_dst_path, StdOptions::default())?;
-    let log_src_path = src.join(pname).join("log");
 
     let mut prev: Option<(Lsn, u8, u64)> = None;
     let mut secret: Option<LogSecret> = None;
@@ -1538,7 +1683,7 @@ fn backup_single_partition(
     for (idx, (summary, name)) in keep.iter().enumerate() {
         let is_last = idx + 1 == keep.len();
         let rel = format!("{pname}/log/{name}");
-        let mut entry = copy_file_hashed(&log_src_path.join(name), dst, &rel, buf)?;
+        let mut entry = copy_file_hashed(src, &rel, dst, &rel, buf)?;
 
         let mut dst_file = dst_std_log.open(name)?;
         let scanned = match scan_copied_segment(&mut *dst_file, summary.seq, prev, secret, live) {
@@ -1546,12 +1691,7 @@ fn backup_single_partition(
             Err(e) if live && !is_last => {
                 // Segment may have finished rolling right while we copied; re-copy once sealed.
                 drop(dst_file);
-                entry = overwrite_file_hashed(
-                    &log_src_path.join(name),
-                    &dst.root.join(&rel),
-                    &rel,
-                    buf,
-                )?;
+                entry = overwrite_file_hashed(src, &rel, &dst.root.join(&rel), &rel, buf)?;
                 dst_file = dst_std_log.open(name)?;
                 scan_copied_segment(&mut *dst_file, summary.seq, prev, secret, false)
                     .map_err(|_| e)?
@@ -1564,31 +1704,38 @@ fn backup_single_partition(
         let mut final_scanned = scanned;
         if live && !is_last {
             let next_first = keep[idx + 1].0.first;
-            let got_next = final_scanned
-                .last_lsn
-                .map_or(final_scanned.header_first, |l| Lsn(l.0 + 1));
+            let got_next = match final_scanned.last_lsn {
+                Some(l) => Lsn(l.0.checked_add(1).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{rel}: batch position overflows"),
+                    )
+                })?),
+                None => final_scanned.header_first,
+            };
             if got_next < next_first {
                 drop(dst_file);
-                entry = overwrite_file_hashed(
-                    &log_src_path.join(name),
-                    &dst.root.join(&rel),
-                    &rel,
-                    buf,
-                )?;
+                entry = overwrite_file_hashed(src, &rel, &dst.root.join(&rel), &rel, buf)?;
                 let mut retry_file = dst_std_log.open(name)?;
                 final_scanned =
                     scan_copied_segment(&mut *retry_file, summary.seq, prev, secret, true)?;
                 if final_scanned.trimmed {
                     retry_file.sync()?;
                     drop(retry_file);
-                    entry = hash_file(&dst.root.join(&rel), &rel, buf)?;
+                    entry = hash_file(&dst.root, &rel, buf)?;
                 } else {
                     retry_file.sync()?;
                     drop(retry_file);
                 }
-                let got_after = final_scanned
-                    .last_lsn
-                    .map_or(final_scanned.header_first, |l| Lsn(l.0 + 1));
+                let got_after = match final_scanned.last_lsn {
+                    Some(l) => Lsn(l.0.checked_add(1).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{rel}: batch position overflows"),
+                        )
+                    })?),
+                    None => final_scanned.header_first,
+                };
                 if let Some(l) = final_scanned.last_lsn {
                     if log_first.is_none() {
                         log_first = Some(final_scanned.header_first);
@@ -1615,7 +1762,7 @@ fn backup_single_partition(
         if final_scanned.trimmed {
             dst_file.sync()?;
             drop(dst_file);
-            entry = hash_file(&dst.root.join(&rel), &rel, buf)?;
+            entry = hash_file(&dst.root, &rel, buf)?;
         } else {
             drop(dst_file);
         }
@@ -1626,9 +1773,15 @@ fn backup_single_partition(
             }
             log_last = Some(l);
         }
-        let next_lsn = final_scanned
-            .last_lsn
-            .map_or(final_scanned.header_first, |l| Lsn(l.0 + 1));
+        let next_lsn = match final_scanned.last_lsn {
+            Some(l) => Lsn(l.0.checked_add(1).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{rel}: batch position overflows"),
+                )
+            })?),
+            None => final_scanned.header_first,
+        };
         prev = Some((next_lsn, final_scanned.format, final_scanned.end_chain_hash));
         if secret.is_none() {
             secret = final_scanned.secret;
@@ -1638,7 +1791,7 @@ fn backup_single_partition(
 
     if snap_lsn.0 > 0 {
         if let Some(first) = log_first
-            && first.0 > snap_lsn.0 + 1
+            && snap_lsn.0.checked_add(1).is_some_and(|next| first.0 > next)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1698,7 +1851,6 @@ fn backup_replica_partition(
     })?;
 
     // Inspect and copy superblock file(s).
-    let meta_src = src.join(pname).join("replica").join("meta");
     let attempts = if live { 3 } else { 1 };
     let mut chosen: Option<(SuperblockReport, SuperblockState, StoreKind)> = None;
     for _ in 0..attempts {
@@ -1730,7 +1882,7 @@ fn backup_replica_partition(
     for (slot, cname) in copy_names.iter().enumerate() {
         if matches!(sbr.copies[slot], CopyStatus::Whole { .. }) {
             let rel = format!("{pname}/replica/meta/{cname}");
-            files.push(copy_file_hashed(&meta_src.join(cname), dst, &rel, buf)?);
+            files.push(copy_file_hashed(src, &rel, dst, &rel, buf)?);
         }
     }
     // Verify at least one copied superblock file is whole in dst.
@@ -1755,24 +1907,32 @@ fn backup_replica_partition(
                 ));
             }
         }
-        let snap_src = src.join(pname).join("replica").join("snap");
         let mut picked = None;
         for _ in 0..attempts {
             let Some((lsn, name)) = latest_intact_snapshot(&*sdir)? else {
                 break;
             };
-            match fs::File::open(snap_src.join(&name)) {
-                Ok(f) => {
-                    picked = Some((lsn, name, f));
+            let rel = format!("{pname}/replica/snap/{name}");
+            match open_file_under_no_symlinks(src, &rel) {
+                Ok((f, _)) => {
+                    picked = Some((lsn, rel, f));
                     break;
                 }
                 Err(e) if live && e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             }
         }
-        if let Some((lsn, name, file)) = picked {
-            let rel = format!("{pname}/replica/snap/{name}");
-            files.push(copy_open_file_hashed(file, dst, &rel, buf)?);
+        if let Some((lsn, rel, file)) = picked {
+            let entry = copy_open_file_hashed(file, dst, &rel, buf)?;
+            let dst_snap_ro = ReadOnlyDir::open(dst.root.join(pname).join("replica").join("snap"))?;
+            let sr = verify_snapshots(&*dst_snap_ro)?;
+            if !sr.is_clean() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("copied replica snapshot {rel} failed verification"),
+                ));
+            }
+            files.push(entry);
             snap_lsn = lsn;
         }
     }
@@ -1783,8 +1943,7 @@ fn backup_replica_partition(
             format!("{pname}/replica/batches directory is missing"),
         )
     })?;
-    let batch_src = src.join(pname).join("replica").join("batches");
-    let _ = dst.ensure_subdir(&format!("{pname}/replica/batches"))?;
+    let dst_batches_path = dst.ensure_subdir(&format!("{pname}/replica/batches"))?;
 
     match store_kind {
         StoreKind::BatchFiles => {
@@ -1800,8 +1959,28 @@ fn backup_replica_partition(
                     ));
                 }
             }
-            let mut batch_names: Vec<(u64, String)> = bdir
-                .list()?
+            let mut entries = bdir.list()?;
+            entries.sort_unstable();
+            if let Some(legacy) = entries.iter().find(|n| legacy_batch_of(n).is_some()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "{pname}/replica/batches/{legacy}: legacy layout-1 batch file is \
+                         unsupported (expected .frame)"
+                    ),
+                ));
+            }
+            // Copy `doubt.mark` when present so recovery on restore preserves
+            // directory-sync doubt tracking.
+            if entries.iter().any(|n| n == DOUBT_MARK) {
+                let rel = format!("{pname}/replica/batches/{DOUBT_MARK}");
+                match copy_file_hashed(src, &rel, dst, &rel, buf) {
+                    Ok(entry) => files.push(entry),
+                    Err(e) if live && e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut batch_names: Vec<(u64, String)> = entries
                 .into_iter()
                 .filter_map(|n| batch_of(&n).map(|f| (f, n)))
                 .filter(|(f, _)| *f > sb_state.base.0)
@@ -1809,16 +1988,22 @@ fn backup_replica_partition(
             batch_names.sort_unstable();
 
             let mut contiguous = Vec::new();
-            let mut expect_first = sb_state.base.0 + 1;
+            let mut expect_first = sb_state.base.0.checked_add(1);
             let mut expect_parent = sb_state.base_chain_hash;
             for (first, name) in batch_names {
-                if first != expect_first {
+                let Some(want_first) = expect_first else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{pname}/replica/batches/{name}: batch position overflows"),
+                    ));
+                };
+                if first != want_first {
                     if live {
                         break;
                     }
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("{pname}/replica/batches: missing batch at {expect_first}"),
+                        format!("{pname}/replica/batches: missing batch at {want_first}"),
                     ));
                 }
                 let file = match bdir.open(&name) {
@@ -1828,10 +2013,19 @@ fn backup_replica_partition(
                 };
                 match inspect_batch_file(&*file, first)? {
                     Ok(h) if h.parent == expect_parent => {
-                        let last = h.first.0 + u64::from(h.count) - 1;
+                        let Some(last) = h
+                            .count
+                            .checked_sub(1)
+                            .and_then(|d| h.first.0.checked_add(u64::from(d)))
+                        else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("{pname}/replica/batches/{name}: batch position overflows"),
+                            ));
+                        };
                         let hash = h.hash();
-                        contiguous.push((name, h.first, Lsn(last), hash));
-                        expect_first = last + 1;
+                        contiguous.push((name, h.first, Lsn(last), expect_parent, hash));
+                        expect_first = last.checked_add(1);
                         expect_parent = hash;
                     }
                     Ok(_) | Err(_) if live => break,
@@ -1855,7 +2049,7 @@ fn backup_replica_partition(
             let mut effective_base_hash = sb_state.base_chain_hash;
             let mut skip = 0usize;
             if snap_lsn.0 > sb_state.base.0 {
-                for (idx, (_, _, last, hash)) in contiguous.iter().enumerate() {
+                for (idx, (_, _, last, _, hash)) in contiguous.iter().enumerate() {
                     if last.0 <= snap_lsn.0 {
                         effective_base = *last;
                         effective_base_hash = *hash;
@@ -1867,9 +2061,29 @@ fn backup_replica_partition(
             }
 
             let retained = &contiguous[skip..];
-            for (name, _, _, _) in retained {
+            let dst_batches_ro = ReadOnlyDir::open(&dst_batches_path)?;
+            for (name, first, _, parent, hash) in retained {
                 let rel = format!("{pname}/replica/batches/{name}");
-                files.push(copy_file_hashed(&batch_src.join(name), dst, &rel, buf)?);
+                let entry = copy_file_hashed(src, &rel, dst, &rel, buf)?;
+                // Re-verify the copied file in `dst` to close any source
+                // inspect-then-copy race (e.g. concurrent replace/overwrite).
+                let copied_file = dst_batches_ro.open(name)?;
+                match inspect_batch_file(&*copied_file, first.0)? {
+                    Ok(ch) if ch.first == *first && ch.parent == *parent && ch.hash() == *hash => {}
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{rel} changed while copying"),
+                        ));
+                    }
+                    Err((_, why)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("copied batch {rel} failed verification: {why}"),
+                        ));
+                    }
+                }
+                files.push(entry);
             }
             let log_first = retained.first().map_or(Lsn::ZERO, |x| x.1);
             let log_last = retained.last().map_or(effective_base, |x| x.2);
@@ -1905,7 +2119,52 @@ fn backup_replica_partition(
             segs.sort_unstable();
             for (_, name) in segs {
                 let rel = format!("{pname}/replica/batches/{name}");
-                files.push(copy_file_hashed(&batch_src.join(&name), dst, &rel, buf)?);
+                files.push(copy_file_hashed(src, &rel, dst, &rel, buf)?);
+            }
+            if let Some(park_dir) = bdir.open_subdir(PARK_DIR)? {
+                let mut park_entries = park_dir.list()?;
+                park_entries.sort_unstable();
+                if let Some(legacy) = park_entries.iter().find(|n| legacy_batch_of(n).is_some()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "{pname}/replica/batches/{PARK_DIR}/{legacy}: legacy layout-1 batch \
+                             file is unsupported (expected .frame)"
+                        ),
+                    ));
+                }
+                let mut dst_park_ro: Option<std::sync::Arc<ReadOnlyDir>> = None;
+                for name in park_entries {
+                    let rel = format!("{pname}/replica/batches/{PARK_DIR}/{name}");
+                    if name == DOUBT_MARK {
+                        match copy_file_hashed(src, &rel, dst, &rel, buf) {
+                            Ok(entry) => files.push(entry),
+                            Err(e) if live && e.kind() == io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e),
+                        }
+                    } else if let Some(first) = batch_of(&name) {
+                        let entry = match copy_file_hashed(src, &rel, dst, &rel, buf) {
+                            Ok(entry) => entry,
+                            Err(e) if live && e.kind() == io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e),
+                        };
+                        let ro = match &dst_park_ro {
+                            Some(ro) => ro,
+                            None => {
+                                let p = dst.root.join(pname).join("replica/batches").join(PARK_DIR);
+                                dst_park_ro.insert(ReadOnlyDir::open(p)?)
+                            }
+                        };
+                        let copied_file = ro.open(&name)?;
+                        if let Err((_, why)) = inspect_batch_file(&*copied_file, first)? {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("copied parked batch {rel} failed verification: {why}"),
+                            ));
+                        }
+                        files.push(entry);
+                    }
+                }
             }
             Ok(PartitionBackup {
                 partition,
@@ -1930,6 +2189,7 @@ fn backup_blobs(
     buf: &mut [u8],
     files: &mut Vec<ManifestFile>,
 ) -> io::Result<()> {
+    ensure_real_dir(bsrc)?;
     let ro = ReadOnlyDir::open(bsrc)?;
     if !live {
         let br = verify_blobs(&*ro, keyed)?;
@@ -1954,7 +2214,7 @@ fn backup_blobs(
             || (name.starts_with("staged-") && name.ends_with(".blob"))
         {
             let rel = format!("blobs/{name}");
-            match copy_file_hashed(&bsrc.join(&name), dst, &rel, buf) {
+            match copy_file_hashed(bsrc, &name, dst, &rel, buf) {
                 Ok(entry) => files.push(entry),
                 Err(e) if live && e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -1972,8 +2232,9 @@ fn backup_blobs(
             if !name.ends_with(".blob") {
                 continue;
             }
-            let rel = format!("blobs/{sname}/{name}");
-            match copy_file_hashed(&bsrc.join(&sname).join(&name), dst, &rel, buf) {
+            let src_rel = format!("{sname}/{name}");
+            let dst_rel = format!("blobs/{sname}/{name}");
+            match copy_file_hashed(bsrc, &src_rel, dst, &dst_rel, buf) {
                 Ok(entry) => files.push(entry),
                 Err(e) if live && e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -1991,6 +2252,7 @@ fn backup_view_dir(
     buf: &mut [u8],
     files: &mut Vec<ManifestFile>,
 ) -> io::Result<()> {
+    ensure_real_dir(vsrc)?;
     let ro = ReadOnlyDir::open(vsrc)?;
     if !live {
         let vr = verify_view(&*ro)?;
@@ -2009,7 +2271,7 @@ fn backup_view_dir(
     for name in names {
         if name.starts_with("view-") && (name.ends_with(".base") || name.ends_with(".journal")) {
             let rel = format!("{rel_prefix}/{name}");
-            match copy_file_hashed(&vsrc.join(&name), dst, &rel, buf) {
+            match copy_file_hashed(vsrc, &name, dst, &rel, buf) {
                 Ok(entry) => files.push(entry),
                 Err(e) if live && e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -2029,14 +2291,8 @@ fn backup_view_dir(
 /// `recovering = true`, and syncs all subdirectories, `dst`, and `dst`'s parent
 /// directory when newly created.
 pub fn restore_dir(backup: &Path, dst: &Path) -> io::Result<RestoreReport> {
-    let manifest_path = backup.join(MANIFEST_NAME);
-    let mmeta = fs::symlink_metadata(&manifest_path)?;
-    if !mmeta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "backup manifest is not a regular file",
-        ));
-    }
+    ensure_real_dir(backup)?;
+    let (manifest_file, mmeta) = open_file_under_no_symlinks_inner(backup, MANIFEST_NAME, true)?;
     if mmeta.len() > MAX_MANIFEST_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2046,27 +2302,39 @@ pub fn restore_dir(backup: &Path, dst: &Path) -> io::Result<RestoreReport> {
             ),
         ));
     }
-    let manifest_text = fs::read_to_string(&manifest_path)?;
+    let mut raw_manifest = Vec::new();
+    manifest_file
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw_manifest)?;
+    if raw_manifest.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("backup manifest exceeds limit of {MAX_MANIFEST_BYTES} bytes"),
+        ));
+    }
+    let manifest_text = String::from_utf8(raw_manifest).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup manifest is not valid UTF-8",
+        )
+    })?;
     let manifest = BackupManifest::decode(&manifest_text)?;
 
     ensure_distinct_paths(backup, dst)?;
 
-    // Pre-validate every source path before touching `dst`.
+    // Pre-validate every source path (including every intermediate prefix
+    // component for symlinks) before touching `dst`.
     for f in &manifest.files {
         validate_rel_path(&f.path)?;
-        let src_file = join_rel(backup, &f.path);
-        let meta = fs::symlink_metadata(&src_file).map_err(|e| {
+        let (_, meta) = open_file_under_no_symlinks(backup, &f.path).map_err(|e| {
             io::Error::new(
                 e.kind(),
-                format!("backup file {} is missing or unreadable: {e}", f.path),
+                format!(
+                    "backup file {} is missing, unsafe, or unreadable: {e}",
+                    f.path
+                ),
             )
         })?;
-        if !meta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("backup entry {} is not a regular file", f.path),
-            ));
-        }
         if meta.len() != f.len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2086,8 +2354,7 @@ pub fn restore_dir(backup: &Path, dst: &Path) -> io::Result<RestoreReport> {
         let mut bytes_restored = 0u64;
 
         for f in &manifest.files {
-            let src_file = join_rel(backup, &f.path);
-            let copied = copy_file_hashed(&src_file, &mut staging, &f.path, &mut buf)?;
+            let copied = copy_file_hashed(backup, &f.path, &mut staging, &f.path, &mut buf)?;
             if copied.len != f.len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2106,12 +2373,45 @@ pub fn restore_dir(backup: &Path, dst: &Path) -> io::Result<RestoreReport> {
                     ),
                 ));
             }
-            bytes_restored += copied.len;
+            bytes_restored = bytes_restored.saturating_add(copied.len);
         }
 
-        // Ensure empty partition directories expected by partitions exist and reseal
-        // every replicated partition's superblock with `recovering = true`.
-        let mut replicas_marked = Vec::new();
+        // Verify the restored `partitions` metadata parses and matches the manifest.
+        let ro_dst = ReadOnlyDir::open(&staging.root)?;
+        let (restored_count, restored_seed) = read_partitions_file(&*ro_dst)
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("restored `partitions` metadata is invalid: {e}"),
+                )
+            })?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "restored backup is missing `partitions` metadata",
+                )
+            })?;
+        if restored_count != manifest.partitions {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "restored `partitions` count ({restored_count}) does not match manifest ({})",
+                    manifest.partitions
+                ),
+            ));
+        }
+        let restored_routing = routing_label(restored_seed);
+        if restored_routing != manifest.routing {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "restored `partitions` routing ({restored_routing}) does not match manifest ({})",
+                    manifest.routing
+                ),
+            ));
+        }
+
+        // Ensure empty partition directories expected by manifest entries exist.
         let mut replica_bases: BTreeMap<u32, (Lsn, u64)> = BTreeMap::new();
         for p in &manifest.partition_entries {
             let pname = format!("p{:04}", p.partition);
@@ -2127,23 +2427,49 @@ pub fn restore_dir(backup: &Path, dst: &Path) -> io::Result<RestoreReport> {
                 }
             }
         }
-        // Also scan for any restored `p<NNNN>/replica/meta` directory even if omitted
-        // from partition_entries, so a replicated superblock can never come back active.
-        for id in 0..manifest.partitions {
-            let rel_meta = format!("p{id:04}/replica/meta");
-            let meta_path = staging.root.join(&rel_meta);
-            if fs::symlink_metadata(&meta_path).is_ok_and(|m| m.file_type().is_dir()) {
-                let meta_dir = StdDir::open(&meta_path, StdOptions::default())?;
-                let override_base = replica_bases.get(&id).copied();
-                mark_superblock_recovering(meta_dir, override_base).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("failed to mark {rel_meta} superblock as recovering: {e}"),
-                    )
-                })?;
+
+        // Scan EVERY restored `p*/replica/meta` directory (never looping
+        // `0..manifest.partitions`), so neither a mismatched manifest partition
+        // count nor a huge `manifest.partitions` can bypass resealing or stall.
+        let mut p_entries = Vec::new();
+        for entry in fs::read_dir(&staging.root)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('p') && entry.file_type()?.is_dir() {
+                p_entries.push(name);
+            }
+        }
+        p_entries.sort();
+
+        let mut replicas_marked = Vec::new();
+        for pname in p_entries {
+            let rep_path = staging.root.join(&pname).join("replica");
+            if !fs::symlink_metadata(&rep_path).is_ok_and(|m| m.file_type().is_dir()) {
+                continue;
+            }
+            let meta_path = rep_path.join("meta");
+            if !fs::symlink_metadata(&meta_path).is_ok_and(|m| m.file_type().is_dir()) {
+                continue;
+            }
+            let parsed_id = parse_partition_dir_name(&pname);
+            let meta_dir = StdDir::open(&meta_path, StdOptions::default())?;
+            let override_base = parsed_id.and_then(|id| replica_bases.get(&id).copied());
+            mark_superblock_recovering(meta_dir, override_base).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to mark {pname}/replica/meta superblock as recovering: {e}"),
+                )
+            })?;
+            staging.note_file(meta_path.join(SUPERBLOCK_NAME));
+            staging.note_file(meta_path.join(SUPERBLOCK_TWIN_NAME));
+            staging.created_dirs.insert(meta_path);
+            if let Some(id) = parsed_id {
                 replicas_marked.push(id);
             }
         }
+        replicas_marked.sort_unstable();
 
         staging.sync_all_dirs()?;
         Ok(RestoreReport {
@@ -2165,16 +2491,27 @@ pub fn restore_dir(backup: &Path, dst: &Path) -> io::Result<RestoreReport> {
 }
 
 /// Manages a fresh or empty destination directory, syncing every created
-/// directory on success and cleaning up on failure.
+/// directory and newly created ancestor on success and cleaning up tracked
+/// paths on failure.
 struct TargetDir {
     root: PathBuf,
     created_root: bool,
+    created_ancestors: Vec<PathBuf>,
+    existing_parent: Option<PathBuf>,
     created_dirs: BTreeSet<PathBuf>,
+    created_files: Vec<PathBuf>,
 }
 
 impl TargetDir {
     fn prepare(dst: &Path) -> io::Result<Self> {
-        match fs::symlink_metadata(dst) {
+        let normalized: PathBuf = dst.components().collect();
+        if normalized.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination directory path is empty",
+            ));
+        }
+        match fs::symlink_metadata(&normalized) {
             Ok(meta) => {
                 if !meta.file_type().is_dir() {
                     return Err(io::Error::new(
@@ -2185,7 +2522,7 @@ impl TargetDir {
                         ),
                     ));
                 }
-                if fs::read_dir(dst)?.next().is_some() {
+                if fs::read_dir(&normalized)?.next().is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         format!(
@@ -2195,21 +2532,93 @@ impl TargetDir {
                     ));
                 }
                 Ok(Self {
-                    root: dst.to_path_buf(),
+                    root: normalized,
                     created_root: false,
+                    created_ancestors: Vec::new(),
+                    existing_parent: None,
                     created_dirs: BTreeSet::new(),
+                    created_files: Vec::new(),
                 })
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(dst)?;
+                let mut missing = Vec::new();
+                let mut cur = normalized.clone();
+                let existing_parent = loop {
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "destination ancestor {} is a symbolic link",
+                                        cur.display()
+                                    ),
+                                ));
+                            }
+                            if !meta.file_type().is_dir() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::AlreadyExists,
+                                    format!(
+                                        "destination ancestor {} exists and is not a directory",
+                                        cur.display()
+                                    ),
+                                ));
+                            }
+                            break Some(cur);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            missing.push(cur.clone());
+                            match cur.parent() {
+                                Some(p) if !p.as_os_str().is_empty() => {
+                                    cur = p.to_path_buf();
+                                }
+                                Some(_) => break Some(PathBuf::from(".")),
+                                None => break None,
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
+                if let Some(ref ep) = existing_parent {
+                    let meta = fs::metadata(ep)?;
+                    if !meta.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!(
+                                "destination ancestor {} exists and is not a directory",
+                                ep.display()
+                            ),
+                        ));
+                    }
+                }
+                missing.reverse();
+                let mut created = Vec::with_capacity(missing.len());
+                for dir in missing {
+                    if let Err(err) = fs::create_dir(&dir) {
+                        for made in created.iter().rev() {
+                            let _ = fs::remove_dir(made);
+                        }
+                        return Err(err);
+                    }
+                    created.push(dir);
+                }
+                // `created` ends with `normalized` (`self.root`).
+                let _ = created.pop();
                 Ok(Self {
-                    root: dst.to_path_buf(),
+                    root: normalized,
                     created_root: true,
+                    created_ancestors: created,
+                    existing_parent,
                     created_dirs: BTreeSet::new(),
+                    created_files: Vec::new(),
                 })
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn note_file(&mut self, path: PathBuf) {
+        self.created_files.push(path);
     }
 
     fn ensure_subdir(&mut self, rel: &str) -> io::Result<PathBuf> {
@@ -2237,58 +2646,199 @@ impl TargetDir {
         Ok(cur)
     }
 
-    fn sync_all_dirs(&self) -> io::Result<()> {
+    fn sync_subdirs(&self) -> io::Result<()> {
         let mut dirs: Vec<&PathBuf> = self.created_dirs.iter().collect();
-        dirs.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
+        dirs.sort_by_key(|d| {
+            (
+                std::cmp::Reverse(d.components().count()),
+                std::cmp::Reverse(d.as_os_str().len()),
+            )
+        });
         for d in dirs {
             sync_dir_path(d)?;
         }
+        Ok(())
+    }
+
+    fn sync_root_and_ancestors(&self) -> io::Result<()> {
         sync_dir_path(&self.root)?;
+        for anc in self.created_ancestors.iter().rev() {
+            sync_dir_path(anc)?;
+        }
         if self.created_root
-            && let Some(parent) = self.root.parent()
-            && !parent.as_os_str().is_empty()
+            && let Some(ref parent) = self.existing_parent
         {
-            sync_dir_path(parent)?;
+            let target = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent.as_path()
+            };
+            let canon = fs::canonicalize(target)?;
+            sync_dir_path(&canon)?;
         }
         Ok(())
+    }
+
+    fn sync_all_dirs(&self) -> io::Result<()> {
+        self.sync_subdirs()?;
+        self.sync_root_and_ancestors()
     }
 
     fn rollback(&self) {
         if self.created_root {
             let _ = fs::remove_dir_all(&self.root);
-        } else if let Ok(entries) = fs::read_dir(&self.root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    let _ = fs::remove_dir_all(p);
-                } else {
-                    let _ = fs::remove_file(p);
-                }
+            for anc in self.created_ancestors.iter().rev() {
+                let _ = fs::remove_dir(anc);
+            }
+        } else {
+            for f in self.created_files.iter().rev() {
+                let _ = fs::remove_file(f);
+            }
+            let _ = fs::remove_file(self.root.join(MANIFEST_TMP));
+            let _ = fs::remove_file(self.root.join(MANIFEST_NAME));
+            let mut dirs: Vec<&PathBuf> = self.created_dirs.iter().collect();
+            dirs.sort_by_key(|d| {
+                (
+                    std::cmp::Reverse(d.components().count()),
+                    std::cmp::Reverse(d.as_os_str().len()),
+                )
+            });
+            for d in dirs {
+                let _ = fs::remove_dir(d);
             }
         }
     }
 }
 
 fn sync_dir_path(path: &Path) -> io::Result<()> {
-    let dir = fs::File::open(path)?;
+    let target = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    let dir = StdDir::open_dir_nofollow(target)?;
     dir.sync_all()
 }
 
-fn copy_file_hashed(
-    src_path: &Path,
-    dst: &mut TargetDir,
-    rel: &str,
-    buf: &mut [u8],
-) -> io::Result<ManifestFile> {
-    let meta = fs::symlink_metadata(src_path)?;
-    if !meta.file_type().is_file() {
+fn ensure_real_dir(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} is not a regular file", src_path.display()),
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a real directory", path.display()),
         ));
     }
-    let src_file = fs::File::open(src_path)?;
-    copy_open_file_hashed(src_file, dst, rel, buf)
+    Ok(())
+}
+
+fn path_entry_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn acquire_exclusive_node_lock(dir: &Path) -> io::Result<DirLock> {
+    let lock_path = dir.join(LOCK_NAME);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not a regular file", lock_path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let std_dir = StdDir::open(dir, StdOptions::default())?;
+    let (lock, _) = std_dir.lock_anywhere(LOCK_NAME).map_err(|e| {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "directory is locked by a running node; stop the node first",
+            )
+        } else {
+            e
+        }
+    })?;
+    lock.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "directory could not be locked exclusively",
+        )
+    })
+}
+
+fn open_file_under_no_symlinks(root: &Path, rel: &str) -> io::Result<(fs::File, fs::Metadata)> {
+    open_file_under_no_symlinks_inner(root, rel, false)
+}
+
+fn open_file_under_no_symlinks_inner(
+    root: &Path,
+    rel: &str,
+    allow_manifest: bool,
+) -> io::Result<(fs::File, fs::Metadata)> {
+    ensure_real_dir(root)?;
+    if !allow_manifest || rel != MANIFEST_NAME {
+        validate_rel_path(rel)?;
+    }
+    let root_canon = fs::canonicalize(root)?;
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut cur = root.to_path_buf();
+    let mut expected_parent_canon = root_canon;
+    for &comp in &parts[..parts.len() - 1] {
+        cur.push(comp);
+        let meta = fs::symlink_metadata(&cur)?;
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("path component {comp:?} in {rel:?} is not a real directory"),
+            ));
+        }
+        expected_parent_canon.push(comp);
+    }
+    if fs::canonicalize(&cur)? != expected_parent_canon {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("parent directory of {rel:?} traversed a symbolic link"),
+        ));
+    }
+    let leaf = parts[parts.len() - 1];
+    let parent_path = cur.clone();
+    cur.push(leaf);
+    let lmeta = fs::symlink_metadata(&cur)?;
+    if !lmeta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", cur.display()),
+        ));
+    }
+    let file = StdDir::open_readonly_nofollow(&cur)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file()
+        || fmeta.dev() != lmeta.dev()
+        || fmeta.ino() != lmeta.ino()
+        || fs::canonicalize(&parent_path)? != expected_parent_canon
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} changed while opening", cur.display()),
+        ));
+    }
+    Ok((file, fmeta))
+}
+
+fn copy_file_hashed(
+    src_root: &Path,
+    src_rel: &str,
+    dst: &mut TargetDir,
+    dst_rel: &str,
+    buf: &mut [u8],
+) -> io::Result<ManifestFile> {
+    let (src_file, _) = open_file_under_no_symlinks(src_root, src_rel)?;
+    copy_open_file_hashed(src_file, dst, dst_rel, buf)
 }
 
 fn copy_open_file_hashed(
@@ -2301,6 +2851,7 @@ fn copy_open_file_hashed(
         dst.ensure_subdir(parent)?;
     }
     let out_path = join_rel(&dst.root, rel);
+    dst.note_file(out_path.clone());
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2316,7 +2867,9 @@ fn copy_open_file_hashed(
         };
         out.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
-        total += n as u64;
+        total = total.checked_add(n as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{rel}: size overflow"))
+        })?;
     }
     out.sync_all()?;
     Ok(ManifestFile {
@@ -2327,12 +2880,13 @@ fn copy_open_file_hashed(
 }
 
 fn overwrite_file_hashed(
-    src_path: &Path,
+    src_root: &Path,
+    src_rel: &str,
     dst_path: &Path,
     rel: &str,
     buf: &mut [u8],
 ) -> io::Result<ManifestFile> {
-    let mut src_file = fs::File::open(src_path)?;
+    let (mut src_file, _) = open_file_under_no_symlinks(src_root, src_rel)?;
     let mut out = OpenOptions::new()
         .write(true)
         .create(true)
@@ -2349,7 +2903,9 @@ fn overwrite_file_hashed(
         };
         out.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
-        total += n as u64;
+        total = total.checked_add(n as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{rel}: size overflow"))
+        })?;
     }
     out.sync_all()?;
     Ok(ManifestFile {
@@ -2359,8 +2915,8 @@ fn overwrite_file_hashed(
     })
 }
 
-fn hash_file(path: &Path, rel: &str, buf: &mut [u8]) -> io::Result<ManifestFile> {
-    let mut file = fs::File::open(path)?;
+fn hash_file(root: &Path, rel: &str, buf: &mut [u8]) -> io::Result<ManifestFile> {
+    let (mut file, _) = open_file_under_no_symlinks(root, rel)?;
     let mut hasher = StreamSha256::new();
     let mut total = 0u64;
     loop {
@@ -2371,7 +2927,9 @@ fn hash_file(path: &Path, rel: &str, buf: &mut [u8]) -> io::Result<ManifestFile>
             Err(e) => return Err(e),
         };
         hasher.update(&buf[..n]);
-        total += n as u64;
+        total = total.checked_add(n as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{rel}: size overflow"))
+        })?;
     }
     Ok(ManifestFile {
         path: rel.to_string(),
@@ -2380,28 +2938,55 @@ fn hash_file(path: &Path, rel: &str, buf: &mut [u8]) -> io::Result<ManifestFile>
     })
 }
 
+fn resolve_path_with_tail(path: &Path) -> io::Result<PathBuf> {
+    let abs = if path.as_os_str().is_empty() {
+        std::env::current_dir()?
+    } else if path.is_relative() {
+        std::env::current_dir()?.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let comps: Vec<Component<'_>> = abs.components().collect();
+    let mut existing_len = 0usize;
+    let mut prefix = PathBuf::new();
+    for (idx, comp) in comps.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        match fs::symlink_metadata(&prefix) {
+            Ok(_) => existing_len = idx + 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    let existing_prefix: PathBuf = if existing_len == 0 {
+        PathBuf::from(".")
+    } else {
+        comps[..existing_len].iter().collect()
+    };
+    let mut resolved = fs::canonicalize(&existing_prefix)?;
+    for comp in &comps[existing_len..] {
+        match comp {
+            Component::Normal(s) => resolved.push(s),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = resolved.pop();
+            }
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    Ok(resolved)
+}
+
 fn ensure_distinct_paths(src: &Path, dst: &Path) -> io::Result<()> {
-    let src_canon = fs::canonicalize(src)?;
-    if let Ok(dst_canon) = fs::canonicalize(dst)
-        && (dst_canon == src_canon || dst_canon.starts_with(&src_canon))
+    let src_resolved = resolve_path_with_tail(src)?;
+    let dst_resolved = resolve_path_with_tail(dst)?;
+    if dst_resolved == src_resolved
+        || dst_resolved.starts_with(&src_resolved)
+        || src_resolved.starts_with(&dst_resolved)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "destination directory cannot be the same as or inside the source directory",
+            "destination directory cannot be the same as, inside, or contain a source directory",
         ));
-    }
-    if let Some(parent) = dst.parent()
-        && !parent.as_os_str().is_empty()
-        && let Ok(parent_canon) = fs::canonicalize(parent)
-        && let Some(leaf) = dst.file_name()
-    {
-        let resolved = parent_canon.join(leaf);
-        if resolved == src_canon || resolved.starts_with(&src_canon) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "destination directory cannot be the same as or inside the source directory",
-            ));
-        }
     }
     Ok(())
 }

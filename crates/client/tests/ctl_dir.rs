@@ -225,6 +225,34 @@ fn cli_verify_backup_restore_end_to_end() {
     let out_meta = run_ctl(&["verify", data2.to_str().unwrap()]);
     assert_eq!(out_meta.status.code(), Some(1));
     assert!(text(&out_meta.stdout).contains("partitions"));
+
+    // Bare relative destination inside source (`.` -> `nested-bak`) is refused,
+    // while bare relative sibling (`data` -> `bare-bak`) succeeds and syncs `.`.
+    let rel_src = tmp.path.join("rel-src");
+    seed_dir(&rel_src);
+    let inside = Process::new(ZR_CTL)
+        .current_dir(&rel_src)
+        .args(["backup", ".", "nested-bak"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        inside.status.code(),
+        Some(1),
+        "stderr: {}",
+        text(&inside.stderr)
+    );
+    let sibling = Process::new(ZR_CTL)
+        .current_dir(&tmp.path)
+        .args(["backup", "rel-src", "bare-bak"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sibling.status.code(),
+        Some(0),
+        "stderr: {}",
+        text(&sibling.stderr)
+    );
+    assert!(tmp.path.join("bare-bak/manifest").is_file());
 }
 
 #[test]

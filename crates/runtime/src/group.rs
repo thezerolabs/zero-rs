@@ -627,6 +627,10 @@ impl DiskQueue {
         self.ready.notify_one();
     }
 
+    fn is_stopped(&self) -> bool {
+        lock(&self.ops).stop
+    }
+
     /// The next operation to run, `Some(None)` for one that fails because
     /// the queue was full, or `None` once the thread is to end.
     fn next(&self, workers_stop: &AtomicBool) -> Option<Option<Given>> {
@@ -1074,16 +1078,34 @@ fn disk_run<A: App>(
     shared: Arc<Shared<A>>,
     inbox: Arc<GroupInbox<A>>,
     partition: PartitionId,
-    mut store: BatchStore,
+    store: BatchStore,
     queue: Arc<DiskQueue>,
 ) {
     if shared.cfg.profile == Profile::Latency {
         zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
     }
     let part = &shared.parts[partition as usize];
+    disk_loop(
+        &shared.release_hold,
+        &shared.workers_stop,
+        part,
+        &inbox,
+        store,
+        &queue,
+    );
+}
+
+fn disk_loop<A: App>(
+    release_hold: &crate::shared::ReleaseGate,
+    workers_stop: &AtomicBool,
+    part: &PartShared<A>,
+    inbox: &GroupInbox<A>,
+    mut store: BatchStore,
+    queue: &DiskQueue,
+) {
     let counts = &inbox.counts;
     let mut resubmits = zr_io::Resubmits::default();
-    while let Some(next) = queue.next(&shared.workers_stop) {
+    while let Some(next) = queue.next(workers_stop) {
         // A shutdown that left this thread running has given up on the
         // disk: the operation it was held in has ended, and none queued
         // after it is run.
@@ -1100,7 +1122,25 @@ fn disk_run<A: App>(
                 if given.woke {
                     counts.disk_side.wake.record(waited);
                 }
-                let report = run_from(&mut store, &counts.disk, given.op, began, &part.stall);
+                // Gate every `DiskOp::Release` (queued before hold, boot
+                // recovery, snapshot install, or retention) behind `release_hold`
+                // without stamping the stall watch while waiting on a backup hold.
+                let _release_guard = if matches!(given.op, DiskOp::Release { .. }) {
+                    match release_hold.enter_or_stop(DISK_POLL, || {
+                        part.is_left() || workers_stop.load(Ordering::SeqCst) || queue.is_stopped()
+                    }) {
+                        Some(guard) => Some(guard),
+                        None => break,
+                    }
+                } else {
+                    None
+                };
+                let run_began = if _release_guard.is_some() {
+                    Instant::now()
+                } else {
+                    began
+                };
+                let report = run_from(&mut store, &counts.disk, given.op, run_began, &part.stall);
                 if report.0 == DiskDone::Failed {
                     inbox.disk_failed(
                         store
@@ -1613,9 +1653,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// they asked through their readers (D366).
     fn keep(&mut self, now: Nanos) {
         self.replica.snapshot_saved(self.inbox.newest());
-        let gate = Arc::clone(&self.shared.release_hold);
-        let _release_guard = gate.try_enter();
-        if _release_guard.is_some() {
+        if !self.shared.release_hold.is_held() {
             let wanted = self.member.point().release_wanted();
             self.replica
                 .release(now, Lsn(wanted.0.saturating_sub(1)), &mut self.out);
@@ -3533,5 +3571,96 @@ mod tests {
         assert_eq!(answer.at, Lsn(3));
         assert!(inbox.take_answer().is_none());
         assert!(!inbox.has_any());
+    }
+
+    #[test]
+    fn disk_thread_gates_queued_release_behind_release_hold_and_exits_on_stop() {
+        use crate::shared::ReleaseGate;
+        use zr_store::batches::batch_file;
+
+        let disk = SimDisk::new(77, SimClock::new(0));
+        BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 1, 0).unwrap();
+        let (store, _, _) = BatchStore::boot(disk.dir("log"), disk.dir("meta")).unwrap();
+        let gate = Arc::new(ReleaseGate::default());
+        let workers_stop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::channel(4);
+        let part = Arc::new(PartShared::<zr_testkit::ledger::Ledger>::new(
+            tx,
+            Stall::new(),
+        ));
+        let inbox = Arc::new(GroupInbox::<zr_testkit::ledger::Ledger>::new(
+            8,
+            4096,
+            Arc::new(AtomicDiskStats::default()),
+        ));
+        let queue = Arc::new(DiskQueue::new(8));
+
+        let g2 = gate.clone();
+        let ws2 = workers_stop.clone();
+        let p2 = part.clone();
+        let i2 = inbox.clone();
+        let q2 = queue.clone();
+        let handle = std::thread::spawn(move || {
+            disk_loop(&g2, &ws2, &p2, &i2, store, &q2);
+        });
+
+        let wait_done = |inbox: &GroupInbox<zr_testkit::ledger::Ledger>| {
+            let mut dones = VecDeque::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                inbox.take_disk(&mut dones);
+                if let Some((done, _)) = dones.pop_front() {
+                    return done;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("timed out waiting for disk completion");
+        };
+
+        let (f1, h1) = frame(1, 0);
+        let (f2, h2) = frame(2, h1);
+        let (f3, _) = frame(3, h2);
+        for (first, frame) in [(1, f1), (2, f2), (3, f3)] {
+            assert!(queue.give(DiskOp::Append { first, frame }).is_some());
+            assert_eq!(wait_done(&inbox), DiskDone::Done);
+        }
+        assert!(disk.dir("log").exists(&batch_file(1)).unwrap());
+
+        // Acquire ReleaseHold and directly enqueue a DiskOp::Release (modeling
+        // boot recovery, snapshot install, or an already-queued release).
+        let hold = ReleaseGate::acquire(gate.clone());
+        assert!(queue.give(DiskOp::Release { upto: 1 }).is_some());
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            disk.dir("log").exists(&batch_file(1)).unwrap(),
+            "batch 1 must not be removed while ReleaseHold is active"
+        );
+        let mut pending = VecDeque::new();
+        inbox.take_disk(&mut pending);
+        assert!(
+            pending.is_empty(),
+            "release must not complete while held: {pending:?}"
+        );
+
+        // Dropping ReleaseHold wakes disk_loop immediately and finishes release.
+        drop(hold);
+        assert_eq!(wait_done(&inbox), DiskDone::Done);
+        assert!(
+            !disk.dir("log").exists(&batch_file(1)).unwrap(),
+            "batch 1 should be removed after ReleaseHold drops"
+        );
+
+        // Stopping the queue while a Release is held exits cleanly without
+        // unlinking batch 2 or deadlocking.
+        let hold2 = ReleaseGate::acquire(gate);
+        assert!(queue.give(DiskOp::Release { upto: 2 }).is_some());
+        std::thread::sleep(Duration::from_millis(30));
+        queue.stop();
+        handle.join().expect("disk_loop exits cleanly on stop");
+        assert!(
+            disk.dir("log").exists(&batch_file(2)).unwrap(),
+            "batch 2 must remain intact when stopped under ReleaseHold"
+        );
+        drop(hold2);
     }
 }

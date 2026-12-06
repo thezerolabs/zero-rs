@@ -660,6 +660,30 @@ impl ReleaseGate {
         *active += 1;
         Some(ReleaseGuard { gate: self })
     }
+
+    /// Waits until no [`ReleaseHold`] is active and enters a release scope, or
+    /// returns `None` if `stop()` becomes `true` while waiting.
+    pub(crate) fn enter_or_stop(
+        &self,
+        poll: Duration,
+        mut stop: impl FnMut() -> bool,
+    ) -> Option<ReleaseGuard<'_>> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while self.is_held() {
+            if stop() {
+                return None;
+            }
+            active = match self.done.wait_timeout(active, poll) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        *active += 1;
+        Some(ReleaseGuard { gate: self })
+    }
 }
 
 /// Active follower log-release scope guarded against concurrent [`ReleaseHold`]
@@ -702,7 +726,17 @@ impl std::fmt::Debug for ReleaseHold {
 
 impl Drop for ReleaseHold {
     fn drop(&mut self) {
-        self.gate.holds.fetch_sub(1, Ordering::Release);
+        if self.gate.holds.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Acquire and release `active` before notifying so a thread checking
+            // `is_held()` in `enter_or_stop` cannot miss the wakeup.
+            let active = self
+                .gate
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            drop(active);
+            self.gate.done.notify_all();
+        }
     }
 }
 

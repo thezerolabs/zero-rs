@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -19,14 +19,16 @@ use zero_rs_runtime::dir_tools::{
 use zero_rs_runtime::{DirStorage, Outcome, Runtime};
 use zr_base::crc32c;
 use zr_blob::{BlobConfig, FileBlobStore};
-use zr_core::{BlobStore, Lsn, Records, ViewBatch, ViewStore};
-use zr_io::{ReadOnlyDir, StdDir, StdOptions};
-use zr_store::batches::{BATCH_AT, BatchStore, batch_file};
+use zr_core::{BlobStore, Log, Lsn, Records, ViewBatch, ViewStore};
+use zr_io::{Dir, ReadOnlyDir, StdDir, StdOptions};
+use zr_store::batches::{BATCH_AT, BatchStore, DOUBT_MARK, batch_file};
+use zr_store::segments::{PARK_DIR, SegmentStore, Shape};
 use zr_store::{FileViewStore, ViewConfig};
 use zr_testkit::ledger::{Command, Ledger, Query};
 use zr_wal::batch::encode_batch;
 use zr_wal::{
-    SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, Superblock, SuperblockState, verify_superblock,
+    LogSecret, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, Superblock, SuperblockState, Wal, WalConfig,
+    verify_superblock,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -682,4 +684,618 @@ fn find_any_blob(blobs_root: &Path) -> PathBuf {
         }
     }
     panic!("no blob file found in {}", blobs_root.display());
+}
+
+fn sha256_file_entry(root: &Path, rel: &str) -> zero_rs_runtime::dir_tools::ManifestFile {
+    let bytes = fs::read(root.join(rel)).unwrap();
+    let mut h = zr_blob::StreamSha256::new();
+    h.update(&bytes);
+    zero_rs_runtime::dir_tools::ManifestFile {
+        path: rel.to_string(),
+        len: bytes.len() as u64,
+        sha256: h.finish_hex(),
+    }
+}
+
+fn sign_raw_manifest(body: &str) -> String {
+    let mut h = zr_blob::StreamSha256::new();
+    h.update(body.as_bytes());
+    format!("{body}sha256 {}\n", h.finish_hex())
+}
+
+fn encode_doubt_mark(entries: &[u64]) -> Vec<u8> {
+    let mut sector = [0u8; 512];
+    sector[0..8].copy_from_slice(b"zr-doubt");
+    sector[8..10].copy_from_slice(&1u16.to_le_bytes());
+    sector[10..12].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (i, &first) in entries.iter().enumerate() {
+        let at = 16 + i * 8;
+        sector[at..at + 8].copy_from_slice(&first.to_le_bytes());
+    }
+    let crc = zr_base::crc::crc32c_append(crc32c(&sector[..12]), &sector[16..512]);
+    sector[12..16].copy_from_slice(&crc.to_le_bytes());
+    let mut out = vec![0u8; 4096 + 512];
+    out[0..512].copy_from_slice(&sector);
+    out[4096..4096 + 512].copy_from_slice(&sector);
+    out
+}
+
+#[test]
+fn restore_checks_partitions_match_and_reseals_all_restored_replica_dirs() {
+    let tmp = TempDir::new("restore-reseal-all");
+    let src = tmp.path().join("src");
+    make_replica_dir(&src);
+    // Add a second active (recovering = false) replica superblock under p0001.
+    let tmp_p1 = tmp.path().join("p1");
+    make_replica_dir(&tmp_p1);
+    copy_tree(&tmp_p1.join("p0000"), &src.join("p0001"));
+
+    // 1. Mismatch between restored `partitions` file ("2") and manifest (`partitions: 1`) is refused.
+    let bak_mismatch = tmp.path().join("bak-mismatch");
+    copy_tree(&src, &bak_mismatch);
+    fs::write(bak_mismatch.join("partitions"), b"2\n").unwrap();
+    let m_mismatch = BackupManifest {
+        partitions: 1,
+        routing: "none".to_string(),
+        live: false,
+        partition_entries: vec![],
+        files: vec![
+            sha256_file_entry(&bak_mismatch, "partitions"),
+            sha256_file_entry(&bak_mismatch, "p0000/replica/meta/superblock"),
+            sha256_file_entry(&bak_mismatch, "p0000/replica/meta/superblock.1"),
+            sha256_file_entry(&bak_mismatch, "p0001/replica/meta/superblock"),
+            sha256_file_entry(&bak_mismatch, "p0001/replica/meta/superblock.1"),
+        ],
+    };
+    fs::write(bak_mismatch.join("manifest"), m_mismatch.encode()).unwrap();
+    let dst_mismatch = tmp.path().join("dst-mismatch");
+    let err = restore_dir(&bak_mismatch, &dst_mismatch).unwrap_err();
+    assert!(err.to_string().contains("does not match manifest"), "{err}");
+    assert!(!dst_mismatch.exists(), "failed restore must roll back dst");
+
+    // 2. Even when `partitions` is "1" matching manifest, an extra restored
+    // `p0001/replica/meta` directory (outside `0..manifest.partitions` and
+    // absent from `partition_entries`) MUST still be resealed `recovering = true`.
+    let bak_extra = tmp.path().join("bak-extra");
+    copy_tree(&src, &bak_extra);
+    fs::write(bak_extra.join("partitions"), b"1\n").unwrap();
+    let m_extra = BackupManifest {
+        partitions: 1,
+        routing: "none".to_string(),
+        live: false,
+        partition_entries: vec![],
+        files: vec![
+            sha256_file_entry(&bak_extra, "partitions"),
+            sha256_file_entry(&bak_extra, "p0000/replica/meta/superblock"),
+            sha256_file_entry(&bak_extra, "p0000/replica/meta/superblock.1"),
+            sha256_file_entry(&bak_extra, "p0001/replica/meta/superblock"),
+            sha256_file_entry(&bak_extra, "p0001/replica/meta/superblock.1"),
+        ],
+    };
+    fs::write(bak_extra.join("manifest"), m_extra.encode()).unwrap();
+    let dst_extra = tmp.path().join("dst-extra");
+    let report = restore_dir(&bak_extra, &dst_extra).unwrap();
+    assert_eq!(report.replicas_marked_recovering, vec![0, 1]);
+    for pname in ["p0000", "p0001"] {
+        let meta = StdDir::open(
+            dst_extra.join(pname).join("replica/meta"),
+            StdOptions::default(),
+        )
+        .unwrap();
+        let sb = Superblock::open(meta).unwrap();
+        assert!(sb.state().recovering, "{pname} must be marked recovering");
+    }
+}
+
+#[test]
+fn rejects_intermediate_symlinks_and_oversized_manifest() {
+    let tmp = TempDir::new("symlinks");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+
+    // 1. Intermediate symlink inside `backup` (`backup/p0000 -> outside`).
+    let bak = tmp.path().join("bak");
+    fs::create_dir_all(&bak).unwrap();
+    fs::write(bak.join("partitions"), b"1\n").unwrap();
+    symlink(&outside, bak.join("p0000")).unwrap();
+    let mut h = zr_blob::StreamSha256::new();
+    h.update(b"top-secret");
+    let manifest = BackupManifest {
+        partitions: 1,
+        routing: "none".to_string(),
+        live: false,
+        partition_entries: vec![],
+        files: vec![
+            sha256_file_entry(&bak, "partitions"),
+            zero_rs_runtime::dir_tools::ManifestFile {
+                path: "p0000/secret.txt".to_string(),
+                len: 10,
+                sha256: h.finish_hex(),
+            },
+        ],
+    };
+    fs::write(bak.join("manifest"), manifest.encode()).unwrap();
+    let dst = tmp.path().join("dst-sym");
+    assert!(restore_dir(&bak, &dst).is_err());
+    assert!(!dst.exists());
+
+    // 2. Symlinked manifest is refused.
+    let bak_m = tmp.path().join("bak-manifest-link");
+    fs::create_dir_all(&bak_m).unwrap();
+    symlink(bak.join("manifest"), bak_m.join("manifest")).unwrap();
+    assert!(restore_dir(&bak_m, &tmp.path().join("dst-mlink")).is_err());
+
+    // 3. Intermediate symlink inside `src` is refused by backup_dir.
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("p0000")).unwrap();
+    fs::write(src.join("partitions"), b"1\n").unwrap();
+    symlink(&outside, src.join("p0000/log")).unwrap();
+    assert!(
+        backup_dir(
+            &src,
+            &tmp.path().join("dst-src-sym"),
+            &BackupOptions::default()
+        )
+        .is_err()
+    );
+
+    // 4. Oversized sparse manifest (> 64 MiB) is refused without unbounded read.
+    let bak_big = tmp.path().join("bak-big");
+    fs::create_dir_all(&bak_big).unwrap();
+    let mf = fs::File::create(bak_big.join("manifest")).unwrap();
+    mf.set_len((64 << 20) + 16).unwrap();
+    drop(mf);
+    let err = restore_dir(&bak_big, &tmp.path().join("dst-big")).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn huge_partition_count_does_not_oom_or_stall() {
+    let tmp = TempDir::new("huge-parts");
+    let data = tmp.path().join("data");
+    make_replica_dir(&data);
+    fs::write(data.join("partitions"), format!("{}\n", u32::MAX)).unwrap();
+
+    let started = Instant::now();
+    let vr = verify_dir(&data, &VerifyOptions::default()).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!vr.is_clean());
+    assert_eq!(vr.partitions, Some(u32::MAX));
+    assert!(
+        vr.findings
+            .iter()
+            .any(|f| f.path == "partitions" && f.detail.contains("additional partition")),
+        "{}",
+        vr.render_text()
+    );
+
+    let err = backup_dir(&data, &tmp.path().join("bak"), &BackupOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("p0001"), "{err}");
+
+    // restore_dir with manifest.partitions == u32::MAX completes rapidly and still reseals p0000.
+    let bak = tmp.path().join("bak-huge");
+    copy_tree(&data, &bak);
+    let manifest = BackupManifest {
+        partitions: u32::MAX,
+        routing: "none".to_string(),
+        live: false,
+        partition_entries: vec![],
+        files: vec![
+            sha256_file_entry(&bak, "partitions"),
+            sha256_file_entry(&bak, "p0000/replica/meta/superblock"),
+            sha256_file_entry(&bak, "p0000/replica/meta/superblock.1"),
+        ],
+    };
+    fs::write(bak.join("manifest"), manifest.encode()).unwrap();
+    let dst = tmp.path().join("dst-huge");
+    let t0 = Instant::now();
+    let rr = restore_dir(&bak, &dst).unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert_eq!(rr.replicas_marked_recovering, vec![0]);
+}
+
+#[test]
+fn rejects_nested_multilevel_symlink_and_external_store_destinations() {
+    let tmp = TempDir::new("distinct");
+    let src = tmp.path().join("src");
+    let blobs = tmp.path().join("ext-blobs");
+    let views = tmp.path().join("ext-views");
+    populate_node(&src, &[("alice", 10)], 4);
+    fs::create_dir_all(&blobs).unwrap();
+    fs::create_dir_all(&views).unwrap();
+
+    // Multi-level non-existent path inside src.
+    let err = backup_dir(&src, &src.join("a/b/c"), &BackupOptions::default()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+
+    // Symlink pointing to src with multi-level non-existent tail.
+    let link = tmp.path().join("link-to-src");
+    symlink(&src, &link).unwrap();
+    let err = backup_dir(&src, &link.join("a/b/c"), &BackupOptions::default()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+
+    // Destination inside explicit opts.blobs or opts.views.
+    let opts = BackupOptions {
+        blobs: Some(blobs.clone()),
+        views: vec![views.clone()],
+        ..BackupOptions::default()
+    };
+    let err_b = backup_dir(&src, &blobs.join("nested/bak"), &opts).unwrap_err();
+    assert_eq!(err_b.kind(), std::io::ErrorKind::InvalidInput, "{err_b}");
+    let err_v = backup_dir(&src, &views.join("nested/bak"), &opts).unwrap_err();
+    assert_eq!(err_v.kind(), std::io::ErrorKind::InvalidInput, "{err_v}");
+
+    // Valid nested backup creates & syncs intermediate ancestors cleanly.
+    let bak = tmp.path().join("new-a/new-b/bak");
+    backup_dir(&src, &bak, &BackupOptions::default()).unwrap();
+    assert!(bak.join("manifest").is_file());
+
+    // restore_dir into multi-level non-existent subdir of backup is refused.
+    let err_r = restore_dir(&bak, &bak.join("x/y/z")).unwrap_err();
+    assert_eq!(err_r.kind(), std::io::ErrorKind::InvalidInput, "{err_r}");
+
+    // Failed restore into nested non-existent destination rolls back created ancestors.
+    let bad_bak = tmp.path().join("bad-bak");
+    copy_tree(&bak, &bad_bak);
+    let any_seg = first_matching(&bad_bak.join("p0000/log"), ".seg");
+    flip_byte(&any_seg, 70, 0x01);
+    let nested_dst = tmp.path().join("roll-a/roll-b/dst");
+    assert!(restore_dir(&bad_bak, &nested_dst).is_err());
+    assert!(!tmp.path().join("roll-a").exists());
+}
+
+#[test]
+fn drop_prepared_direct_log_dir_respects_enclosing_node_lock() {
+    let tmp = TempDir::new("gap-lock");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(data.join("p0000/log")).unwrap();
+    fs::write(data.join("partitions"), b"1\n").unwrap();
+
+    // Format-1 segment 1, missing segment 2, blank prepared segment 3.
+    let seg_size = 4096u64;
+    let mut seg = vec![0u8; seg_size as usize];
+    seg[0..8].copy_from_slice(b"ZRWAL\0\0\x01");
+    seg[8..16].copy_from_slice(&1u64.to_le_bytes());
+    seg[16..24].copy_from_slice(&1u64.to_le_bytes());
+    seg[24..32].copy_from_slice(&seg_size.to_le_bytes());
+    let hcrc = crc32c(&seg[..60]);
+    seg[60..64].copy_from_slice(&hcrc.to_le_bytes());
+    fs::write(data.join("p0000/log/0000000001.seg"), &seg).unwrap();
+    fs::write(
+        data.join("p0000/log/0000000003.seg"),
+        vec![0u8; seg_size as usize],
+    )
+    .unwrap();
+
+    // Hold `<data>/lock` exclusively, then target `<data>/p0000/log` directly.
+    let root_dir = StdDir::open(&data, StdOptions::default()).unwrap();
+    let (guard, _) = root_dir.lock_anywhere("lock").unwrap();
+    let guard = guard.expect("lock held");
+    let err = drop_prepared_above_gap(&data.join("p0000/log"), &DropPreparedOptions::default())
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+    assert!(data.join("p0000/log/0000000003.seg").exists());
+
+    // Releasing the lock lets direct cleanup succeed.
+    drop(guard);
+    let done =
+        drop_prepared_above_gap(&data.join("p0000/log"), &DropPreparedOptions::default()).unwrap();
+    assert_eq!(done.removed_segments, vec![3]);
+    assert!(!data.join("p0000/log/0000000003.seg").exists());
+}
+
+#[test]
+fn backup_and_restore_handle_reused_segments_and_pooled_spare() {
+    let tmp = TempDir::new("wal-reuse-backup");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("p0000/log")).unwrap();
+    fs::create_dir_all(src.join("p0000/snap")).unwrap();
+    fs::write(src.join("partitions"), b"1\n").unwrap();
+
+    let log_dir = StdDir::open(src.join("p0000/log"), StdOptions::default()).unwrap();
+    let mut wal = Wal::open_with_secret(
+        log_dir,
+        WalConfig {
+            segment_size: 8192,
+            reuse_segments: 6,
+        },
+        LogSecret::new(0x0102_0304_aabb_ccdd),
+    )
+    .unwrap();
+    let wal_append = |wal: &mut Wal, payload: &[u8]| -> Lsn {
+        let mut recs = Records::new();
+        recs.push(payload);
+        zr_core::Log::begin_append(wal, &recs).unwrap();
+        loop {
+            if let Some(res) = zr_core::Log::poll_append(wal) {
+                return res.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    for round in 0..32u8 {
+        let mut payload = vec![0x42u8.wrapping_add(round); 2400];
+        payload[0] = round;
+        let lsn = wal_append(&mut wal, &payload);
+        if round % 2 == 1 {
+            zr_core::Log::release_before(&mut wal, lsn).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    // Wait briefly so background pool rename into `last_seq + 1` completes before close.
+    std::thread::sleep(Duration::from_millis(50));
+    let last = wal_append(&mut wal, b"tail");
+    wal.close().unwrap();
+
+    // Confirm segment reuse actually produced at least one kind-1 format-5 segment.
+    let seg_files: Vec<PathBuf> = fs::read_dir(src.join("p0000/log"))
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            p.extension().is_some_and(|x| x == "seg").then_some(p)
+        })
+        .collect();
+    assert!(
+        seg_files.iter().any(|p| {
+            let b = fs::read(p).unwrap();
+            b.len() >= 64 && b[..8] == *b"ZRWAL\0\0\x05" && b[56] == 1
+        }),
+        "expected at least one recycled kind-1 format-5 segment"
+    );
+
+    // Add a snapshot covering the released log prefix.
+    let snap_dir = StdDir::open(src.join("p0000/snap"), StdOptions::default()).unwrap();
+    let mut snap_store = zr_store::FileSnapshotStore::open(snap_dir, 2).unwrap();
+    zr_core::SnapshotStore::save(&mut snap_store, last, b"snap-state").unwrap();
+    drop(snap_store);
+
+    let vr = verify_dir(&src, &VerifyOptions::default()).unwrap();
+    assert!(vr.is_clean(), "{}", vr.render_text());
+
+    let bak_off = tmp.path().join("bak-off");
+    backup_dir(&src, &bak_off, &BackupOptions::default()).unwrap();
+    let dst_off = tmp.path().join("dst-off");
+    restore_dir(&bak_off, &dst_off).unwrap();
+    let vr_off = verify_dir(&dst_off, &VerifyOptions::default()).unwrap();
+    assert!(vr_off.is_clean(), "{}", vr_off.render_text());
+
+    // Also check two concurrent offline backups hold shared locks cleanly,
+    // while an active exclusive lock refuses offline backup with WouldBlock.
+    let bak_sh1 = tmp.path().join("bak-sh1");
+    let bak_sh2 = tmp.path().join("bak-sh2");
+    fs::write(src.join("lock"), b"").unwrap();
+    let held_sh = StdDir::try_lock_shared_existing(&src, "lock")
+        .unwrap()
+        .expect("shared lock");
+    backup_dir(&src, &bak_sh1, &BackupOptions::default()).unwrap();
+    drop(held_sh);
+    let src_std = StdDir::open(&src, StdOptions::default()).unwrap();
+    let (held_ex, _) = src_std.lock_anywhere("lock").unwrap();
+    let held_ex = held_ex.expect("exclusive lock");
+    assert_eq!(
+        backup_dir(&src, &bak_sh2, &BackupOptions::default())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(held_ex);
+
+    let bak_live = tmp.path().join("bak-live");
+    backup_dir(
+        &src,
+        &bak_live,
+        &BackupOptions {
+            allow_live: true,
+            ..BackupOptions::default()
+        },
+    )
+    .unwrap();
+    let dst_live = tmp.path().join("dst-live");
+    restore_dir(&bak_live, &dst_live).unwrap();
+    let vr_live = verify_dir(&dst_live, &VerifyOptions::default()).unwrap();
+    assert!(vr_live.is_clean(), "{}", vr_live.render_text());
+}
+
+#[test]
+fn live_replica_backup_refuses_legacy_copies_doubt_mark_and_flags_missing_snap() {
+    let tmp = TempDir::new("replica-live-checks");
+    let src = tmp.path().join("src");
+    make_replica_dir(&src);
+
+    // 1. Live replica backup copies `doubt.mark` when present.
+    let mark_bytes = encode_doubt_mark(&[1]);
+    fs::write(
+        src.join("p0000/replica/batches").join(DOUBT_MARK),
+        &mark_bytes,
+    )
+    .unwrap();
+    let bak = tmp.path().join("bak-live");
+    let m = backup_dir(
+        &src,
+        &bak,
+        &BackupOptions {
+            allow_live: true,
+            ..BackupOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        m.files
+            .iter()
+            .any(|f| f.path == format!("p0000/replica/batches/{DOUBT_MARK}")),
+        "{:?}",
+        m.files
+    );
+    let dst = tmp.path().join("dst-live");
+    restore_dir(&bak, &dst).unwrap();
+    assert_eq!(
+        fs::read(dst.join("p0000/replica/batches").join(DOUBT_MARK)).unwrap(),
+        mark_bytes
+    );
+    // Offline verify flags the non-empty doubt.mark.
+    let vr_mark = verify_dir(&src, &VerifyOptions::default()).unwrap();
+    assert!(
+        vr_mark
+            .findings
+            .iter()
+            .any(|f| f.path.ends_with(DOUBT_MARK))
+    );
+    fs::remove_file(src.join("p0000/replica/batches").join(DOUBT_MARK)).unwrap();
+
+    // 2. Live replica backup refuses legacy `.batch` files with Unsupported.
+    fs::write(
+        src.join("p0000/replica/batches/00000000000000000002.batch"),
+        b"legacy",
+    )
+    .unwrap();
+    let err = backup_dir(
+        &src,
+        &tmp.path().join("bak-legacy"),
+        &BackupOptions {
+            allow_live: true,
+            ..BackupOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+    fs::remove_file(src.join("p0000/replica/batches/00000000000000000002.batch")).unwrap();
+
+    // 3. Missing `p0000/replica/snap` when `superblock.base > 0` is flagged.
+    let meta = StdDir::open(src.join("p0000/replica/meta"), StdOptions::default()).unwrap();
+    let mut sb = Superblock::open(meta).unwrap();
+    let mut st = *sb.state();
+    st.base = Lsn(1);
+    st.base_chain_hash = st.commit_chain_hash;
+    sb.begin_write(&st, None).unwrap();
+    while sb.write_step().unwrap().is_none() {}
+    drop(sb);
+    fs::remove_dir_all(src.join("p0000/replica/snap")).unwrap();
+    let vr_nosnap = verify_dir(&src, &VerifyOptions::default()).unwrap();
+    assert!(
+        vr_nosnap.findings.iter().any(
+            |f| f.path == "p0000/replica/snap" && f.detail.contains("released base position 1")
+        ),
+        "{}",
+        vr_nosnap.render_text()
+    );
+}
+
+#[test]
+fn segment_replica_backup_and_restore_include_park_subdir() {
+    let tmp = TempDir::new("replica-seg-park");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("p0000/replica/meta")).unwrap();
+    fs::create_dir_all(src.join("p0000/replica/batches")).unwrap();
+    fs::create_dir_all(src.join("p0000/replica/snap")).unwrap();
+    fs::write(src.join("partitions"), b"1\n").unwrap();
+
+    let meta = StdDir::open(src.join("p0000/replica/meta"), StdOptions::default()).unwrap();
+    let log = StdDir::open(src.join("p0000/replica/batches"), StdOptions::default()).unwrap();
+    let shape = Shape::new(4096, 16, LogSecret::new(0x1122_3344_5566_7788), 55).unwrap();
+    SegmentStore::format(&*log, meta.clone(), 55, 0).unwrap();
+    let (mut store, _, _) = SegmentStore::boot(log, meta, shape).unwrap();
+
+    let mut parent = 0u64;
+    for first in 1..=3u64 {
+        let mut recs = Records::new();
+        recs.push(format!("seg-{first}").as_bytes());
+        let mut frame = Vec::new();
+        parent = encode_batch(&mut frame, Lsn(first), 1, parent, &recs);
+        assert_eq!(
+            store.run(zr_cluster::DiskOp::Append {
+                first,
+                frame: bytes::Bytes::from(frame),
+            }),
+            zr_cluster::DiskDone::Done
+        );
+    }
+    // Remove batch 2 so batch 3 is moved into `batches/park/`.
+    assert_eq!(
+        store.run(zr_cluster::DiskOp::Remove { first: 2, last: 2 }),
+        zr_cluster::DiskDone::Done
+    );
+    drop(store);
+
+    let park_frame = format!("p0000/replica/batches/{PARK_DIR}/{}", batch_file(3));
+    assert!(src.join(&park_frame).is_file());
+
+    // Live backup copies `park/00000000000000000003.frame` (and re-verifies it).
+    let bak = tmp.path().join("bak-seg");
+    let manifest = backup_dir(
+        &src,
+        &bak,
+        &BackupOptions {
+            allow_live: true,
+            ..BackupOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        manifest.files.iter().any(|f| f.path == park_frame),
+        "{:?}",
+        manifest.files
+    );
+    let dst = tmp.path().join("dst-seg");
+    let rr = restore_dir(&bak, &dst).unwrap();
+    assert_eq!(rr.replicas_marked_recovering, vec![0]);
+    assert!(dst.join(&park_frame).is_file());
+
+    // Legacy `.batch` inside `park/` is refused even in live mode.
+    fs::write(
+        src.join(format!(
+            "p0000/replica/batches/{PARK_DIR}/00000000000000000009.batch"
+        )),
+        b"legacy",
+    )
+    .unwrap();
+    let err = backup_dir(
+        &src,
+        &tmp.path().join("bak-seg-legacy"),
+        &BackupOptions {
+            allow_live: true,
+            ..BackupOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+}
+
+#[test]
+fn manifest_saturates_total_bytes_and_rejects_duplicates_and_crlf() {
+    let huge = BackupManifest {
+        partitions: 1,
+        routing: "none".to_string(),
+        live: false,
+        partition_entries: vec![],
+        files: vec![
+            zero_rs_runtime::dir_tools::ManifestFile {
+                path: "a".to_string(),
+                len: u64::MAX,
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    .to_string(),
+            },
+            zero_rs_runtime::dir_tools::ManifestFile {
+                path: "b".to_string(),
+                len: 10,
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    .to_string(),
+            },
+        ],
+    };
+    assert_eq!(huge.total_bytes(), u64::MAX);
+
+    for bad_body in [
+        "ZRBK 1\npartitions 1\npartitions 2\nrouting none\nmode stopped\n",
+        "ZRBK 1\npartitions 1\nrouting none\nrouting none\nmode stopped\n",
+        "ZRBK 1\npartitions 1\nrouting none\nmode stopped\nmode live\n",
+        "ZRBK 1\npartitions 1\nrouting none\nmode stopped\npartition 0 kind single snapshot 0 log_first 0 log_last 0\npartition 0 kind single snapshot 0 log_first 0 log_last 0\n",
+        "ZRBK 1\r\npartitions 1\r\nrouting none\r\nmode stopped\r\n",
+    ] {
+        let signed = sign_raw_manifest(bad_body);
+        assert!(
+            BackupManifest::decode(&signed).is_err(),
+            "expected error for manifest:\n{bad_body:?}"
+        );
+    }
 }
