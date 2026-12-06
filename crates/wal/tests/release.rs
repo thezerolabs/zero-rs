@@ -400,6 +400,25 @@ fn a_log_that_has_stopped_releases_nothing_and_makes_no_call() {
 }
 
 #[test]
+fn a_reader_says_where_the_log_starts_as_the_log_does_before_and_after_releases() {
+    let (disk, clock) = sim(3);
+    let (mut wal, count) = filled(&disk, &clock, 22);
+    let mut reader = wal.reader().unwrap();
+    assert_eq!(wal.first(), Lsn(1));
+    assert_eq!(reader.first(), Some(Lsn(1)));
+    // Released by the reader: every reader says so at once, as the log does.
+    reader.release_before(Lsn(count / 2)).unwrap();
+    let first = wal.first();
+    assert!(first > Lsn(1) && first <= Lsn(count / 2), "{first:?}");
+    assert_eq!(reader.first(), Some(first));
+    assert_eq!(wal.reader().unwrap().first(), Some(first));
+    // Released by the log itself.
+    wal.release_before(Lsn(count - 1)).unwrap();
+    assert!(wal.first() > first);
+    assert_eq!(reader.first(), Some(wal.first()));
+}
+
+#[test]
 fn a_reader_in_a_segment_that_is_released_under_it_never_reports_damage() {
     for seed in 0..40 {
         let (disk, clock) = sim(seed);

@@ -334,6 +334,13 @@ pub trait LogReader: Send + 'static {
     /// same as [`Log::release_before`], but from this reader's thread, so
     /// that removing files never holds up the writer.
     fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError>;
+
+    /// The position of the first record the log still holds, as of now, as
+    /// [`Log::first`] gives it, or `None` if this reader cannot tell. A
+    /// reader that does not say gives `None`.
+    fn first(&self) -> Option<Lsn> {
+        None
+    }
 }
 
 #[cfg(test)]

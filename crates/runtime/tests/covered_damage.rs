@@ -710,3 +710,51 @@ fn a_resume_from_before_damage_in_the_log_ends_at_the_damage_each_time_and_healt
     }
     runtime.shutdown();
 }
+
+#[test]
+fn the_note_of_damage_a_catch_up_met_goes_once_a_later_snapshot_lets_its_segment_go() {
+    let disk = disk();
+    let (last, last_first, _) = written_in(&disk, 1);
+    snapshot_at(&disk, last_first - 1, last);
+    let damaged = damage_before_last(&disk);
+    let damaged_first = first_of(&disk, &damaged);
+    // Nothing of the log goes before the first snapshot this start takes,
+    // and none falls due before the deposits below.
+    let runtime = started(&disk, SOON, false);
+    let handle = runtime.handle();
+    let mut subscription = handle.subscribe_after("account-1", Position::default());
+    assert!(matches!(
+        subscription.recv_timeout(LONG),
+        Ok(Some(Outcome::Subscribed { .. }))
+    ));
+    let (_, end) = to_its_end(&mut subscription);
+    assert!(
+        matches!(
+            &end,
+            Outcome::Ended { refusal, .. }
+                if refusal.code == RefusalCode::Damaged
+                    && refusal.boundary == Some(Lsn(damaged_first))
+        ),
+        "{end:?}"
+    );
+    assert!(said(&handle, "catch-up").is_some());
+
+    // The first snapshot this start takes keeps the log from the one it
+    // started from, which covers the damaged segment: the segment goes,
+    // and with it the note.
+    let mut at = 0;
+    wait_for("the damaged segment to be let go", || {
+        at += 1;
+        deposit(&handle, &format!("account-{}", at % 7));
+        !headed(&disk).iter().any(|(name, _)| *name == damaged)
+    });
+    wait_for("the note of the damage to go", || {
+        said(&handle, "catch-up").is_none()
+    });
+    let health = handle.health();
+    assert!(health.followers.is_empty(), "{health:?}");
+    // What the start reported of the same damage stays until the next
+    // start, as before.
+    assert_eq!(health.log_damage.len(), 1, "{health:?}");
+    runtime.shutdown();
+}

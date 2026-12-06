@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use zr_base::Rng;
@@ -35,6 +35,10 @@ fn refused(outcome: &Out, code: RefusalCode) -> bool {
     outcome.refusal().is_some_and(|r| r.code == code)
 }
 
+/// What a reader hands out for a record whose checksum passed but which
+/// cannot be decoded: no version of a record starts with this byte.
+const GARBLED: [u8; 12] = [0xee; 12];
+
 /// A log reader that counts its reads, over a log that can be made to read
 /// as damaged.
 struct Counting {
@@ -44,6 +48,11 @@ struct Counting {
     /// the damage whole and fails at it, as a log's own reader does at a
     /// batch that fails its checksum.
     damaged: Arc<AtomicU64>,
+    /// Whether a read fails at `damaged` with an I/O error instead, as a
+    /// disk that fails to read does.
+    io: Arc<AtomicBool>,
+    /// The position of a record handed out as [`GARBLED`], if not 0.
+    garbled: Arc<AtomicU64>,
 }
 
 impl LogReader for Counting {
@@ -59,18 +68,26 @@ impl LogReader for Counting {
     ) -> Result<Lsn, LogError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let damaged = Lsn(self.damaged.load(Ordering::Relaxed));
-        if damaged == Lsn::ZERO {
-            return self.inner.read(from, max, visit);
-        }
-        let damage = || LogError::Corrupt {
-            lsn: damaged,
-            detail: "batch header fails its checksum".into(),
+        let garbled = Lsn(self.garbled.load(Ordering::Relaxed));
+        let io = self.io.load(Ordering::Relaxed);
+        let damage = || {
+            if io {
+                LogError::Io(std::io::Error::other("the disk failed a read"))
+            } else {
+                LogError::Corrupt {
+                    lsn: damaged,
+                    detail: "batch header fails its checksum".into(),
+                }
+            }
         };
         let mut met = false;
         let read = self.inner.read(from, max, &mut |lsn, payload| {
-            if lsn >= damaged {
+            if damaged != Lsn::ZERO && lsn >= damaged {
                 met = true;
                 return Err(damage());
+            }
+            if lsn == garbled {
+                return visit(lsn, &GARBLED);
             }
             visit(lsn, payload)
         });
@@ -105,6 +122,11 @@ struct Rig {
     reads: Arc<AtomicUsize>,
     /// Where the log reads as damaged, if not 0.
     damaged: Arc<AtomicU64>,
+    /// Whether the log fails to read there with an I/O error instead.
+    io: Arc<AtomicBool>,
+    /// The position of a record that reads whole and cannot be decoded, if
+    /// not 0.
+    garbled: Arc<AtomicU64>,
 }
 
 impl Rig {
@@ -117,12 +139,16 @@ impl Rig {
         let e: E = Engine::open(Arc::new(Ledger), (), Box::new(log.reopen()), None, cfg).unwrap();
         let reads = Arc::new(AtomicUsize::new(0));
         let damaged = Arc::new(AtomicU64::new(0));
+        let io = Arc::new(AtomicBool::new(false));
+        let garbled = Arc::new(AtomicU64::new(0));
         let readers: Vec<Box<dyn LogReader>> = (0..2)
             .map(|_| {
                 Box::new(Counting {
                     inner: e.reader().unwrap(),
                     reads: reads.clone(),
                     damaged: damaged.clone(),
+                    io: io.clone(),
+                    garbled: garbled.clone(),
                 }) as Box<dyn LogReader>
             })
             .collect();
@@ -140,6 +166,8 @@ impl Rig {
             gone: HashSet::new(),
             reads,
             damaged,
+            io,
+            garbled,
         }
     }
 
@@ -866,6 +894,69 @@ fn a_resume_from_before_damage_in_the_log_ends_with_the_same_damage_each_time() 
     assert!(ended_by_damage(&got[7], b"a", 17), "{got:?}");
     assert_eq!(rig.e.stats().lagged, 0, "none of them was told it lagged");
     assert_eq!(rig.e.stats().subscriptions, 0, "nothing is left behind");
+}
+
+/// The positions of the items in `got`, which are all items.
+fn items_of(got: &[Out]) -> Vec<Lsn> {
+    got.iter()
+        .map(|outcome| match outcome {
+            Outcome::Push { position, .. } => position.lsn,
+            other => panic!("an item was due, not {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_resume_over_a_record_that_cannot_be_decoded_ends_there_as_damaged_each_time() {
+    let mut rig = Rig::new(EngineConfig::default());
+    rig.write(b"a", 40);
+    // Its checksum passed: reading it again gives the same bytes, which
+    // still cannot be decoded. The subscriber is not told that it lagged,
+    // which would have it resume into the same record for ever.
+    rig.garbled.store(17, Ordering::Relaxed);
+    for token in 1..=2 {
+        // From well before the record, the items before it come first.
+        rig.e.subscribe_after(token, b"a", Lsn(10));
+        rig.settle();
+        let got = rig.got(token);
+        assert_eq!(got.len(), 8, "{got:?}");
+        assert_eq!(got[0], subscribed(10));
+        assert_eq!(items_of(&got[1..7]), (11..17).map(Lsn).collect::<Vec<_>>());
+        assert!(ended_by_damage(&got[7], b"a", 17), "{got:?}");
+    }
+    // Resumed after the last item before it, it ends there at once.
+    rig.e.subscribe_after(3, b"a", Lsn(16));
+    rig.settle();
+    let got = rig.got(3);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0], subscribed(16));
+    assert!(ended_by_damage(&got[1], b"a", 17), "{got:?}");
+    assert_eq!(rig.e.stats().lagged, 0, "none of them was told it lagged");
+    assert_eq!(rig.e.stats().subscriptions, 0, "nothing is left behind");
+    let damage = rig.f.take_damage();
+    assert_eq!(
+        damage.as_ref().map(|(at, _)| *at),
+        Some(Lsn(17)),
+        "{damage:?}"
+    );
+}
+
+#[test]
+fn a_resume_over_a_log_that_fails_a_read_with_an_io_error_still_lags() {
+    let mut rig = Rig::new(EngineConfig::default());
+    rig.write(b"a", 40);
+    // A disk that fails a read may read the next time.
+    rig.damaged.store(17, Ordering::Relaxed);
+    rig.io.store(true, Ordering::Relaxed);
+    rig.e.subscribe_after(1, b"a", Lsn(10));
+    rig.settle();
+    let got = rig.got(1);
+    assert_eq!(got.len(), 8, "{got:?}");
+    assert_eq!(got[0], subscribed(10));
+    assert_eq!(items_of(&got[1..7]), (11..17).map(Lsn).collect::<Vec<_>>());
+    assert_eq!(got[7], lagged(b"a", 16));
+    assert_eq!(rig.e.stats().lagged, 1);
+    assert_eq!(rig.f.take_damage(), None);
 }
 
 // ---- endings

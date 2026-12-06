@@ -196,7 +196,7 @@ impl<A: App> PartFollowers<A> {
                 // replaces it, as a panic's does: nothing here learns when
                 // a snapshot lets the damaged segment go, and a later
                 // catch-up that reads elsewhere says nothing of it.
-                if let Some(damage) = self.catch_up.take_damage() {
+                if let Some((_, damage)) = self.catch_up.take_damage() {
                     self.set_note(shared, CATCH_UP, Some(damage));
                 }
             }

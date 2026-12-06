@@ -386,9 +386,9 @@ pub struct CatchUpFollower<T> {
     turn: usize,
     used: u64,
     done: VecDeque<(u64, Lsn, CaughtUp)>,
-    /// The error of the last read that ended parts as damaged, until the
-    /// driver takes it for health.
-    damage: Option<String>,
+    /// The position and the error of the last read that ended parts as
+    /// damaged, until the driver takes them for health.
+    damage: Option<(Lsn, String)>,
     body: Vec<u8>,
     items: Vec<Bytes>,
 }
@@ -473,11 +473,11 @@ impl<T> CatchUpFollower<T> {
         self.done.pop_front()
     }
 
-    /// The error of the log that the last read to end parts as
-    /// [`CaughtUp::Damaged`] met, if one has since this was last called:
-    /// for the driver to show in health, as it shows the error a sink or a
-    /// view stops at.
-    pub fn take_damage(&mut self) -> Option<String> {
+    /// The position and the error of the log that the last read to end
+    /// parts as [`CaughtUp::Damaged`] met, if one has since this was last
+    /// called: for the driver to show in health, as it shows the error a
+    /// sink or a view stops at.
+    pub fn take_damage(&mut self) -> Option<(Lsn, String)> {
         self.damage.take()
     }
 
@@ -725,8 +725,10 @@ impl<T> CatchUpFollower<T> {
                     .into_iter()
                     .filter(|&k| failed.is_none_or(|at| self.jobs[k].next <= at))
                     .collect();
-                if !over.is_empty() && matches!(how, CaughtUp::Damaged(_)) {
-                    self.damage = Some(error.to_string());
+                if !over.is_empty()
+                    && let CaughtUp::Damaged(at) = how
+                {
+                    self.damage = Some((at, error.to_string()));
                 }
                 over.sort_unstable();
                 for k in over.into_iter().rev() {
