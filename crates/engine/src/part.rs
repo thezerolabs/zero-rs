@@ -303,7 +303,7 @@ impl<A: App> Core<A> {
         self.timers.in_order().find(|t| t.id == id)
     }
 
-    /// The entries of the system records applied ([`crate::system`]).
+    /// The entries of the system records applied.
     pub fn system(&self) -> &SystemTable {
         &self.system
     }
