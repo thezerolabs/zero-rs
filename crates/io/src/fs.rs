@@ -15,8 +15,9 @@ pub const MAX_WRITES_IN_FLIGHT: usize = 16;
 /// A flat directory of files.
 ///
 /// Changes to the directory itself (creating, removing, renaming and
-/// linking files) are durable only after [`Dir::sync`] returns. File names
-/// are single path components; see [`check_name`].
+/// linking files, and creating subdirectories) are durable only after
+/// [`Dir::sync`] returns. File names are single path components; see
+/// [`check_name`].
 pub trait Dir: Send + Sync + 'static {
     /// The names of the files in the directory, in no particular order.
     fn list(&self) -> io::Result<Vec<String>>;
@@ -53,7 +54,8 @@ pub trait Dir: Send + Sync + 'static {
     }
 
     /// Makes the changes to this directory so far durable: files created,
-    /// removed, renamed, or linked into it.
+    /// removed, renamed, or linked into it, and subdirectories created in
+    /// it.
     fn sync(&self) -> io::Result<()>;
 
     /// Starts making the changes to this directory so far durable, as
@@ -69,7 +71,9 @@ pub trait Dir: Send + Sync + 'static {
         Box::new(Ready(Some(self.sync())))
     }
 
-    /// A directory inside this one, created if it does not exist.
+    /// A directory inside this one, created if it does not exist. A new
+    /// directory is on the disk only once this directory has been synced,
+    /// which the caller does.
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>>;
 
     /// Starts creating a file of `len` zero bytes that is durable, name and
