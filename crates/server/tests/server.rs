@@ -1212,21 +1212,41 @@ fn connections_are_served_by_every_edge() {
     runtime.shutdown();
 }
 
-/// The sockets listening on `port` of the loopback interface, from the
-/// system's table of TCP sockets.
+/// The inodes of the sockets listening on `port` of the loopback interface,
+/// from the system's table of TCP sockets.
 #[cfg(target_os = "linux")]
-fn listening_sockets(port: u16) -> usize {
+fn listening_sockets(port: u16) -> Vec<u64> {
     let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
     let local = format!("0100007F:{port:04X}");
     table
         .lines()
         .skip(1)
-        .filter(|line| {
-            let mut fields = line.split_whitespace();
-            // The local address, then the state after the remote one.
-            fields.nth(1) == Some(local.as_str()) && fields.nth(1) == Some("0A")
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // The local address, the state after the remote one, and the
+            // inode after the user.
+            if fields.get(1) != Some(&local.as_str()) || fields.get(3) != Some(&"0A") {
+                return None;
+            }
+            fields.get(9)?.parse().ok()
         })
-        .count()
+        .collect()
+}
+
+/// The inodes of the sockets this process holds a descriptor of.
+#[cfg(target_os = "linux")]
+fn sockets_held() -> Vec<u64> {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|fd| {
+            let target = std::fs::read_link(fd.ok()?.path()).ok()?;
+            let inode = target
+                .to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')?;
+            inode.parse().ok()
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -1240,9 +1260,18 @@ fn each_edge_listens_on_a_socket_of_its_own() {
         .start()
         .unwrap();
     let ports = [Protocol::Http, Protocol::Native].map(|p| server.addr(p).unwrap().port());
-    assert_eq!(ports.map(listening_sockets), [3, 3]);
+    let ours = ports.map(listening_sockets);
+    assert_eq!(ours.each_ref().map(Vec::len), [3, 3]);
     server.shutdown();
-    assert_eq!(ports.map(listening_sockets), [0, 0]);
+    // A port the server has let go may be given to any socket another test
+    // or another process binds, so what must be gone are the server's own
+    // sockets, told apart by their inodes, and not every socket on its ports.
+    let held = sockets_held();
+    let listening: Vec<u64> = ports.into_iter().flat_map(listening_sockets).collect();
+    for inode in ours.iter().flatten() {
+        assert!(!held.contains(inode), "socket {inode} is still held");
+        assert!(!listening.contains(inode), "socket {inode} still listens");
+    }
     runtime.shutdown();
 }
 
