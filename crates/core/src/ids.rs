@@ -165,7 +165,7 @@ impl std::fmt::Debug for RoutingSeed {
 /// Where keys go: the number of partitions, and the routing key of the seed
 /// that places keys on them. Made once, when the storage has said which seed
 /// its keys were placed with, and asked for every command.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Partitioner {
     partitions: u32,
     /// The seed's routing key; none for [`RoutingSeed::NONE`], whose keys
@@ -198,7 +198,21 @@ impl Partitioner {
     /// The partition that owns `key`.
     #[inline]
     pub fn partition_of(&self, key: &[u8]) -> PartitionId {
-        partition_of(key, self.partitions)
+        let hash = match &self.key {
+            Some(routing_key) => siphash13(routing_key, key),
+            None => hash64(key),
+        };
+        (hash % u64::from(self.partitions)) as PartitionId
+    }
+}
+
+/// What a partitioner prints says whether it is seeded, never its key.
+impl std::fmt::Debug for Partitioner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Partitioner")
+            .field("partitions", &self.partitions)
+            .field("seeded", &self.is_seeded())
+            .finish()
     }
 }
 
