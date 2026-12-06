@@ -835,8 +835,8 @@ fn a_node_whose_superblock_is_gone_is_never_formatted_as_a_new_group() {
         node.unwrap().shutdown();
     }
 
-    // The superblock is lost, the batches are not: formatting would forget
-    // the views the replica voted in, so the start is refused, and the
+    // Both superblock files are lost, the batches are not: formatting would
+    // forget the views the replica voted in, so the start is refused, and the
     // node has to recover from the others.
     let meta = disk
         .dir("node")
@@ -845,11 +845,44 @@ fn a_node_whose_superblock_is_gone_is_never_formatted_as_a_new_group() {
         .and_then(|r| r.subdir("meta"))
         .unwrap();
     meta.remove(zr_wal::SUPERBLOCK_NAME).unwrap();
+    meta.remove(zr_wal::SUPERBLOCK_TWIN_NAME).unwrap();
     let net = Net::new(1);
     match start(&disk, cfg, net.links(0), |_| {}) {
         Err(RuntimeError::Config(why)) => assert!(why.contains("holds data"), "{why}"),
         Err(other) => panic!("refused for another reason: {other}"),
         Ok(_) => panic!("a replica that lost its superblock was formatted afresh"),
+    }
+}
+
+#[test]
+fn a_node_that_lost_its_first_superblock_file_starts_from_its_twin_and_keeps_its_data() {
+    let disk = disk();
+    let mut cfg = GroupConfig::new(7, 0, 1, GROUP_SEED);
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let net = Net::new(1);
+    let nodes = vec![Some(
+        start(&disk, cfg.clone(), net.links(0), |_| {}).unwrap(),
+    )];
+    assert_eq!(deposit(&nodes, "fay", 1, 4).1, 4);
+    for node in nodes {
+        node.unwrap().shutdown();
+    }
+
+    let meta = disk
+        .dir("node")
+        .subdir("p0000")
+        .and_then(|p| p.subdir("replica"))
+        .and_then(|r| r.subdir("meta"))
+        .unwrap();
+    meta.remove(zr_wal::SUPERBLOCK_NAME).unwrap();
+    let net = Net::new(1);
+    let nodes = vec![Some(start(&disk, cfg, net.links(0), |_| {}).unwrap())];
+    assert_eq!(balance(&nodes, "fay").1, 4);
+    assert_eq!(deposit(&nodes, "fay", 2, 3).1, 7);
+    assert!(meta.exists(zr_wal::SUPERBLOCK_NAME).unwrap());
+    for node in nodes {
+        node.unwrap().shutdown();
     }
 }
 
