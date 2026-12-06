@@ -929,11 +929,14 @@ fn ten() -> ViewBatch {
     batch
 }
 
+/// Every entry of a view, in key order, and its checkpoint.
+type Contents = (Vec<(Vec<u8>, Vec<u8>)>, Lsn);
+
 /// What a follower makes of `log` in a view kept in memory when something
 /// else commits [`ten`] at checkpoint 1 between the follower's first step,
 /// which must end there, and the next: the entries and the checkpoint of
 /// the view after the follower has caught up.
-fn serial(log: &MemLog) -> (Vec<(Vec<u8>, Vec<u8>)>, Lsn) {
+fn serial(log: &MemLog) -> Contents {
     let beside = MemViewStore::new();
     let store = SharedView::new(Box::new(beside.clone()));
     let tally = Tally {
