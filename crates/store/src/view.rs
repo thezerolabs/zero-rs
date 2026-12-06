@@ -1266,6 +1266,60 @@ fn load_parts(
     Ok(state)
 }
 
+/// The parts of a commit that the tests time (DX48101).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Everything that comes before the record is made, and the part a
+    /// compaction under way writes and syncs: the move off a retired
+    /// journal, the start of a compaction and its step.
+    Compaction,
+    /// The record made in the store's buffer, with its padding.
+    Encode,
+    /// The journal's write and its sync.
+    WriteSync,
+    /// The wait for the write lock, behind readers.
+    LockWait,
+    /// The batch applied to the map under the write lock.
+    Apply,
+}
+
+/// Times the parts of each commit in the tests of this crate, and is
+/// nothing otherwise (DX48101).
+#[derive(Default)]
+struct Marks {
+    /// When the last part ended.
+    #[cfg(test)]
+    last: Option<std::time::Instant>,
+    /// The time of each part of the last commit, in the order of [`Phase`].
+    #[cfg(test)]
+    spent: [std::time::Duration; 5],
+}
+
+impl Marks {
+    /// A commit begins.
+    fn start(&mut self) {
+        #[cfg(test)]
+        {
+            self.spent = Default::default();
+            self.last = Some(std::time::Instant::now());
+        }
+    }
+
+    /// `phase` of the commit has just ended: the time since the last mark
+    /// is counted to it.
+    fn mark(&mut self, phase: Phase) {
+        let _ = phase;
+        #[cfg(test)]
+        {
+            let now = std::time::Instant::now();
+            if let Some(last) = self.last {
+                self.spent[phase as usize] += now - last;
+            }
+            self.last = Some(now);
+        }
+    }
+}
+
 /// A [`ViewStore`] that keeps the view in memory and makes it durable with
 /// a journal and base files in a directory.
 ///
@@ -1295,6 +1349,8 @@ pub struct FileViewStore {
     failed: bool,
     /// The commits this store has taken since it was opened.
     commits: u64,
+    /// Where the last commit spent its time, in the tests.
+    marks: Marks,
 }
 
 impl FileViewStore {
@@ -1393,6 +1449,7 @@ impl FileViewStore {
             retired: opened.retired,
             failed: false,
             commits: 0,
+            marks: Marks::default(),
         })
     }
 
@@ -1626,6 +1683,7 @@ impl ViewStore for FileViewStore {
             self.commits += 1;
             return Ok(());
         }
+        self.marks.start();
         if self.retired {
             // No record goes into a unit that holds one already
             // acknowledged: the store moves to a journal laid out on the
@@ -1660,6 +1718,7 @@ impl ViewStore for FileViewStore {
                 return Err(e.into());
             }
         }
+        self.marks.mark(Phase::Compaction);
         self.buf.clear();
         // The record, and the zeros after it up to the next unit.
         let padded = RECORD_HEADER + size + self.layout.unit as usize - 1;
@@ -1673,6 +1732,7 @@ impl ViewStore for FileViewStore {
             batch,
             checkpoint.0,
         );
+        self.marks.mark(Phase::Encode);
         if let Some(compaction) = &mut self.compaction {
             // Entries are left to copy. The batch goes into the base file as
             // a part of its own, after the entries copied so far and before
@@ -1694,10 +1754,12 @@ impl ViewStore for FileViewStore {
                 self.failed = true;
                 return Err(e.into());
             }
+            self.marks.mark(Phase::Compaction);
         }
         let end = self.journal_len + self.buf.len() as u64;
         self.buf
             .resize((self.layout.next(end) - self.journal_len) as usize, 0);
+        self.marks.mark(Phase::Encode);
         let written = self
             .journal
             .write_at(self.journal_len, &self.buf)
@@ -1707,9 +1769,11 @@ impl ViewStore for FileViewStore {
             return Err(e.into());
         }
         self.journal_len += self.buf.len() as u64;
+        self.marks.mark(Phase::WriteSync);
         // Readers wait while the map changes. A put of a key that is there
         // copies its value into the map's buffer; no put is copied twice.
         let mut state = write(&self.state);
+        self.marks.mark(Phase::LockWait);
         for (key, value) in &batch.puts {
             state.put(key, value);
         }
@@ -1718,6 +1782,7 @@ impl ViewStore for FileViewStore {
         }
         state.checkpoint = checkpoint.0;
         drop(state);
+        self.marks.mark(Phase::Apply);
         self.commits += 1;
         if self.buf.capacity() > WRITE_BUFFER {
             self.buf = Vec::new();
@@ -2946,5 +3011,123 @@ mod tests {
         assert_eq!(store.checkpoint(), Lsn(3));
         assert!(store.is_empty());
         assert_eq!(store.live_bytes(), 0);
+    }
+
+    /// How many entries the timed test feeds its view: a few thousand, to
+    /// check that it works; a million with `ZR_TIMING`; or as many as
+    /// `ZR_VIEW_COMMIT_ENTRIES` says.
+    fn timed_entries() -> u64 {
+        if let Some(entries) = std::env::var("ZR_VIEW_COMMIT_ENTRIES")
+            .ok()
+            .and_then(|text| text.parse().ok())
+        {
+            return entries;
+        }
+        if std::env::var_os("ZR_TIMING").is_some() {
+            return 1_000_000;
+        }
+        16_384
+    }
+
+    /// Feeds a view on a directory of the operating system the benchmark's
+    /// load: steps of 1,024 records, each putting a value of 200 bytes under
+    /// a key of 32, at random or in key order, while a reader looks keys up
+    /// and scans pages of the view. Prints the ten longest commits and where
+    /// each spent its time (DX48101). It asserts nothing about time, only
+    /// that the parts add up to no more than the whole.
+    #[test]
+    fn the_longest_commits_are_told_apart_by_where_they_spent_their_time() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        use zr_base::Rng;
+        use zr_io::{StdDir, StdOptions};
+
+        const STEP: u64 = 1024;
+        let entries = timed_entries();
+        for ordered in [false, true] {
+            let order = if ordered { "in order" } else { "at random" };
+            let path = std::env::temp_dir().join(format!(
+                "zr-view-commit-{}-{}",
+                std::process::id(),
+                u8::from(ordered)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            let dir: Arc<dyn Dir> = StdDir::open(&path, StdOptions::default()).unwrap();
+            let mut store = FileViewStore::new(dir).unwrap();
+            let reader = store.reader().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let looking = {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut rng = Rng::new(7);
+                    let mut key = [0u8; 32];
+                    let mut reads = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        rng.fill(&mut key);
+                        let _ = reader.get(&key);
+                        let mut visited = 0;
+                        let _ = reader.scan(&key[..1], &mut |_, _| {
+                            visited += 1;
+                            visited < 300
+                        });
+                        reads += 1;
+                    }
+                    reads
+                })
+            };
+            let mut rng = Rng::new(u64::from(ordered));
+            let mut timed = Vec::new();
+            let mut batch = ViewBatch::new();
+            let mut index = 0u64;
+            for step in 1..=entries.div_ceil(STEP) {
+                batch.clear();
+                for _ in 0..STEP.min(entries - index) {
+                    let mut key = vec![0u8; 32];
+                    if ordered {
+                        key[..8].copy_from_slice(&index.to_be_bytes());
+                    } else {
+                        rng.fill(&mut key);
+                    }
+                    let mut value = vec![0u8; 200];
+                    rng.fill(&mut value);
+                    batch.puts.push((key, value));
+                    index += 1;
+                }
+                let began = Instant::now();
+                store.commit(&batch, Lsn(step)).unwrap();
+                timed.push((began.elapsed(), store.marks.spent));
+            }
+            stop.store(true, Ordering::Relaxed);
+            let reads = looking.join().unwrap();
+            for (whole, parts) in &timed {
+                let sum: Duration = parts.iter().sum();
+                assert!(
+                    sum <= *whole,
+                    "parts {parts:?} add up to more than {whole:?}"
+                );
+            }
+            timed.sort_by(|a, b| b.0.cmp(&a.0));
+            let us = |d: Duration| d.as_secs_f64() * 1e6;
+            eprintln!(
+                "{entries} entries {order}, {} commits, {} generations, {reads} reads beside; \
+                 the longest, in us: whole = compaction + encode + write and sync + lock wait \
+                 + apply",
+                timed.len(),
+                store.generation()
+            );
+            for (whole, parts) in timed.iter().take(10) {
+                eprintln!(
+                    "  {:.0} = {:.0} + {:.0} + {:.0} + {:.0} + {:.0}",
+                    us(*whole),
+                    us(parts[Phase::Compaction as usize]),
+                    us(parts[Phase::Encode as usize]),
+                    us(parts[Phase::WriteSync as usize]),
+                    us(parts[Phase::LockWait as usize]),
+                    us(parts[Phase::Apply as usize]),
+                );
+            }
+            drop(store);
+            let _ = std::fs::remove_dir_all(&path);
+        }
     }
 }
