@@ -684,6 +684,7 @@ impl Dir for CountedDir {
         Box::new(CountedPending {
             inner: self.inner.begin_sync(),
             tally: self.tally.clone(),
+            call: DiskCall::DirSync,
             began: Some(Instant::now()),
         })
     }
@@ -692,6 +693,7 @@ impl Dir for CountedDir {
         Box::new(CountedPending {
             inner: self.inner.begin_prepare(name, len),
             tally: self.tally.clone(),
+            call: DiskCall::Prepare,
             began: Some(Instant::now()),
         })
     }
@@ -700,6 +702,7 @@ impl Dir for CountedDir {
         Box::new(CountedPending {
             inner: self.inner.begin_rename(from, to),
             tally: self.tally.clone(),
+            call: DiskCall::Prepare,
             began: Some(Instant::now()),
         })
     }
@@ -926,6 +929,7 @@ impl File for CountedFile {
 struct CountedPending {
     inner: Box<dyn Pending>,
     tally: Arc<AtomicDiskStats>,
+    call: DiskCall,
     began: Option<Instant>,
 }
 
@@ -933,7 +937,7 @@ impl Pending for CountedPending {
     fn poll(&mut self) -> Option<io::Result<()>> {
         let done = self.inner.poll()?;
         if let Some(began) = self.began.take() {
-            self.tally.call(DiskCall::Prepare, nanos_since(began));
+            self.tally.call(self.call, nanos_since(began));
         }
         Some(done)
     }

@@ -49,7 +49,7 @@ pub struct SegmentHeader {
     /// The log's secret, as the bits it is made of: 0 before format 3.
     pub secret: u64,
     /// The segment kind byte at offset 56 in format 5: 0 for zero-filled,
-    /// always 0 before format 5.
+    /// 1 for reused, always 0 before format 5.
     pub kind: u8,
 }
 

@@ -1316,12 +1316,14 @@ fn find_end_reused(
                 Peek::Header(hdr) => {
                     if hdr.first >= info.first {
                         let body_at = offset + FRAME_HEADER as u64;
-                        let body_len = hdr.body_len as usize;
-                        let whole = body_len + hdr.pad as usize;
-                        let end = body_at + whole as u64;
+                        let whole_u64 = u64::from(hdr.body_len) + u64::from(hdr.pad);
+                        let end = body_at.saturating_add(whole_u64);
                         if end > info.size {
                             return Err(corrupt(next, "batch runs past the end of its segment"));
                         }
+                        let body_len = hdr.body_len as usize;
+                        let whole = usize::try_from(whole_u64)
+                            .map_err(|_| corrupt(next, "batch runs past the end of its segment"))?;
                         let Some(data) = reader.read_bytes(body_at, whole, info.size)? else {
                             return Err(corrupt(next, "segment is shorter than its header says"));
                         };
@@ -1786,7 +1788,7 @@ impl Wal {
                 true
             } else if allow_reused_blank
                 && let Some(h) = decoded_head
-                && h.seq < seq
+                && valid.first().is_some_and(|v| h.seq < v.seq)
                 && h.format == Format::V5
                 && keyed.is_some_and(|(_, s)| s == h.secret)
             {
@@ -1835,6 +1837,8 @@ impl Wal {
                     && closed.is_none_or(|c| c.seq < seq)
                     && segment_magic_stem(&head)
                     && decoded_head.is_none()
+                    && crc32c(&head[..SEG_HEADER - 4])
+                        != u32::from_le_bytes([head[60], head[61], head[62], head[63]])
                 {
                     if closed.is_some_and(|c| c.left_unwritten(seq)) {
                         unread.push((seq, SEG_HEADER as u64, false, bound, true));
@@ -2508,9 +2512,7 @@ impl Wal {
                         // unwritten so nothing writes into it. If absent, the
                         // `.pool` file remains on disk for a later open.
                         let to = segment_name(self.active.seq + 1);
-                        if matches!(self.shared.dir.exists(&to), Ok(true)) {
-                            let _ = self.shared.dir.remove(&to);
-                        }
+                        let _ = self.shared.dir.remove(&to);
                     }
                     if retried {
                         return Err(LogError::Io(error));

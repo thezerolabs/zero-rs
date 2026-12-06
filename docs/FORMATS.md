@@ -90,8 +90,9 @@ and whose CRC-32C is in bytes 60 to 64 in every format so far.
   segment rather than zeros. Released format-5 segments kept for reuse are
   renamed to `NNNNNNNNNN.pool`.
 
-Every batch header of formats 1 to 3 (and format 5 kind 0) begins with `ZRB`
-and the digit of its format, as every segment header begins with `ZRWAL\0\0`.
+Every batch header of formats 1 to 3 begins with `ZRB` and the digit of its
+format (and format 5 kind 0 uses `ZRB3`), as every segment header begins with
+`ZRWAL\0\0`.
 Where a batch or a segment starts on the write unit, in formats 1 to 3 and
 format 5 kind 0, this version takes bytes that begin otherwise, and that do not
 pass their checksum with the magic put back, for noise that a crash left in the
