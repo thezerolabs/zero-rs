@@ -497,6 +497,7 @@ fn what_waits_for_the_response_is_bounded_and_charged_and_the_rest_waits_in_the_
 #[test]
 fn what_waits_for_the_response_is_given_back_when_the_client_goes_away() {
     let mut f = capped(3 * 34);
+    f.gateway.budget = Budget::new(1 << 20);
     assert!(f.request(1, get("/feeds/a@0:10,b?resume")).is_empty());
     f.gateway.take();
     assert!(f.reply(1, fact('c', 11)).is_empty());
