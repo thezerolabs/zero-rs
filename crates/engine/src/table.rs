@@ -236,6 +236,11 @@ fn round(n: usize) -> usize {
 }
 
 impl Table {
+    /// How many entry slots a table of `bytes` allocates.
+    pub(crate) fn entry_slots(bytes: usize) -> usize {
+        (bytes / BYTES_A_SLOT).max(4 * limits::RECORD_ENTRIES)
+    }
+
     pub(crate) fn new(specs: &[TableSpec], sizes: Sizes) -> Table {
         let mut kinds: Vec<Kind> = specs
             .iter()
@@ -249,7 +254,7 @@ impl Table {
             })
             .collect();
         kinds.sort_by_key(|k| k.id);
-        let n = (sizes.bytes / BYTES_A_SLOT).max(4 * limits::RECORD_ENTRIES);
+        let n = Table::entry_slots(sizes.bytes);
         let ring = sizes
             .bytes
             .saturating_sub(n * SLOT_COST)

@@ -839,6 +839,39 @@ impl<A: App> Core<A> {
         lsn: Lsn,
         bytes: &[u8],
     ) -> Result<Core<A>, EngineError> {
+        Core::restore_with(app, partition, idem_entries, idem_bytes, lsn, bytes, None)
+    }
+
+    /// Restores a snapshot taken at `lsn`, reusing this copy's store of
+    /// tables when it is not poisoned and `lsn` is past it so the store's
+    /// accounting of versions readers still hold stays intact.
+    ///
+    /// **Not stable**: for a replica whose standby starts again from a
+    /// snapshot installed from a peer.
+    #[doc(hidden)]
+    pub fn restore_replacing(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<Core<A>, EngineError> {
+        let existing = (!self.poisoned && lsn > self.applied && self.store.is_some())
+            .then_some(&mut self.store);
+        Core::restore_with(
+            self.app.clone(),
+            self.partition,
+            self.idem_entries,
+            self.idem_bytes,
+            lsn,
+            bytes,
+            existing,
+        )
+    }
+
+    fn restore_with(
+        app: Arc<A>,
+        partition: PartitionId,
+        idem_entries: usize,
+        idem_bytes: usize,
+        lsn: Lsn,
+        bytes: &[u8],
+        existing: Option<&mut Option<Mutex<Box<dyn StateStore>>>>,
+    ) -> Result<Core<A>, EngineError> {
         let bad = |why: &str| EngineError::Snapshot(why.to_string());
         if bytes.len() < HEADER + 4 {
             return Err(bad("too short"));
@@ -948,9 +981,32 @@ impl<A: App> Core<A> {
         }
         // An application with tables: the store's checkpoint, which only a
         // snapshot of the standby's copy holds.
-        let store = match new_store(app.tables()) {
-            Some(store) if !cur.0.is_empty() => {
-                let section = cur.bytes().map_err(bad)?;
+        let store = if !app.tables().is_empty() && !cur.0.is_empty() {
+            let section = cur.bytes().map_err(bad)?;
+            if !cur.0.is_empty() {
+                return Err(bad("has bytes left over"));
+            }
+            if let Some(slot) = existing
+                && let Some(mut store) = slot.take()
+            {
+                let inner = store.get_mut().unwrap_or_else(PoisonError::into_inner);
+                let took = match inner.restore(lsn, section) {
+                    Ok(took) => took,
+                    Err(e) => {
+                        *slot = Some(store);
+                        return Err(EngineError::Snapshot(format!(
+                            "its tables could not be read: {e}"
+                        )));
+                    }
+                };
+                if took != section.len() {
+                    return Err(bad("its tables have bytes left over"));
+                }
+                check_tables(app.tables(), inner.recorded(), true)
+                    .map_err(|e| EngineError::Snapshot(e.to_string()))?;
+                Some(store)
+            } else {
+                let store = new_store(app.tables()).expect("tables are non-empty");
                 let mut inner = store.into_inner().unwrap_or_else(PoisonError::into_inner);
                 let took = inner.restore(lsn, section).map_err(|e| {
                     EngineError::Snapshot(format!("its tables could not be read: {e}"))
@@ -962,11 +1018,12 @@ impl<A: App> Core<A> {
                     .map_err(|e| EngineError::Snapshot(e.to_string()))?;
                 Some(Mutex::new(inner))
             }
-            _ => None,
+        } else {
+            if !cur.0.is_empty() {
+                return Err(bad("has bytes left over"));
+            }
+            None
         };
-        if !cur.0.is_empty() {
-            return Err(bad("has bytes left over"));
-        }
         // A timer restored gets a new stamp: no command made before is still
         // waiting for it.
         let mut stamps = Stamps::new(!app.tables().is_empty());

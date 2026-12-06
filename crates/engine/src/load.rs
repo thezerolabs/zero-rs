@@ -11,7 +11,7 @@
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use zr_core::{KeyRange, Lsn, StateVersion, TableId, limits};
+use zr_core::{KeyRange, Lsn, StateVersion, TableId, TableSpec, limits};
 
 /// The most bytes of records one range load brings, beyond its first
 /// record. A range cut here is installed up to where it was cut, and a read
@@ -134,6 +134,13 @@ impl LoadJob {
     #[doc(hidden)]
     pub fn rehint(&mut self, table: TableId, key: &[u8]) {
         self.ask_key(table, key);
+    }
+
+    /// Whether this load is a hint asked ahead of a command, rather than a
+    /// load from an engine's pool.
+    #[doc(hidden)]
+    pub fn is_hint(&self) -> bool {
+        self.slot == HINT
     }
 
     /// The position of the version it was last run against.
@@ -415,12 +422,22 @@ impl Residency {
         }
     }
 
+    /// Tags sized for an engine whose tables are `specs` and whose table
+    /// budget is `state_table_bytes`, shared across the engines a replica
+    /// builds over time.
+    #[doc(hidden)]
+    pub fn for_config(specs: &[TableSpec], state_table_bytes: usize) -> Residency {
+        let slots = 2 * crate::table::Table::entry_slots(state_table_bytes);
+        Residency::new(specs.iter().map(|s| s.id).collect(), slots)
+    }
+
     pub(crate) fn slot(&self, hash: u32) -> &AtomicU8 {
         &self.tags[hash as usize & self.mask]
     }
 
-    /// Clears every tag, for a table emptied.
-    pub(crate) fn clear(&self) {
+    /// Clears every tag, for a table emptied or an engine dropped.
+    #[doc(hidden)]
+    pub fn clear(&self) {
         for tag in &self.tags {
             tag.store(0, Ordering::Relaxed);
         }

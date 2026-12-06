@@ -23,13 +23,17 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::Hash;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_cluster::{Feed, OpenReader, Output, ReadPoint, Replica, Role, replicated};
-use zr_core::{App, Hooks, IdemKey, Lsn, Nanos, Records, Refusal, RefusalCode, Timestamp};
+use zr_core::{
+    App, Hooks, IdemKey, Lsn, Nanos, Records, Refusal, RefusalCode, StateVersion, Timestamp,
+};
 
 use crate::engine::{Caller, Engine, EngineConfig, Outcome};
 use crate::error::EngineError;
+use crate::load::{LoadJob, Residency};
 use crate::part::{Breaches, Core};
 
 /// How long a client is asked to wait before it tries a primary that is
@@ -98,6 +102,15 @@ pub struct Member<A: App, T: Clone + Eq + Hash, H: Hooks<A> = ()> {
     /// the ring of commands whose repeats are refused, and the minute in
     /// which `apply` writes aside.
     breaches: Option<Box<Breaches>>,
+    /// Residency tags shared across every engine this member builds, for edge
+    /// prefetch hints.
+    residency: Option<Arc<Residency>>,
+    /// Hint jobs left on an engine that stepped down or stopped, for the
+    /// driver to return to the loader pool.
+    spent: Vec<LoadJob>,
+    /// Table versions held by an engine that stepped down or stopped, for the
+    /// driver to drop off the partition thread.
+    retired: Vec<Arc<dyn StateVersion>>,
     _app: std::marker::PhantomData<A>,
 }
 
@@ -119,8 +132,38 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             now: Timestamp::default(),
             stats: MemberStats::default(),
             breaches: None,
+            residency: None,
+            spent: Vec::new(),
+            retired: Vec::new(),
             _app: std::marker::PhantomData,
         }
+    }
+
+    /// Gives the member the residency tags shared with the runtime's edges:
+    /// every engine built by [`Member::promote`] clears and tags into them.
+    ///
+    /// **Not stable.**
+    #[doc(hidden)]
+    pub fn set_residency(&mut self, residency: Arc<Residency>) {
+        self.residency = Some(residency);
+    }
+
+    /// A hint job left behind by the last engine that stepped down or stopped,
+    /// to return to the loader pool.
+    ///
+    /// **Not stable.**
+    #[doc(hidden)]
+    pub fn take_spent(&mut self) -> Option<LoadJob> {
+        self.spent.pop()
+    }
+
+    /// A table version left behind by the last engine that stepped down or
+    /// stopped, to drop off the partition thread.
+    ///
+    /// **Not stable.**
+    #[doc(hidden)]
+    pub fn take_retired(&mut self) -> Option<Arc<dyn StateVersion>> {
+        self.retired.pop()
     }
 
     /// The read point of the replica's log, shared with every reader of it.
@@ -275,7 +318,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             replica.config().max_batch_bytes,
         );
         // The log is the group's, so it must take every group record.
-        let mut engine = Engine::from_core_in(core, hooks, Box::new(log), self.cfg.clone(), true)?;
+        let mut engine = Engine::from_core_in(
+            core,
+            hooks,
+            Box::new(log),
+            self.cfg.clone(),
+            true,
+            self.residency.clone(),
+        )?;
         engine.set_time(self.now);
         if let Some(breaches) = self.breaches.take() {
             engine.give_breaches(breaches);
@@ -326,6 +376,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         // The count of what was taken never goes back.
         self.taken += seat.engine.taken();
         self.breaches = seat.engine.take_breaches();
+        while let Some(job) = seat.engine.spent() {
+            self.spent.push(job);
+        }
+        self.retired.clear();
+        seat.engine.take_versions(&mut self.retired);
     }
 
     /// Takes the outcomes of the member's own reads out of `out`.

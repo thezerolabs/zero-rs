@@ -988,20 +988,23 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         log: Box<dyn Log>,
         cfg: EngineConfig,
     ) -> Result<Engine<A, T, H>, EngineError> {
-        Engine::from_core_in(core, hooks, log, cfg, false)
+        Engine::from_core_in(core, hooks, log, cfg, false, None)
     }
 
     /// [`Engine::from_core`], on a replication group's log when `group` is
     /// on: such a log must take the longest group record too, 6,052 bytes
     /// with its frame, so that every change of the group's members can be
     /// written ([`Engine::change`]), and a smaller one is refused with
-    /// [`EngineError::LogTooSmall`] before anything is replayed.
+    /// [`EngineError::LogTooSmall`] before anything is replayed. When
+    /// `residency` is given, the new engine clears and reuses those tags for
+    /// the edge's hints.
     pub(crate) fn from_core_in(
         mut core: Core<A>,
         hooks: H,
         mut log: Box<dyn Log>,
         cfg: EngineConfig,
         group: bool,
+        residency: Option<Arc<Residency>>,
     ) -> Result<Engine<A, T, H>, EngineError> {
         if core.partition() != cfg.partition {
             return Err(EngineError::Snapshot(format!(
@@ -1062,7 +1065,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         // The engine starts with an empty table at the head, from the
         // tables at the head: R is its first position.
         let tables = (!core.app.tables().is_empty()).then(|| {
-            let mut tables = Box::new(Tables::new(core.app.tables(), &cfg, core.applied));
+            let mut tables = Box::new(Tables::new(
+                core.app.tables(),
+                &cfg,
+                core.applied,
+                residency,
+            ));
             tables.newest = core.take_tables();
             tables
         });
@@ -3745,6 +3753,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         // short by a panic; a timer's command is dropped. None of them was
         // decided, so the refusal reveals nothing.
         if let Some(t) = self.tables.as_deref_mut() {
+            while let Some(job) = t.hints.pop_front() {
+                t.spent.push_back(job);
+            }
             let mut tokens = Vec::new();
             t.drain(|token| tokens.push(token));
             for token in tokens {
@@ -3901,7 +3912,12 @@ struct Tables<A: App, T> {
 }
 
 impl<A: App, T> Tables<A, T> {
-    fn new(specs: &[TableSpec], cfg: &EngineConfig, applied: Lsn) -> Tables<A, T> {
+    fn new(
+        specs: &[TableSpec],
+        cfg: &EngineConfig,
+        applied: Lsn,
+        shared_residency: Option<Arc<Residency>>,
+    ) -> Tables<A, T> {
         let mut table = Table::new(
             specs,
             Sizes {
@@ -3912,10 +3928,16 @@ impl<A: App, T> Tables<A, T> {
         );
         // The engine is built at the head: nothing is written above it.
         table.advance(applied);
-        let residency = Arc::new(Residency::new(
-            specs.iter().map(|s| s.id).collect(),
-            2 * table.slots(),
-        ));
+        let residency = match shared_residency {
+            Some(residency) => {
+                residency.clear();
+                residency
+            }
+            None => Arc::new(Residency::new(
+                specs.iter().map(|s| s.id).collect(),
+                2 * table.slots(),
+            )),
+        };
         table.tag(Arc::clone(&residency));
         let loads = cfg.loads_max.clamp(1, (NONE - 1) as usize) as u32;
         let parked = cfg.parked_commands_max.max(1);
@@ -4325,6 +4347,17 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     #[doc(hidden)]
     pub fn retired(&mut self) -> Option<Arc<dyn StateVersion>> {
         self.tables.as_deref_mut()?.retired.take()
+    }
+
+    /// Takes every table version still held by this stopped engine so the
+    /// driver can drop them off the partition thread.
+    pub(crate) fn take_versions(&mut self, out: &mut Vec<Arc<dyn StateVersion>>) {
+        let Some(t) = self.tables.as_deref_mut() else {
+            return;
+        };
+        out.extend(t.retired.take());
+        out.extend(t.newest.take());
+        out.extend(t.version.take());
     }
 
     /// Empties the engine's table, if everything in it is in the version it
@@ -5148,7 +5181,14 @@ mod tests {
     fn engine(max: usize, group: bool) -> Result<E, EngineError> {
         let cfg = EngineConfig::default();
         let core = Core::new(Arc::new(Ledger), 0, cfg.idem_entries, cfg.idem_bytes);
-        Engine::from_core_in(core, (), Box::new(MemLog::with_max_batch(max)), cfg, group)
+        Engine::from_core_in(
+            core,
+            (),
+            Box::new(MemLog::with_max_batch(max)),
+            cfg,
+            group,
+            None,
+        )
     }
 
     /// The bytes a log must take that an engine opened on it refuses, if it
@@ -5363,7 +5403,8 @@ mod tests {
         let cfg = EngineConfig::default();
         let core = Core::new(Arc::new(Loud), 0, cfg.idem_entries, cfg.idem_bytes);
         let log = Box::new(MemLog::with_max_batch(1 << 20));
-        let mut e: Engine<Loud, u64, ()> = Engine::from_core_in(core, (), log, cfg, false).unwrap();
+        let mut e: Engine<Loud, u64, ()> =
+            Engine::from_core_in(core, (), log, cfg, false, None).unwrap();
         // A reply goes into the record of a command with an idempotency key.
         e.command(1, &Caller::key(b"a"), Some(IdemKey(1)), 8);
         let one: Vec<Vec<u8>> = e.building.iter().map(<[u8]>::to_vec).collect();
@@ -5404,7 +5445,7 @@ mod tests {
         let cfg = EngineConfig::default();
         let core = Core::new(Arc::new(Loud), 0, cfg.idem_entries, cfg.idem_bytes);
         let log = Box::new(MemLog::with_max_batch(max));
-        Engine::from_core_in(core, (), log, cfg, false).unwrap()
+        Engine::from_core_in(core, (), log, cfg, false, None).unwrap()
     }
 
     /// The buffer each reply is encoded into keeps no more room than the
@@ -5459,7 +5500,7 @@ mod tests {
         };
         let core = Core::new(Arc::new(Ledger), 0, cfg.idem_entries, cfg.idem_bytes);
         let log = Box::new(MemLog::with_max_batch(1 << 20));
-        Engine::from_core_in(core, (), log, cfg, false).unwrap()
+        Engine::from_core_in(core, (), log, cfg, false, None).unwrap()
     }
 
     /// Ticks until the engine is idle, and returns each outcome's token and

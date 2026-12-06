@@ -255,6 +255,16 @@ impl<A: App> Replica<A> {
         self.core.is_poisoned()
     }
 
+    /// Restores a copy from a snapshot taken at `lsn`, reusing this copy's
+    /// table store when `lsn` is past it so reader memory accounting stays
+    /// exact across a peer snapshot install.
+    ///
+    /// **Not stable.**
+    #[doc(hidden)]
+    pub fn restore_core(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<Core<A>, EngineError> {
+        self.core.restore_replacing(lsn, bytes)
+    }
+
     /// Starts the copy afresh from the newest snapshot in its store, or from
     /// an empty partition if the store has none, and lets it read the log on
     /// from there. For a copy that is poisoned: what a restart would do with
