@@ -458,6 +458,59 @@ fn an_open_on_the_unit_writes_nothing_and_needs_no_room() {
     }
 }
 
+/// Every write makes an empty file, the mark (D516), so a directory that
+/// refuses one would stop the superblock at its first write, which may
+/// come long after the start. An open finds it instead, from every start,
+/// and is refused with an error that names the superblock, leaving the
+/// directory as it was; once the directory takes files again, the
+/// superblock opens and goes on.
+#[test]
+fn an_open_in_a_directory_that_refuses_an_empty_file_is_refused_naming_the_superblock() {
+    let starts = [
+        None,
+        Some(Start::OnTheUnit),
+        Some(Start::OneDamaged),
+        Some(Start::SideBySide),
+    ];
+    for start in starts {
+        let (disk, given) = match start {
+            None => (sim(13), None),
+            Some(start) => {
+                let (disk, given, _) = build(start, 13);
+                (disk, Some(given))
+            }
+        };
+        let before = names(&disk);
+        disk.fail_next_creates_in(DIR, 1_000);
+        for _ in 0..2 {
+            match open(&disk) {
+                Err(LogError::Io(e)) => {
+                    let text = e.to_string();
+                    assert!(text.contains("superblock"), "{start:?}: {e}");
+                    assert!(text.contains("empty file"), "{start:?}: {e}");
+                }
+                Err(e) => panic!("{start:?}: refused for another reason: {e}"),
+                Ok(sb) => panic!(
+                    "{start:?}: opened at {:?} in a directory that refuses an empty file",
+                    held(&sb)
+                ),
+            }
+            assert_eq!(names(&disk), before, "{start:?}");
+        }
+        // The directory takes files again.
+        disk.fail_next_creates_in(DIR, 0);
+        let mut sb = open(&disk).unwrap_or_else(|e| panic!("{start:?}: {e}"));
+        if let Some(given) = given {
+            assert_eq!(held(&sb), given, "{start:?}");
+        }
+        let next = sb.write(&state(4)).unwrap();
+        drop(sb);
+        assert_eq!(names(&disk), [SUPERBLOCK_NAME], "{start:?}");
+        disk.crash();
+        assert_eq!(held(&open(&disk).unwrap()), (next, state(4)), "{start:?}");
+    }
+}
+
 /// The names in the superblock's directory, in order.
 fn names(disk: &SimDisk) -> Vec<String> {
     let mut names = disk.dir(DIR).list().unwrap();

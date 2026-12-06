@@ -1860,6 +1860,42 @@ mod tests {
         assert_eq!(stats.dropped, 0);
     }
 
+    /// Every write of the superblock makes an empty file, its mark (D516).
+    /// A start whose superblock directory refuses one is refused, naming
+    /// the superblock, rather than go on and stop at the first write of it;
+    /// once the directory takes files again, the next start goes on.
+    #[test]
+    fn a_start_whose_superblock_directory_refuses_an_empty_file_is_refused_naming_the_superblock() {
+        let disk = formatted(1321);
+        let (mut store, _, _) = boot(&disk);
+        let state = SuperblockState {
+            cluster_id: 9,
+            view: 2,
+            voted_view: 2,
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        drop(store);
+        disk.fail_next_creates_in(META, 1_000);
+        match BatchStore::boot(disk.dir(LOG), disk.dir(META)) {
+            Err(e) => assert!(e.to_string().contains("superblock"), "{e}"),
+            Ok(_) => panic!("a start went on in a directory that refuses an empty file"),
+        }
+        disk.fail_next_creates_in(META, 0);
+        let (mut store, found, _) = boot(&disk);
+        assert_eq!(found.superblock, Some(state));
+        let next = SuperblockState {
+            view: 3,
+            voted_view: 3,
+            ..state
+        };
+        assert_eq!(store.run(DiskOp::Superblock(next)), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert_eq!(found.superblock, Some(next));
+    }
+
     /// A superblock write whose sync failed leaves a copy the disk may not
     /// hold. A start on a full disk cannot make the superblock anew, and is
     /// refused, naming it, rather than give out that copy (D516); once
