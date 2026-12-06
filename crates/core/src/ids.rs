@@ -162,6 +162,46 @@ impl std::fmt::Debug for RoutingSeed {
     }
 }
 
+/// Where keys go: the number of partitions, and the routing key of the seed
+/// that places keys on them. Made once, when the storage has said which seed
+/// its keys were placed with, and asked for every command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Partitioner {
+    partitions: u32,
+    /// The seed's routing key; none for [`RoutingSeed::NONE`], whose keys
+    /// are placed by [`hash64`].
+    key: Option<[u8; 16]>,
+}
+
+impl Partitioner {
+    /// Keys placed on `partitions` partitions with `seed`. `partitions` is
+    /// not 0.
+    pub fn new(partitions: u32, seed: RoutingSeed) -> Partitioner {
+        debug_assert!(partitions > 0);
+        Partitioner {
+            partitions,
+            key: (!seed.is_none()).then(|| seed.routing_key()),
+        }
+    }
+
+    /// The number of partitions.
+    pub fn partitions(&self) -> u32 {
+        self.partitions
+    }
+
+    /// Whether keys are placed with a seed: false for a directory made
+    /// before seeds.
+    pub fn is_seeded(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// The partition that owns `key`.
+    #[inline]
+    pub fn partition_of(&self, key: &[u8]) -> PartitionId {
+        partition_of(key, self.partitions)
+    }
+}
+
 /// The labels of a seed's subkeys and fingerprint: part of the on-disk
 /// contract of a directory with a seed, as the hashes are.
 const ROUTING_LABEL: &[u8] = b"zero-rs routing key";
@@ -577,6 +617,92 @@ mod tests {
         assert_eq!(
             format!("{seed:?}"),
             "RoutingSeed { fingerprint: a04088660b42aa9d }"
+        );
+    }
+
+    /// Three seeds other than the reference key and [`SEED`].
+    const SEEDS: [[u8; 16]; 3] = [[0x5a; 16], [0xc3; 16], *b"0123456789abcdef"];
+
+    /// With a seed, keys found to land on one partition under the unseeded
+    /// hash spread over all of them: no partition takes more than twice its
+    /// even share.
+    #[test]
+    fn a_seed_spreads_keys_aimed_at_one_partition() {
+        const PARTITIONS: u32 = 8;
+        const KEYS: usize = 100_000;
+        let aimed: Vec<Vec<u8>> = (0u64..)
+            .map(|i| format!("aimed-{i}").into_bytes())
+            .filter(|key| partition_of(key, PARTITIONS) == 0)
+            .take(KEYS)
+            .collect();
+        let unseeded = Partitioner::new(PARTITIONS, RoutingSeed::NONE);
+        assert!(aimed.iter().all(|key| unseeded.partition_of(key) == 0));
+        let even = KEYS / PARTITIONS as usize;
+        for seed in SEEDS {
+            let partitioner = Partitioner::new(PARTITIONS, RoutingSeed::from_bytes(seed));
+            let mut count = [0usize; PARTITIONS as usize];
+            for key in &aimed {
+                count[partitioner.partition_of(key) as usize] += 1;
+            }
+            assert!(
+                count.iter().all(|&c| c <= 2 * even),
+                "seed {seed:02x?}: {count:?}"
+            );
+        }
+    }
+
+    /// With a seed, a key goes where SipHash-1-3 under the seed's routing key
+    /// puts it, modulo the number of partitions: part of the on-disk contract
+    /// of a directory with a seed. The pinned values were computed by the
+    /// separate implementation.
+    #[test]
+    fn a_seed_places_keys_by_its_routing_key() {
+        let seed = RoutingSeed::from_bytes(SEED);
+        let routing_key = seed.routing_key();
+        for partitions in [1, 2, 3, 8, 64] {
+            let partitioner = Partitioner::new(partitions, seed);
+            for i in 0..10_000 {
+                let key = format!("key-{i}");
+                let hash = siphash13(&routing_key, key.as_bytes());
+                let expected = (hash % u64::from(partitions)) as PartitionId;
+                assert_eq!(partitioner.partition_of(key.as_bytes()), expected, "{key}");
+            }
+        }
+        let partitioner = Partitioner::new(64, seed);
+        assert_eq!(partitioner.partition_of(b"account-1"), 32);
+        assert_eq!(partitioner.partition_of(b""), 1);
+        assert_eq!(partitioner.partition_of(b"key-0"), 53);
+    }
+
+    /// Without a seed, a key goes where [`hash64`] has always put it (D14).
+    #[test]
+    fn no_seed_places_keys_as_before() {
+        for partitions in [1, 2, 3, 8, 64] {
+            let partitioner = Partitioner::new(partitions, RoutingSeed::NONE);
+            for i in 0..10_000 {
+                let key = format!("key-{i}");
+                let before = (hash64(key.as_bytes()) % u64::from(partitions)) as PartitionId;
+                assert_eq!(partitioner.partition_of(key.as_bytes()), before, "{key}");
+            }
+        }
+        // The pinned values of `hash_is_stable`, modulo 8.
+        let partitioner = Partitioner::new(8, RoutingSeed::NONE);
+        assert_eq!(partitioner.partition_of(b""), 6);
+        assert_eq!(partitioner.partition_of(b"account-1"), 7);
+    }
+
+    /// What prints a partitioner says whether it is seeded, never its key.
+    #[test]
+    fn a_partitioner_does_not_print_its_key() {
+        let seeded = Partitioner::new(8, RoutingSeed::from_bytes(SEED));
+        assert_eq!(
+            format!("{seeded:?}"),
+            "Partitioner { partitions: 8, seeded: true }"
+        );
+        let unseeded = Partitioner::new(2, RoutingSeed::NONE);
+        assert_eq!(
+            format!("{unseeded:?}"),
+            "Partitioner { partitions: 2, seeded: false }"
         );
     }
 
