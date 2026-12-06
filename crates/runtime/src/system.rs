@@ -98,12 +98,17 @@ pub(crate) struct SystemShared {
     /// time; 0 before it is known. Moved only with `events` held, and only
     /// once the taker was handed the whole set.
     fresh: AtomicU64,
-    /// For a group: the replica's commit point, then the time it confirmed
-    /// with it, as partition 0's thread last published them, in that order;
-    /// and how far the standby has applied, as its follower last published
-    /// it after handing out what it applied.
-    commit: AtomicU64,
-    confirmed: AtomicU64,
+    /// For a group: a commit point of the replica and the time it confirmed
+    /// with it, published by partition 0's thread and kept until the
+    /// standby has applied through that point; then the copy is fresh for
+    /// `within` after the time, and the thread publishes the next pair.
+    /// Kept rather than replaced, so a standby that trails a partition
+    /// written to without a pause still reaches one. `open` says a pair
+    /// waits: the thread reads it with one relaxed load a turn.
+    pair: Mutex<Option<(u64, Nanos)>>,
+    open: AtomicBool,
+    /// How far the standby has applied, as its follower last published it
+    /// after handing out what it applied.
     applied: AtomicU64,
     /// For a group: how long after a confirmed time the copy is fresh.
     within: Nanos,
@@ -135,8 +140,8 @@ impl SystemShared {
             events: Mutex::new(Events::default()),
             ready: Condvar::new(),
             fresh: AtomicU64::new(0),
-            commit: AtomicU64::new(0),
-            confirmed: AtomicU64::new(0),
+            pair: Mutex::new(None),
+            open: AtomicBool::new(false),
             applied: AtomicU64::new(0),
             within,
         }
@@ -207,36 +212,51 @@ impl SystemShared {
         self.ready.notify_all();
     }
 
-    /// Partition 0's thread in a group publishes its replica's commit
-    /// point, then the time it confirmed with it, if it did; and moves the
-    /// copy's freshness if the standby has applied through that point.
+    /// Partition 0's thread in a group, once a turn: publishes its
+    /// replica's commit point with the time it confirmed with it, if it did
+    /// and no earlier pair waits for the standby. A turn with a pair
+    /// waiting pays one relaxed load.
     ///
-    /// The follower publishes where the standby got to and then loads the
-    /// time and the commit point, in the other order: whichever of the two
-    /// comes second sees what the other published, so a confirmed time is
-    /// never missed for long, and one is used only with a commit point no
-    /// earlier than its own.
+    /// The thread publishes the pair and then loads where the standby got
+    /// to; the follower publishes where the standby got to and then loads
+    /// whether a pair waits. Whichever comes second sees what the other
+    /// published, so a pair the standby has reached is never left waiting.
     pub(crate) fn confirm(&self, commit: Lsn, confirmed: Option<Nanos>) {
-        self.commit.store(commit.0, Ordering::SeqCst);
-        if let Some(at) = confirmed {
-            self.confirmed.store(at, Ordering::SeqCst);
+        let Some(at) = confirmed else {
+            return;
+        };
+        if self.open.load(Ordering::Relaxed) {
+            return;
         }
-        self.check_fresh();
+        let mut pair = lock(&self.pair);
+        if pair.is_some() {
+            return;
+        }
+        *pair = Some((commit.0, at));
+        self.open.store(true, Ordering::SeqCst);
+        let applied = self.applied.load(Ordering::SeqCst);
+        self.reach(&mut pair, applied);
     }
 
     /// The follower of partition 0 in a group: its standby has applied
     /// through `applied`, and handed out what it applied.
     pub(crate) fn standby_at(&self, applied: Lsn) {
         self.applied.store(applied.0, Ordering::SeqCst);
-        self.check_fresh();
+        if self.open.load(Ordering::SeqCst) {
+            let mut pair = lock(&self.pair);
+            self.reach(&mut pair, applied.0);
+        }
     }
 
-    fn check_fresh(&self) {
-        let confirmed = self.confirmed.load(Ordering::SeqCst);
-        let commit = self.commit.load(Ordering::SeqCst);
-        let applied = self.applied.load(Ordering::SeqCst);
-        if confirmed != 0 && applied >= commit {
-            self.fresh_until(confirmed.saturating_add(self.within));
+    /// If the standby has applied through the pair waiting, the copy is
+    /// fresh for the bound after its time, and the pair is let go.
+    fn reach(&self, pair: &mut Option<(u64, Nanos)>, applied: u64) {
+        if let Some((commit, at)) = *pair
+            && applied >= commit
+        {
+            *pair = None;
+            self.open.store(false, Ordering::SeqCst);
+            self.fresh_until(at.saturating_add(self.within));
         }
     }
 }

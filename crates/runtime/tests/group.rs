@@ -2036,6 +2036,63 @@ fn a_replica_cut_off_from_its_group_is_not_fresh_once_the_bound_passes_and_is_ag
 }
 
 #[test]
+fn every_replica_stays_fresh_while_partition_0_is_written_to_without_a_pause() {
+    const WITHIN: Duration = Duration::from_millis(500);
+    let net = Net::new(3);
+    let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
+        .map(|me| {
+            let mut cfg = GroupConfig::new(7, me, 3);
+            cfg.new_group = true;
+            cfg.tune = quick;
+            cfg.fresh_within = Some(WITHIN);
+            Some(start(&disk(), cfg, net.links(me), |_| {}).unwrap())
+        })
+        .collect();
+    let (primary, _) = deposit(&nodes, "ev", 1, 1);
+    let mut fed: Vec<Fed> = nodes.iter().flatten().map(Fed::new).collect();
+    for f in &mut fed {
+        f.until("a fresh copy", Fed::is_fresh);
+    }
+    // Many commands in flight at once, so that partition 0's commit point
+    // moves on in every turn and the standbys always trail it.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let stop = stop.clone();
+        let handle = nodes[primary].as_ref().unwrap().handle();
+        std::thread::spawn(move || {
+            let mut written = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let calls: Vec<_> = (0..64)
+                    .map(|_| handle.command("ev", Command::Deposit(1)))
+                    .collect();
+                for call in calls {
+                    if matches!(call.wait(), Outcome::Accepted { .. }) {
+                        written += 1;
+                    }
+                }
+            }
+            written
+        })
+    };
+    let until = Instant::now() + 10 * WITHIN;
+    while Instant::now() < until {
+        for (at, f) in fed.iter_mut().enumerate() {
+            f.take(Duration::from_millis(5));
+            assert!(
+                f.is_fresh(),
+                "node {at}'s copy went stale while partition 0 was written to"
+            );
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let written = writer.join().unwrap();
+    assert!(written > 64, "only {written} commands were taken");
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+#[test]
 fn after_its_primary_stops_the_new_primary_takes_system_records_and_every_replica_feeds_them() {
     let (_net, mut nodes) = group(3, quick, |_| {});
     let (primary, _) = deposit(&nodes, "cy", 1, 1);
