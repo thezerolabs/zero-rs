@@ -213,7 +213,7 @@ struct StoredBlob {
 #[derive(Default)]
 struct SimBlobStore {
     durable: BTreeMap<Key, StoredBlob>,
-    in_progress: BTreeMap<BlobWriteId, Vec<u8>>,
+    in_progress: BTreeMap<u64, Vec<u8>>,
     next_write: u64,
     peak_open_writes: usize,
     shared_scope: bool,
@@ -323,12 +323,12 @@ impl SimBlobStore {
             BlobOp::Begin => {
                 self.next_write += 1;
                 let id = BlobWriteId(self.next_write);
-                self.in_progress.insert(id, Vec::new());
+                self.in_progress.insert(id.0, Vec::new());
                 self.peak_open_writes = self.peak_open_writes.max(self.in_progress.len());
                 BlobDone::Begun(id)
             }
             BlobOp::Write { id, data } => {
-                let Some(buf) = self.in_progress.get_mut(&id) else {
+                let Some(buf) = self.in_progress.get_mut(&id.0) else {
                     return BlobDone::Failed;
                 };
                 buf.extend_from_slice(&data);
@@ -340,7 +340,7 @@ impl SimBlobStore {
                 sha256: expected,
                 expires,
             } => {
-                let Some(buf) = self.in_progress.remove(&id) else {
+                let Some(buf) = self.in_progress.remove(&id.0) else {
                     return BlobDone::Failed;
                 };
                 if buf.len() as u64 != blob.len {
@@ -378,7 +378,7 @@ impl SimBlobStore {
                 BlobDone::Finished { expires: eff }
             }
             BlobOp::Abort { id } => {
-                self.in_progress.remove(&id);
+                self.in_progress.remove(&id.0);
                 self.aborted_count += 1;
                 BlobDone::Done
             }
@@ -877,6 +877,7 @@ impl SimCluster {
     }
 
     fn crash_and_restart(&mut self, node_id: u16, wipe: bool, start: BlobStart, new_seed: u64) {
+        let partition = self.partition;
         let n = self.node_mut(node_id);
         if wipe {
             n.store.wipe();
@@ -887,7 +888,7 @@ impl SimCluster {
         let mut cfg = n.copier.config().clone();
         cfg.seed = new_seed;
         let members = n.copier.members().clone();
-        n.copier = BlobCopier::new(cfg, self.partition, members, start).unwrap();
+        n.copier = BlobCopier::new(cfg, partition, members, start).unwrap();
         self.in_flight.retain(|p| p.to != node_id);
     }
 

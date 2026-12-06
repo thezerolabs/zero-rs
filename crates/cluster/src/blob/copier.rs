@@ -2654,10 +2654,11 @@ impl BlobCopier {
                     out,
                 );
             }
-            None if self.is_whole_since(info.issued_whole_gen) => {
-                if self.members.contains(info.to) && info.to != self.config.replica {
-                    self.send(info.to, info.ask, BlobBody::None { blob: info.blob }, out);
-                }
+            None if self.is_whole_since(info.issued_whole_gen)
+                && self.members.contains(info.to)
+                && info.to != self.config.replica =>
+            {
+                self.send(info.to, info.ask, BlobBody::None { blob: info.blob }, out);
             }
             None => {}
         }
@@ -4220,6 +4221,15 @@ fn stopped_refusal() -> Refusal {
     Refusal::new(RefusalCode::Stopped, "the blob copier has stopped")
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PeerRank {
+    stale_none: bool,
+    strikes: u32,
+    not_preferred: bool,
+    not_known: bool,
+    rot: usize,
+}
+
 fn choose_peer(
     members: &BlobMembers,
     self_id: u16,
@@ -4228,7 +4238,7 @@ fn choose_peer(
     preferred: Option<u16>,
     now: Nanos,
 ) -> Option<u16> {
-    let mut best: Option<((bool, u32, bool, bool, usize), u16)> = None;
+    let mut best: Option<(PeerRank, u16)> = None;
     let peer_count = members.all.len().saturating_sub(1).max(1);
     for (idx, p) in members.peers(self_id).enumerate() {
         if task.peer_exhausted(p, loads) {
@@ -4238,11 +4248,13 @@ fn choose_peer(
         if track.cooldown_until > now {
             continue;
         }
-        let stale_none = task.peer_has_stale_none(p);
-        let not_preferred = preferred != Some(p) || track.strikes > 0;
-        let not_known = !task.known_holders.contains(&p);
-        let rot = (idx + peer_count - (task.rr_offset % peer_count)) % peer_count;
-        let rank = (stale_none, track.strikes, not_preferred, not_known, rot);
+        let rank = PeerRank {
+            stale_none: task.peer_has_stale_none(p),
+            strikes: track.strikes,
+            not_preferred: preferred != Some(p) || track.strikes > 0,
+            not_known: !task.known_holders.contains(&p),
+            rot: (idx + peer_count - (task.rr_offset % peer_count)) % peer_count,
+        };
         if best.is_none_or(|(b, _)| rank < b) {
             best = Some((rank, p));
         }
