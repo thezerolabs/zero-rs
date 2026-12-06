@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zero_rs_runtime::{Builder, DirStorage, Handle, Outcome, Runtime, RuntimeError};
-use zr_core::{Committed, LogError, Lsn, PartitionId, Sink, SinkError};
+use zr_core::{Committed, Log, LogError, Lsn, PartitionId, Sink, SinkError};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::ledger::{Command, Ledger};
 use zr_wal::{Wal, WalConfig};
@@ -23,6 +23,8 @@ const LOG: &str = "node/p0000/log";
 const SNAP: &str = "node/p0000/snap";
 /// Snapshots every this many records, at a start that is to take none.
 const NONE_DUE: u64 = 1_000_000;
+/// Snapshots every this many records, at a start that is to take them soon.
+const SOON: u64 = 8;
 
 fn disk() -> SimDisk {
     let disk = SimDisk::new(1, SimClock::new(0));
@@ -271,6 +273,48 @@ fn damage_a_start_reported_is_counted_once_however_many_passes_of_the_scrub_foll
 }
 
 #[test]
+fn damage_the_start_reported_is_reported_no_more_once_a_later_snapshot_lets_its_segment_go() {
+    let disk = disk();
+    let (last, last_first) = written(&disk);
+    snapshot_at(&disk, last_first - 1, last);
+    let damaged = damage_before_last(&disk);
+    // The first snapshot this start takes keeps the log from the one it
+    // started from, which covers the damaged segment: the segment goes.
+    let runtime = started(&disk, SOON, false);
+    let handle = runtime.handle();
+    assert_eq!(handle.health().log_damage.len(), 1);
+    let mut at = 0;
+    wait_for("the damaged segment to be let go", || {
+        at += 1;
+        deposit(&handle, &format!("account-{}", at % 7));
+        !headed(&disk).iter().any(|(name, _)| *name == damaged)
+    });
+    runtime.shutdown();
+    // The log's own open takes the log again.
+    let opened = Wal::open(
+        disk.dir(LOG),
+        WalConfig {
+            segment_size: SEGMENT,
+        },
+    );
+    match opened {
+        Ok(mut wal) => assert!(wal.close().is_ok()),
+        Err(e) => panic!("the log's own open still refuses it: {e:?}"),
+    }
+    // The next start reports nothing, nor does its scrub.
+    let runtime = started(&disk, NONE_DUE, true);
+    let handle = runtime.handle();
+    wait_for("two passes of the scrub", || {
+        handle.stats_snapshot(0).unwrap().scrub_passes >= 2
+    });
+    let health = handle.health();
+    assert!(health.log_damage.is_empty(), "{health:?}");
+    assert_eq!(handle.stats_snapshot(0).unwrap().scrub_damage, 0);
+    assert!(health.is_ok(), "{health:?}");
+    runtime.shutdown();
+}
+
+#[test]
 fn a_start_with_the_segment_before_the_last_damaged_and_no_snapshot_is_refused_as_before() {
     let disk = disk();
     written(&disk);
@@ -332,24 +376,25 @@ fn a_sink_that_reaches_into_the_reported_segment_is_given_the_damage_as_an_error
     };
     let handle = runtime.handle();
     assert_eq!(handle.health().log_damage.len(), 1);
-    let failing = |handle: &Handle<Ledger>| {
+    // What health says of the sink: the log's error, which names where in
+    // the log the damage is.
+    let said = |handle: &Handle<Ledger>| {
         handle
             .health()
             .followers
-            .iter()
-            .any(|(partition, name, error)| {
-                *partition == 0
-                    && name == "kept"
-                    && error.contains("batch header fails its checksum")
-            })
+            .into_iter()
+            .find(|(partition, name, _)| *partition == 0 && name == "kept")
+            .map(|(_, _, error)| error)
     };
-    wait_for("the sink to meet the damage", || failing(&handle));
+    let stopped = format!("log corrupt at {damaged_first}: batch header fails its checksum");
+    wait_for("the sink to meet the damage", || said(&handle).is_some());
+    assert_eq!(said(&handle), Some(stopped.clone()));
     // Commands after the start are not given to it either: it is tried
     // again from where it got to, and meets the damage again.
     let after = deposit(&handle, "after");
     assert!(after > last);
     std::thread::sleep(Duration::from_millis(300));
-    assert!(failing(&handle), "{:?}", handle.health());
+    assert_eq!(said(&handle), Some(stopped));
     let seen = delivered.lock().unwrap().clone();
     assert!(
         seen.iter().all(|lsn| *lsn < damaged_first),

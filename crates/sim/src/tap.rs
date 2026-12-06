@@ -106,3 +106,124 @@ impl Log for Tap {
         self.inner.halt_handle()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use zr_core::{OpenDamage, Scrub, ScrubDamage, ScrubStep};
+
+    use super::*;
+
+    /// A scrub each of whose steps checks the same bytes and ends a pass.
+    struct Steps(u64);
+
+    impl Scrub for Steps {
+        fn step(&mut self, _: u64) -> ScrubStep {
+            ScrubStep {
+                checked: self.0,
+                passed: true,
+                ..ScrubStep::default()
+            }
+        }
+    }
+
+    fn kept() -> OpenDamage {
+        let damage = ScrubDamage {
+            unit: "00000000000000000002.seg".to_string(),
+            offset: 64,
+            why: "batch header fails its checksum".to_string(),
+            expected: String::new(),
+            found: String::new(),
+        };
+        OpenDamage::new(
+            damage,
+            Lsn(9),
+            Lsn(10),
+            "batch header fails its checksum".to_string(),
+        )
+    }
+
+    /// A log with everything the trait's defaults would hide: two points,
+    /// changes of a group's members, a scrubber, and damage its open kept.
+    struct Everything {
+        last: u64,
+    }
+
+    impl Log for Everything {
+        fn last(&self) -> Lsn {
+            Lsn(self.last)
+        }
+
+        fn durable(&self) -> Lsn {
+            Lsn(self.last - 2)
+        }
+
+        fn first(&self) -> Lsn {
+            Lsn(1)
+        }
+
+        fn begin_append(&mut self, _: &Records) -> Result<(), LogError> {
+            Err(LogError::Busy)
+        }
+
+        fn begin_change(&mut self, _: &[u8]) -> Result<(), LogError> {
+            self.last += 1;
+            Ok(())
+        }
+
+        fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+            Some(Ok(Lsn(self.last)))
+        }
+
+        fn replay(
+            &mut self,
+            _: Lsn,
+            _: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+        ) -> Result<(), LogError> {
+            Ok(())
+        }
+
+        fn release_before(&mut self, _: Lsn) -> Result<(), LogError> {
+            Ok(())
+        }
+
+        fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+            Err(LogError::Stopped)
+        }
+
+        fn scrubber(&self) -> Option<Box<dyn Scrub>> {
+            Some(Box::new(Steps(7)))
+        }
+
+        fn damage_at_open(&self) -> Option<OpenDamage> {
+            Some(kept())
+        }
+    }
+
+    #[test]
+    fn what_the_log_says_of_itself_comes_through_the_tap_as_the_log_says_it() {
+        let tap = Tap::new(Box::new(Everything { last: 5 }), Written::default());
+        assert_eq!(tap.last(), Lsn(5));
+        assert_eq!(tap.durable(), Lsn(3));
+        assert_eq!(tap.damage_at_open(), Some(kept()));
+        let Some(mut scrub) = tap.scrubber() else {
+            panic!("the tap hid the log's scrubber");
+        };
+        assert_eq!(scrub.step(1).checked, 7);
+    }
+
+    #[test]
+    fn a_change_of_members_goes_to_the_log_and_into_the_copy_at_its_position() {
+        let written = Written::default();
+        lock(&written).extend((1..=5u8).map(|n| vec![n]));
+        let mut tap = Tap::new(Box::new(Everything { last: 5 }), written.clone());
+        if let Err(e) = tap.begin_change(b"members") {
+            panic!("the change was refused: {e}");
+        }
+        assert!(matches!(tap.poll_append(), Some(Ok(Lsn(6)))));
+        assert_eq!(tap.last(), Lsn(6));
+        assert_eq!(tap.end, 6);
+        let copy = lock(&written).clone();
+        assert_eq!(copy.len(), 6);
+        assert_eq!(copy[5], b"members");
+    }
+}
