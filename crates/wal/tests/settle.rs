@@ -9,7 +9,8 @@
 //! format 1, whose batches are not padded, a crash that leaves a block of
 //! that write as noise can leave a log the next open refuses, but never one
 //! it cuts short quietly. On a unit of several blocks, noise that a crash
-//! leaves in the other blocks of the unit of a torn header is no damage.
+//! leaves in the other blocks of the unit of a torn header is no damage;
+//! after a close in order, the same bytes are.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -622,19 +623,32 @@ fn crashed_log(seed: u64, count: usize, len: usize) -> (SimDisk, Vec<Vec<u8>>, S
 /// Opens the log on `disk` through a [`CutDir`] that follows `plan`, and
 /// hands the plan back, as the open left it.
 fn open_planned(disk: &SimDisk, plan: Plan) -> (Result<Wal, LogError>, Arc<Mutex<Plan>>) {
+    open_planned_with(disk, plan, config())
+}
+
+/// [`open_planned`], with the configuration `cfg`.
+fn open_planned_with(
+    disk: &SimDisk,
+    plan: Plan,
+    cfg: WalConfig,
+) -> (Result<Wal, LogError>, Arc<Mutex<Plan>>) {
     let plan = Arc::new(Mutex::new(plan));
     let dir = CutDir {
         inner: disk.dir("wal"),
         plan: plan.clone(),
     };
-    (Wal::open(Arc::new(dir), config()), plan)
+    (Wal::open(Arc::new(dir), cfg), plan)
 }
 
 /// Whether the log on `disk` opens holding exactly `model`, with no file of
 /// an open's copy left in its directory.
 fn opens_holding(disk: &SimDisk, model: &[Vec<u8>]) -> Result<(), String> {
-    let mut wal =
-        Wal::open(disk.dir("wal"), config()).map_err(|e| format!("the open failed: {e}"))?;
+    opens_holding_with(disk, model, config())
+}
+
+/// [`opens_holding`], with the configuration `cfg`.
+fn opens_holding_with(disk: &SimDisk, model: &[Vec<u8>], cfg: WalConfig) -> Result<(), String> {
+    let mut wal = Wal::open(disk.dir("wal"), cfg).map_err(|e| format!("the open failed: {e}"))?;
     holds(&mut wal, model).map_err(|e| format!("the open took a log of {e}"))?;
     let names = disk.dir("wal").list().unwrap();
     if names.iter().any(|n| n.starts_with(COPY)) {
@@ -1011,19 +1025,52 @@ fn a_block_left_as_noise_while_an_open_settles_a_log_of_format_1_is_refused_or_c
     assert!(failed.is_empty(), "{failed:?}");
 }
 
-/// A log of two acknowledged batches of one record of [`RECORD`] bytes on a
-/// disk whose files report the write unit `unit`, each padded to it, and a
-/// third, torn by a crash after its first sector, its header left as `slot`
-/// says. Returns the disk, the records acknowledged, the name of the
-/// segment, and where the torn header is.
-fn torn_on_unit(unit: u64, slot: Slot) -> (SimDisk, Vec<Vec<u8>>, String, u64) {
+/// A log of [`torn_on_unit`].
+#[derive(Clone, Copy, Debug)]
+struct OnUnit {
+    /// The write unit its files report.
+    unit: u64,
+    /// The size of its segments.
+    segment: u64,
+    /// The batches acknowledged before the torn one.
+    whole: usize,
+    /// The length of the one record of each batch.
+    len: usize,
+    /// The units each batch takes, its padding included.
+    units: u64,
+}
+
+impl OnUnit {
+    fn config(self) -> WalConfig {
+        WalConfig {
+            segment_size: self.segment,
+        }
+    }
+}
+
+/// Batches of one record of [`RECORD`] bytes, each a unit of 16 KiB, and the
+/// third torn, its header two units into the first segment.
+const ON_16K: OnUnit = OnUnit {
+    unit: 16 * 1024,
+    segment: SEGMENT,
+    whole: 2,
+    len: RECORD,
+    units: 1,
+};
+
+/// A log of `on.whole` acknowledged batches of one record of `on.len` bytes
+/// on a disk whose files report the write unit `on.unit`, each padded to
+/// it, and one more, torn by a crash after the first sector of its header,
+/// its header left as `slot` says. Returns the disk, the records
+/// acknowledged, the name of the segment, and where the torn header is.
+fn torn_on_unit(on: OnUnit, slot: Slot) -> (SimDisk, Vec<Vec<u8>>, String, u64) {
     let clock = SimClock::new(0);
-    let disk = SimDisk::new(unit, clock.clone());
-    disk.set_write_unit(unit as usize);
-    let mut wal = Wal::open(disk.dir("wal"), config()).unwrap();
+    let disk = SimDisk::new(on.unit, clock.clone());
+    disk.set_write_unit(on.unit as usize);
+    let mut wal = Wal::open(disk.dir("wal"), on.config()).unwrap();
     let mut model = Vec::new();
-    for i in 0..3 {
-        let payload = vec![i as u8 + 1; RECORD];
+    for i in 0..=on.whole {
+        let payload = vec![i as u8 + 1; on.len];
         append(&mut wal, &clock, &payload);
         model.push(payload);
     }
@@ -1031,14 +1078,24 @@ fn torn_on_unit(unit: u64, slot: Slot) -> (SimDisk, Vec<Vec<u8>>, String, u64) {
     disk.crash();
     model.pop();
     let (name, bytes) = last_segment(&disk);
-    let header = 2 * unit;
-    assert_eq!(&bytes[header as usize..header as usize + 3], b"ZRB");
-    zero(&disk, &name, header + 512..header + unit);
+    // The last batch header of the segment: each batch starts on the unit,
+    // but its first, after the segment's header.
+    let header = (0..bytes.len() as u64)
+        .step_by(on.unit as usize)
+        .map(|at| at.max(64))
+        .filter(|at| bytes[*at as usize..].starts_with(b"ZRB"))
+        .max()
+        .unwrap();
+    let sector_end = (header / 512 + 1) * 512;
+    let mut file = disk.dir("wal").open(&name).unwrap();
+    file.write_at(sector_end, &vec![0u8; (on.segment - sector_end) as usize])
+        .unwrap();
     if !matches!(slot, Slot::Whole) {
-        zero(&disk, &name, header + 47..header + 512);
+        file.write_at(header + 47, &vec![0u8; (sector_end - header - 47) as usize])
+            .unwrap();
     }
+    file.sync().unwrap();
     if matches!(slot, Slot::ZerosInTheCacheAlone) {
-        let mut file = disk.dir("wal").open(&name).unwrap();
         file.write_at(header, &[0u8; 48]).unwrap();
         disk.set_faults(Faults {
             crash_keep: (0, 1),
@@ -1052,6 +1109,61 @@ fn torn_on_unit(unit: u64, slot: Slot) -> (SimDisk, Vec<Vec<u8>>, String, u64) {
     (disk, model, name, header)
 }
 
+/// On the log `on` describes, whose torn header is at `header`: for every
+/// slot, every block of the units the torn batch reaches, and the first
+/// write of the open over the block or one after it, the open after the
+/// crash that tore the batch, stopped by a crash that leaves that block as
+/// noise, with nothing else of the write or with the rest of it. Checks
+/// that the next open holds every acknowledged record. Returns the cases
+/// that failed, and for each case, what it is and the bytes of the segment
+/// it left before the next open.
+fn noise_in_the_units_of_a_torn_batch(
+    on: OnUnit,
+    header: u64,
+) -> (Vec<String>, Vec<(String, Vec<u8>)>) {
+    let mut failed = Vec::new();
+    let mut left = Vec::new();
+    let first_unit = header - header % on.unit;
+    for slot in [Slot::Whole, Slot::StoppedInside, Slot::ZerosInTheCacheAlone] {
+        for block in 0..on.units * on.unit / BLOCK {
+            // The first write over the block, or one after it.
+            for after in 0..3 {
+                for rest in [false, true] {
+                    let what =
+                        format!("{on:?}, {slot:?}, block {block}, write {after}, rest {rest}");
+                    let (disk, model, name, at) = torn_on_unit(on, slot);
+                    assert_eq!(at, header, "{what}: where the torn header is");
+                    let (wal, plan) = open_planned_with(
+                        &disk,
+                        Plan {
+                            noise: Some((name.clone(), first_unit + block * BLOCK)),
+                            noise_after: after,
+                            noise_and_rest: rest,
+                            ..Plan::default()
+                        },
+                        on.config(),
+                    );
+                    if plan.lock().unwrap().noise.is_some() {
+                        // The open made fewer writes over the block.
+                        assert!(
+                            after > 0 && wal.is_ok(),
+                            "{what}: the open did not write it"
+                        );
+                        continue;
+                    }
+                    assert!(wal.is_err(), "{what}: the open went on");
+                    disk.crash();
+                    left.push((what.clone(), disk.read_file("wal", &name).unwrap()));
+                    if let Err(e) = opens_holding_with(&disk, &model, on.config()) {
+                        failed.push(format!("{what}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    (failed, left)
+}
+
 /// On a unit of several blocks, as a page of 16 KiB over blocks of 4 KiB,
 /// each write of the open over the unit of a torn header covers all of it:
 /// the zeros after the header, and the header steps of D509. A crash in the
@@ -1063,47 +1175,124 @@ fn torn_on_unit(unit: u64, slot: Slot) -> (SimDisk, Vec<Vec<u8>>, String, u64) {
 /// refuses nothing: the log lost nothing.
 #[test]
 fn a_block_of_the_unit_of_a_torn_header_left_as_noise_never_makes_the_next_open_refuse() {
-    const UNIT: u64 = 16 * 1024;
+    let (failed, left) = noise_in_the_units_of_a_torn_batch(ON_16K, 2 * ON_16K.unit);
+    assert!(
+        failed.is_empty(),
+        "{} of {} failed, the first: {:?}",
+        failed.len(),
+        left.len(),
+        &failed[..failed.len().min(8)]
+    );
+    assert_eq!(left.len(), 48, "the cases that ran");
+}
+
+/// As [`a_block_of_the_unit_of_a_torn_header_left_as_noise_never_makes_the_next_open_refuse`],
+/// where the torn batch is the first of its segment: its header follows the
+/// segment's in the first block of the unit, and the open's writes over
+/// that unit carry the segment's header too. The acknowledged records are
+/// all in the segment before.
+#[test]
+fn noise_in_the_unit_of_a_torn_first_batch_of_a_segment_never_makes_the_next_open_refuse() {
+    let on = OnUnit { whole: 4, ..ON_16K };
+    let (failed, left) = noise_in_the_units_of_a_torn_batch(on, 64);
+    assert!(
+        failed.is_empty(),
+        "{} of {} failed, the first: {:?}",
+        failed.len(),
+        left.len(),
+        &failed[..failed.len().min(8)]
+    );
+    assert!(left.len() >= 48, "{} cases ran", left.len());
+}
+
+/// As [`a_block_of_the_unit_of_a_torn_header_left_as_noise_never_makes_the_next_open_refuse`],
+/// where each batch takes two units, on a unit of 16 KiB and on one of 64
+/// KiB: a block of either unit of the torn batch left as noise, in the
+/// middle of any write of the open over it, never makes the next open
+/// refuse.
+#[test]
+fn noise_in_the_units_of_a_torn_batch_longer_than_a_unit_never_makes_the_next_open_refuse() {
     let mut failed = Vec::new();
-    let mut cases = 0;
-    for slot in [Slot::Whole, Slot::StoppedInside, Slot::ZerosInTheCacheAlone] {
-        for block in 0..UNIT / BLOCK {
-            // The first write over the unit, or one after it.
-            for after in 0..3 {
-                for rest in [false, true] {
-                    let what = format!("{slot:?}, block {block}, write {after}, rest {rest}");
-                    let (disk, model, name, header) = torn_on_unit(UNIT, slot);
-                    let (wal, plan) = open_planned(
-                        &disk,
-                        Plan {
-                            noise: Some((name.clone(), header + block * BLOCK)),
-                            noise_after: after,
-                            noise_and_rest: rest,
-                            ..Plan::default()
-                        },
-                    );
-                    if plan.lock().unwrap().noise.is_some() {
-                        // The open made fewer writes over the unit.
-                        assert!(
-                            after > 0 && wal.is_ok(),
-                            "{what}: the open did not write it"
-                        );
-                        continue;
-                    }
-                    assert!(wal.is_err(), "{what}: the open went on");
-                    cases += 1;
-                    disk.crash();
-                    if let Err(e) = opens_holding(&disk, &model) {
-                        failed.push(format!("{what}: {e}"));
-                    }
-                }
-            }
-        }
+    for on in [
+        OnUnit {
+            segment: 8 * ON_16K.unit,
+            len: 20_000,
+            units: 2,
+            ..ON_16K
+        },
+        OnUnit {
+            unit: 64 * 1024,
+            segment: 8 * 64 * 1024,
+            whole: 2,
+            len: 70_000,
+            units: 2,
+        },
+    ] {
+        let (f, left) = noise_in_the_units_of_a_torn_batch(on, 2 * on.units * on.unit);
+        // Every block of the two units, at least in the first write over it.
+        let blocks = (2 * on.unit / BLOCK) as usize;
+        assert!(left.len() >= 3 * blocks, "{on:?}: {} cases ran", left.len());
+        failed.extend(f);
     }
     assert!(
         failed.is_empty(),
-        "{} of {cases} failed, the first: {:?}",
+        "{} failed, the first: {:?}",
         failed.len(),
         &failed[..failed.len().min(8)]
+    );
+}
+
+/// The cases of
+/// [`a_block_of_the_unit_of_a_torn_header_left_as_noise_never_makes_the_next_open_refuse`]
+/// that only the rule for a unit of several blocks takes as torn after a
+/// crash leave a header whose last byte is zero, as one a write stopped
+/// inside of, and noise after it in another block of its unit. A close in
+/// order says no write was in flight, so the same bytes after one are
+/// damage, and the open reports them where the torn header is.
+#[test]
+fn noise_in_the_unit_of_a_header_whose_last_byte_is_zero_is_reported_after_a_close_in_order() {
+    let on = ON_16K;
+    let header = 2 * on.unit;
+    let (failed, left) = noise_in_the_units_of_a_torn_batch(on, header);
+    assert!(failed.is_empty(), "after a crash: {failed:?}");
+    let (h, end) = (header as usize, (header + on.unit) as usize);
+    let stopped: Vec<_> = left
+        .into_iter()
+        .filter(|(_, b)| {
+            b[h..].starts_with(b"ZRB") && b[h + 47] == 0 && b[h + 48..end].iter().any(|x| *x != 0)
+        })
+        .collect();
+    assert_eq!(stopped.len(), 18, "the cases only that rule takes");
+    let mut wrong = Vec::new();
+    for (what, bytes) in &stopped {
+        // The acknowledged batches, closed in order, and then the segment
+        // holding the bytes the case left.
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(on.unit, clock.clone());
+        disk.set_write_unit(on.unit as usize);
+        let mut wal = Wal::open(disk.dir("wal"), on.config()).unwrap();
+        for i in 0..on.whole {
+            let payload = vec![i as u8 + 1; on.len];
+            append(&mut wal, &clock, &payload);
+        }
+        wal.close().unwrap();
+        drop(wal);
+        let (name, _) = last_segment(&disk);
+        let mut file = disk.dir("wal").open(&name).unwrap();
+        file.write_at(0, bytes).unwrap();
+        file.sync().unwrap();
+        drop(file);
+        match Wal::open(disk.dir("wal"), on.config()) {
+            Err(LogError::Corrupt { lsn, .. }) if lsn == Lsn(on.whole as u64 + 1) => {}
+            Ok(wal) => wrong.push(format!("{what}: the log opened, ending at {}", wal.last())),
+            Err(e) => wrong.push(format!("{what}: the open failed: {e}")),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} after a close in order: {:?}",
+        wrong.len(),
+        stopped.len(),
+        &wrong[..wrong.len().min(8)]
     );
 }

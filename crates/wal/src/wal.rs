@@ -996,8 +996,16 @@ struct End {
 /// had to start inside it, they are looked for to the end of the block they
 /// start in and from the end of the unit on, and the other blocks of the
 /// unit may hold anything, as long as no batch that goes on from the log
-/// lies there. A header written whole and damaged since in its last byte
-/// still has its body after it in its own block, and is reported.
+/// lies there, and no close in order says the log ended there: after one,
+/// no write was in flight, and that is damage. A header written whole and
+/// damaged since in its last byte mostly still has its body after it in its
+/// own block, and is reported. The exception, of the same class as the
+/// zeros of D132: after a crash, a last batch whose header's last byte
+/// rotted to zero and whose body is zeros to the end of the 4 KiB block its
+/// header starts in, its first 4,048 bytes (3,984 where it is a segment's
+/// first batch, after the segment's header), is taken as torn, whatever the
+/// rest of its unit holds, as long as zeros follow that unit to the end of
+/// the segment and no batch that goes on from it lies after the header.
 ///
 /// A batch whose header and body pass their checksums is whole, whatever its
 /// padding holds: a crash or a bit that rotted can leave padding that is not
@@ -1069,6 +1077,7 @@ fn find_end(
                                 last_data(file, at, info.size)?.is_none()
                                     || (on_unit
                                         && unit > BLOCK
+                                        && closed.is_none()
                                         && zeros_around_the_unit(
                                             file, at, offset, unit, info.size, next, seal,
                                         )?)
