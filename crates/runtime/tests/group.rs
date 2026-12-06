@@ -1993,7 +1993,7 @@ fn a_replica_cut_off_from_its_group_is_not_fresh_once_the_bound_passes_and_is_ag
     let net = Net::new(3);
     let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
         .map(|me| {
-            let mut cfg = GroupConfig::new(7, me, 3);
+            let mut cfg = GroupConfig::new(7, me, 3, GROUP_SEED);
             cfg.new_group = true;
             cfg.tune = quick;
             cfg.fresh_within = Some(WITHIN);
@@ -2041,7 +2041,7 @@ fn every_replica_stays_fresh_while_partition_0_is_written_to_without_a_pause() {
     let net = Net::new(3);
     let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
         .map(|me| {
-            let mut cfg = GroupConfig::new(7, me, 3);
+            let mut cfg = GroupConfig::new(7, me, 3, GROUP_SEED);
             cfg.new_group = true;
             cfg.tune = quick;
             cfg.fresh_within = Some(WITHIN);
@@ -2117,7 +2117,7 @@ fn a_replica_that_was_down_is_fresh_only_once_it_holds_what_was_committed_while_
     let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
     let net = Net::new(3);
     let config = |me: usize| {
-        let mut cfg = GroupConfig::new(7, me as u16, 3);
+        let mut cfg = GroupConfig::new(7, me as u16, 3, GROUP_SEED);
         cfg.new_group = true;
         cfg.tune = quick;
         cfg
@@ -2174,7 +2174,7 @@ fn a_group_whose_standby_takes_no_snapshots_is_never_fresh_and_health_says_why()
 
 #[test]
 fn a_group_whose_copies_would_never_be_fresh_is_refused() {
-    let mut cfg = GroupConfig::new(7, 0, 3);
+    let mut cfg = GroupConfig::new(7, 0, 3, GROUP_SEED);
     cfg.new_group = true;
     cfg.fresh_within = Some(Duration::ZERO);
     let net = Net::new(3);

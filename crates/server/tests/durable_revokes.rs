@@ -219,7 +219,7 @@ fn start_group(
             links,
             cut: cut.clone(),
         });
-        let mut cfg = GroupConfig::new(19, me as u16, 3);
+        let mut cfg = GroupConfig::new(19, me as u16, 3, zr_core::RoutingSeed::NONE);
         cfg.new_group = true;
         cfg.tune = quick;
         cfg.fresh_within = Some(fresh_within);
