@@ -350,7 +350,9 @@ mod tests {
         let body = health_json(&health, &server);
         assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
         assert!(
-            body.contains(",\"blobs\":0},\"peers_refused\":2,\"edges\":1,"),
+            body.contains(
+                ",\"blobs\":0},\"storage_not_local\":null,\"peers_refused\":2,\"edges\":1,"
+            ),
             "{body}"
         );
         // Where the group's replicas are is not told to whoever asks.
@@ -432,7 +434,7 @@ mod tests {
         assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
         assert!(
             body.contains(
-                ",\"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":\"fuse\",\"edges\":1,"
+                ",\"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":\"fuse\",\"peers_refused\":0,\"edges\":1,"
             ),
             "{body}"
         );
