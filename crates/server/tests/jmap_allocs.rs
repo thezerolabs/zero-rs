@@ -2,8 +2,10 @@
 //! from its arrival on a connection to its answer, and for each change
 //! pushed to an event source.
 //!
-//! This binary counts allocations through its global allocator, so it holds
-//! a single test: another running beside it would move the count.
+//! This binary counts allocations through its global allocator, on the test's
+//! own thread alone: the test harness's thread may allocate while the test
+//! runs, once it has started it. The counter is still one for the whole
+//! process, so this binary holds a single test.
 
 use std::sync::Arc;
 
@@ -79,7 +81,7 @@ fn per_request() -> f64 {
         assert!(exchange(&mut client, &mut server, &mut gateway));
     }
     let mut answered = 0;
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for _ in 0..COUNTED {
         answered += usize::from(exchange(&mut client, &mut server, &mut gateway));
     }
@@ -135,7 +137,7 @@ fn per_push(types: &str) -> f64 {
         handler.outbound(push, &mut gateway, &mut out);
     }
     let mut sent = 0;
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for push in pushes {
         out.clear();
         handler.outbound(push, &mut gateway, &mut out);
