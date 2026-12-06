@@ -197,6 +197,26 @@ impl SystemShared {
         }
     }
 
+    /// Hands `event` out and raises freshness to at least `until` under one
+    /// lock, if `generation` is still the taker's, so a single node hands
+    /// out its initial set together with `u64::MAX`.
+    pub(crate) fn push_fresh(&self, generation: u64, event: SystemEvent, until: Nanos) {
+        let mut events = lock(&self.events);
+        if self.taken.load(Ordering::Acquire)
+            && self.generation.load(Ordering::Acquire) == generation
+        {
+            if matches!(event, SystemEvent::Set { .. }) {
+                events.set_for = generation;
+            }
+            events.queue.push_back(event);
+            if events.set_for != 0 && events.set_for == generation {
+                self.fresh.fetch_max(until, Ordering::AcqRel);
+            }
+            drop(events);
+            self.ready.notify_all();
+        }
+    }
+
     /// The copy is fresh until `until` at least, if the taker was handed
     /// the whole set: everything that vouches for it was handed out before.
     pub(crate) fn fresh_until(&self, until: Nanos) {

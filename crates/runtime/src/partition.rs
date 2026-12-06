@@ -446,11 +446,11 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 engine.watch_system();
                 // The set holds what these held.
                 while engine.next_system().is_some() {}
-                system.push(
+                system.push_fresh(
                     generation,
                     set_of(engine.core().system(), engine.core().applied()),
+                    u64::MAX,
                 );
-                system.fresh_until(u64::MAX);
                 side.fed = generation;
                 worked = true;
             }
