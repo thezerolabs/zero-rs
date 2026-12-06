@@ -481,16 +481,17 @@ impl<A: App> Follower for ViewFollower<A> {
             // The record the last step left out was projected against the
             // view as that step left it: the store as committed, under the
             // changes of the records the step took, which it then
-            // committed. Its changes still hold if the view is still that
-            // view. A view holds what its projection makes of the log up to
-            // its checkpoint, so if the store's checkpoint is still the one
-            // this follower left, the view is the one the record was
-            // projected against. Anything else that commits to the view, a
-            // second follower, a restore or a repair, moves the checkpoint,
-            // and then the record is projected again against the view as it
-            // now is. (A commit that changed the view and kept its
-            // checkpoint would break the rule this follower resumes by, and
-            // no check here could see it.)
+            // committed. Its changes still hold if nothing else has
+            // committed to the view since. Only this follower commits
+            // through its `SharedView`, but whoever holds the store itself,
+            // or another handle on what it keeps, can commit to it too.
+            // Every commit sets the store's checkpoint, so one that left it
+            // other than this follower wrote it is seen here, and the
+            // record is projected again against the view as it now is. A
+            // commit that changed the view and left the checkpoint where
+            // this follower put it is not seen; it would break the rule
+            // this follower resumes by, that a view holds what its
+            // projection makes of the log up to its checkpoint.
             if lsn == self.at.next() && lock(&self.store).checkpoint() == self.stored {
                 for (key, change) in self.record.drain(..) {
                     self.changes.insert(key, change);
