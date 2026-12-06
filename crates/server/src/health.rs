@@ -77,9 +77,9 @@ impl ServerHealth {
 /// once a partition has stopped or an edge has died, since neither starts
 /// again. The body lists what has stopped, which followers are failing, the
 /// numbers of the blob workers whose store panicked, the damage the scrub
-/// found (in the logs in full, in the blob store as a count), the UDP
-/// sockets whose reads keep failing, and the edges that have died
-/// (DX11111).
+/// found (in the logs in full, in the blob store as a count), how many
+/// peers it refused for placing keys otherwise, the UDP sockets whose reads
+/// keep failing, and the edges that have died (DX11111).
 ///
 /// The answer comes from an edge that is alive, so a server whose every
 /// edge has died answers nothing: its ports refuse connections.
@@ -216,6 +216,11 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         Some(kind) => json_string(&mut out, kind),
         None => out.push_str("null"),
     }
+    // Only how many peers were refused for placing keys otherwise: each is
+    // named by its address, which is not for whoever can reach this port.
+    // The names are in the runtime's own health.
+    out.push_str(",\"peers_refused\":");
+    out.push_str(&health.peers_refused.len().to_string());
     out.push_str(",\"edges\":");
     out.push_str(&server.edges.to_string());
     out.push_str(",\"udp\":[");

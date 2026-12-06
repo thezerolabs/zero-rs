@@ -102,6 +102,16 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
 - **Every replica of a group places keys alike:** the group's seed is
   given to each node in its configuration (`GroupConfig::new`), and a node
   never makes one. A node whose disk was lost takes the seed it is given.
+  Each link between replicas begins with a hello that says how its node
+  places keys, by the number of partitions and the seed's fingerprint, and
+  the node that took the link answers with its own only if the two agree.
+  A link whose ends place keys otherwise carries nothing: the node that
+  took it closes it, counts it in `LinkStats::misplaced`, and names the
+  peer, by replica and address, and both placements in
+  `Health::peers_refused`, which keeps the latest 16; `/healthz` shows only
+  how many. So a node given another seed on an empty directory records that
+  seed, starts, and is refused by name on every link, and names its peers
+  in turn; its directory must be made anew with the group's seed.
 - **Without a seed, keys are placed as 0.2.0 placed them,** by `hash64`
   and the remainder of the number of partitions. A data directory of 0.2.0
   keeps no seed: this version places each of its keys where 0.2.0 did, and

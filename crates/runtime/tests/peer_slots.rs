@@ -47,6 +47,24 @@ fn message(from: u16, view: u64) -> Bytes {
     Bytes::from(out)
 }
 
+/// The hello of links tried alone, which place keys as
+/// `KeyPlacement::default()` says: a length of 0, `zrl` and the version 1,
+/// then no partitions and a fingerprint of 0.
+const HELLO: [u8; 20] = [
+    0, 0, 0, 0, b'z', b'r', b'l', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Begins `conn` as a node's link does: writes the hello, and reads the
+/// node's answer, which is the same.
+#[track_caller]
+fn greet(conn: &mut TcpStream) {
+    conn.write_all(&HELLO).unwrap();
+    conn.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut answer = [0u8; 20];
+    conn.read_exact(&mut answer).unwrap();
+    assert_eq!(answer, HELLO);
+}
+
 /// Messages as the links put them on the wire: each after its length.
 fn frame(messages: &[Bytes]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -140,8 +158,8 @@ fn plain_connections_that_say_nothing_hold_the_inbound_slots_only_until_their_se
     let mut third = TcpStream::connect(lb.local_addr()).unwrap();
     wait_for(|| lb.stats().refused == 1);
     closed(&mut third);
-    // The node closes them when they have brought no whole message in two
-    // seconds, as it closes a TLS connection whose setup takes as long.
+    // The node closes them when they have brought no hello in two seconds,
+    // as it closes a TLS connection whose setup takes as long.
     for conn in &mut silent {
         closed(conn);
     }
@@ -165,7 +183,9 @@ fn a_plain_connection_that_stops_inside_its_first_message_is_closed_when_its_set
     let (_la, _ca, lb, cb) = pair(LinkConfig::default());
     let began = Instant::now();
     let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
-    // The length of a message and the first half of it, then nothing.
+    // The hello, the length of a message and the first half of it, then
+    // nothing.
+    greet(&mut conn);
     let bytes = frame(&[message(0, 1)]);
     conn.write_all(&bytes[..bytes.len() / 2]).unwrap();
     closed(&mut conn);
@@ -181,11 +201,15 @@ fn a_plain_connection_that_stops_inside_its_first_message_is_closed_when_its_set
 #[test]
 fn a_plain_connection_closed_before_its_first_whole_message_is_counted_as_abandoned() {
     let (la, _ca, lb, cb) = pair(LinkConfig::default());
-    // The length of a message and the first half of it, then the peer
-    // closes the connection; and a connection closed before a byte.
+    // The hello, the length of a message and the first half of it, then
+    // the peer closes the connection; and a connection closed before a
+    // byte.
     let bytes = frame(&[message(0, 1)]);
     for sent in [bytes.len() / 2, 0] {
         let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
+        if sent > 0 {
+            greet(&mut conn);
+        }
         conn.write_all(&bytes[..sent]).unwrap();
         wait_for(|| lb.stats().inbound_unproven == 1);
         drop(conn);
@@ -207,6 +231,7 @@ fn a_plain_connection_closed_before_its_first_whole_message_is_counted_as_abando
 fn a_plain_connection_that_has_brought_a_whole_message_may_then_be_quiet() {
     let (_la, _ca, lb, cb) = pair(LinkConfig::default());
     let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
+    greet(&mut conn);
     conn.write_all(&frame(&[message(0, 1)])).unwrap();
     wait_for(|| cb.count() == 1);
     // Longer than a setup may take: a link with nothing to send sends
@@ -230,12 +255,14 @@ fn a_plain_connection_proves_itself_by_a_first_message_that_names_a_replica_of_t
     // A connection whose first message names replica 0 has proved what it
     // can over plain TCP, and no longer counts against its address...
     let mut proven = TcpStream::connect(lb.local_addr()).unwrap();
+    greet(&mut proven);
     proven.write_all(&frame(&[message(0, 1)])).unwrap();
     wait_for(|| cb.count() == 1);
     // ...so another from there is taken. Its first message names no
     // replica of the group of three: it is taken as any message is over
     // plain links, but the connection stays unproven...
     let mut unproven = TcpStream::connect(lb.local_addr()).unwrap();
+    greet(&mut unproven);
     unproven.write_all(&frame(&[message(5, 2)])).unwrap();
     wait_for(|| cb.count() == 2);
     // ...so one more from there is closed as it comes, and counted.
@@ -260,10 +287,12 @@ fn a_newer_plain_connection_from_a_replica_replaces_the_older() {
     // A connection whose first message names replica 0, then nothing more,
     // as a connection whose replica went away without a word would...
     let mut older = TcpStream::connect(lb.local_addr()).unwrap();
+    greet(&mut older);
     older.write_all(&frame(&[message(0, 1)])).unwrap();
     wait_for(|| cb.count() == 1);
     // ...and replica 0 dials anew while it is still open.
     let mut newer = TcpStream::connect(lb.local_addr()).unwrap();
+    greet(&mut newer);
     newer.write_all(&frame(&[message(0, 2)])).unwrap();
     wait_for(|| cb.count() == 2);
     // The older is closed and gives its slot back, and is not counted as

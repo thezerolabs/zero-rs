@@ -83,7 +83,7 @@ use crate::edge::EdgeEvent;
 use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
 use crate::held::Lease;
-use crate::links::{Inbound, PeerLinks};
+use crate::links::{Inbound, KeyPlacement, PeerLinks};
 use crate::partition::guarded;
 use crate::request::{Request, Token};
 use crate::runtime::{MakeSink, MakeView, Runtime, reaches};
@@ -937,9 +937,30 @@ fn committed_reader(open: &OpenReader, point: &ReadPoint) -> Result<Box<dyn LogR
 struct GroupInbound<A: App> {
     shared: Arc<Shared<A>>,
     cluster_id: u64,
+    /// How this replica places keys.
+    told: KeyPlacement,
 }
 
+/// How many of the peers refused for placing keys otherwise a runtime
+/// lists, the latest.
+const PEERS_REFUSED_KEPT: usize = 16;
+
 impl<A: App> Inbound for GroupInbound<A> {
+    fn placement(&self) -> KeyPlacement {
+        self.told
+    }
+
+    fn peer_refused(&self, why: String) {
+        let mut listed = lock(&self.shared.peers_refused);
+        if listed.contains(&why) {
+            return;
+        }
+        if listed.len() == PEERS_REFUSED_KEPT {
+            listed.remove(0);
+        }
+        listed.push(why);
+    }
+
     fn deliver(&self, bytes: Bytes) {
         // A message that cannot be read, or that is for another group or
         // a partition this node does not have, is dropped as noise.
@@ -1868,6 +1889,8 @@ pub(crate) struct Start<A: App, H: Hooks<A>> {
     pub(crate) group: GroupConfig,
     /// Where the group's keys go: its seed, which the storage keeps.
     pub(crate) placement: Partitioner,
+    /// How this replica places keys, as its links tell its peers.
+    pub(crate) told: KeyPlacement,
     pub(crate) links: Arc<dyn PeerLinks>,
     pub(crate) threads: usize,
     /// What the runtime's threads are started with: the storage's lock.
@@ -1905,6 +1928,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         clock,
         group,
         placement,
+        told,
         links,
         threads,
         lease,
@@ -2090,6 +2114,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         follower_threads: threads.min(cfg.partitions as usize),
         followers_by: OnceLock::new(),
         left_running: lease.left(),
+        peers_refused: Mutex::new(Vec::new()),
         cfg,
     });
     let mut runtime = Runtime {
@@ -2171,6 +2196,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
     let inbound = Arc::new(GroupInbound {
         shared: shared.clone(),
         cluster_id: group.cluster_id,
+        told,
     });
     links.start(inbound).map_err(thread)?;
     Ok(runtime)

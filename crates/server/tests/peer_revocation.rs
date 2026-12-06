@@ -297,6 +297,15 @@ fn message(from: u16, view: u64) -> Bytes {
     Bytes::from(out)
 }
 
+/// The hello of links tried alone, which place keys as
+/// `KeyPlacement::default()` says: a length of 0, `zrl` and the version 1,
+/// then no partitions and a fingerprint of 0. A connection between
+/// replicas begins with it, after its setup, and the node answers with the
+/// same.
+const HELLO: [u8; 20] = [
+    0, 0, 0, 0, b'z', b'r', b'l', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 /// A message as the links put it on the wire: after its length.
 fn frame(message: &Bytes) -> Vec<u8> {
     let mut out = (message.len() as u32).to_le_bytes().to_vec();
@@ -332,8 +341,9 @@ fn client(ca: &Authority, identity: TlsSettings) -> Arc<rustls::ClientConfig> {
 type Dialled = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
 /// Dials the node at `at`, replica 0, as replica `says` with the TLS of
-/// `config`, and sends `bytes`. Returns the replica the node said it is,
-/// if it said so, and the connection.
+/// `config`, and sends the [`HELLO`] and `bytes`. Returns the replica the
+/// node said it is, if it said so, and the connection, with the node's
+/// answer to the hello read from it if the node gave one.
 fn dial(
     at: SocketAddr,
     config: Arc<rustls::ClientConfig>,
@@ -346,6 +356,7 @@ fn dial(
     let conn = rustls::ClientConnection::new(config, name).unwrap();
     let mut stream = rustls::StreamOwned::new(conn, tcp);
     let mut out = says.to_le_bytes().to_vec();
+    out.extend_from_slice(&HELLO);
     out.extend_from_slice(bytes);
     let _ = stream.write_all(&out).and_then(|()| stream.flush());
     let mut said = [0u8; 2];
@@ -353,6 +364,10 @@ fn dial(
         .read_exact(&mut said)
         .ok()
         .map(|()| u16::from_le_bytes(said));
+    let mut answer = [0u8; 20];
+    if said.is_some() && stream.read_exact(&mut answer).is_ok() {
+        assert_eq!(answer, HELLO);
+    }
     (said, stream)
 }
 

@@ -394,6 +394,7 @@ impl LocalGroup {
             sum.connects += s.connects;
             sum.refused += s.refused;
             sum.abandoned += s.abandoned;
+            sum.misplaced += s.misplaced;
         }
         sum
     }

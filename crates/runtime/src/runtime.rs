@@ -25,7 +25,7 @@ use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
 use crate::group::GroupConfig;
 use crate::held::{Lease, Thread};
-use crate::links::PeerLinks;
+use crate::links::{KeyPlacement, PeerLinks};
 use crate::load::{self, TablesConfig};
 use crate::partition::Partition;
 use crate::request::{Request, Token};
@@ -304,6 +304,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let seed =
             storage.check_routing(cfg.partitions, group.as_ref().map(|g| g.cfg.routing_seed))?;
         let placement = Partitioner::new(cfg.partitions, seed);
+        let told = KeyPlacement::new(cfg.partitions, seed);
         // Before any log is opened. A replica keeps its log apart, as files
         // of batches, which the setting does not reach.
         if cfg.direct_io {
@@ -342,6 +343,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 clock,
                 group: setup.cfg,
                 placement,
+                told,
                 links: setup.links,
                 threads,
                 lease,
@@ -644,6 +646,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             follower_threads: threads.min(cfg.partitions as usize),
             followers_by: OnceLock::new(),
             left_running: lease.left(),
+            peers_refused: Mutex::new(Vec::new()),
             cfg,
         });
         for (part, tables) in shared.parts.iter().zip(tables_shared) {
@@ -1391,7 +1394,11 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         left_running: shared.left_running.load(Ordering::SeqCst),
         windows,
         stuck_timers,
-        peers_refused: Vec::new(),
+        peers_refused: shared
+            .peers_refused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone(),
     }
 }
 

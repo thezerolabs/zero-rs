@@ -572,6 +572,9 @@ pub(crate) struct Shared<A: App> {
     /// The threads a shutdown left running that have not ended yet. Each
     /// takes itself off as it ends, once it has let go of the storage.
     pub(crate) left_running: Arc<AtomicUsize>,
+    /// The peers a replica's links refused for placing keys otherwise, as
+    /// [`Health::peers_refused`](crate::Health::peers_refused) lists them.
+    pub(crate) peers_refused: Mutex<Vec<String>>,
 }
 
 /// The time `by` after `at`, or the latest that can be told before it: a

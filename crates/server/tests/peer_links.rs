@@ -222,6 +222,15 @@ fn view(message: &Bytes) -> u64 {
     zr_cluster::Message::decode(message).unwrap().view
 }
 
+/// The hello of links tried alone, which place keys as
+/// `KeyPlacement::default()` says: a length of 0, `zrl` and the version 1,
+/// then no partitions and a fingerprint of 0. A connection between
+/// replicas begins with it, after its setup, and the node answers with the
+/// same.
+const HELLO: [u8; 20] = [
+    0, 0, 0, 0, b'z', b'r', b'l', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 /// Messages as the links put them on the wire: each after its length.
 fn frame(messages: &[Bytes]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -276,9 +285,11 @@ fn client(trusts: &Authority, identity: Option<TlsSettings>) -> Arc<rustls::Clie
 type Intruder = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
 /// Dials the node at `at` over TLS as a client of `config` that asks for
-/// the replica named `server`, says it is replica `says`, and sends
-/// `bytes`. Returns the replica the node said it is, if it said so, and
-/// the connection, which the test keeps open as long as it likes.
+/// the replica named `server`, says it is replica `says`, and sends the
+/// [`HELLO`] and `bytes`. Returns the replica the node said it is, if it
+/// said so, and the connection, which the test keeps open as long as it
+/// likes, with the node's answer to the hello read from it if the node
+/// gave one, so that what a test reads next is what came after.
 fn intrude(
     at: SocketAddr,
     config: Arc<rustls::ClientConfig>,
@@ -292,6 +303,7 @@ fn intrude(
     let conn = rustls::ClientConnection::new(config, name).unwrap();
     let mut stream = rustls::StreamOwned::new(conn, tcp);
     let mut out = says.to_le_bytes().to_vec();
+    out.extend_from_slice(&HELLO);
     out.extend_from_slice(bytes);
     // A node that refuses the peer may close the connection before all of
     // this is written.
@@ -301,6 +313,10 @@ fn intrude(
         .read_exact(&mut said)
         .ok()
         .map(|()| u16::from_le_bytes(said));
+    let mut answer = [0u8; 20];
+    if said.is_some() && stream.read_exact(&mut answer).is_ok() {
+        assert_eq!(answer, HELLO);
+    }
     (said, stream)
 }
 
@@ -1614,9 +1630,9 @@ impl Drop for Flood {
 /// again until a message arrives, on the first connection replica 0 makes:
 /// the first message heard is the first sent, and replica 0 has made one
 /// connection, with no failure. A connection the node refused shows at
-/// once: over TLS replica 0's setup fails; over plain links the message
-/// written to it is lost, and replica 0 dials again. `stats` are replica
-/// 0's. Returns how long the first message took to arrive.
+/// once: replica 0's setup fails, over TLS in its handshake, over plain
+/// links for want of an answer to its hello. `stats` are replica 0's.
+/// Returns how long the first message took to arrive.
 #[track_caller]
 fn heard_on_the_first_connection(
     la: &dyn PeerLinks,
@@ -1749,23 +1765,30 @@ fn loopback(n: u8, to: SocketAddr) -> Option<IpAddr> {
     }
 }
 
-/// Opens a connection to `links` from `from` whose first message, from
-/// replica `sender`, the node hands on, and waits until it has: the node
-/// took the connection and reads it.
+/// Opens a connection to `links` from `from` whose first message after the
+/// [`HELLO`], from replica `sender`, the node hands on, and waits until it
+/// has: the node took the connection and reads it. The node's answer to
+/// the hello is read from it.
 #[track_caller]
 fn taken(links: &TcpLinks, cb: &Collect, from: IpAddr, sender: u16) -> TcpStream {
     let n = cb.count() + 1;
     let refused = links.stats().refused;
     let mut conn = connect_from(from, links.local_addr()).unwrap();
+    let mut out = HELLO.to_vec();
+    out.extend_from_slice(&frame(&[message(sender, n as u64)]));
     // A node that refuses the connection may close it before this is
     // written.
-    let _ = conn.write_all(&frame(&[message(sender, n as u64)]));
+    let _ = conn.write_all(&out);
     wait_for(|| cb.count() == n || links.stats().refused > refused);
     let stats = links.stats();
     assert_eq!(
         stats.refused, refused,
         "a connection from {from} was refused: {stats:?}"
     );
+    conn.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut answer = [0u8; 20];
+    conn.read_exact(&mut answer).unwrap();
+    assert_eq!(answer, HELLO);
     conn
 }
 
