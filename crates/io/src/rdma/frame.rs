@@ -1704,7 +1704,7 @@ impl RecordingSeal {
         for chunk in data.chunks_mut(8) {
             state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let word = mix64(state).to_le_bytes();
-            for (dst, &mask) in chunk.iter_mut().zip(&word[..chunk.len()]) {
+            for (dst, mask) in chunk.iter_mut().zip(word) {
                 *dst ^= mask;
             }
         }

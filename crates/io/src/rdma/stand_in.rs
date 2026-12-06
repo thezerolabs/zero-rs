@@ -2300,6 +2300,7 @@ mod tests {
         assert!(comp.is_success());
         assert_eq!(comp.byte_len(), FRAGMENT + 1);
         assert!(matches!(outcome, Outcome::Stale));
+        drop(outcome);
         assert_eq!(receiver.stats().stale_completions, 1);
         assert_eq!(receiver.post_receives(r_slot), Ok(1));
 
@@ -3271,6 +3272,7 @@ mod tests {
         let (comp, outcome) = receiver.poll().unwrap().unwrap();
         assert_eq!(comp.status(), WC_LOC_LEN_ERR);
         assert!(matches!(outcome, Outcome::Freed(1)));
+        drop(outcome);
         receiver.post_receives(r_slot).unwrap();
         let _ = drain_all_completions(&mut sender);
 
@@ -3494,10 +3496,8 @@ mod tests {
         fabric.with_faults(|f| f.hold_flushes = false);
         assert_eq!(fabric.release_flushes(pair.qp_num), 6);
 
-        let (_, first) = owner.poll().unwrap().unwrap();
-        let (_, second) = owner.poll().unwrap().unwrap();
-        assert!(matches!(first, Outcome::Marker));
-        assert!(matches!(second, Outcome::Marker));
+        assert!(matches!(owner.poll().unwrap().unwrap().1, Outcome::Marker));
+        assert!(matches!(owner.poll().unwrap().unwrap().1, Outcome::Marker));
         assert_eq!(owner.drain(handed).destroyed, 1);
         assert_eq!(owner.stats().past_bound_recv, 4);
     }
