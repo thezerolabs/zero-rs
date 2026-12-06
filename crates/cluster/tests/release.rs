@@ -1626,6 +1626,24 @@ fn offered(g: &Group, i: usize) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// As [`offered`], with whether the sender offered its log as whole: one a
+/// view may start from.
+fn offered_as(g: &Group, i: usize) -> Vec<(u64, u64, bool)> {
+    g.sent
+        .iter()
+        .filter(|(from, ..)| *from as usize == i)
+        .filter_map(|(_, _, m, _)| match &m.body {
+            Body::DoViewChange {
+                head,
+                head_hash,
+                whole,
+                ..
+            } => Some((*head, *head_hash, *whole)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Checks that the batches `b` acknowledged after 6 reach every
 /// DoViewChange it sends and the view it forms with `c` while `p` is cut
 /// off from `c`, that nothing of its log after 6 was cut, and that the
@@ -1686,16 +1704,19 @@ fn a_backup_whose_batches_after_a_lost_header_are_of_another_history_offers_them
     // The batch at 7 lost its header and is not the committed one, nor is
     // the batch at 8, which goes on from it. The install keeps them, faulty;
     // no peer holds a batch at 7 with their chain hash, so no repair makes
-    // the log whole, and it is offered to no view change.
+    // the log whole, and it is offered to no view change as a log a view
+    // may start from: only as one that is not whole.
     let (mut g, [p, b, c], committed, other) = acknowledged_after_a_lost_header(95, false, true);
     assert_ne!(other, committed[7].1);
     install_in_a_view_change(&mut g, [p, b, c]);
     g.run(5_000);
     g.cut(p, c, false);
     assert!(g.run_until(30_000, |g| g.settled()), "the group settles");
-    let heads = offered(&g, b);
+    let heads = offered_as(&g, b);
     assert!(
-        heads.iter().all(|&(head, hash)| head < 7 || hash != other),
+        heads
+            .iter()
+            .all(|&(head, hash, whole)| head < 7 || hash != other || !whole),
         "it offered {heads:?}"
     );
     assert_eq!(g.replica(b).counters().anomalies, 0);
