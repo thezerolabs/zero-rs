@@ -39,19 +39,34 @@ fn after(at: Timestamp, lasts: Duration) -> Timestamp {
     Timestamp(at.0 + u64::try_from(lasts.as_nanos()).unwrap())
 }
 
+fn before(at: Timestamp, lasts: Duration) -> Timestamp {
+    Timestamp(at.0 - u64::try_from(lasts.as_nanos()).unwrap())
+}
+
+fn sleep_until(at: Timestamp) {
+    loop {
+        let now = wall();
+        if now >= at {
+            break;
+        }
+        std::thread::sleep(Duration::from_nanos(at.0 - now.0));
+    }
+}
+
 /// A server with `EDGES` edges, each with a token check of its own over
 /// `keys`. Failed credentials are not counted, since every client of a
 /// test comes from one address.
 fn serve(runtime: &Runtime<Ledger>, keys: &Keys) -> Server {
-    let keys = keys.clone();
+    serve_with(runtime, TokenAuth::new(keys.clone()))
+}
+
+/// A server with `EDGES` edges, each with a copy of `auth` as its token
+/// check, which counts no failed credentials.
+fn serve_with(runtime: &Runtime<Ledger>, auth: TokenAuth) -> Server {
+    let auth = auth.failure_limit(None);
     Server::builder(runtime)
         .configure(|config| config.edges = EDGES)
-        .checks(move |_| {
-            Checks::new().with(
-                Slot::Authenticate,
-                Box::new(TokenAuth::new(keys.clone()).failure_limit(None)),
-            )
-        })
+        .checks(move |_| Checks::new().with(Slot::Authenticate, Box::new(auth.clone())))
         .listen(Protocol::Native, local())
         .start()
         .unwrap()
@@ -60,12 +75,17 @@ fn serve(runtime: &Runtime<Ledger>, keys: &Keys) -> Server {
 /// A token for alice under the current key of `keys`, with an id of
 /// sixteen bytes `id`, that expires at `expires`.
 fn token(keys: &Keys, id: u8, expires: Timestamp) -> String {
+    token_at(keys, id, wall(), expires)
+}
+
+/// As [`token`], for a token that says it was issued at `issued`.
+fn token_at(keys: &Keys, id: u8, issued: Timestamp, expires: Timestamp) -> String {
     issue(
         keys,
         &Claims::new("alice", expires)
             .unwrap()
             .with_id(TokenId::new([id; 16]))
-            .with_issued_at(wall()),
+            .with_issued_at(issued),
     )
 }
 
@@ -126,6 +146,28 @@ fn refused(reply: &Reply) -> &str {
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+/// As [`refused`], for a reply from edge `edge`.
+fn refused_on(edge: usize, reply: &Reply) -> &str {
+    match reply {
+        Reply::Refused(refusal) => {
+            assert_eq!(
+                refusal.code,
+                RefusalCode::Unauthorized,
+                "edge {edge}: {refusal:?}"
+            );
+            &refusal.detail
+        }
+        other => panic!("edge {edge}: expected a refusal, got {other:?}"),
+    }
+}
+
+fn answered_on(edge: usize, reply: &Reply) {
+    assert!(
+        matches!(reply, Reply::Answer { .. }),
+        "edge {edge}: {reply:?}"
+    );
 }
 
 #[test]
@@ -299,6 +341,253 @@ fn a_change_that_no_check_takes_fails_loudly() {
         "{refused:?}"
     );
     println!("{refused}");
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_revoked_id_is_refused_on_every_edge_after_the_time_given_until_it_is_unrevoked() {
+    let runtime = runtime();
+    let keys = Keys::new(1, &[0x11; 32]).unwrap();
+    // No cap on lifetimes, as by default.
+    let server = serve(&runtime, &keys);
+    let mut spare = Vec::new();
+    let mut clients = one_on_each_edge(&server, &mut spare);
+    let token = token(&keys, 7, after(wall(), HOUR));
+    for (edge, client) in clients.iter_mut().enumerate() {
+        client.set_credential(token.clone());
+        answered_on(edge, &balance(client));
+    }
+
+    // The time given is far earlier than the token's expiry.
+    let until = after(wall(), Duration::from_secs(1));
+    server
+        .revoke_token([7; 16], until)
+        .expect("every edge takes the revoke");
+    // The first edge sees the token; the others do not.
+    assert_eq!(
+        refused_on(0, &balance(&mut clients[0])),
+        "revoked credential"
+    );
+    // Once the time given has passed, another revoke has every edge forget
+    // the ids that have run out. Without a cap none has: the token is
+    // refused on every edge, however it reconnects.
+    sleep_until(after(until, Duration::from_secs(1)));
+    server
+        .revoke_token([8; 16], after(wall(), HOUR))
+        .expect("every edge takes the revoke");
+    for (edge, client) in clients.iter_mut().enumerate() {
+        assert_eq!(refused_on(edge, &balance(client)), "revoked credential");
+    }
+
+    // Unrevoked, it passes on every edge again.
+    let applied = server
+        .unrevoke_token([7; 16])
+        .expect("every edge takes the unrevoke");
+    assert_eq!((applied.edges, applied.checks), (EDGES, EDGES));
+    for (edge, client) in clients.iter_mut().enumerate() {
+        answered_on(edge, &balance(client));
+    }
+    drop((clients, spare));
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn with_a_cap_a_revoked_id_is_refused_on_every_edge_while_a_token_valid_at_the_revoke_can_pass() {
+    let runtime = runtime();
+    let keys = Keys::new(1, &[0x11; 32]).unwrap();
+    let cap = Duration::from_secs(1);
+    let leeway = Duration::from_secs(4);
+    let auth = TokenAuth::new(keys.clone())
+        .max_lifetime(Some(cap))
+        .leeway(leeway)
+        .unwrap();
+    let server = serve_with(&runtime, auth);
+    let mut spare = Vec::new();
+    let mut clients = one_on_each_edge(&server, &mut spare);
+    // The longest-lived token that passes now: it says it was issued the
+    // leeway from now and lives for the cap from then. It passes until its
+    // expiry plus the leeway: now plus the cap plus twice the leeway.
+    let now = wall();
+    let expires = after(now, leeway + cap);
+    let ends = after(expires, leeway);
+    let token = token_at(&keys, 7, after(now, leeway), expires);
+    for (edge, client) in clients.iter_mut().enumerate() {
+        client.set_credential(token.clone());
+        answered_on(edge, &balance(client));
+    }
+
+    // The time given is far earlier than the token's expiry.
+    server
+        .revoke_token([7; 16], after(now, Duration::from_secs(2)))
+        .expect("every edge takes the revoke");
+    assert_eq!(
+        refused_on(0, &balance(&mut clients[0])),
+        "revoked credential"
+    );
+    // Past the cap and one leeway from the revoke, though not past the
+    // token's end, another revoke has every edge forget the ids that have
+    // run out: the token is refused on every edge.
+    sleep_until(after(now, cap + leeway + Duration::from_secs(2)));
+    server
+        .revoke_token([8; 16], after(wall(), HOUR))
+        .expect("every edge takes the revoke");
+    for (edge, client) in clients.iter_mut().enumerate() {
+        let reply = balance(client);
+        let asked = wall();
+        let detail = refused_on(edge, &reply);
+        if asked < ends {
+            assert_eq!(detail, "revoked credential", "edge {edge}");
+        } else {
+            // A machine too slow to ask before the token's end learns
+            // nothing here: it has expired.
+            println!("edge {edge} was asked after the token's end");
+            assert!(detail.contains("credential"), "edge {edge}: {detail}");
+        }
+    }
+    drop((clients, spare));
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_revoke_until_a_time_is_refused_on_every_edge_only_once_the_leeway_after_it_has_passed() {
+    let runtime = runtime();
+    let keys = Keys::new(1, &[0x11; 32]).unwrap();
+    let leeway = Duration::from_secs(60);
+    let server = serve_with(
+        &runtime,
+        TokenAuth::new(keys.clone()).leeway(leeway).unwrap(),
+    );
+    let mut spare = Vec::new();
+    let mut clients = one_on_each_edge(&server, &mut spare);
+    let token = token(&keys, 7, after(wall(), HOUR));
+    for (edge, client) in clients.iter_mut().enumerate() {
+        client.set_credential(token.clone());
+        answered_on(edge, &balance(client));
+    }
+
+    // A token that expired a leeway ago cannot pass now: the time is
+    // refused, and the token still passes.
+    match server.revoke_token([7; 16], before(wall(), leeway)) {
+        Err(ChangeError::NotApplied { edge }) => assert_eq!(edge, 0),
+        other => panic!("expected the revoke not to be applied, got {other:?}"),
+    }
+    for (edge, client) in clients.iter_mut().enumerate() {
+        answered_on(edge, &balance(client));
+    }
+    // One that expired half a leeway ago could still pass: the time is
+    // taken on every edge.
+    let applied = server
+        .revoke_token([7; 16], before(wall(), leeway / 2))
+        .expect("every edge takes a time within the leeway");
+    assert_eq!((applied.edges, applied.checks), (EDGES, EDGES));
+    for (edge, client) in clients.iter_mut().enumerate() {
+        assert_eq!(refused_on(edge, &balance(client)), "revoked credential");
+    }
+    drop((clients, spare));
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn keys_that_bind_a_held_id_to_another_secret_are_refused_on_every_edge() {
+    let runtime = runtime();
+    let handle = runtime.handle();
+    let held = Keys::new(1, &[0x11; 32]).unwrap();
+    let server = serve(&runtime, &held);
+    let mut spare = Vec::new();
+    let mut clients = one_on_each_edge(&server, &mut spare);
+    let under_held = token(&held, 7, after(wall(), HOUR));
+    let mut subs = Vec::new();
+    for client in &mut clients {
+        client.set_credential(under_held.clone());
+        let (sub, reply) = client.subscribe("acct").unwrap();
+        assert!(matches!(reply, Reply::Subscribed { .. }), "{reply:?}");
+        subs.push(sub);
+    }
+
+    let rebound = Keys::new(1, &[0x99; 32]).unwrap();
+    match server.rotate_token_keys(rebound.clone()) {
+        Err(ChangeError::NotApplied { edge }) => assert_eq!(edge, 0),
+        other => panic!("expected the keys not to be applied, got {other:?}"),
+    }
+    // Nothing changed on any edge: the subscriptions made under the held
+    // key go on, the held key verifies, and the new secret does not.
+    match handle.command("acct", Command::Deposit(5)).wait() {
+        Outcome::Accepted { .. } => {}
+        other => panic!("expected the deposit to be accepted, got {other:?}"),
+    }
+    for ((edge, client), sub) in clients.iter_mut().enumerate().zip(subs) {
+        let pushed = client.recv().unwrap();
+        assert_eq!(pushed.request, sub, "edge {edge}");
+        assert!(
+            matches!(pushed.reply, Reply::Push { .. }),
+            "edge {edge}: {pushed:?}"
+        );
+        answered_on(edge, &balance(client));
+        client.set_credential(token(&rebound, 8, after(wall(), HOUR)));
+        assert_eq!(refused_on(edge, &balance(client)), "invalid credential");
+    }
+    drop((clients, spare));
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn removing_a_key_ends_on_every_edge_the_subscriptions_made_under_tokens_it_signed() {
+    let runtime = runtime();
+    let handle = runtime.handle();
+    let one = Keys::new(1, &[0x11; 32]).unwrap();
+    let two = Keys::new(2, &[0x22; 32]).unwrap();
+    let mut both = one.clone();
+    both.add(2, &[0x22; 32]).unwrap();
+    let server = serve(&runtime, &both);
+    let mut spare = Vec::new();
+    let mut clients = one_on_each_edge(&server, &mut spare);
+    let expires = after(wall(), HOUR);
+    let mut subs = Vec::new();
+    for client in &mut clients {
+        client.set_credential(token(&one, 7, expires));
+        let (sub, reply) = client.subscribe("acct").unwrap();
+        assert!(matches!(reply, Reply::Subscribed { .. }), "{reply:?}");
+        subs.push(sub);
+    }
+    // One made under the other key, on the first edge.
+    let other = &mut clients[0];
+    other.set_credential(token(&two, 8, expires));
+    let (kept, reply) = other.subscribe("other").unwrap();
+    assert!(matches!(reply, Reply::Subscribed { .. }), "{reply:?}");
+
+    let applied = server
+        .rotate_token_keys(two.clone())
+        .expect("every edge takes the keys");
+    assert_eq!(applied.edges, EDGES);
+    for ((edge, client), sub) in clients.iter_mut().enumerate().zip(subs) {
+        let ended = client
+            .recv()
+            .unwrap_or_else(|e| panic!("edge {edge}: the subscription did not end: {e}"));
+        assert_eq!(ended.request, sub, "edge {edge}");
+        assert!(
+            refused_on(edge, &ended.reply).contains("no longer accepted"),
+            "{ended:?}"
+        );
+    }
+    // The other key's subscription stays, and a token the removed key
+    // signed is refused on every edge.
+    match handle.command("other", Command::Deposit(5)).wait() {
+        Outcome::Accepted { .. } => {}
+        other => panic!("expected the deposit to be accepted, got {other:?}"),
+    }
+    let pushed = clients[0].recv().unwrap();
+    assert_eq!(pushed.request, kept);
+    assert!(matches!(pushed.reply, Reply::Push { .. }), "{pushed:?}");
+    for (edge, client) in clients.iter_mut().enumerate() {
+        client.set_credential(token(&one, 9, expires));
+        assert_eq!(refused_on(edge, &balance(client)), "invalid credential");
+    }
+    drop((clients, spare));
     server.shutdown();
     runtime.shutdown();
 }

@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use zero_rs_auth::token::TokenId;
-use zero_rs_auth::{Claims, Keys, TokenAuth, issue};
+use zero_rs_auth::{Claims, Keys, SetKeysError, TokenAuth, issue};
 use zr_core::{RefusalCode, Timestamp};
 use zr_gateway::{Check, CheckCtx, ConnInfo, Grant, Message, Revoke, Verdict};
 
@@ -145,4 +145,51 @@ fn a_grant_is_held_while_its_key_is_kept_and_its_id_is_not_revoked() {
     assert!(!auth.holds(&under_new), "its id is revoked");
     // A grant that names neither a key nor an id is held whatever changes.
     assert!(auth.holds(&Grant::new(Timestamp(NOW.0 + HOUR), None)));
+}
+
+#[test]
+fn keys_that_bind_a_held_id_to_another_secret_are_refused_and_change_nothing() {
+    let held = Keys::new(1, &[0x11; 32]).unwrap();
+    let rebound = Keys::new(1, &[0x99; 32]).unwrap();
+    let mut auth = TokenAuth::new(held.clone());
+    let under_held = token(&held, 7);
+    assert_eq!(send(&mut auth, &under_held), Verdict::Pass);
+    let grant = auth.grant().unwrap();
+
+    // Key 1 with another secret: refused, by the call and as a change.
+    assert_eq!(
+        auth.set_keys(rebound.clone()),
+        Err(SetKeysError::Rebound(1))
+    );
+    assert_eq!(
+        SetKeysError::Rebound(1).to_string(),
+        "key 1 is held with another secret: give the new secret a new id"
+    );
+    assert!(!auth.change(&rebound, NOW), "not applied as a change");
+    // So also within a set that adds another key.
+    let mut with_another = rebound.clone();
+    with_another.add(2, &[0x22; 32]).unwrap();
+    assert_eq!(
+        auth.set_keys(with_another.clone()),
+        Err(SetKeysError::Rebound(1))
+    );
+    assert!(!auth.change(&with_another, NOW));
+    // Nothing changed: the held key verifies, the new secret does not,
+    // and a subscription made under the held key is still held.
+    assert_eq!(send(&mut auth, &under_held), Verdict::Pass);
+    assert_eq!(
+        detail(send(&mut auth, &token(&rebound, 8))),
+        "invalid credential"
+    );
+    assert!(auth.holds(&grant));
+
+    // The same key again is taken, and so is a set that adds a key.
+    assert_eq!(auth.set_keys(held.clone()), Ok(()));
+    let mut both = held.clone();
+    both.add(2, &[0x22; 32]).unwrap();
+    assert!(auth.change(&both, NOW));
+    assert_eq!(
+        send(&mut auth, &token(&Keys::new(2, &[0x22; 32]).unwrap(), 9)),
+        Verdict::Pass
+    );
 }

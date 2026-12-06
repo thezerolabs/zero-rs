@@ -12,7 +12,7 @@ use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_base::CachePadded;
 use zr_core::{App, Timestamp};
-use zr_gateway::{Budget, Checks, Refused, Revoke};
+use zr_gateway::{Budget, Checks, Refused, Revoke, Unrevoke};
 use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_http::HttpBinding;
@@ -1247,6 +1247,20 @@ impl Server {
     /// As [`Server::change_checks`].
     pub fn revoke_token(&self, id: [u8; 16], until: Timestamp) -> Result<Applied, ChangeError> {
         self.change_checks(Revoke::new(id, until))
+    }
+
+    /// Takes the token with the id `id` again on every edge, which ends
+    /// what [`Server::revoke_token`] began for it: the token checks pass it
+    /// from then on, if it passes otherwise. Subscriptions the revoke ended
+    /// stay ended. As [`Server::change_checks`] with an [`Unrevoke`]. A
+    /// token check takes it whether or not it holds the id, so a call that
+    /// did not reach every edge can be made again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::change_checks`].
+    pub fn unrevoke_token(&self, id: [u8; 16]) -> Result<Applied, ChangeError> {
+        self.change_checks(Unrevoke::new(id))
     }
 
     /// Stops taking connections, closes each one once it has nothing on its

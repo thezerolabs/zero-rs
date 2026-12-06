@@ -11,7 +11,7 @@ use zero_rs_auth::{
     TokenAuth, TokenError, issue, verify,
 };
 use zr_core::{RefusalCode, Timestamp};
-use zr_gateway::{Check, CheckCtx, ConnInfo, Message, Revoke, Verdict};
+use zr_gateway::{Check, CheckCtx, ConnInfo, Message, Revoke, Unrevoke, Verdict};
 
 const SECRET: [u8; 32] = [0x07; 32];
 const SECOND: u64 = 1_000_000_000;
@@ -252,7 +252,10 @@ fn a_revoked_id_is_refused() {
 #[test]
 fn a_revoked_id_is_forgotten_once_its_token_would_have_expired() {
     let keys = keys();
+    // With a cap, which ends the hold. Thirty minutes plus the leeway is
+    // less than the hour given, so the hour is what counts.
     let mut auth = TokenAuth::new(keys.clone())
+        .max_lifetime(Some(Duration::from_secs(30 * 60)))
         .leeway(Duration::from_secs(30))
         .unwrap();
     auth.revoke(ID_A, at(HOUR as i64), NOW).unwrap();
@@ -276,7 +279,8 @@ fn a_revoked_id_is_forgotten_once_its_token_would_have_expired() {
 
 #[test]
 fn a_full_set_of_revoked_ids_refuses_another_and_keeps_every_one_it_holds() {
-    let mut auth = TokenAuth::new(keys());
+    // With a cap, under which the ids run out.
+    let mut auth = TokenAuth::new(keys()).max_lifetime(Some(Duration::from_secs(30 * 60)));
     for i in 0..MAX_REVOKED as u64 {
         let mut id = [0u8; 16];
         id[..8].copy_from_slice(&i.to_be_bytes());
@@ -292,6 +296,37 @@ fn a_full_set_of_revoked_ids_refuses_another_and_keeps_every_one_it_holds() {
     auth.revoke(ID_A, at(2 * HOUR as i64), at(HOUR as i64))
         .unwrap();
     assert_eq!(auth.revoked(), 1);
+}
+
+#[test]
+fn without_a_cap_a_full_set_of_revoked_ids_stays_full_until_one_is_unrevoked() {
+    let mut auth = TokenAuth::new(keys());
+    let nth = |i: u64| {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&i.to_be_bytes());
+        TokenId::new(id)
+    };
+    for i in 0..MAX_REVOKED as u64 {
+        auth.revoke(nth(i), at(HOUR as i64), NOW).unwrap();
+    }
+    // Without a cap a token may live for ever, so no id runs out: long
+    // after every time given, the set is still full.
+    let much_later = at(1_000 * HOUR as i64);
+    assert_eq!(
+        auth.revoke(ID_A, at(1_001 * HOUR as i64), much_later),
+        Err(RevokeError::Full)
+    );
+    assert_eq!(auth.revoked(), MAX_REVOKED);
+    // An id unrevoked makes room for one.
+    assert!(auth.unrevoke(nth(5)));
+    assert!(!auth.unrevoke(nth(5)), "it is held no longer");
+    auth.revoke(ID_A, at(1_001 * HOUR as i64), much_later)
+        .unwrap();
+    assert_eq!(auth.revoked(), MAX_REVOKED);
+    assert_eq!(
+        auth.revoke(ID_B, at(1_001 * HOUR as i64), much_later),
+        Err(RevokeError::Full)
+    );
 }
 
 #[test]
@@ -426,6 +461,35 @@ fn a_revoke_until_a_time_that_has_passed_is_refused() {
 }
 
 #[test]
+fn a_revoke_until_a_time_is_refused_only_once_the_leeway_after_it_has_passed() {
+    let keys = keys();
+    let mut auth = TokenAuth::new(keys.clone())
+        .leeway(Duration::from_secs(30))
+        .unwrap();
+    let token = issue(&keys, &claimed("alice", ID_A));
+    // A token that expired then passes until then plus the leeway: up to
+    // now, it has passed.
+    for until in [at(-30 * SECOND as i64), at(-31 * SECOND as i64)] {
+        assert_eq!(
+            auth.revoke(ID_A, until, NOW),
+            Err(RevokeError::Passed),
+            "{until:?}"
+        );
+    }
+    assert!(!auth.change(&Revoke::new(*ID_A.as_bytes(), at(-30 * SECOND as i64)), NOW));
+    assert_eq!(auth.revoked(), 0);
+    // A nanosecond later it could still pass now, so the time is taken,
+    // as the time given and as a change.
+    auth.revoke(ID_A, at(-30 * SECOND as i64 + 1), NOW).unwrap();
+    assert_eq!(refused(check(&mut auth, &token)), "revoked credential");
+    assert!(auth.change(
+        &Revoke::new(*ID_B.as_bytes(), at(-30 * SECOND as i64 + 1)),
+        NOW
+    ));
+    assert_eq!(auth.revoked(), 2);
+}
+
+#[test]
 fn with_a_cap_a_revoked_id_is_held_for_the_cap_whatever_time_is_given() {
     let keys = keys();
     let mut auth = TokenAuth::new(keys.clone()).max_lifetime(Some(Duration::from_secs(3_600)));
@@ -454,39 +518,101 @@ fn with_a_cap_a_revoked_id_is_held_for_the_cap_whatever_time_is_given() {
 }
 
 #[test]
-fn a_revoked_token_that_is_seen_holds_its_id_until_it_expires() {
+fn with_a_cap_a_revoked_id_is_held_on_every_check_while_a_token_valid_at_the_revoke_can_pass() {
     let keys = keys();
-    let mut auth = TokenAuth::new(keys.clone());
-    // Good for an hour; no cap is set.
-    let token = issue(&keys, &claimed("alice", ID_A));
-    // The time given is far earlier than the token's expiry.
-    auth.revoke(ID_A, at(10 * SECOND as i64), NOW).unwrap();
-    assert_eq!(
-        refused(check_on(
-            &mut auth,
-            &token,
-            unnamed(),
-            at(5 * SECOND as i64)
-        )),
-        "revoked credential"
-    );
-    // Seen once, the token holds its id until its own expiry, past the
-    // time given.
-    let later = at(20 * SECOND as i64);
-    auth.revoke(ID_B, at(HOUR as i64), later).unwrap();
-    assert_eq!(
-        auth.revoked(),
-        2,
-        "the first id is held until the token expires"
-    );
-    assert_eq!(
-        refused(check_on(&mut auth, &token, unnamed(), later)),
-        "revoked credential"
-    );
-    // And no longer.
-    auth.revoke(ID_B, at(2 * HOUR as i64), at(HOUR as i64))
+    let cap = HOUR;
+    let leeway = 30 * SECOND;
+    let fresh = TokenAuth::new(keys.clone())
+        .max_lifetime(Some(Duration::from_secs(3_600)))
+        .leeway(Duration::from_secs(30))
         .unwrap();
-    assert_eq!(auth.revoked(), 1);
+    // The longest-lived token that passes now: it says it was issued the
+    // leeway from now, and lives for the cap from then. It passes until
+    // its expiry plus the leeway: now plus the cap plus twice the leeway.
+    let claims = Claims::new("alice", at((leeway + cap) as i64))
+        .unwrap()
+        .with_id(ID_A)
+        .with_issued_at(at(leeway as i64));
+    let token = issue(&keys, &claims);
+    assert_eq!(check(&mut fresh.clone(), &token), Verdict::Pass);
+    let last = at((cap + 2 * leeway) as i64 - 1);
+    assert_eq!(
+        check_on(&mut fresh.clone(), &token, unnamed(), last),
+        Verdict::Pass
+    );
+
+    // Two checks, as on two edges, take the revoke, with a time given far
+    // earlier than the token's expiry. Only the first sees the token.
+    let mut seen = fresh.clone();
+    let mut unseen = fresh;
+    for auth in [&mut seen, &mut unseen] {
+        auth.revoke(ID_A, at(10 * SECOND as i64), NOW).unwrap();
+    }
+    assert_eq!(refused(check(&mut seen, &token)), "revoked credential");
+    // At the last moment the token could pass, another revoke forgets the
+    // ids that have run out: on both checks the first is still held, and
+    // the token is refused.
+    for auth in [&mut seen, &mut unseen] {
+        auth.revoke(ID_B, at(10 * HOUR as i64), last).unwrap();
+        assert_eq!(auth.revoked(), 2, "the first id is held");
+        assert_eq!(
+            refused(check_on(auth, &token, unnamed(), last)),
+            "revoked credential"
+        );
+    }
+    // From then on no token valid at the revoke can pass, and the id goes.
+    let after = at((cap + 2 * leeway) as i64);
+    for auth in [&mut seen, &mut unseen] {
+        auth.revoke(ID_B, at(10 * HOUR as i64), after).unwrap();
+        assert_eq!(auth.revoked(), 1);
+        assert_eq!(
+            refused(check_on(auth, &token, unnamed(), after)),
+            "expired credential"
+        );
+    }
+}
+
+#[test]
+fn without_a_cap_a_revoked_id_is_held_on_every_check_until_it_is_unrevoked() {
+    let keys = keys();
+    // Good for a thousand hours; no cap is set.
+    let claims = Claims::new("alice", at(1_000 * HOUR as i64))
+        .unwrap()
+        .with_id(ID_A)
+        .with_issued_at(NOW);
+    let token = issue(&keys, &claims);
+    let fresh = TokenAuth::new(keys.clone());
+    // Two checks, as on two edges, take the revoke, with a time given far
+    // earlier than the token's expiry. Only the first sees the token.
+    let mut seen = fresh.clone();
+    let mut unseen = fresh;
+    for auth in [&mut seen, &mut unseen] {
+        auth.revoke(ID_A, at(10 * SECOND as i64), NOW).unwrap();
+    }
+    assert_eq!(refused(check(&mut seen, &token)), "revoked credential");
+    // Long after the time given, another revoke forgets the ids that have
+    // run out: none has, on either check, and the token is refused.
+    let later = at(500 * HOUR as i64);
+    for auth in [&mut seen, &mut unseen] {
+        auth.revoke(ID_B, at(600 * HOUR as i64), later).unwrap();
+        assert_eq!(auth.revoked(), 2, "the first id is held");
+        assert_eq!(
+            refused(check_on(auth, &token, unnamed(), later)),
+            "revoked credential"
+        );
+    }
+    // Unrevoked, by a call or as a change, the token passes again.
+    assert!(unseen.unrevoke(ID_A));
+    assert!(!unseen.unrevoke(ID_A), "it is held no longer");
+    assert!(seen.change(&Unrevoke::new(*ID_A.as_bytes()), later));
+    assert!(
+        seen.change(&Unrevoke::new(*ID_A.as_bytes()), later),
+        "an unrevoke of an id not held is taken, so that it can be sent again"
+    );
+    for auth in [&mut seen, &mut unseen] {
+        assert_eq!(auth.revoked(), 1);
+        assert_eq!(check_on(auth, &token, unnamed(), later), Verdict::Pass);
+    }
 }
 
 #[test]

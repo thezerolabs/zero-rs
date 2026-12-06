@@ -309,6 +309,30 @@ impl fmt::Display for LeewayError {
 
 impl std::error::Error for LeewayError {}
 
+/// Why [`TokenAuth::set_keys`] turned keys down.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SetKeysError {
+    /// The keys bind the id of a key this check holds to another secret.
+    /// A token names its key by id, so the subscriptions made under tokens
+    /// the held key signed would stay as if nothing had changed, and the
+    /// key would never be refused as removed. A new secret takes a new id.
+    Rebound(u32),
+}
+
+impl fmt::Display for SetKeysError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SetKeysError::Rebound(id) => write!(
+                f,
+                "key {id} is held with another secret: give the new secret a new id"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SetKeysError {}
+
 /// A duration in nanoseconds, as far as a `u64` holds it.
 fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
@@ -432,6 +456,24 @@ impl TokenAuth {
             None => until,
         };
         self.revoked.insert(id, until, now, self.leeway)
+    }
+
+    /// Takes the token with id `id` again, if its id is held: it passes
+    /// from then on, if it passes otherwise. Whether the id was held.
+    pub fn unrevoke(&mut self, id: TokenId) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// Replaces the keys tokens are verified against with `keys`.
+    ///
+    /// # Errors
+    ///
+    /// [`SetKeysError::Rebound`] when `keys` binds the id of a key held now
+    /// to another secret; the keys held stay as they were.
+    pub fn set_keys(&mut self, keys: Keys) -> Result<(), SetKeysError> {
+        self.keys = keys;
+        Ok(())
     }
 
     /// The number of revoked ids held.

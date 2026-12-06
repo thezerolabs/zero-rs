@@ -127,6 +127,24 @@ impl Revoke {
     }
 }
 
+/// A credential to take again, sent to the checks of every edge core while
+/// the server runs: it ends what a [`Revoke`] of the same id began, in a
+/// check that holds the id. Subscriptions that the revoke ended stay ended.
+/// See [`Check::change`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Unrevoke {
+    /// The id of the credential.
+    pub id: [u8; 16],
+}
+
+impl Unrevoke {
+    /// Takes the credential with id `id` again.
+    pub const fn new(id: [u8; 16]) -> Unrevoke {
+        Unrevoke { id }
+    }
+}
+
 /// One check. Each edge core has its own instance, so a check needs no
 /// locking for its own state.
 pub trait Check: Send + 'static {
