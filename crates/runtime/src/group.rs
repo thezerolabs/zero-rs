@@ -56,7 +56,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -78,16 +78,18 @@ use zr_store::FileSnapshotStore;
 use zr_store::batches::{BatchReader, BatchStore};
 
 use crate::catchup::deliver as deliver_item;
-use crate::config::RuntimeConfig;
+use crate::config::{Profile, RuntimeConfig};
 use crate::edge::EdgeEvent;
 use crate::error::RuntimeError;
 use crate::follow::{self, FollowerLagTable, PartFollowers};
-use crate::held::Lease;
+use crate::held::{Lease, Thread};
 use crate::links::{Inbound, KeyPlacement, PeerLinks};
 use crate::load::{self, FollowerTables, PartitionTables, TablesConfig, TablesShared};
 use crate::partition::guarded;
 use crate::request::{Request, Stamped, Token};
-use crate::runtime::{MakeSink, MakeView, Runtime, check_sink_caps, reaches};
+use crate::runtime::{
+    MakeSink, MakeView, Notes, Runtime, check_sink_caps, note, reaches, touch_local,
+};
 use crate::shared::{
     AWAKE, EmbeddedShare, PARKED, PartShared, PeerDrops, Shared, from_embedding, later,
     shutting_down,
@@ -231,9 +233,18 @@ struct Copying<A: App> {
 /// and what the partition tells its follower thread about the standby.
 pub(crate) struct GroupInbox<A: App> {
     peer: Mutex<PeerQueue>,
+    /// Set under `peer` when a message is queued and cleared under `peer` when
+    /// drained, so spinning turns skip the mutex while no message waits.
+    has_peer: AtomicBool,
     /// The reports of the disk thread, each with when it was ready.
     disk: Mutex<VecDeque<(DiskDone, Instant)>>,
+    /// Set under `disk` when a report is queued and cleared under `disk` when
+    /// drained, so spinning turns skip the mutex while no report waits.
+    has_disk: AtomicBool,
     copying: Mutex<Copying<A>>,
+    /// Set under `copying` when a standby copy is answered and cleared under
+    /// `copying` when taken, so spinning turns skip the mutex while idle.
+    has_answer: AtomicBool,
     /// The position of the newest snapshot the standby saved, durable.
     newest: AtomicU64,
     /// The position of the last snapshot the replica installed from a
@@ -283,11 +294,14 @@ impl<A: App> GroupInbox<A> {
     fn new(cap: usize, cap_bytes: usize, disk: Arc<AtomicDiskStats>) -> GroupInbox<A> {
         GroupInbox {
             peer: Mutex::new(PeerQueue::default()),
+            has_peer: AtomicBool::new(false),
             disk: Mutex::new(VecDeque::new()),
+            has_disk: AtomicBool::new(false),
             copying: Mutex::new(Copying {
                 asked: None,
                 answer: None,
             }),
+            has_answer: AtomicBool::new(false),
             newest: AtomicU64::new(0),
             installed: AtomicU64::new(0),
             failed: AtomicBool::new(false),
@@ -319,7 +333,48 @@ impl<A: App> GroupInbox<A> {
         peer.messages.push_back(message);
         peer.bytes = peer.bytes.saturating_add(len);
         peer.delivered += 1;
+        self.has_peer.store(true, Ordering::Release);
         true
+    }
+
+    /// Takes every queued peer message into `into` and returns the inbox's
+    /// cumulative `(delivered, refused)` counts, or `None` when no message
+    /// waits.
+    fn take_peers(&self, into: &mut VecDeque<Message>) -> Option<(u64, u64)> {
+        if !self.has_peer.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut peer = lock(&self.peer);
+        peer.take_into(into);
+        self.has_peer.store(false, Ordering::Release);
+        Some((peer.delivered, peer.refused))
+    }
+
+    /// Appends one completed disk report from the partition's disk thread.
+    fn push_disk(&self, report: (DiskDone, Instant)) {
+        let mut disk = lock(&self.disk);
+        disk.push_back(report);
+        self.has_disk.store(true, Ordering::Release);
+    }
+
+    /// Swaps every queued disk report into `into` when at least one waits.
+    fn take_disk(&self, into: &mut VecDeque<(DiskDone, Instant)>) {
+        if !self.has_disk.load(Ordering::Acquire) {
+            return;
+        }
+        let mut disk = lock(&self.disk);
+        std::mem::swap(&mut *disk, into);
+        self.has_disk.store(false, Ordering::Release);
+    }
+
+    /// Drops any queued disk reports after the partition stops.
+    fn clear_disk(&self) {
+        if !self.has_disk.load(Ordering::Acquire) {
+            return;
+        }
+        let mut disk = lock(&self.disk);
+        disk.clear();
+        self.has_disk.store(false, Ordering::Release);
     }
 
     /// Whether anything waits for the partition.
@@ -372,10 +427,17 @@ impl<A: App> GroupInbox<A> {
             copying.asked = None;
         }
         copying.answer = Some(copied);
+        self.has_answer.store(true, Ordering::Release);
     }
 
     fn take_answer(&self) -> Option<Copied<A>> {
-        lock(&self.copying).answer.take()
+        if !self.has_answer.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut copying = lock(&self.copying);
+        let answer = copying.answer.take();
+        self.has_answer.store(false, Ordering::Release);
+        answer
     }
 
     /// Records that the standby saved a snapshot at `lsn`, durable. Returns
@@ -998,6 +1060,9 @@ fn disk_run<A: App>(
     mut store: BatchStore,
     queue: Arc<DiskQueue>,
 ) {
+    if shared.cfg.profile == Profile::Latency {
+        zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
+    }
     let part = &shared.parts[partition as usize];
     let counts = &inbox.counts;
     let mut resubmits = zr_io::Resubmits::default();
@@ -1034,7 +1099,7 @@ fn disk_run<A: App>(
             }
         };
         part.note_resubmits(&mut resubmits);
-        lock(&inbox.disk).push_back(report);
+        inbox.push_disk(report);
         if part.wake_noting(|| counts.found_asleep()) {
             bump(&counts.disk_side.woke, 1);
         }
@@ -1196,7 +1261,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         let _ = me.thread.set(std::thread::current());
+        if shared.cfg.profile == Profile::Latency {
+            zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
+        }
         let spin = shared.cfg.spin.max(1);
+        let never_sleeps = shared.cfg.profile == Profile::Latency;
         let mut idle: u32 = 0;
         // What the replica asked for as it started.
         let mut failed = false;
@@ -1229,6 +1298,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.report_stop();
             if worked {
                 idle = 0;
+                continue;
+            }
+            if never_sleeps {
+                std::hint::spin_loop();
                 continue;
             }
             if idle < spin {
@@ -1275,9 +1348,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.refuse_system(&Refusal::new(RefusalCode::Stopped, reason.clone()));
         self.disk.stop();
         while !shared.shutdown.load(Ordering::Relaxed) {
-            lock(&self.inbox.peer).take_into(&mut self.peers);
+            let _ = self.inbox.take_peers(&mut self.peers);
             self.peers.clear();
-            lock(&self.inbox.disk).clear();
+            self.inbox.clear_disk();
             let _ = self.inbox.take_answer();
             if let Some(tables) = &mut self.tables {
                 tables.drain_stopped();
@@ -1342,17 +1415,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
 
     /// One round of work. Returns whether there was any.
     fn turn(&mut self) -> bool {
-        std::mem::swap(&mut *lock(&self.inbox.disk), &mut self.dones);
-        let (delivered, refused) = {
-            let mut peer = lock(&self.inbox.peer);
-            peer.take_into(&mut self.peers);
-            (peer.delivered, peer.refused)
-        };
+        self.inbox.take_disk(&mut self.dones);
+        let peer_counts = self.inbox.take_peers(&mut self.peers);
         // Read once what arrived is taken: under leases, a backup's promise
         // runs from a time after every message it answers arrived (D382).
         let now = self.now();
         self.read_time();
-        self.count_taken(delivered, refused);
+        self.count_taken(peer_counts);
         let mut worked = false;
         if let Some(tables) = &mut self.tables {
             // Hand incoming versions and loads to the engine (or drain
@@ -1498,9 +1567,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// counted them when they were taken, and the reports of the disk
     /// thread, with how long each waited. The clock is read once, and only
     /// in a turn that took a report.
-    fn count_taken(&self, delivered: u64, refused: u64) {
+    fn count_taken(&self, peer_counts: Option<(u64, u64)>) {
         let part = &self.inbox.counts.part;
-        if !self.peers.is_empty() {
+        if let Some((delivered, refused)) = peer_counts
+            && !self.peers.is_empty()
+        {
             // A message is dropped only while others wait, so a turn that
             // took none has no drop to tell of either.
             part.delivered.store(delivered, Ordering::Relaxed);
@@ -2191,7 +2262,7 @@ fn seed(me: u16, partition: PartitionId) -> u64 {
 }
 
 /// What the builder hands over to start a runtime as a replica of a group.
-pub(crate) struct Start<A: App, H: Hooks<A>> {
+pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) app: Arc<A>,
     pub(crate) cfg: RuntimeConfig,
     pub(crate) storage: Box<dyn Storage>,
@@ -2212,10 +2283,13 @@ pub(crate) struct Start<A: App, H: Hooks<A>> {
     pub(crate) threads: usize,
     /// What the runtime's threads are started with: the storage's lock.
     pub(crate) lease: Lease,
+    /// Settings refused during startup, reported in `Health::refused`.
+    pub(crate) notes: &'a mut Notes,
 }
 
-/// One partition, opened and ready for its threads.
-struct Opened<A: App, H: Hooks<A>> {
+/// Partition-owned state opened on the starting thread when `local_memory` is
+/// off or partitions are not pinned.
+struct UnspawnedPart<A: App, H: Hooks<A>> {
     replica: Replica,
     out: Vec<Output>,
     /// When the replica started, by the runtime's clock.
@@ -2224,9 +2298,48 @@ struct Opened<A: App, H: Hooks<A>> {
     member: Member<A, Stamped<A>, H>,
     hooks: H,
     open: OpenReader,
+    rx: mpsc::Receiver<Request<A>>,
+}
+
+/// Metadata returned by a pinned replica partition thread after allocating its
+/// partition-owned state and touching newly mapped pages.
+struct LocalGroupOpened<A: App> {
+    tx: mpsc::Sender<Request<A>>,
+    inbox: Arc<GroupInbox<A>>,
+    point: ReadPoint,
+    base: Lsn,
+    touch_note: Option<String>,
+}
+
+/// Result sent back by a pinned replica partition thread after opening.
+type LocalGroupOpenResult<A> =
+    Result<Result<LocalGroupOpened<A>, RuntimeError>, Box<dyn Any + Send>>;
+
+type GroupStartMsg<A> = (
+    Arc<Shared<A>>,
+    Arc<DiskQueue>,
+    Option<Box<PartitionTables<A>>>,
+);
+
+/// Pinned replica partition threads waiting for `Shared` and their disk queue.
+/// Dropping the guard on an early error closes every channel and joins every
+/// thread so no thread holds the storage lock after `start` returns.
+struct WaitingGroupParts<A: App>(VecDeque<(std_mpsc::SyncSender<GroupStartMsg<A>>, Thread)>);
+
+impl<A: App> Drop for WaitingGroupParts<A> {
+    fn drop(&mut self) {
+        while let Some((tx, thread)) = self.0.pop_front() {
+            drop(tx);
+            thread.join();
+        }
+    }
+}
+
+/// One partition, opened and ready for its threads.
+struct Opened<A: App> {
+    tx: mpsc::Sender<Request<A>>,
+    inbox: Arc<GroupInbox<A>>,
     store: BatchStore,
-    /// Where the store counts its disk work.
-    tally: Arc<AtomicDiskStats>,
     followers: PartFollowers<A>,
     lag: Arc<FollowerLagTable>,
     /// The position of the snapshot the standby started from.
@@ -2239,7 +2352,7 @@ struct Opened<A: App, H: Hooks<A>> {
 }
 
 /// Opens every partition as a replica of its group and starts the threads.
-pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, RuntimeError> {
+pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A>, RuntimeError> {
     let Start {
         app,
         cfg,
@@ -2256,6 +2369,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         links,
         threads,
         lease,
+        notes,
     } = s;
     let rc = group.replica_config(0, 0);
     if let Err(why) = rc.check() {
@@ -2290,6 +2404,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
     }
     let link_cfg = (!app.tables().is_empty()).then(|| TablesConfig::new(&cfg, &*app, &clock));
     let mut loader_parts = Vec::new();
+    let mut waiting = WaitingGroupParts::<A>(VecDeque::new());
+    let mut unspawned: Vec<UnspawnedPart<A, H>> = Vec::new();
     let mut opened = Vec::new();
     let mut seen_sinks = BTreeSet::new();
     let mut view_stores: Vec<(String, Vec<SharedView>)> =
@@ -2317,11 +2433,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
                 .map_err(io)?;
         }
         // The store is handed directories that count its disk work, from
-        // here on. The readers of the log, and the standby with its
-        // snapshots, run on other threads, and what they do is not the
-        // replica's disk work: the standby keeps the directory itself, and
-        // of what the readers do only their listings of the log are
-        // counted.
+        // here on. The store itself runs on the unpinned disk thread, while
+        // the readers of the log and the standby run on other threads, so
+        // they stay off the partition's pinned processor.
         let tally = Arc::new(AtomicDiskStats::default());
         let (mut store, boot, found) = BatchStore::boot(
             CountedDir::over(dirs.log.clone(), &tally),
@@ -2340,17 +2454,162 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         let rc = group.replica_config(partition, seed(group.me, partition));
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
         let started = clock.now();
-        let mut out = Vec::new();
-        let replica = Replica::new(rc, boot, started, &mut out)
-            .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
-        let point = ReadPoint::new();
         let open = counted_readers(dirs.log.clone(), &tally);
-        let reader = || committed_reader(&open, &point).map_err(|e| failed(e.into()));
         let engine_cfg = EngineConfig {
             partition,
             ..cfg.engine.clone()
         };
-        let mut member = Member::new(engine_cfg, point.clone(), open.clone());
+        let (tx, inbox, point, base) = if let (true, Some(first)) = (cfg.local_memory, cfg.pin_from)
+        {
+            // Make hooks on the starting thread so any thread the application
+            // spawns from them keeps the starting thread's affinity.
+            let partition_hooks = hooks(partition);
+            let core = first + partition as usize;
+            let before = zr_io::mem::private_regions();
+            let (opened_tx, opened_rx) = std_mpsc::sync_channel::<LocalGroupOpenResult<A>>(1);
+            let (start_tx, start_rx) = std_mpsc::sync_channel::<GroupStartMsg<A>>(1);
+            let open_for_part = open.clone();
+            let tally_for_part = tally.clone();
+            let links_for_part = links.clone();
+            let request_queue = cfg.request_queue;
+            let inbox_cap = group.inbox;
+            let inbox_bytes = group.inbox_bytes;
+            let profile = cfg.profile;
+            let huge_pages = cfg.huge_pages;
+            let handle = lease
+                .spawn(&format!("zr-part-{partition}"), Some(core), move || {
+                    if profile == Profile::Latency {
+                        zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
+                    }
+                    let built = catch_unwind(AssertUnwindSafe(|| {
+                        let mut out = Vec::new();
+                        let replica = Replica::new(rc, boot, started, &mut out).map_err(|e| {
+                            RuntimeError::Config(format!("partition {partition}: {e}"))
+                        })?;
+                        let base = replica.base();
+                        let point = ReadPoint::new();
+                        let member = Member::new(engine_cfg, point.clone(), open_for_part.clone());
+                        let (tx, rx) = mpsc::channel(request_queue);
+                        let inbox =
+                            Arc::new(GroupInbox::new(inbox_cap, inbox_bytes, tally_for_part));
+                        let touch_note = touch_local(before, huge_pages);
+                        Ok((
+                            replica,
+                            out,
+                            member,
+                            rx,
+                            inbox.clone(),
+                            LocalGroupOpened {
+                                tx,
+                                inbox,
+                                point,
+                                base,
+                                touch_note,
+                            },
+                        ))
+                    }));
+                    let (replica, out, mut member, rx, inbox) = match built {
+                        Ok(Ok((replica, out, member, rx, inbox, meta))) => {
+                            if opened_tx.send(Ok(Ok(meta))).is_err() {
+                                return;
+                            }
+                            (replica, out, member, rx, inbox)
+                        }
+                        Ok(Err(err)) => {
+                            let _ = opened_tx.send(Ok(Err(err)));
+                            return;
+                        }
+                        Err(payload) => {
+                            let _ = opened_tx.send(Err(payload));
+                            return;
+                        }
+                    };
+                    let Ok((shared, disk, tables)) = start_rx.recv() else {
+                        return;
+                    };
+                    if let Some(t) = shared.parts[partition as usize].tables.get() {
+                        member.set_residency(t.residency());
+                    }
+                    let part = GroupPart {
+                        id: partition,
+                        shared,
+                        inbox,
+                        replica,
+                        member,
+                        hooks: partition_hooks,
+                        clone_hooks,
+                        open: open_for_part,
+                        catch_up: None,
+                        rx,
+                        links: links_for_part,
+                        disk,
+                        out,
+                        tick_every,
+                        // The replica did what its start asked for as it was
+                        // made: its first tick is one interval later.
+                        next_tick: started.saturating_add(tick_every),
+                        asked: None,
+                        retry_at: None,
+                        peers: VecDeque::new(),
+                        dones: VecDeque::new(),
+                        touched: Vec::new(),
+                        current: None,
+                        taken: 0,
+                        sent_by_time: 0,
+                        reported_stop: false,
+                        published: EngineStats::default(),
+                        system: (partition == 0).then(SystemSide::default),
+                        tables: tables.map(|t| *t),
+                    };
+                    part.run();
+                })
+                .map_err(|e| RuntimeError::starting(partition, e))?;
+            match opened_rx.recv() {
+                Ok(Ok(Ok(meta))) => {
+                    waiting.0.push_back((start_tx, handle));
+                    if let Some(why) = meta.touch_note {
+                        note(notes, "local_memory", why);
+                    }
+                    (meta.tx, meta.inbox, meta.point, meta.base)
+                }
+                Ok(Ok(Err(err))) => {
+                    handle.join();
+                    return Err(err);
+                }
+                Ok(Err(payload)) => {
+                    handle.join();
+                    drop(waiting);
+                    resume_unwind(payload);
+                }
+                Err(_) => {
+                    handle.join();
+                    return Err(RuntimeError::Thread(io::Error::other(format!(
+                        "partition {partition} thread ended while opening"
+                    ))));
+                }
+            }
+        } else {
+            let mut out = Vec::new();
+            let replica = Replica::new(rc, boot, started, &mut out)
+                .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+            let base = replica.base();
+            let point = ReadPoint::new();
+            let member = Member::new(engine_cfg, point.clone(), open.clone());
+            let (tx, rx) = mpsc::channel(cfg.request_queue);
+            let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes, tally));
+            unspawned.push(UnspawnedPart {
+                replica,
+                out,
+                started,
+                tick_every,
+                member,
+                hooks: hooks(partition),
+                open: open.clone(),
+                rx,
+            });
+            (tx, inbox, point, base)
+        };
+        let reader = || committed_reader(&open, &point).map_err(|e| failed(e.into()));
         let mut part = PartFollowers::new(partition, CatchUpFollower::new(Vec::new()));
         let mut newest = Lsn::ZERO;
         if let Some(dir) = snapshots {
@@ -2380,7 +2639,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             };
             let link = load::link_standby(standby, partition, &cfg.engine, link_cfg)
                 .map_err(|why| RuntimeError::Config(why.to_string()))?;
-            member.set_residency(link.shared.residency());
             part.tables = Some(link.follower);
             loader_parts.push(link.loader);
             (Some(link.shared), Some(link.partition))
@@ -2389,7 +2647,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         };
         // A view or a sink starts only where the log still reaches back
         // to: its replica's log holds the batches after its base (D366).
-        let first = replica.base().next();
+        let first = base.next();
         for (at, make) in views.iter_mut().enumerate() {
             let (projection, store) = make(partition)?;
             reaches(
@@ -2438,15 +2696,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             )));
         }
         opened.push(Opened {
-            replica,
-            out,
-            started,
-            tick_every,
-            member,
-            hooks: hooks(partition),
-            open,
+            tx,
+            inbox,
             store,
-            tally,
             followers: part,
             lag,
             newest,
@@ -2457,27 +2709,25 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
     check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
 
     let mut parts = Vec::new();
-    let mut queues = Vec::new();
     let mut inboxes = Vec::new();
-    for o in &mut opened {
-        let (tx, rx) = mpsc::channel(cfg.request_queue);
-        let part = PartShared::new(tx, Stall::new());
-        let inbox = Arc::new(GroupInbox::new(
-            group.inbox,
-            group.inbox_bytes,
-            o.tally.clone(),
-        ));
+    let mut stores = Vec::new();
+    let mut followers = Vec::new();
+    let mut part_tables_list = Vec::new();
+    for o in opened {
+        let part = PartShared::new(o.tx, Stall::new());
         // The standby started from a snapshot on the disk: the replica can
         // send it, once it has committed that far.
-        inbox.saved(o.newest);
-        let _ = part.group.set(inbox.clone());
-        let _ = part.follower_lag.set(o.lag.clone());
-        if let Some(tables) = o.tables_shared.take() {
+        o.inbox.saved(o.newest);
+        let _ = part.group.set(o.inbox.clone());
+        let _ = part.follower_lag.set(o.lag);
+        if let Some(tables) = o.tables_shared {
             let _ = part.tables.set(tables);
         }
+        part_tables_list.push(o.part_tables);
         parts.push(part);
-        queues.push(rx);
-        inboxes.push(inbox);
+        inboxes.push(o.inbox);
+        stores.push(o.store);
+        followers.push(o.followers);
     }
     let shared = Arc::new(Shared {
         app,
@@ -2514,12 +2764,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         down: false,
     };
     let thread = RuntimeError::Thread;
-    let mut followers = Vec::new();
-    for (partition, ((o, rx), inbox)) in opened.into_iter().zip(queues).zip(inboxes).enumerate() {
+    let use_local = !waiting.0.is_empty();
+    let mut unspawned_iter = unspawned.into_iter();
+    let mut part_tables_iter = part_tables_list.into_iter();
+    for (partition, (store, inbox)) in stores.into_iter().zip(inboxes).enumerate() {
+        let part_tables = part_tables_iter.next().flatten();
         let id = partition as PartitionId;
         let disk = Arc::new(DiskQueue::new(group.disk_queue));
-        let (shared2, inbox2, disk2, store) =
-            (shared.clone(), inbox.clone(), disk.clone(), o.store);
+        let (shared2, inbox2, disk2) = (shared.clone(), inbox.clone(), disk.clone());
         let handle = runtime
             .lease
             .spawn(&format!("zr-disk-{partition}"), None, move || {
@@ -2527,44 +2779,58 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             })
             .map_err(thread)?;
         runtime.workers.push(handle);
-        let part = GroupPart {
-            id,
-            shared: shared.clone(),
-            inbox,
-            replica: o.replica,
-            member: o.member,
-            hooks: o.hooks,
-            clone_hooks,
-            open: o.open,
-            catch_up: None,
-            rx,
-            links: links.clone(),
-            disk,
-            out: o.out,
-            tick_every: o.tick_every,
-            // The replica did what its start asked for as it was made: its
-            // first tick is one interval later.
-            next_tick: o.started.saturating_add(o.tick_every),
-            asked: None,
-            retry_at: None,
-            peers: VecDeque::new(),
-            dones: VecDeque::new(),
-            touched: Vec::new(),
-            current: None,
-            taken: 0,
-            sent_by_time: 0,
-            reported_stop: false,
-            published: EngineStats::default(),
-            system: (id == 0).then(SystemSide::default),
-            tables: o.part_tables,
-        };
-        let core = shared.cfg.pin_from.map(|first| first + partition);
-        let handle = runtime
-            .lease
-            .spawn(&format!("zr-part-{partition}"), core, move || part.run())
-            .map_err(thread)?;
-        runtime.partitions.push(handle);
-        followers.push(o.followers);
+        if use_local {
+            let (start_tx, handle) = waiting
+                .0
+                .pop_front()
+                .expect("pinned replica thread opened for partition");
+            let _ = start_tx.send((shared.clone(), disk, part_tables.map(Box::new)));
+            runtime.partitions.push(handle);
+        } else {
+            let mut u = unspawned_iter
+                .next()
+                .expect("replica partition opened on starting thread");
+            if let Some(t) = shared.parts[partition].tables.get() {
+                u.member.set_residency(t.residency());
+            }
+            let part = GroupPart {
+                id,
+                shared: shared.clone(),
+                inbox,
+                replica: u.replica,
+                member: u.member,
+                hooks: u.hooks,
+                clone_hooks,
+                open: u.open,
+                catch_up: None,
+                rx: u.rx,
+                links: links.clone(),
+                disk,
+                out: u.out,
+                tick_every: u.tick_every,
+                // The replica did what its start asked for as it was made: its
+                // first tick is one interval later.
+                next_tick: u.started.saturating_add(u.tick_every),
+                asked: None,
+                retry_at: None,
+                peers: VecDeque::new(),
+                dones: VecDeque::new(),
+                touched: Vec::new(),
+                current: None,
+                taken: 0,
+                sent_by_time: 0,
+                reported_stop: false,
+                published: EngineStats::default(),
+                system: (id == 0).then(SystemSide::default),
+                tables: part_tables,
+            };
+            let core = shared.cfg.pin_from.map(|first| first + partition);
+            let handle = runtime
+                .lease
+                .spawn(&format!("zr-part-{partition}"), core, move || part.run())
+                .map_err(|e| RuntimeError::starting(id, e))?;
+            runtime.partitions.push(handle);
+        }
     }
     let mut groups: Vec<Vec<PartFollowers<A>>> = (0..threads).map(|_| Vec::new()).collect();
     for (at, part) in followers.into_iter().enumerate() {
@@ -3140,5 +3406,40 @@ mod tests {
                 "{wrapper} must forward every method declared on Dir"
             );
         }
+    }
+
+    #[test]
+    fn group_inbox_atomic_flags_track_disk_and_answer_queues() {
+        let inbox: GroupInbox<zr_testkit::ledger::Ledger> =
+            GroupInbox::new(4, 1024, Arc::new(AtomicDiskStats::default()));
+        let mut dones = VecDeque::new();
+        inbox.take_disk(&mut dones);
+        assert!(dones.is_empty());
+        assert!(!inbox.has_any());
+
+        inbox.push_disk((DiskDone::Done, Instant::now()));
+        assert!(inbox.has_any());
+        inbox.take_disk(&mut dones);
+        assert_eq!(dones.len(), 1);
+        dones.clear();
+        assert!(!inbox.has_any());
+        inbox.take_disk(&mut dones);
+        assert!(dones.is_empty());
+
+        inbox.push_disk((DiskDone::Failed, Instant::now()));
+        inbox.clear_disk();
+        assert!(!inbox.has_any());
+
+        assert!(inbox.take_answer().is_none());
+        inbox.ask(Lsn(3));
+        inbox.answer(Copied {
+            at: Lsn(3),
+            core: None,
+        });
+        assert!(inbox.has_any());
+        let answer = inbox.take_answer().expect("answer present");
+        assert_eq!(answer.at, Lsn(3));
+        assert!(inbox.take_answer().is_none());
+        assert!(!inbox.has_any());
     }
 }

@@ -37,8 +37,7 @@ pub enum Profile {
     /// are not pinned: otherwise the runtime refuses to start. A server's
     /// edges follow the profile of the runtime they serve unless their own
     /// configuration says otherwise; in this one they never sleep either.
-    ///
-    /// A replica of a group cannot use it yet.
+    /// Applies to both single-node runtimes and replicas of a group.
     Latency,
 }
 
@@ -158,24 +157,27 @@ pub struct RuntimeConfig {
     /// address cache on large tables and queues, at the cost of memory
     /// rounded up to 2 MiB. Off by default; on in the latency profile.
     pub huge_pages: bool,
-    /// Open each partition on its own processor: the starting thread moves
-    /// to it ([`zr_io::thread::visit`]) while the partition's engine, log
-    /// and queue are made, touches the memory they took, and moves back.
-    /// On a machine of several memory nodes, the partition's memory is then
-    /// on its processor's node. Needs [`pin_from`](RuntimeConfig::pin_from).
-    /// Off by default; on in the latency profile.
+    /// Open each partition inside its own spawned thread after pinning
+    /// succeeds: each partition thread pins itself to its processor first,
+    /// then allocates its engine/replica state, queue (and, on a single node,
+    /// its log and snapshots), and touches the memory it took together with
+    /// its stack. On a machine of several memory nodes, the partition's
+    /// memory and per-thread allocator arena land on its processor's node.
+    /// Needs [`pin_from`](RuntimeConfig::pin_from). Off by default; on in
+    /// the latency profile.
     ///
-    /// The partition's hooks are made before the thread moves, and its
-    /// views, sinks and the readers of its followers after it is back, so
-    /// that a thread the application starts from them is not left on the
-    /// partition's processor. (With `local_memory` off, or without
-    /// `pin_from`, the hooks are made once the partition's log and
-    /// snapshots are open, so that a partition that does not open makes
-    /// none.) Its storage is opened
-    /// there: a
+    /// The partition's hooks, views, sinks, follower standby, and (for a
+    /// replica of a group) batch disk store are created on the starting
+    /// thread, so that threads the application starts from them keep the
+    /// starting thread's affinity rather than the partition's single-core
+    /// pin, and unpinned workers do not place their memory on the partition's
+    /// processor. (With `local_memory` off, or without `pin_from`, single-node
+    /// hooks are made once the partition's log and snapshots are open, so
+    /// that a partition that does not open makes none.) On a single node,
+    /// storage is opened on the pinned partition thread: a
     /// [`Storage`](crate::Storage) of the application's own that starts a
-    /// thread with std's spawn while it opens a partition leaves that
-    /// thread on the partition's processor alone.
+    /// thread with std's spawn while opening a partition leaves that thread
+    /// on the partition's processor alone.
     pub local_memory: bool,
     /// Write the partitions' logs past the page cache (`O_DIRECT`, each
     /// write its own sync), where the storage can, found by trying as the
@@ -560,18 +562,10 @@ impl RuntimeConfig {
 
     /// Checks that the profile can work here, before anything is opened.
     /// The latency profile takes a processor for each partition, so it
-    /// needs them pinned, on a system that can pin, and it is not made for
-    /// the replicas of a group yet.
-    pub(crate) fn check_profile(&self, can_pin: bool, grouped: bool) -> Result<(), RuntimeError> {
+    /// needs them pinned on a system that can pin.
+    pub(crate) fn check_profile(&self, can_pin: bool) -> Result<(), RuntimeError> {
         if self.profile != Profile::Latency {
             return Ok(());
-        }
-        if grouped {
-            return Err(RuntimeError::Config(
-                "a replica of a group cannot use the latency profile yet: its partitions sleep \
-                 as in the frugal profile"
-                    .to_string(),
-            ));
         }
         let Some(first) = self.pin_from else {
             return Err(RuntimeError::Config(
@@ -990,31 +984,27 @@ mod tests {
         let mut back = RuntimeConfig::for_profile(Profile::Latency);
         back.set_profile(Profile::Frugal);
         assert_eq!(format!("{default:?}"), format!("{back:?}"));
-        assert!(default.check_profile(false, true).is_ok());
+        assert!(default.check_profile(false).is_ok());
     }
 
     #[test]
-    fn the_latency_profile_needs_pinned_partitions_a_system_that_pins_and_no_group() {
+    fn the_latency_profile_needs_pinned_partitions_and_a_system_that_pins() {
         let mut cfg = RuntimeConfig::for_profile(Profile::Latency);
         assert_eq!(cfg.profile, Profile::Latency);
         assert_eq!(cfg.call_spin, LATENCY_CALL_SPIN);
         assert!(cfg.lock_memory && cfg.prefault && cfg.huge_pages && cfg.local_memory);
-        match cfg.check_profile(true, false) {
+        match cfg.check_profile(true) {
             Err(RuntimeError::Config(why)) => assert!(why.contains("pin_from"), "{why}"),
             other => panic!("{other:?}"),
         }
         cfg.pin_from = Some(3);
-        assert!(cfg.check_profile(true, false).is_ok());
-        match cfg.check_profile(false, false) {
+        assert!(cfg.check_profile(true).is_ok());
+        match cfg.check_profile(false) {
             Err(RuntimeError::Pin {
                 partition: 0,
                 core: 3,
                 reason,
             }) => assert!(reason.contains("cannot pin"), "{reason}"),
-            other => panic!("{other:?}"),
-        }
-        match cfg.check_profile(true, true) {
-            Err(RuntimeError::Config(why)) => assert!(why.contains("group"), "{why}"),
             other => panic!("{other:?}"),
         }
     }

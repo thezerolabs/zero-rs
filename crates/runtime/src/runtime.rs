@@ -272,7 +272,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         if cfg.intake_burst == 0 || cfg.max_edges == 0 || cfg.blob_workers == 0 {
             return bad("intake_burst, max_edges and blob_workers must be at least one");
         }
-        cfg.check_profile(zr_io::thread::can_pin(), group.is_some())?;
+        cfg.check_profile(zr_io::thread::can_pin())?;
         cfg.check_stall()?;
         cfg.check_follower_caps()?;
         cfg.check_tables(!app.tables().is_empty())?;
@@ -296,22 +296,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             note(&mut notes, setting, why);
         }
         let _kept = zr_io::thread::keep_unpinned_on(kept);
-        if cfg.local_memory {
-            if group.is_some() {
-                note(
-                    &mut notes,
-                    "local_memory",
-                    "a replica of a group opens its partitions where the starting thread runs"
-                        .to_string(),
-                );
-            } else if cfg.pin_from.is_none() {
-                note(
-                    &mut notes,
-                    "local_memory",
-                    "the partitions are not pinned, so none has a processor to be opened on"
-                        .to_string(),
-                );
-            }
+        if cfg.local_memory && cfg.pin_from.is_none() {
+            note(
+                &mut notes,
+                "local_memory",
+                "the partitions are not pinned, so none has a processor to be opened on"
+                    .to_string(),
+            );
         }
         let Some(storage) = storage else {
             return bad("no storage was given: call dir(), memory() or storage()");
@@ -370,6 +361,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 links: setup.links,
                 threads,
                 lease,
+                notes: &mut notes,
             })?;
             let watch = crate::watch::spawn(&runtime.lease, &runtime.shared)
                 .map_err(RuntimeError::Thread)?;

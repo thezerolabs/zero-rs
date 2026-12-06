@@ -1377,7 +1377,7 @@ impl TcpLinks {
 }
 
 fn spawn(name: String, run: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
-    std::thread::Builder::new().name(name).spawn(run)
+    zr_io::thread::spawn(&name, None, run)
 }
 
 impl PeerLinks for TcpLinks {
