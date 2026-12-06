@@ -483,6 +483,7 @@ mod pinned {
                     .group
                     .as_deref()
                     .expect("group stats")
+                    .hand
                     .sleeps;
                 (s, g)
             })
