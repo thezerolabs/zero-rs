@@ -98,7 +98,7 @@ impl Snapshot for Version {
         self.position
     }
 
-    fn replaced(&self) -> u64 {
+    fn kept(&self, _older: Lsn) -> u64 {
         0
     }
 

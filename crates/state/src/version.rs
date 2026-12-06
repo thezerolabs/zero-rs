@@ -5,21 +5,24 @@ use std::sync::Arc;
 
 use zr_core::{KeyRange, Lsn, NotLoaded, StateVersion, StoreError, TableId};
 
+use crate::ledger::Figures;
 use crate::tree::Tree;
 
 /// The store's tables at one position.
 ///
 /// Taking one is a reference count for each table; it holds the trees'
 /// nodes as they were, while the standby goes on writing copies of those it
-/// changes.
-#[derive(Clone)]
+/// changes. The store counts what each version keeps from the reference
+/// counts of the versions themselves, so a version is only ever shared by
+/// its `Arc`.
 pub struct Version {
     pub(crate) at: Lsn,
     pub(crate) ids: Arc<[TableId]>,
     pub(crate) trees: Box<[Tree]>,
-    /// The bytes the store had stopped sharing with older versions when it
-    /// made this one, from its start.
-    pub(crate) replaced: u64,
+    /// The store's count of its versions: the stamp its nodes are written
+    /// for, one more at each publish, from one.
+    pub(crate) stamp: u64,
+    pub(crate) figures: Arc<Figures>,
 }
 
 /// Counted for the tests, which bound where a version is let go.
@@ -71,19 +74,21 @@ impl Version {
         self.trees.iter().map(Tree::bytes).sum()
     }
 
-    /// The bytes the store had stopped sharing with older versions when it
-    /// made this one, counted from its start: the nodes it copied to write
-    /// them, and the nodes and long values it let go, that an older version
-    /// still held. This version keeps alive at most the newest version's
-    /// figure less its own beyond what the newest keeps.
+    /// What holding the version at position `older` costs beyond holding
+    /// this one: the bytes of the nodes and long values that the versions
+    /// from it up to this one, this one left out, keep alive and that
+    /// neither this version nor a newer one holds. Zero when no version at
+    /// or after `older` is older than this one, or none is alive.
     ///
-    /// A bound, not a measure: the store keeps each version it publishes
-    /// until the next, so the figure also counts the first write after each
-    /// publish to every node, which only those versions kept. Under writes
-    /// it grows with the nodes each step writes, while what an old version
-    /// keeps stops growing once it shares nothing more with the newest.
-    pub fn replaced(&self) -> u64 {
-        self.replaced
+    /// Exact as of the store's last publish, byte for byte as the store
+    /// counts a node (the node, its bytes and its counts) and a long value
+    /// (its length and its counts): a version counts as alive while anyone
+    /// holds it, the readers' slot of the newest included, which lets the
+    /// one before go at the store's next step when a reader held the slot
+    /// at the publish. It moves only at a publish, as the store writes on
+    /// and as versions are let go.
+    pub fn kept(&self, older: Lsn) -> u64 {
+        self.figures.kept(self.stamp, older)
     }
 }
 
@@ -92,8 +97,8 @@ impl StateVersion for Version {
         self.at
     }
 
-    fn replaced(&self) -> u64 {
-        self.replaced
+    fn kept(&self, older: Lsn) -> u64 {
+        Version::kept(self, older)
     }
 
     fn get_in_memory(&self, table: TableId, key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {

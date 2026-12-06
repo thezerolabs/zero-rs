@@ -70,6 +70,8 @@ impl Gate {
 pub struct MapVersion {
     position: Lsn,
     replaced: u64,
+    /// The position and the count of each version published, oldest first.
+    history: Arc<Mutex<Vec<(Lsn, u64)>>>,
     tables: BTreeMap<u16, Arc<Table>>,
     gate: Option<Arc<Gate>>,
     reads: Arc<AtomicUsize>,
@@ -96,8 +98,14 @@ impl Snapshot for MapVersion {
         self.position
     }
 
-    fn replaced(&self) -> u64 {
-        self.replaced
+    fn kept(&self, older: Lsn) -> u64 {
+        // The test store's count is the bound the store in memory once
+        // kept: what it stopped sharing since the older version.
+        let history = self.history.lock().unwrap();
+        let at = history.partition_point(|&(position, _)| position < older);
+        history
+            .get(at)
+            .map_or(0, |&(_, replaced)| self.replaced.saturating_sub(replaced))
     }
 
     fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, ReadError> {
@@ -207,6 +215,7 @@ impl Snapshot for MapVersion {
 pub struct Standby {
     position: u64,
     replaced: u64,
+    history: Arc<Mutex<Vec<(Lsn, u64)>>>,
     tables: BTreeMap<u16, Arc<Table>>,
     /// The gate the versions published from now on park their scans at.
     pub gate: Option<Arc<Gate>>,
@@ -223,6 +232,7 @@ impl Standby {
         Standby {
             position: 0,
             replaced: 0,
+            history: Arc::default(),
             tables,
             gate: None,
             reads: Arc::new(AtomicUsize::new(0)),
@@ -295,9 +305,14 @@ impl Standby {
     fn version(&mut self) -> Arc<MapVersion> {
         let dropped = Arc::new(AtomicUsize::new(0));
         self.versions.push((Lsn(self.position), dropped.clone()));
+        self.history
+            .lock()
+            .unwrap()
+            .push((Lsn(self.position), self.replaced));
         Arc::new(MapVersion {
             position: Lsn(self.position),
             replaced: self.replaced,
+            history: self.history.clone(),
             tables: self.tables.clone(),
             gate: self.gate.clone(),
             reads: self.reads.clone(),

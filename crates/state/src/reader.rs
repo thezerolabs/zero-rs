@@ -93,12 +93,12 @@ pub trait Snapshot: Send + Sync + 'static {
     /// The position of the log this version holds every record up to.
     fn position(&self) -> Lsn;
 
-    /// The bytes the store had stopped sharing with older versions when it
-    /// made this one, counted from its start. A version whose figure is `r`
-    /// keeps alive at most the newest version's figure less `r` beyond what
-    /// the newest version keeps, which is what the readers' memory budget
-    /// counts.
-    fn replaced(&self) -> u64;
+    /// What holding the version at position `older` costs beyond holding
+    /// this one: the memory the versions from it up to this one, this one
+    /// left out, keep alive that neither this version nor a newer one
+    /// holds. The readers' memory budget asks it of the newest version they
+    /// were given, for the position of each version they hold.
+    fn kept(&self, older: Lsn) -> u64;
 
     /// Copies the value under `key` into `out`, after clearing it. Returns
     /// whether there was one.
@@ -320,13 +320,10 @@ pub struct ReaderSettings {
     /// How long a hold for an export lasts: 1 hour, kept as `view_hold` is.
     pub export_hold: Duration,
     /// The memory that the views of a partition may keep beyond the newest
-    /// version: 256 MiB. Past it, the oldest are revoked first.
-    ///
-    /// The store in memory counts that memory as a bound, which under
-    /// writes to the same rows grows far above what a view keeps: a view
-    /// may then be revoked early, never late. Revoking early never lets the
-    /// views keep more than the budget. The runtime takes these settings
-    /// from its config's `readers`, where the budget can be raised.
+    /// version the readers were given: 256 MiB. Past it, the oldest are
+    /// revoked first. The store in memory counts it exactly as of its last
+    /// publish (see [`Version::kept`](crate::Version::kept)), so a view over
+    /// rows written again and again keeps only the nodes it alone holds.
     pub view_bytes: u64,
     /// How often the store looks for views past their time when it
     /// publishes nothing: every 10 ms.
@@ -430,7 +427,6 @@ struct Hold {
     kind: AtomicU8,
     position: AtomicU64,
     deadline: AtomicU64,
-    replaced: AtomicU64,
     /// The versions this slot has handed back, over all its holds.
     handed: AtomicU64,
     /// Times the lock under the version was found taken when the word said
@@ -447,7 +443,6 @@ impl Hold {
             kind: AtomicU8::new(0),
             position: AtomicU64::new(0),
             deadline: AtomicU64::new(0),
-            replaced: AtomicU64::new(0),
             handed: AtomicU64::new(0),
             stalls: AtomicU64::new(0),
         }
@@ -461,7 +456,6 @@ impl Hold {
         self.kind.store(kind as u8, Ordering::Relaxed);
         self.position.store(published.position.0, Ordering::Relaxed);
         self.deadline.store(deadline, Ordering::Relaxed);
-        self.replaced.store(published.replaced, Ordering::Relaxed);
         self.write_version(Some(published.version.clone()));
         self.word.store(LIVE | VIEW, Ordering::Release);
     }
@@ -655,7 +649,6 @@ struct Published {
     generation: u64,
     version: Version,
     position: Lsn,
-    replaced: u64,
 }
 
 /// What the store and its readers share.
@@ -676,8 +669,9 @@ struct Shared {
     checkpoint_generation: AtomicU64,
     /// Generations are counted across both, from 1.
     generations: AtomicU64,
-    /// The `replaced` of the newest version.
-    newest_replaced: AtomicU64,
+    /// What the oldest hold kept beyond the newest version, as the last look
+    /// at the slots found it.
+    held: AtomicU64,
     /// For each kind, the generation and the slot of the hold that keeps
     /// the newest version of that kind for views.
     current: [AtomicU64; 3],
@@ -866,7 +860,7 @@ impl Readers {
                 newest_generation: AtomicU64::new(0),
                 checkpoint_generation: AtomicU64::new(0),
                 generations: AtomicU64::new(0),
-                newest_replaced: AtomicU64::new(0),
+                held: AtomicU64::new(0),
                 current: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
                 making: Mutex::new(()),
                 hint: AtomicU64::new(0),
@@ -916,18 +910,15 @@ impl Readers {
             Err(TryLockError::WouldBlock) => return Err(version),
         };
         let generation = s.generations.fetch_add(1, Ordering::Relaxed) + 1;
-        let replaced = version.replaced();
         let position = version.position();
         let published = Published {
             generation,
             position,
-            replaced,
             version,
         };
         let old = cell.replace(published);
         s.generation(kind).store(generation, Ordering::Release);
         if kind == Kind::Fresh {
-            s.newest_replaced.store(replaced, Ordering::Relaxed);
             s.newest_position.store(position.0, Ordering::Release);
         }
         // The holds new views were given are stale now. Each is pinned and
@@ -964,9 +955,10 @@ impl Readers {
     /// slots only after a publish, and otherwise at most once every
     /// `view_check`. It revokes the holds kept past their time, then the
     /// oldest while together they keep more than `view_bytes` beyond the
-    /// newest version. It never waits for a reader; another thread that is
-    /// already looking makes it return at once. Returns the holds it
-    /// revoked.
+    /// newest version, as that version counts it. It never waits for a
+    /// reader: another thread that is already looking makes it return at
+    /// once, and a reader copying the newest version out puts the budget
+    /// off to the next turn. Returns the holds it revoked.
     pub fn housekeep(&self, now: Nanos) -> usize {
         let s = &*self.shared;
         if !s.dirty.load(Ordering::Relaxed)
@@ -1023,10 +1015,41 @@ impl Readers {
                 revoked += 1;
             }
         }
-        let newest = s.newest_replaced.load(Ordering::Relaxed);
-        let over = |hold: &Hold| {
-            newest.saturating_sub(hold.replaced.load(Ordering::Relaxed)) > s.view_bytes
+        revoked += self.over_budget();
+        s.scanning.store(false, Ordering::Release);
+        revoked
+    }
+
+    /// Revokes the oldest holds while what the oldest keeps beyond the
+    /// newest version, as that version counts it, is more than the budget.
+    /// Returns how many it revoked.
+    fn over_budget(&self) -> usize {
+        let s = &*self.shared;
+        // The newest version, or the newest checkpoint's before any, copied
+        // out under its lock if no reader is copying it: if one is, the next
+        // turn looks again.
+        let mut newest = None;
+        for kind in [Kind::Fresh, Kind::Checkpoint] {
+            let cell = match s.cell(kind).try_lock() {
+                Ok(cell) => cell,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    s.dirty.store(true, Ordering::Relaxed);
+                    return 0;
+                }
+            };
+            newest = cell.as_ref().map(|published| published.version.clone());
+            if newest.is_some() {
+                break;
+            }
+        }
+        let Some(newest) = newest else {
+            return 0;
         };
+        let kept = |hold: &Hold| newest.kept(Lsn(hold.position.load(Ordering::Relaxed)));
+        let over = |hold: &Hold| kept(hold) > s.view_bytes;
+        let mut revoked = 0;
+        let mut held = 0;
         while let Some(oldest) = s
             .holds
             .iter()
@@ -1034,17 +1057,19 @@ impl Readers {
                 let word = hold.word.load(Ordering::Acquire);
                 word & LIVE != 0 && word & MARK == 0
             })
-            .min_by_key(|hold| hold.replaced.load(Ordering::Relaxed))
+            .min_by_key(|hold| hold.position.load(Ordering::Relaxed))
         {
-            if !over(oldest) {
+            held = kept(oldest);
+            if held <= s.view_bytes {
                 break;
             }
             if s.revoke_if(oldest, REASON_BUDGET, over) {
                 s.revoked_budget.fetch_add(1, Ordering::Relaxed);
                 revoked += 1;
             }
+            held = 0;
         }
-        s.scanning.store(false, Ordering::Release);
+        s.held.store(held, Ordering::Relaxed);
         revoked
     }
 
@@ -1171,8 +1196,9 @@ pub struct ReaderStats {
     pub handed_back: u64,
     /// Holds live now.
     pub holds: u64,
-    /// The memory the live holds keep beyond the newest version, as the
-    /// store counts it.
+    /// The memory the oldest hold kept beyond the newest version, as the
+    /// store counts it, when the store last looked at the slots: at most
+    /// `view_bytes` then.
     pub held_bytes: u64,
     /// Times a version's lock was found taken when the word said it was
     /// free. Always zero.
@@ -1347,13 +1373,13 @@ impl Reader {
     /// The readers' counters, read at once.
     pub fn stats(&self) -> ReaderStats {
         let s = &*self.shared;
-        let newest = s.newest_replaced.load(Ordering::Relaxed);
         let mut stats = ReaderStats {
             scans: s.scans.load(Ordering::Relaxed),
             revoked_time: s.revoked_time.load(Ordering::Relaxed),
             revoked_budget: s.revoked_budget.load(Ordering::Relaxed),
             refused_full: s.refused_full.load(Ordering::Relaxed),
             made: s.made.load(Ordering::Relaxed),
+            held_bytes: s.held.load(Ordering::Relaxed),
             ..ReaderStats::default()
         };
         for hold in s.holds.iter() {
@@ -1362,8 +1388,6 @@ impl Reader {
             let word = hold.word.load(Ordering::Acquire);
             if word & LIVE != 0 && word & GONE == 0 {
                 stats.holds += 1;
-                let replaced = hold.replaced.load(Ordering::Relaxed);
-                stats.held_bytes = stats.held_bytes.max(newest.saturating_sub(replaced));
             }
         }
         stats
@@ -1529,11 +1553,9 @@ impl fmt::Debug for View {
 /// Reads come from the version as it stands in memory: a record is copied
 /// once into the caller's buffer, a counter not at all, and a scan reads
 /// the range once a page. `splits` and `estimate` walk the range, since the
-/// kernel's versions keep no counts by key. `replaced` is the store's own
-/// count of the bytes it stopped sharing, so the readers' memory budget
-/// revokes the oldest views once that count has grown by more than the
-/// budget since their versions: a bound on what they keep, which grows
-/// with the nodes each step writes (see the store's own documentation).
+/// kernel's versions keep no counts by key. `kept` is the store's own
+/// count of what holding an older version costs beyond this one, which the
+/// readers' memory budget reads (see the store's own documentation).
 pub struct TablesVersion {
     version: std::sync::Arc<dyn StateVersion>,
     kinds: std::sync::Arc<[(TableId, TableKind)]>,
@@ -1636,8 +1658,8 @@ impl Snapshot for TablesVersion {
         self.version.position()
     }
 
-    fn replaced(&self) -> u64 {
-        self.version.replaced()
+    fn kept(&self, older: Lsn) -> u64 {
+        self.version.kept(older)
     }
 
     fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, ReadError> {

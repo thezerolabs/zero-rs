@@ -26,8 +26,8 @@ impl StateVersion for Cold {
         self.0.position()
     }
 
-    fn replaced(&self) -> u64 {
-        self.0.replaced()
+    fn kept(&self, older: Lsn) -> u64 {
+        self.0.kept(older)
     }
 
     fn get_in_memory(&self, _table: TableId, _key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {

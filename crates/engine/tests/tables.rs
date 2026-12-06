@@ -764,8 +764,8 @@ impl StateVersion for Paged {
         self.inner.position()
     }
 
-    fn replaced(&self) -> u64 {
-        self.inner.replaced()
+    fn kept(&self, older: Lsn) -> u64 {
+        self.inner.kept(older)
     }
 
     fn get_in_memory(&self, table: TableId, key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {

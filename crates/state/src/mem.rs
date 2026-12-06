@@ -11,6 +11,7 @@ use zr_core::{
     decode_tables, encode_tables,
 };
 
+use crate::ledger::Ledger;
 use crate::tree::Tree;
 use crate::version::Version;
 
@@ -160,10 +161,8 @@ pub struct MemStore {
     changed: bool,
     newest: Arc<Version>,
     slot: Arc<Slot>,
-    /// The bytes of the trees a restore let go, and what they had stopped
-    /// sharing before: the part of the versions' `replaced` that the trees
-    /// now held do not count.
-    released: u64,
+    /// What the versions published keep that the newest does not.
+    ledger: Ledger,
     /// A version published while a reader held the slot, to place at the
     /// next step.
     pending: bool,
@@ -178,12 +177,15 @@ impl MemStore {
         let ids: Arc<[TableId]> = specs.iter().map(|spec| spec.id).collect();
         let lanes = specs.iter().map(TableSpec::lanes).collect();
         let trees = vec![Tree::default(); specs.len()];
+        let mut ledger = Ledger::default();
         let newest = Arc::new(Version {
             at: Lsn(0),
             ids: ids.clone(),
             trees: trees.clone().into_boxed_slice(),
-            replaced: 0,
+            stamp: ledger.now(),
+            figures: ledger.figures(),
         });
+        ledger.settle(&newest);
         let slot = Arc::new(Slot {
             newest: Mutex::new(newest.clone()),
             published: Condvar::new(),
@@ -201,7 +203,7 @@ impl MemStore {
             changed: false,
             newest,
             slot,
-            released: 0,
+            ledger,
             pending: false,
             scratch: Vec::new(),
         }
@@ -222,13 +224,6 @@ impl MemStore {
     /// The bytes of the keys and values it holds.
     pub fn bytes(&self) -> usize {
         self.trees.iter().map(Tree::bytes).sum()
-    }
-
-    /// The bytes it has stopped sharing with the versions it published, from
-    /// its start: what [`Version::replaced`] of a version published now
-    /// would say.
-    pub fn replaced(&self) -> u64 {
-        self.released + self.trees.iter().map(Tree::unshared).sum::<u64>()
     }
 
     fn at(&self, table: TableId) -> usize {
@@ -276,17 +271,17 @@ impl StateWrite for MemStore {
             self.lanes[at] == 0,
             "table {table} holds counters: it takes add, not put"
         );
-        self.trees[at].put(key, value);
+        self.trees[at].put(key, value, &mut self.ledger);
     }
 
     fn delete(&mut self, table: TableId, key: &[u8]) {
         let at = self.at(table);
-        self.trees[at].delete(key);
+        self.trees[at].delete(key, &mut self.ledger);
     }
 
     fn delete_range(&mut self, table: TableId, from: &[u8], to: &[u8]) {
         let at = self.at(table);
-        self.trees[at].delete_range(from, to);
+        self.trees[at].delete_range(from, to, &mut self.ledger);
     }
 
     fn add(&mut self, table: TableId, key: &[u8], lanes: &[i128]) {
@@ -301,7 +296,7 @@ impl StateWrite for MemStore {
             self.scratch.extend_from_slice(old);
         }
         counter_add(&mut self.scratch, width, lanes);
-        self.trees[at].put(key, &self.scratch);
+        self.trees[at].put(key, &self.scratch, &mut self.ledger);
     }
 
     fn named(&self, table: TableId, key: &[u8]) -> Option<&[u8]> {
@@ -342,9 +337,13 @@ impl StateStore for MemStore {
             at: self.position,
             ids: self.ids.clone(),
             trees: self.trees.clone().into_boxed_slice(),
-            replaced: self.replaced(),
+            stamp: self.ledger.now(),
+            figures: self.ledger.figures(),
         });
+        // Counted once the store and the slot hold it in place of the one
+        // before, so that one counts as alive only if another holds it.
         self.place();
+        self.ledger.settle(&self.newest);
         Some(self.newest.clone())
     }
 
@@ -416,13 +415,15 @@ impl StateStore for MemStore {
                 let value = bytes.get(pos..pos + vlen).ok_or_else(bad)?;
                 pos += vlen;
                 if let Some(slot) = slot {
-                    trees[slot].put(key, value);
+                    trees[slot].put(key, value, &mut self.ledger);
                 }
             }
         }
-        // The trees let go are kept, whole, by the versions published before.
-        self.released = self.replaced() + self.trees.iter().map(Tree::held).sum::<u64>();
-        self.trees = trees;
+        // What the versions published before hold of the trees let go, they
+        // alone keep now.
+        for tree in std::mem::replace(&mut self.trees, trees) {
+            tree.let_go(&mut self.ledger);
+        }
         self.recorded = Some(recorded);
         self.position = at;
         self.changed = true;
@@ -457,6 +458,7 @@ pub(crate) mod tally {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::thread;
 
     use zr_core::{KeyRange, check_tables};
@@ -892,5 +894,109 @@ mod tests {
             us(held_off),
             us(dropped)
         );
+    }
+
+    /// What holding an older version costs beyond a newer one is what a
+    /// walk of the versions' trees finds: the nodes and long values that
+    /// the versions alive from the older up to the newer, that one left
+    /// out, hold, and that neither the newer nor a version after it holds.
+    /// A version is published at every write, to one row, to ten, and to
+    /// rows spread over the table, with values short and long, deletes and
+    /// deletes of ranges, while versions are held and let go.
+    #[test]
+    fn what_an_older_version_keeps_beyond_a_newer_one_is_what_a_walk_of_their_trees_finds() {
+        const ROWS: u64 = 5_000;
+        let key = |n: u64| format!("k{n:05}").into_bytes();
+        for (rows, seed) in [(1, 31), (10, 32), (ROWS, 33)] {
+            let mut rng = zr_base::Rng::new(seed);
+            let mut store = MemStore::new(&tables());
+            let mut lsn = 0;
+            for n in 0..ROWS {
+                lsn += 1;
+                let len = if n % 2 == 0 { 32 } else { 100 };
+                store
+                    .record(Lsn(lsn))
+                    .unwrap()
+                    .put(A, &key(n), &vec![b'a'; len]);
+            }
+            drop(store.publish());
+            let mut held = vec![store.newest().clone()];
+            let mut pairs = 0;
+            for step in 1..=2_000u64 {
+                lsn += 1;
+                let n = rng.below(rows);
+                let write = store.record(Lsn(lsn)).unwrap();
+                match rng.below(20) {
+                    0 | 1 => write.delete(A, &key(n)),
+                    2 => write.delete_range(A, &key(n), &key(n + 1 + rng.below(20))),
+                    _ => {
+                        // Short values and long ones, past what a leaf holds
+                        // in its own bytes.
+                        let len = if rng.chance(1, 3) {
+                            100 + rng.below(200)
+                        } else {
+                            rng.below(40)
+                        };
+                        write.put(A, &key(n), &vec![step as u8; len as usize]);
+                    }
+                }
+                drop(store.publish());
+                // Looked at before a version is held or let go, so that the
+                // versions alive are those the publish counted.
+                if step % 100 == 0 {
+                    pairs += kept_as_walked(&held, store.newest());
+                }
+                if rng.chance(1, 8) {
+                    held.push(store.newest().clone());
+                }
+                if held.len() > 1 && rng.chance(1, 10) {
+                    held.remove(rng.below(held.len() as u64) as usize);
+                }
+            }
+            assert!(pairs > 100, "{pairs} pairs looked at");
+        }
+    }
+
+    /// Checks what each version alive keeps beyond each older one, and
+    /// from the position after it, against a walk of their trees. Returns
+    /// how many pairs it checked.
+    fn kept_as_walked(held: &[Arc<Version>], newest: &Arc<Version>) -> usize {
+        let mut live: Vec<&Arc<Version>> = held.iter().chain([newest]).collect();
+        live.sort_by_key(|version| version.position());
+        live.dedup_by_key(|version| version.position());
+        // Each allocation, with its bytes, under the newest version alive
+        // that holds it: it counts for a pair exactly when that version is
+        // from the older up to the newer, that one left out.
+        let mut holder = HashMap::<usize, (u64, usize)>::new();
+        for (at, version) in live.iter().enumerate() {
+            for tree in version.trees.iter() {
+                for (address, bytes) in crate::tree::allocations(tree) {
+                    holder.insert(address, (bytes, at));
+                }
+            }
+        }
+        let mut under = vec![0u64; live.len()];
+        for (bytes, at) in holder.into_values() {
+            under[at] += bytes;
+        }
+        let mut pairs = 0;
+        for (b, newer) in live.iter().enumerate() {
+            for (a, older) in live[..=b].iter().enumerate() {
+                let walked: u64 = under[a..b].iter().sum();
+                assert_eq!(
+                    newer.kept(older.position()),
+                    walked,
+                    "{} beyond {}",
+                    older.position().0,
+                    newer.position().0
+                );
+                let after: u64 = under[(a + 1).min(b)..b].iter().sum();
+                assert_eq!(newer.kept(Lsn(older.position().0 + 1)), after);
+                pairs += 1;
+            }
+        }
+        let all: u64 = under[..live.len() - 1].iter().sum();
+        assert_eq!(newest.kept(Lsn(0)), all);
+        pairs
     }
 }

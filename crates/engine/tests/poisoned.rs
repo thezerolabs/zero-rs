@@ -157,7 +157,7 @@ impl StateVersion for EmptyVersion {
         Lsn::ZERO
     }
 
-    fn replaced(&self) -> u64 {
+    fn kept(&self, _older: Lsn) -> u64 {
         0
     }
 

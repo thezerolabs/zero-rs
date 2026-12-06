@@ -479,12 +479,13 @@ fn views_of_two_versions_each_read_their_own_position() {
 }
 
 #[test]
-fn a_view_of_the_store_is_revoked_once_the_store_has_stopped_sharing_more_than_the_budget() {
+fn a_view_of_the_store_is_revoked_once_what_its_version_keeps_beyond_the_newest_is_past_the_budget()
+{
     // Two thousand records of 100 bytes, each in a buffer of its own: a
-    // view of them, then writes after it. The store counts what it stops
-    // sharing with the versions it published; the view is revoked by the
-    // budget at the first publish after which that count, since the view's
-    // version, is past the budget, and not before.
+    // view of them, then writes after it. The store counts what the view's
+    // version keeps that the newest does not; the view is revoked by the
+    // budget at the first publish after which that is past the budget, and
+    // not before.
     const BUDGET: u64 = 64 << 10;
     let clock = SimClock::new(0);
     let mut settings = ReaderSettings::default();
@@ -495,7 +496,8 @@ fn a_view_of_the_store_is_revoked_once_the_store_has_stopped_sharing_more_than_t
         .collect();
     let mut lsn = node.apply_all(Lsn(1), &load);
     let held = node.reader.view().unwrap();
-    let since = node.store.newest().replaced();
+    let kept = |node: &Node| node.store.newest().kept(held.position());
+    assert_eq!(kept(&node), 0, "the newest version is the view's");
     let mut out = Vec::new();
 
     // Ten records in one step: the leaves and paths they copy, and the ten
@@ -506,27 +508,29 @@ fn a_view_of_the_store_is_revoked_once_the_store_has_stopped_sharing_more_than_t
     lsn = node.apply_all(Lsn(lsn.0 + 1), &step);
     let stats = node.readers.stats();
     assert_eq!(stats.revoked_budget, 0, "{stats:?}");
-    let counted = node.store.replaced() - since;
-    assert!(counted > 0 && counted <= BUDGET / 2, "{counted}");
+    let counted = kept(&node);
+    assert!(counted > 10 * 100 && counted <= BUDGET / 2, "{counted}");
     assert_eq!(stats.held_bytes, counted, "{stats:?}");
     assert!(held.get(ITEMS, &key(0), &mut out).unwrap());
     assert_eq!(out, vec![b'a'; 100], "the view reads its own version");
 
-    // Then one record a step, each a publish: the count grows by what each
-    // first write after a publish copies, until it passes the budget.
+    // Then one record a step, each a publish, over every row in turn: what
+    // the view's version keeps grows with each leaf and value written for
+    // the first time since, until it passes the budget.
     let mut steps = 0;
     loop {
         steps += 1;
         assert!(steps < 2_000, "the budget never revoked the view");
         let change = Change::Put(key((steps * 37) % 2_000), vec![b'c'; 100]);
         lsn = node.apply(Lsn(lsn.0 + 1), &change);
-        let over = node.store.replaced() - since > BUDGET;
+        let counted = kept(&node);
         let stats = node.readers.stats();
-        if !over {
+        if counted <= BUDGET {
             assert_eq!(
                 stats.revoked_budget, 0,
                 "revoked under the budget: {stats:?}"
             );
+            assert_eq!(stats.held_bytes, counted, "{stats:?}");
             assert!(held.get(ITEMS, &key(0), &mut out).is_ok());
             continue;
         }
@@ -548,6 +552,53 @@ fn a_view_of_the_store_is_revoked_once_the_store_has_stopped_sharing_more_than_t
     println!("revoked by the budget after {steps} steps of one record");
 }
 
+#[test]
+fn a_scan_view_over_one_row_written_again_and_again_keeps_only_what_it_alone_holds() {
+    // Two thousand records of 100 bytes, published as the newest checkpoint
+    // and held by a scan view; then one row written three thousand times, a
+    // publish each. Each write copies the row's leaf and the path to it,
+    // and lets the row's value go, which the view's version shares only the
+    // first time: what it keeps beyond the newest stays about one path and
+    // one value, far below the budget, and the view reads on. A count of
+    // everything the writes copied since the view would pass the budget
+    // within a hundred and thirty writes, a leaf being over 500 bytes.
+    const BUDGET: u64 = 64 << 10;
+    let clock = SimClock::new(0);
+    let mut settings = ReaderSettings::default();
+    settings.view_bytes = BUDGET;
+    let mut node = Node::with(&clock, settings);
+    let load: Vec<Change> = (0..2_000)
+        .map(|n| Change::Put(key(n), vec![b'a'; 100]))
+        .collect();
+    let mut lsn = node.apply_all(Lsn(1), &load);
+    let loaded: Arc<dyn StateVersion> = node.store.newest().clone();
+    let read = Arc::new(TablesVersion::new(loaded, node.kinds.clone()));
+    assert!(node.readers.publish_checkpoint(read, clock.now()).is_ok());
+    let scan = node.reader.checkpoint_view(false).unwrap();
+    assert_eq!(scan.position(), lsn);
+
+    for n in 0..3_000u64 {
+        let value = format!("{n:0100}").into_bytes();
+        lsn = node.apply(Lsn(lsn.0 + 1), &Change::Put(key(0), value));
+    }
+    let stats = node.readers.stats();
+    assert_eq!(stats.revoked_budget, 0, "{stats:?}");
+    let kept = node.store.newest().kept(scan.position());
+    assert_eq!(stats.held_bytes, kept, "{stats:?}");
+    assert!(kept > 100 && kept <= BUDGET / 8, "{kept}");
+
+    // The view reads its own version, the row as it was loaded.
+    let mut page = Page::new(16, 1 << 12);
+    assert!(!scan.scan(ITEMS, KeyRange::all(), None, &mut page).unwrap());
+    let (first, value) = page.iter().next().expect("a page of the rows");
+    assert_eq!(first, key(0).as_slice());
+    assert_eq!(value, vec![b'a'; 100].as_slice());
+    let mut out = Vec::new();
+    assert!(scan.get(ITEMS, &key(1_999), &mut out).unwrap());
+    assert_eq!(out, vec![b'a'; 100]);
+    println!("a scan view over one row written 3000 times keeps {kept} bytes");
+}
+
 /// A version of the store none of whose pages are loaded: every read from
 /// memory is refused, and each read of the disk is counted, or fails as a
 /// damaged disk does.
@@ -562,8 +613,8 @@ impl StateVersion for Cold {
         self.inner.position()
     }
 
-    fn replaced(&self) -> u64 {
-        self.inner.replaced()
+    fn kept(&self, older: Lsn) -> u64 {
+        self.inner.kept(older)
     }
 
     fn get_in_memory(&self, _table: TableId, _key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {

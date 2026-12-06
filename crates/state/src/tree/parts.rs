@@ -14,6 +14,7 @@ use zr_base::Rng;
 
 use super::tally::{self, Tally};
 use super::{Node, Tree};
+use crate::ledger::Ledger;
 
 fn long() -> bool {
     std::env::var_os("ZR_TABLES_TIMING").is_some() && !cfg!(debug_assertions)
@@ -163,8 +164,9 @@ fn sweep(n: usize, ops: usize, units: usize) {
     let mut rng = Rng::new(11);
     let (value, other) = ([7u8; 32], [9u8; 32]);
     let mut tree = Tree::default();
+    let mut ledger = Ledger::default();
     for k in &ks {
-        tree.put(k, &value);
+        tree.put(k, &value, &mut ledger);
     }
     let order = shuffled(&mut rng, n);
     let at = |i: usize| &ks[order[i % n] as usize];
@@ -192,7 +194,7 @@ fn sweep(n: usize, ops: usize, units: usize) {
 
     let start = Instant::now();
     for i in 0..ops {
-        tree.put(at(i), if i % 2 == 0 { &other } else { &value });
+        tree.put(at(i), if i % 2 == 0 { &other } else { &value }, &mut ledger);
     }
     let put = ns(start.elapsed(), ops);
     let t = tally::take();
@@ -206,7 +208,7 @@ fn sweep(n: usize, ops: usize, units: usize) {
     let mut dropping = Duration::ZERO;
     let start = Instant::now();
     for i in 0..ops {
-        tree.put(at(i), if i % 2 == 0 { &value } else { &other });
+        tree.put(at(i), if i % 2 == 0 { &value } else { &other }, &mut ledger);
         if i % 1000 == 999 {
             let old = snap.replace(tree.clone());
             let t = Instant::now();
@@ -292,15 +294,16 @@ fn new_keys(n: usize) {
     let fresh = keys(n as u64 + 1, n);
     let value = [7u8; 32];
     let mut tree = Tree::default();
+    let mut ledger = Ledger::default();
     for k in &ks {
-        tree.put(k, &value);
+        tree.put(k, &value, &mut ledger);
     }
     tally::take();
     let mut snap: Option<Tree> = None;
     let mut dropping = Duration::ZERO;
     let start = Instant::now();
     for (i, k) in fresh.iter().enumerate() {
-        tree.put(&k[..8], &value);
+        tree.put(&k[..8], &value, &mut ledger);
         if i % 1000 == 999 {
             let old = snap.replace(tree.clone());
             let t = Instant::now();

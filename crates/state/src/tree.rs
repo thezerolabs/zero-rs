@@ -25,18 +25,14 @@
 //! operations find their lines in the cache instead of waiting on memory one
 //! after another.
 //!
-//! A tree counts the bytes it stops sharing with its snapshots: a node it
-//! copies, a node or a long value it lets go that a snapshot still holds.
-//! From then on only snapshots keep those bytes alive, so the count of the
-//! tree less the count a snapshot was taken at bounds what that snapshot
-//! keeps beyond the tree. With no other snapshot taken between, it is
-//! exactly that. Each snapshot taken between adds the copies it alone came
-//! to keep: a store that keeps a snapshot of each version it publishes
-//! counts every node a step first writes, so the bound grows with the
-//! writes made since, while what the old snapshot keeps stops growing once
-//! it shares nothing more. A node is counted by its own size, about: the
-//! node, its bytes as long as they are, and its counts; a long value by its
-//! length and its counts.
+//! Each node and each long value is stamped with the version it was
+//! written for, which the store's [`Ledger`] gives: eight bytes of the
+//! node, and eight of a long value's entry in its leaf. A write stamps
+//! every node it writes. The tree tells the ledger each node it copies and
+//! each node or long value it lets go that a version still holds, with its
+//! stamp, and the ledger counts it to the versions that keep it. A node is
+//! counted by its own size, about: the node, its bytes as long as they
+//! are, and its counts; a long value by its length and its counts.
 
 use std::cmp::Ordering;
 use std::ops::{Bound, Range};
@@ -44,6 +40,8 @@ use std::sync::Arc;
 
 use zr_base::SmallBytes;
 use zr_core::KeyRange;
+
+use crate::ledger::Ledger;
 
 /// The most entries of a leaf, and children of an inner node.
 const MAX: usize = 32;
@@ -56,8 +54,12 @@ const MIN: usize = MAX / 4;
 const SHORT: usize = 64;
 
 /// The mark, in where an entry ends, of a long value: the entry then holds
-/// the index of the value in [`Leaf::long`], four bytes, little-endian.
+/// the index of the value in [`Leaf::long`], four bytes, and the stamp of
+/// the version the value was written for, eight, little-endian.
 const LONG: u32 = 1 << 31;
+
+/// What a long value's entry holds after its key.
+const LONG_HELD: usize = 12;
 
 /// The room a copy of a leaf keeps for one more entry, since a copy is made
 /// to be written.
@@ -172,6 +174,8 @@ trait Sorted {
 
 /// The entries of a leaf, in the order of their keys.
 struct Leaf {
+    /// The stamp of the version it was written for.
+    birth: u64,
     len: usize,
     prefix: Prefix,
     heads: [u64; MAX + 1],
@@ -189,8 +193,8 @@ struct Leaf {
 enum Held<'a> {
     /// A short value.
     Short(&'a [u8]),
-    /// The index of a long value.
-    Long([u8; 4]),
+    /// The index of a long value, and its stamp.
+    Long([u8; LONG_HELD]),
 }
 
 impl Held<'_> {
@@ -211,11 +215,14 @@ impl Held<'_> {
 
 /// A value on its way into a leaf.
 enum Value<'a> {
-    /// Held in the leaf's bytes if it is short, else copied into a buffer
-    /// of its own.
-    Bytes(&'a [u8]),
-    /// A long value's buffer, shared.
-    Long(Arc<[u8]>),
+    /// A short value of another leaf.
+    Short(&'a [u8]),
+    /// A value written now, for the version stamped with the number: held
+    /// in the leaf's bytes if it is short, else copied into a buffer of its
+    /// own, which takes the stamp.
+    New(&'a [u8], u64),
+    /// A long value's buffer, shared, and its stamp.
+    Long(Arc<[u8]>, u64),
 }
 
 impl Clone for Leaf {
@@ -223,6 +230,7 @@ impl Clone for Leaf {
         let mut bytes = Vec::with_capacity(self.bytes.len() + ROOM);
         bytes.extend_from_slice(&self.bytes);
         Leaf {
+            birth: self.birth,
             len: self.len,
             prefix: self.prefix,
             heads: self.heads,
@@ -242,21 +250,26 @@ fn long_size(value: &Arc<[u8]>) -> u64 {
     (COUNTS + value.len()) as u64
 }
 
-/// The bytes of a long value a leaf of the newest tree lets go that a
-/// snapshot still holds; zero if the leaf held the last reference.
-fn let_go_long(value: &Arc<[u8]>) -> u64 {
+/// Counts a long value stamped `birth` that a leaf of the newest tree lets
+/// go, if a version still holds it.
+fn let_go_long(value: &Arc<[u8]>, birth: u64, ledger: &mut Ledger) {
     if Arc::strong_count(value) > 1 {
-        long_size(value)
-    } else {
-        0
+        ledger.charge(birth, long_size(value));
     }
 }
 
 /// The index a long value's entry holds.
 fn index(held: &[u8]) -> usize {
     let mut four = [0; 4];
-    four.copy_from_slice(held);
+    four.copy_from_slice(&held[..4]);
     u32::from_le_bytes(four) as usize
+}
+
+/// The stamp a long value's entry holds.
+fn born(held: &[u8]) -> u64 {
+    let mut eight = [0; 8];
+    eight.copy_from_slice(&held[4..LONG_HELD]);
+    u64::from_le_bytes(eight)
 }
 
 /// A place in a leaf's bytes, as its ends hold it.
@@ -282,9 +295,11 @@ impl Sorted for Leaf {
 }
 
 impl Leaf {
-    /// An empty leaf whose bytes have room for `room`.
-    fn with_room(room: usize) -> Leaf {
+    /// An empty leaf whose bytes have room for `room`, written for the
+    /// version stamped `birth`.
+    fn with_room(room: usize, birth: u64) -> Leaf {
         Leaf {
+            birth,
             len: 0,
             prefix: Prefix::default(),
             heads: [0; MAX + 1],
@@ -324,9 +339,17 @@ impl Leaf {
     /// Entry `i`'s value, to be put in another leaf.
     fn value(&self, i: usize) -> Value<'_> {
         match self.held(i) {
-            (held, false) => Value::Bytes(held),
-            (held, true) => Value::Long(Arc::clone(&self.long[index(held)])),
+            (held, false) => Value::Short(held),
+            (held, true) => Value::Long(Arc::clone(&self.long[index(held)]), born(held)),
         }
+    }
+
+    /// Each long value, with its stamp.
+    fn longs(&self) -> impl Iterator<Item = (&Arc<[u8]>, u64)> {
+        (0..self.len).filter_map(|i| match self.held(i) {
+            (held, true) => Some((&self.long[index(held)], born(held))),
+            (_, false) => None,
+        })
     }
 
     /// The bytes of the keys and values of the entries in `range`.
@@ -350,14 +373,17 @@ impl Leaf {
     /// Takes `value` in: what its entry holds for it, the value itself if
     /// it is short, else the index of its buffer, now among the long values.
     fn hold<'a>(&mut self, value: Value<'a>) -> Held<'a> {
-        let buffer = match value {
-            Value::Bytes(v) if v.len() <= SHORT => return Held::Short(v),
-            Value::Bytes(v) => Arc::from(v),
-            Value::Long(buffer) => buffer,
+        let (buffer, birth) = match value {
+            Value::Short(v) => return Held::Short(v),
+            Value::New(v, _) if v.len() <= SHORT => return Held::Short(v),
+            Value::New(v, birth) => (Arc::from(v), birth),
+            Value::Long(buffer, birth) => (buffer, birth),
         };
-        let at = offset(self.long.len()).to_le_bytes();
+        let mut held = [0; LONG_HELD];
+        held[..4].copy_from_slice(&offset(self.long.len()).to_le_bytes());
+        held[4..].copy_from_slice(&birth.to_le_bytes());
         self.long.push(buffer);
-        Held::Long(at)
+        Held::Long(held)
     }
 
     /// Moves the ends of the entries from `i` on by `by` bytes, forward or
@@ -411,29 +437,31 @@ impl Leaf {
     }
 
     /// Puts `value` in place of entry `i`'s. Returns the length of the
-    /// value it replaced; adds to `unshared` the long value it let go, if a
-    /// snapshot still holds it.
-    fn set(&mut self, i: usize, value: &[u8], unshared: &mut u64) -> usize {
+    /// value it replaced; counts the long value it let go, if a version
+    /// still holds it.
+    fn set(&mut self, i: usize, value: &[u8], ledger: &mut Ledger) -> usize {
         let old = self.val(i).len();
         let [key_end, end] = self.ends[i];
         let (from, to) = (key_end as usize, (end & !LONG) as usize);
         if end & LONG != 0 {
             let at = index(&self.bytes[from..to]);
+            let birth = born(&self.bytes[from..to]);
             if value.len() > SHORT {
                 // A long value in place of a long value: the entry keeps
-                // its index.
+                // its index, and takes the new value's stamp.
                 let gone = std::mem::replace(&mut self.long[at], Arc::from(value));
-                *unshared += let_go_long(&gone);
+                let_go_long(&gone, birth, ledger);
+                self.bytes[from + 4..to].copy_from_slice(&ledger.now().to_le_bytes());
                 return old;
             }
-            self.drop_long(at, unshared);
+            self.drop_long(at, birth, ledger);
         } else if value.len() == to - from {
             // A value of the same length, as a counter's lanes are: in
             // place.
             self.bytes[from..to].copy_from_slice(value);
             return old;
         }
-        let held = self.hold(Value::Bytes(value));
+        let held = self.hold(Value::New(value, ledger.now()));
         let piece = held.bytes();
         let total = offset(self.bytes.len() - (to - from) + piece.len());
         let now = from + piece.len();
@@ -449,12 +477,12 @@ impl Leaf {
     }
 
     /// Takes entry `i` out.
-    fn remove(&mut self, i: usize, unshared: &mut u64) {
+    fn remove(&mut self, i: usize, ledger: &mut Ledger) {
         let (from, to) = (self.start(i), self.start(i + 1));
         let (held, long) = self.held(i);
         if long {
-            let gone = index(held);
-            self.drop_long(gone, unshared);
+            let (gone, birth) = (index(held), born(held));
+            self.drop_long(gone, birth, ledger);
         }
         self.bytes.drain(from..to);
         let n = self.len;
@@ -467,11 +495,12 @@ impl Leaf {
         }
     }
 
-    /// Lets long value `gone` go: the last long value takes its index.
-    fn drop_long(&mut self, gone: usize, unshared: &mut u64) {
+    /// Lets long value `gone`, stamped `birth`, go: the last long value
+    /// takes its index.
+    fn drop_long(&mut self, gone: usize, birth: u64, ledger: &mut Ledger) {
         let last = self.long.len() - 1;
         let value = self.long.swap_remove(gone);
-        *unshared += let_go_long(&value);
+        let_go_long(&value, birth, ledger);
         drop(value);
         if gone == last {
             return;
@@ -483,7 +512,7 @@ impl Leaf {
             }
             let held = key_end as usize..(end & !LONG) as usize;
             if index(&self.bytes[held.clone()]) == last {
-                self.bytes[held].copy_from_slice(&offset(gone).to_le_bytes());
+                self.bytes[held.start..held.start + 4].copy_from_slice(&offset(gone).to_le_bytes());
                 return;
             }
         }
@@ -491,16 +520,16 @@ impl Leaf {
     }
 
     /// Takes the entries from `lo` to `hi` out.
-    fn drain(&mut self, lo: usize, hi: usize, unshared: &mut u64) {
+    fn drain(&mut self, lo: usize, hi: usize, ledger: &mut Ledger) {
         for i in (lo..hi).rev() {
-            self.remove(i, unshared);
+            self.remove(i, ledger);
         }
     }
 
-    /// The entries in `range`, in a leaf of their own.
+    /// The entries in `range`, in a leaf of their own, of its stamp.
     fn copy_of(&self, range: Range<usize>) -> Leaf {
         let room = self.start(range.end) - self.start(range.start) + ROOM;
-        let mut leaf = Leaf::with_room(room);
+        let mut leaf = Leaf::with_room(room, self.birth);
         for i in range {
             leaf.push(self.key(i), self.value(i));
         }
@@ -527,6 +556,8 @@ impl Leaf {
 
 /// An inner node: its children, and the separators between them.
 struct Inner {
+    /// The stamp of the version it was written for.
+    birth: u64,
     /// Its children. An inner node may hold one more than [`MAX`] until it
     /// is split.
     len: usize,
@@ -561,6 +592,7 @@ impl Clone for Inner {
         let mut seps = Vec::with_capacity(self.seps.len() + ROOM);
         seps.extend_from_slice(&self.seps);
         Inner {
+            birth: self.birth,
             len: self.len,
             prefix: self.prefix,
             heads: self.heads,
@@ -592,9 +624,11 @@ impl Sorted for Inner {
 }
 
 impl Inner {
-    /// A node over `left` and `right`, separated by `sep`.
-    fn pair(left: Arc<Node>, sep: &[u8], right: Arc<Node>) -> Inner {
+    /// A node over `left` and `right`, separated by `sep`, written for the
+    /// version stamped `birth`.
+    fn pair(left: Arc<Node>, sep: &[u8], right: Arc<Node>, birth: u64) -> Inner {
         let mut inner = Inner {
+            birth,
             len: 2,
             prefix: Prefix::default(),
             heads: [0; MAX],
@@ -709,6 +743,7 @@ impl Inner {
         let half = n / 2;
         let up = SmallBytes::copy_from_slice(self.key(half - 1));
         let mut right = Inner {
+            birth: self.birth,
             len: n - half,
             prefix: Prefix::default(),
             heads: [0; MAX],
@@ -768,6 +803,21 @@ impl Node {
         }
     }
 
+    /// The stamp of the version it was written for.
+    fn birth(&self) -> u64 {
+        match self {
+            Node::Leaf(leaf) => leaf.birth,
+            Node::Inner(inner) => inner.birth,
+        }
+    }
+
+    fn stamp(&mut self, birth: u64) {
+        match self {
+            Node::Leaf(leaf) => leaf.birth = birth,
+            Node::Inner(inner) => inner.birth = birth,
+        }
+    }
+
     /// The bytes of the node itself, about: its allocation and the buffer of
     /// its bytes, as long as they are, and for a leaf its list of long
     /// values. A copy has the size of what it copied.
@@ -781,30 +831,43 @@ impl Node {
         (COUNTS + std::mem::size_of::<Node>() + buffers) as u64
     }
 
-    /// The bytes of the node and of everything below it.
-    fn held(&self) -> u64 {
-        self.own()
-            + match self {
-                Node::Leaf(leaf) => leaf.long.iter().map(long_size).sum::<u64>(),
-                Node::Inner(inner) => inner.kids[..inner.len]
-                    .iter()
-                    .flatten()
-                    .map(|kid| kid.held())
-                    .sum(),
+    /// Counts the node and everything below it, each by its own stamp: the
+    /// newest tree lets them go while a version holds the node.
+    fn charge_all(&self, ledger: &mut Ledger) {
+        ledger.charge(self.birth(), self.own());
+        match self {
+            Node::Leaf(leaf) => {
+                for (value, birth) in leaf.longs() {
+                    ledger.charge(birth, long_size(value));
+                }
             }
+            Node::Inner(inner) => {
+                for kid in inner.kids[..inner.len].iter().flatten() {
+                    kid.charge_all(ledger);
+                }
+            }
+        }
     }
 }
 
-/// The bytes that the newest tree, letting `node` go, leaves to the
-/// snapshots alone: all of it if a snapshot shares the node, else what
-/// below it a snapshot shares.
-fn let_go(node: &Arc<Node>) -> u64 {
+/// Counts what the newest tree, letting `node` go, leaves to the versions
+/// alone: all of it if a version shares the node, else what below it a
+/// version shares.
+fn let_go(node: &Arc<Node>, ledger: &mut Ledger) {
     if Arc::strong_count(node) > 1 {
-        return node.held();
+        return node.charge_all(ledger);
     }
     match &**node {
-        Node::Leaf(leaf) => leaf.long.iter().map(let_go_long).sum(),
-        Node::Inner(inner) => inner.kids[..inner.len].iter().flatten().map(let_go).sum(),
+        Node::Leaf(leaf) => {
+            for (value, birth) in leaf.longs() {
+                let_go_long(value, birth, ledger);
+            }
+        }
+        Node::Inner(inner) => {
+            for kid in inner.kids[..inner.len].iter().flatten() {
+                let_go(kid, ledger);
+            }
+        }
     }
 }
 
@@ -814,8 +877,6 @@ pub(crate) struct Tree {
     root: Option<Arc<Node>>,
     len: usize,
     bytes: usize,
-    /// The bytes it has stopped sharing with its snapshots, from its start.
-    unshared: u64,
 }
 
 /// What a visit of a range found when it stopped.
@@ -839,17 +900,12 @@ impl Tree {
         self.bytes
     }
 
-    /// The bytes it has stopped sharing with its snapshots since it was
-    /// made: what it copied or let go that a snapshot still held. It never
-    /// goes down; a snapshot keeps it as it was when taken.
-    pub(crate) fn unshared(&self) -> u64 {
-        self.unshared
-    }
-
-    /// The bytes of all its nodes and long values, about, counted as
-    /// [`Tree::unshared`] counts them.
-    pub(crate) fn held(&self) -> u64 {
-        self.root.as_deref().map_or(0, Node::held)
+    /// Lets the tree go, as the newest: counts what the versions still
+    /// hold of it.
+    pub(crate) fn let_go(self, ledger: &mut Ledger) {
+        if let Some(root) = &self.root {
+            let_go(root, ledger);
+        }
     }
 
     pub(crate) fn get(&self, key: &[u8]) -> Option<&[u8]> {
@@ -863,17 +919,17 @@ impl Tree {
     }
 
     /// Puts `value` under `key`.
-    pub(crate) fn put(&mut self, key: &[u8], value: &[u8]) {
+    pub(crate) fn put(&mut self, key: &[u8], value: &[u8], ledger: &mut Ledger) {
         let added = key.len() + value.len();
         let Some(root) = self.root.as_mut() else {
-            let mut leaf = Leaf::with_room(added + ROOM);
-            leaf.push(key, Value::Bytes(value));
+            let mut leaf = Leaf::with_room(added + ROOM, ledger.now());
+            leaf.push(key, Value::New(value, ledger.now()));
             self.root = Some(Arc::new(Node::Leaf(leaf)));
             self.len = 1;
             self.bytes = added;
             return;
         };
-        let (old, split) = insert(root, key, value, &mut self.unshared);
+        let (old, split) = insert(root, key, value, ledger);
         match old {
             Some(old) => self.bytes = self.bytes + added - key.len() - old,
             None => {
@@ -883,26 +939,27 @@ impl Tree {
         }
         if let Some((sep, right)) = split {
             let left = self.root.take().expect("a root that split");
-            self.root = Some(Arc::new(Node::Inner(Inner::pair(left, &sep, right))));
+            let pair = Inner::pair(left, &sep, right, ledger.now());
+            self.root = Some(Arc::new(Node::Inner(pair)));
         }
     }
 
     /// Deletes `key`. Returns whether it was there.
-    pub(crate) fn delete(&mut self, key: &[u8]) -> bool {
+    pub(crate) fn delete(&mut self, key: &[u8], ledger: &mut Ledger) -> bool {
         let Some(old) = self.get(key).map(<[u8]>::len) else {
             return false;
         };
         let root = self.root.as_mut().expect("a key found has a root");
-        remove(root, key, &mut self.unshared);
+        remove(root, key, ledger);
         self.len -= 1;
         self.bytes -= key.len() + old;
-        self.settle();
+        self.settle(ledger);
         true
     }
 
     /// Deletes every key from `from`, included, to `to`, not included.
     /// Returns how many it deleted.
-    pub(crate) fn delete_range(&mut self, from: &[u8], to: &[u8]) -> usize {
+    pub(crate) fn delete_range(&mut self, from: &[u8], to: &[u8], ledger: &mut Ledger) -> usize {
         if from >= to {
             return 0;
         }
@@ -912,15 +969,15 @@ impl Tree {
             return 0;
         }
         let root = self.root.as_mut().expect("a key found has a root");
-        let (count, bytes) = remove_range(root, from, to, &mut self.unshared);
+        let (count, bytes) = remove_range(root, from, to, ledger);
         self.len -= count;
         self.bytes -= bytes;
-        self.settle();
+        self.settle(ledger);
         count
     }
 
     /// Takes a root left with one child or none down.
-    fn settle(&mut self) {
+    fn settle(&mut self, ledger: &mut Ledger) {
         loop {
             let next = match self.root.as_deref() {
                 Some(Node::Inner(inner)) if inner.len == 1 => Some(Arc::clone(inner.kid(0))),
@@ -928,10 +985,10 @@ impl Tree {
                 _ => return,
             };
             let old = std::mem::replace(&mut self.root, next).expect("a root to take down");
-            // Its child stays in the tree; a snapshot that shares the root
+            // Its child stays in the tree; a version that shares the root
             // keeps the node alone.
             if Arc::strong_count(&old) > 1 {
-                self.unshared += old.own();
+                ledger.charge(old.birth(), old.own());
             }
         }
     }
@@ -1060,10 +1117,10 @@ fn backward(
 
 type Split = Option<(SmallBytes, Arc<Node>)>;
 
-/// `node`, to be written: copied first if a snapshot shares it, and the
-/// copy's size added to `unshared`, since the snapshots alone keep the node
-/// as it was.
-fn write<'a>(node: &'a mut Arc<Node>, unshared: &mut u64) -> &'a mut Node {
+/// `node`, to be written for the version being made, and stamped so: copied
+/// first if a version shares it, and the node counted, since the versions
+/// alone keep it as it was.
+fn write<'a>(node: &'a mut Arc<Node>, ledger: &mut Ledger) -> &'a mut Node {
     // No node has a weak reference, so `make_mut` copies exactly when
     // another holds it; a plain load of the count, which the timings of
     // the tests can bear, where `get_mut` would take the count's line.
@@ -1076,8 +1133,10 @@ fn write<'a>(node: &'a mut Arc<Node>, unshared: &mut u64) -> &'a mut Node {
     let before = Arc::as_ptr(node);
     let node = Arc::make_mut(node);
     if !std::ptr::eq(before, node) {
-        *unshared += node.own();
+        // The copy has the stamp and the size of what it copied.
+        ledger.charge(node.birth(), node.own());
     }
+    node.stamp(ledger.now());
     node
 }
 
@@ -1162,13 +1221,13 @@ fn insert(
     node: &mut Arc<Node>,
     key: &[u8],
     value: &[u8],
-    unshared: &mut u64,
+    ledger: &mut Ledger,
 ) -> (Option<usize>, Split) {
-    match write(node, unshared) {
+    match write(node, ledger) {
         Node::Leaf(leaf) => match leaf.find(key) {
-            Ok(i) => (Some(leaf.set(i, value, unshared)), None),
+            Ok(i) => (Some(leaf.set(i, value, ledger)), None),
             Err(i) => {
-                leaf.insert(i, key, Value::Bytes(value));
+                leaf.insert(i, key, Value::New(value, ledger.now()));
                 if leaf.len() <= MAX {
                     return (None, None);
                 }
@@ -1179,7 +1238,7 @@ fn insert(
         },
         Node::Inner(inner) => {
             let i = inner.child(key);
-            let (old, split) = insert(inner.kid_mut(i), key, value, unshared);
+            let (old, split) = insert(inner.kid_mut(i), key, value, ledger);
             let Some((sep, right)) = split else {
                 return (old, None);
             };
@@ -1194,17 +1253,17 @@ fn insert(
 }
 
 /// Removes `key`, which is there, below `node`.
-fn remove(node: &mut Arc<Node>, key: &[u8], unshared: &mut u64) {
-    match write(node, unshared) {
+fn remove(node: &mut Arc<Node>, key: &[u8], ledger: &mut Ledger) {
+    match write(node, ledger) {
         Node::Leaf(leaf) => {
             if let Ok(i) = leaf.find(key) {
-                leaf.remove(i, unshared);
+                leaf.remove(i, ledger);
             }
         }
         Node::Inner(inner) => {
             let i = inner.child(key);
-            remove(inner.kid_mut(i), key, unshared);
-            repair(inner, unshared);
+            remove(inner.kid_mut(i), key, ledger);
+            repair(inner, ledger);
         }
     }
 }
@@ -1215,14 +1274,14 @@ fn remove_range(
     node: &mut Arc<Node>,
     from: &[u8],
     to: &[u8],
-    unshared: &mut u64,
+    ledger: &mut Ledger,
 ) -> (usize, usize) {
-    match write(node, unshared) {
+    match write(node, ledger) {
         Node::Leaf(leaf) => {
             let lo = leaf.rank(from, false);
             let hi = leaf.rank(to, false);
             let bytes = leaf.weight(lo..hi);
-            leaf.drain(lo, hi, unshared);
+            leaf.drain(lo, hi, ledger);
             (hi - lo, bytes)
         }
         Node::Inner(inner) => {
@@ -1239,18 +1298,18 @@ fn remove_range(
                 }
                 for _ in lo + 1..hi {
                     let (kid, _) = inner.take(lo + 1);
-                    *unshared += let_go(&kid);
+                    let_go(&kid, ledger);
                 }
             }
-            let (c, b) = remove_range(inner.kid_mut(lo), from, to, unshared);
+            let (c, b) = remove_range(inner.kid_mut(lo), from, to, ledger);
             count += c;
             bytes += b;
             if hi > lo {
-                let (c, b) = remove_range(inner.kid_mut(lo + 1), from, to, unshared);
+                let (c, b) = remove_range(inner.kid_mut(lo + 1), from, to, ledger);
                 count += c;
                 bytes += b;
             }
-            repair(inner, unshared);
+            repair(inner, ledger);
             (count, bytes)
         }
     }
@@ -1274,20 +1333,20 @@ fn measure(node: &Node) -> (usize, usize) {
 
 /// Removes empty children and merges small ones with a neighbour they fit
 /// beside.
-fn repair(inner: &mut Inner, unshared: &mut u64) {
+fn repair(inner: &mut Inner, ledger: &mut Ledger) {
     let mut i = 0;
     while i < inner.len {
         let size = inner.kid(i).size();
         if size == 0 {
             let (kid, _) = inner.take(i);
-            *unshared += let_go(&kid);
+            let_go(&kid, ledger);
             continue;
         }
         if i + 1 < inner.len {
             let next = inner.kid(i + 1).size();
             if (size < MIN || next < MIN) && size + next <= MAX && next > 0 {
                 let (right, sep) = inner.take(i + 1);
-                merge(inner.kid_mut(i), right, &sep, unshared);
+                merge(inner.kid_mut(i), right, &sep, ledger);
                 continue;
             }
         }
@@ -1296,12 +1355,12 @@ fn repair(inner: &mut Inner, unshared: &mut u64) {
 }
 
 /// Moves what `right` holds into `left`. What was below `right` stays in
-/// the tree; a snapshot that shares `right` keeps the node alone.
-fn merge(left: &mut Arc<Node>, right: Arc<Node>, sep: &[u8], unshared: &mut u64) {
+/// the tree; a version that shares `right` keeps the node alone.
+fn merge(left: &mut Arc<Node>, right: Arc<Node>, sep: &[u8], ledger: &mut Ledger) {
     if Arc::strong_count(&right) > 1 {
-        *unshared += right.own();
+        ledger.charge(right.birth(), right.own());
     }
-    match (write(left, unshared), &*right) {
+    match (write(left, ledger), &*right) {
         (Node::Leaf(left), Node::Leaf(right)) => left.extend(right),
         (Node::Inner(left), Node::Inner(_)) => {
             let mut right = Arc::unwrap_or_clone(right);
@@ -1312,6 +1371,32 @@ fn merge(left: &mut Arc<Node>, right: Arc<Node>, sep: &[u8], unshared: &mut u64)
         }
         _ => unreachable!("siblings are at one depth"),
     }
+}
+
+/// Every allocation of a tree, by its address: each node and each long
+/// value, with its bytes as the ledger counts them.
+#[cfg(test)]
+pub(crate) fn allocations(tree: &Tree) -> std::collections::HashMap<usize, u64> {
+    fn walk(node: &Arc<Node>, into: &mut std::collections::HashMap<usize, u64>) {
+        into.insert(Arc::as_ptr(node) as usize, node.own());
+        match &**node {
+            Node::Leaf(leaf) => {
+                for value in &leaf.long {
+                    into.insert(Arc::as_ptr(value) as *const u8 as usize, long_size(value));
+                }
+            }
+            Node::Inner(inner) => {
+                for kid in inner.kids[..inner.len].iter().flatten() {
+                    walk(kid, into);
+                }
+            }
+        }
+    }
+    let mut all = std::collections::HashMap::new();
+    if let Some(root) = &tree.root {
+        walk(root, &mut all);
+    }
+    all
 }
 
 #[cfg(test)]
@@ -1355,7 +1440,8 @@ mod tests {
     }
 
     /// Checks the tree's shape: separators order the children, leaves are
-    /// at one depth, no node is empty but an empty root.
+    /// at one depth, no node is empty but an empty root, and no node or
+    /// long value is stamped after the node above it.
     fn check(tree: &Tree) {
         fn walk(
             node: &Node,
@@ -1377,7 +1463,8 @@ mod tests {
                         at = (end & !LONG) as usize;
                         match leaf.held(i) {
                             (held, true) => {
-                                assert_eq!(held.len(), 4);
+                                assert_eq!(held.len(), LONG_HELD);
+                                assert!(born(held) <= leaf.birth, "a value after its leaf");
                                 longs.push(index(held));
                                 assert!(leaf.long[index(held)].len() > SHORT);
                             }
@@ -1409,6 +1496,10 @@ mod tests {
                     for i in 0..n {
                         let klo = if i == 0 { lo } else { Some(inner.key(i - 1)) };
                         let khi = if i == n - 1 { hi } else { Some(inner.key(i)) };
+                        assert!(
+                            inner.kid(i).birth() <= inner.birth,
+                            "a node after its parent"
+                        );
                         walk(inner.kid(i), klo, khi, depth + 1, leaves);
                     }
                 }
@@ -1498,6 +1589,7 @@ mod tests {
             let mut rng = Rng::new(seed);
             let space = [20, 300, 3000][seed as usize % 3];
             let mut tree = Tree::default();
+            let mut ledger = Ledger::default();
             let mut map = BTreeMap::<Vec<u8>, Vec<u8>>::new();
             let mut snaps: Vec<(Tree, Map)> = Vec::new();
             for step in 0..3000 {
@@ -1513,12 +1605,12 @@ mod tests {
                         };
                         let mut v = vec![0u8; len as usize];
                         rng.fill(&mut v);
-                        tree.put(&k, &v);
+                        tree.put(&k, &v, &mut ledger);
                         map.insert(k, v);
                     }
                     11..=14 => {
                         let k = key(&mut rng, space);
-                        assert_eq!(tree.delete(&k), map.remove(&k).is_some());
+                        assert_eq!(tree.delete(&k, &mut ledger), map.remove(&k).is_some());
                     }
                     15 => {
                         let a = key(&mut rng, space);
@@ -1531,7 +1623,7 @@ mod tests {
                         for k in &gone {
                             map.remove(k);
                         }
-                        assert_eq!(tree.delete_range(&a, &b), gone.len());
+                        assert_eq!(tree.delete_range(&a, &b, &mut ledger), gone.len());
                     }
                     16..=18 => {
                         let lo = key(&mut rng, space);
@@ -1579,6 +1671,8 @@ mod tests {
                         if snaps.len() > 4 {
                             snaps.remove(0);
                         }
+                        // What is written after a snapshot is stamped later.
+                        ledger.advance();
                     }
                 }
                 assert_eq!(tree.len(), map.len());
@@ -1608,14 +1702,18 @@ mod tests {
     #[test]
     fn a_range_deletion_of_many_leaves_keeps_the_tree_whole() {
         let mut tree = Tree::default();
+        let mut ledger = Ledger::default();
         for n in 0..20_000u32 {
-            tree.put(format!("{n:08}").as_bytes(), b"v");
+            tree.put(format!("{n:08}").as_bytes(), b"v", &mut ledger);
         }
         let snap = tree.clone();
-        assert_eq!(tree.delete_range(b"00000100", b"00019900"), 19_800);
+        assert_eq!(
+            tree.delete_range(b"00000100", b"00019900", &mut ledger),
+            19_800
+        );
         check(&tree);
         assert_eq!(tree.len(), 200);
-        assert_eq!(tree.delete_range(b"", b"\xff"), 200);
+        assert_eq!(tree.delete_range(b"", b"\xff", &mut ledger), 200);
         assert_eq!(tree.len(), 0);
         assert!(tree.root.is_none());
         check(&snap);
@@ -1626,11 +1724,12 @@ mod tests {
     #[test]
     fn a_write_after_a_snapshot_copies_only_its_path() {
         let mut tree = Tree::default();
+        let mut ledger = Ledger::default();
         for n in 0..10_000u32 {
-            tree.put(format!("{n:08}").as_bytes(), b"v");
+            tree.put(format!("{n:08}").as_bytes(), b"v", &mut ledger);
         }
         let snap = tree.clone();
-        tree.put(b"00005000", b"w");
+        tree.put(b"00005000", b"w", &mut ledger);
         let (Some(a), Some(b)) = (tree.root.as_deref(), snap.root.as_deref()) else {
             panic!("roots");
         };
@@ -1652,17 +1751,18 @@ mod tests {
     #[test]
     fn a_copied_leaf_shares_its_long_values() {
         let mut tree = Tree::default();
+        let mut ledger = Ledger::default();
         let mut map = Map::new();
         let long = [7u8; 200];
         for n in 0..8u32 {
             let key = format!("{n:08}").into_bytes();
             let value = if n % 2 == 0 { &long[..] } else { b"short" };
-            tree.put(&key, value);
+            tree.put(&key, value, &mut ledger);
             map.insert(key, value.to_vec());
         }
         let before = map.clone();
         let snap = tree.clone();
-        tree.put(b"00000001", b"other");
+        tree.put(b"00000001", b"other", &mut ledger);
         map.insert(b"00000001".to_vec(), b"other".to_vec());
         let (Some(Node::Leaf(a)), Some(Node::Leaf(b))) =
             (tree.root.as_deref(), snap.root.as_deref())
@@ -1686,11 +1786,11 @@ mod tests {
         for (key, value) in edits {
             match value {
                 Some(value) => {
-                    tree.put(key, value);
+                    tree.put(key, value, &mut ledger);
                     map.insert(key.to_vec(), value.to_vec());
                 }
                 None => {
-                    assert!(tree.delete(key));
+                    assert!(tree.delete(key, &mut ledger));
                     map.remove(key);
                 }
             }
@@ -1726,8 +1826,9 @@ mod tests {
     fn a_read_compares_about_one_key() {
         for keys in shapes(62_500) {
             let mut tree = Tree::default();
+            let mut ledger = Ledger::default();
             for k in &keys {
-                tree.put(k, b"v");
+                tree.put(k, b"v", &mut ledger);
             }
             tally::take();
             for k in &keys {
@@ -1745,141 +1846,18 @@ mod tests {
     #[test]
     fn an_inner_node_reads_its_childrens_counts_first() {
         let mut tree = Tree::default();
+        let mut ledger = Ledger::default();
         for n in 0..10_000u32 {
-            tree.put(format!("{n:08}").as_bytes(), b"v");
+            tree.put(format!("{n:08}").as_bytes(), b"v", &mut ledger);
         }
         let snap = tree.clone();
         tally::take();
-        tree.put(b"00005000", b"w");
+        tree.put(b"00005000", b"w", &mut ledger);
         let copied = tally::take();
         assert!(copied.inners >= 1, "{copied:?}");
         assert_eq!(copied.touched, copied.counts, "{copied:?}");
         drop(snap);
         let dropped = tally::take();
         assert_eq!(dropped.touched, copied.counts, "{dropped:?}");
-    }
-    /// Every allocation of a tree, by its address: each node and each long
-    /// value, with its bytes as the count measures them.
-    fn allocations(tree: &Tree) -> std::collections::HashMap<usize, u64> {
-        fn walk(node: &Arc<Node>, into: &mut std::collections::HashMap<usize, u64>) {
-            into.insert(Arc::as_ptr(node) as usize, node.own());
-            match &**node {
-                Node::Leaf(leaf) => {
-                    for value in &leaf.long {
-                        into.insert(Arc::as_ptr(value) as *const u8 as usize, long_size(value));
-                    }
-                }
-                Node::Inner(inner) => {
-                    for kid in inner.kids[..inner.len].iter().flatten() {
-                        walk(kid, into);
-                    }
-                }
-            }
-        }
-        let mut all = std::collections::HashMap::new();
-        if let Some(root) = &tree.root {
-            walk(root, &mut all);
-        }
-        all
-    }
-
-    /// The bytes `old` keeps alive that `new` does not hold.
-    fn kept(old: &Tree, new: &Tree) -> u64 {
-        let new = allocations(new);
-        allocations(old)
-            .into_iter()
-            .filter(|(at, _)| !new.contains_key(at))
-            .map(|(_, bytes)| bytes)
-            .sum()
-    }
-
-    /// A value short enough for the leaf's bytes, or long enough for a
-    /// buffer of its own.
-    fn some_value(rng: &mut Rng) -> Vec<u8> {
-        let len = match rng.below(2) {
-            0 => rng.below(SHORT as u64 + 1),
-            _ => SHORT as u64 + 1 + rng.below(150),
-        };
-        vec![b'a' + rng.below(26) as u8; len as usize]
-    }
-
-    /// Puts, deletes and deletes of ranges over `space` keys, `steps` of
-    /// them.
-    fn churn(tree: &mut Tree, rng: &mut Rng, space: u64, steps: u64) {
-        for _ in 0..steps {
-            match rng.below(10) {
-                0..=5 => tree.put(&key(rng, space), &some_value(rng)),
-                6..=8 => {
-                    tree.delete(&key(rng, space));
-                }
-                _ => {
-                    let from = format!("{:06}", rng.below(space));
-                    let to = format!("{:06}", rng.below(space));
-                    tree.delete_range(from.as_bytes(), to.as_bytes());
-                }
-            }
-        }
-    }
-
-    /// With one snapshot, what the tree has stopped sharing since it was
-    /// taken is, byte for byte, what the snapshot alone keeps: every node
-    /// copied, and every node and long value let go while it held them, by
-    /// puts, deletes, deletes of ranges, merges and the root taken down.
-    #[test]
-    fn what_a_tree_stops_sharing_is_what_its_one_snapshot_keeps() {
-        for seed in 0..30 {
-            let mut rng = Rng::new(seed);
-            let space = [40, 600, 6000][seed as usize % 3];
-            let mut tree = Tree::default();
-            churn(&mut tree, &mut rng, space, space * 2);
-            for _ in 0..4 {
-                let snapshot = tree.clone();
-                let steps = rng.below(space * 2);
-                churn(&mut tree, &mut rng, space, steps);
-                assert_eq!(
-                    tree.unshared() - snapshot.unshared(),
-                    kept(&snapshot, &tree),
-                    "seed {seed}"
-                );
-                check(&tree);
-            }
-        }
-    }
-
-    /// With a snapshot taken at every write, as a store that publishes each
-    /// step keeps one, the count still bounds what an old snapshot keeps,
-    /// but counts as well the copies the later snapshots alone held. How
-    /// far above it goes, for one key written over and over and for keys
-    /// spread over the table, is printed.
-    #[test]
-    fn with_a_snapshot_at_every_write_the_count_bounds_what_an_old_snapshot_keeps() {
-        let value = [b'v'; 100];
-        for (name, space) in [("one key", 1), ("ten keys", 10), ("spread", 100_000)] {
-            let mut rng = Rng::new(11);
-            let mut tree = Tree::default();
-            for n in 0..20_000u64 {
-                tree.put(format!("{:06}", n * 5).as_bytes(), &value);
-            }
-            let old = tree.clone();
-            let mut latest = tree.clone();
-            let mut ratios = Vec::new();
-            for writes in 1..=2_000u64 {
-                let n = rng.below(space) * 5;
-                tree.put(format!("{n:06}").as_bytes(), &[b'w'; 100]);
-                // The snapshot of this write takes the place of the last.
-                drop(std::mem::replace(&mut latest, tree.clone()));
-                if writes % 500 == 0 {
-                    let counted = tree.unshared() - old.unshared();
-                    let exact = kept(&old, &tree);
-                    assert!(counted >= exact, "{name}: {counted} below {exact}");
-                    ratios.push(format!(
-                        "{writes} writes: counted {counted}, kept {exact}, {:.1}x",
-                        counted as f64 / exact as f64
-                    ));
-                }
-            }
-            drop(latest);
-            println!("{name}: {}", ratios.join("; "));
-        }
     }
 }

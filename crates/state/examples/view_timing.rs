@@ -36,7 +36,7 @@ impl Snapshot for Empty {
         self.0
     }
 
-    fn replaced(&self) -> u64 {
+    fn kept(&self, _older: Lsn) -> u64 {
         0
     }
 

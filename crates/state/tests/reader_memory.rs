@@ -28,9 +28,9 @@ impl Snapshot for Heavy {
         self.position
     }
 
-    fn replaced(&self) -> u64 {
-        // Each version replaces the whole block of the one before.
-        self.position.0 * BALLAST as u64
+    fn kept(&self, older: Lsn) -> u64 {
+        // Each version keeps a whole block of its own.
+        self.position.0.saturating_sub(older.0) * BALLAST as u64
     }
 
     fn get(&self, _table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, ReadError> {

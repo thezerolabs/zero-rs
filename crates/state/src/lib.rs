@@ -37,6 +37,7 @@ pub mod parity;
 pub mod reader;
 pub mod run;
 
+mod ledger;
 mod mem;
 #[cfg(all(test, loom))]
 mod model;

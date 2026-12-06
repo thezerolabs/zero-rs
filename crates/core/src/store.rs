@@ -769,13 +769,14 @@ pub trait StateVersion: Send + Sync + 'static {
     /// The position it holds everything up to.
     fn position(&self) -> Lsn;
 
-    /// The bytes the store had stopped sharing with its older versions when
-    /// it made this one, counted from its start: it never goes down. A
-    /// version whose figure is `r` keeps alive at most the newest version's
-    /// figure less `r` beyond what the newest version keeps, which is what a
-    /// memory budget of its readers counts. A store that cannot count them
-    /// says so in its own documentation; zero then keeps no budget.
-    fn replaced(&self) -> u64;
+    /// What holding the version at position `older` costs beyond holding
+    /// this one: the bytes that the versions from it up to this one, this
+    /// one left out, keep alive and that neither this version nor a newer
+    /// one holds. Zero when no version at or after `older` is older than
+    /// this one. A memory budget of the readers counts it, from the newest
+    /// version they were given. A store says in its own documentation how
+    /// it counts, and when the figure moves; zero keeps no budget.
+    fn kept(&self, older: Lsn) -> u64;
 
     /// The record under `key`, read from memory only: [`NotLoaded`] when
     /// the answer would need the disk. For the engine, on its own thread.
