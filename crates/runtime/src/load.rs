@@ -19,6 +19,10 @@
 //! A version is published at least every `publish_gap` while the standby
 //! has changes, and at most every `publish_floor` while a reader waits for
 //! a position or the engine has requests set aside (DX28204).
+//!
+//! The follower also publishes each version to the partition's readers
+//! after the slot, and runs their housekeeping at each of its steps; while
+//! a view is held it wakes for that at least every `view_check`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -26,8 +30,10 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use zr_base::{SmallBytes, mpsc, spsc};
-use zr_core::{App, Hooks, Lsn, PartitionId, ReadSet, StateVersion, TableId};
+use zr_core::{App, Hooks, Lsn, PartitionId, ReadSet, StateVersion, TableId, TableKind};
 use zr_engine::{Core, Engine, EngineStats, LoadJob, Replica};
+use zr_io::Clock;
+use zr_state::{ReaderSettings, Readers, TablesVersion};
 
 use crate::partition::panic_text;
 use crate::shared::Shared;
@@ -107,6 +113,12 @@ pub(crate) struct TablesShared<A: App> {
     pub(crate) published_early: AtomicU64,
     /// What the partition last wrote for health.
     pub(crate) health: Mutex<TablesHealth>,
+    /// The partition's readers, which the follower publishes to, the kinds
+    /// of the tables each version it publishes to them carries, and the
+    /// clock their views are timed by.
+    pub(crate) readers: Readers,
+    kinds: Arc<[(TableId, TableKind)]>,
+    clock: Arc<dyn Clock>,
 }
 
 /// What a partition's engine tells health of its tables: the breaches that
@@ -380,6 +392,9 @@ pub(crate) struct FollowerTables<A: App> {
     /// A version in the slot and not queued for the engine yet: the queue
     /// was full.
     unsent: Option<Arc<dyn StateVersion>>,
+    /// A version in the slot and not published to the readers yet: one of
+    /// them was copying the one before.
+    unread: Option<Arc<dyn StateVersion>>,
     /// The position of the version in the slot.
     slotted: Lsn,
     last: Option<Instant>,
@@ -424,6 +439,7 @@ impl<A: App> FollowerTables<A> {
         let mut progress = false;
         if self.shared.follower.get().is_none() {
             let _ = self.shared.follower.set(std::thread::current());
+            self.shared.readers.set_publisher(std::thread::current());
         }
         while self.retired.pop().is_some() {
             progress = true;
@@ -434,6 +450,7 @@ impl<A: App> FollowerTables<A> {
             .last
             .map_or(Duration::MAX, |last| now.saturating_duration_since(last));
         let early = self.shared.waiting.load(Ordering::SeqCst) > 0
+            || self.shared.readers.waiting()
             || self.shared.asked.load(Ordering::Relaxed)
             || core.tables_wanted();
         self.due = None;
@@ -463,6 +480,7 @@ impl<A: App> FollowerTables<A> {
                     drop(slot);
                     self.slotted = version.position();
                     self.shared.moved.notify_all();
+                    self.unread = Some(version.clone());
                     // One not queued yet is dropped here, on this thread.
                     self.unsent = Some(version);
                     progress = true;
@@ -479,7 +497,18 @@ impl<A: App> FollowerTables<A> {
                 Err(version) => self.unsent = Some(version),
             }
         }
-        if self.unslotted.is_some() || self.unsent.is_some() {
+        let tick = self.shared.clock.now();
+        if let Some(version) = self.unread.take() {
+            let read = Arc::new(TablesVersion::new(
+                version.clone(),
+                self.shared.kinds.clone(),
+            ));
+            if self.shared.readers.publish(read, tick).is_err() {
+                self.unread = Some(version);
+            }
+        }
+        self.shared.readers.housekeep(tick);
+        if self.unslotted.is_some() || self.unsent.is_some() || self.unread.is_some() {
             // A reader holds the slot for the time it takes to copy a
             // reference, and the partition takes a version at each turn.
             let soon = now + RETRY;
@@ -489,9 +518,15 @@ impl<A: App> FollowerTables<A> {
         (progress, note)
     }
 
-    /// When it must step again though nothing else wakes its thread.
+    /// When it must step again though nothing else wakes its thread: also
+    /// for the readers' housekeeping, while a view is held.
     pub(crate) fn due(&self) -> Option<Instant> {
-        self.due
+        let readers = self
+            .shared
+            .readers
+            .next_check()
+            .map(|wait| Instant::now() + wait);
+        self.due.into_iter().chain(readers).min()
     }
 
     /// Hands the engine a copy of the standby at the position it asks for,
@@ -686,6 +721,10 @@ pub(crate) struct TablesConfig {
     pub(crate) snapshot_every: u64,
     pub(crate) device_rate: Option<u64>,
     pub(crate) records_rate: Option<u64>,
+    /// The kinds of the application's tables, and the clock its readers'
+    /// views are timed by.
+    pub(crate) kinds: Arc<[(TableId, TableKind)]>,
+    pub(crate) clock: Arc<dyn Clock>,
 }
 
 /// Links an engine's tables to the other threads, its loader's slot seeded
@@ -703,6 +742,10 @@ pub(crate) fn link<A: App, T: Clone + PartialEq, H: Hooks<A>>(
         ));
     };
     let slotted = head.position();
+    // The readers start from the version the engine was built with.
+    let readers = Readers::new(ReaderSettings::default(), cfg.clock.clone());
+    let first = Arc::new(TablesVersion::new(head.clone(), cfg.kinds.clone()));
+    let _ = readers.publish(first, cfg.clock.now());
     let (versions_tx, versions_rx) = spsc::channel(VERSIONS);
     let (retired_tx, retired_rx) = spsc::channel(RETIRED);
     let loads = cfg.loads_max.max(1);
@@ -729,6 +772,9 @@ pub(crate) fn link<A: App, T: Clone + PartialEq, H: Hooks<A>>(
         published: AtomicU64::new(0),
         published_early: AtomicU64::new(0),
         health: Mutex::new(TablesHealth::default()),
+        readers,
+        kinds: cfg.kinds.clone(),
+        clock: cfg.clock.clone(),
     });
     Some(Ok(Link {
         partition: PartitionTables {
@@ -753,6 +799,7 @@ pub(crate) fn link<A: App, T: Clone + PartialEq, H: Hooks<A>>(
             retired: retired_rx,
             unslotted: None,
             unsent: None,
+            unread: None,
             slotted,
             last: None,
             gap: cfg.publish_gap,

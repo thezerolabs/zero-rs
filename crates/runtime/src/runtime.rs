@@ -396,6 +396,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             snapshot_every: cfg.snapshot_every,
             device_rate: cfg.device_rate,
             records_rate: cfg.records_rate,
+            kinds: zr_state::TablesVersion::kinds(app.tables()),
+            clock: clock.clone(),
         };
         let mut tables_shared = Vec::new();
         let mut part_tables = Vec::new();
@@ -1044,6 +1046,13 @@ impl<A: App> Runtime<A> {
         // read at the next start.
         let _ = self.shared.followers_by.set(by(Duration::ZERO));
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        // The readers' views are told the store closed, and their versions
+        // let go, whoever still holds a handle.
+        for part in &self.shared.parts {
+            if let Some(tables) = part.tables.get() {
+                tables.readers.close();
+            }
+        }
         // A thread asleep in its log is woken by its bell, not by an unpark.
         for part in &self.shared.parts {
             part.wake();
@@ -1803,6 +1812,19 @@ impl<A: App> Handle<A> {
             Some(part) => Ok(part.stats.load()),
         };
         self.spun(slot::done(answer))
+    }
+
+    /// A reader of one partition's tables, for threads other than the
+    /// partition's: each view it gives reads one version of the tables, at a
+    /// position the log has committed, and none of its calls touches the
+    /// partition's command path. A screen that follows its own write waits
+    /// with [`Reader::wait`](zr_state::Reader::wait) for the position its
+    /// command's `Accepted` carried. `None` for a partition that does not
+    /// exist, or an application with no tables. Its views are told they
+    /// expired once the runtime stops.
+    pub fn reader(&self, partition: PartitionId) -> Option<zr_state::Reader> {
+        let tables = self.shared.parts.get(partition as usize)?.tables.get()?;
+        Some(tables.readers.reader())
     }
 
     /// A view by the name of its projection.
