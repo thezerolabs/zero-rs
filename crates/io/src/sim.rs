@@ -3424,26 +3424,25 @@ mod tests {
     fn a_segment_prepared_with_earlier_lives_on_holds_what_the_last_one_released_held() {
         let len = 4 * 4096;
         // Off: a prepared segment holds zeros, and nothing is kept for later.
-        let (disk, _) = disk(5);
-        let dir = disk.dir("p");
-        let held = release(&dir, "0000000001.seg", len);
-        assert_eq!(
-            prepared(&disk, "0000000002.seg", len as u64),
-            vec![0u8; len]
-        );
-        disk.set_faults(Faults {
-            earlier_life: (1, 1),
-            ..Faults::default()
-        });
-        let noise = prepared(&disk, "0000000003.seg", len as u64);
-        assert!(noise.iter().any(|b| *b != 0));
-        assert!(
-            noise
-                .chunks(4096)
-                .all(|c| held.chunks(4096).all(|h| h != c)),
-            "nothing was kept while the fault was off"
-        );
-        assert_eq!(disk.stats().earlier_lives, 1);
+        {
+            let (off, _) = disk(5);
+            let dir = off.dir("p");
+            let held = release(&dir, "0000000001.seg", len);
+            assert_eq!(prepared(&off, "0000000002.seg", len as u64), vec![0u8; len]);
+            off.set_faults(Faults {
+                earlier_life: (1, 1),
+                ..Faults::default()
+            });
+            let noise = prepared(&off, "0000000003.seg", len as u64);
+            assert!(noise.iter().any(|b| *b != 0));
+            assert!(
+                noise
+                    .chunks(4096)
+                    .all(|c| held.chunks(4096).all(|h| h != c)),
+                "nothing was kept while the fault was off"
+            );
+            assert_eq!(off.stats().earlier_lives, 1);
+        }
 
         // On: what the segment emptied and removed last held, as it was,
         // with some of its blocks of 4 KiB noise, or turned round by whole
