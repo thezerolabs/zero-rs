@@ -1382,6 +1382,17 @@ impl Dir for SlowDir {
             started: None,
         })
     }
+
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
 }
 
 /// Names whose preparation waits, shared with a [`SlowDir`].

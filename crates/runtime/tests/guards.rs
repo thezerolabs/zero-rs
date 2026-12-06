@@ -767,6 +767,12 @@ impl Storage for MemStorage {
     ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
         Ok(Some(Box::new(self.snaps.clone())))
     }
+
+    /// Nothing to guard: its logs are this storage's own memory, which no
+    /// other runtime opens.
+    fn lock(&mut self) -> Result<Option<zero_rs_runtime::DirLock>, RuntimeError> {
+        Ok(None)
+    }
 }
 
 #[test]

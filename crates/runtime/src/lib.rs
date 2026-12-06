@@ -180,6 +180,9 @@ pub use stream::{Next, Subscription, TimedOut};
 pub use zr_base::SmallBytes;
 pub use zr_cluster::{Config as ReplicaConfig, QueryMode};
 pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};
+/// The lock that [`Storage::lock`] returns, held while a runtime runs, so
+/// that a storage of an application's own can name it.
+pub use zr_io::DirLock;
 /// A set of processors, as [`RuntimeConfig::keep_off`] takes it.
 pub use zr_io::thread::CoreSet;
 /// The settings of a partition's readers, as [`RuntimeConfig::readers`] takes them.

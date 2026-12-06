@@ -2461,6 +2461,21 @@ impl Dir for SimDir {
     fn shares_full_flushes(&self) -> bool {
         self.disk.lock().flush.on
     }
+
+    /// Nothing to lock: the simulated disk is memory of this process,
+    /// which no other process opens, and it stands for a disk, not for
+    /// the locks of one.
+    fn lock(&self, _name: &str) -> io::Result<Option<crate::fs::DirLock>> {
+        Ok(None)
+    }
+
+    /// Nothing to lock, as for [`lock`](Dir::lock).
+    fn lock_anywhere(
+        &self,
+        _name: &str,
+    ) -> io::Result<(Option<crate::fs::DirLock>, Option<String>)> {
+        Ok((None, None))
+    }
 }
 
 struct SimFile {

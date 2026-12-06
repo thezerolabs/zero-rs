@@ -191,6 +191,12 @@ impl Storage for MemStorage {
     ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
         Ok(Some(Box::new(MemSnapshotStore::new())))
     }
+
+    /// Nothing to guard: its logs are this storage's own memory, which no
+    /// other runtime opens.
+    fn lock(&mut self) -> Result<Option<zero_rs_runtime::DirLock>, RuntimeError> {
+        Ok(None)
+    }
 }
 
 #[test]
@@ -363,6 +369,14 @@ impl Storage for Watched {
 
     fn write_direct(&mut self) -> Result<(), String> {
         self.inner.write_direct()
+    }
+
+    fn lock(&mut self) -> Result<Option<zero_rs_runtime::DirLock>, RuntimeError> {
+        self.inner.lock()
+    }
+
+    fn not_local(&self) -> Option<String> {
+        self.inner.not_local()
     }
 }
 

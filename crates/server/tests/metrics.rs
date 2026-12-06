@@ -750,6 +750,12 @@ impl Storage for HeldLog {
     ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
         Ok(None)
     }
+
+    /// Nothing to guard: its logs are this storage's own memory, which no
+    /// other runtime opens.
+    fn lock(&mut self) -> Result<Option<zr_runtime::DirLock>, RuntimeError> {
+        Ok(None)
+    }
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {

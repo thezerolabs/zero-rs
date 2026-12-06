@@ -64,6 +64,12 @@ impl Storage for Kept {
     ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
         Ok(None)
     }
+
+    /// Nothing to guard: its logs are this storage's own memory, which no
+    /// other runtime opens.
+    fn lock(&mut self) -> Result<Option<zero_rs_runtime::DirLock>, RuntimeError> {
+        Ok(None)
+    }
 }
 
 /// Keeps the position and the time of every record it is given.

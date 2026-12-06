@@ -275,6 +275,10 @@ impl Dir for StuckDir {
     fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
         self.inner.lock(name)
     }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
 }
 
 struct StuckFile {
@@ -1062,6 +1066,14 @@ impl Dir for AppDir {
 
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.0.begin_prepare(name, len)
+    }
+
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.0.lock(name)
+    }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.0.lock_anywhere(name)
     }
 }
 

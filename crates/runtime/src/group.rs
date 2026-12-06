@@ -601,6 +601,17 @@ impl Dir for CountedDir {
     fn shares_full_flushes(&self) -> bool {
         self.inner.shares_full_flushes()
     }
+
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
 }
 
 /// The directory of a replica's log as its readers are given it: it counts
@@ -673,6 +684,17 @@ impl Dir for ListedDir {
 
     fn shares_full_flushes(&self) -> bool {
         self.inner.shares_full_flushes()
+    }
+
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
     }
 }
 
@@ -2428,6 +2450,17 @@ mod tests {
 
         fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
             self.inner.begin_prepare(name, len)
+        }
+
+        fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+            self.inner.lock(name)
+        }
+
+        fn lock_anywhere(
+            &self,
+            name: &str,
+        ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
         }
     }
 

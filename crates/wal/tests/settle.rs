@@ -242,6 +242,17 @@ impl Dir for CutDir {
     fn write_unit(&self) -> usize {
         self.inner.write_unit()
     }
+
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
 }
 
 fn config() -> WalConfig {

@@ -68,6 +68,17 @@ impl Dir for Counting {
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.inner.begin_prepare(name, len)
     }
+
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
 }
 
 struct CountingFile {

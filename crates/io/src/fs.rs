@@ -92,12 +92,11 @@ pub trait Dir: Send + Sync + 'static {
     /// directory may not keep out a process on another machine
     /// ([`Dir::lock_anywhere`] takes it there all the same).
     ///
-    /// The default takes none and returns `None`: a directory that cannot
-    /// be locked excludes nothing.
-    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
-        let _ = name;
-        Ok(None)
-    }
+    /// No default, so that no directory goes unlocked by leaving it out: a
+    /// directory that wraps another passes it on; one with nothing to lock,
+    /// as a simulated disk, returns `Ok(None)` and says why, and then
+    /// excludes nothing.
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>>;
 
     /// Takes the lock as [`Dir::lock`] does, also where a lock of this
     /// directory may not keep out a process on another machine, which
@@ -109,12 +108,10 @@ pub trait Dir: Send + Sync + 'static {
     /// directory of the operating system keeps out another taker of this
     /// process all the same, by a record of its own.
     ///
-    /// The default is `lock`'s, with no type: a directory that does not say
-    /// otherwise, as one that wraps another and passes on only `lock`,
-    /// refuses where `lock` refuses.
-    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
-        Ok((self.lock(name)?, None))
-    }
+    /// No default, as for `lock`: a directory that wraps another passes it
+    /// on; one whose lock no file system makes it refuse returns `lock`'s,
+    /// with no type; one with nothing to lock returns `Ok((None, None))`.
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)>;
 
     /// The write unit of this directory's files ([`File::write_unit`]),
     /// known before any of them is opened, so that a store can lay out its

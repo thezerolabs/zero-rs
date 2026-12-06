@@ -450,6 +450,12 @@ impl Storage for Breakable {
     ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
         Ok(None)
     }
+
+    /// Nothing to guard: its logs are this storage's own memory, which no
+    /// other runtime opens.
+    fn lock(&mut self) -> Result<Option<zr_runtime::DirLock>, RuntimeError> {
+        Ok(None)
+    }
 }
 
 /// A runtime of two partitions in memory, and the logs of both.

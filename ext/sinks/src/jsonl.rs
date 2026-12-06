@@ -882,6 +882,17 @@ impl Dir for PathDir {
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.0.begin_prepare(name, len)
     }
+
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.0.lock(name)
+    }
+
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.0.lock_anywhere(name)
+    }
 }
 
 /// The end of the file being written. Whatever is written to it goes after

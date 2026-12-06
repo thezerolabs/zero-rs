@@ -2694,6 +2694,12 @@ mod tests {
         ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
             Ok(None)
         }
+
+        /// Nothing to guard: its logs are this storage's own memory, which no
+        /// other runtime opens.
+        fn lock(&mut self) -> Result<Option<crate::DirLock>, crate::RuntimeError> {
+            Ok(None)
+        }
     }
 
     /// A key that `port` sends to `partition`.

@@ -550,6 +550,17 @@ impl Dir for UnsyncedDir {
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.0.begin_prepare(name, len)
     }
+
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.0.lock(name)
+    }
+
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.0.lock_anywhere(name)
+    }
 }
 
 /// A file whose sync does nothing and says it succeeded.

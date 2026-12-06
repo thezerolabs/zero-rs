@@ -37,11 +37,11 @@ pub trait Storage: Send + 'static {
     /// process, and one of another process only as far as that file
     /// system's lock does.
     ///
-    /// The default takes nothing: a storage that cannot be opened twice, as
-    /// one in memory, has nothing to guard.
-    fn lock(&mut self) -> Result<Option<DirLock>, RuntimeError> {
-        Ok(None)
-    }
+    /// No default, so that no storage goes unlocked by leaving it out: a
+    /// storage that wraps another passes it on; one that cannot be opened
+    /// twice, as one in memory, has nothing to guard, returns `Ok(None)` and
+    /// says why.
+    fn lock(&mut self) -> Result<Option<DirLock>, RuntimeError>;
 
     /// Once [`Storage::lock`] has taken the storage: the type of the file
     /// system it was taken on, where that file system's locks may not keep

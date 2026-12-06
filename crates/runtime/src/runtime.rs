@@ -2147,6 +2147,11 @@ mod tests {
         ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
             Ok(None)
         }
+
+        /// Nothing to guard: it opens no log.
+        fn lock(&mut self) -> Result<Option<crate::DirLock>, crate::RuntimeError> {
+            Ok(None)
+        }
     }
 
     #[test]

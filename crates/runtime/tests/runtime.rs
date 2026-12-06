@@ -113,6 +113,12 @@ impl Storage for MemStorage {
     ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
         Ok(Some(Box::new(self.snaps[partition as usize].clone())))
     }
+
+    /// Nothing to guard: its logs are this storage's own memory, which no
+    /// other runtime opens.
+    fn lock(&mut self) -> Result<Option<zero_rs_runtime::DirLock>, RuntimeError> {
+        Ok(None)
+    }
 }
 
 fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
@@ -2227,6 +2233,17 @@ impl Dir for GatedDir {
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.gate.pass();
         self.inner.begin_prepare(name, len)
+    }
+
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
     }
 }
 
