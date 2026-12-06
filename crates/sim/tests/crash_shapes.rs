@@ -300,7 +300,14 @@ fn a_log_written_unpadded_goes_on_padded_and_loses_nothing_when_torn_sectors_are
 fn log_in_new_directories(root: &Arc<dyn Dir>) -> (Arc<dyn Dir>, Wal) {
     let partition = root.subdir("p0000").unwrap();
     let log = partition.subdir("log").unwrap();
-    let wal = Wal::open(log, WalConfig { segment_size: 4096 }).unwrap();
+    let wal = Wal::open(
+        log,
+        WalConfig {
+            segment_size: 4096,
+            ..WalConfig::default()
+        },
+    )
+    .unwrap();
     (partition, wal)
 }
 
@@ -393,7 +400,10 @@ fn a_crash_across_the_removal_of_blank_segments_leaves_no_log_that_ends_early_wi
         let clock = SimClock::new(0);
         let disk = SimDisk::new(seed, clock.clone());
         let dir = disk.dir("wal");
-        let cfg = WalConfig { segment_size: 4096 };
+        let cfg = WalConfig {
+            segment_size: 4096,
+            ..WalConfig::default()
+        };
         let mut wal = Wal::open(dir.clone(), cfg.clone()).unwrap();
         let acknowledged = 10 + rng.below(20);
         for n in 1..=acknowledged {

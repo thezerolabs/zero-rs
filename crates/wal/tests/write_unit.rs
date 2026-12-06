@@ -28,6 +28,7 @@ fn open(disk: &SimDisk) -> Result<Wal, LogError> {
         disk.dir("wal"),
         WalConfig {
             segment_size: SEGMENT,
+            ..WalConfig::default()
         },
     )
 }
@@ -120,6 +121,7 @@ fn a_unit_no_batch_header_can_pad_to_fails_the_open_by_name() {
             disk.dir(at),
             WalConfig {
                 segment_size: 1 << 20,
+                ..WalConfig::default()
             },
         )
     };

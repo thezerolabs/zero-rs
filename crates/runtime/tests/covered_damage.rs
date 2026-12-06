@@ -209,6 +209,7 @@ fn refusal_of_the_open(disk: &SimDisk) -> (Lsn, String) {
         disk.dir(LOG),
         WalConfig {
             segment_size: SEGMENT,
+            ..WalConfig::default()
         },
     );
     match opened {
@@ -323,6 +324,7 @@ fn damage_the_start_reported_is_reported_no_more_once_a_later_snapshot_lets_its_
         disk.dir(LOG),
         WalConfig {
             segment_size: SEGMENT,
+            ..WalConfig::default()
         },
     );
     match opened {

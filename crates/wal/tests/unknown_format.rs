@@ -27,6 +27,7 @@ fn open(disk: &SimDisk) -> Result<Wal, LogError> {
         disk.dir("wal"),
         WalConfig {
             segment_size: SMALL,
+            ..WalConfig::default()
         },
         LogSecret::new(SECRET),
     )

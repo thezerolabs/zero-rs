@@ -28,14 +28,23 @@ fn sim(seed: u64) -> (SimDisk, SimClock) {
 
 /// Opens the log, made without a secret of its own if it is new.
 fn open(disk: &SimDisk) -> Result<Wal, LogError> {
-    Wal::open(disk.dir("wal"), WalConfig { segment_size: 4096 })
+    Wal::open(
+        disk.dir("wal"),
+        WalConfig {
+            segment_size: 4096,
+            ..WalConfig::default()
+        },
+    )
 }
 
 /// Opens the log, made with [`SECRET`] if it is new.
 fn open_with_secret(disk: &SimDisk) -> Result<Wal, LogError> {
     Wal::open_with_secret(
         disk.dir("wal"),
-        WalConfig { segment_size: 4096 },
+        WalConfig {
+            segment_size: 4096,
+            ..WalConfig::default()
+        },
         LogSecret::new(SECRET),
     )
 }

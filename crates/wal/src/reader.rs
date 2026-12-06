@@ -177,11 +177,11 @@ impl WalReader {
             self.seek(at)?;
             let Some(c) = self.cursor.as_mut() else { break };
             let scanned = c.reader.scan(c.offset, c.size);
-            // A release empties a segment's file after it took the segment
-            // out of the log (DX11322). A reader that was in it finds the
-            // end of the file, or less than a batch, where durable records
-            // were: they are released, not damaged.
-            if !matches!(scanned, Ok(Scan::Frame(_))) && self.shared.released(c.seq) {
+            // A release advances `first_seq` before touching or renaming the
+            // segment's file. Checking it after reading ensures a reader in a
+            // segment emptied or reused underneath it always gets
+            // `OutOfRange`, never corrupt reports or bytes of another life.
+            if self.shared.is_released(c.seq) {
                 return Err(LogError::OutOfRange(at));
             }
             match scanned? {

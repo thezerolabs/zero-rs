@@ -28,7 +28,13 @@ fn sim(seed: u64) -> (SimDisk, SimClock) {
 }
 
 fn open_in(dir: Arc<dyn Dir>, segment_size: u64) -> Result<Wal, LogError> {
-    Wal::open(dir, WalConfig { segment_size })
+    Wal::open(
+        dir,
+        WalConfig {
+            segment_size,
+            ..WalConfig::default()
+        },
+    )
 }
 
 fn append(wal: &mut Wal, clock: &SimClock, payloads: &[Vec<u8>]) -> Lsn {

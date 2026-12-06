@@ -27,6 +27,7 @@ fn open(disk: &SimDisk) -> Result<Wal, LogError> {
         disk.dir(DIR),
         WalConfig {
             segment_size: SEGMENT,
+            ..WalConfig::default()
         },
         LogSecret::new(SECRET),
     )
@@ -206,6 +207,7 @@ fn a_log_halted_while_an_append_waits_for_its_next_segment_does_not_roll_onto_it
         dir,
         WalConfig {
             segment_size: SEGMENT,
+            ..WalConfig::default()
         },
         LogSecret::new(SECRET),
     )

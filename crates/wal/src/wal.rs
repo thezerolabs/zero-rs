@@ -1,5 +1,6 @@
 //! The writer, and opening a log after a crash.
 
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,9 +11,9 @@ use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
     CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD, Rewrite,
-    SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, Torn, batch_after, encode_frame,
-    formats_read, frame_len, noise, parse_segment_name, segment_name, segment_noise,
-    unknown_format,
+    SECTOR, SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, Torn, batch_after, encode_frame,
+    formats_read, frame_len, noise, parse_pool_name, parse_segment_name, pool_name, segment_name,
+    segment_noise, unknown_format,
 };
 use crate::reader::WalReader;
 
@@ -28,12 +29,36 @@ pub struct WalConfig {
     /// segment, so this bounds the size of a batch as well. Changing it
     /// affects segments created from then on.
     pub segment_size: u64,
+    /// Maximum number of released format-5 segments kept under
+    /// `NNNNNNNNNN.pool` names to be renamed into future segments without
+    /// zero-filling them.
+    ///
+    /// Defaults to `0` (off): every new segment is zero-filled (kind 0), every
+    /// released segment is emptied, synced and removed, and every damage-at-rest
+    /// verdict matches zero-filled logs.
+    ///
+    /// When set above `0` (`2` is suggested), released format-5 segments of
+    /// `segment_size` on write units of at least 512 bytes are durably renamed
+    /// into the pool and asynchronously renamed into the next segment (kind 1),
+    /// roughly halving device bytes written and removing the zero-fill burst at
+    /// each roll. Trade-off in reused (kind-1) segments after a crash until the
+    /// next open: damage to the last batch's keyed magic (`bytes 44..48`)
+    /// together with either a header field (`bytes 0..44`) or a body byte (such
+    /// as a two-byte burst across bytes `43..45` or `47..49`) cannot be told
+    /// apart from a torn append and is cut quietly; non-zero bytes after a torn
+    /// last batch are not refused until the open wipes them; and earlier-life
+    /// bytes at `44..48` have a `2^-32` chance per crash open of matching the
+    /// keyed magic and refusing the open until cleared. Single-region damage (a
+    /// field alone, the magic alone, or another live segment's header of either
+    /// kind) and all damage after a close in order stay refused.
+    pub reuse_segments: usize,
 }
 
 impl Default for WalConfig {
     fn default() -> WalConfig {
         WalConfig {
             segment_size: 64 << 20,
+            reuse_segments: 0,
         }
     }
 }
@@ -60,6 +85,18 @@ pub(crate) struct Shared {
     pub durable: AtomicU64,
     /// The highest sequence number of a segment whose header is durable.
     pub headed: AtomicU64,
+    /// The sequence number of the oldest live segment; advanced before a
+    /// released segment's file is touched or renamed into the pool.
+    pub first_seq: AtomicU64,
+    /// Target size of segments eligible to enter the reuse pool.
+    segment_size: u64,
+    /// Maximum number of durable `.pool` files held for reuse.
+    reuse_segments: usize,
+    /// Whether the directory's write unit is at least one 512-byte sector,
+    /// required before segments are pooled.
+    pool_unit_ok: bool,
+    /// Durable `NNNNNNNNNN.pool` files available for reuse, oldest first.
+    pool: Mutex<VecDeque<u64>>,
     /// Whether the writer has stopped, after a write or a sync of the log
     /// failed, or was halted from another thread through a [`LogHalt`].
     /// Nothing of a log that has stopped is written or synced before it is
@@ -78,9 +115,15 @@ impl Shared {
         self.segments.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether segment `seq` is out of the log: released, or about to be.
-    pub(crate) fn released(&self, seq: u64) -> bool {
-        self.segments().first().is_none_or(|s| s.seq > seq)
+    pub(crate) fn pool(&self) -> MutexGuard<'_, VecDeque<u64>> {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether segment `seq` is below the log's oldest live segment.
+    /// Lock-free and sequentially consistent with releases updating
+    /// `first_seq` before touching or renaming a segment file.
+    pub(crate) fn is_released(&self, seq: u64) -> bool {
+        seq < self.first_seq.load(Ordering::SeqCst)
     }
 
     /// Removes whole segments that hold only records before `lsn`.
@@ -138,9 +181,47 @@ impl Shared {
                 if next.first > lsn || next.seq > self.headed.load(Ordering::Acquire) {
                     break;
                 }
-                segs.remove(0)
+                let info = segs.remove(0);
+                self.first_seq.store(next.seq, Ordering::SeqCst);
+                info
             };
             let name = segment_name(info.seq);
+            let may_pool = info.format == Format::V5
+                && info.size == self.segment_size
+                && self.pool_unit_ok
+                && self.reuse_segments > 0
+                && {
+                    let pool = self.pool();
+                    pool.len() < self.reuse_segments && !pool.contains(&info.seq)
+                };
+            if may_pool {
+                match self.dir.rename(&name, &pool_name(info.seq)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        let mut segs = self.segments();
+                        segs.insert(0, info);
+                        self.first_seq.store(info.seq, Ordering::SeqCst);
+                        failed = Some(e);
+                        break;
+                    }
+                }
+                if self.halted.load(Ordering::Acquire) {
+                    failed = Some(halted_error());
+                    break;
+                }
+                if let Err(e) = self.dir.sync() {
+                    // The rename is not known to be durable: stop further
+                    // releases until the next open and do not offer the file
+                    // for reuse.
+                    *stopped = true;
+                    failed = Some(e);
+                    break;
+                }
+                removed = false;
+                self.pool().push_back(info.seq);
+                continue;
+            }
             let emptied = self.dir.open(&name).and_then(|mut file| {
                 file.set_len(0)?;
                 Ok(file)
@@ -152,7 +233,9 @@ impl Shared {
                 Err(e) => {
                     // Nothing was changed: the segment is whole, and still
                     // part of the log.
-                    self.segments().insert(0, info);
+                    let mut segs = self.segments();
+                    segs.insert(0, info);
+                    self.first_seq.store(info.seq, Ordering::SeqCst);
                     failed = Some(e);
                     break;
                 }
@@ -294,11 +377,20 @@ struct Rolling {
 /// The segment after the active one.
 enum Spare {
     None,
-    Preparing(Box<dyn Pending>),
-    Ready,
+    Preparing {
+        pending: Box<dyn Pending>,
+        from_pool: bool,
+    },
+    Ready {
+        #[allow(dead_code, reason = "segment kind is wired in the next commit")]
+        from_pool: bool,
+    },
     /// Tried again when the segment is needed, and reported if that fails
     /// too.
-    Failed(io::Error),
+    Failed {
+        error: io::Error,
+        from_pool: bool,
+    },
 }
 
 /// A write-ahead log in a directory of segment files.
@@ -351,7 +443,7 @@ impl Drop for Wal {
     /// it afterwards. The wait is as long as what is left of preparing one
     /// segment (DX11325).
     fn drop(&mut self) {
-        if let Spare::Preparing(pending) = std::mem::replace(&mut self.spare, Spare::None) {
+        if let Spare::Preparing { pending, .. } = std::mem::replace(&mut self.spare, Spare::None) {
             let _ = wait(pending);
         }
     }
@@ -1273,6 +1365,8 @@ impl Wal {
         let closed = if marked { read_closed(&*dir)? } else { None };
         let mut seqs: Vec<u64> = names.iter().filter_map(|n| parse_segment_name(n)).collect();
         seqs.sort_unstable();
+        let mut pool_seqs: Vec<u64> = names.iter().filter_map(|n| parse_pool_name(n)).collect();
+        pool_seqs.sort_unstable();
 
         let mut valid: Vec<SegInfo> = Vec::new();
         // The first segment that names a cluster, and the cluster.
@@ -1635,7 +1729,7 @@ impl Wal {
                 continue;
             }
             if kept && *seq == spare_seq {
-                spare = Spare::Ready;
+                spare = Spare::Ready { from_pool: false };
                 continue;
             }
             // Emptied even when it reads empty: the process that emptied it
@@ -1647,6 +1741,31 @@ impl Wal {
             file.sync()?;
             drop(file);
             dir.remove(&name)?;
+        }
+        // Pool files hold nothing of the log: rebuild the pool from names and
+        // lengths alone, removing wrong-sized or surplus entries after the
+        // link check. A failed removal leaves the file out of the pool without
+        // failing the open.
+        let pool_unit_ok = dir.write_unit() >= SECTOR as usize;
+        let mut pool = VecDeque::new();
+        let mut pool_removed = false;
+        for seq in pool_seqs {
+            let name = pool_name(seq);
+            let keep = pool_unit_ok
+                && pool.len() < cfg.reuse_segments
+                && dir
+                    .open(&name)
+                    .and_then(|f| f.len())
+                    .is_ok_and(|len| len == cfg.segment_size);
+            if keep {
+                pool.push_back(seq);
+            } else if dir.remove(&name).is_ok() {
+                pool_removed = true;
+                wrote = true;
+            }
+        }
+        if pool_removed {
+            let _ = dir.sync();
         }
 
         // The last segment, the last record and the chain hash of the last
@@ -1774,6 +1893,7 @@ impl Wal {
             unmark(&*dir)?;
         }
 
+        let first_seq = valid.first().map_or(active.seq, |s| s.seq);
         let shared = Arc::new(Shared {
             dir,
             secret,
@@ -1782,6 +1902,11 @@ impl Wal {
             // the one a new log's first segment was just given, whether or
             // not the first append writes it again.
             headed: AtomicU64::new(active.seq),
+            first_seq: AtomicU64::new(first_seq),
+            segment_size: cfg.segment_size,
+            reuse_segments: cfg.reuse_segments,
+            pool_unit_ok,
+            pool: Mutex::new(pool),
             halted: Arc::new(AtomicBool::new(false)),
             segments: Mutex::new(valid),
             release_stopped: Mutex::new(false),
@@ -1859,15 +1984,31 @@ impl Wal {
             return;
         }
         let name = segment_name(self.active.seq + 1);
-        self.spare = Spare::Preparing(self.shared.dir.begin_prepare(&name, self.cfg.segment_size));
+        let pooled = if self.keyed && self.cfg.reuse_segments > 0 && self.shared.pool_unit_ok {
+            self.shared.pool().pop_front()
+        } else {
+            None
+        };
+        if let Some(pool_seq) = pooled {
+            self.spare = Spare::Preparing {
+                pending: self.shared.dir.begin_rename(&pool_name(pool_seq), &name),
+                from_pool: true,
+            };
+        } else {
+            self.spare = Spare::Preparing {
+                pending: self.shared.dir.begin_prepare(&name, self.cfg.segment_size),
+                from_pool: false,
+            };
+        }
     }
 
     fn poll_spare(&mut self) {
-        if let Spare::Preparing(p) = &mut self.spare {
-            match p.poll() {
+        if let Spare::Preparing { pending, from_pool } = &mut self.spare {
+            let from_pool = *from_pool;
+            match pending.poll() {
                 None => {}
-                Some(Ok(())) => self.spare = Spare::Ready,
-                Some(Err(e)) => self.spare = Spare::Failed(e),
+                Some(Ok(())) => self.spare = Spare::Ready { from_pool },
+                Some(Err(error)) => self.spare = Spare::Failed { error, from_pool },
             }
         }
     }
@@ -1889,13 +2030,25 @@ impl Wal {
                 return Err(LogError::Stopped);
             }
             match std::mem::replace(&mut self.spare, Spare::None) {
-                Spare::Ready => break,
-                Spare::Preparing(p) => {
-                    self.spare = Spare::Preparing(p);
+                Spare::Ready { .. } => break,
+                Spare::Preparing { pending, from_pool } => {
+                    self.spare = Spare::Preparing { pending, from_pool };
                     return Ok(());
                 }
-                Spare::Failed(e) if retried => return Err(LogError::Io(e)),
-                Spare::Failed(_) => {
+                Spare::Failed { error, from_pool } => {
+                    if from_pool {
+                        // If the new name exists, the directory sync failed and
+                        // which name survives a crash is in doubt: remove it
+                        // unwritten so nothing writes into it. If absent, the
+                        // `.pool` file remains on disk for a later open.
+                        let to = segment_name(self.active.seq + 1);
+                        if matches!(self.shared.dir.exists(&to), Ok(true)) {
+                            let _ = self.shared.dir.remove(&to);
+                        }
+                    }
+                    if retried {
+                        return Err(LogError::Io(error));
+                    }
                     if let Some(rolling) = self.in_flight.as_mut().and_then(|f| f.rolling.as_mut())
                     {
                         rolling.retried = true;
@@ -2180,8 +2333,8 @@ impl Log for Wal {
             Some(flight) if flight.rolling.is_some() => {
                 // Waiting for the next segment. Once it is prepared, or its
                 // preparation failed, the next poll moves on at once.
-                if let Spare::Preparing(p) = &mut self.spare {
-                    p.wait(timeout);
+                if let Spare::Preparing { pending, .. } = &mut self.spare {
+                    pending.wait(timeout);
                 }
             }
             Some(flight) if !flight.empty => self.active.file.wait_write_sync(timeout),
@@ -2249,7 +2402,7 @@ impl Log for Wal {
             seq: self.active.seq,
             tail: self.active.offset,
             last: self.last,
-            spare: if matches!(self.spare, Spare::Ready) {
+            spare: if matches!(self.spare, Spare::Ready { .. }) {
                 self.cfg.segment_size
             } else {
                 0
@@ -2327,7 +2480,14 @@ mod tests {
         use zr_io::{SimClock, SimDisk};
         let clock = SimClock::new(0);
         let disk = SimDisk::new(3, clock.clone());
-        let mut wal = Wal::open(disk.dir("wal"), WalConfig { segment_size: 4096 }).unwrap();
+        let mut wal = Wal::open(
+            disk.dir("wal"),
+            WalConfig {
+                segment_size: 4096,
+                ..WalConfig::default()
+            },
+        )
+        .unwrap();
         let payload = vec![7u8; 300];
         while wal.segments() < 6 {
             let mut records = Records::new();

@@ -26,6 +26,7 @@ fn open(disk: &SimDisk) -> Result<Wal, LogError> {
         disk.dir("wal"),
         WalConfig {
             segment_size: SEGMENT,
+            ..WalConfig::default()
         },
     )
 }
@@ -726,6 +727,7 @@ fn a_wait_ends_once_the_append_is_durable() {
     let dir: Arc<dyn Dir> = StdDir::open(&root, opts).unwrap();
     let cfg = WalConfig {
         segment_size: 64 * 1024,
+        ..WalConfig::default()
     };
     let mut wal = Wal::open(dir, cfg).unwrap();
     for i in 0..3u8 {
@@ -763,6 +765,7 @@ fn works_on_a_real_directory() {
     let dir: Arc<dyn Dir> = StdDir::open(&root, opts).unwrap();
     let cfg = WalConfig {
         segment_size: 64 * 1024,
+        ..WalConfig::default()
     };
     let mut wal = Wal::open(dir.clone(), cfg.clone()).unwrap();
     let mut rng = Rng::new(5);
@@ -1411,6 +1414,7 @@ fn open_slow(disk: &SimDisk, held: &[&str]) -> (Wal, HeldNames, Arc<Mutex<u32>>)
         Arc::new(dir),
         WalConfig {
             segment_size: SEGMENT,
+            ..WalConfig::default()
         },
     )
     .unwrap();

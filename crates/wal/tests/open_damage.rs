@@ -33,6 +33,7 @@ fn sim() -> (SimDisk, SimClock) {
 fn cfg() -> WalConfig {
     WalConfig {
         segment_size: SEGMENT,
+        ..WalConfig::default()
     }
 }
 

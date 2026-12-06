@@ -157,6 +157,9 @@ pub struct SimConfig {
     /// nothing around it: the log does not pad, as logs did before every
     /// one padded.
     pub write_unit: usize,
+    /// Maximum released format-5 log segments retained in the reuse pool
+    /// ([`zr_wal::WalConfig::reuse_segments`]). Zero by default (off).
+    pub reuse_segments: usize,
 }
 
 impl Default for SimConfig {
@@ -172,6 +175,7 @@ impl Default for SimConfig {
             step: 50_000,
             direct_align: 1,
             write_unit: zr_io::MIN_WRITE_UNIT,
+            reuse_segments: 0,
         }
     }
 }

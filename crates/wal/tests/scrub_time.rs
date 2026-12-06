@@ -76,6 +76,7 @@ fn a_step_of_a_mebibyte_over_a_log_on_disk_is_timed() {
     let dir = StdDir::open(&root, opts).unwrap();
     let cfg = WalConfig {
         segment_size: segment,
+        ..WalConfig::default()
     };
     let mut wal = Wal::open(dir.clone() as Arc<dyn Dir>, cfg).unwrap();
     // Batches of about 64 KiB.

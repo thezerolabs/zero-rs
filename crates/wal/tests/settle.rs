@@ -258,6 +258,7 @@ impl Dir for CutDir {
 fn config() -> WalConfig {
     WalConfig {
         segment_size: SEGMENT,
+        ..WalConfig::default()
     }
 }
 
@@ -1055,6 +1056,7 @@ impl OnUnit {
     fn config(self) -> WalConfig {
         WalConfig {
             segment_size: self.segment,
+            ..WalConfig::default()
         }
     }
 }

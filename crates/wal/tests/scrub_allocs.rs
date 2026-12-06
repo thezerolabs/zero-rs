@@ -29,6 +29,7 @@ fn a_step_of_the_scrub_allocates_nothing_unless_it_begins_a_segment() {
         disk.dir("wal"),
         WalConfig {
             segment_size: 1 << 20,
+            ..WalConfig::default()
         },
     )
     .unwrap();

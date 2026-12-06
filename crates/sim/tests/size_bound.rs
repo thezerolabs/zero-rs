@@ -16,8 +16,14 @@ const SEEDS: u64 = 60;
 /// log itself says.
 fn max_batch(segment_size: u64) -> usize {
     let disk = SimDisk::new(0, SimClock::new(0));
-    let wal =
-        Wal::open(disk.dir("scratch"), WalConfig { segment_size }).expect("an empty log opens");
+    let wal = Wal::open(
+        disk.dir("scratch"),
+        WalConfig {
+            segment_size,
+            ..WalConfig::default()
+        },
+    )
+    .expect("an empty log opens");
     wal.max_batch()
 }
 

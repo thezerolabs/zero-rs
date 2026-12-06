@@ -501,8 +501,14 @@ fn segment_magic(data: &Path, p: PartitionId, seq: u64) -> [u8; 8] {
 
 /// Every record of a partition's log, read with this build's log alone.
 fn read_log(data: &Path, p: PartitionId, segment_size: u64) -> (Lsn, Lsn, Vec<(Lsn, Vec<u8>)>) {
-    let wal = Wal::open(std_dir(&log_dir(data, p)), WalConfig { segment_size })
-        .unwrap_or_else(|e| panic!("p{p}: this build does not open the log: {e}"));
+    let wal = Wal::open(
+        std_dir(&log_dir(data, p)),
+        WalConfig {
+            segment_size,
+            ..WalConfig::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("p{p}: this build does not open the log: {e}"));
     let (first, last) = (wal.first(), wal.last());
     let mut reader = wal.reader().unwrap();
     let mut records = Vec::new();

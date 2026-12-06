@@ -60,7 +60,14 @@ fn passes_the_suite_on_a_simulated_disk() {
         let clock = SimClock::new(0);
         let disk = SimDisk::new(11, clock.clone());
         check_log(&mut || {
-            let wal = Wal::open(disk.dir("wal"), WalConfig { segment_size }).unwrap();
+            let wal = Wal::open(
+                disk.dir("wal"),
+                WalConfig {
+                    segment_size,
+                    ..WalConfig::default()
+                },
+            )
+            .unwrap();
             Box::new(Ticking {
                 wal,
                 clock: clock.clone(),
@@ -87,6 +94,7 @@ fn passes_the_suite_on_a_real_directory() {
                     dir,
                     WalConfig {
                         segment_size: 32 * 1024,
+                        ..WalConfig::default()
                     },
                 )
                 .unwrap(),
@@ -98,7 +106,13 @@ fn passes_the_suite_on_a_real_directory() {
 
 /// Opens the log in a directory of the suite's own disk.
 fn opened(dir: Arc<dyn Dir>, segment_size: u64) -> Result<Box<dyn Log>, LogError> {
-    Ok(Box::new(Wal::open(dir, WalConfig { segment_size })?))
+    Ok(Box::new(Wal::open(
+        dir,
+        WalConfig {
+            segment_size,
+            ..WalConfig::default()
+        },
+    )?))
 }
 
 #[test]

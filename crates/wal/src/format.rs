@@ -281,6 +281,20 @@ pub(crate) fn parse_segment_name(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// The file name of a released segment held in the reuse pool.
+pub(crate) fn pool_name(seq: u64) -> String {
+    format!("{seq:010}.pool")
+}
+
+/// The sequence number in a pool file name, if it is one.
+pub(crate) fn parse_pool_name(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(".pool")?;
+    if digits.len() != 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// What the magic of every segment header of the log starts with: the byte
 /// after it is the number of the segment's format.
 const SEGMENT_MAGIC_STEM: [u8; 7] = *b"ZRWAL\0\0";

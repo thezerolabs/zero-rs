@@ -29,6 +29,7 @@ fn open_with(disk: &SimDisk, secret: u64) -> Result<Wal, LogError> {
         disk.dir("wal"),
         WalConfig {
             segment_size: SEGMENT,
+            ..WalConfig::default()
         },
         LogSecret::new(secret),
     )

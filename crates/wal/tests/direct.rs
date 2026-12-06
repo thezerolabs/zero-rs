@@ -95,6 +95,7 @@ fn a_log_asked_to_write_past_the_page_cache_does_so_with_every_append_where_it_c
     };
     let cfg = WalConfig {
         segment_size: 128 * 1024,
+        ..WalConfig::default()
     };
     let mut wal = Wal::open(dir.clone() as Arc<dyn Dir>, cfg.clone()).unwrap();
     let mut rng = Rng::new(11);
@@ -133,6 +134,7 @@ fn a_log_on_a_file_system_that_says_nothing_of_direct_writes_writes_through_the_
     };
     let cfg = WalConfig {
         segment_size: 256 * 1024,
+        ..WalConfig::default()
     };
     let mut wal = Wal::open(dir.clone() as Arc<dyn Dir>, cfg.clone()).unwrap();
     let mut rng = Rng::new(12);

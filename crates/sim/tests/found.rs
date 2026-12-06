@@ -50,7 +50,10 @@ fn a_damaged_batch_header_in_the_middle_of_the_log_is_reported_and_not_cut_off()
     // log is still read.
     disk.set_write_unit(1);
     let dir = disk.dir("wal");
-    let cfg = WalConfig { segment_size: 8192 };
+    let cfg = WalConfig {
+        segment_size: 8192,
+        ..WalConfig::default()
+    };
     let mut wal = Wal::open(dir.clone(), cfg.clone()).expect("an empty log opens");
 
     // 64 bytes of segment header, 48 of batch header, 4 of record length and
@@ -266,7 +269,10 @@ fn a_notice_that_a_subscription_ended_stays_a_notice_when_the_engine_stops() {
 /// found. Such a log is still read.
 fn three_batches(disk: &SimDisk, clock: &SimClock) -> WalConfig {
     disk.set_write_unit(1);
-    let cfg = WalConfig { segment_size: 8192 };
+    let cfg = WalConfig {
+        segment_size: 8192,
+        ..WalConfig::default()
+    };
     let mut wal = Wal::open(disk.dir("wal"), cfg.clone()).expect("an empty log opens");
     // 64 bytes of segment header, 48 of batch header, 4 of record length and
     // 396 of record: the second batch starts at offset 512.
@@ -415,7 +421,10 @@ fn a_failed_write_after_one_record(disk: &SimDisk, clock: &SimClock, cfg: &WalCo
 /// seed 9603 with 600 steps. Fixed by D133.
 #[test]
 fn a_wipe_whose_sync_failed_is_made_again_before_the_log_goes_on() {
-    let cfg = WalConfig { segment_size: 8192 };
+    let cfg = WalConfig {
+        segment_size: 8192,
+        ..WalConfig::default()
+    };
     // The disk decides how much of a failed write lands. A seed is taken
     // on which it is enough to reach past the batch written later.
     let (disk, clock) = (1..64)

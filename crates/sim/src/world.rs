@@ -1141,6 +1141,7 @@ where
     fn open(&mut self) -> Result<Recovery, SimError> {
         let wal_cfg = WalConfig {
             segment_size: self.cfg.segment_size,
+            reuse_segments: self.cfg.reuse_segments,
         };
         // The log's secret is decided by the seed, like everything else, and
         // drawn apart from the world's own choices, which stay what they

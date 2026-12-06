@@ -40,6 +40,7 @@ fn a_log_that_was_dropped_creates_and_writes_no_file_in_its_directory_afterwards
     let dir = StdDir::open(&root, StdOptions::default()).unwrap();
     let cfg = WalConfig {
         segment_size: SEGMENT,
+        ..WalConfig::default()
     };
     let mut changed = Vec::new();
     for round in 0..3 {

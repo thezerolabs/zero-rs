@@ -26,7 +26,10 @@ fn sim() -> (SimDisk, SimClock) {
 fn open(disk: &SimDisk) -> Result<Wal, LogError> {
     Wal::open_with_secret(
         disk.dir("wal"),
-        WalConfig { segment_size: SIZE },
+        WalConfig {
+            segment_size: SIZE,
+            ..WalConfig::default()
+        },
         LogSecret::new(SECRET),
     )
 }

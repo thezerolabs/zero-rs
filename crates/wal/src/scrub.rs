@@ -150,9 +150,10 @@ impl WalScrub {
     }
 
     /// Whether the file of segment `seq`, open as `file`, has been released:
-    /// removed, or emptied to be.
+    /// below the log's first live segment, removed, or emptied to be.
     fn released(&self, seq: u64, file: &dyn File) -> bool {
-        matches!(self.shared.dir.exists(&segment_name(seq)), Ok(false))
+        self.shared.is_released(seq)
+            || matches!(self.shared.dir.exists(&segment_name(seq)), Ok(false))
             || matches!(file.len(), Ok(0))
     }
 
@@ -271,6 +272,9 @@ impl WalScrub {
             )));
         }
         let Some(header) = SegHeader::decode(&raw) else {
+            if self.released(seq, file) {
+                return Err(NoHeader::Gone);
+            }
             let stored = u32::from_le_bytes([raw[60], raw[61], raw[62], raw[63]]);
             let found = crc32c(&raw[..SEG_HEADER - 4]);
             return Err(NoHeader::Damaged(if stored != found {
@@ -292,6 +296,9 @@ impl WalScrub {
             }));
         };
         if header.seq != seq {
+            if self.released(seq, file) {
+                return Err(NoHeader::Gone);
+            }
             return Err(NoHeader::Damaged(damage(
                 seq,
                 0,
@@ -348,6 +355,12 @@ impl WalScrub {
         }
         let at = segment.offset;
         let scanned = segment.reader.scan(at, segment.size);
+        if self.shared.is_released(seq) {
+            out.skipped += 1;
+            self.done();
+            return None;
+        }
+        let segment = self.at.as_mut()?;
         let found = match scanned {
             Ok(Scan::Frame(batch)) => {
                 out.checked += batch.end - at;

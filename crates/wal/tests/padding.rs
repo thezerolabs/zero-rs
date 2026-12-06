@@ -22,7 +22,13 @@ fn sim(seed: u64, align: usize) -> (SimDisk, SimClock) {
 }
 
 fn open(disk: &SimDisk, segment_size: u64) -> Result<Wal, LogError> {
-    Wal::open(disk.dir("wal"), WalConfig { segment_size })
+    Wal::open(
+        disk.dir("wal"),
+        WalConfig {
+            segment_size,
+            ..WalConfig::default()
+        },
+    )
 }
 
 fn batch(payloads: &[Vec<u8>]) -> Records {

@@ -536,6 +536,7 @@ impl Storage for DirStorage {
             dir,
             WalConfig {
                 segment_size: self.segment_size,
+                ..WalConfig::default()
             },
             fresh_secret(),
         )
