@@ -2,8 +2,10 @@
 //! in the segment it is in, and a few in a step that begins a segment, for
 //! the segment's file. Its read buffer is made once, with the scrubber.
 //!
-//! The allocator counts every thread's allocations, so this file holds one
-//! test: another running beside it would be counted too.
+//! The allocator counts this test's own thread alone: the test harness's
+//! thread may allocate while the test runs, once it has started it. The
+//! counter is still one for the whole process, so this file holds this one
+//! test only.
 
 use zr_base::alloc::Counting;
 use zr_core::{Log, Records};
@@ -49,7 +51,7 @@ fn a_step_of_the_scrub_allocates_nothing_unless_it_begins_a_segment() {
         let mut allocating = 0u64;
         let mut total = 0u64;
         loop {
-            ALLOCATOR.start();
+            ALLOCATOR.start_here();
             let step = scrub.step(16 << 10);
             let made = ALLOCATOR.stop();
             assert_eq!(step.damage, None);
