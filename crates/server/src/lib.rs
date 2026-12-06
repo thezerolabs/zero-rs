@@ -79,6 +79,7 @@ mod health;
 mod listen;
 mod metrics;
 mod peer;
+mod revokes;
 mod server;
 mod share;
 mod stats;
@@ -89,6 +90,7 @@ pub use config::{AdminToken, EdgeFailure, Listener, Protocol, ServerConfig, TlsS
 pub use error::ServerError;
 pub use health::ServerHealth;
 pub use peer::{PeerTls, TlsLinks};
+pub use revokes::{PRIMARY_WAIT, on_primary};
 pub use server::{Applied, ChangeError, Server, ServerBuilder};
 pub use stats::{EdgeStats, ProtocolStats};
 pub use zr_gateway::{

@@ -916,6 +916,14 @@ pub struct ServerConfig {
     /// server with admin listeners to start. See also
     /// [`ServerBuilder::admin_token`](crate::ServerBuilder::admin_token).
     pub admin_token: Option<AdminToken>,
+    /// The most the wall clocks of a group's nodes may differ by. A revoke
+    /// kept in the log ([`Server::revoke_token`](crate::Server::revoke_token))
+    /// is held this much longer than its token could pass: its entry ends
+    /// by the clock of partition 0's primary, and a node whose clock is
+    /// behind that one still refuses the token until its own clock has
+    /// passed the end. 1 second by default; a group whose clocks may differ
+    /// by more must say so here.
+    pub clock_skew: Duration,
 }
 
 impl ServerConfig {
@@ -1183,6 +1191,7 @@ impl Default for ServerConfig {
             client_auth: Vec::new(),
             client_common_name: false,
             admin_token: None,
+            clock_skew: Duration::from_secs(1),
         }
     }
 }

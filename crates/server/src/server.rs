@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -11,12 +11,16 @@ use std::time::{Duration, Instant};
 use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_base::CachePadded;
-use zr_core::{App, RoutingHash, Timestamp};
-use zr_gateway::{Budget, ChangeRefusal, Checks, Refused, Revoke, Taken, Unrevoke};
+use zr_core::record::SYSTEM_BODY_MAX;
+use zr_core::{App, Refusal, RefusalCode, RoutingHash, Timestamp};
+use zr_gateway::{
+    Budget, ChangeRefusal, Checks, Ends, Hold, Refused, RetireKey, Revocation, Revoke, Taken,
+    Unrevoke,
+};
 use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_http::HttpBinding;
-use zr_io::SystemClock;
+use zr_io::{Clock, SystemClock};
 use zr_runtime::Runtime;
 use zr_transport::{ClientAuth, ClientCerts, QuicEndpoint, QuicGroup, ServerCerts, rustls};
 use zr_web::{PlainBinding, Router};
@@ -29,6 +33,7 @@ use crate::health::{EdgeHealth, HealthBinding, ServerHealth};
 use crate::listen;
 use crate::metrics::MetricsBinding;
 use crate::peer::PeerTls;
+use crate::revokes::{self, KIND_RETIRE, KIND_REVOKE, Revokes};
 use crate::stats::{EdgeBlock, EdgeStats};
 use crate::steer::Steer;
 
@@ -202,6 +207,27 @@ pub enum ChangeError {
         /// Why the first check of that edge to turn the change down did.
         reason: ChangeRefusal,
     },
+    /// A change kept in partition 0's log (a revoke, an unrevoke or the
+    /// ids of keys retired by a rotation) was not written because the log
+    /// refused the record.
+    ///
+    /// On a replica that is not partition 0's primary, `refusal` carries
+    /// [`RefusalCode::NotLeader`] and names the primary when it is known;
+    /// [`on_primary`](crate::on_primary) follows it and retries while a
+    /// primary is chosen or a node is stopping or busy.
+    ///
+    /// For [`Server::rotate_token_keys`], the new keys were already given
+    /// to this node's edges, and `keys` names the retired key ids still to
+    /// be written: pass them to [`Server::retire_token_keys`] on partition
+    /// 0's primary. Empty for revokes and unrevokes.
+    NotWritten {
+        /// The log's refusal of the system record.
+        refusal: Refusal,
+        /// For [`Server::rotate_token_keys`] and
+        /// [`Server::retire_token_keys`], the retired key ids not yet
+        /// written to the log; empty otherwise.
+        keys: Vec<u32>,
+    },
 }
 
 impl fmt::Display for ChangeError {
@@ -219,6 +245,13 @@ impl fmt::Display for ChangeError {
             ChangeError::Refused { edge, reason } => {
                 write!(f, "a check of edge {edge} turned the change down: {reason}")
             }
+            ChangeError::NotWritten { refusal, keys } if keys.is_empty() => {
+                write!(f, "the change was not written to the log: {refusal}")
+            }
+            ChangeError::NotWritten { refusal, keys } => write!(
+                f,
+                "the retired keys {keys:?} were not written to the log: {refusal}"
+            ),
         }
     }
 }
@@ -226,8 +259,65 @@ impl fmt::Display for ChangeError {
 impl std::error::Error for ChangeError {}
 
 /// How long [`Server::change_checks`] waits for every edge to take a change
-/// in.
-const CHANGE_WAIT: Duration = Duration::from_secs(5);
+/// in, and how long a system record waits to be written and handed out.
+pub(crate) const CHANGE_WAIT: Duration = Duration::from_secs(5);
+
+/// What became of one change sent to the checks of every edge.
+pub(crate) struct Delivery {
+    took: Vec<Option<Taken>>,
+    applied: Applied,
+    waiting: usize,
+}
+
+impl Delivery {
+    /// Whether every edge that still runs has taken the change in.
+    pub(crate) fn everywhere(&self) -> bool {
+        self.waiting == 0
+    }
+
+    /// What became of the change across the edges.
+    pub(crate) fn result(&self) -> Result<Applied, ChangeError> {
+        // The first edge that turned the change down, or took none of it,
+        // says why.
+        let failed = self.took.iter().enumerate().find_map(|(edge, took)| {
+            let taken = took.as_ref()?;
+            match &taken.refused {
+                Some(reason) => Some(ChangeError::Refused {
+                    edge,
+                    reason: reason.clone(),
+                }),
+                None if taken.applied == 0 => Some(ChangeError::NotApplied { edge }),
+                None => None,
+            }
+        });
+        if let Some(failed) = failed {
+            Err(failed)
+        } else if self.waiting > 0 {
+            Err(ChangeError::NotEverywhere {
+                applied: self.applied.clone(),
+                waiting: self.waiting,
+            })
+        } else if self.applied.edges == 0 {
+            Err(ChangeError::NoEdge)
+        } else {
+            Ok(self.applied.clone())
+        }
+    }
+
+    /// The key ids whose grants the edges' checks said may end with this
+    /// change, sorted with duplicates removed.
+    fn ended_keys(&self) -> Vec<u32> {
+        let mut keys = Vec::new();
+        for taken in self.took.iter().flatten() {
+            if let Ends::Keys(removed) = &taken.ends {
+                keys.extend_from_slice(removed);
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+}
 
 /// A change on its way to the checks of one edge.
 pub(crate) struct Change {
@@ -309,6 +399,88 @@ impl Shared {
     /// `listener`, by its place in the configuration.
     pub(crate) fn policy(&self, listener: usize) -> &Arc<zr_web::OriginPolicy> {
         &self.policies[listener]
+    }
+
+    /// How many edge threads still take changes (their inbox is open).
+    pub(crate) fn running(&self) -> usize {
+        self.inboxes.iter().filter(|inbox| !inbox.closed()).count()
+    }
+
+    /// Sends `changes` in order to every edge's checks and waits up to
+    /// [`CHANGE_WAIT`] in total for every running edge to take them in.
+    pub(crate) fn deliver(
+        &self,
+        wakers: &[Arc<Waker>],
+        changes: &[Arc<dyn Any + Send + Sync>],
+    ) -> Vec<Delivery> {
+        let inboxes = &self.inboxes;
+        let mut pending = Vec::with_capacity(changes.len());
+        // Numbered and put into every edge's inbox under one lock, so that
+        // every edge receives the changes in one order: two callers at once
+        // cannot leave one edge on the first and another on the second.
+        // The lock is let go before waiting for the edges.
+        let mut last = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        for what in changes {
+            let (done, acks) = mpsc::channel();
+            let mut sent = vec![false; inboxes.len()];
+            *last += 1;
+            let seq = *last;
+            for (index, inbox) in inboxes.iter().enumerate() {
+                #[cfg(test)]
+                if index > 0 {
+                    self.faults.between_puts.run();
+                }
+                let change = Change {
+                    seq,
+                    what: what.clone(),
+                    done: done.clone(),
+                };
+                if inbox.put(change) {
+                    sent[index] = true;
+                    if let Some(waker) = wakers.get(index) {
+                        let _ = waker.wake();
+                    }
+                }
+            }
+            // The edges hold the only senders left: once each has applied
+            // the change or ended, the wait for it is over.
+            drop(done);
+            pending.push((sent, acks));
+        }
+        drop(last);
+        let deadline = Instant::now() + CHANGE_WAIT;
+        let mut out = Vec::with_capacity(pending.len());
+        for (sent, acks) in pending {
+            let mut took: Vec<Option<Taken>> = vec![None; inboxes.len()];
+            let mut left = sent.iter().filter(|&&sent| sent).count();
+            while left > 0 {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let Ok((index, taken)) = acks.recv_timeout(wait) else {
+                    break;
+                };
+                if took[index].replace(taken).is_none() {
+                    left -= 1;
+                }
+            }
+            let mut applied = Applied::default();
+            let mut waiting = 0;
+            for (index, took) in took.iter().enumerate() {
+                match took {
+                    Some(taken) => {
+                        applied.edges += 1;
+                        applied.checks += taken.applied;
+                    }
+                    None if sent[index] && !inboxes[index].closed() => waiting += 1,
+                    None => applied.dead += 1,
+                }
+            }
+            out.push(Delivery {
+                took,
+                applied,
+                waiting,
+            });
+        }
+        out
     }
 }
 
@@ -847,6 +1019,8 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             addrs,
             certificates,
             admin: None,
+            revokes: None,
+            feed: None,
         };
         if let Some(admin) = admin {
             let run = admin.clone();
@@ -873,6 +1047,47 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             }
             edge_checks.push(checks);
         }
+        // Hand every token check the freshness gate and, when at least one
+        // takes it, take partition 0's system feed and seed every edge's
+        // checks from the copy's whole set before any edge runs.
+        let word = Arc::new(AtomicU64::new(0));
+        let gate = revokes::freshness(word.clone());
+        let wall = shared.clock.wall();
+        let mut gated = false;
+        let mut revocation: Option<Revocation> = None;
+        for checks in &mut edge_checks {
+            if checks.change(&gate, wall).applied > 0 {
+                gated = true;
+            }
+            if let Some(policy) = checks.revocation() {
+                revocation = Some(match revocation {
+                    Some(held) => held.and(policy),
+                    None => policy,
+                });
+            }
+        }
+        let skew = u64::try_from(shared.config.clock_skew.as_nanos()).unwrap_or(u64::MAX);
+        let feed = if gated {
+            let Some((revokes, feed, published)) = Revokes::start(
+                self.runtime.system(),
+                revocation,
+                skew,
+                word,
+                &mut edge_checks,
+                &shared.clock,
+            ) else {
+                return Err(ServerError::Config(
+                    "another server already holds this runtime's feed of system records: \
+                     only one server with token checks may run on a runtime at a time"
+                        .into(),
+                ));
+            };
+            let revokes = Arc::new(revokes);
+            server.revokes = Some(revokes.clone());
+            Some((feed, revokes, published))
+        } else {
+            None
+        };
         for (index, poll) in polls.into_iter().enumerate() {
             let waker = wakers[index].clone();
             let wake = waker.clone();
@@ -961,6 +1176,13 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             server.wakers.push(waker);
             server.threads.push(thread);
         }
+        if let Some((feed, revokes, published)) = feed {
+            let thread = zr_io::thread::spawn("zr-revokes", None, move || {
+                revokes::feed(feed, revokes, published, shared, wakers)
+            })
+            .map_err(|e| ServerError::io("could not start the revokes feed thread", e))?;
+            server.feed = Some(thread);
+        }
         Ok(server)
     }
 }
@@ -1018,6 +1240,11 @@ pub struct Server {
     /// The operator's jobs and the thread that does them, where a listener
     /// serves the operator's path.
     admin: Option<(Arc<Admin>, JoinHandle<()>)>,
+    /// Partition 0's durable revokes and retired keys, when some edge has a
+    /// check gated by [`zr_gateway::Freshness`].
+    revokes: Option<Arc<Revokes>>,
+    /// The thread that feeds partition 0's system records to the edges.
+    feed: Option<JoinHandle<()>>,
 }
 
 impl Server {
@@ -1209,140 +1436,202 @@ impl Server {
     /// the first such edge in the order of the edges.
     pub fn change_checks(&self, change: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
         let what: Arc<dyn Any + Send + Sync> = Arc::new(change);
-        let inboxes = &self.shared.inboxes;
-        let (done, acks) = mpsc::channel();
-        let mut sent = vec![false; inboxes.len()];
-        // One change at a time is put into the inboxes, so that every edge
-        // has the changes in the order of their numbers: two calls at once
-        // cannot leave one edge on the first and another on the second.
-        // The lock is let go before the wait for the edges.
-        let mut last = self
-            .shared
-            .changes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *last += 1;
-        let seq = *last;
-        for (index, inbox) in inboxes.iter().enumerate() {
-            #[cfg(test)]
-            if index > 0 {
-                self.shared.faults.between_puts.run();
-            }
-            let change = Change {
-                seq,
-                what: what.clone(),
-                done: done.clone(),
-            };
-            if inbox.put(change) {
-                sent[index] = true;
-                if let Some(waker) = self.wakers.get(index) {
-                    let _ = waker.wake();
-                }
-            }
-        }
-        drop(last);
-        // The edges hold the only senders left: once each has applied the
-        // change or ended, the wait is over.
-        drop(done);
-        let mut took: Vec<Option<Taken>> = vec![None; inboxes.len()];
-        let mut left = sent.iter().filter(|&&sent| sent).count();
-        let deadline = Instant::now() + CHANGE_WAIT;
-        while left > 0 {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            let Ok((index, taken)) = acks.recv_timeout(wait) else {
-                break;
-            };
-            if took[index].replace(taken).is_none() {
-                left -= 1;
-            }
-        }
-        let mut applied = Applied::default();
-        let mut waiting = 0;
-        for (index, took) in took.iter().enumerate() {
-            match took {
-                Some(taken) => {
-                    applied.edges += 1;
-                    applied.checks += taken.applied;
-                }
-                None if sent[index] && !inboxes[index].closed() => waiting += 1,
-                None => applied.dead += 1,
-            }
-        }
-        // The first edge that turned the change down, or took none of it,
-        // says why.
-        let failed = took.iter().enumerate().find_map(|(edge, took)| {
-            let taken = took.as_ref()?;
-            match &taken.refused {
-                Some(reason) => Some(ChangeError::Refused {
-                    edge,
-                    reason: reason.clone(),
-                }),
-                None if taken.applied == 0 => Some(ChangeError::NotApplied { edge }),
-                None => None,
-            }
-        });
-        if let Some(failed) = failed {
-            Err(failed)
-        } else if waiting > 0 {
-            Err(ChangeError::NotEverywhere { applied, waiting })
-        } else if applied.edges == 0 {
-            Err(ChangeError::NoEdge)
-        } else {
-            Ok(applied)
-        }
+        self.shared
+            .deliver(&self.wakers, &[what])
+            .pop()
+            .map_or(Err(ChangeError::NoEdge), |d| d.result())
     }
 
     /// Gives the token checks of every edge `keys`, the keys of the
     /// authentication extension, in place of those they hold: a key added
     /// there verifies tokens on every edge from then on, with no restart,
     /// and one left out is refused. Key material goes to each edge's own
-    /// checks and nowhere else. As [`Server::change_checks`] with `keys`.
+    /// checks and nowhere else.
+    ///
+    /// When the server keeps revokes in partition 0's log, the ids of keys
+    /// left out of `keys` that are not already retired there are written as
+    /// retired keys so every restart and every node of the group keeps
+    /// refusing them, without writing any key material.
     ///
     /// # Errors
     ///
     /// As [`Server::change_checks`]: [`ChangeError::NotApplied`] if `keys`
     /// is not of the type an edge's token check takes or an edge has none;
     /// [`ChangeError::Refused`], with [`ChangeRefusal::Rebound`], if `keys`
-    /// binds the id of a key the checks hold to another secret, which they
-    /// turn down: a new secret takes a new id.
+    /// binds the id of a key the checks hold to another secret, or with
+    /// [`ChangeRefusal::Retired`] if it brings back a retired key id: a new
+    /// secret takes a new id; [`ChangeError::NotWritten`] if the new keys
+    /// reached this node's edges but retiring the removed ids in partition
+    /// 0's log was refused (for example `NotLeader` on a backup), with the
+    /// unwritten ids in `keys` to pass to [`Server::retire_token_keys`] on
+    /// partition 0's primary.
     pub fn rotate_token_keys(&self, keys: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
-        self.change_checks(keys)
+        let what: Arc<dyn Any + Send + Sync> = Arc::new(keys);
+        let Some(delivery) = self.shared.deliver(&self.wakers, &[what]).pop() else {
+            return Err(ChangeError::NoEdge);
+        };
+        let applied = delivery.result()?;
+        if let Some(revokes) = &self.revokes {
+            let removed = revokes.unretired(delivery.ended_keys());
+            if !removed.is_empty() {
+                self.retire_unretired(revokes, removed)?;
+            }
+        }
+        Ok(applied)
+    }
+
+    /// Retires the token key ids in `keys` for good in partition 0's log
+    /// and waits for every edge of this node to take them in: every token
+    /// signed under those ids is refused, every subscription made under
+    /// them ends, and later rotations cannot add them back. Only the ids
+    /// are written, never key material. Ids already retired through this
+    /// node's feed are skipped, so a call whose outcome was unknown may be
+    /// tried again, for example through [`on_primary`](crate::on_primary)
+    /// with the `keys` returned in [`ChangeError::NotWritten`].
+    ///
+    /// On a server whose checks do not keep revokes in the log, sends a
+    /// [`RetireKey`] to every edge's checks directly.
+    ///
+    /// # Errors
+    ///
+    /// [`ChangeError::NotWritten`] if partition 0 refused the record, with
+    /// the key ids still unwritten in `keys`; otherwise as
+    /// [`Server::change_checks`].
+    pub fn retire_token_keys(&self, keys: &[u32]) -> Result<Applied, ChangeError> {
+        let Some(revokes) = &self.revokes else {
+            let mut last = None;
+            for &key in keys {
+                last = Some(self.change_checks(RetireKey::new(key))?);
+            }
+            return match last {
+                Some(applied) => Ok(applied),
+                None => self.idle_applied(),
+            };
+        };
+        let mut unique = keys.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let todo = revokes.unretired(unique);
+        if todo.is_empty() {
+            return self.idle_applied();
+        }
+        self.retire_unretired(revokes, todo)
+    }
+
+    fn idle_applied(&self) -> Result<Applied, ChangeError> {
+        let running = self.shared.running();
+        if running == 0 {
+            Err(ChangeError::NoEdge)
+        } else {
+            Ok(Applied {
+                edges: running,
+                checks: 0,
+                dead: self.shared.inboxes.len() - running,
+            })
+        }
+    }
+
+    fn retire_unretired(&self, revokes: &Revokes, keys: Vec<u32>) -> Result<Applied, ChangeError> {
+        const CHUNK: usize = (SYSTEM_BODY_MAX - 1) / (1 + 4 + 8);
+        let mut last = Applied::default();
+        for (offset, chunk) in keys.chunks(CHUNK).enumerate() {
+            let start = offset * CHUNK;
+            let entries = chunk
+                .iter()
+                .map(|key| (key.to_le_bytes().to_vec(), Timestamp(u64::MAX)))
+                .collect();
+            last = revokes
+                .write(KIND_RETIRE, entries, &self.shared)
+                .map_err(|refusal| ChangeError::NotWritten {
+                    refusal,
+                    keys: keys[start..].to_vec(),
+                })??;
+        }
+        Ok(last)
     }
 
     /// Revokes the token with the id `id` on every edge: the token checks
     /// refuse it from then on, at least until `until`, the time it would
     /// have expired anyway, and for as long as a token that passed when
-    /// they took the revoke could still pass; a token check with no cap on
-    /// lifetimes holds it until [`Server::unrevoke_token`]. Every
-    /// subscription made under it ends with a refusal that says it was
-    /// revoked. As [`Server::change_checks`] with a [`Revoke`].
+    /// they took the revoke could still pass (plus
+    /// [`ServerConfig::clock_skew`] when kept in the log); a token check
+    /// with no cap on lifetimes holds it until [`Server::unrevoke_token`].
+    /// Every subscription made under it ends with a refusal that says it
+    /// was revoked.
+    ///
+    /// When the server's checks take a freshness gate, the revoke is
+    /// written to partition 0's log and the call returns once the feed
+    /// thread has handed it to every edge of this node. Otherwise it runs
+    /// through [`Server::change_checks`] with a [`Revoke`].
     ///
     /// # Errors
     ///
     /// As [`Server::change_checks`]: [`ChangeError::Refused`], with
     /// [`ChangeRefusal::Passed`], if `until`, with the checks' leeway, has
     /// passed, since a token that expired then cannot pass now; with
-    /// [`ChangeRefusal::Full`] if the checks hold as many revoked ids as
-    /// they can and none has run out. The checks then do not hold the id,
-    /// though the subscriptions made under it end all the same: unrevoke
-    /// some ids, or retire the key the tokens were signed with instead,
-    /// which refuses all of them.
+    /// [`ChangeRefusal::Full`] if the table holds as many revoked ids as
+    /// it can and none has run out. In both cases nothing is written to the
+    /// log and the checks do not hold the id, though open subscriptions
+    /// made under it on this node end all the same: unrevoke some ids, or
+    /// retire the key the tokens were signed with instead, which refuses
+    /// all of them. [`ChangeError::NotWritten`] when partition 0 refused
+    /// the record for another reason, such as `NotLeader` on a backup.
     pub fn revoke_token(&self, id: [u8; 16], until: Timestamp) -> Result<Applied, ChangeError> {
-        self.change_checks(Revoke::new(id, until))
+        let Some((revokes, policy)) = self
+            .revokes
+            .as_ref()
+            .and_then(|r| r.revocation.map(|policy| (r, policy)))
+        else {
+            return self.change_checks(Revoke::new(id, until));
+        };
+        let end = match policy.end(until, self.shared.clock.wall(), revokes.skew) {
+            Ok(end) => end,
+            Err(reason) => {
+                let _ = self.change_checks(Hold::new(id, Timestamp(0)));
+                return Err(ChangeError::Refused { edge: 0, reason });
+            }
+        };
+        match revokes.write(KIND_REVOKE, vec![(id.to_vec(), end)], &self.shared) {
+            Ok(outcome) => outcome,
+            Err(refusal) if refusal.code == RefusalCode::TooLarge => {
+                let _ = self.change_checks(Hold::new(id, Timestamp(0)));
+                Err(ChangeError::Refused {
+                    edge: 0,
+                    reason: ChangeRefusal::Full,
+                })
+            }
+            Err(refusal) => Err(ChangeError::NotWritten {
+                refusal,
+                keys: Vec::new(),
+            }),
+        }
     }
 
     /// Takes the token with the id `id` again on every edge, which ends
     /// what [`Server::revoke_token`] began for it: the token checks pass it
     /// from then on, if it passes otherwise. Subscriptions the revoke ended
-    /// stay ended. As [`Server::change_checks`] with an [`Unrevoke`]. A
-    /// token check takes it whether or not it holds the id, so a call that
-    /// did not reach every edge can be made again.
+    /// stay ended. A token check takes it whether or not it holds the id,
+    /// so a call that did not reach every edge can be made again.
+    ///
+    /// When the server's checks keep revokes in partition 0's log, the
+    /// removal is written there and the call returns once the feed thread
+    /// has handed it to every edge of this node. Otherwise it runs through
+    /// [`Server::change_checks`] with an [`Unrevoke`].
     ///
     /// # Errors
     ///
-    /// As [`Server::change_checks`].
+    /// [`ChangeError::NotWritten`] when partition 0 refused the record;
+    /// otherwise as [`Server::change_checks`].
     pub fn unrevoke_token(&self, id: [u8; 16]) -> Result<Applied, ChangeError> {
-        self.change_checks(Unrevoke::new(id))
+        let Some(revokes) = self.revokes.as_ref().filter(|r| r.revocation.is_some()) else {
+            return self.change_checks(Unrevoke::new(id));
+        };
+        revokes
+            .write(KIND_REVOKE, vec![(id.to_vec(), Timestamp(0))], &self.shared)
+            .map_err(|refusal| ChangeError::NotWritten {
+                refusal,
+                keys: Vec::new(),
+            })?
     }
 
     /// Stops taking connections, closes each one once it has nothing on its
@@ -1381,6 +1670,9 @@ impl Server {
                     health.dead = Some("the edge's thread panicked as it ended".to_string());
                 }
             }
+        }
+        if let Some(thread) = self.feed.take() {
+            let _ = thread.join();
         }
         if let Some((admin, thread)) = admin
             && admin.wait_gone(began.checked_add(self.shared.config.shutdown_grace))
