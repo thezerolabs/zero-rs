@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use zr_core::{Refusal, RefusalCode, Timestamp};
 use zr_gateway::{
-    ChangeRefusal, Changed, Check, CheckCtx, Ends, Grant, Message, Revoke, Unrevoke, Verdict,
+    ChangeRefusal, Changed, Check, CheckCtx, Ends, Freshness, Grant, Hold, Message, RetireKey,
+    Revocation, Revoke, Unrevoke, Verdict,
 };
 
 use crate::failures::{DEFAULT_FAILURE_LIMIT, DEFAULT_MAX_SOURCES, FailureLimit, Failures, Source};
@@ -252,9 +253,12 @@ const SCHEME: &[u8] = b"bearer ";
 /// The rules read the token where it was decoded, on the stack, and the
 /// check's own memory: a few compares, a scan of the named listeners when
 /// the token names an audience or the listener's name is required, and one
-/// lookup in the revoked ids when the token has an id and some are revoked.
-/// Nothing is locked, nothing shared is read, and nothing is allocated
-/// beyond the principal and the tenant the message is given.
+/// lookup in the revoked ids when the token has an id and some are revoked,
+/// and a binary search of the retired keys when some are. Once a server has
+/// given it a [`Freshness`], each token costs one relaxed load of the word
+/// the server shares and a compare, before anything else. Nothing is
+/// locked, nothing else shared is read, and nothing is allocated beyond the
+/// principal and the tenant the message is given.
 #[derive(Clone, Debug)]
 pub struct TokenAuth {
     keys: Keys,
@@ -268,6 +272,12 @@ pub struct TokenAuth {
     /// What the last message checked was granted, if it passed with a
     /// token.
     last: Option<Grant>,
+    /// The ids of the keys retired for good, sorted: see
+    /// [`TokenAuth::retire_key`].
+    retired: Vec<u32>,
+    /// Whether this node's copy of the revokes is fresh enough to verify a
+    /// token, once the server has said how to tell: see [`Freshness`].
+    fresh: Option<Freshness>,
 }
 
 /// Why a listener could not be given a name.
@@ -328,6 +338,9 @@ pub enum SetKeysError {
     /// the held key signed would stay as if nothing had changed, and the
     /// key would never be refused as removed. A new secret takes a new id.
     Rebound(u32),
+    /// The keys hold a key under an id retired for good
+    /// ([`TokenAuth::retire_key`]). A new key takes a new id.
+    Retired(u32),
 }
 
 impl fmt::Display for SetKeysError {
@@ -336,6 +349,10 @@ impl fmt::Display for SetKeysError {
             SetKeysError::Rebound(id) => write!(
                 f,
                 "key {id} is held with another secret: give the new secret a new id"
+            ),
+            SetKeysError::Retired(id) => write!(
+                f,
+                "key {id} was retired for good: give the new key a new id"
             ),
         }
     }
@@ -363,6 +380,8 @@ impl TokenAuth {
             audiences: Vec::new(),
             revoked: Revoked::default(),
             last: None,
+            retired: Vec::new(),
+            fresh: None,
         }
     }
 
@@ -486,6 +505,40 @@ impl TokenAuth {
         self.revoked.insert(id, until, now, self.leeway)
     }
 
+    /// Refuses the token with id `id` while the wall clock is before
+    /// `end`, a revoke read back from the server's log with the end the
+    /// server gave it ([`Hold`]). Never fails: when
+    /// [`MAX_REVOKED`](crate::MAX_REVOKED) ids are held, of those and this
+    /// one the id whose time ends first is not held. An end that is not
+    /// later than `now` holds nothing, and holding an id again keeps the
+    /// later end.
+    pub fn hold(&mut self, id: TokenId, end: Timestamp, now: Timestamp) {
+        // The table holds an id for the leeway after its time; the end
+        // given already counts it.
+        let until = if end == FOREVER {
+            FOREVER
+        } else {
+            Timestamp(end.0.saturating_sub(self.leeway))
+        };
+        self.revoked.hold(id, until, now, self.leeway);
+    }
+
+    /// Retires the key with id `key` for good: every token it signed is
+    /// refused from now on, as one signed with an unknown key, the key is
+    /// dropped if it is held and is not the current one, and keys that hold
+    /// it again are turned down ([`SetKeysError::Retired`]). Only the id is
+    /// kept. Whether it was not retired already.
+    pub fn retire_key(&mut self, key: u32) -> bool {
+        let Err(at) = self.retired.binary_search(&key) else {
+            return false;
+        };
+        self.retired.insert(at, key);
+        if self.keys.current() != key {
+            let _ = self.keys.remove(key);
+        }
+        true
+    }
+
     /// Takes the token with id `id` again, if its id is held: it passes
     /// from then on, if it passes otherwise. Whether the id was held.
     pub fn unrevoke(&mut self, id: TokenId) -> bool {
@@ -502,10 +555,14 @@ impl TokenAuth {
     /// # Errors
     ///
     /// [`SetKeysError::Rebound`] when `keys` binds the id of a key held now
-    /// to another secret; the keys held stay as they were.
+    /// to another secret, and [`SetKeysError::Retired`] when they hold a
+    /// key under an id retired for good; the keys held stay as they were.
     pub fn set_keys(&mut self, keys: Keys) -> Result<(), SetKeysError> {
         if let Some(id) = self.keys.rebound(&keys) {
             return Err(SetKeysError::Rebound(id));
+        }
+        if let Some(id) = keys.ids().find(|id| self.retired.binary_search(id).is_ok()) {
+            return Err(SetKeysError::Retired(id));
         }
         self.keys = keys;
         Ok(())
@@ -589,6 +646,9 @@ impl TokenAuth {
     /// times, the claims it must carry, its audience, the revoked ids and
     /// the cap on its lifetime.
     fn judge(&self, view: &View<'_>, ctx: &CheckCtx<'_>) -> Result<(), TokenError> {
+        if !self.retired.is_empty() && self.retired.binary_search(&view.key).is_ok() {
+            return Err(TokenError::UnknownKey);
+        }
         view.check_times(ctx.wall, self.leeway)?;
         let named =
             if view.audience.is_some() || (self.require_claims && !self.audiences.is_empty()) {
@@ -652,6 +712,14 @@ impl Check for TokenAuth {
             }
             message.principal.clear();
             return Verdict::Pass;
+        }
+        // A node that cannot vouch for its copy of the revokes verifies no
+        // token: one relaxed load and a compare. Not counted against the
+        // source, which did nothing wrong.
+        if let Some(fresh) = &self.fresh
+            && !fresh.fresh(ctx.now)
+        {
+            return Verdict::Refuse(fresh.refusal());
         }
         // The count is looked at before the token is, so that a host past
         // its limit costs a lookup and nothing else (DX11501).
@@ -729,13 +797,21 @@ impl Check for TokenAuth {
     /// [`MAX_REVOKED`](crate::MAX_REVOKED) ids are held and none has run
     /// out ([`ChangeRefusal::Full`]). An unrevoke is applied whether or not
     /// the id is held, so that one that did not reach every edge core can
-    /// be sent again.
+    /// be sent again. Keys that hold a key under a retired id are refused
+    /// ([`ChangeRefusal::Retired`]).
     ///
-    /// Keys that remove some say that the subscriptions made under those
-    /// keys may end ([`Ends::Keys`]). Every other change says
-    /// [`Ends::Nothing`]: adding keys or unrevoking an id drops no grant,
-    /// and the gateway finds the subscriptions under a revoked id by the id
-    /// itself.
+    /// What the server reads back from its log is never refused: a
+    /// [`Hold`], held as [`TokenAuth::hold`] holds it, and a [`RetireKey`],
+    /// retired as [`TokenAuth::retire_key`] retires it. A [`Freshness`]
+    /// gates every token from then on: while it says the node's copy of the
+    /// revokes is not fresh, a message with a token is refused
+    /// `Unavailable` with its retry hint, before the token is read.
+    ///
+    /// Keys that remove some, and a retired key, say that the subscriptions
+    /// made under those keys may end ([`Ends::Keys`]). Every other change
+    /// says [`Ends::Nothing`]: adding keys or unrevoking an id drops no
+    /// grant, and the gateway finds the subscriptions under a revoked or
+    /// held id by the id itself.
     fn change(&mut self, change: &dyn Any, wall: Timestamp) -> Changed {
         if let Some(keys) = change.downcast_ref::<Keys>() {
             let removed: Vec<u32> = self.keys.ids().filter(|&id| !keys.contains(id)).collect();
@@ -743,6 +819,7 @@ impl Check for TokenAuth {
                 Ok(()) if removed.is_empty() => Changed::Applied(Ends::Nothing),
                 Ok(()) => Changed::Applied(Ends::Keys(removed)),
                 Err(SetKeysError::Rebound(key)) => Changed::Refused(ChangeRefusal::Rebound { key }),
+                Err(SetKeysError::Retired(key)) => Changed::Refused(ChangeRefusal::Retired { key }),
             };
         }
         if let Some(revoke) = change.downcast_ref::<Revoke>() {
@@ -756,14 +833,35 @@ impl Check for TokenAuth {
             self.unrevoke(TokenId::new(unrevoke.id));
             return Changed::Applied(Ends::Nothing);
         }
+        if let Some(hold) = change.downcast_ref::<Hold>() {
+            self.hold(TokenId::new(hold.id), hold.end, wall);
+            return Changed::Applied(Ends::Nothing);
+        }
+        if let Some(retire) = change.downcast_ref::<RetireKey>() {
+            self.retire_key(retire.key);
+            return Changed::Applied(Ends::Keys(vec![retire.key]));
+        }
+        if let Some(fresh) = change.downcast_ref::<Freshness>() {
+            self.fresh = Some(fresh.clone());
+            return Changed::Applied(Ends::Nothing);
+        }
         Changed::NotMine
     }
 
-    /// False for a grant whose key this check no longer has, or whose id
-    /// it has revoked: the subscriptions made under that token end. A
-    /// lookup in the keys and one in the revoked ids, with no allocation.
+    /// The cap on lifetimes and the leeway: a revoke kept in the server's
+    /// log is held as long as [`TokenAuth::revoke`] holds one.
+    fn revocation(&self) -> Option<Revocation> {
+        Some(Revocation::new(self.max_lifetime, self.leeway))
+    }
+
+    /// False for a grant whose key this check no longer has or has
+    /// retired, or whose id it has revoked: the subscriptions made under
+    /// that token end. Lookups in the keys, the retired keys and the
+    /// revoked ids, with no allocation.
     fn holds(&self, grant: &Grant) -> bool {
-        grant.key.is_none_or(|key| self.keys.contains(key))
+        grant
+            .key
+            .is_none_or(|key| self.keys.contains(key) && self.retired.binary_search(&key).is_err())
             && grant
                 .id
                 .is_none_or(|id| !self.revoked.contains(&TokenId::new(id)))

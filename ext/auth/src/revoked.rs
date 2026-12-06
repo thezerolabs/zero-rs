@@ -135,6 +135,26 @@ impl Revoked {
         Ok(())
     }
 
+    /// Revokes `id` as [`Revoked::insert`] does, but never fails: when the
+    /// table is full, of the ids held and this one, the one whose time ends
+    /// first is not held, being the closest to running out anyway. For a
+    /// revoke read back from the server's log, which was already made.
+    pub(crate) fn hold(&mut self, id: TokenId, until: Timestamp, now: Timestamp, leeway: u64) {
+        if self.insert(id, until, now, leeway).is_ok() {
+            return;
+        }
+        // Full, and the id is not held: every id held is live.
+        let Some((&first, &ends)) = self.ids.iter().min_by_key(|&(_, until)| *until) else {
+            return;
+        };
+        if ends >= until {
+            return;
+        }
+        self.ids.remove(&first);
+        self.ids.insert(u128::from_le_bytes(*id.as_bytes()), until);
+        self.earliest = self.ids.values().copied().min().unwrap_or(Timestamp(0));
+    }
+
     /// Forgets `id`. Whether it was held. The earliest time held stays
     /// what it was, which is no later than any left.
     pub(crate) fn remove(&mut self, id: &TokenId) -> bool {
