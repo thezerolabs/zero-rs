@@ -203,6 +203,7 @@
 pub mod ctl;
 mod group;
 mod inbox;
+mod promise;
 mod replay;
 mod stream;
 #[cfg(feature = "tls")]
@@ -218,13 +219,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use zr_wire::{ClientCodec, ClientEvent};
+use zr_wire::{ClientCodec, ClientError as WireError, ClientEvent as WireEvent};
 
 use crate::inbox::Inbox;
+use crate::promise::PromiseState;
 use crate::replay::Replay;
 use crate::stream::Stream;
 
 pub use group::{DEFAULT_CONNECT_TIMEOUT, GroupClient};
+pub use promise::{ClientError, ClientEvent, OutboundExt, PromisedReply};
 
 /// The TLS library the client is built on, for its root store and its
 /// certificate and error types.
@@ -232,11 +235,12 @@ pub use group::{DEFAULT_CONNECT_TIMEOUT, GroupClient};
 pub use rustls;
 
 pub use zr_core::{
-    BlobRef, Fact, Follow, IdemKey, Lsn, Mark, Next, Place, Position, Refusal, RefusalCode, Run,
-    RunKind,
+    BlobRef, Fact, Follow, IdemKey, Lsn, Mark, Next, PartitionId, Place, Position, Promise,
+    Refusal, RefusalCode, Run, RunKind,
 };
+pub use zr_gateway::message::Promised;
 pub use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};
-pub use zr_wire::{ClientConfig, ClientError, FrameLimits};
+pub use zr_wire::{ClientConfig, FrameLimits};
 
 /// How many replies and pushes may wait to be received, unless
 /// [`Client::set_max_queued`] says otherwise.
@@ -353,12 +357,19 @@ enum Dial {
     },
 }
 
+/// Maximum retries on `NotCaughtUp` for a blocking call when no read timeout
+/// cuts the wait short earlier.
+const MAX_NOT_CAUGHT_UP_RETRIES: usize = 8;
+
 /// A subscription in place, kept to make it again.
 struct Sub {
     message: Box<Message>,
     /// Tracks the mark of the last push it had, or where it began, and the
     /// run that answered it.
     follow: Follow,
+    /// Last incarnation reported for this subscription's mark, sent back in
+    /// `after_incarnation` when reconnecting on a promise-capable connection.
+    incarnation: Option<u32>,
 }
 
 /// What a client that connects again keeps of what is in flight.
@@ -459,9 +470,13 @@ impl Again {
         let request = outbound.request;
         match &outbound.reply {
             Reply::Subscribed { mark } => {
+                let inc = outbound.promised.map(|p| p.incarnation);
                 if self.resuming.remove(&request) {
                     if let Some(sub) = self.subs.get_mut(&request) {
                         sub.follow.subscribed(*mark);
+                        if inc.is_some() {
+                            sub.incarnation = inc;
+                        }
                     }
                     return true;
                 }
@@ -473,13 +488,24 @@ impl Again {
                             None => Follow::new(),
                         };
                         follow.subscribed(*mark);
-                        self.subs.insert(request, Sub { message, follow });
+                        let incarnation = inc.or(message.after_incarnation);
+                        self.subs.insert(
+                            request,
+                            Sub {
+                                message,
+                                follow,
+                                incarnation,
+                            },
+                        );
                     }
                 }
             }
             Reply::Push { place, .. } => {
                 if let Some(sub) = self.subs.get_mut(&request) {
                     sub.follow.push(*place);
+                    if let Some(promised) = outbound.promised {
+                        sub.incarnation = Some(promised.incarnation);
+                    }
                 }
             }
             _ => self.forget(request),
@@ -562,6 +588,8 @@ pub struct Client {
     /// The requests the client has said, in `replay`, it may not send
     /// again.
     lost: BTreeSet<RequestId>,
+    /// Kept `Replicated` answers and incarnation-change loss tracking.
+    promises: PromiseState,
 }
 
 impl fmt::Debug for Client {
@@ -749,7 +777,7 @@ impl Client {
         stream.socket().set_write_timeout(Some(STALL_TICK))?;
         let mut client = Client {
             stream,
-            codec: ClientCodec::new(config.clone()),
+            codec: ClientCodec::asking(config.clone(), zr_wire::frame::CAP_PROMISE),
             inbox: Inbox::new(DEFAULT_MAX_QUEUED),
             autoflush: true,
             rbuf: vec![0; READ_BUF],
@@ -779,6 +807,7 @@ impl Client {
             awaiting_pong: None,
             replay: Replay::default(),
             lost: BTreeSet::new(),
+            promises: PromiseState::default(),
         };
         client.inbox.set_max_bytes(DEFAULT_MAX_QUEUED_BYTES);
         client.codec.hello().map_err(wire_error)?;
@@ -806,13 +835,13 @@ impl Client {
                 Err(error) => return Err(error),
             };
             match event {
-                Some(ClientEvent::GoAway { code, detail }) => {
+                Some(WireEvent::GoAway { code, detail }) => {
                     let error = self.wire_failure(ClientError::GoneAway { code, detail });
                     if self.codec.awaiting_hello() {
                         return Err(error);
                     }
                 }
-                Some(ClientEvent::Outbound(outbound)) => {
+                Some(WireEvent::Outbound(outbound)) => {
                     if self.inbox.is_full() {
                         return Err(self.queue_full());
                     }
@@ -1174,6 +1203,36 @@ impl Client {
         self.max_read_ahead = max.max(READ_BUF);
     }
 
+    /// Whether both sides negotiated promise framing (`CAP_PROMISE`) on the
+    /// active connection.
+    pub fn supports_promises(&self) -> bool {
+        self.codec.capabilities() & zr_wire::frame::CAP_PROMISE != 0
+    }
+
+    /// Number of `Replicated` command replies and opt-in memory-point query
+    /// answers currently kept waiting for durability confirmation.
+    pub fn kept_answers(&self) -> usize {
+        self.promises.kept_len()
+    }
+
+    /// Returns the next pending [`ClientEvent`] (such as [`ClientEvent::Lost`]),
+    /// if any.
+    pub fn poll_event(&mut self) -> Option<ClientEvent> {
+        self.promises.poll_event()
+    }
+
+    /// Drains and returns all pending [`ClientEvent`] notices in order.
+    pub fn take_events(&mut self) -> Vec<ClientEvent> {
+        self.promises.take_events()
+    }
+
+    /// Queues a message with an explicit requested [`Promise`] (for commands)
+    /// or read point (for queries and subscriptions), returning its request id.
+    pub fn send_with(&mut self, mut message: Message, promise: Promise) -> io::Result<RequestId> {
+        message.promise = Some(promise);
+        self.send(message)
+    }
+
     /// Queues a message and returns the request id it was given.
     ///
     /// The client chooses the id, whatever the message came with. The one
@@ -1189,11 +1248,15 @@ impl Client {
     pub fn send(&mut self, message: Message) -> io::Result<RequestId> {
         self.make_room()?;
         self.room_to_keep(1)?;
+        let sample_key = (!message.key.is_empty()).then(|| (message.kind, message.key.clone()));
         let kept = self.again.is_some().then(|| message.clone());
         let request = match self.codec.request(message) {
             Ok(request) => request,
             Err(error) => return Err(self.wire_failure(error)),
         };
+        if let Some((kind, key)) = sample_key {
+            self.promises.record_sent_key(request, kind, &key);
+        }
         if let (Some(again), Some(mut kept)) = (self.again.as_deref_mut(), kept) {
             kept.request = request;
             again.sent(kept);
@@ -1223,6 +1286,9 @@ impl Client {
             .then(|| messages.iter().map(|m| m.after.clone()).collect::<Vec<_>>());
         if let Err(error) = self.codec.request_batch(messages) {
             return Err(self.wire_failure(error));
+        }
+        for message in messages.iter() {
+            self.promises.record_sent(message.request, message);
         }
         if let Some(again) = self.again.as_deref_mut() {
             for (idx, message) in messages.iter().enumerate() {
@@ -1298,7 +1364,7 @@ impl Client {
             return Ok(outbound);
         }
         let received = self.wait(|event| match event {
-            ClientEvent::Outbound(outbound) => ControlFlow::Break(outbound),
+            WireEvent::Outbound(outbound) => ControlFlow::Break(outbound),
             other => ControlFlow::Continue(other),
         });
         let error = match received {
@@ -1316,7 +1382,7 @@ impl Client {
             return Ok(outbound);
         }
         while let Some(event) = self.replay.pop() {
-            if let ClientEvent::Outbound(outbound) = event {
+            if let WireEvent::Outbound(outbound) = event {
                 return Ok(outbound);
             }
             // The answer to a ping nobody is waiting for.
@@ -1335,11 +1401,186 @@ impl Client {
     /// received first, a request it sent is still with the server.
     /// [`last_request`](Client::last_request) says which request that was,
     /// and its reply is returned by [`recv`](Client::recv) when it comes.
+    ///
+    /// A `NotCaughtUp` refusal on a request that is safe to repeat is retried
+    /// after the server's retry hint; `PositionLost`, or `NotCaughtUp` once
+    /// retries or the read timeout are exhausted, is returned as an
+    /// [`io::Error`] carrying [`ClientError::PositionLost`] or
+    /// [`ClientError::NotCaughtUp`].
     pub fn call(&mut self, message: Message) -> io::Result<Reply> {
-        self.room_to_wait()?;
+        self.call_outbound(message).map(|outbound| outbound.reply)
+    }
+
+    /// Sends one message with an explicit requested [`Promise`] (for commands)
+    /// or read point (for queries and subscriptions) and waits for its reply,
+    /// returning both the reply and its promise wrapper metadata.
+    pub fn call_with(
+        &mut self,
+        mut message: Message,
+        promise: Promise,
+    ) -> io::Result<PromisedReply> {
+        message.promise = Some(promise);
+        self.call_outbound(message).map(PromisedReply::from)
+    }
+
+    /// Sends a query after `after` in `incarnation` at the read point `promise`
+    /// and waits for its answer and promise metadata.
+    pub fn query_after_in(
+        &mut self,
+        name: impl Into<Bytes>,
+        key: impl Into<Bytes>,
+        payload: impl Into<Bytes>,
+        after: Position,
+        incarnation: u32,
+        promise: Promise,
+    ) -> io::Result<PromisedReply> {
+        let mut msg = Message::query(0, name, key, payload).with_after(after);
+        msg.after_incarnation = Some(incarnation);
+        self.call_with(msg, promise)
+    }
+
+    /// Subscribes to `key` after `after` in `incarnation` at the read point
+    /// `promise` and waits for its first reply (`Subscribed` or refusal).
+    pub fn subscribe_after_in(
+        &mut self,
+        key: impl Into<Bytes>,
+        after: impl Into<Mark>,
+        incarnation: u32,
+        promise: Promise,
+    ) -> io::Result<(RequestId, PromisedReply)> {
+        let mark: Mark = after.into();
+        let after = if mark.fact().is_whole() && mark.run.is_none() {
+            After::Position(mark.position())
+        } else {
+            After::Mark(Box::new(mark))
+        };
+        let mut msg = Message::subscribe(0, key).with_after(after);
+        msg.after_incarnation = Some(incarnation);
+        msg.promise = Some(promise);
+        let outbound = self.call_outbound(msg)?;
+        Ok((outbound.request, PromisedReply::from(outbound)))
+    }
+
+    /// Waits until `lsn` in `incarnation` is durable on partition 0. For other
+    /// partitions on a multi-partition server, use [`Client::wait_durable_on`].
+    pub fn wait_durable(&mut self, incarnation: u32, lsn: Lsn) -> io::Result<()> {
+        self.wait_durable_on(Bytes::new(), 0, incarnation, lsn)
+            .map(|_| ())
+    }
+
+    /// Waits until `lsn` in `incarnation` is durable on `partition`, carrying
+    /// `key` for gateway partition routing checks.
+    pub fn wait_durable_on(
+        &mut self,
+        key: impl Into<Bytes>,
+        partition: PartitionId,
+        incarnation: u32,
+        lsn: Lsn,
+    ) -> io::Result<Position> {
+        let mut msg = Message::new(Kind::WaitDurable, 0).with_after(Position { partition, lsn });
+        msg.key = key.into();
+        msg.after_incarnation = Some(incarnation);
+        let outbound = self.call_outbound(msg)?;
+        match outbound.reply {
+            Reply::Durable { position, .. } => Ok(position),
+            Reply::Refused(r) => Err(io::Error::other(format!("{:?}: {}", r.code, r.detail))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected reply to wait_durable",
+            )),
+        }
+    }
+
+    /// Returns each closed `(incarnation, boundary)` strictly after `since`
+    /// (or all closed incarnations when `since` is `None`) on partition 0. For
+    /// other partitions on a multi-partition server, use
+    /// [`Client::boundaries_on`].
+    pub fn boundaries(&mut self, since: Option<u32>) -> io::Result<Vec<(u32, Lsn)>> {
+        self.boundaries_on(Bytes::new(), 0, since)
+    }
+
+    /// Returns each closed `(incarnation, boundary)` strictly after `since`
+    /// on `partition`, carrying `key` for gateway partition routing checks.
+    pub fn boundaries_on(
+        &mut self,
+        key: impl Into<Bytes>,
+        partition: PartitionId,
+        since: Option<u32>,
+    ) -> io::Result<Vec<(u32, Lsn)>> {
+        let mut msg = Message::new(Kind::Boundaries, 0).with_after(Position {
+            partition,
+            lsn: Lsn::ZERO,
+        });
+        msg.key = key.into();
+        msg.after_incarnation = since;
+        let outbound = self.call_outbound(msg)?;
+        match outbound.reply {
+            Reply::Boundaries { boundaries } => {
+                self.promises.apply_boundaries(partition, &boundaries);
+                Ok(boundaries)
+            }
+            Reply::Refused(r) => Err(io::Error::other(format!("{:?}: {}", r.code, r.detail))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected reply to boundaries",
+            )),
+        }
+    }
+
+    /// Sends one message and waits for its matching outbound reply, retrying
+    /// `NotCaughtUp` after the server's hint and turning `PositionLost` (and
+    /// exhausted `NotCaughtUp`) into [`ClientError`] values inside `io::Error`.
+    fn call_outbound(&mut self, mut message: Message) -> io::Result<Outbound> {
+        let started = Instant::now();
         let first = message.kind == Kind::Subscribe;
-        let request = self.send(message)?;
-        self.reply_to(request, first)
+        let retryable = message.safe_to_repeat();
+        let mut attempts = 0usize;
+        loop {
+            self.room_to_wait()?;
+            let saved = retryable.then(|| message.clone());
+            let request = self.send(message)?;
+            let outbound = self.outbound_to(request, first)?;
+            match &outbound.reply {
+                Reply::Refused(r) if r.code == RefusalCode::PositionLost => {
+                    if let (Some(incarnation), Some(boundary)) = (r.incarnation, r.boundary) {
+                        return Err(wire_error(ClientError::PositionLost {
+                            incarnation,
+                            boundary,
+                        }));
+                    }
+                    return Ok(outbound);
+                }
+                Reply::Refused(r) if r.code == RefusalCode::NotCaughtUp => {
+                    let incarnation = r.incarnation.unwrap_or(0);
+                    let hint = Duration::from_millis(u64::from(r.retry_after_ms));
+                    let can_retry = retryable && attempts < MAX_NOT_CAUGHT_UP_RETRIES;
+                    let sleep_for = match self.deadline(started) {
+                        Some(deadline) => {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                None
+                            } else {
+                                Some(hint.min(left))
+                            }
+                        }
+                        None => Some(hint),
+                    };
+                    if can_retry
+                        && let Some(wait) = sleep_for
+                        && let Some(again_msg) = saved
+                    {
+                        if !wait.is_zero() {
+                            thread::sleep(wait);
+                        }
+                        attempts += 1;
+                        message = again_msg;
+                        continue;
+                    }
+                    return Err(wire_error(ClientError::NotCaughtUp { incarnation }));
+                }
+                _ => return Ok(outbound),
+            }
+        }
     }
 
     /// Sends a command and waits for its reply: `Accepted`, `Rejected` or a
@@ -1396,7 +1637,7 @@ impl Client {
                 (at < replies.len() && replies[at].is_none()).then_some(at)
             };
             let waited = self.wait(|event| match event {
-                ClientEvent::Outbound(outbound)
+                WireEvent::Outbound(outbound)
                     if outbound.reply.is_final() && slot(outbound.request).is_some() =>
                 {
                     ControlFlow::Break(outbound)
@@ -1548,7 +1789,7 @@ impl Client {
         // A connection made again is sent the ping again.
         self.awaiting_pong = Some(body);
         let answered = self.wait(|event| match event {
-            ClientEvent::Pong(answer) if answer[..] == body => ControlFlow::Break(()),
+            WireEvent::Pong(answer) if answer[..] == body => ControlFlow::Break(()),
             other => ControlFlow::Continue(other),
         });
         self.awaiting_pong = None;
@@ -1709,15 +1950,21 @@ impl Client {
     /// Waits for a reply to `request`: the first one if `first`, otherwise
     /// the final one.
     fn reply_to(&mut self, request: RequestId, first: bool) -> io::Result<Reply> {
+        self.outbound_to(request, first)
+            .map(|outbound| outbound.reply)
+    }
+
+    /// Waits for an outbound message answering `request`.
+    fn outbound_to(&mut self, request: RequestId, first: bool) -> io::Result<Outbound> {
         let outbound = self.wait(|event| match event {
-            ClientEvent::Outbound(outbound)
+            WireEvent::Outbound(outbound)
                 if outbound.request == request && (first || outbound.reply.is_final()) =>
             {
                 ControlFlow::Break(outbound)
             }
             other => ControlFlow::Continue(other),
         })?;
-        self.delivered(outbound).map(|outbound| outbound.reply)
+        self.delivered(outbound)
     }
 
     /// Takes events from the server until `pick` breaks with what the caller
@@ -1732,7 +1979,7 @@ impl Client {
     /// still waiting: [`take_next`](Client::take_next) hands that out first.
     fn wait<T>(
         &mut self,
-        mut pick: impl FnMut(ClientEvent) -> ControlFlow<T, ClientEvent>,
+        mut pick: impl FnMut(WireEvent) -> ControlFlow<T, WireEvent>,
     ) -> io::Result<T> {
         if let Some(failure) = &self.failed
             && self.replay.is_empty()
@@ -1754,14 +2001,14 @@ impl Client {
                         continue;
                     }
                 };
-                if let ClientEvent::GoAway { code, detail } = event {
+                if let WireEvent::GoAway { code, detail } = event {
                     let error = self.wire_failure(ClientError::GoneAway { code, detail });
                     self.recover(error)?;
                     continue;
                 }
                 match pick(event) {
                     ControlFlow::Break(wanted) => return Ok(wanted),
-                    ControlFlow::Continue(ClientEvent::Outbound(outbound)) => {
+                    ControlFlow::Continue(WireEvent::Outbound(outbound)) => {
                         self.inbox.push(outbound);
                     }
                     // The answer to a ping nobody is waiting for.
@@ -1796,7 +2043,7 @@ impl Client {
     /// else one decoded from the bytes already read, if they hold one. A
     /// batch of replies is handed out one at a time, so the rest of one may
     /// be waiting in the codec when the bytes have all been used.
-    fn next_event(&mut self) -> io::Result<Option<ClientEvent>> {
+    fn next_event(&mut self) -> io::Result<Option<WireEvent>> {
         if let Some(event) = self.replay.pop() {
             return Ok(Some(event));
         }
@@ -1808,7 +2055,7 @@ impl Client {
 
     /// The next event decoded from the bytes already read, if they hold
     /// one, as [`next_event`](Client::next_event) has it after what is kept.
-    fn decode_read(&mut self) -> io::Result<Option<ClientEvent>> {
+    fn decode_read(&mut self) -> io::Result<Option<WireEvent>> {
         while self.rpos < self.rlen || self.codec.pending() > 0 {
             let mut input = &self.rbuf[self.rpos..self.rlen];
             let result = self.codec.receive(&mut input);
@@ -1826,11 +2073,14 @@ impl Client {
         Ok(None)
     }
 
-    /// Notes, for a client that connects again, what has come for a
-    /// request, and returns whether the event is for the caller.
-    fn noted(&mut self, event: &ClientEvent) -> bool {
+    /// Notes, for a client that connects again and for promise tracking, what
+    /// has come for a request, and returns whether the event is for the caller.
+    fn noted(&mut self, event: &WireEvent) -> bool {
+        if let WireEvent::Outbound(outbound) = event {
+            self.promises.observe(outbound);
+        }
         match (event, self.again.as_deref_mut()) {
-            (ClientEvent::Outbound(outbound), Some(again)) => again.note(outbound),
+            (WireEvent::Outbound(outbound), Some(again)) => again.note(outbound),
             _ => true,
         }
     }
@@ -1843,7 +2093,8 @@ impl Client {
     }
 
     /// Turns the client's own word for a request it may not send again
-    /// into the error the caller gets for it. Anything else is as it came.
+    /// into the error the caller gets for it, and resolves any incarnation
+    /// boundaries needed to report lost kept answers.
     fn delivered(&mut self, outbound: Outbound) -> io::Result<Outbound> {
         if let Reply::Refused(refusal) = &outbound.reply
             && refusal.code == RefusalCode::Unknown
@@ -1854,7 +2105,62 @@ impl Client {
                 why: refusal.detail.clone(),
             }));
         }
+        if self.promises.has_pending_boundaries() {
+            self.resolve_boundaries()?;
+        }
         Ok(outbound)
+    }
+
+    /// Sends one `boundaries` request per partition whose observed incarnation
+    /// advanced past a kept `Replicated` answer and records `ClientEvent::Lost`
+    /// for each entry strictly above its incarnation's boundary.
+    fn resolve_boundaries(&mut self) -> io::Result<()> {
+        if self.promises.resolving
+            || self.write_end.is_some()
+            || self.finished
+            || self.failed.is_some()
+            || !self.supports_promises()
+        {
+            return Ok(());
+        }
+        self.promises.resolving = true;
+        let saved_last = self.last_request;
+        let result = (|| -> io::Result<()> {
+            while let Some((partition, since, key)) = self.promises.next_pending_fetch() {
+                let mut msg = Message::new(Kind::Boundaries, 0).with_after(Position {
+                    partition,
+                    lsn: Lsn::ZERO,
+                });
+                msg.key = key;
+                msg.after_incarnation = since;
+                let request = match self.send(msg) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        self.promises.requeue_boundary(partition);
+                        return Err(error);
+                    }
+                };
+                let answer = match self.wait(|event| match event {
+                    WireEvent::Outbound(out) if out.request == request && out.reply.is_final() => {
+                        ControlFlow::Break(out)
+                    }
+                    other => ControlFlow::Continue(other),
+                }) {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        self.promises.requeue_boundary(partition);
+                        return Err(error);
+                    }
+                };
+                if let Reply::Boundaries { boundaries } = answer.reply {
+                    self.promises.apply_boundaries(partition, &boundaries);
+                }
+            }
+            Ok(())
+        })();
+        self.last_request = saved_last;
+        self.promises.resolving = false;
+        result
     }
 
     /// Decides what becomes of a connection that a call found failed with
@@ -1912,7 +2218,7 @@ impl Client {
                 again.forget(request);
                 let reply = Reply::Unsubscribed;
                 self.replay
-                    .push_event(ClientEvent::Outbound(Outbound::new(request, reply)));
+                    .push_event(WireEvent::Outbound(Outbound::new(request, reply)));
             }
             again.backlog.clear();
             if again.since.is_none() {
@@ -1920,6 +2226,7 @@ impl Client {
                 again.why = why;
             }
         }
+        self.promises.clear_in_flight_keys();
         self.down = true;
         self.failed = None;
         self.write_end = None;
@@ -1936,12 +2243,12 @@ impl Client {
             let result = self.codec.receive(&mut input);
             self.rpos = self.rlen - input.len();
             match result {
-                Ok(Some(event @ (ClientEvent::Outbound(_) | ClientEvent::Pong(_)))) => {
+                Ok(Some(event @ (WireEvent::Outbound(_) | WireEvent::Pong(_)))) => {
                     if self.noted(&event) {
                         self.replay.push_event(event);
                     }
                 }
-                Ok(Some(ClientEvent::GoAway { .. })) | Err(_) => break,
+                Ok(Some(WireEvent::GoAway { .. })) | Err(_) => break,
                 Ok(None) => {}
             }
         }
@@ -2070,7 +2377,8 @@ impl Client {
         // client set, which is never shorter.
         let _ = self.stream.socket().set_write_timeout(Some(tick));
         while let Some(outbound) = inbox.pop() {
-            self.replay.push_event(ClientEvent::Outbound(outbound));
+            self.promises.observe(&outbound);
+            self.replay.push_event(WireEvent::Outbound(outbound));
         }
         self.down = false;
         self.ping_due = None;
@@ -2117,18 +2425,19 @@ impl Client {
             let message = match (again.open.get(&request), again.subs.get(&request)) {
                 (Some(Some(message)), _) => Message::clone(message),
                 (_, Some(sub)) => {
-                    let message = Message::clone(&sub.message);
-                    match sub.follow.mark() {
-                        Some(mark) => message.with_after(mark),
-                        None => message,
+                    let mut message = Message::clone(&sub.message);
+                    if let Some(mark) = sub.follow.mark() {
+                        message = message.with_after(mark);
+                        message.after_incarnation = sub.incarnation;
                     }
+                    message
                 }
                 // Answered in the meantime.
                 _ => continue,
             };
             match self.codec.request_with_id(message) {
                 Ok(_) => {}
-                Err(ClientError::Request(error)) => {
+                Err(WireError::Request(error)) => {
                     again.forget(request);
                     self.lost.insert(request);
                     let why = format!("it could not be sent on the new connection: {error}");
@@ -2323,8 +2632,8 @@ impl Client {
     fn take_arrived(&mut self) -> io::Result<()> {
         while !self.inbox.is_full() {
             match self.next_event()? {
-                Some(ClientEvent::Outbound(outbound)) => self.inbox.push(outbound),
-                Some(ClientEvent::GoAway { code, detail }) => {
+                Some(WireEvent::Outbound(outbound)) => self.inbox.push(outbound),
+                Some(WireEvent::GoAway { code, detail }) => {
                     return Err(self.wire_failure(ClientError::GoneAway { code, detail }));
                 }
                 // The answer to a ping nobody is waiting for.
@@ -2546,11 +2855,11 @@ impl Client {
                 false => self.next_event(),
             };
             match event {
-                Ok(Some(ClientEvent::GoAway { code, detail })) => {
+                Ok(Some(WireEvent::GoAway { code, detail })) => {
                     return self.wire_failure(ClientError::GoneAway { code, detail });
                 }
                 Ok(Some(event)) if again => self.replay.push_event(event),
-                Ok(Some(ClientEvent::Outbound(outbound))) => self.inbox.push(outbound),
+                Ok(Some(WireEvent::Outbound(outbound))) => self.inbox.push(outbound),
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(error) => return error,
@@ -2561,7 +2870,8 @@ impl Client {
 
     /// Turns a protocol error into the error to return, and remembers it if
     /// it ends the connection.
-    fn wire_failure(&mut self, error: ClientError) -> io::Error {
+    fn wire_failure(&mut self, error: impl Into<ClientError>) -> io::Error {
+        let error = error.into();
         if error.is_fatal() {
             self.failed = Some(Failure::Wire(error.clone()));
         }
@@ -2755,7 +3065,7 @@ impl Pipeline<'_> {
         while self.in_flight > most {
             let open = &self.open;
             let outbound = self.client.wait(|event| match event {
-                ClientEvent::Outbound(outbound)
+                WireEvent::Outbound(outbound)
                     if answers(&outbound.reply) && open.contains_key(&outbound.request) =>
                 {
                     ControlFlow::Break(outbound)
@@ -2811,7 +3121,8 @@ fn answers(reply: &Reply) -> bool {
 }
 
 /// The `io::Error` for a protocol error, which it carries inside.
-fn wire_error(error: ClientError) -> io::Error {
+fn wire_error(error: impl Into<ClientError>) -> io::Error {
+    let error = error.into();
     let kind = match &error {
         ClientError::Request(_) => io::ErrorKind::InvalidInput,
         ClientError::OutputFull { .. } => io::ErrorKind::WouldBlock,
@@ -2820,6 +3131,8 @@ fn wire_error(error: ClientError) -> io::Error {
             io::ErrorKind::ConnectionAborted
         }
         ClientError::Truncated => io::ErrorKind::UnexpectedEof,
+        ClientError::PositionLost { .. } => io::ErrorKind::NotFound,
+        ClientError::NotCaughtUp { .. } => io::ErrorKind::Interrupted,
     };
     io::Error::new(kind, error)
 }
