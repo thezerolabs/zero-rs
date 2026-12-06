@@ -4953,6 +4953,49 @@ mod tests {
         assert_eq!(e.assigned(), Lsn(1));
     }
 
+    /// An engine of [`Loud`] on an empty log that takes `max` bytes in one
+    /// append.
+    fn loud(max: usize) -> Engine<Loud, u64, ()> {
+        let cfg = EngineConfig::default();
+        let core = Core::new(Arc::new(Loud), 0, cfg.idem_entries, cfg.idem_bytes);
+        let log = Box::new(MemLog::with_max_batch(max));
+        Engine::from_core_in(core, (), log, cfg, false).unwrap()
+    }
+
+    /// The buffer each reply is encoded into keeps no more room than the
+    /// fact buffer's bound from one command to the next after a reply over
+    /// it is written.
+    #[test]
+    fn the_reply_buffer_keeps_no_more_than_its_bound_after_a_large_reply() {
+        let mut e = loud(64 << 20);
+        e.command(1, &Caller::key(b"a"), Some(IdemKey(1)), 8);
+        assert_eq!(e.assigned(), Lsn(1));
+        let kept = e.reply.capacity();
+        assert!((8..=ENCODED_KEEP).contains(&kept), "{kept}");
+
+        // A reply over the bound is written, and the buffer lets its room go.
+        e.command(2, &Caller::key(b"a"), Some(IdemKey(2)), ENCODED_KEEP + 1);
+        assert_eq!(e.assigned(), Lsn(2), "the large reply was written");
+        let kept = e.reply.capacity();
+        assert!(kept <= ENCODED_KEEP, "the reply buffer keeps {kept} bytes");
+
+        // One at the bound keeps it.
+        e.command(3, &Caller::key(b"a"), Some(IdemKey(3)), ENCODED_KEEP);
+        assert_eq!(e.assigned(), Lsn(3));
+        assert_eq!(e.reply.capacity(), ENCODED_KEEP);
+    }
+
+    /// And after a reply over it is refused with its record, as too long for
+    /// the log.
+    #[test]
+    fn the_reply_buffer_keeps_no_more_than_its_bound_after_a_refused_reply() {
+        let mut e = loud(1 << 20);
+        e.command(1, &Caller::key(b"a"), Some(IdemKey(1)), 4 << 20);
+        assert_eq!(e.assigned(), Lsn(0), "the record was refused");
+        let kept = e.reply.capacity();
+        assert!(kept <= ENCODED_KEEP, "the reply buffer keeps {kept} bytes");
+    }
+
     /// The records in the batch being built, how many there are, and their
     /// bytes.
     fn building(e: &E) -> (Vec<Vec<u8>>, usize, usize) {
