@@ -947,7 +947,10 @@ impl<H: HttpHandler> H1Carrier<H> {
             head.push(b'\n');
         }
         self.queue(head.into());
-        self.response_at = self.request_at.take();
+        let started = self.request_at.take();
+        if self.response_at.is_none() {
+            self.response_at = started;
+        }
         self.incoming = None;
         self.deadline = None;
         self.phase = Phase::Closing;
@@ -1274,6 +1277,9 @@ impl<H: HttpHandler> Carrier for H1Carrier<H> {
         }
         if self.head_started || !self.inbuf.is_empty() {
             let head_only = self.inbuf.starts_with(b"HEAD ");
+            if self.request_at.is_none() {
+                self.request_at = self.buf_at.take().or(Some(now));
+            }
             self.inbuf = BytesMut::new();
             self.scanned = 0;
             self.head_started = false;

@@ -506,7 +506,13 @@ impl<A: App> PartFollowers<A> {
             .due(now)
             .into_iter()
             .chain(self.replica_wait.due(now))
-            .chain(self.waits.iter().filter_map(|wait| wait.due(now)))
+            .chain(
+                self.waits
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| !self.others.get(*at).is_some_and(|f| f.is_cut()))
+                    .filter_map(|(_, wait)| wait.due(now)),
+            )
             .min()
     }
 
@@ -748,8 +754,8 @@ impl<A: App> PartFollowers<A> {
         }
         self.observe_all(now);
         let mut progress = false;
-        let mut replica_ok = true;
-        if !self.replica_wait.waits(now) {
+        let mut replica_ok = !self.replica_wait.waits(now);
+        if replica_ok {
             match guarded(|| self.restart(shared)) {
                 Ok(Ok(started)) => {
                     if started {
@@ -809,7 +815,7 @@ impl<A: App> PartFollowers<A> {
             if self.left_at_shutdown(shared) {
                 break;
             }
-            if self.waits[at].waits(now) {
+            if self.others[at].is_cut() || self.waits[at].waits(now) {
                 continue;
             }
             let before = self.others[at].lag_from();
@@ -963,10 +969,6 @@ impl<A: App> PartFollowers<A> {
                     slot.set_cut(true);
                 }
                 self.set_note(shared, &name, Some(msg));
-                if self.waits.len() <= at {
-                    self.waits.resize(at + 1, Backoff::default());
-                }
-                self.waits[at].failed(Instant::now());
             }
         }
     }

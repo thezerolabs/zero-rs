@@ -3548,6 +3548,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let lsn = match self.write_record(key, None, Some(id), b"") {
             Ok(lsn) => lsn,
             Err((Cause::Record | Cause::Limit, _)) => {
+                if self.core.is_poisoned() {
+                    return false;
+                }
                 // What the timer led to can never be written, on this tick or
                 // a later one: its record is longer than the log takes in one
                 // append. The timer is recorded as fired with nothing else,

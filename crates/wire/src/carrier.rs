@@ -459,7 +459,7 @@ impl WireCarrier {
         while self.send(conn, Some(gateway), now) && self.take_input(conn, gateway, now, &mut buf) {
         }
         self.charge_held(conn, gateway, now);
-        self.settle(conn, now);
+        self.settle(conn, gateway, now);
     }
 
     /// The bytes the connection holds for the client: part of a frame that
@@ -856,11 +856,10 @@ impl WireCarrier {
             } => {
                 self.sent(request);
                 if self.phase == Phase::Draining {
-                    self.refuse_ending(
+                    self.refuse(
                         request,
                         Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
                         started,
-                        gateway,
                     );
                     return;
                 }
@@ -884,11 +883,10 @@ impl WireCarrier {
             } => {
                 self.sent(request);
                 if self.phase == Phase::Draining {
-                    self.refuse_ending(
+                    self.refuse(
                         request,
                         Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
                         started,
-                        gateway,
                     );
                     return;
                 }
@@ -1045,11 +1043,10 @@ impl WireCarrier {
         let kind = message.kind;
         let new_id = self.sent(request);
         if self.phase == Phase::Draining {
-            self.refuse_ending(
+            self.refuse(
                 request,
                 Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
                 started,
-                gateway,
             );
             return;
         }
@@ -1494,13 +1491,13 @@ impl WireCarrier {
     }
 
     /// Looks at where things stand once nothing more can be sent or read.
-    fn settle(&mut self, conn: &mut dyn Connection, now: Nanos) {
+    fn settle(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
         if self.phase == Phase::Draining {
             self.arriving = None;
             self.idle_at = None;
             if self.in_flight == 0 {
                 self.begin_closing(RefusalCode::ShuttingDown, SHUTTING_DOWN, now);
-                self.send(conn, now);
+                self.send(conn, Some(gateway), now);
             }
             return;
         }

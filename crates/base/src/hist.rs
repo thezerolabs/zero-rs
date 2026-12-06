@@ -333,16 +333,30 @@ impl AtomicHistogram {
         dst.total += added;
         let max = self.max.load(relaxed);
         let min = self.min.load(relaxed);
-        let lo = self.sum_lo.load(relaxed);
-        let hi = self.sum_hi.load(relaxed);
+        let (mut hi, mut lo) = (0u64, 0u64);
+        for _ in 0..4 {
+            let h1 = self.sum_hi.load(relaxed);
+            let l = self.sum_lo.load(relaxed);
+            let h2 = self.sum_hi.load(relaxed);
+            hi = h2;
+            lo = l;
+            if h1 == h2 {
+                break;
+            }
+        }
         dst.sum = dst
             .sum
             .wrapping_add((u128::from(hi) << 64) | u128::from(lo));
         let high_low = lower(highest);
         let eff_max = max.max(high_low);
         dst.max = dst.max.max(eff_max);
-        let low_low = lower(lowest.unwrap_or(0));
-        dst.min = dst.min.min(if min <= eff_max { min } else { low_low });
+        let low_idx = lowest.unwrap_or(0);
+        let low_bound = upper(low_idx).min(eff_max);
+        dst.min = dst.min.min(if min <= low_bound {
+            min
+        } else {
+            lower(low_idx)
+        });
     }
 
     /// Copies the samples currently visible in this histogram into a plain
