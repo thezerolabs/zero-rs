@@ -1606,6 +1606,134 @@ impl Drop for UringFile {
     }
 }
 
+/// The completion of the poll that holds a directory sync back in the
+/// tests ([`crate::std_fs::gate_next_dir_sync`]).
+#[cfg(test)]
+const GATE: u64 = 4;
+
+/// A sync of a directory through an io_uring of its own
+/// ([`Dir::begin_sync`](crate::Dir::begin_sync)): an fsync of the
+/// directory's descriptor, which the kernel runs on a thread of its own,
+/// as `Dir::sync` does on Linux in either [`SyncMode`](crate::SyncMode).
+/// The ring is set up plainly, with none of [`RingSetup`]'s levels: the
+/// kernel posts the completion itself, so any thread may look for it, and
+/// a directory sync is rare enough that its ring is made for it.
+pub(crate) struct DirSync {
+    ring: IoUring,
+    /// The directory, open while the sync may be on its way: the kernel
+    /// may look its descriptor up only when it starts the sync.
+    dir: Option<fs::File>,
+    /// Whether the outcome has been given.
+    told: bool,
+    /// What holds the sync back, in the tests.
+    #[cfg(test)]
+    _gate: Option<crate::std_fs::DirSyncGate>,
+}
+
+impl DirSync {
+    /// Begins the sync of the directory open as `dir`. Where no ring can be
+    /// made, or the kernel takes nothing, nothing is on its way, and `dir`
+    /// comes back.
+    pub(crate) fn begin(dir: fs::File) -> Result<DirSync, fs::File> {
+        let Ok(mut ring) = IoUring::new(ENTRIES) else {
+            return Err(dir);
+        };
+        #[cfg(test)]
+        let gate = crate::std_fs::take_dir_sync_gate();
+        let fsync = opcode::Fsync::new(types::Fd(dir.as_raw_fd()))
+            .build()
+            .user_data(SYNC);
+        let queued = {
+            let mut queue = ring.submission();
+            #[cfg(test)]
+            if let Some(gate) = &gate {
+                // The fsync is linked to a poll of the gate: it starts once
+                // the gate has a byte to read.
+                let poll = opcode::PollAdd::new(types::Fd(gate.as_raw_fd()), libc::POLLIN as u32)
+                    .build()
+                    .flags(squeue::Flags::IO_LINK)
+                    .user_data(GATE);
+                // SAFETY: the poll refers to no memory of ours, and the
+                // socket it watches stays open while the sync does.
+                if unsafe { queue.push(&poll) }.is_err() {
+                    return Err(dir);
+                }
+            }
+            // SAFETY: the fsync refers to no memory of ours, and the
+            // directory's descriptor stays open while the sync may be on
+            // its way (see `Drop`).
+            unsafe { queue.push(&fsync) }.is_ok()
+        };
+        if !queued {
+            return Err(dir);
+        }
+        // What the kernel did not take is dropped with the ring, never run.
+        match ring.submit() {
+            Ok(taken) if taken > 0 => Ok(DirSync {
+                ring,
+                dir: Some(dir),
+                told: false,
+                #[cfg(test)]
+                _gate: gate,
+            }),
+            _ => Err(dir),
+        }
+    }
+}
+
+impl crate::fs::Pending for DirSync {
+    fn poll(&mut self) -> Option<io::Result<()>> {
+        if self.told {
+            return None;
+        }
+        let mut outcome = None;
+        for cqe in self.ring.completion() {
+            if cqe.user_data() == SYNC {
+                let result = cqe.result();
+                outcome = Some(if result < 0 {
+                    Err(io::Error::from_raw_os_error(-result))
+                } else {
+                    Ok(())
+                });
+            }
+        }
+        self.told = outcome.is_some();
+        outcome
+    }
+
+    /// Waits in the kernel for the completion, for [`RING_WAIT`] at most,
+    /// as a file's ring without a bell does: nothing but the kernel ends
+    /// the wait, so it stays short, and whatever else the thread waits for
+    /// waits that long at most.
+    fn wait(&mut self, timeout: Duration) {
+        if self.told || !self.ring.completion().is_empty() {
+            return;
+        }
+        let timeout = timeout.min(RING_WAIT);
+        if !self.ring.params().is_feature_ext_arg() {
+            std::thread::park_timeout(timeout);
+            return;
+        }
+        let ts = types::Timespec::from(timeout);
+        let args = types::SubmitArgs::new().timespec(&ts);
+        // Returns once the completion is in, at the timeout, or on a
+        // signal; `poll` says how things stand. The queue is empty: nothing
+        // is handed to the kernel.
+        let _ = self.ring.submitter().submit_with_args(1, &args);
+    }
+}
+
+impl Drop for DirSync {
+    fn drop(&mut self) {
+        // A sync never seen to end may not have looked the directory's
+        // descriptor up yet: it is left open rather than closed under the
+        // kernel, which could then sync whatever file took the number.
+        if !self.told {
+            std::mem::forget(self.dir.take());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

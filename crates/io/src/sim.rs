@@ -2417,6 +2417,31 @@ struct SimDir {
 }
 
 impl SimDir {
+    /// The sync of the directory, its faults and its effect, under the
+    /// disk's lock `d`.
+    fn synced(&self, d: &mut Disk) -> io::Result<()> {
+        d.dir_at(&self.path)?.stats.dir_syncs += 1;
+        d.stats.dir_syncs += 1;
+        if d.call_fails(&self.path, Call::DirSync) {
+            // The changes it covered are in doubt from now on, and no later
+            // sync brings back one that is forgotten here.
+            d.settle_names(&self.path);
+            d.settle_fresh(&self.path, false);
+            return Err(injected(Call::DirSync.name()));
+        }
+        d.settle_fresh(&self.path, true);
+        let dir = d.dir_at(&self.path)?;
+        // The changes since the last sync, made in order to what was durable
+        // then, which is what they were made to: the durable names become
+        // the current ones at a cost in what changed, not in how many names
+        // the directory holds. A log of a file per batch syncs its directory
+        // on every append.
+        for op in dir.ops.drain(..) {
+            op.apply(&mut dir.durable);
+        }
+        Ok(())
+    }
+
     /// A new handle on file `id`. The caller holds the disk's lock, and
     /// passes it in.
     fn handle(&self, d: &mut Disk, id: u64) -> Box<dyn File> {
@@ -2427,6 +2452,35 @@ impl SimDir {
             epoch: d.epoch,
             handle: d.next_handle,
         })
+    }
+}
+
+/// A sync of a directory begun with [`Dir::begin_sync`], done by the first
+/// poll once the clock has come to `due`.
+struct SimDirSync {
+    dir: SimDir,
+    due: Nanos,
+    /// The disk's epoch when the sync began: a crash since kills it.
+    epoch: u64,
+    /// Whether the outcome has been given.
+    told: bool,
+}
+
+impl Pending for SimDirSync {
+    fn poll(&mut self) -> Option<io::Result<()>> {
+        if self.told {
+            return None;
+        }
+        let mut d = self.dir.disk.lock();
+        let outcome = if d.epoch != self.epoch {
+            Err(dead())
+        } else if d.clock.now() < self.due {
+            return None;
+        } else {
+            self.dir.synced(&mut d)
+        };
+        self.told = true;
+        Some(outcome)
     }
 }
 
@@ -2573,26 +2627,31 @@ impl Dir for SimDir {
     fn sync(&self) -> io::Result<()> {
         let mut d = self.disk.lock();
         d.stall();
-        d.dir_at(&self.path)?.stats.dir_syncs += 1;
-        d.stats.dir_syncs += 1;
-        if d.call_fails(&self.path, Call::DirSync) {
-            // The changes it covered are in doubt from now on, and no later
-            // sync brings back one that is forgotten here.
-            d.settle_names(&self.path);
-            d.settle_fresh(&self.path, false);
-            return Err(injected(Call::DirSync.name()));
-        }
-        d.settle_fresh(&self.path, true);
-        let dir = d.dir_at(&self.path)?;
-        // The changes since the last sync, made in order to what was durable
-        // then, which is what they were made to: the durable names become
-        // the current ones at a cost in what changed, not in how many names
-        // the directory holds. A log of a file per batch syncs its directory
-        // on every append.
-        for op in dir.ops.drain(..) {
-            op.apply(&mut dir.durable);
-        }
-        Ok(())
+        self.synced(&mut d)
+    }
+
+    /// Syncs the directory away from the caller, as a write-and-sync of one
+    /// of its files is made: the sync is done, with its faults and its
+    /// effect, by the first poll once the clock has come to its time, drawn
+    /// from [`Faults::latency`] as a write-and-sync's is. Until then a
+    /// crash finds it not done, and the names it would have made durable
+    /// are in doubt, as every name not yet synced is. Polled after a crash,
+    /// it fails, as a handle does.
+    fn begin_sync(&self) -> Box<dyn Pending> {
+        let mut d = self.disk.lock();
+        let (lo, hi) = d.faults.latency;
+        let due = d.clock.now() + d.rng.range(lo.min(hi), hi.max(lo));
+        let epoch = d.epoch;
+        drop(d);
+        Box::new(SimDirSync {
+            dir: SimDir {
+                disk: self.disk.clone(),
+                path: self.path.clone(),
+            },
+            due,
+            epoch,
+            told: false,
+        })
     }
 
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
@@ -4633,6 +4692,106 @@ mod tests {
         f.write_at(0, content).unwrap();
         f.sync().unwrap();
         dir.sync().unwrap();
+    }
+
+    /// A disk that keeps nothing unsynced of file writes at a crash, whose
+    /// write-and-syncs and directory syncs begun take 1 µs, with the file `a`
+    /// durable in the directory `d` and renamed to `b` since its last sync.
+    fn renamed_unsynced(seed: u64) -> (SimDisk, SimClock, Arc<dyn Dir>) {
+        let (disk, clock) = losing(
+            seed,
+            Faults {
+                latency: (1_000, 1_000),
+                ..Faults::default()
+            },
+        );
+        let dir = disk.dir("d");
+        durable_file(&dir, "a", &[1; 10]);
+        dir.rename("a", "b").unwrap();
+        (disk, clock, dir)
+    }
+
+    #[test]
+    fn a_directory_sync_begun_is_done_by_the_first_poll_once_its_time_has_come_and_not_before() {
+        let (disk, clock, dir) = renamed_unsynced(3);
+        let synced = disk.stats().dir_syncs;
+        let mut sync = dir.begin_sync();
+        assert!(sync.poll().is_none(), "its time has not come");
+        assert_eq!(disk.stats().dir_syncs, synced, "nothing synced yet");
+        assert_eq!(disk.durable_names("d"), vec!["a"]);
+        clock.advance(1_000);
+        assert!(sync.poll().expect("its time has come").is_ok());
+        assert!(sync.poll().is_none(), "told once");
+        assert_eq!(disk.stats().dir_syncs, synced + 1);
+        assert_eq!(disk.durable_names("d"), vec!["b"]);
+        disk.crash();
+        assert_eq!(
+            disk.read_file("d", "b"),
+            Some(vec![1; 10]),
+            "renamed for good"
+        );
+        assert_eq!(disk.read_file("d", "a"), None);
+    }
+
+    #[test]
+    fn a_directory_sync_not_done_at_a_crash_saves_nothing_and_fails_when_polled() {
+        let mut lost = 0;
+        for seed in 0..100 {
+            let (disk, clock, dir) = renamed_unsynced(seed);
+            let synced = disk.stats().dir_syncs;
+            let mut sync = dir.begin_sync();
+            assert_eq!(disk.durable_names("d"), vec!["a"]);
+            disk.crash();
+            clock.advance(1_000);
+            assert!(sync.poll().expect("told at once").is_err());
+            assert!(sync.poll().is_none(), "told once");
+            assert_eq!(disk.stats().dir_syncs, synced, "never synced");
+            match (disk.read_file("d", "a"), disk.read_file("d", "b")) {
+                (Some(a), None) => {
+                    assert_eq!(a, vec![1; 10]);
+                    lost += 1;
+                }
+                (None, Some(b)) => assert_eq!(b, vec![1; 10]),
+                other => panic!("seed {seed}: unexpected names after crash: {other:?}"),
+            }
+        }
+        assert!(
+            lost > 0 && lost < 100,
+            "an unsynced rename survives only sometimes: lost {lost} of 100"
+        );
+    }
+
+    #[test]
+    fn a_directory_sync_begun_that_fails_fails_when_done_and_leaves_its_changes_in_doubt() {
+        let mut lost = 0;
+        for seed in 0..100 {
+            let (disk, clock, dir) = renamed_unsynced(seed);
+            disk.set_faults(Faults {
+                latency: (1_000, 1_000),
+                crash_keep: (0, 1),
+                crash_tear: (0, 1),
+                dir_sync_fail: (1, 1),
+                ..Faults::default()
+            });
+            let mut sync = dir.begin_sync();
+            assert!(sync.poll().is_none(), "its time has not come");
+            clock.advance(1_000);
+            assert!(sync.poll().expect("its time has come").is_err());
+            assert!(sync.poll().is_none(), "told once");
+            disk.set_faults(Faults::default());
+            dir.sync().unwrap();
+            disk.crash();
+            if disk.read_file("d", "a") == Some(vec![1; 10]) {
+                assert_eq!(disk.read_file("d", "b"), None);
+                lost += 1;
+            } else {
+                assert_eq!(disk.read_file("d", "b"), Some(vec![1; 10]));
+            }
+        }
+        assert!(
+            lost > 0 && lost < 100,
+            "a rename covered by a failed sync stays in doubt: lost {lost} of 100"
+        );
     }
 
     #[test]

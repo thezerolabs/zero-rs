@@ -147,6 +147,31 @@ fn check_writes_in_flight(k: usize) -> io::Result<()> {
     ))
 }
 
+/// What holds back the next directory sync this thread begins, in the
+/// tests: the sync starts once the other end of the socket is given a
+/// byte, so a test sees it still on its way when `Dir::begin_sync`
+/// returns, whatever the machine's speed.
+#[cfg(test)]
+pub(crate) type DirSyncGate = Arc<std::os::unix::net::UnixStream>;
+
+#[cfg(test)]
+thread_local! {
+    static DIR_SYNC_GATE: std::cell::RefCell<Option<DirSyncGate>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Holds back the next directory sync this thread begins behind `gate`.
+#[cfg(test)]
+pub(crate) fn gate_next_dir_sync(gate: DirSyncGate) {
+    DIR_SYNC_GATE.with(|next| *next.borrow_mut() = Some(gate));
+}
+
+/// The gate set for the next directory sync this thread begins, if any.
+#[cfg(test)]
+pub(crate) fn take_dir_sync_gate() -> Option<DirSyncGate> {
+    DIR_SYNC_GATE.with(|next| next.borrow_mut().take())
+}
+
 thread_local! {
     /// Where the kernel's threads that work for this thread's rings are
     /// kept, if anywhere ([`keep_ring_workers_on`]).
@@ -272,6 +297,12 @@ pub struct StdStats {
     /// by their name, at their first asynchronous write, they were not
     /// there, or another file was.
     pub in_flight_refused: u64,
+    /// Directory syncs begun away from the calling thread through an
+    /// io_uring of their own ([`Dir::begin_sync`]).
+    pub ring_dir_syncs: u64,
+    /// Directory syncs begun away from the calling thread on the
+    /// directory's helper thread ([`Dir::begin_sync`]).
+    pub thread_dir_syncs: u64,
 }
 
 /// The counts behind [`StdStats`], shared by a directory, the directories
@@ -295,6 +326,8 @@ pub(crate) struct Counters {
     pub(crate) ring_workers_refused: AtomicU64,
     pub(crate) most_writes_in_flight: AtomicU64,
     pub(crate) in_flight_refused: AtomicU64,
+    pub(crate) ring_dir_syncs: AtomicU64,
+    pub(crate) thread_dir_syncs: AtomicU64,
 }
 
 impl Counters {
@@ -317,6 +350,8 @@ impl Counters {
             ring_workers_refused: self.ring_workers_refused.load(Relaxed),
             most_writes_in_flight: self.most_writes_in_flight.load(Relaxed),
             in_flight_refused: self.in_flight_refused.load(Relaxed),
+            ring_dir_syncs: self.ring_dir_syncs.load(Relaxed),
+            thread_dir_syncs: self.thread_dir_syncs.load(Relaxed),
         }
     }
 }
@@ -761,7 +796,11 @@ fn os_sync(file: &fs::File) -> io::Result<()> {
 }
 
 fn sync_dir(path: &Path, mode: SyncMode) -> io::Result<()> {
-    let dir = fs::File::open(path)?;
+    sync_dir_file(&fs::File::open(path)?, mode)
+}
+
+/// Syncs the directory open as `dir` as `mode` says.
+fn sync_dir_file(dir: &fs::File, mode: SyncMode) -> io::Result<()> {
     sync_dir_with(
         mode,
         || dir.sync_all(),
@@ -880,6 +919,37 @@ impl Dir for StdDir {
 
     fn sync(&self) -> io::Result<()> {
         sync_dir(&self.path, self.opts.sync)
+    }
+
+    /// Syncs the directory away from the calling thread, as `sync` does:
+    /// through an io_uring of its own, an fsync of the directory, where the
+    /// directory's files use io_uring and a ring can be made; on the
+    /// directory's helper thread otherwise, which unparks the thread that
+    /// began the sync once it is done. Only opening the directory happens
+    /// on the calling thread.
+    fn begin_sync(&self) -> Box<dyn Pending> {
+        let dir = match fs::File::open(&self.path) {
+            Ok(dir) => dir,
+            Err(e) => return Box::new(Ready(Some(Err(e)))),
+        };
+        #[cfg(target_os = "linux")]
+        let dir = if self.uring {
+            // A ring that cannot be made, or that takes nothing, started
+            // nothing: the helper thread syncs instead.
+            match crate::uring::DirSync::begin(dir) {
+                Ok(sync) => {
+                    self.counters.ring_dir_syncs.fetch_add(1, Relaxed);
+                    return Box::new(sync);
+                }
+                Err(dir) => dir,
+            }
+        } else {
+            dir
+        };
+        match self.begin_thread_sync(dir) {
+            Ok(sync) => Box::new(sync),
+            Err(e) => Box::new(Ready(Some(Err(e)))),
+        }
     }
 
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
@@ -1183,6 +1253,91 @@ fn preparer_died() -> io::Error {
     io::Error::other("the preparing thread died")
 }
 
+impl StdDir {
+    /// Hands the sync of the directory, open as `dir`, to the directory's
+    /// helper thread.
+    fn begin_thread_sync(&self, dir: fs::File) -> io::Result<DirSyncing> {
+        let jobs = self
+            .syncer
+            .jobs(self.opts.sync, &self.counters, &self.flush)?;
+        // The sync's own channel: one outcome, so the helper never waits on
+        // it.
+        let (reply, done) = mpsc::sync_channel(1);
+        let job = Job {
+            file: Arc::new(dir),
+            offset: 0,
+            buf: IoBuf::new(),
+            owner: std::thread::current(),
+            reply,
+            dir: true,
+            #[cfg(test)]
+            gate: take_dir_sync_gate(),
+        };
+        if jobs.send(job).is_err() {
+            return Err(sync_thread_died());
+        }
+        self.counters.thread_dir_syncs.fetch_add(1, Relaxed);
+        Ok(DirSyncing {
+            done,
+            early: None,
+            told: false,
+        })
+    }
+}
+
+/// A directory's sync on its helper thread, which unparks the thread that
+/// began it once it is done.
+struct DirSyncing {
+    done: mpsc::Receiver<Done>,
+    /// An outcome found by [`Pending::wait`].
+    early: Option<io::Result<()>>,
+    /// Whether the outcome has been given.
+    told: bool,
+}
+
+impl DirSyncing {
+    /// The outcome, if the helper has sent it.
+    fn take(&mut self) -> Option<io::Result<()>> {
+        match self.done.try_recv() {
+            Ok(done) => Some(done.result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            // The helper died with the sync.
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(sync_thread_died())),
+        }
+    }
+}
+
+impl Pending for DirSyncing {
+    fn poll(&mut self) -> Option<io::Result<()>> {
+        if self.told {
+            return None;
+        }
+        let outcome = match self.early.take() {
+            Some(outcome) => outcome,
+            None => self.take()?,
+        };
+        self.told = true;
+        Some(outcome)
+    }
+
+    /// Parks the thread until the helper unparks it with the outcome, or
+    /// anything else does, or for `timeout`: the thread that began the sync
+    /// is woken when it is done, as by a write-and-sync of a file.
+    fn wait(&mut self, timeout: Duration) {
+        if self.told || self.early.is_some() {
+            return;
+        }
+        match self.take() {
+            Some(outcome) => self.early = Some(outcome),
+            None => std::thread::park_timeout(timeout),
+        }
+    }
+}
+
+fn sync_thread_died() -> io::Error {
+    io::Error::other("the sync thread died")
+}
+
 impl Drop for StdDir {
     fn drop(&mut self) {
         // The thread finishes what it was given and ends; nothing it writes
@@ -1199,7 +1354,8 @@ impl Drop for StdDir {
     }
 }
 
-/// A write-and-sync for a directory's helper thread.
+/// A write-and-sync for a directory's helper thread, or a sync of the
+/// directory.
 struct Job {
     file: Arc<fs::File>,
     offset: u64,
@@ -1211,6 +1367,12 @@ struct Job {
     /// away the file holds none, so a helper that dies with the write
     /// leaves the channel with no sender, and the file sees that.
     reply: mpsc::SyncSender<Done>,
+    /// Whether `file` is the directory, to be synced as `Dir::sync` does,
+    /// with nothing written: `offset` and `buf` are then unused.
+    dir: bool,
+    /// What holds the job back, in the tests.
+    #[cfg(test)]
+    gate: Option<DirSyncGate>,
 }
 
 /// The outcome of a [`Job`], with the buffer and the sender it took.
@@ -1281,8 +1443,17 @@ impl Syncer {
                     buf,
                     owner,
                     reply,
+                    dir,
+                    #[cfg(test)]
+                    gate,
                 } = job;
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    use std::io::Read as _;
+                    let _ = (&*gate).read_exact(&mut [0u8; 1]);
+                }
                 let result = match &flush {
+                    _ if dir => sync_dir_file(&file, mode),
                     Some(device) => write_and_share(&file, offset, &buf, device, &counters),
                     None => file
                         .write_all_at(&buf, offset)
@@ -1496,12 +1667,15 @@ impl File for StdFile {
                 .reply
                 .take()
                 .expect("a file with no write on its way has its sender"),
+            dir: false,
+            #[cfg(test)]
+            gate: None,
         };
         if let Err(mpsc::SendError(job)) = worker.jobs.send(job) {
             // The next write starts the helper again.
             drop(job);
             self.worker = None;
-            return Err(io::Error::other("the sync thread died"));
+            return Err(sync_thread_died());
         }
         self.in_flight = true;
         self.counters.thread_writes.fetch_add(1, Relaxed);
@@ -2637,5 +2811,80 @@ mod tests {
         assert_eq!(dir.stats().in_flight_refused, 0);
         drop((again, below, four, dir));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Begins a sync of `dir` held back behind a gate, sees it still on its
+    /// way, opens the gate, and waits for its outcome, which it sees given
+    /// once.
+    fn gated_dir_sync(dir: &StdDir) -> io::Result<()> {
+        use std::io::Write as _;
+        let (gate, key) = std::os::unix::net::UnixStream::pair().unwrap();
+        gate_next_dir_sync(Arc::new(gate));
+        let mut sync = dir.begin_sync();
+        assert!(sync.poll().is_none(), "on its way while the gate is shut");
+        sync.wait(Duration::from_millis(5));
+        assert!(sync.poll().is_none(), "still on its way");
+        (&key).write_all(&[1]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(outcome) = sync.poll() {
+                assert!(sync.poll().is_none(), "told once");
+                return outcome;
+            }
+            assert!(Instant::now() < deadline, "the sync never ended");
+            sync.wait(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_directory_sync_begun_on_the_helper_thread_is_on_its_way_until_done_and_tells_its_outcome_once()
+     {
+        let root = temp_dir("dir-sync-thread");
+        let plain = StdOptions {
+            uring: false,
+            ..opts()
+        };
+        let dir = StdDir::open(&root, plain).unwrap();
+        drop(dir.create("named").unwrap());
+        gated_dir_sync(&dir).unwrap();
+        let stats = dir.stats();
+        assert_eq!(stats.thread_dir_syncs, 1);
+        assert_eq!(stats.ring_dir_syncs, 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_sync_begun_through_io_uring_is_on_its_way_until_done_and_tells_its_outcome_once()
+    {
+        let root = temp_dir("dir-sync-ring");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        if !dir.uses_uring() {
+            assert!(
+                std::env::var_os("ZR_EXPECT_URING").is_none(),
+                "io_uring was expected, and is not available"
+            );
+            println!("skipped: io_uring is not available here");
+            fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+        drop(dir.create("named").unwrap());
+        gated_dir_sync(&dir).unwrap();
+        let stats = dir.stats();
+        assert_eq!(stats.ring_dir_syncs, 1);
+        assert_eq!(stats.thread_dir_syncs, 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_directory_sync_begun_on_a_directory_gone_fails_at_once_and_once() {
+        let root = temp_dir("dir-sync-gone");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let mut sync = dir.begin_sync();
+        assert!(sync.poll().expect("known at once").is_err());
+        assert!(sync.poll().is_none(), "told once");
+        let stats = dir.stats();
+        assert_eq!(stats.ring_dir_syncs + stats.thread_dir_syncs, 0);
     }
 }

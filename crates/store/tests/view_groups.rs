@@ -396,36 +396,74 @@ fn group_batch(rng: &mut Rng, model: &Model) -> (ViewBatch, u64) {
 
 const CALLS: usize = 24;
 
-/// Follows what a poll of the store says in [`group_run`]'s picture of what
-/// is being written: `flying` is the last batch of the group being written,
-/// and `waiting` the last of those that wait for it. Returns false when the
-/// poll failed, which ends the run.
-fn follow(
-    polled: Result<Lsn, StoreError>,
-    states: &[Model],
-    flying: &mut Option<usize>,
-    waiting: &mut Option<usize>,
-    steps: &IoSteps,
-    what: &str,
-) -> bool {
-    match polled {
-        Ok(durable) => {
-            if let Some(last) = *flying
-                && states[last].checkpoint == durable.0
-            {
-                // Those waiting went out together.
-                *flying = waiting.take();
-            }
-            true
-        }
-        Err(e) => {
-            // The write in flight was done and applied, and the next group
-            // failed before its write began.
-            assert!(steps.crashed(), "{what}: poll failed without a crash: {e}");
-            *flying = None;
-            false
+/// The generation of `store` and the length its journal has on the disk,
+/// with what is being written to it.
+fn journal_on_disk(disk: &SimDisk, store: &FileViewStore) -> (u64, usize) {
+    let generation = store.generation();
+    let name = format!("view-{generation:020}.journal");
+    let len = disk.read_file(DIR, &name).map_or(0, |file| file.len());
+    (generation, len)
+}
+
+/// [`group_run`]'s picture of what is being written, taken from what the
+/// journal of the store holds on the disk, writes in flight included: a
+/// call sent a group when the journal grew in it, and the group holds every
+/// batch taken until then. The batches that wait may go out at any call
+/// after the write before them is done, or later, once the end of a
+/// compaction is done.
+struct Sends {
+    /// The length of a new journal.
+    fresh: usize,
+    /// The generation and the journal's length before the call.
+    before: (u64, usize),
+    /// The last batch of the group sent last.
+    flying: Option<usize>,
+}
+
+impl Sends {
+    fn new(disk: &SimDisk, store: &FileViewStore) -> Sends {
+        let before = journal_on_disk(disk, store);
+        Sends {
+            fresh: before.1,
+            before,
+            flying: None,
         }
     }
+
+    /// Notes the journal before a call.
+    fn before(&mut self, disk: &SimDisk, store: &FileViewStore) {
+        self.before = journal_on_disk(disk, store);
+    }
+
+    /// Notes a call that returned with no crash in it, when the last batch
+    /// taken is `last`: a journal begun in the call counts as grown from
+    /// the length of a new one.
+    fn after(&mut self, disk: &SimDisk, store: &FileViewStore, last: usize) {
+        let (generation, len) = journal_on_disk(disk, store);
+        let from = if generation == self.before.0 {
+            self.before.1
+        } else {
+            self.fresh
+        };
+        if len > from {
+            self.flying = Some(last);
+        }
+    }
+}
+
+/// Checks a call of [`group_run`]: one that failed must have met the
+/// crash. Returns false when the call failed or a crash came in it, which
+/// ends the run. A failed call sent no group, and the one sent before it
+/// had been taken in, so the picture stays as it was.
+fn called(result: Result<(), StoreError>, steps: &IoSteps, what: &str) -> bool {
+    if let Err(e) = result {
+        assert!(
+            steps.crashed(),
+            "{what}: a call failed without a crash: {e}"
+        );
+        return false;
+    }
+    !steps.crashed()
 }
 
 /// Runs the scenario of `seed`: batches submitted and the store polled as
@@ -460,10 +498,7 @@ fn group_run(seed: u64, crash: Crash, tally: &mut GroupTally) -> (Vec<StepKind>,
     let mut rng = Rng::new(seed ^ 0x9e37_79b9);
     // The state after each batch taken, in order, from the empty view.
     let mut states = vec![Model::default()];
-    // The last batch of the group being written, and of those waiting for
-    // that write, which go out together when it is done.
-    let mut flying: Option<usize> = None;
-    let mut waiting: Option<usize> = None;
+    let mut sends = Sends::new(&disk, &store);
     let mut calls = 0;
     let mut spread = false;
     let mut crashed = false;
@@ -474,7 +509,8 @@ fn group_run(seed: u64, crash: Crash, tally: &mut GroupTally) -> (Vec<StepKind>,
             break;
         }
         calls += 1;
-        if rng.chance(2, 3) {
+        sends.before(&disk, &store);
+        let result = if rng.chance(2, 3) {
             let last = states.last().expect("the empty view").clone();
             let (batch, checkpoint) = group_batch(&mut rng, &last);
             let mut next = last;
@@ -482,31 +518,19 @@ fn group_run(seed: u64, crash: Crash, tally: &mut GroupTally) -> (Vec<StepKind>,
             match store.submit(batch, Lsn(checkpoint)) {
                 Ok(Submitted::Taken) => {
                     states.push(next);
-                    let taken = states.len() - 1;
-                    if flying.is_none() {
-                        flying = Some(taken);
-                    } else {
-                        waiting = Some(taken);
-                    }
+                    Ok(())
                 }
                 Ok(Submitted::Full(_)) => panic!("{what}: the store is full"),
-                Err(e) => {
-                    // Only a call that finds no write in flight sends one,
-                    // and it failed before the write began.
-                    assert!(
-                        steps.crashed(),
-                        "{what}: submit failed without a crash: {e}"
-                    );
-                    break;
-                }
+                Err(e) => Err(e),
             }
         } else {
             clock.advance(rng.below(300_000));
-            let polled = store.poll_durable();
-            if !follow(polled, &states, &mut flying, &mut waiting, &steps, &what) {
-                break;
-            }
+            store.poll_durable().map(|_| ())
+        };
+        if !called(result, &steps, &what) {
+            break;
         }
+        sends.after(&disk, &store, states.len() - 1);
         spread |= store.is_compacting();
     }
     if !crashed && !steps.crashed() {
@@ -515,11 +539,24 @@ fn group_run(seed: u64, crash: Crash, tally: &mut GroupTally) -> (Vec<StepKind>,
         let last = states.last().expect("the empty view").checkpoint;
         while store.checkpoint() != Lsn(last) {
             clock.advance(LATER);
-            let polled = store.poll_durable();
-            if !follow(polled, &states, &mut flying, &mut waiting, &steps, &what) {
+            sends.before(&disk, &store);
+            if !called(store.poll_durable().map(|_| ()), &steps, &what) {
                 break;
             }
+            sends.after(&disk, &store, states.len() - 1);
         }
+    }
+    // Nothing after the open waits for the device: each write and sync, of
+    // a file or of the directory, is begun in one call and taken in by a
+    // later one.
+    for kind in &steps.trace()[opened..] {
+        assert!(
+            !matches!(
+                kind,
+                StepKind::Write | StepKind::FileSync | StepKind::DirSync
+            ),
+            "{what}: a step of kind {kind:?} after the open"
+        );
     }
     // What the store shows is what it has made durable.
     let acked = states
@@ -543,7 +580,8 @@ fn group_run(seed: u64, crash: Crash, tally: &mut GroupTally) -> (Vec<StepKind>,
 
     let mut store = open(&disk, config.clone());
     let found = read_back(&store);
-    let in_doubt = flying
+    let in_doubt = sends
+        .flying
         .filter(|&last| last > acked)
         .map(|last| &states[last]);
     if in_doubt.is_some() {
@@ -599,14 +637,7 @@ fn a_crash_at_any_step_or_between_any_two_calls_leaves_every_group_whole_or_not_
         tally.whole,
         tally.none
     );
-    for kind in [
-        "WriteSync",
-        "Write",
-        "FileSync",
-        "Create",
-        "Rename",
-        "DirSync",
-    ] {
+    for kind in ["WriteSync", "Create", "Rename", "BeginDirSync", "Remove"] {
         assert!(
             tally.kinds.contains(kind),
             "no crash after the open fell on a step of kind {kind}: {:?}",

@@ -1808,6 +1808,8 @@ pub enum StepKind {
     SetLen,
     /// `File::begin_write_sync`.
     WriteSync,
+    /// `Dir::begin_sync`.
+    BeginDirSync,
 }
 
 enum Plan {
@@ -1835,9 +1837,9 @@ struct StepState {
 /// it wraps, and can interfere at a chosen one.
 ///
 /// A step is one call of `Dir::create`, `remove`, `rename`, `link_into`,
-/// `sync`, `subdir` or `begin_prepare`, or of `File::write_at`, `sync`,
-/// `set_len` or `begin_write_sync`, on a wrapped directory or on a file or
-/// directory obtained from one. Steps are numbered from 1. Calls that only
+/// `sync`, `subdir`, `begin_prepare` or `begin_sync`, or of
+/// `File::write_at`, `sync`, `set_len` or `begin_write_sync`, on a wrapped
+/// directory or on a file or directory obtained from one. Steps are numbered from 1. Calls that only
 /// read are not counted.
 ///
 /// Clones share the same count. A typical crash test runs a scenario once
@@ -2055,6 +2057,13 @@ impl Dir for StepDir {
     ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
         self.inner.lock_anywhere(name)
     }
+
+    fn begin_sync(&self) -> Box<dyn Pending> {
+        match self.steps.step(StepKind::BeginDirSync) {
+            Ok(()) => self.inner.begin_sync(),
+            Err(e) => Box::new(Ready(Some(Err(e)))),
+        }
+    }
 }
 
 struct StepFile {
@@ -2181,6 +2190,33 @@ mod tests {
         assert!(
             !disk.dir("d").exists("b").unwrap(),
             "nothing reached the disk after the crash"
+        );
+    }
+
+    #[test]
+    fn a_directory_sync_begun_is_a_step_of_its_own_and_one_struck_by_a_crash_is_refused() {
+        let disk = disk();
+        let steps = IoSteps::new();
+        let dir = steps.wrap(disk.dir("d"));
+        drop(dir.create("a").unwrap());
+        drop(dir.begin_sync());
+        assert_eq!(
+            steps.trace(),
+            vec![StepKind::Create, StepKind::BeginDirSync]
+        );
+        let steps = IoSteps::crash_at(2, {
+            let disk = disk.clone();
+            move || disk.crash()
+        });
+        let dir = steps.wrap(disk.dir("e"));
+        drop(dir.create("a").unwrap());
+        let mut sync = dir.begin_sync();
+        assert!(sync.poll().expect("refused at once").is_err());
+        assert!(sync.poll().is_none(), "told once");
+        assert!(steps.crashed());
+        assert_eq!(
+            steps.trace(),
+            vec![StepKind::Create, StepKind::BeginDirSync]
         );
     }
 

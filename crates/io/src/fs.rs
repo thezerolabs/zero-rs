@@ -56,6 +56,19 @@ pub trait Dir: Send + Sync + 'static {
     /// removed, renamed, or linked into it.
     fn sync(&self) -> io::Result<()>;
 
+    /// Starts making the changes to this directory so far durable, as
+    /// [`Dir::sync`] does, and returns at once where the directory can sync
+    /// away from the calling thread: the returned handle reports the
+    /// outcome, once. Changes made after the call may not be covered. A
+    /// failure is final, as a failed [`Dir::sync`] is: the caller must not
+    /// sync again in the hope of a better answer.
+    ///
+    /// The default syncs on the calling thread, with [`Dir::sync`], and
+    /// returns the outcome as already known.
+    fn begin_sync(&self) -> Box<dyn Pending> {
+        Box::new(Ready(Some(self.sync())))
+    }
+
     /// A directory inside this one, created if it does not exist.
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>>;
 
@@ -455,5 +468,76 @@ mod tests {
         assert_eq!(buf, [0; 4], "not read through the cache instead");
         let align = Plain.direct_read_align().unwrap_err();
         assert_eq!(align.kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// A directory of no back end that gives only what a directory must,
+    /// and counts its syncs.
+    struct Bare {
+        syncs: std::sync::atomic::AtomicU64,
+        fails: bool,
+    }
+
+    impl Dir for Bare {
+        fn list(&self) -> io::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn exists(&self, _: &str) -> io::Result<bool> {
+            Ok(false)
+        }
+        fn open(&self, _: &str) -> io::Result<Box<dyn File>> {
+            Ok(Box::new(Plain))
+        }
+        fn create(&self, _: &str) -> io::Result<Box<dyn File>> {
+            Ok(Box::new(Plain))
+        }
+        fn remove(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.syncs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.fails {
+                return Err(io::Error::other("refused"));
+            }
+            Ok(())
+        }
+        fn subdir(&self, _: &str) -> io::Result<Arc<dyn Dir>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn begin_prepare(&self, _: &str, _: u64) -> Box<dyn Pending> {
+            Box::new(Ready(Some(Ok(()))))
+        }
+        fn write_unit(&self) -> usize {
+            crate::MIN_WRITE_UNIT
+        }
+    }
+
+    #[test]
+    fn a_directory_that_cannot_sync_away_from_the_caller_syncs_once_when_asked_and_tells_the_outcome_once()
+     {
+        for fails in [false, true] {
+            let dir = Bare {
+                syncs: std::sync::atomic::AtomicU64::new(0),
+                fails,
+            };
+            let mut sync = dir.begin_sync();
+            assert_eq!(
+                dir.syncs.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "synced as it began"
+            );
+            sync.wait(Duration::from_secs(60));
+            let outcome = sync.poll().expect("known at once");
+            assert_eq!(outcome.is_err(), fails);
+            assert!(sync.poll().is_none(), "told once");
+            assert_eq!(
+                dir.syncs.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "never synced again"
+            );
+        }
     }
 }

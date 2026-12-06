@@ -116,6 +116,24 @@ fn write_syncs(steps: &IoSteps, from: usize) -> usize {
         .count()
 }
 
+/// The generation of `store` and the length its journal has on the disk,
+/// with what is being written to it.
+fn journal_on_disk(disk: &SimDisk, store: &FileViewStore) -> (u64, usize) {
+    let generation = store.generation();
+    let name = format!("view-{generation:020}.journal");
+    let len = disk.read_file(DIR, &name).map_or(0, |file| file.len());
+    (generation, len)
+}
+
+/// Whether a call that returned with no crash in it sent a group: the
+/// journal grew on the disk in it, from `before` to `after` (each as
+/// [`journal_on_disk`] says), where a journal begun in the call counts as
+/// grown from `fresh`, the length of a new one.
+fn sent_in(before: (u64, usize), after: (u64, usize), fresh: usize) -> bool {
+    let from = if after.0 == before.0 { before.1 } else { fresh };
+    after.1 > from
+}
+
 /// A batch that puts one key and counts 1,024 bytes as a record's payload:
 /// 16, and 8 for the put, a key of 9 bytes and a value of 991.
 fn kilobyte(n: u64) -> ViewBatch {
@@ -317,6 +335,7 @@ fn catch_up_run(seed: u64, crash: Crash, tally: &mut Tally) -> (Vec<StepKind>, u
         return (steps.trace(), 0);
     };
     let reader = store.reader().expect("a reader");
+    let fresh = journal_on_disk(&disk, &store).1;
     let mut rng = Rng::new(seed ^ 0x5eed_ca7c);
     // The state after each batch taken, in order, from the empty view.
     let mut states = vec![Model::default()];
@@ -333,7 +352,7 @@ fn catch_up_run(seed: u64, crash: Crash, tally: &mut Tally) -> (Vec<StepKind>, u
             break;
         }
         calls += 1;
-        let sent = write_syncs(&steps, 0);
+        let before = journal_on_disk(&disk, &store);
         let roll = rng.below(10);
         let result = if roll < 6 {
             let last = states.last().expect("the empty view").clone();
@@ -355,7 +374,12 @@ fn catch_up_run(seed: u64, crash: Crash, tally: &mut Tally) -> (Vec<StepKind>, u
             catching_up = !catching_up;
             store.set_catching_up(catching_up)
         };
-        if write_syncs(&steps, 0) > sent {
+        // A call that failed sent no group: the write of a group is the last
+        // thing a call begins.
+        if result.is_ok()
+            && !steps.crashed()
+            && sent_in(before, journal_on_disk(&disk, &store), fresh)
+        {
             // The group sent holds every batch taken and not yet sent.
             ends.push(states.len() - 1);
         } else if catching_up && *ends.last().expect("the empty view") < states.len() - 1 {
@@ -380,17 +404,25 @@ fn catch_up_run(seed: u64, crash: Crash, tally: &mut Tally) -> (Vec<StepKind>, u
     if !crashed && !failed && !steps.crashed() {
         // Everything taken is written out and made durable, unless a crash
         // comes first.
-        let sent = write_syncs(&steps, 0);
+        let before = journal_on_disk(&disk, &store);
         let done = store.set_catching_up(false);
-        if write_syncs(&steps, 0) > sent {
+        if done.is_ok()
+            && !steps.crashed()
+            && sent_in(before, journal_on_disk(&disk, &store), fresh)
+        {
             ends.push(states.len() - 1);
         }
         let last = states.last().expect("the empty view").checkpoint;
         if done.is_ok() {
+            // What waits for the end of a compaction goes out at a poll.
             while store.checkpoint() != Lsn(last) && !steps.crashed() {
                 clock.advance(LATER);
+                let before = journal_on_disk(&disk, &store);
                 if store.poll_durable().is_err() {
                     break;
+                }
+                if !steps.crashed() && sent_in(before, journal_on_disk(&disk, &store), fresh) {
+                    ends.push(states.len() - 1);
                 }
             }
         }

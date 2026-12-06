@@ -5,7 +5,9 @@
 //! When the journal has grown large compared with the live data, the map is
 //! written out as a new base file and a new, empty journal is started: in
 //! one step when the view is small, and otherwise over the commits that
-//! follow, a bounded part with each of them.
+//! follow, a bounded part with each of them. Batches handed over to be
+//! written in the background are compacted over the groups they go out in,
+//! with every write and sync in flight between calls.
 //!
 //! # Files
 //!
@@ -20,8 +22,8 @@
 //!   in order.
 //! * `view-<G>.base.tmp` and `view-<G>.journal.tmp` are files being written.
 //!   Each gets its final name only after it has been synced. A base file
-//!   that is written over several commits keeps its temporary name through
-//!   all of them.
+//!   that is written over several commits or groups keeps its temporary
+//!   name through all of them.
 //! * `view.open`, the mark, is an empty file that every open makes before it
 //!   changes anything and that a clean stop removes: see Opening and
 //!   Stopping.
@@ -179,7 +181,9 @@
 //!   and the steps of a compaction, a group does before its record too, when
 //!   it is about to go out. No write is in flight then, and such a group
 //!   waits until every record written has been applied, so a compaction
-//!   copies the map with every group before it.
+//!   copies the map with every group before it. The parts a step copies go
+//!   out in flight with the group, and its end comes over the calls after
+//!   it (see Compaction, Over groups).
 //! * While the caller says it is catching up (`ViewStore::set_catching_up`),
 //!   far behind what it follows and with more batches to hand over at once,
 //!   the batches that wait are held back, even with no write in flight,
@@ -194,9 +198,13 @@
 //! * The store holds batches, waiting and being written, up to
 //!   [`ViewConfig::max_pending_bytes`]; a batch that would take it over is
 //!   given back, unless the store holds nothing, and what is held back goes
-//!   out then, so that room is made for it. Nothing in `submit` or
-//!   `poll_durable` waits for the device, except the steps of a compaction
-//!   and the move to a new generation, which are done as a commit does them.
+//!   out then, so that room is made for it.
+//! * Nothing in `submit`, `poll_durable` or `set_catching_up` waits for a
+//!   write or a sync, of a file or of the directory, and none of them
+//!   begins more than one sync of the directory. There is one exception,
+//!   made once: the move off a retired journal (see Opening) is made by
+//!   the first group as a commit makes it, on the caller's thread.
+//!   `commit` and `compact` wait, as they always have.
 //! * A batch taken counts as a commit (`ViewStore::commit_count`) as it is
 //!   taken, not once it is durable, and `ViewStore::submit_if_count` takes a
 //!   batch only at the count it is given. A step that hands over its batch
@@ -276,6 +284,45 @@
 //! committed meanwhile. A compaction is never done on another thread; the
 //! store does nothing between two calls. [`FileViewStore::compact`] takes a
 //! compaction that is under way to its end in one call.
+//!
+//! ## Over groups
+//!
+//! Batches handed over with `submit` go out in groups, and a group that
+//! finds the journal due begins a compaction spread over groups, however
+//! small the view: so a view no larger than a step is copied by that group
+//! alone, into a base file of version 2. Each group takes the compaction a
+//! step further before its record, as a commit does, copying up to
+//! `compact_step_bytes` (64 MiB at most) and its own size. The parts it
+//! copies and the group itself, as one more part, go out as one write and
+//! sync of the base file, in flight together with the group's record in
+//! the journal, which is begun last. The batches of the group are durable,
+//! applied and read once both have landed; until then no group follows.
+//!
+//! Once a group finds no entry left to copy, the file holds the view, and
+//! no group goes out until the store has moved to the next generation: the
+//! batches handed over meanwhile wait, and count against
+//! `max_pending_bytes`. The calls that poll the store, `poll_durable` and
+//! `commit` and `compact` through it, take the move a stage further, each
+//! as far as what has landed allows, beginning one sync of the directory at
+//! most and never waiting for one:
+//!
+//! 1. once the parts are durable, the header of the base file is written and
+//!    synced, and the journal of the next generation, holding only its
+//!    header, is created under its temporary name, written and synced, both
+//!    in flight at once;
+//! 2. once both have landed, the base file is renamed, and a sync of the
+//!    directory begins;
+//! 3. once it has landed, the journal is renamed, and a second sync of the
+//!    directory begins;
+//! 4. once that has landed, the store moves to the next generation, removes
+//!    the files of the old one, and sends what waits.
+//!
+//! The order on the disk is that of a compaction in one step, so a crash at
+//! any point opens as the old generation, whose journal holds every group,
+//! or as the new one, whose base file holds them too. So, once the last
+//! group's writes have landed, four polls with each one's writes landed
+//! before it take the store to the next generation, and the fourth sends
+//! what waits.
 //!
 //! # Opening
 //!
@@ -444,6 +491,11 @@ const WRITE_BUFFER: usize = 1024 * 1024;
 /// The longest a call that must wait for a write in flight waits at a time
 /// before it asks again, should the file not wake it.
 const DRAIN_WAIT: Duration = Duration::from_millis(10);
+/// The most a group copies of the live entries into the next base file,
+/// on top of its own size, whatever [`ViewConfig::compact_step_bytes`]
+/// says: the parts a group sends out are held in memory until their write
+/// lands, so this bounds that memory.
+const GROUP_STEP_CAP: u64 = 64 * 1024 * 1024;
 
 /// Limits and compaction settings of a [`FileViewStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -480,8 +532,13 @@ pub struct ViewConfig {
     /// format version 1. A larger view is compacted over the commits that
     /// follow, into a base file of format version 2: see the module
     /// documentation. Default 1 MiB. With 0, a commit copies little more
-    /// than the size of its batch. With `u64::MAX`, every compaction is done
-    /// in one step and no base file of version 2 is written.
+    /// than the size of its batch. With `u64::MAX`, every compaction a
+    /// commit begins is done in one step.
+    ///
+    /// A group of batches handed over with [`ViewStore::submit`] copies as
+    /// much, and 64 MiB at most, on top of its own size, and always into a
+    /// base file of version 2, however small the view: see the module
+    /// documentation, Compaction, Over groups.
     pub compact_step_bytes: u64,
     /// The most the store holds of batches handed to it with
     /// [`ViewStore::submit`] and not yet durable and applied, measured as
@@ -1066,12 +1123,19 @@ fn create_journal(dir: &dyn Dir, generation: u64, unit: u64) -> io::Result<Box<d
     let name = journal_name(generation);
     let temp = temp_name(&name);
     let mut file = dir.create(&temp)?;
-    let mut first = vec![0u8; Layout::new(unit).start as usize];
-    first[..JOURNAL_HEADER].copy_from_slice(&journal_header(generation, unit));
-    file.write_at(0, &first)?;
+    file.write_at(0, &journal_start(generation, unit))?;
     file.sync()?;
     dir.rename(&temp, &name)?;
     Ok(file)
+}
+
+/// What a new journal of `generation` on a directory whose write unit is
+/// `unit` starts with: its header, and the zeros after it up to the first
+/// record, which starts on the next unit.
+fn journal_start(generation: u64, unit: u64) -> Vec<u8> {
+    let mut first = vec![0u8; Layout::new(unit).start as usize];
+    first[..JOURNAL_HEADER].copy_from_slice(&journal_header(generation, unit));
+    first
 }
 
 /// Reads the header of the journal `name` of `generation`, of either
@@ -1565,38 +1629,63 @@ fn write_base(dir: &dyn Dir, generation: u64, state: &State, buf: &mut Vec<u8>) 
     dir.rename(&temp, &name)
 }
 
-/// A compaction spread over several commits: the base file of the next
-/// generation as far as it is written, under its temporary name.
+/// A compaction spread over several commits or groups: the base file of
+/// the next generation as far as it is written, under its temporary name.
 struct Compacting {
     file: Box<dyn File>,
-    /// The length of the file, which is where the next part goes.
+    /// The length of the file once the parts in `out` are written in it,
+    /// which is where the next part goes.
     len: u64,
-    /// The CRC-32C of the parts written.
+    /// The CRC-32C of the parts, those in `out` with them.
     crc: u32,
-    /// How many parts are written.
+    /// How many parts there are, those in `out` with them.
     parts: u64,
-    /// The checkpoint of the last part of copied entries.
+    /// The checkpoint of the last part.
     checkpoint: u64,
     /// The last key copied, once one has been.
     last: Option<Vec<u8>>,
-    /// The part being written.
-    buf: Vec<u8>,
+    /// Parts not yet written, which go at `len` less their length. While
+    /// their write is in flight, the buffer is with the file.
+    out: Vec<u8>,
+    /// Whether a write and sync of parts, sent out with a group, is in
+    /// flight.
+    writing: bool,
+    /// Whether every entry is copied, so that the file waits only for the
+    /// parts in flight, its header and its name. No group goes out from
+    /// then until the store has moved to the next generation.
+    copied: bool,
+    /// The end of the compaction, once it has begun.
+    finish: Option<Finish>,
 }
 
 impl Compacting {
-    /// Replaces the content of `buf` with a part that holds the entries of
-    /// `state` after the last one copied, in key order: entries are taken
-    /// until they come to `want` bytes, counted by [`entry_size`], and one
-    /// in any case if there is one. Returns their size and whether an entry
-    /// follows them.
+    fn new(file: Box<dyn File>) -> Compacting {
+        Compacting {
+            file,
+            len: BASE_HEADER as u64,
+            crc: 0,
+            parts: 0,
+            checkpoint: 0,
+            last: None,
+            out: Vec::new(),
+            writing: false,
+            copied: false,
+            finish: None,
+        }
+    }
+
+    /// Adds to `out` a part that holds the entries of `state` after the
+    /// last one copied, in key order: entries are taken until they come to
+    /// `want` bytes, counted by [`entry_size`], and one in any case if there
+    /// is one. Returns their size and whether an entry follows them.
     fn gather(&mut self, state: &State, want: u64) -> io::Result<(u64, bool)> {
-        let buf = &mut self.buf;
-        buf.clear();
+        let start = self.out.len();
+        let out = &mut self.out;
         // The length of the part, and of its payload the checkpoint and the
         // counts of puts and deletes; the length and the puts are set below.
-        buf.extend_from_slice(&[0u8; 4]);
-        buf.extend_from_slice(&state.checkpoint.to_le_bytes());
-        buf.extend_from_slice(&[0u8; 8]);
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&state.checkpoint.to_le_bytes());
+        out.extend_from_slice(&[0u8; 8]);
         let from = match &self.last {
             Some(key) => Bound::Excluded(&key[..]),
             None => Bound::Unbounded,
@@ -1610,55 +1699,97 @@ impl Compacting {
                 more = true;
                 break;
             }
-            buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
-            buf.extend_from_slice(key);
-            buf.extend_from_slice(value);
+            out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(value);
             puts += 1;
             size += entry_size(key.len(), value.len());
             end = Some(key);
         }
-        let (Ok(payload), Ok(puts)) = (u32::try_from(buf.len() - 4), u32::try_from(puts)) else {
+        let (Ok(payload), Ok(puts)) = (u32::try_from(out.len() - start - 4), u32::try_from(puts))
+        else {
+            out.truncate(start);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "an entry is too large for a part of a base file",
             ));
         };
-        buf[0..4].copy_from_slice(&payload.to_le_bytes());
-        buf[12..16].copy_from_slice(&puts.to_le_bytes());
+        out[start..start + 4].copy_from_slice(&payload.to_le_bytes());
+        out[start + 12..start + 16].copy_from_slice(&puts.to_le_bytes());
         if let Some(key) = end {
             let last = self.last.get_or_insert_with(Vec::new);
             last.clear();
             last.extend_from_slice(key);
         }
-        self.checkpoint = state.checkpoint;
+        self.added(start, state.checkpoint);
         Ok((size, more))
     }
 
-    /// Writes the part in `buf` at the end of the file.
-    fn write_part(&mut self) -> io::Result<()> {
-        self.file.write_at(self.len, &self.buf)?;
-        self.crc = crc32c_append(self.crc, &self.buf);
-        self.len += self.buf.len() as u64;
+    /// Counts the part at `start` of `out`, to its end, whose checkpoint is
+    /// `checkpoint`.
+    fn added(&mut self, start: usize, checkpoint: u64) {
+        self.crc = crc32c_append(self.crc, &self.out[start..]);
+        self.len += (self.out.len() - start) as u64;
         self.parts += 1;
+        self.checkpoint = checkpoint;
+    }
+
+    /// Adds to `out` the record in `record`, its header and its payload with
+    /// no padding after it, as a part of its own: the length of its
+    /// payload, which the record's header holds, and the payload. The part's
+    /// checkpoint is the record's.
+    fn add_record(&mut self, record: &[u8]) -> Result<(), StoreError> {
+        let payload = &record[RECORD_HEADER..];
+        self.out
+            .try_reserve(4 + payload.len())
+            .map_err(|_| out_of_memory(4 + payload.len()))?;
+        let start = self.out.len();
+        self.out.extend_from_slice(&record[4..8]);
+        self.out.extend_from_slice(payload);
+        self.added(start, le_u64(payload, 0));
         Ok(())
     }
 
-    /// Copies the entries of `state` that follow the last one copied into
-    /// the file, part by part, until `limit` bytes of them are copied,
-    /// counted by [`entry_size`], or none is left. A part is written in any
-    /// case, so that the file ends with the checkpoint of the moment.
-    /// Returns whether none is left.
+    /// Writes the parts in `out` into the file, on this thread, with no
+    /// sync.
+    fn write_out(&mut self) -> io::Result<()> {
+        if !self.out.is_empty() {
+            let at = self.len - self.out.len() as u64;
+            self.file.write_at(at, &self.out)?;
+            self.out.clear();
+        }
+        Ok(())
+    }
+
+    /// Begins writing the parts in `out` into the file and syncing it,
+    /// without waiting for either.
+    fn begin_write(&mut self) -> io::Result<()> {
+        let at = self.len - self.out.len() as u64;
+        let out = std::mem::take(&mut self.out);
+        self.file.begin_write_sync(at, out)?;
+        self.writing = true;
+        Ok(())
+    }
+
+    /// Copies the entries of `state` that follow the last one copied, part
+    /// by part, until `limit` bytes of them are copied, counted by
+    /// [`entry_size`], or none is left. A part is added in any case, so that
+    /// the file ends with the checkpoint of the moment. With `write`, each
+    /// part is written into the file as it is gathered; without, the parts
+    /// are left in `out`. Returns whether none is left.
     ///
     /// The map is read under the read lock a part at a time. Only the store
     /// changes it, and the store is here, so it is the same map for every
     /// part of one call.
-    fn copy(&mut self, state: &RwLock<State>, limit: u64) -> io::Result<bool> {
+    fn copy(&mut self, state: &RwLock<State>, limit: u64, write: bool) -> io::Result<bool> {
         let mut copied = 0u64;
         loop {
             let want = (limit - copied).min(WRITE_BUFFER as u64);
             let (size, more) = self.gather(&read(state), want)?;
-            self.write_part()?;
+            if write {
+                self.write_out()?;
+            }
             copied = copied.saturating_add(size);
             if !more {
                 return Ok(true);
@@ -1667,6 +1798,44 @@ impl Compacting {
                 return Ok(false);
             }
         }
+    }
+}
+
+/// How far the end of a compaction whose entries are all copied has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// The header of the base file, and the start of the next journal
+    /// under its temporary name, are being written and synced.
+    Sealing,
+    /// The base file has its name, and the directory is being synced.
+    NamingBase,
+    /// The journal has its name too, and the directory is being synced.
+    NamingJournal,
+}
+
+/// The end of a compaction whose entries are all copied, taken a stage
+/// further by each call that polls the store, so that none of them waits
+/// for a write or a sync (see the module documentation, Compaction).
+struct Finish {
+    stage: Stage,
+    /// The journal of the next generation.
+    journal: Box<dyn File>,
+    /// Whether the write and sync of the base file's header is in flight.
+    header: bool,
+    /// Whether the write and sync of the journal's start is in flight.
+    start: bool,
+    /// The sync of the directory begun last, once one has been.
+    sync: Option<Box<dyn zr_io::Pending>>,
+    /// Its outcome, when a wait has found it landed and no poll has yet
+    /// taken it in.
+    synced: Option<io::Result<()>>,
+}
+
+impl Finish {
+    /// The outcome of the sync of the directory begun last, once it has
+    /// landed.
+    fn landed(&mut self) -> Option<io::Result<()>> {
+        self.synced.take().or_else(|| self.sync.as_mut()?.poll())
     }
 }
 
@@ -1911,7 +2080,8 @@ pub struct FileViewStore {
     unit: u64,
     /// Scratch space for the record or base file being written.
     buf: Vec<u8>,
-    /// The compaction under way, when one is spread over commits.
+    /// The compaction under way, when one is spread over commits or groups,
+    /// and its end.
     compaction: Option<Compacting>,
     /// The journal is laid out on a unit smaller than the directory's, as
     /// every journal of version 1 is: it takes no record, and the next
@@ -1954,6 +2124,10 @@ pub struct FileViewStore {
     marks: Marks,
     /// The mark is there for this store to remove at a clean stop.
     marked: bool,
+    /// Whether the write and sync of the group in flight has landed in the
+    /// journal and been taken in, while parts sent out with it are still
+    /// in flight.
+    journal_landed: bool,
 }
 
 impl FileViewStore {
@@ -2099,6 +2273,7 @@ impl FileViewStore {
             work: Work::default(),
             marks: Marks::default(),
             marked: true,
+            journal_landed: false,
         })
     }
 
@@ -2160,9 +2335,10 @@ impl FileViewStore {
         self.failed
     }
 
-    /// Whether a compaction spread over several commits is under way: the
-    /// base file of the next generation is being written, and each commit
-    /// adds to it.
+    /// Whether a compaction spread over several commits or groups is under
+    /// way: the base file of the next generation is being written, and each
+    /// commit or group adds to it, or its end, the move to the next
+    /// generation, is on its way.
     pub fn is_compacting(&self) -> bool {
         self.compaction.is_some()
     }
@@ -2223,30 +2399,23 @@ impl FileViewStore {
     fn begin_compaction(&mut self) -> io::Result<()> {
         let temp = temp_name(&base_name(self.generation + 1));
         let file = self.dir.create(&temp)?;
-        self.compaction = Some(Compacting {
-            file,
-            len: BASE_HEADER as u64,
-            crc: 0,
-            parts: 0,
-            checkpoint: 0,
-            last: None,
-            buf: Vec::new(),
-        });
+        self.compaction = Some(Compacting::new(file));
         Ok(())
     }
 
-    /// Takes the compaction under way a step further: copies entries into
-    /// its file until `limit` bytes of them are copied or none is left. If
-    /// none is left, the file gets its header and its name and the store
-    /// moves to the next generation. When this fails the compaction is
-    /// given up, and the caller stops the store.
+    /// Takes the compaction under way a step further, on this thread:
+    /// copies entries into its file until `limit` bytes of them are copied
+    /// or none is left. If none is left, the file gets its header and its
+    /// name and the store moves to the next generation. When this fails the
+    /// compaction is given up, and the caller stops the store. Nothing of
+    /// the compaction is in flight: the caller has drained the store.
     fn compaction_step(&mut self, limit: u64) -> io::Result<()> {
         let Some(mut compaction) = self.compaction.take() else {
             return Ok(());
         };
         #[cfg(test)]
         let before = compaction.len;
-        let finished = compaction.copy(&self.state, limit)?;
+        let finished = compaction.copy(&self.state, limit, true)?;
         #[cfg(test)]
         {
             self.work.compacted += compaction.len - before;
@@ -2281,6 +2450,13 @@ impl FileViewStore {
         self.dir.sync()?;
         let journal = create_journal(&*self.dir, next, self.unit)?;
         self.dir.sync()?;
+        self.switch(next, journal);
+        Ok(())
+    }
+
+    /// Moves to generation `next`, whose base file and `journal` have their
+    /// names, durably, and removes the files of the generation before.
+    fn switch(&mut self, next: u64, journal: Box<dyn File>) {
         let old = self.generation;
         self.generation = next;
         self.journal = journal;
@@ -2292,6 +2468,112 @@ impl FileViewStore {
             let _ = remove_if_present(&*self.dir, &base_name(old));
         }
         let _ = remove_if_present(&*self.dir, &journal_name(old));
+    }
+
+    /// Whether a compaction has copied every entry and its end is to come:
+    /// no group goes out until the store has moved to the next generation.
+    fn finishing(&self) -> bool {
+        self.compaction.as_ref().is_some_and(|c| c.copied)
+    }
+
+    /// Takes the end of a compaction whose entries are all copied a stage
+    /// further, once nothing is in flight but its own writes and syncs: it
+    /// begins the end, and goes on from a stage whose writes or sync have
+    /// landed. It begins one sync of the directory at most, and stops
+    /// there, so that no call waits for one. Any failure stops the store.
+    fn advance(&mut self) -> Result<(), StoreError> {
+        if self.failed || !self.flying.is_empty() || !self.finishing() {
+            return Ok(());
+        }
+        let advanced = self.finish_stage();
+        if advanced.is_err() {
+            self.failed = true;
+        }
+        advanced.map_err(Into::into)
+    }
+
+    /// The work of [`FileViewStore::advance`]: the order of a compaction in
+    /// one step, from the header of the base file on, with the writes and
+    /// the syncs in flight between the calls.
+    fn finish_stage(&mut self) -> io::Result<()> {
+        let next = self.generation + 1;
+        let compaction = self
+            .compaction
+            .as_mut()
+            .expect("a compaction whose entries are copied");
+        if compaction.finish.is_none() {
+            // The parts are durable. The header goes in, and the journal of
+            // the next generation is started under its temporary name, both
+            // in flight at once.
+            let header = base_header(
+                BASE_VERSION_PARTS,
+                next,
+                compaction.checkpoint,
+                compaction.parts,
+                compaction.len - BASE_HEADER as u64,
+                compaction.crc,
+            );
+            compaction.file.begin_write_sync(0, header.to_vec())?;
+            let mut journal = self.dir.create(&temp_name(&journal_name(next)))?;
+            journal.begin_write_sync(0, journal_start(next, self.unit))?;
+            compaction.finish = Some(Finish {
+                stage: Stage::Sealing,
+                journal,
+                header: true,
+                start: true,
+                sync: None,
+                synced: None,
+            });
+        }
+        let finish = compaction.finish.as_mut().expect("begun");
+        match finish.stage {
+            Stage::Sealing => {
+                if finish.header
+                    && let Some((_, result)) = compaction.file.poll_write_sync()
+                {
+                    finish.header = false;
+                    result?;
+                }
+                if finish.start
+                    && let Some((_, result)) = finish.journal.poll_write_sync()
+                {
+                    finish.start = false;
+                    result?;
+                }
+                if finish.header || finish.start {
+                    return Ok(());
+                }
+                let name = base_name(next);
+                self.dir.rename(&temp_name(&name), &name)?;
+                // The base file is durable before the journal gets its
+                // name: a journal is never found without the base file it
+                // builds on.
+                finish.sync = Some(self.dir.begin_sync());
+                finish.stage = Stage::NamingBase;
+            }
+            Stage::NamingBase => {
+                let Some(synced) = finish.landed() else {
+                    return Ok(());
+                };
+                synced?;
+                let name = journal_name(next);
+                self.dir.rename(&temp_name(&name), &name)?;
+                finish.sync = Some(self.dir.begin_sync());
+                finish.stage = Stage::NamingJournal;
+            }
+            Stage::NamingJournal => {
+                let Some(synced) = finish.landed() else {
+                    return Ok(());
+                };
+                synced?;
+                let finish = self
+                    .compaction
+                    .take()
+                    .and_then(|compaction| compaction.finish)
+                    .expect("begun");
+                self.switch(next, finish.journal);
+            }
+        }
         Ok(())
     }
 
@@ -2370,11 +2652,11 @@ impl FileViewStore {
     }
 
     /// Sends the batches that wait out as one group, if no write is in
-    /// flight, and if the group need not read the map before its record or
-    /// every batch written is applied. Any failure stops the store: the
-    /// batches it held are never applied.
+    /// flight, no compaction is coming to its end, and the group need not
+    /// read the map before its record or every batch written is applied.
+    /// Any failure stops the store: the batches it held are never applied.
     fn send(&mut self) -> Result<(), StoreError> {
-        if !self.flying.is_empty() || self.waiting.is_empty() {
+        if !self.flying.is_empty() || self.waiting.is_empty() || self.finishing() {
             return Ok(());
         }
         if !self.done.is_empty() && self.map_work_due() {
@@ -2388,10 +2670,12 @@ impl FileViewStore {
     }
 
     /// Takes the oldest batches that wait, as many as fit in one record of
-    /// `max_batch_bytes`, and begins writing and syncing them as
-    /// one record. First comes what a commit does before its record: the
-    /// move off a retired journal and the steps of a compaction, which read
-    /// the map, and which run here, with every record written applied.
+    /// `max_batch_bytes`, and begins writing and syncing them as one
+    /// record. First comes the move off a retired journal, as a commit
+    /// makes it, and the step of a compaction, which read the map, and which
+    /// run here, with every record written applied. The step's parts go out
+    /// in flight too, with the group as one more part after them, and the
+    /// journal's write is begun last: a call that fails sent no group.
     fn send_group(&mut self) -> Result<(), StoreError> {
         let limit = self.config.max_batch_bytes;
         // The payload of the group, before deletes are dropped: the fixed
@@ -2425,20 +2709,22 @@ impl FileViewStore {
             self.next_generation()?;
         }
         if self.compaction.is_none() && self.compaction_due() {
-            let small = read(&self.state).live_bytes <= self.config.compact_step_bytes;
-            if small {
-                #[cfg(test)]
-                {
-                    self.work.compacted += read(&self.state).live_bytes;
-                }
-                self.next_generation()?;
-            } else {
-                self.begin_compaction()?;
-            }
+            // However small the view, it is copied as a compaction spread
+            // over groups, so that its writes, its syncs and its end are in
+            // flight while the caller goes on: a view no larger than a step
+            // is copied by this group alone.
+            self.begin_compaction()?;
         }
-        if self.compaction.is_some() {
-            let step = self.config.compact_step_bytes.max(1);
-            self.compaction_step(step.saturating_add(size as u64))?;
+        if let Some(compaction) = &mut self.compaction {
+            let step = self.config.compact_step_bytes.clamp(1, GROUP_STEP_CAP);
+            #[cfg(test)]
+            let before = compaction.len;
+            compaction.copied =
+                compaction.copy(&self.state, step.saturating_add(size as u64), false)?;
+            #[cfg(test)]
+            {
+                self.work.compacted += compaction.len - before;
+            }
         }
         let padded = RECORD_HEADER + size + self.layout.unit as usize - 1;
         self.buf.clear();
@@ -2452,18 +2738,12 @@ impl FileViewStore {
             &self.flying,
         );
         if let Some(compaction) = &mut self.compaction {
-            // As in a commit: the group goes into the base file as a part
-            // of its own before its record goes into the journal.
-            let payload = self.buf.len() - RECORD_HEADER;
-            compaction.buf.clear();
-            compaction
-                .buf
-                .try_reserve(4 + payload)
-                .map_err(|_| out_of_memory(4 + payload))?;
-            compaction.buf.extend_from_slice(&self.buf[4..8]);
-            compaction.buf.extend_from_slice(&self.buf[RECORD_HEADER..]);
-            compaction.write_part()?;
-            compaction.file.sync()?;
+            // As in a commit, the group goes into the base file as a part of
+            // its own, after the entries copied for it. Its write and the
+            // journal's are in flight together: the base file is not
+            // finished until both have landed.
+            compaction.add_record(&self.buf)?;
+            compaction.begin_write()?;
         }
         let end = self.journal_len + self.buf.len() as u64;
         self.buf
@@ -2478,27 +2758,60 @@ impl FileViewStore {
         Ok(())
     }
 
-    /// Takes in the write in flight, if it is done: the batches of its group
-    /// wait to be applied. An error of the write or its sync stops the
-    /// store, and none of the batches it held is applied.
+    /// Takes in the writes in flight, once all of them have landed: the
+    /// batches of the group wait to be applied. An error of a write or its
+    /// sync stops the store, and none of the batches it held is applied.
     fn collect(&mut self) -> Result<(), StoreError> {
         if self.flying.is_empty() {
             return Ok(());
         }
-        let Some((buf, result)) = self.journal.poll_write_sync() else {
-            return Ok(());
-        };
-        self.buf = buf;
-        if let Err(e) = result {
-            self.failed = true;
-            return Err(e.into());
+        match self.landed() {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                self.failed = true;
+                return Err(e.into());
+            }
         }
+        self.journal_landed = false;
         self.journal_len = self.flying_end;
         self.done.extend(self.flying.drain(..));
-        if self.buf.capacity() > WRITE_BUFFER {
-            self.buf = Vec::new();
-        }
         Ok(())
+    }
+
+    /// Whether the writes of the group in flight have landed: its record in
+    /// the journal and, while a compaction is under way, the parts sent out
+    /// with it. Each is taken in as it lands.
+    fn landed(&mut self) -> io::Result<bool> {
+        if !self.journal_landed {
+            let Some((buf, result)) = self.journal.poll_write_sync() else {
+                return Ok(false);
+            };
+            self.buf = buf;
+            if self.buf.capacity() > WRITE_BUFFER {
+                self.buf = Vec::new();
+            }
+            result?;
+            self.journal_landed = true;
+        }
+        if let Some(compaction) = &mut self.compaction
+            && compaction.writing
+        {
+            let Some((mut out, result)) = compaction.file.poll_write_sync() else {
+                return Ok(false);
+            };
+            compaction.writing = false;
+            out.clear();
+            // The buffer is kept for the next group's parts, unless one
+            // larger than a step has made it so.
+            let keep =
+                self.config.compact_step_bytes.clamp(1, GROUP_STEP_CAP) as usize + 2 * WRITE_BUFFER;
+            if out.capacity() <= keep {
+                compaction.out = out;
+            }
+            result?;
+        }
+        Ok(true)
     }
 
     /// Applies the oldest batches whose write and sync are done, one at a
@@ -2531,18 +2844,71 @@ impl FileViewStore {
         }
     }
 
-    /// Waits until every batch taken by `submit` is durable and applied.
+    /// Waits until every batch taken by `submit` is durable and applied,
+    /// and the end of a compaction whose entries are all copied is done.
     /// Called on the thread that submitted them.
     fn drain(&mut self) -> Result<(), StoreError> {
         loop {
             self.collect()?;
             self.apply_done(usize::MAX);
-            // Nothing waits to be applied now, so whatever waits goes out.
+            self.advance()?;
+            // Nothing waits to be applied now, so whatever waits goes out,
+            // once no compaction is coming to its end.
             self.send()?;
-            if self.flying.is_empty() {
+            if self.flying.is_empty() && self.waiting.is_empty() && !self.finishing() {
                 return Ok(());
             }
-            self.journal.wait_write_sync(DRAIN_WAIT);
+            self.wait_for(DRAIN_WAIT);
+        }
+    }
+
+    /// Waits for what the next poll is to take in: the writes of the group
+    /// in flight, or the writes or the sync of the stage the end of a
+    /// compaction is at, one at a time, until it may have landed or for
+    /// `timeout`. Returns at once when there is none, or when it has landed
+    /// already.
+    fn wait_for(&mut self, timeout: Duration) {
+        // Batches whose write is done and that wait to be applied are work
+        // for the next poll: there is nothing to wait for.
+        if self.failed || !self.done.is_empty() {
+            return;
+        }
+        if !self.flying.is_empty() {
+            if !self.journal_landed {
+                self.journal.wait_write_sync(timeout);
+            } else if let Some(compaction) = &mut self.compaction
+                && compaction.writing
+            {
+                compaction.file.wait_write_sync(timeout);
+            }
+            return;
+        }
+        let Some(compaction) = &mut self.compaction else {
+            return;
+        };
+        let Some(finish) = &mut compaction.finish else {
+            return;
+        };
+        match finish.stage {
+            Stage::Sealing => {
+                if finish.header {
+                    compaction.file.wait_write_sync(timeout);
+                } else if finish.start {
+                    finish.journal.wait_write_sync(timeout);
+                }
+            }
+            Stage::NamingBase | Stage::NamingJournal => {
+                if finish.synced.is_some() {
+                    return;
+                }
+                let Some(sync) = &mut finish.sync else {
+                    return;
+                };
+                match sync.poll() {
+                    Some(synced) => finish.synced = Some(synced),
+                    None => sync.wait(timeout),
+                }
+            }
         }
     }
 }
@@ -2583,7 +2949,7 @@ impl ViewStore for FileViewStore {
         if self.failed {
             return Err(stopped("view"));
         }
-        if self.holds_taken() {
+        if self.holds_taken() || self.finishing() {
             let newest = self.newest_taken();
             if checkpoint.0 < newest {
                 return Err(StoreError::Invalid(format!(
@@ -2660,18 +3026,8 @@ impl ViewStore for FileViewStore {
             // a part of its own, after the entries copied so far and before
             // its record goes into the journal: the length of its payload,
             // which the record's header holds, and the payload.
-            compaction.buf.clear();
-            compaction
-                .buf
-                .try_reserve(4 + size)
-                .map_err(|_| out_of_memory(4 + size))?;
-            compaction.buf.extend_from_slice(&self.buf[4..8]);
-            compaction
-                .buf
-                .extend_from_slice(&self.buf[RECORD_HEADER..RECORD_HEADER + size]);
-            let written = compaction
-                .write_part()
-                .and_then(|()| compaction.file.sync());
+            compaction.add_record(&self.buf)?;
+            let written = compaction.write_out().and_then(|()| compaction.file.sync());
             if let Err(e) = written {
                 self.failed = true;
                 return Err(e.into());
@@ -2806,6 +3162,7 @@ impl ViewStore for FileViewStore {
         }
         self.collect()?;
         self.apply_done(self.config.max_apply_entries);
+        self.advance()?;
         if !self.holding_back() {
             self.send()?;
         }
@@ -2831,12 +3188,11 @@ impl ViewStore for FileViewStore {
         Ok(())
     }
 
+    /// Waits for the writes of the group in flight, or for those or the
+    /// sync of the stage the end of a compaction is at, whichever the next
+    /// poll is to take in.
     fn wait_durable(&mut self, timeout: Duration) {
-        // Batches whose write is done and that wait to be applied are work
-        // for the next poll: there is nothing to wait for.
-        if !self.flying.is_empty() && self.done.is_empty() && !self.failed {
-            self.journal.wait_write_sync(timeout);
-        }
+        self.wait_for(timeout);
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {

@@ -2332,6 +2332,11 @@ impl Dir for GatedDir {
         self.inner.sync()
     }
 
+    fn begin_sync(&self) -> Box<dyn Pending> {
+        self.gate.pass();
+        self.inner.begin_sync()
+    }
+
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
         self.gate.pass();
         Ok(self.gate.wrap(self.inner.subdir(name)?))
@@ -2403,11 +2408,16 @@ impl File for GatedFile {
 
 /// Runs the deposits view on a [`FileViewStore`] in `disk`'s directory
 /// `view`, behind a gate, and has it take one deposit. Then it shuts the gate
-/// and makes a second deposit. At every call the follower is held at, the
-/// test's thread reads the view: each read must come back at once and show
-/// the view as it was before the second deposit. Returns the number of calls
-/// the follower was held at.
-fn read_while_the_follower_waits(disk: &SimDisk, config: ViewConfig) -> u64 {
+/// and makes a second deposit, and with `finish_compaction` a third so that a
+/// compaction begun by the second moves to the next generation while held. At
+/// every call the follower is held at, the test's thread reads the view: each
+/// read must come back at once and show the view as it was before the deposit
+/// being waited on. Returns the number of calls the follower was held at.
+fn read_while_the_follower_waits(
+    disk: &SimDisk,
+    config: ViewConfig,
+    finish_compaction: bool,
+) -> u64 {
     let gate = Gate::default();
     let dir = gate.wrap(disk.dir("view"));
     let runtime = Runtime::builder(Ledger)
@@ -2433,46 +2443,58 @@ fn read_while_the_follower_waits(disk: &SimDisk, config: ViewConfig) -> u64 {
     gate.shut();
     let second = accepted(handle.command("alice", Command::Deposit(8)).wait()).0;
     let mut held = 0;
-    loop {
-        wait_for("the follower to reach the disk or be done", || {
-            gate.arrived() > held || view.checkpoint(0).unwrap() >= second.lsn
-        });
-        if gate.arrived() == held {
-            break;
-        }
-        held += 1;
-        let timed = |what: &str, read: &mut dyn FnMut()| {
-            let started = Instant::now();
-            read();
-            let took = started.elapsed();
+    let mut step_until = |target: Lsn, expected_checkpoint: Lsn, expected_keys: &[Vec<u8>]| {
+        loop {
+            wait_for("the follower to reach the disk or be done", || {
+                gate.arrived() > held || view.checkpoint(0).unwrap() >= target
+            });
+            if view.checkpoint(0).unwrap() >= target {
+                break;
+            }
+            held += 1;
+            let timed = |what: &str, read: &mut dyn FnMut()| {
+                let started = Instant::now();
+                read();
+                let took = started.elapsed();
+                assert!(
+                    took < QUICK,
+                    "{what} took {took:?} while the follower was held at call {held}"
+                );
+            };
+            let mut value = None;
+            timed("a get", &mut || value = view.get(0, &key).unwrap());
+            let mut keys = Vec::new();
+            timed("a scan", &mut || {
+                view.scan(0, b"alice/", |key, _| {
+                    keys.push(key.to_vec());
+                    true
+                })
+                .unwrap()
+            });
+            let mut checkpoint = Lsn::ZERO;
+            timed("a checkpoint", &mut || {
+                checkpoint = view.checkpoint(0).unwrap()
+            });
             assert!(
-                took < QUICK,
-                "{what} took {took:?} while the follower was held at call {held}"
+                gate.holds(held),
+                "call {held} went on while the view was read"
             );
-        };
-        let mut value = None;
-        timed("a get", &mut || value = view.get(0, &key).unwrap());
-        let mut keys = Vec::new();
-        timed("a scan", &mut || {
-            view.scan(0, b"alice/", |key, _| {
-                keys.push(key.to_vec());
-                true
-            })
-            .unwrap()
-        });
-        let mut checkpoint = Lsn::ZERO;
-        timed("a checkpoint", &mut || {
-            checkpoint = view.checkpoint(0).unwrap()
-        });
-        assert!(
-            gate.holds(held),
-            "call {held} went on while the view was read"
-        );
-        assert_eq!(value, Some(7u64.to_le_bytes().to_vec()));
-        assert_eq!(keys, vec![key.clone()]);
-        assert_eq!(checkpoint, first.lsn);
-        gate.allow(held);
-    }
+            assert_eq!(value, Some(7u64.to_le_bytes().to_vec()));
+            assert_eq!(keys, expected_keys);
+            assert_eq!(checkpoint, expected_checkpoint);
+            gate.allow(held);
+        }
+    };
+    step_until(second.lsn, first.lsn, std::slice::from_ref(&key));
+    let expected_deposits = if finish_compaction {
+        let mut second_key = b"alice/".to_vec();
+        second_key.extend_from_slice(&second.lsn.0.to_be_bytes());
+        let third = accepted(handle.command("alice", Command::Deposit(9)).wait()).0;
+        step_until(third.lsn, second.lsn, &[key.clone(), second_key]);
+        3
+    } else {
+        2
+    };
     gate.open();
     assert!(!gate.gave_up(), "the gate had to open by itself");
     let mut deposits = 0;
@@ -2481,7 +2503,7 @@ fn read_while_the_follower_waits(disk: &SimDisk, config: ViewConfig) -> u64 {
         true
     })
     .unwrap();
-    assert_eq!(deposits, 2);
+    assert_eq!(deposits, expected_deposits);
     runtime.shutdown();
     held
 }
@@ -2492,15 +2514,17 @@ fn read_while_the_follower_waits(disk: &SimDisk, config: ViewConfig) -> u64 {
 #[test]
 fn a_view_can_be_read_while_its_follower_syncs() {
     let disk = disk();
-    let held = read_while_the_follower_waits(&disk, ViewConfig::default());
+    let held = read_while_the_follower_waits(&disk, ViewConfig::default(), false);
     assert_eq!(
         held, 1,
         "a batch handed over is one write and sync, begun together"
     );
 }
 
-/// A commit that compacts first writes and syncs a whole base file and a new
-/// journal. Reads of the view do not wait for any of that either.
+/// A group that compacts begins writing its base file alongside its record
+/// and moves to the next generation over the polls that follow, with every
+/// write and sync in flight. Reads of the view do not wait for any of that
+/// either.
 #[test]
 fn a_view_can_be_read_while_its_follower_compacts() {
     let disk = disk();
@@ -2509,7 +2533,7 @@ fn a_view_can_be_read_while_its_follower_compacts() {
         compact_ratio: 0,
         ..ViewConfig::default()
     };
-    let held = read_while_the_follower_waits(&disk, compact_always);
+    let held = read_while_the_follower_waits(&disk, compact_always, true);
     assert!(held > 2, "only {held} calls: the commit did not compact");
     let names = disk.dir("view").list().unwrap();
     assert!(
