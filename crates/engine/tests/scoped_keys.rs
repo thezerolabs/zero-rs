@@ -471,9 +471,9 @@ fn a_snapshot_of_the_third_version_that_remembers_a_command_of_an_unknown_kind_i
 fn a_snapshot_of_another_version_is_refused_with_the_version_it_has_and_those_that_are_read() {
     let log = log_of(&[DEPOSIT_V1]);
     for (version, said) in [
-        (1u8, "format version 1; this code reads versions 2 to 4"),
-        (5, "format version 5; this code reads versions 2 to 4"),
-        (0xff, "format version 255; this code reads versions 2 to 4"),
+        (1u8, "format version 1; this code reads versions 2 to 5"),
+        (6, "format version 6; this code reads versions 2 to 5"),
+        (0xff, "format version 255; this code reads versions 2 to 5"),
     ] {
         let mut other = SNAPSHOT_V2.to_vec();
         other[7] = version;

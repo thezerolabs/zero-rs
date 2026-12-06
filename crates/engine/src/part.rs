@@ -29,8 +29,14 @@ use crate::timers::{TimerLimitError, TimerLimits, Timers, timer_bytes};
 /// is version 3 with the system's entries after the timers and before the
 /// tables' section, if there is one ([`crate::system`]); a partition that
 /// holds none in force is written in version 3 or 2, byte for byte as
-/// before them.
+/// before them. Version 5 is version 4 (allowing zero system entries) with
+/// the incarnation boundary list after the system section and before the
+/// tables' section; a partition at incarnation 0 (empty list) is written
+/// in version 4, 3 or 2, byte for byte as before.
 const MAGIC: &[u8; 8] = b"ZRSNAP\0\x03";
+
+/// The first bytes of a snapshot of version 5.
+const MAGIC_V5: &[u8; 8] = b"ZRSNAP\0\x05";
 
 /// The first bytes of a snapshot of version 4.
 const MAGIC_V4: &[u8; 8] = b"ZRSNAP\0\x04";
@@ -73,6 +79,11 @@ pub struct Core<A: App> {
     pub(crate) at: Timestamp,
     /// The entries of the system records applied.
     pub(crate) system: SystemTable,
+    /// Closed incarnations in order: `(incarnation, boundary, decided_at_ms)`.
+    /// Entry `j` is closed by the incarnation entry `j + 1` placed after
+    /// `boundary` at `decided_at_ms` milliseconds since the Unix epoch.
+    /// The current incarnation is `last.0 + 1`, or `0` when empty.
+    pub(crate) incarnations: Vec<(u32, Lsn, u64)>,
     /// The system records applied since they were last taken, kept only
     /// once someone watches ([`Core::watch_system`]).
     pub(crate) watched: Option<Vec<SystemApplied>>,
@@ -137,6 +148,7 @@ impl<A: App> Core<A> {
             applied: Lsn::ZERO,
             at: Timestamp(0),
             system: SystemTable::default(),
+            incarnations: Vec::new(),
             watched: None,
             idem_entries,
             idem_bytes,
@@ -336,6 +348,102 @@ impl<A: App> Core<A> {
     /// The entries of the system records applied.
     pub fn system(&self) -> &SystemTable {
         &self.system
+    }
+
+    /// The current incarnation of this partition's applied state: one above
+    /// the last closed incarnation in [`Core::incarnations`], or `0` when the
+    /// list is empty.
+    pub fn incarnation(&self) -> u32 {
+        self.incarnations.last().map_or(0, |&(j, _, _)| j + 1)
+    }
+
+    /// Closed incarnations in ascending order: each element is
+    /// `(incarnation, boundary, decided_at_ms)`, where `boundary` is the last
+    /// position kept from `incarnation` and `decided_at_ms` is the wall-clock
+    /// decision time in milliseconds since the Unix epoch of the incarnation
+    /// entry `incarnation + 1` that ended it.
+    pub fn incarnations(&self) -> &[(u32, Lsn, u64)] {
+        &self.incarnations
+    }
+
+    /// The kept boundary of closed `incarnation`, or `None` if `incarnation`
+    /// is the current incarnation or a later one.
+    pub fn boundary_of(&self, incarnation: u32) -> Option<Lsn> {
+        let index = usize::try_from(incarnation).ok()?;
+        let &(ended, boundary, _) = self.incarnations.get(index)?;
+        debug_assert_eq!(ended, incarnation);
+        Some(boundary)
+    }
+
+    /// Each closed `(incarnation, boundary)` strictly after `since`, or all
+    /// closed incarnations when `since` is `None`.
+    pub fn boundaries_since(&self, since: Option<u32>) -> Vec<(u32, Lsn)> {
+        let start = match since {
+            None => 0,
+            Some(s) => usize::try_from(s)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .unwrap_or(usize::MAX),
+        };
+        if start >= self.incarnations.len() {
+            return Vec::new();
+        }
+        self.incarnations[start..]
+            .iter()
+            .map(|&(j, boundary, _)| (j, boundary))
+            .collect()
+    }
+
+    /// Appends a closed incarnation `(ended, boundary, decided_at)` to the
+    /// applied incarnation list, advancing [`Core::incarnation`] to
+    /// `ended + 1`.
+    ///
+    /// Returns an error if the partition is poisoned, `ended` does not match
+    /// the current incarnation, `ended` is [`u32::MAX`], `boundary` is not
+    /// strictly above the previous closed boundary, or `boundary` lies past
+    /// [`Core::applied`].
+    pub fn record_incarnation(
+        &mut self,
+        ended: u32,
+        boundary: Lsn,
+        decided_at: u64,
+    ) -> Result<(), EngineError> {
+        if self.poisoned {
+            return Err(EngineError::Poisoned);
+        }
+        let lsn = self.applied.next();
+        if ended != self.incarnation() {
+            return Err(EngineError::Record {
+                lsn,
+                error: CodecError::new("incarnation number does not match the current incarnation"),
+            });
+        }
+        if ended == u32::MAX {
+            return Err(EngineError::Record {
+                lsn,
+                error: CodecError::new("incarnation number overflow"),
+            });
+        }
+        if self
+            .incarnations
+            .last()
+            .is_some_and(|&(_, prev, _)| boundary <= prev)
+        {
+            return Err(EngineError::Record {
+                lsn,
+                error: CodecError::new(
+                    "incarnation boundary is not strictly above the previous boundary",
+                ),
+            });
+        }
+        if boundary > self.applied {
+            return Err(EngineError::Record {
+                lsn,
+                error: CodecError::new("incarnation boundary is past the last applied position"),
+            });
+        }
+        self.incarnations.push((ended, boundary, decided_at));
+        Ok(())
     }
 
     /// The time on the last record applied.
@@ -782,14 +890,16 @@ impl<A: App> Core<A> {
             out.clear();
             return false;
         }
+        let has_incarnations = !self.incarnations.is_empty();
         let system = self.system.in_force(self.at).count();
-        // Version 4 writes the scope of each command as version 3 does.
-        let scoped = self.idem.scoped() > 0 || system > 0;
+        // Versions 4 and 5 write the scope of each command as version 3 does.
+        let scoped = self.idem.scoped() > 0 || system > 0 || has_incarnations;
         let mut header = [0u8; HEADER];
-        header[..8].copy_from_slice(match (system > 0, scoped) {
-            (true, _) => MAGIC_V4,
-            (false, true) => MAGIC,
-            (false, false) => MAGIC_V2,
+        header[..8].copy_from_slice(match (has_incarnations, system > 0, scoped) {
+            (true, _, _) => MAGIC_V5,
+            (false, true, _) => MAGIC_V4,
+            (false, false, true) => MAGIC,
+            (false, false, false) => MAGIC_V2,
         });
         header[8..12].copy_from_slice(&self.partition.to_le_bytes());
         header[12..20].copy_from_slice(&self.applied.0.to_le_bytes());
@@ -829,13 +939,21 @@ impl<A: App> Core<A> {
             put_var(out, timer.payload.len() as u64);
             out.extend_from_slice(&timer.payload);
         }
-        if system > 0 {
+        if system > 0 || has_incarnations {
             put_var(out, system as u64);
             for (kind, key, end) in self.system.in_force(self.at) {
                 out.push(kind);
                 out.push(key.len() as u8);
                 out.extend_from_slice(key);
                 out.extend_from_slice(&end.0.to_le_bytes());
+            }
+        }
+        if has_incarnations {
+            put_var(out, self.incarnations.len() as u64);
+            for &(ended, boundary, decided_at) in &self.incarnations {
+                out.extend_from_slice(&ended.to_le_bytes());
+                out.extend_from_slice(&boundary.0.to_le_bytes());
+                out.extend_from_slice(&decided_at.to_le_bytes());
             }
         }
         if let Some(store) = self.store.as_ref().filter(|_| tables) {
@@ -910,10 +1028,11 @@ impl<A: App> Core<A> {
             return Err(bad("checksum does not match"));
         }
         let mut cur = Cur(body);
-        let (scoped, with_system) = match cur.take(MAGIC.len()) {
-            Some(magic) if magic == MAGIC_V4 => (true, true),
-            Some(magic) if magic == MAGIC => (true, false),
-            Some(magic) if magic == MAGIC_V2 => (false, false),
+        let (scoped, with_system, with_incarnations) = match cur.take(MAGIC.len()) {
+            Some(magic) if magic == MAGIC_V5 => (true, true, true),
+            Some(magic) if magic == MAGIC_V4 => (true, true, false),
+            Some(magic) if magic == MAGIC => (true, false, false),
+            Some(magic) if magic == MAGIC_V2 => (false, false, false),
             // The magic with another version in its last byte: a snapshot
             // of a partition that this build does not read, named as the
             // other formats name theirs.
@@ -923,7 +1042,7 @@ impl<A: App> Core<A> {
                      versions {} to {}",
                     magic[MAGIC.len() - 1],
                     MAGIC_V2[MAGIC.len() - 1],
-                    MAGIC_V4[MAGIC.len() - 1]
+                    MAGIC_V5[MAGIC.len() - 1]
                 )));
             }
             _ => return Err(bad("not a partition's snapshot")),
@@ -981,12 +1100,12 @@ impl<A: App> Core<A> {
                 payload,
             });
         }
-        // Version 4: the system's entries, before the tables' section, which
-        // runs to the end.
+        // Versions 4 and 5: the system's entries, before the incarnation list
+        // (version 5) and the tables' section, which runs to the end.
         let mut system = SystemTable::default();
         if with_system {
             let count = cur.var().map_err(bad)?;
-            if count == 0 {
+            if count == 0 && !with_incarnations {
                 return Err(bad("of version 4 holds no entry of the system"));
             }
             let mut last: Option<(u8, &[u8])> = None;
@@ -1006,6 +1125,41 @@ impl<A: App> Core<A> {
                 }
                 system.restore(kind, key, end);
                 last = Some((kind, key));
+            }
+        }
+        // Version 5: closed incarnations `(ended, boundary, decided_at_ms)`.
+        let mut incarnations = Vec::new();
+        if with_incarnations {
+            let count = cur.var().map_err(bad)?;
+            if count == 0 {
+                return Err(bad("of version 5 holds no incarnation"));
+            }
+            let need = count.checked_mul(20).ok_or_else(truncated)?;
+            if need > cur.0.len() as u64 {
+                return Err(truncated());
+            }
+            let count_usize = usize::try_from(count).map_err(|_| truncated())?;
+            incarnations.reserve_exact(count_usize);
+            let mut prev: Option<Lsn> = None;
+            for expected in 0..count {
+                let ended = cur.u32().ok_or_else(truncated)?;
+                let boundary = Lsn(cur.u64().ok_or_else(truncated)?);
+                let decided_at = cur.u64().ok_or_else(truncated)?;
+                if u64::from(ended) != expected || ended == u32::MAX {
+                    return Err(bad(
+                        "holds incarnation entries that do not start at zero and rise by one",
+                    ));
+                }
+                if prev.is_some_and(|p| boundary <= p) {
+                    return Err(bad("holds incarnation boundaries out of order"));
+                }
+                if boundary > lsn {
+                    return Err(bad(
+                        "holds an incarnation boundary past the snapshot position",
+                    ));
+                }
+                incarnations.push((ended, boundary, decided_at));
+                prev = Some(boundary);
             }
         }
         // An application with tables: the store's checkpoint, which only a
@@ -1069,6 +1223,7 @@ impl<A: App> Core<A> {
             applied: lsn,
             at: Timestamp(at),
             system,
+            incarnations,
             watched: None,
             idem_entries,
             idem_bytes,
