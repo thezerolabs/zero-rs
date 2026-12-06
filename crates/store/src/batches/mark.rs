@@ -228,14 +228,14 @@ impl DoubtMark {
     /// Fails if the set already holds [`MARK_CAP`] other entries or the write
     /// fails, leaving the in-memory set unchanged.
     pub(crate) fn add(&mut self, dir: &dyn Dir, first: u64) -> io::Result<()> {
-        if !self.set.contains(&first) && self.set.len() >= MARK_CAP {
+        let mut next = self.set.clone();
+        next.insert(first);
+        if next.len() > MARK_CAP {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "the doubt mark is full",
             ));
         }
-        let mut next = self.set.clone();
-        next.insert(first);
         write_mark(dir, &next)?;
         self.set = next;
         self.existed = true;

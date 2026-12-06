@@ -1005,7 +1005,7 @@ fn a_capped_failing_sink_in_a_replication_group_is_cut_and_releases_batch_files(
     let batch_dir = d.dir("node/p0000/replica/batches");
     wait_for("earliest batch file released", || {
         let names = batch_dir.list().unwrap_or_default();
-        !names.contains(&format!("{:020}.batch", 1))
+        !names.contains(&zr_store::batches::batch_file(1))
     });
     let h = handle.health();
     assert!(!h.is_ok());
