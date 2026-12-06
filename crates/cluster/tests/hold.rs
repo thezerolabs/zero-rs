@@ -14,7 +14,7 @@
 mod support;
 
 use support::{CLUSTER, Group, MS, Store};
-use zero_rs_cluster::{Body, Config, Message};
+use zero_rs_cluster::{Body, Config, DiskOp, Message};
 use zr_core::Lsn;
 use zr_wal::batch::decode_batch_header;
 
@@ -905,6 +905,11 @@ fn where_the_room_for_a_peer_is_zero_a_request_for_a_newer_snapshot_after_a_rele
     assert!(g.now < window, "the test ran past the election timeout");
     the_newer_snapshot_is_kept(&mut g, p, b);
     assert_eq!(yielded(&g, p), 0, "a hold passed over was counted");
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_a_request_for_a_newer_snapshot_after_a_lapse_in_which_a_release_passed_the_hold_over_and_past_it_keeps_the_log_after_the_newer_one()
+ {
     // More than an election timeout after the peer asked. Three batches
     // follow the snapshot it asked for, and a release passes the hold over
     // and past it.
@@ -926,4 +931,446 @@ fn where_the_room_for_a_peer_is_zero_a_request_for_a_newer_snapshot_after_a_rele
     assert!(release(&mut g, p) > at);
     the_newer_snapshot_is_kept(&mut g, p, b);
     assert_eq!(yielded(&g, p), 0, "a hold passed over was counted");
+}
+
+/// A primary whose log starts at a snapshot of 1,000 bytes with three
+/// batches after it, where the room for a peer is 0, and whose stopped
+/// backup has asked for the snapshot and then for nothing for longer than an
+/// election timeout. Returns the group, the primary, the backup, the
+/// snapshot's position and when the backup asked for it.
+fn a_lapse(seed: u64) -> (Group, usize, usize, u64, u64) {
+    let (mut g, p, _, b) = with_a_peer_away(seed, eight_and_two, 2);
+    let at = g.replica(p).head().0;
+    release_to(&mut g, p, at);
+    g.commit_batches(3);
+    ask(
+        &mut g,
+        p,
+        b,
+        Body::SnapRequest {
+            snap_lsn: 0,
+            offset: 0,
+        },
+    );
+    let asked = g.now;
+    assert_eq!(hold(&g, p, b), Some(at));
+    let timeout = g.config(p).election_timeout;
+    g.run((timeout / MS) as usize + 100);
+    (g, p, b, at, asked)
+}
+
+/// Has peer `b` ask replica `p` for the headers after `at` and then for the
+/// three batches after it, one a second: each names something new.
+fn headers_and_batches(g: &mut Group, p: usize, b: usize, at: u64) {
+    ask(g, p, b, Body::HeadersRequest { after: at });
+    for first in at + 1..=at + 3 {
+        g.run(1_000);
+        let hash = g.replica(p).hash_at(Lsn(first)).unwrap();
+        ask(g, p, b, Body::RepairRequest { first, hash });
+    }
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_requests_for_headers_and_batches_after_a_lapse_do_not_keep_a_hold_from_ending_when_its_peer_falls_silent()
+ {
+    let (mut g, p, b, at, asked) = a_lapse(227);
+    headers_and_batches(&mut g, p, b, at);
+    assert!(g.now < asked + HOLD, "the test ran past the hold timeout");
+    // A hold timeout after the request for the snapshot, the last that kept
+    // the log, a release that goes no further than the snapshot ends the
+    // hold, uncounted: the peer has fallen silent.
+    g.run(((asked + HOLD - g.now) / MS) as usize + 1);
+    assert_eq!(release_up_to(&mut g, p, at), at);
+    assert_eq!(
+        hold(&g, p, b),
+        None,
+        "a request for headers or a batch after the lapse kept the hold from ending"
+    );
+    assert_eq!(yielded(&g, p), 0);
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_requests_for_headers_and_batches_after_a_lapse_do_not_put_off_a_give_way_for_want_of_progress()
+ {
+    let (mut g, p, b, at, asked) = a_lapse(228);
+    headers_and_batches(&mut g, p, b, at);
+    // Just before a hold timeout after its request for the snapshot, the
+    // peer asks for the same again, which keeps the log for an election
+    // timeout but is not progress.
+    g.run(((asked + HOLD - 300 * MS - g.now) / MS) as usize);
+    ask(
+        &mut g,
+        p,
+        b,
+        Body::SnapRequest {
+            snap_lsn: 0,
+            offset: 0,
+        },
+    );
+    assert_eq!(hold(&g, p, b), Some(at));
+    // A hold timeout after the request for the snapshot, the last progress,
+    // the hold gives way, counted, and the log is released past it.
+    g.run(((asked + HOLD - g.now) / MS) as usize + 1);
+    assert!(
+        release(&mut g, p) > at,
+        "requests for headers and batches after the lapse put off the give-way"
+    );
+    assert_eq!(yielded(&g, p), 1);
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_a_hold_that_a_release_passed_over_and_past_is_no_longer_listed()
+ {
+    let (mut g, p, b, at, _) = a_lapse(229);
+    assert!(release(&mut g, p) > at);
+    assert_eq!(
+        hold(&g, p, b),
+        None,
+        "a hold below where the log starts is listed"
+    );
+    assert_eq!(yielded(&g, p), 0);
+}
+
+/// Whether replica `i` has a read of a snapshot given and not yet carried
+/// out.
+fn reads_a_snapshot(g: &Group, i: usize) -> bool {
+    g.nodes[i]
+        .store
+        .pending
+        .iter()
+        .any(|op| matches!(op, DiskOp::SnapRead { .. }))
+}
+
+#[test]
+fn a_request_at_a_snapshots_total_keeps_the_hold_while_its_peer_installs_and_no_longer_once_the_peer_has_asked_for_that_snapshot_below_its_total_again()
+ {
+    let (mut g, p, _, b) = with_a_peer_away(222, chunks_of_64, 40);
+    let at = g.replica(p).head().0 - 20;
+    g.nodes[p].store.save_snapshot(at, &[0x5a; 2_000]);
+    g.call(p, |r, _, _| r.snapshot_saved(Lsn(at)));
+    let from = |offset: u64| Body::SnapRequest {
+        snap_lsn: at,
+        offset,
+    };
+    // The peer takes the snapshot a window of four chunks at a time, and
+    // the replica reads each window for it.
+    for k in 0..8 {
+        ask(&mut g, p, b, from(k * 4 * 64));
+        assert!(reads_a_snapshot(&g, p));
+        g.exchange();
+    }
+    assert_eq!(hold(&g, p, b), Some(at));
+    // While the peer installs it, it asks at the total once a second, for
+    // two hold timeouts and more: the replica reads nothing for it, and keeps
+    // its log after the snapshot's base.
+    let start = g.now;
+    let mut last = g.now;
+    while g.now < start + 2 * HOLD {
+        g.run(1_000);
+        ask(&mut g, p, b, from(2_000));
+        assert!(
+            !reads_a_snapshot(&g, p),
+            "it read for a request at the total"
+        );
+        last = g.now;
+        let since = (g.now - start) / MS;
+        assert_eq!(
+            release(&mut g, p),
+            at,
+            "{since} ms into the install, the log was released past the snapshot"
+        );
+    }
+    // The install failed, and the peer asks for the snapshot from its start
+    // again. Its requests at the total after that are not progress: a hold
+    // timeout after its last request at the total before it, the hold gives
+    // way, counted.
+    ask(&mut g, p, b, from(0));
+    assert!(reads_a_snapshot(&g, p));
+    g.exchange();
+    while g.now + 1_000 * MS < last + HOLD {
+        g.run(1_000);
+        ask(&mut g, p, b, from(2_000));
+        assert_eq!(release(&mut g, p), at);
+    }
+    g.run(((last + HOLD - g.now) / MS) as usize + 1);
+    ask(&mut g, p, b, from(2_000));
+    assert!(
+        release(&mut g, p) > at,
+        "the log is kept by requests at the total of a snapshot its peer asked for again from the start"
+    );
+    assert_eq!(yielded(&g, p), 1);
+}
+
+/// How many of the messages recorded replica `from` sent replica `to` that
+/// `what` picks.
+fn sent(g: &Group, from: usize, to: usize, what: impl Fn(&Body) -> bool) -> usize {
+    g.sent
+        .iter()
+        .filter(|(f, t, m, _)| *f as usize == from && *t as usize == to && what(&m.body))
+        .count()
+}
+
+/// A request for a snapshot.
+fn snapshot_request(body: &Body) -> bool {
+    matches!(body, Body::SnapRequest { .. })
+}
+
+/// A request for a batch.
+fn batch_request(body: &Body) -> bool {
+    matches!(body, Body::RepairRequest { .. })
+}
+
+/// An answer to a request for a batch that the sender does not hold it.
+fn released(body: &Body) -> bool {
+    matches!(body, Body::Repair { frame: None, .. })
+}
+
+/// A pipeline of 4, so that a replica keeps the last 72 batches it appended
+/// for peers that ask for them beside its log.
+fn pipeline_of_four(c: &mut Config) {
+    c.pipeline = 4;
+}
+
+/// A group of three with a pipeline of 4, a backup stopped while 100
+/// batches were committed, and the other backup's log released behind a
+/// snapshot at its head: it keeps the last 72 of them for peers, and not the
+/// first. The primary keeps its whole log. The stopped backup starts again,
+/// every message recorded, and runs until it has asked its source, the
+/// primary, for the batches it lacks. Returns the group, the primary, the
+/// backup that stayed up and the one that came back.
+fn back_behind_a_released_peer(seed: u64) -> (Group, usize, usize, usize) {
+    let (mut g, p, s, b) = with_a_peer_away(seed, pipeline_of_four, 100);
+    let head = g.replica(p).head().0;
+    release_to(&mut g, s, head);
+    g.recording = true;
+    g.start(b);
+    assert!(
+        g.run_until(2_000, |g| sent(g, b, p, batch_request) > 0),
+        "the backup did not ask its source for a batch"
+    );
+    (g, p, s, b)
+}
+
+#[test]
+fn a_released_from_a_peer_that_is_not_the_source_starts_no_snapshot() {
+    let (mut g, p, s, b) = back_behind_a_released_peer(221);
+    // The primary's answers to the backup are lost. A request timeout
+    // later, each request goes to the other backup, which has released what
+    // it asks for.
+    g.blocked[p][b] = true;
+    assert!(
+        g.run_until(1_000, |g| sent(g, s, b, released) > 0),
+        "the other backup did not answer that it released the batch"
+    );
+    // The backup sends the request to its source again at once.
+    let before = sent(&g, b, p, batch_request);
+    g.exchange();
+    assert!(
+        sent(&g, b, p, batch_request) > before,
+        "a released from a peer that is not the source was not sent on to the source at once"
+    );
+    g.run(200);
+    assert_eq!(
+        sent(&g, b, s, snapshot_request),
+        0,
+        "a released from a peer that is not the source started a snapshot"
+    );
+    // The link comes back within an election timeout, and the backup
+    // catches up from its source with no snapshot.
+    g.blocked[p][b] = false;
+    assert!(
+        g.run_until(5_000, |g| g.settled()),
+        "the backup did not catch up"
+    );
+    assert!(g.nodes[b].installed.is_empty(), "it installed a snapshot");
+    assert_eq!(sent(&g, b, s, snapshot_request), 0);
+    assert_eq!(g.replica(b).counters().transfers_restarted, 0);
+}
+
+#[test]
+fn a_released_from_another_peer_starts_its_snapshot_once_the_source_has_been_silent_for_the_hold_timeout()
+ {
+    let (mut g, p, s, b) = back_behind_a_released_peer(223);
+    // The primary's messages to the backup are lost for longer than a hold
+    // timeout: the backup's source falls silent toward it.
+    g.blocked[p][b] = true;
+    let cut = g.now;
+    g.run(((HOLD - 200 * MS) / MS) as usize);
+    assert!(sent(&g, s, b, released) > 0);
+    assert_eq!(
+        sent(&g, b, s, snapshot_request),
+        0,
+        "within a hold timeout of its source's last answer, a released from another peer started a snapshot"
+    );
+    assert!(
+        g.run_until(1_000, |g| sent(g, b, s, snapshot_request) > 0),
+        "a hold timeout after its source's last answer, a released from another peer started no snapshot"
+    );
+    assert!(g.now >= cut + HOLD - 200 * MS);
+    // The link comes back, and the backup catches up through the other
+    // backup's snapshot.
+    g.blocked[p][b] = false;
+    assert!(
+        g.run_until(10_000, |g| g.settled()),
+        "the backup did not catch up"
+    );
+    assert_eq!(g.nodes[b].installed.len(), 1);
+}
+
+#[test]
+fn a_source_keeps_its_log_for_a_backup_that_takes_long_to_install() {
+    let (mut g, p, s, b) = with_a_peer_away(224, chunks_of_64, 20);
+    // The replicas that are up save a snapshot at their head and release
+    // their logs behind it: the backup that comes back can only take a
+    // snapshot. Its store's install takes longer than two hold timeouts.
+    let at = g.replica(p).head().0;
+    for i in [p, s] {
+        release_to(&mut g, i, at);
+    }
+    g.nodes[b].store.install_waits = true;
+    g.start(b);
+    let installing = |g: &Group| {
+        g.nodes[b]
+            .store
+            .pending
+            .iter()
+            .any(|op| matches!(op, DiskOp::SnapInstall { .. }))
+    };
+    assert!(
+        g.run_until(5_000, installing),
+        "the backup did not come to install a snapshot"
+    );
+    let source = [p, s]
+        .into_iter()
+        .find(|&i| hold(&g, i, b) == Some(at))
+        .expect("a replica keeps its log after the snapshot for the backup");
+    // A batch is committed each second, and the replicas that are up each
+    // save a snapshot at their head and release their logs behind it: the
+    // source keeps its log after the snapshot the backup installs.
+    let start = g.now;
+    while g.now < start + 2 * HOLD {
+        g.run(1_000);
+        g.commit_batches(1);
+        let head = g.replica(p).head().0;
+        snapshot_and_release(&mut g, &[p, s], head, 1_000);
+        let since = (g.now - start) / MS;
+        assert_eq!(
+            g.replica(source).base().0,
+            at,
+            "{since} ms into the install, the source released its log past the snapshot"
+        );
+        assert_eq!(hold(&g, source, b), Some(at));
+    }
+    // The install completes, and the backup catches up through it: one
+    // install, no transfer begun again, no hold given way.
+    g.nodes[b].store.install_waits = false;
+    assert!(
+        g.run_until(10_000, |g| g.settled()),
+        "the backup did not catch up"
+    );
+    assert_eq!(g.nodes[b].installed, vec![Lsn(at)]);
+    assert_eq!(g.replica(b).counters().transfers_restarted, 0);
+    assert_eq!(yielded(&g, source), 0);
+}
+
+#[test]
+fn a_backup_whose_own_log_is_full_keeps_asking_and_its_hold_gives_way_counted_a_hold_timeout_after_it_last_asked_for_something_new()
+ {
+    // Logs of at most 64 batches, with a room of 20 for a peer. A backup
+    // stops with some 40 batches in its log; the others release theirs up
+    // to its head, and 30 more are committed.
+    let mut g = Group::tuned(3, 225, room_of_twenty);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let (b, s) = ((p + 1) % 3, (p + 2) % 3);
+    g.commit_batches(40);
+    g.run(200);
+    let stopped = g.replica(b).head().0;
+    g.crash(b);
+    for i in [p, s] {
+        assert_eq!(release_up_to(&mut g, i, stopped), stopped);
+    }
+    g.commit_batches(30);
+    let head = g.replica(p).head().0;
+    // It starts again and fetches from the primary until its own log is
+    // full, short of the primary's head.
+    g.recording = true;
+    g.start(b);
+    assert!(
+        g.run_until(5_000, |g| g.batches(b).len() == 64),
+        "the backup's log did not fill"
+    );
+    g.run(50);
+    let full = g.now;
+    let held = g.replica(b).head().0;
+    assert!(held < head, "the backup reached the primary's head");
+    let anomalies = g.replica(b).counters().anomalies;
+    let renewal = |body: &Body| matches!(body, Body::HeadersRequest { after } if *after == held);
+    let renewed = sent(&g, b, p, renewal);
+    // For a hold timeout after it last asked for something new, the
+    // primary keeps its log after what the backup holds, and the backup
+    // keeps asking for the headers after the last batch it holds.
+    while g.now + 1_500 * MS < full + HOLD {
+        g.run(1_000);
+        let since = (g.now - full) / MS;
+        assert!(
+            release(&mut g, p) <= held,
+            "{since} ms after the backup's log filled, the primary released what it lacks"
+        );
+    }
+    assert!(
+        sent(&g, b, p, renewal) >= renewed + 10,
+        "the backup whose log is full did not keep asking"
+    );
+    // Its requests name nothing new: a hold timeout after its last request
+    // that did, the hold gives way, counted, though it is still heard.
+    g.run(((full + HOLD + 500 * MS - g.now) / MS) as usize);
+    assert!(
+        release(&mut g, p) > held,
+        "the hold outlasted a hold timeout without progress"
+    );
+    assert_eq!(yielded(&g, p), 1);
+    assert_eq!(g.replica(b).head().0, held);
+    assert_eq!(g.batches(b).len(), 64);
+    assert_eq!(g.replica(b).counters().anomalies, anomalies);
+}
+
+#[test]
+fn a_catch_up_whose_chunks_are_dropped_at_a_full_queue_keeps_its_hold_and_loses_no_round() {
+    let (mut g, p, s, b) = with_a_peer_away(226, chunks_of_64, 20);
+    let at = g.replica(p).head().0;
+    for i in [p, s] {
+        release_to(&mut g, i, at);
+    }
+    // The backup comes back, and the first three chunks sent to it are lost
+    // on their way.
+    g.start(b);
+    g.drop_chunks = 3;
+    let kept = |g: &Group| [p, s].iter().any(|&i| hold(g, i, b) == Some(at));
+    assert!(
+        g.run_until(5_000, kept),
+        "no replica keeps its log for the backup's snapshot"
+    );
+    // While it takes the snapshot, three batches are committed, and after
+    // each the replicas that are up save a snapshot at their head and
+    // release their logs behind it.
+    for _ in 0..3 {
+        g.commit_batches(1);
+        let head = g.replica(p).head().0;
+        snapshot_and_release(&mut g, &[p, s], head, 1_000);
+    }
+    assert!(
+        g.run_until(10_000, |g| g.settled()),
+        "the backup did not catch up"
+    );
+    assert_eq!(g.drop_chunks, 0, "fewer than three chunks were sent");
+    assert_eq!(
+        g.nodes[b].installed,
+        vec![Lsn(at)],
+        "the snapshot was outrun"
+    );
+    assert_eq!(g.replica(b).counters().transfers_restarted, 0);
+    for i in [p, s] {
+        assert_eq!(yielded(&g, i), 0);
+    }
 }

@@ -57,6 +57,10 @@ pub struct Store {
     /// Refuse the next snapshot installed, as a store whose check of it
     /// failed would.
     pub refuse_install: bool,
+    /// While set, a snapshot's install at the front of the operations waits,
+    /// and every operation given after it, as a store does whose install
+    /// syncs and checks a large file: they are carried out in order.
+    pub install_waits: bool,
     /// Report a run of neighbouring batches whose headers cannot be read as
     /// one batch, as a store does that keeps no record of where a batch
     /// starts but its header. Such a run may go on past the superblock's
@@ -130,7 +134,19 @@ impl Store {
         self.unshown = Some(first);
     }
 
+    /// Whether the next operation given can be carried out now.
+    fn ready(&self) -> bool {
+        match self.pending.front() {
+            None => false,
+            Some(DiskOp::SnapInstall { .. }) => !self.install_waits,
+            Some(_) => true,
+        }
+    }
+
     fn complete(&mut self) -> Option<DiskDone> {
+        if !self.ready() {
+            return None;
+        }
         let op = self.pending.pop_front()?;
         let writes = !matches!(op, DiskOp::Read { .. } | DiskOp::SnapRead { .. });
         if writes && self.fail_next {
@@ -298,6 +314,9 @@ pub struct Group {
     /// How many of the next chunks of snapshots sent have a bit flipped on
     /// their way, their checksum left as it was.
     pub damage_chunks: usize,
+    /// How many of the next chunks of snapshots sent are lost on their way,
+    /// as a full queue drops them.
+    pub drop_chunks: usize,
     seed: u64,
     tune: Box<dyn Fn(&mut Config)>,
 }
@@ -320,6 +339,7 @@ impl Group {
             sent: Vec::new(),
             recording: false,
             damage_chunks: 0,
+            drop_chunks: 0,
             seed,
             tune: Box::new(tune),
         };
@@ -422,6 +442,13 @@ impl Group {
             match o {
                 Output::Send { to, mut message } => {
                     assert_ne!(to as usize, i, "a replica sends to itself");
+                    if let Body::InstallSnap { chunk, .. } = &message.body
+                        && !chunk.is_empty()
+                        && self.drop_chunks > 0
+                    {
+                        self.drop_chunks -= 1;
+                        continue;
+                    }
                     if let Body::InstallSnap { chunk, .. } = &mut message.body
                         && !chunk.is_empty()
                         && self.damage_chunks > 0
@@ -468,7 +495,7 @@ impl Group {
             || self
                 .nodes
                 .iter()
-                .any(|n| n.replica.is_some() && !n.store.paused && !n.store.pending.is_empty());
+                .any(|n| n.replica.is_some() && !n.store.paused && n.store.ready());
         let msgs: Vec<(u16, Bytes)> = self.net.drain(..).collect();
         for (to, bytes) in msgs {
             let m = Message::decode(&bytes).expect("a message reads back");
