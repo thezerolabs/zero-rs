@@ -22,11 +22,12 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use zr_base::Rng;
 use zr_core::{
-    BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, SnapshotStore, StoreError, Timestamp, ViewBatch,
-    ViewReader, ViewStore,
+    BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, SnapshotStore, StoreError, Submitted, Timestamp,
+    ViewBatch, ViewReader, ViewStore,
 };
 use zr_io::{Dir, File, IoBuf, Pending, Ready};
 
@@ -365,6 +366,18 @@ impl ViewStore for Agreed {
         self.store.commit(batch, checkpoint)
     }
 
+    fn submit(&mut self, batch: ViewBatch, checkpoint: Lsn) -> Result<Submitted, StoreError> {
+        self.store.submit(batch, checkpoint)
+    }
+
+    fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
+        self.store.poll_durable()
+    }
+
+    fn wait_durable(&mut self, timeout: Duration) {
+        self.store.wait_durable(timeout);
+    }
+
     fn commit_count(&self) -> Option<u64> {
         self.store.commit_count()
     }
@@ -376,6 +389,15 @@ impl ViewStore for Agreed {
         count: u64,
     ) -> Result<bool, StoreError> {
         self.store.commit_if_count(batch, checkpoint, count)
+    }
+
+    fn submit_if_count(
+        &mut self,
+        batch: ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<Option<Submitted>, StoreError> {
+        self.store.submit_if_count(batch, checkpoint, count)
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
@@ -443,9 +465,10 @@ impl ViewStore for Agreed {
 /// say, or between its commit and what it does next while it still holds
 /// the store.
 ///
-/// Commits are numbered from 1, those made through [`ViewStore::commit`]
-/// and through [`ViewStore::commit_if_count`] alike, whether or not they
-/// write. The hook is called once.
+/// Commits are numbered from 1, those made through [`ViewStore::commit`],
+/// [`ViewStore::commit_if_count`], [`ViewStore::submit`] and
+/// [`ViewStore::submit_if_count`] alike, whether or not they write. The hook
+/// is called once.
 pub struct CommitHook {
     inner: Box<dyn ViewStore>,
     /// The commits made through this store so far.
@@ -529,6 +552,33 @@ impl ViewStore for CommitHook {
         let done = self.inner.commit_if_count(batch, checkpoint, count);
         self.arrive(true);
         done
+    }
+
+    fn submit(&mut self, batch: ViewBatch, checkpoint: Lsn) -> Result<Submitted, StoreError> {
+        self.arrive(false);
+        let done = self.inner.submit(batch, checkpoint);
+        self.arrive(true);
+        done
+    }
+
+    fn submit_if_count(
+        &mut self,
+        batch: ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<Option<Submitted>, StoreError> {
+        self.arrive(false);
+        let done = self.inner.submit_if_count(batch, checkpoint, count);
+        self.arrive(true);
+        done
+    }
+
+    fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
+        self.inner.poll_durable()
+    }
+
+    fn wait_durable(&mut self, timeout: Duration) {
+        self.inner.wait_durable(timeout);
     }
 
     fn commit_count(&self) -> Option<u64> {

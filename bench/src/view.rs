@@ -92,7 +92,7 @@ use zr_base::Histogram;
 use zr_core::record::{RecordView, RecordWriter};
 use zr_core::{
     App, ApplyCtx, CodecError, DecideCtx, Log, LogError, LogReader, Lsn, PartitionId, Projection,
-    QueryCtx, Records, StoreError, Timestamp, ViewBatch, ViewReader, ViewStore,
+    QueryCtx, Records, StoreError, Submitted, Timestamp, ViewBatch, ViewReader, ViewStore,
 };
 use zr_engine::{Follower, SharedView, ViewFollower, view_get, view_scan};
 use zr_io::system::{free_bytes, on_stop};
@@ -862,11 +862,24 @@ impl LogReader for Upto {
     }
 }
 
-/// A view store that times its commits, and passes on everything else,
-/// its reader too, so that reads go where they would without it.
+/// A view store that times its commits, and the hand-overs of batches that
+/// stand for them, and passes on everything else, its reader and its
+/// writing in the background too, so that reads and writes go where they
+/// would without it.
 struct Timed {
     inner: Box<dyn ViewStore>,
     commits: Arc<Mutex<Histogram>>,
+}
+
+impl Timed {
+    /// Records how long a call that began at `start` took.
+    fn record(&self, start: Instant) {
+        let took = nanos(start.elapsed());
+        self.commits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(took);
+    }
 }
 
 impl ViewStore for Timed {
@@ -874,14 +887,37 @@ impl ViewStore for Timed {
         self.inner.checkpoint()
     }
 
+    fn submit(&mut self, batch: ViewBatch, checkpoint: Lsn) -> Result<Submitted, StoreError> {
+        let start = Instant::now();
+        let done = self.inner.submit(batch, checkpoint);
+        self.record(start);
+        done
+    }
+
+    fn submit_if_count(
+        &mut self,
+        batch: ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<Option<Submitted>, StoreError> {
+        let start = Instant::now();
+        let done = self.inner.submit_if_count(batch, checkpoint, count);
+        self.record(start);
+        done
+    }
+
+    fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
+        self.inner.poll_durable()
+    }
+
+    fn wait_durable(&mut self, timeout: Duration) {
+        self.inner.wait_durable(timeout);
+    }
+
     fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
         let start = Instant::now();
         let done = self.inner.commit(batch, checkpoint);
-        let took = nanos(start.elapsed());
-        self.commits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record(took);
+        self.record(start);
         done
     }
 
@@ -913,11 +949,7 @@ impl ViewStore for Timed {
     ) -> Result<bool, StoreError> {
         let start = Instant::now();
         let done = self.inner.commit_if_count(batch, checkpoint, count);
-        let took = nanos(start.elapsed());
-        self.commits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record(took);
+        self.record(start);
         done
     }
 }

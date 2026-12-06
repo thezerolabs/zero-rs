@@ -173,6 +173,12 @@
 //!   given back, unless the store holds nothing. Nothing in `submit` or
 //!   `poll_durable` waits for the device, except the steps of a compaction
 //!   and the move to a new generation, which are done as a commit does them.
+//! * A batch taken counts as a commit (`ViewStore::commit_count`) as it is
+//!   taken, not once it is durable, and `ViewStore::submit_if_count` takes a
+//!   batch only at the count it is given. A step that hands over its batch
+//!   while those before it are being written thus reads a count that holds
+//!   them, and a batch worked out over a view that something else has
+//!   committed to since is not taken.
 //!
 //! So a batch is read only once the sync of its group has succeeded, as a
 //! committed one is, and after a crash the journal holds every group whole
@@ -2100,10 +2106,10 @@ impl ViewStore for FileViewStore {
         Ok(())
     }
 
-    /// The commits this store has taken since it was opened. A store
-    /// opened on the same directory while this one is open would write the
-    /// same files, and its commits would not be counted here: one store at
-    /// a time writes a view.
+    /// The commits this store has taken since it was opened, a batch taken
+    /// by `submit` as it is taken. A store opened on the same directory
+    /// while this one is open would write the same files, and its commits
+    /// would not be counted here: one store at a time writes a view.
     fn commit_count(&self) -> Option<u64> {
         Some(self.commits)
     }
@@ -2130,6 +2136,8 @@ impl ViewStore for FileViewStore {
         }
         let size = self.check(&batch)?;
         if batch.is_empty() && checkpoint.0 == newest {
+            // Counted, as such a commit is.
+            self.commits += 1;
             return Ok(Submitted::Taken);
         }
         if self.held > 0 && self.held.saturating_add(size) > self.config.max_pending_bytes {
@@ -2142,7 +2150,25 @@ impl ViewStore for FileViewStore {
             size,
         });
         self.send()?;
+        // Counted as it is taken, so that the next batch is handed over at
+        // a count that holds it.
+        self.commits += 1;
         Ok(Submitted::Taken)
+    }
+
+    /// As `submit`, if the count of commits is `count`; nothing else
+    /// writes this store, so `&mut self` keeps any other commit from coming
+    /// between the two.
+    fn submit_if_count(
+        &mut self,
+        batch: ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<Option<Submitted>, StoreError> {
+        if self.commits != count {
+            return Ok(None);
+        }
+        self.submit(batch, checkpoint).map(Some)
     }
 
     /// Collects the write in flight, if it is done: applies its batches one
