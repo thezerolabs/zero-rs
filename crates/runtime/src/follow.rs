@@ -915,6 +915,12 @@ impl<A: App> PartFollowers<A> {
                     // A view, a sink or the blob pins: it kept its place,
                     // as after an error, and is given the same records
                     // again once it has waited (DX11213).
+                    if !is_cut
+                        && self.cut_notes[at].take().is_some()
+                        && let Some(slot) = self.other_slot(at)
+                    {
+                        slot.set_cut(false);
+                    }
                     self.waits[at].panicked(done_at, settled);
                     self.set_note(shared, &name, Some(format!("panicked: {text}")));
                     if let Some(slot) = self.other_slot(at) {

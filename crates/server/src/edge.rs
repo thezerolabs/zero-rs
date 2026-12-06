@@ -1370,7 +1370,9 @@ impl<A: App> Edge<A> {
             // not come.
             let paused = conn.link.read_paused();
             if let Phase::Sniff(sniffed) = &conn.phase {
-                if let Some(choice) = sniff(sniffed, conn.read_eof()) {
+                if !conn.link.wants_shutdown()
+                    && let Some(choice) = sniff(sniffed, conn.read_eof())
+                {
                     let Phase::Sniff(sniffed) = std::mem::replace(&mut conn.phase, Phase::Closing)
                     else {
                         unreachable!()
@@ -1597,6 +1599,12 @@ impl<A: App> Edge<A> {
                 || flush_pool_blocked;
             if need_write && !conn.write_waiting() {
                 conn.set_write_waiting(true);
+                let cap = self.conns.len().saturating_mul(2).max(64);
+                if self.pool_write_waiters.len() > cap {
+                    let conns = &self.conns;
+                    self.pool_write_waiters
+                        .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
+                }
                 self.pool_write_waiters.push_back(id);
             }
             let need_read = conn.readable
@@ -1607,6 +1615,12 @@ impl<A: App> Edge<A> {
                 && conn.link.recv_tail_room(&self.pool) == 0;
             if need_read && !conn.read_waiting() {
                 conn.set_read_waiting(true);
+                let cap = self.conns.len().saturating_mul(2).max(64);
+                if self.pool_read_waiters.len() > cap {
+                    let conns = &self.conns;
+                    self.pool_read_waiters
+                        .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
+                }
                 self.pool_read_waiters.push_back(id);
                 self.counts.pool_read_pauses += 1;
             }

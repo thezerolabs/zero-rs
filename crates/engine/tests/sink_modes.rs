@@ -506,7 +506,8 @@ fn paused_leader_only_never_raises_reseed_until_promoted() {
     );
 
     // Separate follower whose shared sink advanced past `first - 1` while paused
-    // clears `cut` on promotion without raising any reseed event.
+    // clears `cut` on promotion without raising any reseed event, even when a
+    // paused poll already recorded that position before promotion.
     let sink2 = ProbeSink::new("shared2");
     let lead2 = SinkLead::new();
     let mut follower2 = SinkFollower::new(0, Box::new(sink2.clone()), log.reader().unwrap())
@@ -515,6 +516,8 @@ fn paused_leader_only_never_raises_reseed_until_promoted() {
         .leader_only(lead2.clone(), Duration::from_secs(1));
     follower2.cut();
     sink2.set_pos(11);
+    lead2.set_now(SEC);
+    assert!(follower2.step().unwrap());
     lead2.set_view(3);
     assert!(follower2.step().unwrap());
     assert!(!follower2.is_cut());

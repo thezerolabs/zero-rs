@@ -102,7 +102,7 @@ fn batch_firsts(d: &SimDisk) -> Vec<u64> {
         .list()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|name| zr_store::batches::batch_of(name))
+        .filter_map(|name| zr_store::batches::batch_of(&name))
         .collect();
     out.sort_unstable();
     out

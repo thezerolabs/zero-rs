@@ -2259,6 +2259,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 // Left running by the shutdown: nothing more is given the
                 // disk.
                 if me.is_left() {
+                    if let Some(lead) = &self.sink_lead {
+                        lead.set_view(0);
+                    }
                     if let Some(engine) = self.member.engine_mut() {
                         engine.halt(gave_up);
                     }
@@ -2284,6 +2287,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.refuse_system(&shutting_down());
         }));
         self.publish();
+        if let Some(lead) = &self.sink_lead {
+            lead.set_view(0);
+        }
         if let Some(tables) = &mut self.tables {
             tables.deactivate();
         }
@@ -2681,7 +2687,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             newest = standby.newest();
             part.replica = Some(standby);
             part.restart = Some(begin);
-        } else if replica.base() > Lsn::ZERO
+        } else if base > Lsn::ZERO
             && !sinks.is_empty()
             && let Some(dir) = &dirs.snapshots
         {

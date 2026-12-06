@@ -1507,12 +1507,12 @@ impl Follower for SinkFollower {
                         let next = self.at.map_or(pos, |cur| cur.max(pos));
                         self.at = Some(next);
                         if self.reader.first().is_none_or(|first| next.next() >= first) {
-                            if self.reseed != ReseedState::None {
-                                self.reseed = ReseedState::None;
-                                self.reseed_error = None;
-                            }
                             if self.cut && next >= self.reader.last() {
                                 self.cut = false;
+                            }
+                            if !self.cut && self.reseed != ReseedState::None {
+                                self.reseed = ReseedState::None;
+                                self.reseed_error = None;
                             }
                         }
                         Ok(next > prev)
@@ -1529,7 +1529,6 @@ impl Follower for SinkFollower {
                     .sink
                     .position(self.partition)
                     .map_err(|e| EngineError::Sink(e.to_string()))?;
-                let prev = self.at;
                 lead.seen_view = view;
                 lead.last_poll = None;
                 lead.poll_error = None;
@@ -1538,16 +1537,13 @@ impl Follower for SinkFollower {
                     self.reseed = ReseedState::None;
                     self.reseed_error = None;
                 }
-                if self.reader.first().is_none_or(|first| pos.next() >= first) {
-                    if self.reseed != ReseedState::None {
-                        self.reseed = ReseedState::None;
-                        self.reseed_error = None;
-                        self.cut = false;
-                        recovered = true;
-                    } else if self.cut && prev.is_none_or(|old| pos > old) {
-                        self.cut = false;
-                        recovered = true;
-                    }
+                if self.reader.first().is_none_or(|first| pos.next() >= first)
+                    && (self.reseed != ReseedState::None || self.cut)
+                {
+                    self.reseed = ReseedState::None;
+                    self.reseed_error = None;
+                    self.cut = false;
+                    recovered = true;
                 }
                 polled_on_promote = true;
             }
