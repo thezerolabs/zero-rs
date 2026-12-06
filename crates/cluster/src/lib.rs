@@ -46,10 +46,18 @@
 //!   what its peers released, having lost its disk or been away, takes a
 //!   snapshot from one of them, sent in chunks that are each checked, and
 //!   checked whole before it is installed (D367, D368).
+//!
+//! # Blob messages and settings
+//!
+//! [`BlobMessage`], [`BlobBody`] and [`BlobName`] define the sans-IO wire
+//! format (tags 64 to 70) that replicas use to copy blob bodies across peer
+//! links without copying chunk payloads or allocating ahead of checked counts,
+//! and [`BlobConfig`] holds the validated size, table and timing bounds.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod blob;
 mod config;
 mod disk;
 mod log;
@@ -57,6 +65,7 @@ mod message;
 mod replica;
 mod replicated;
 
+pub use blob::{BlobBody, BlobConfig, BlobMessage, BlobName};
 pub use config::{Config, MAX_REPLICAS, QueryMode};
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found};
 pub use message::{Body, DecodeError, EncodeError, Message, Versions};

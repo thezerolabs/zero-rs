@@ -287,15 +287,17 @@ impl BlobMessage {
         let mut r = Reader { bytes, at: 0 };
         let tag = r.u8()?;
         if !(HAVE..=NAMES).contains(&tag) {
-            return Err(DecodeError("not a blob message"));
+            return Err(DecodeError::Malformed("not a blob message"));
         }
         let cluster_id = r.u64()?;
         if r.u32()? != NO_PARTITION {
-            return Err(DecodeError("a blob message that names a partition"));
+            return Err(DecodeError::Malformed(
+                "a blob message that names a partition",
+            ));
         }
         let from = r.u16()?;
         if r.u64()? != 0 {
-            return Err(DecodeError("a blob message that names a view"));
+            return Err(DecodeError::Malformed("a blob message that names a view"));
         }
         let ask = r.u64()?;
         let body = match tag {
@@ -313,7 +315,7 @@ impl BlobMessage {
                 let blob = r.blob()?;
                 let offset = r.u64()?;
                 if offset > blob.len {
-                    return Err(DecodeError("an offset past the end of its body"));
+                    return Err(DecodeError::Malformed("an offset past the end of its body"));
                 }
                 BlobBody::Want { blob, offset }
             }
@@ -328,10 +330,12 @@ impl BlobMessage {
                     .checked_add(chunk.len() as u64)
                     .is_none_or(|end| end > blob.len)
                 {
-                    return Err(DecodeError("a chunk past the end of its body"));
+                    return Err(DecodeError::Malformed("a chunk past the end of its body"));
                 }
                 if chunk.is_empty() && offset != blob.len {
-                    return Err(DecodeError("an empty chunk before the end of its body"));
+                    return Err(DecodeError::Malformed(
+                        "an empty chunk before the end of its body",
+                    ));
                 }
                 BlobBody::Chunk {
                     blob,
@@ -350,20 +354,22 @@ impl BlobMessage {
                 };
                 let max = r.u32()?;
                 if max == 0 {
-                    return Err(DecodeError("a list that asks for no names"));
+                    return Err(DecodeError::Malformed("a list that asks for no names"));
                 }
                 let n = r.u32()? as usize;
                 if n > Self::MAX_PINS {
-                    return Err(DecodeError("more positions than a list may carry"));
+                    return Err(DecodeError::Malformed(
+                        "more positions than a list may carry",
+                    ));
                 }
                 if n * PIN > r.left() {
-                    return Err(DecodeError("more positions than bytes"));
+                    return Err(DecodeError::Malformed("more positions than bytes"));
                 }
                 let mut pins: Vec<(u32, u64)> = Vec::with_capacity(n);
                 for _ in 0..n {
                     let pin = (r.u32()?, r.u64()?);
                     if pins.last().is_some_and(|last| last.0 >= pin.0) {
-                        return Err(DecodeError("positions out of order"));
+                        return Err(DecodeError::Malformed("positions out of order"));
                     }
                     pins.push(pin);
                 }
@@ -374,10 +380,10 @@ impl BlobMessage {
                 let end = r.flag()?;
                 let n = r.u32()? as usize;
                 if n > Self::MAX_NAMES {
-                    return Err(DecodeError("more names than a page may carry"));
+                    return Err(DecodeError::Malformed("more names than a page may carry"));
                 }
                 if n * NAME > r.left() {
-                    return Err(DecodeError("more names than bytes"));
+                    return Err(DecodeError::Malformed("more names than bytes"));
                 }
                 let mut entries: Vec<BlobName> = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -389,7 +395,7 @@ impl BlobMessage {
                         .last()
                         .is_some_and(|last| key(&last.blob) >= key(&entry.blob))
                     {
-                        return Err(DecodeError("names out of order"));
+                        return Err(DecodeError::Malformed("names out of order"));
                     }
                     entries.push(entry);
                 }
@@ -401,7 +407,7 @@ impl BlobMessage {
             }
         };
         if r.left() != 0 {
-            return Err(DecodeError("bytes after the message"));
+            return Err(DecodeError::Malformed("bytes after the message"));
         }
         Ok(BlobMessage {
             cluster_id,
@@ -424,7 +430,7 @@ impl Reader<'_> {
 
     fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
         if self.left() < n {
-            return Err(DecodeError("message cut short"));
+            return Err(DecodeError::Malformed("message cut short"));
         }
         let s = &self.bytes[self.at..self.at + n];
         self.at += n;
@@ -439,7 +445,7 @@ impl Reader<'_> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(DecodeError("a flag is neither 0 nor 1")),
+            _ => Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
         }
     }
 
@@ -477,7 +483,7 @@ impl Reader<'_> {
     fn chunk(&mut self) -> Result<Bytes, DecodeError> {
         let n = self.u32()? as usize;
         if self.left() < n {
-            return Err(DecodeError("chunk longer than the message"));
+            return Err(DecodeError::Malformed("chunk longer than the message"));
         }
         let chunk = self.bytes.slice(self.at..self.at + n);
         self.at += n;
@@ -488,14 +494,11 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{Body, Message};
+    use crate::message::{Body, Message, Versions};
     use zr_base::Rng;
 
     fn blob(n: u8, len: u64) -> BlobRef {
-        BlobRef {
-            hash: [n; 32],
-            len,
-        }
+        BlobRef { hash: [n; 32], len }
     }
 
     fn every_body() -> Vec<BlobBody> {
@@ -542,9 +545,7 @@ mod tests {
                 crc: 0,
                 chunk: Bytes::new(),
             },
-            BlobBody::None {
-                blob: blob(3, 44),
-            },
+            BlobBody::None { blob: blob(3, 44) },
             BlobBody::List {
                 after: None,
                 max: 256,
@@ -625,7 +626,7 @@ mod tests {
             out.push(0);
             assert_eq!(
                 BlobMessage::decode(&Bytes::from(out)),
-                Err(DecodeError("bytes after the message")),
+                Err(DecodeError::Malformed("bytes after the message")),
                 "{m:?}"
             );
         }
@@ -679,9 +680,10 @@ mod tests {
 
     #[test]
     fn a_message_of_the_log_is_not_a_blob_message_and_a_blob_message_is_not_one_of_the_log() {
+        let version = Versions::RELEASED.highest();
         for body in every_body() {
             let out = Bytes::from(encoded(&message(body)));
-            assert!(Message::decode(&out).is_err());
+            assert!(Message::decode_at(version, &out).is_err());
         }
         let of_the_log = Message {
             cluster_id: 7,
@@ -695,11 +697,11 @@ mod tests {
             },
         };
         let mut out = Vec::new();
-        of_the_log.encode(&mut out);
+        of_the_log.encode_at(version, &mut out).unwrap();
         assert!(!BlobMessage::is_blob(&out));
         assert_eq!(
             BlobMessage::decode(&Bytes::from(out.clone())),
-            Err(DecodeError("not a blob message"))
+            Err(DecodeError::Malformed("not a blob message"))
         );
         // Whatever tag stands in front of a blob message's bytes, only the
         // seven of the blob messages are read.
@@ -709,7 +711,7 @@ mod tests {
             frame[0] = tag;
             assert_eq!(
                 BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError("not a blob message")),
+                Err(DecodeError::Malformed("not a blob message")),
                 "tag {tag}"
             );
         }
@@ -723,13 +725,15 @@ mod tests {
             frame[9..13].copy_from_slice(&3u32.to_le_bytes());
             assert_eq!(
                 BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError("a blob message that names a partition"))
+                Err(DecodeError::Malformed(
+                    "a blob message that names a partition"
+                ))
             );
             let mut frame = good.clone();
             frame[15..23].copy_from_slice(&1u64.to_le_bytes());
             assert_eq!(
                 BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError("a blob message that names a view"))
+                Err(DecodeError::Malformed("a blob message that names a view"))
             );
         }
     }
@@ -756,24 +760,26 @@ mod tests {
         out[n - 4..].copy_from_slice(&100u32.to_le_bytes());
         assert_eq!(
             BlobMessage::decode(&Bytes::from(out.clone())),
-            Err(DecodeError("more positions than bytes"))
+            Err(DecodeError::Malformed("more positions than bytes"))
         );
         out[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
             BlobMessage::decode(&Bytes::from(out)),
-            Err(DecodeError("more positions than a list may carry"))
+            Err(DecodeError::Malformed(
+                "more positions than a list may carry"
+            ))
         );
         let mut out = encoded(&names(Vec::new()));
         let n = out.len();
         out[n - 4..].copy_from_slice(&100u32.to_le_bytes());
         assert_eq!(
             BlobMessage::decode(&Bytes::from(out.clone())),
-            Err(DecodeError("more names than bytes"))
+            Err(DecodeError::Malformed("more names than bytes"))
         );
         out[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
             BlobMessage::decode(&Bytes::from(out)),
-            Err(DecodeError("more names than a page may carry"))
+            Err(DecodeError::Malformed("more names than a page may carry"))
         );
 
         // A list at its limit is read; one entry more is refused though
@@ -782,7 +788,9 @@ mod tests {
         assert!(decode(&list(pins(BlobMessage::MAX_PINS))).is_ok());
         assert_eq!(
             decode(&list(pins(BlobMessage::MAX_PINS + 1))),
-            Err(DecodeError("more positions than a list may carry"))
+            Err(DecodeError::Malformed(
+                "more positions than a list may carry"
+            ))
         );
         let entries = |n: usize| {
             (0..n as u64)
@@ -795,7 +803,7 @@ mod tests {
         assert!(decode(&names(entries(BlobMessage::MAX_NAMES))).is_ok());
         assert_eq!(
             decode(&names(entries(BlobMessage::MAX_NAMES + 1))),
-            Err(DecodeError("more names than a page may carry"))
+            Err(DecodeError::Malformed("more names than a page may carry"))
         );
 
         // A chunk that says it is longer than the frame.
@@ -811,7 +819,7 @@ mod tests {
         out[n - 7..n - 3].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
             BlobMessage::decode(&Bytes::from(out)),
-            Err(DecodeError("chunk longer than the message"))
+            Err(DecodeError::Malformed("chunk longer than the message"))
         );
     }
 
@@ -830,22 +838,24 @@ mod tests {
         assert!(chunk(10, 20, b"0123456789").is_ok());
         assert_eq!(
             chunk(11, 20, b"0123456789"),
-            Err(DecodeError("a chunk past the end of its body"))
+            Err(DecodeError::Malformed("a chunk past the end of its body"))
         );
         assert_eq!(
             chunk(u64::MAX - 3, u64::MAX, b"0123456789"),
-            Err(DecodeError("a chunk past the end of its body"))
+            Err(DecodeError::Malformed("a chunk past the end of its body"))
         );
         assert_eq!(
             chunk(21, 20, b""),
-            Err(DecodeError("a chunk past the end of its body"))
+            Err(DecodeError::Malformed("a chunk past the end of its body"))
         );
         // An empty chunk says "I hold it" at the end of the body, and
         // nothing anywhere else.
         assert!(chunk(20, 20, b"").is_ok());
         assert_eq!(
             chunk(19, 20, b""),
-            Err(DecodeError("an empty chunk before the end of its body"))
+            Err(DecodeError::Malformed(
+                "an empty chunk before the end of its body"
+            ))
         );
         let want = |offset: u64, len: u64| {
             decode(&message(BlobBody::Want {
@@ -856,7 +866,7 @@ mod tests {
         assert!(want(20, 20).is_ok());
         assert_eq!(
             want(21, 20),
-            Err(DecodeError("an offset past the end of its body"))
+            Err(DecodeError::Malformed("an offset past the end of its body"))
         );
     }
 
@@ -872,11 +882,11 @@ mod tests {
         assert!(list(vec![(1, 9), (2, 3)]).is_ok());
         assert_eq!(
             list(vec![(2, 9), (1, 3)]),
-            Err(DecodeError("positions out of order"))
+            Err(DecodeError::Malformed("positions out of order"))
         );
         assert_eq!(
             list(vec![(1, 9), (1, 9)]),
-            Err(DecodeError("positions out of order"))
+            Err(DecodeError::Malformed("positions out of order"))
         );
         let names = |blobs: Vec<BlobRef>| {
             decode(&message(BlobBody::Names {
@@ -892,15 +902,15 @@ mod tests {
         assert!(names(vec![blob(1, 9), blob(2, 3), blob(2, 4)]).is_ok());
         assert_eq!(
             names(vec![blob(2, 3), blob(1, 9)]),
-            Err(DecodeError("names out of order"))
+            Err(DecodeError::Malformed("names out of order"))
         );
         assert_eq!(
             names(vec![blob(2, 4), blob(2, 3)]),
-            Err(DecodeError("names out of order"))
+            Err(DecodeError::Malformed("names out of order"))
         );
         assert_eq!(
             names(vec![blob(2, 3), blob(2, 3)]),
-            Err(DecodeError("names out of order"))
+            Err(DecodeError::Malformed("names out of order"))
         );
     }
 
@@ -916,7 +926,7 @@ mod tests {
             frame[at] = 2;
             assert_eq!(
                 BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError("a flag is neither 0 nor 1"))
+                Err(DecodeError::Malformed("a flag is neither 0 nor 1"))
             );
         }
         let mut list = encoded(&message(BlobBody::List {
@@ -927,7 +937,7 @@ mod tests {
         list[HEAD] = 7;
         assert_eq!(
             BlobMessage::decode(&Bytes::from(list)),
-            Err(DecodeError("a flag is neither 0 nor 1"))
+            Err(DecodeError::Malformed("a flag is neither 0 nor 1"))
         );
         assert_eq!(
             decode(&message(BlobBody::List {
@@ -935,7 +945,7 @@ mod tests {
                 max: 0,
                 pins: Vec::new(),
             })),
-            Err(DecodeError("a list that asks for no names"))
+            Err(DecodeError::Malformed("a list that asks for no names"))
         );
     }
 
@@ -993,10 +1003,7 @@ mod tests {
                 end: rng.chance(1, 2),
                 entries: (0..rng.below(12))
                     .map(|n| BlobName {
-                        blob: BlobRef {
-                            hash,
-                            len: len + n,
-                        },
+                        blob: BlobRef { hash, len: len + n },
                         expires: rng.below(3),
                     })
                     .collect(),
