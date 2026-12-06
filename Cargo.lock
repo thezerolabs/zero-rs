@@ -1129,6 +1129,7 @@ dependencies = [
  "zero-rs-cluster",
  "zero-rs-core",
  "zero-rs-io",
+ "zero-rs-seal",
  "zero-rs-state",
  "zero-rs-store",
  "zero-rs-testkit",

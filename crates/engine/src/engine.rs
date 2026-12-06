@@ -4796,11 +4796,14 @@ mod tests {
         let kept = e.encoded.capacity();
         assert!(kept > 0 && kept <= ENCODED_KEEP, "{kept}");
 
-        // A fact over the bound is written, and the buffer lets its room go.
+        // A fact over the bound is written, and the buffer gives back the
+        // room over the bound and keeps the bound's, so that the next fact
+        // near the bound finds its room.
         e.command(2, &Caller::key(b"a"), None, Command::Pad(ENCODED_KEEP + 1));
         assert_eq!(settle(&mut e), 1);
         assert_eq!(e.assigned(), Lsn(2), "the large fact was written");
-        assert!(e.encoded.capacity() <= ENCODED_KEEP);
+        let kept = e.encoded.capacity();
+        assert_eq!(kept, ENCODED_KEEP, "the fact buffer keeps {kept} bytes");
 
         // One at the bound keeps it.
         e.command(3, &Caller::key(b"a"), None, Command::Pad(ENCODED_KEEP - 1));
@@ -4986,11 +4989,13 @@ mod tests {
         let kept = e.reply.capacity();
         assert!((8..=ENCODED_KEEP).contains(&kept), "{kept}");
 
-        // A reply over the bound is written, and the buffer lets its room go.
+        // A reply over the bound is written, and the buffer gives back the
+        // room over the bound and keeps the bound's, so that the next reply
+        // near the bound finds its room.
         e.command(2, &Caller::key(b"a"), Some(IdemKey(2)), ENCODED_KEEP + 1);
         assert_eq!(e.assigned(), Lsn(2), "the large reply was written");
         let kept = e.reply.capacity();
-        assert!(kept <= ENCODED_KEEP, "the reply buffer keeps {kept} bytes");
+        assert_eq!(kept, ENCODED_KEEP, "the reply buffer keeps {kept} bytes");
 
         // One at the bound keeps it.
         e.command(3, &Caller::key(b"a"), Some(IdemKey(3)), ENCODED_KEEP);
