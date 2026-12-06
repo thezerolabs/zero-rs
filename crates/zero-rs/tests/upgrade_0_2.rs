@@ -407,9 +407,10 @@ fn changes(before: &Tree, after: &Tree) -> Vec<String> {
 /// Checks that `after` is `before` but for what the sink adds when this
 /// build opens it on 0.2.0's files for the first time: its lock file, empty,
 /// and the file it begins at once because the newest of 0.2.0's files has no
-/// checksums, which holds its header alone. Those two are written when the
+/// checksums, which holds its header alone, padded with spaces to `unit`, the
+/// write unit of the sink's directory (D504). Those two are written when the
 /// sink opens, before the runtime starts.
-fn assert_unchanged_but_the_sink(before: &Tree, after: &Tree, what: &str) {
+fn assert_unchanged_but_the_sink(before: &Tree, after: &Tree, unit: usize, what: &str) {
     let sink = Path::new("sink");
     let lock = sink.join(format!("{SINK}.lock"));
     let newest = before
@@ -441,9 +442,14 @@ fn assert_unchanged_but_the_sink(before: &Tree, after: &Tree, what: &str) {
         assert!(
             header.starts_with("{\"positions\":[")
                 && header.contains(",\"crc32c\":\"")
-                && header.ends_with("\"}\n")
-                && header.lines().count() == 1,
-            "{what}: the file the sink began holds {header:?}"
+                && header.ends_with('\n')
+                && header
+                    .trim_end_matches('\n')
+                    .trim_end_matches(' ')
+                    .ends_with("\"}")
+                && header.lines().count() == 1
+                && header.len() % unit == 0,
+            "{what}: the file the sink began holds {header:?}, not one header padded to {unit} bytes"
         );
     }
     assert_eq!(
@@ -852,7 +858,8 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
         .unwrap_or_else(|e| panic!("this build does not open the directory of 0.2.0: {e}"));
     open.check(&holds, "opened");
     open.stop();
-    assert_unchanged_but_the_sink(&before, &tree(&data), "opened and stopped");
+    let unit = std_dir(&data.join("sink")).write_unit();
+    assert_unchanged_but_the_sink(&before, &tree(&data), unit, "opened and stopped");
     let open = Open::start(&data, &x, Snapshots::Never)
         .unwrap_or_else(|e| panic!("this build does not open the directory again: {e}"));
     open.check(&holds, "opened and stopped, then opened again");
@@ -1025,7 +1032,8 @@ fn refused(name: &str, change: impl FnOnce(&Path)) -> String {
     };
     let said = refusal();
     let after = tree(&data);
-    assert_unchanged_but_the_sink(&before, &after, name);
+    let unit = std_dir(&data.join("sink")).write_unit();
+    assert_unchanged_but_the_sink(&before, &after, unit, name);
     assert_eq!(refusal(), said, "{name}: refused again");
     assert_eq!(
         changes(&after, &tree(&data)),
