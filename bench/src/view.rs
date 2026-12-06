@@ -1450,6 +1450,13 @@ fn measure(options: &ViewOptions) -> Figures {
             .step()
             .unwrap_or_else(|e| panic!("the follower failed: {e}"));
         if !more {
+            // A step that finds only the view's write still on its way did
+            // nothing: wait for it to land, so the take-in ends when the
+            // view holds the whole log, not when the last write is sent.
+            if follower.in_flight() {
+                follower.wait(Duration::from_millis(10));
+                continue;
+            }
             break;
         }
         end = Instant::now();
@@ -2045,7 +2052,15 @@ mod tests {
             view.clone(),
             log_reader(Some(&disk), other, 2500),
         );
-        while follower.step().expect("a step") {}
+        loop {
+            if follower.step().expect("a step") {
+                continue;
+            }
+            if !follower.in_flight() {
+                break;
+            }
+            follower.wait(Duration::from_millis(10));
+        }
         assert_eq!(follower.settled(), Lsn(2500));
         assert_eq!(disk.read.load(Ordering::Relaxed), 2500);
         let get = |key: [u8; KEY]| view_get(&view, &key).expect("a lookup");
