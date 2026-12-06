@@ -55,10 +55,14 @@ pub struct ReaderSteps {
     pub found: u64,
 }
 
+/// A record read through a view: its table, its key, and its value if the
+/// view held it.
+type Row = (TableId, Vec<u8>, Option<Vec<u8>>);
+
 /// A view kept across steps, and the records it read when it was taken.
 struct Kept {
     view: View,
-    rows: Vec<(TableId, Vec<u8>, Option<Vec<u8>>)>,
+    rows: Vec<Row>,
 }
 
 /// The readers of the world's partition and what their steps hold.
@@ -234,13 +238,7 @@ impl ReaderStepsOf {
         picked
     }
 
-    fn records(
-        &mut self,
-        view: &View,
-        reference: &MapStore,
-        table: TableId,
-        rows: &mut Vec<(TableId, Vec<u8>, Option<Vec<u8>>)>,
-    ) {
+    fn records(&mut self, view: &View, reference: &MapStore, table: TableId, rows: &mut Vec<Row>) {
         let at = view.position();
         for key in self.sample(reference.records(table).map(|(key, _)| key)) {
             let held = match view.get(table, &key, &mut self.out) {
