@@ -95,6 +95,61 @@ fn a_replica_whose_log_starts_at_an_unknown_chain_hash_where_its_primarys_log_en
     }
 }
 
+/// Steps the group until it settles, at most `limit` times, checking at
+/// every step that no primary leads with a log that does not know the
+/// chain hash at its base. Returns whether it settled.
+fn settle_leading_only_with_a_known_base(g: &mut Group, limit: usize) -> bool {
+    for _ in 0..limit {
+        for (i, r) in g.up() {
+            if r.role() == Role::Primary {
+                assert!(
+                    r.hash_at(r.base()).is_some(),
+                    "replica {i} leads view {} without the chain hash at its base",
+                    r.view()
+                );
+            }
+        }
+        if g.settled() {
+            return true;
+        }
+        g.step();
+    }
+    g.settled()
+}
+
+#[test]
+fn a_replica_that_booted_without_its_base_hash_does_not_lead_until_it_has_learned_it() {
+    let (mut g, b, committed) = backup_beside_no_superblock(5, 150, 20);
+    g.nodes[b].store.damage_header(11);
+    g.try_start(b).expect("it starts");
+    assert!(g.replica(b).hash_at(Lsn(10)).is_none());
+    // The primary stops as the backup starts: the group chooses another
+    // while the backup does not know the chain hash where its log starts.
+    let p = g.primary().unwrap();
+    g.crash(p);
+    assert!(
+        settle_leading_only_with_a_known_base(&mut g, 20_000),
+        "the group settles without its primary"
+    );
+    assert!(g.replica(b).hash_at(Lsn(10)).is_some());
+    all_hold(&g, &committed);
+    // Each primary that follows knows the chain hash at its base too.
+    for _ in 0..2 {
+        let p = g.primary().unwrap();
+        g.crash(p);
+        g.run(1);
+        g.start(p);
+        assert!(
+            settle_leading_only_with_a_known_base(&mut g, 20_000),
+            "the group settles once replica {p} is back"
+        );
+    }
+    let more = g.commit_batches(2);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    all_hold(&g, &committed);
+    all_hold(&g, &more);
+}
+
 #[test]
 fn a_replica_whose_log_starts_at_an_unknown_chain_hash_below_its_primarys_head_keeps_the_batches_its_primary_holds()
  {

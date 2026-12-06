@@ -1,0 +1,420 @@
+//! What a replica keeps of its log for a peer that catches up from it. Each
+//! request of a catch-up names a position: the base of the snapshot asked
+//! for, or a margin of batches below the headers or the batch asked for. The
+//! replica keeps its log after the lowest position the peer named, raised as
+//! the peer asks for later batches or acknowledges afresh. The hold ends when
+//! its peer falls silent, and gives way, counted, once the batches or the
+//! bytes it keeps reach what the configuration gives it, so that the log is
+//! released and refuses no command for it.
+
+mod support;
+
+use support::{CLUSTER, Group, MS, Store};
+use zero_rs_cluster::{Body, Config, Message};
+use zr_core::Lsn;
+use zr_wal::batch::decode_batch_header;
+
+/// How long a hold lasts after its peer's last request, at the default
+/// request timeout of 100 ms: four tries, each sixteen request timeouts.
+const HOLD: u64 = 6_400 * MS;
+
+/// Delivers `body` to replica `to` as if replica `from` had sent it in
+/// `to`'s view.
+fn ask(g: &mut Group, to: usize, from: usize, body: Body) {
+    let message = Message {
+        cluster_id: CLUSTER,
+        partition: 0,
+        from: from as u16,
+        view: g.replica(to).view(),
+        body,
+    };
+    g.call(to, |r, now, out| r.receive(now, message, out));
+}
+
+/// The position replica `i` keeps its log after for `peer`, if it holds its
+/// log for it.
+fn hold(g: &Group, i: usize, peer: usize) -> Option<u64> {
+    g.replica(i)
+        .holds()
+        .find(|&(p, _)| p as usize == peer)
+        .map(|(_, need)| need.0)
+}
+
+/// Asks replica `i` to release its log as far as its commit point, lets the
+/// release be carried out, and returns where its log then starts.
+fn release(g: &mut Group, i: usize) -> u64 {
+    let upto = g.replica(i).commit();
+    g.call(i, |r, now, out| r.release(now, upto, out));
+    g.exchange();
+    g.replica(i).base().0
+}
+
+/// The holds that gave way at replica `i`.
+fn yielded(g: &Group, i: usize) -> u64 {
+    g.replica(i).counters().holds_yielded
+}
+
+/// A settled group of three, each configuration changed by `tune`, with a
+/// backup stopped and then `count` batches of one record committed. The
+/// tests ask for the stopped backup: what is sent to it is lost. Returns the
+/// group, its primary, the backup that is up and the one that is stopped.
+fn with_a_peer_away(
+    seed: u64,
+    tune: impl Fn(&mut Config) + 'static,
+    count: usize,
+) -> (Group, usize, usize, usize) {
+    let mut g = Group::tuned(3, seed, tune);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let (b, s) = ((p + 1) % 3, (p + 2) % 3);
+    g.crash(b);
+    g.commit_batches(count);
+    // Heartbeats tell the backup that is up the commit point.
+    g.run(200);
+    let head = g.replica(p).head();
+    for i in [p, s] {
+        assert!(
+            g.batches(i).iter().all(|batch| batch.first == batch.last),
+            "each batch holds one position"
+        );
+        assert_eq!(g.replica(i).commit(), head);
+    }
+    (g, p, s, b)
+}
+
+/// A room of 20 batches for a peer, a margin of 4 below what it asks for
+/// (twice a window of 2), and a log that refuses nothing below 60 batches.
+fn room_of_twenty(c: &mut Config) {
+    c.max_batches = 64;
+    c.pipeline = 4;
+    c.fetch_window = 2;
+    c.catch_up_room = Some(20);
+}
+
+#[test]
+fn a_hold_ends_when_the_batches_it_keeps_reach_the_room_and_is_counted_once() {
+    let (mut g, p, _, b) = with_a_peer_away(201, room_of_twenty, 10);
+    let head = g.replica(p).head().0;
+    ask(&mut g, p, b, Body::HeadersRequest { after: head - 1 });
+    let need = head - 5;
+    assert_eq!(
+        hold(&g, p, b),
+        Some(need),
+        "four batches below what it asks after"
+    );
+    assert_eq!(release(&mut g, p), need, "the log is kept after the hold");
+    // With up to 19 batches after it, the hold stands.
+    while g.replica(p).head().0 < need + 19 {
+        g.commit_batches(1);
+        let after = g.replica(p).head().0 - need;
+        assert_eq!(
+            release(&mut g, p),
+            need,
+            "with {after} batches after the hold"
+        );
+    }
+    assert_eq!(yielded(&g, p), 0);
+    // At 20 it gives way: the log is released past it, and it is counted.
+    g.commit_batches(1);
+    let commit = g.replica(p).commit().0;
+    assert_eq!(release(&mut g, p), commit, "with 20 batches after the hold");
+    assert_eq!(hold(&g, p, b), None);
+    assert_eq!(yielded(&g, p), 1);
+    // Once: releasing again counts nothing more.
+    g.commit_batches(2);
+    let commit = g.replica(p).commit().0;
+    assert_eq!(release(&mut g, p), commit);
+    assert_eq!(yielded(&g, p), 1);
+    // A request for what the log no longer holds makes no hold.
+    ask(&mut g, p, b, Body::HeadersRequest { after: need });
+    assert_eq!(hold(&g, p, b), None);
+    // One inside the room makes a new hold: a new round.
+    g.commit_batches(6);
+    let head = g.replica(p).head().0;
+    ask(&mut g, p, b, Body::HeadersRequest { after: head });
+    assert_eq!(hold(&g, p, b), Some(head - 4));
+    assert_eq!(yielded(&g, p), 1);
+}
+
+/// The most bytes a hold may keep here.
+const CAP: u64 = 4_000;
+
+/// A room of 1,000 batches for a peer and a cap of `CAP` bytes, which some
+/// dozens of batches of one record reach first.
+fn cap_in_bytes(c: &mut Config) {
+    c.max_batches = 4_096;
+    c.catch_up_room = Some(1_000);
+    c.catch_up_bytes = CAP;
+}
+
+/// The bytes of the batches after position `pos` that replica `i`'s store
+/// holds, as their headers give them.
+fn bytes_after(g: &Group, i: usize, pos: u64) -> u64 {
+    g.nodes[i]
+        .store
+        .batches
+        .range(pos + 1..)
+        .map(|(_, frame)| decode_batch_header(frame).expect("a batch").len() as u64)
+        .sum()
+}
+
+#[test]
+fn a_hold_ends_when_the_bytes_it_keeps_reach_the_cap_before_the_batches_do() {
+    let (mut g, p, _, b) = with_a_peer_away(202, cap_in_bytes, 20);
+    let head = g.replica(p).head().0;
+    ask(&mut g, p, b, Body::HeadersRequest { after: head });
+    let need = head - 16;
+    assert_eq!(hold(&g, p, b), Some(need), "two windows of 8 below");
+    assert_eq!(release(&mut g, p), need);
+    loop {
+        g.commit_batches(1);
+        let bytes = bytes_after(&g, p, need);
+        let batches = g.replica(p).head().0 - need;
+        assert!(batches < 1_000, "the cap in bytes was not reached first");
+        if bytes < CAP {
+            assert_eq!(
+                release(&mut g, p),
+                need,
+                "with {bytes} bytes after the hold"
+            );
+            assert_eq!(yielded(&g, p), 0);
+        } else {
+            let commit = g.replica(p).commit().0;
+            assert_eq!(
+                release(&mut g, p),
+                commit,
+                "with {bytes} bytes in {batches} batches after the hold"
+            );
+            assert_eq!((hold(&g, p, b), yielded(&g, p)), (None, 1));
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_hold_ends_when_its_peer_falls_silent() {
+    let (mut g, p, _, b) = with_a_peer_away(203, |_: &mut Config| {}, 40);
+    let head = g.replica(p).head().0;
+    ask(&mut g, p, b, Body::HeadersRequest { after: head });
+    let asked = g.now;
+    let need = head - 16;
+    assert_eq!(hold(&g, p, b), Some(need));
+    g.commit_batches(4);
+    // Until 6.4 s after the request, the log is kept after the hold.
+    while g.now + 400 * MS < asked + HOLD {
+        let since = (g.now - asked) / MS;
+        assert_eq!(release(&mut g, p), need, "{since} ms after the request");
+        g.run(400);
+    }
+    g.run(((asked + HOLD - MS - g.now) / MS) as usize);
+    assert_eq!(g.now, asked + HOLD - MS);
+    assert_eq!(
+        release(&mut g, p),
+        need,
+        "a millisecond before the hold ends"
+    );
+    // Then it ends, and the log is released as far as it may be. A hold that
+    // ends with its peer's silence did not give way.
+    g.step();
+    let commit = g.replica(p).commit().0;
+    assert_eq!(release(&mut g, p), commit, "once the hold has ended");
+    assert_eq!(hold(&g, p, b), None);
+    assert_eq!(yielded(&g, p), 0);
+}
+
+#[test]
+fn a_source_that_is_not_the_primary_keeps_its_log_for_a_peer_by_the_batches_it_asks_for() {
+    let (mut g, _, s, b) = with_a_peer_away(204, |_: &mut Config| {}, 60);
+    let head = g.replica(s).head().0;
+    let batch = |g: &Group, first: u64| Body::RepairRequest {
+        first,
+        hash: g.replica(s).hash_at(Lsn(first)).unwrap(),
+    };
+    // A request for a batch keeps the log after the batch 16 before it.
+    let first = head - 30;
+    let body = batch(&g, first);
+    ask(&mut g, s, b, body);
+    assert_eq!(hold(&g, s, b), Some(first - 17));
+    // A request for a later batch raises the hold: a peer asks for its
+    // batches in order.
+    let later = head - 10;
+    let body = batch(&g, later);
+    ask(&mut g, s, b, body);
+    assert_eq!(hold(&g, s, b), Some(later - 17));
+    // A request for headers after an earlier position lowers it again.
+    ask(&mut g, s, b, Body::HeadersRequest { after: first });
+    assert_eq!(hold(&g, s, b), Some(first - 16));
+    // The backup keeps its log there, while the group goes on.
+    assert_eq!(release(&mut g, s), first - 16);
+    g.commit_batches(4);
+    g.run(200);
+    assert_eq!(release(&mut g, s), first - 16);
+    assert_eq!(yielded(&g, s), 0);
+}
+
+#[test]
+fn a_peer_whose_requests_come_sixteen_request_timeouts_apart_keeps_its_hold() {
+    let (mut g, p, _, b) = with_a_peer_away(205, |_: &mut Config| {}, 40);
+    let after = g.replica(p).head().0;
+    let need = after - 16;
+    // Sixteen request timeouts of 100 ms.
+    let apart = 1_600;
+    ask(&mut g, p, b, Body::HeadersRequest { after });
+    // Five requests, 8 s in all: longer than a hold lasts after one.
+    for k in 0..5 {
+        g.run(apart);
+        assert_eq!(release(&mut g, p), need, "{apart} ms after request {k}");
+        ask(&mut g, p, b, Body::HeadersRequest { after });
+        assert_eq!(hold(&g, p, b), Some(need));
+    }
+    // Once they stop, the hold ends 6.4 s after the last.
+    g.run((HOLD / MS) as usize);
+    let commit = g.replica(p).commit().0;
+    assert_eq!(release(&mut g, p), commit);
+    assert_eq!(yielded(&g, p), 0);
+}
+
+#[test]
+fn a_hold_made_by_a_header_request_lies_two_windows_below_what_it_asks_after() {
+    let (mut g, p, _, b) = with_a_peer_away(206, |c: &mut Config| c.fetch_window = 4, 40);
+    let (start, head) = (g.replica(p).base().0, g.replica(p).head().0);
+    ask(&mut g, p, b, Body::HeadersRequest { after: head - 3 });
+    assert_eq!(hold(&g, p, b), Some(head - 3 - 8), "two windows of 4 below");
+    // Where fewer batches than that come before the position asked after,
+    // the hold is at the log's start.
+    ask(&mut g, p, b, Body::HeadersRequest { after: start + 2 });
+    assert_eq!(hold(&g, p, b), Some(start));
+    assert_eq!(release(&mut g, p), start);
+}
+
+#[test]
+fn a_config_that_lowers_max_batches_boots_with_the_room_derived_and_one_whose_room_is_zero_holds_nothing()
+ {
+    let mut c = Config::new(CLUSTER, 0, 0, 3, 1);
+    // Three quarters of the log less a pipeline, or nothing where that
+    // cannot hold four windows.
+    for (max_batches, pipeline, room) in [
+        (1 << 20, 64, 786_368),
+        (4_096, 64, 3_008),
+        (64, 4, 44),
+        (8, 2, 0),
+        (10, 64, 0),
+        (32, 64, 0),
+    ] {
+        c.max_batches = max_batches;
+        c.pipeline = pipeline;
+        assert_eq!(
+            c.check(),
+            Ok(()),
+            "{max_batches} batches, pipeline {pipeline}"
+        );
+        assert_eq!(
+            c.catch_up_room_in_force(),
+            room,
+            "{max_batches} batches, pipeline {pipeline}"
+        );
+    }
+    // A group whose logs hold 32 batches, with a pipeline of 64, boots and
+    // holds nothing for a peer.
+    let (mut g, p, _, b) = with_a_peer_away(207, |c: &mut Config| c.max_batches = 32, 10);
+    let head = g.replica(p).head().0;
+    ask(&mut g, p, b, Body::HeadersRequest { after: head - 4 });
+    assert_eq!(hold(&g, p, b), None);
+    let commit = g.replica(p).commit().0;
+    assert_eq!(release(&mut g, p), commit);
+    // Nor does a room set to 0, where the room derived would hold.
+    let (mut g, p, _, b) = with_a_peer_away(208, |c: &mut Config| c.catch_up_room = Some(0), 40);
+    let head = g.replica(p).head().0;
+    ask(&mut g, p, b, Body::HeadersRequest { after: head - 4 });
+    assert_eq!(hold(&g, p, b), None);
+    let commit = g.replica(p).commit().0;
+    assert_eq!(release(&mut g, p), commit);
+    assert_eq!(yielded(&g, p), 0);
+}
+
+#[test]
+fn an_explicit_room_above_max_batches_less_pipeline_is_refused_at_check() {
+    let mut c = Config::new(CLUSTER, 0, 0, 3, 1);
+    c.max_batches = 64;
+    c.pipeline = 4;
+    c.catch_up_room = Some(60);
+    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.catch_up_room_in_force(), 60);
+    c.catch_up_room = Some(61);
+    assert!(
+        c.check().is_err(),
+        "a room the pipeline does not fit beside"
+    );
+    c.catch_up_room = Some(0);
+    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.catch_up_room_in_force(), 0);
+    // A room below four windows holds nothing.
+    c.catch_up_room = Some(31);
+    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.catch_up_room_in_force(), 0);
+    // Where the pipeline takes the whole log, only a room of 0 passes.
+    c.pipeline = 64;
+    c.catch_up_room = Some(1);
+    assert!(c.check().is_err());
+    c.catch_up_room = Some(0);
+    assert_eq!(c.check(), Ok(()));
+    // A cap of 0 bytes is refused too.
+    c.catch_up_room = None;
+    c.catch_up_bytes = 0;
+    assert!(c.check().is_err(), "a cap of 0 bytes");
+    c.catch_up_bytes = 1;
+    assert_eq!(c.check(), Ok(()));
+}
+
+#[test]
+fn a_prepare_ok_from_before_a_recovery_raises_no_hold() {
+    let mut g = Group::new(3, 209);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let j = (p + 1) % 3;
+    g.commit_batches(10);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    // A request for a batch makes a hold for the backup, at the log's start:
+    // fewer than 16 batches come before it.
+    let start = g.replica(p).base().0;
+    let first = g.replica(p).head().0 - 8;
+    let hash = g.replica(p).hash_at(Lsn(first)).unwrap();
+    ask(&mut g, p, j, Body::RepairRequest { first, hash });
+    assert_eq!(hold(&g, p, j), Some(start));
+    // Its fresh acknowledgements raise the hold to what it holds.
+    g.recording = true;
+    g.commit_batches(3);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    g.recording = false;
+    let head = g.replica(p).head().0;
+    assert_eq!(hold(&g, p, j), Some(head), "raised by what it acknowledged");
+    let old = g
+        .sent
+        .iter()
+        .rev()
+        .find(|(from, to, m, _)| {
+            *from as usize == j
+                && *to as usize == p
+                && matches!(m.body, Body::PrepareOk { head: at, .. } if at == head)
+        })
+        .map(|(_, _, m, _)| m.clone())
+        .expect("the backup acknowledged the head");
+    // It loses its disk and starts again; its first request lowers the hold
+    // to the log's start.
+    g.crash(j);
+    g.nodes[j].store = Store::default();
+    g.start(j);
+    assert!(
+        g.run_until(2_000, |g| hold(g, p, j) == Some(start)),
+        "its request lowered the hold"
+    );
+    // From then on nothing it sends reaches the primary, but the
+    // acknowledgement it sent before it lost its disk, delivered late.
+    g.cut(j, p, true);
+    g.call(p, |r, now, out| r.receive(now, old, out));
+    assert_eq!(
+        hold(&g, p, j),
+        Some(start),
+        "an acknowledgement from before the recovery raised the hold"
+    );
+}

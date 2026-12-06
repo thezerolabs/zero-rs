@@ -468,6 +468,74 @@ mod tests {
     }
 
     #[test]
+    fn the_bytes_after_a_position_follow_the_batches_as_they_are_added_released_split_and_removed()
+    {
+        // A batch with a header of `bytes` bytes in all.
+        let with = |first: u64, last: u64, bytes: u32| Entry {
+            header: Some(BatchHeader {
+                body_len: bytes - zr_wal::batch::BATCH_HEADER as u32,
+                ..header(first, (last - first + 1) as u32, 0)
+            }),
+            ..entry(first, last, Some(first * 10), true)
+        };
+        let mut log = Log::default();
+        log.count_headerless_as(1_000);
+        log.push(with(1, 1, 100));
+        log.push(with(2, 3, 200));
+        // Without a header: counted as the most a batch may be.
+        log.push(entry(4, 6, None, false));
+        log.push(with(7, 7, 300));
+        assert_eq!(log.bytes_after(0), 1_600);
+        assert_eq!(log.bytes_after(1), 1_500);
+        // A position inside a batch counts the whole batch.
+        assert_eq!(log.bytes_after(2), 1_500);
+        assert_eq!(log.bytes_after(3), 1_300);
+        assert_eq!(log.bytes_after(6), 300);
+        assert_eq!(log.bytes_after(7), 0);
+        assert_eq!(log.bytes_after(9), 0);
+
+        // A release leaves the bytes after the new base as they were, and
+        // a position below it counts every batch the log holds.
+        assert_eq!(log.release_to(3), Some(2));
+        assert_eq!(log.bytes_after(3), 1_300);
+        assert_eq!(log.bytes_after(0), 1_300);
+
+        // A split gives the first part its header's length and the rest
+        // what remains of the whole.
+        log.split(
+            0,
+            BatchHeader {
+                body_len: 100 - zr_wal::batch::BATCH_HEADER as u32,
+                ..header(4, 1, 30)
+            },
+        );
+        assert_eq!(log.bytes_after(3), 1_300);
+        assert_eq!(log.bytes_after(4), 1_200);
+        // A cut counts the first part as a batch without a header, at most
+        // the whole: never less than the batch holds.
+        log.cut(1, 5);
+        assert_eq!(log.bytes_after(4), 1_200);
+        assert_eq!(log.bytes_after(5), 300);
+
+        // What is removed from the end is not counted, and what is added
+        // after it is.
+        assert_eq!(log.truncate_after(5), 2);
+        assert_eq!(log.bytes_after(3), 1_000);
+        assert_eq!(log.bytes_after(5), 0);
+        log.push(with(6, 6, 100));
+        assert_eq!(log.bytes_after(5), 100);
+        assert_eq!(log.bytes_after(3), 1_100);
+
+        // A rebase past the head empties the log; it counts from there.
+        assert_eq!(log.rebase(20, 99), 3);
+        assert_eq!(log.bytes_after(20), 0);
+        log.push(with(21, 22, 400));
+        assert_eq!(log.bytes_after(20), 400);
+        assert_eq!(log.bytes_after(21), 400);
+        assert_eq!(log.bytes_after(22), 0);
+    }
+
+    #[test]
     fn a_batch_without_a_header_is_split_where_a_batch_ends_inside_it() {
         let mut log = Log::default();
         log.push(entry(1, 3, Some(10), true));
