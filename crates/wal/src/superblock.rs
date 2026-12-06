@@ -306,10 +306,11 @@ impl Superblock {
     /// again. So it is with a mark, which says that a write began and its sync
     /// did not succeed, so that the copy it wrote may be in the cache and not
     /// on the disk; with a file laid out on another unit, or as the file was
-    /// first laid out; and with no superblock, made new. When a file on the
-    /// unit with a mark cannot be made again for want of room, the open syncs
-    /// it, writes nothing and leaves the mark, and the copy it takes may not be
-    /// on the disk.
+    /// first laid out; and with no superblock, made new. When the file cannot
+    /// be made for want of room, the open is refused with the error of a full
+    /// disk, which names the superblock, and leaves the mark: it never gives
+    /// out a copy the disk may not hold, and once there is room the next open
+    /// makes the file.
     ///
     /// An open that finds the file of a length it does not read, or neither
     /// copy whole, reports it and writes nothing.
@@ -364,7 +365,7 @@ impl Superblock {
                 file.sync()?;
                 file
             }
-            found => {
+            _ => {
                 // The mark first: a making whose sync of the directory
                 // fails leaves it, and the next open makes the file again
                 // rather than take a name the disk may never hold.
@@ -374,13 +375,23 @@ impl Superblock {
                         remove_if_there(&*dir, SUPERBLOCK_MARK_NAME)?;
                         file
                     }
-                    Err(e) if on_unit && no_room(&e) => {
+                    Err(e) if no_room(&e) => {
                         // Best effort: the room what was made holds. A file
                         // left is removed before the next one is made.
                         let _ = dir.remove(NEW_NAME);
-                        let mut file = found.ok_or(e)?;
-                        file.sync()?;
-                        file
+                        let why = if marked {
+                            "a write of it did not end in a good sync, so it must be made \
+                             anew before it is given out"
+                        } else {
+                            "it must be made"
+                        };
+                        return Err(LogError::Io(io::Error::new(
+                            e.kind(),
+                            format!(
+                                "the superblock cannot be opened: {why}, and the disk has no \
+                                 room for it ({e}); make room and start again"
+                            ),
+                        )));
                     }
                     Err(e) => return Err(e.into()),
                 }
