@@ -337,7 +337,7 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
             if ef <= FILE_CUT_LIMIT {
                 return Some((cut, ef));
             }
-            idx = idx.saturating_sub((ef - FILE_CUT_LIMIT).max(1) as usize);
+            idx = idx.saturating_sub((ef - FILE_CUT_LIMIT) as usize);
         }
         let next_idx = catalogue
             .iter()

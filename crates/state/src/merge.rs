@@ -333,7 +333,7 @@ pub struct DeviceStats {
     pub merge_priority_unset: u64,
     /// Workers whose affinity did not match the shared core set (`merge_affinity_unset`).
     pub merge_affinity_unset: u64,
-    /// Backlogged wall nanoseconds in which a piece was queued for this device.
+    /// Backlogged wall nanoseconds in which a piece was queued or executing on this device.
     pub backlogged_ns: u64,
     /// Backlogged wall nanoseconds in which an eligible piece waited with every worker busy.
     pub merge_bound_ns: u64,
@@ -2484,7 +2484,7 @@ mod tests {
             },
         };
         #[cfg(target_pointer_width = "64")]
-        let huge_threads = (u32::MAX as usize) + 2;
+        let huge_threads = u32::MAX as usize + 2;
         #[cfg(not(target_pointer_width = "64"))]
         let huge_threads = usize::MAX;
         let mut sched = DeviceScheduler::new(huge_threads, 1);

@@ -3074,12 +3074,8 @@ fn from_seal_grows_depth_including_appended_and_shifts_levels_down() {
             f_l2_app.to_sealed_file(),
         ],
     };
-    let mut lv = Levels::from_seal(
-        &seal,
-        vec![f_l0.clone(), f_l1.clone(), f_l2_app.clone()],
-        &settings,
-    )
-    .unwrap();
+    let mut lv =
+        Levels::from_seal(&seal, vec![f_l0, f_l1.clone(), f_l2_app.clone()], &settings).unwrap();
     assert_eq!(lv.last_level(), 3);
     let snap = lv.installed();
     assert!(snap.stamp >= 2, "depth growth must advance RunList::stamp");
@@ -3582,4 +3578,560 @@ fn on_flush_defers_intent_while_causal_planning_paused() {
     );
     let encoded = int3.encode().unwrap();
     assert_eq!(Intent::decode(&encoded).unwrap(), *int3);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_run_with_inputs(
+    dir: &Arc<dyn Dir>,
+    settings: &Settings,
+    id: FileId,
+    written_level: u8,
+    logical_level: u8,
+    positions: (u64, u64),
+    inputs: Vec<FileId>,
+    entries: &[(Vec<u8>, Op, Vec<u8>)],
+) -> FileMeta {
+    let spec = RunSpec {
+        id,
+        level: written_level,
+        last_level: false,
+        last: true,
+        first_position: positions.0,
+        last_position: positions.1,
+        inputs,
+    };
+    let mut b = RunBuilder::with_capacity(spec, settings, 64 * 1024);
+    for (k, op, v) in entries {
+        b.add(*op, k, v).unwrap();
+    }
+    let built = b.finish().unwrap();
+    let meta = FileMeta::from_built(&built, Vec::new()).at_level(logical_level);
+    let mut writer = RunWriter::new(dir.clone(), Reads::Direct);
+    writer.write(&built).unwrap();
+    for c in writer.finish() {
+        c.outcome.unwrap();
+    }
+    meta
+}
+
+/// `Levels::from_checkpoint` Pass 2 refuses to lift older files above newer overlapping remaining
+/// files (when `src_level < dst_level`), refuses to push newer files below older overlapping
+/// remaining files (when `src_level == dst_level`), and refuses unlinked written outputs whose
+/// inputs neither intersect the merge's inputs nor reside at `dst_level` in the intent.
+#[test]
+fn from_checkpoint_pass2_guards_overlapping_order_and_unlinked_inputs() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 64 * 1024,
+        snapshot_every: 100,
+        tier_ratio: 4,
+        piece_bytes: 256 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![
+            TableSettings::records(1),
+            TableSettings {
+                id: 2,
+                bits: 10,
+                kind: 0,
+                appended: true,
+            },
+        ],
+    };
+
+    // 1. `src_level < dst_level` (L0 -> L1): reject older overlapping files and unlinked outputs.
+    {
+        let disk = sim_disk(512);
+        let dir = disk.dir("runs");
+        let f_in = write_run_with_inputs(
+            &dir,
+            &settings,
+            FileId::new(4, 0, 0).unwrap(),
+            0,
+            0,
+            (20, 20),
+            Vec::new(),
+            &[
+                (key(1, 10), Op::Put, b"in-10".to_vec()),
+                (key(1, 100), Op::Put, b"in-100".to_vec()),
+            ],
+        );
+        let r_newer = write_run_with_inputs(
+            &dir,
+            &settings,
+            FileId::new(5, 1, 0).unwrap(),
+            1,
+            1,
+            (30, 30),
+            Vec::new(),
+            &[
+                (key(1, 10), Op::Put, b"r-new-10".to_vec()),
+                (key(1, 15), Op::Put, b"r-new-15".to_vec()),
+                (key(1, 30), Op::Put, b"r-new-30".to_vec()),
+                (key(1, 80), Op::Put, b"r-new-80".to_vec()),
+            ],
+        );
+        let f_older_inflight = write_run_with_inputs(
+            &dir,
+            &settings,
+            FileId::new(5, 2, 0).unwrap(),
+            1,
+            1,
+            (15, 15),
+            vec![FileId::new(1, 0, 0).unwrap()],
+            &[
+                (key(1, 10), Op::Put, b"stale-10".to_vec()),
+                (key(1, 15), Op::Put, b"stale-15".to_vec()),
+                (key(1, 20), Op::Put, b"stale-20".to_vec()),
+            ],
+        );
+        let f_older_moved = write_run_with_inputs(
+            &dir,
+            &settings,
+            FileId::new(3, 0, 0).unwrap(),
+            0,
+            1,
+            (20, 20),
+            Vec::new(),
+            &[
+                (key(1, 25), Op::Put, b"stale-25".to_vec()),
+                (key(1, 30), Op::Put, b"stale-30".to_vec()),
+                (key(1, 35), Op::Put, b"stale-35".to_vec()),
+            ],
+        );
+        let f_unlinked_disjoint = write_run_with_inputs(
+            &dir,
+            &settings,
+            FileId::new(5, 3, 0).unwrap(),
+            1,
+            1,
+            (10, 10),
+            vec![FileId::new(2, 0, 0).unwrap()],
+            &[
+                (key(1, 1), Op::Put, b"other-1".to_vec()),
+                (key(1, 2), Op::Put, b"other-2".to_vec()),
+                (key(1, 5), Op::Put, b"other-5".to_vec()),
+            ],
+        );
+        let metas = vec![
+            f_older_moved.clone(),
+            f_in.clone(),
+            r_newer.clone(),
+            f_older_inflight,
+            f_unlinked_disjoint,
+        ];
+        let seal = Seal {
+            settings: settings.clone(),
+            boundary: 5,
+            position: 30,
+            files: metas.iter().map(FileMeta::to_sealed_file).collect(),
+        };
+        let intent = Intent {
+            settings: settings.clone(),
+            boundary: 5,
+            position: 30,
+            places: vec![Vec::new(); 3],
+            merges: vec![MergeUnderWay {
+                inputs: vec![f_in.id],
+                cursor: key(1, 50),
+            }],
+            files: vec![
+                f_older_moved.to_known_file(),
+                f_in.to_known_file(),
+                r_newer.to_known_file(),
+            ],
+            pieces: vec![
+                Piece {
+                    boundary: 5,
+                    job: 2,
+                },
+                Piece {
+                    boundary: 5,
+                    job: 3,
+                },
+            ],
+            small: Vec::new(),
+        };
+        let lv = Levels::from_checkpoint(&seal, &intent, metas, &settings).unwrap();
+        let snap = lv.installed();
+        match &snap.levels[1][0] {
+            LevelSlot::Merging(mv) => assert!(
+                mv.outputs.is_empty(),
+                "older overlapping and unlinked files must not be lifted into mv.outputs: {:?}",
+                mv.outputs
+            ),
+            other => panic!("expected active L0->L1 merge slot at levels[1][0], got {other:?}"),
+        }
+        let src = DirRunSource::new(dir, &settings, Reads::Direct, None);
+        assert_eq!(
+            snap.get(&src, &settings, &key(1, 15)).unwrap(),
+            Some(b"r-new-15".to_vec())
+        );
+        assert_eq!(
+            snap.get(&src, &settings, &key(1, 30)).unwrap(),
+            Some(b"r-new-30".to_vec())
+        );
+        assert_eq!(
+            snap.get(&src, &settings, &key(1, 2)).unwrap(),
+            Some(b"other-2".to_vec())
+        );
+    }
+
+    // 2. `src_level == dst_level` (L2 -> L2 appended): reject pushing `f_mid` below `r_older`.
+    {
+        let disk = sim_disk(513);
+        let dir = disk.dir("runs");
+        let r_older = write_run_with_inputs(
+            &dir,
+            &settings,
+            FileId::new(1, 0, 0).unwrap(),
+            2,
+            2,
+            (5, 5),
+            Vec::new(),
+            &[
+                (key(2, 10), Op::Put, b"older-10".to_vec()),
+                (key(2, 15), Op::Put, b"older-15".to_vec()),
+                (key(2, 80), Op::Put, b"older-80".to_vec()),
+            ],
+        );
+        let f_in = write_run_with_inputs(
+            &dir,
+            &settings,
+            FileId::new(4, 0, 0).unwrap(),
+            2,
+            2,
+            (20, 20),
+            Vec::new(),
+            &[
+                (key(2, 10), Op::Put, b"in-10".to_vec()),
+                (key(2, 100), Op::Put, b"in-100".to_vec()),
+            ],
+        );
+        let f_mid = write_run_with_inputs(
+            &dir,
+            &settings,
+            FileId::new(5, 1, 0).unwrap(),
+            2,
+            2,
+            (15, 15),
+            Vec::new(),
+            &[
+                (key(2, 10), Op::Put, b"mid-10".to_vec()),
+                (key(2, 15), Op::Put, b"mid-15".to_vec()),
+                (key(2, 20), Op::Put, b"mid-20".to_vec()),
+            ],
+        );
+        let metas = vec![r_older.clone(), f_in.clone(), f_mid];
+        let seal = Seal {
+            settings: settings.clone(),
+            boundary: 5,
+            position: 20,
+            files: metas.iter().map(FileMeta::to_sealed_file).collect(),
+        };
+        let intent = Intent {
+            settings: settings.clone(),
+            boundary: 5,
+            position: 20,
+            places: vec![Vec::new(); 3],
+            merges: vec![MergeUnderWay {
+                inputs: vec![f_in.id],
+                cursor: key(2, 50),
+            }],
+            files: vec![r_older.to_known_file(), f_in.to_known_file()],
+            pieces: vec![Piece {
+                boundary: 5,
+                job: 1,
+            }],
+            small: Vec::new(),
+        };
+        let lv = Levels::from_checkpoint(&seal, &intent, metas, &settings).unwrap();
+        let snap = lv.installed();
+        match snap.levels[2].last().expect("same-level merge at back") {
+            LevelSlot::Merging(mv) => assert!(
+                mv.outputs.is_empty(),
+                "newer overlapping file must not be pushed below older remaining run: {:?}",
+                mv.outputs
+            ),
+            other => panic!("expected active L2->L2 merge slot at back, got {other:?}"),
+        }
+        let src = DirRunSource::new(dir, &settings, Reads::Direct, None);
+        assert_eq!(
+            snap.get(&src, &settings, &key(2, 15)).unwrap(),
+            Some(b"mid-15".to_vec())
+        );
+    }
+}
+
+/// `Levels::from_checkpoint` infers a shifted `dst_level > 1` for an active L0 merge whose
+/// destination level moved down during depth growth.
+#[test]
+fn from_checkpoint_infers_shifted_l0_merge_dst_level() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 4096,
+        snapshot_every: 100,
+        tier_ratio: 2,
+        piece_bytes: 8 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![TableSettings::records(1)],
+    };
+    let disk = sim_disk(514);
+    let dir = disk.dir("runs");
+
+    let f_in = write_run_with_inputs(
+        &dir,
+        &settings,
+        FileId::new(1, 0, 0).unwrap(),
+        0,
+        0,
+        (10, 10),
+        Vec::new(),
+        &[
+            (key(1, 1), Op::Put, b"old-1".to_vec()),
+            (key(1, 10), Op::Put, b"old-10".to_vec()),
+            (key(1, 90), Op::Put, b"tail".to_vec()),
+        ],
+    );
+    let f_l3 = write_run_with_inputs(
+        &dir,
+        &settings,
+        FileId::new(1, 1, 0).unwrap(),
+        2,
+        3,
+        (1, 1),
+        Vec::new(),
+        &[(key(1, 1), Op::Put, b"l3".to_vec())],
+    );
+    let f_out = write_run_with_inputs(
+        &dir,
+        &settings,
+        FileId::new(2, 1, 0).unwrap(),
+        1,
+        2,
+        (10, 20),
+        vec![f_in.id],
+        &[
+            (key(1, 1), Op::Put, b"new-1".to_vec()),
+            (key(1, 10), Op::Put, b"new-10".to_vec()),
+            (key(1, 20), Op::Put, b"new-20".to_vec()),
+        ],
+    );
+    let f_l1_newer = write_run_with_inputs(
+        &dir,
+        &settings,
+        FileId::new(4, 1, 0).unwrap(),
+        1,
+        1,
+        (40, 40),
+        Vec::new(),
+        &[(key(1, 1), Op::Put, b"newer-l1".to_vec())],
+    );
+    let f_in_id = f_in.id;
+    let f_out_id = f_out.id;
+    let metas = vec![f_in, f_l3, f_out, f_l1_newer];
+    let seal = Seal {
+        settings: settings.clone(),
+        boundary: 4,
+        position: 40,
+        files: metas.iter().map(FileMeta::to_sealed_file).collect(),
+    };
+    let intent = Intent {
+        settings: settings.clone(),
+        boundary: 4,
+        position: 40,
+        places: vec![Vec::new(); 4],
+        merges: vec![MergeUnderWay {
+            inputs: vec![f_in_id],
+            cursor: key(1, 30),
+        }],
+        files: metas.iter().map(FileMeta::to_known_file).collect(),
+        pieces: Vec::new(),
+        small: Vec::new(),
+    };
+
+    let lv = Levels::from_checkpoint(&seal, &intent, metas, &settings).unwrap();
+    assert_eq!(lv.last_level(), 3);
+    let snap = lv.installed();
+    assert!(
+        snap.levels[1]
+            .iter()
+            .all(|s| !matches!(s, LevelSlot::Merging(_))),
+        "shifted L0 merge must not be restored at level 1"
+    );
+    match &snap.levels[2][0] {
+        LevelSlot::Merging(mv) => {
+            assert_eq!(mv.src_level, 0);
+            assert_eq!(mv.dst_level, 2);
+            assert_eq!(mv.outputs.len(), 1);
+            assert_eq!(mv.outputs[0].id, f_out_id);
+        }
+        other => panic!("expected shifted L0->L2 merge slot at levels[2][0], got {other:?}"),
+    }
+    let src = DirRunSource::new(dir, &settings, Reads::Direct, None);
+    assert_eq!(
+        snap.get(&src, &settings, &key(1, 1)).unwrap(),
+        Some(b"newer-l1".to_vec())
+    );
+    assert_eq!(
+        snap.get(&src, &settings, &key(1, 10)).unwrap(),
+        Some(b"new-10".to_vec())
+    );
+    assert_eq!(
+        snap.get(&src, &settings, &key(1, 90)).unwrap(),
+        Some(b"tail".to_vec())
+    );
+}
+
+/// Live `start_due_merges` and `Levels::from_checkpoint` agree that compacting the oldest `T` runs
+/// of an `appended` table at `last_level` is `bottommost` when only strictly newer runs remain.
+#[test]
+fn appended_same_level_last_level_merge_matches_bottommost_across_restart() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 64 * 1024,
+        snapshot_every: 100,
+        tier_ratio: 2,
+        piece_bytes: 8 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![TableSettings {
+            id: 1,
+            bits: 10,
+            kind: 0,
+            appended: true,
+        }],
+    };
+    let disk = sim_disk(515);
+    let dir = disk.dir("runs");
+
+    let mut old_entries = vec![
+        (key(1, 1), Op::Put, b"old".to_vec()),
+        (key(1, 2), Op::Delete, Vec::new()),
+    ];
+    for i in 10..210u64 {
+        old_entries.push((key(1, i), Op::Put, vec![b'x'; 200]));
+    }
+    let f_oldest = write_run_with_inputs(
+        &dir,
+        &settings,
+        FileId::new(1, 0, 0).unwrap(),
+        2,
+        2,
+        (1, 1),
+        Vec::new(),
+        &old_entries,
+    );
+    let f_mid = write_run_with_inputs(
+        &dir,
+        &settings,
+        FileId::new(2, 0, 0).unwrap(),
+        2,
+        2,
+        (2, 2),
+        Vec::new(),
+        &[
+            (key(1, 1), Op::Put, b"mid".to_vec()),
+            (key(1, 2), Op::Put, b"mid-2".to_vec()),
+        ],
+    );
+    let f_newest = write_run_with_inputs(
+        &dir,
+        &settings,
+        FileId::new(3, 0, 0).unwrap(),
+        2,
+        2,
+        (3, 3),
+        Vec::new(),
+        &[(key(1, 1), Op::Put, b"top".to_vec())],
+    );
+    let seal3 = Seal {
+        settings: settings.clone(),
+        boundary: 3,
+        position: 3,
+        files: vec![
+            f_oldest.to_sealed_file(),
+            f_mid.to_sealed_file(),
+            f_newest.to_sealed_file(),
+        ],
+    };
+    let mut lv_live =
+        Levels::from_seal(&seal3, vec![f_oldest, f_mid, f_newest], &settings).unwrap();
+    assert_eq!(lv_live.last_level(), 2);
+
+    // Small flush budget schedules only piece 0 of the same-level L2->L2 compaction of
+    // `[f_mid, f_oldest]`, leaving strictly newer `f_newest` at level 2.
+    let r4 = lv_live
+        .on_flush(4, 4, None, 64, true, b"app-mid".to_vec())
+        .unwrap();
+    assert_eq!(r4.newly_planned.len(), 1);
+    assert!(matches!(
+        &r4.newly_planned[0].kind,
+        PieceKind::Merge {
+            src_level: 2,
+            dst_level: 2,
+            bottommost: true,
+            is_final: false,
+            appended_table: Some(1),
+            ..
+        }
+    ));
+    let intent4 = r4.intent.expect("checkpoint 4 planned immediately");
+    let out0 = merge::execute_piece(
+        dir.clone(),
+        &r4.newly_planned[0],
+        &settings,
+        Reads::Direct,
+        &MergeOptions::default(),
+    )
+    .unwrap();
+    let seal4 = lv_live
+        .complete_piece(out0)
+        .unwrap()
+        .newly_sealed
+        .into_iter()
+        .next()
+        .expect("checkpoint 4 seals after piece 0");
+
+    let metas4 = open_seal_metas(&dir, &seal4, &settings);
+    let mut lv_restarted = Levels::from_checkpoint(&seal4, &intent4, metas4, &settings).unwrap();
+
+    let live_next = lv_live
+        .on_flush(5, 5, None, 1 << 20, false, Vec::new())
+        .unwrap()
+        .newly_planned;
+    let restart_next = lv_restarted
+        .on_flush(5, 5, None, 1 << 20, false, Vec::new())
+        .unwrap()
+        .newly_planned;
+    assert!(!live_next.is_empty());
+    assert_eq!(live_next.len(), restart_next.len());
+    for (lp, rp) in live_next.iter().zip(&restart_next) {
+        match (&lp.kind, &rp.kind) {
+            (
+                PieceKind::Merge {
+                    bottommost: lb,
+                    range: lr,
+                    src_level: ls,
+                    dst_level: ld,
+                    ..
+                },
+                PieceKind::Merge {
+                    bottommost: rb,
+                    range: rr,
+                    src_level: rs,
+                    dst_level: rd,
+                    ..
+                },
+            ) => {
+                assert!(
+                    *lb && *rb,
+                    "both live and restarted pieces must be bottommost"
+                );
+                assert_eq!((ls, ld, lr), (rs, rd, rr));
+            }
+            other => panic!("expected matching Merge pieces, got {other:?}"),
+        }
+    }
 }

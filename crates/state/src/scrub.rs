@@ -685,17 +685,22 @@ fn verify_footer_links(
     let mut hasher = expected_footer_hash.map(|_| Sha256::new());
     let mut idx_buf = vec![0u8; bs];
     let mut large_start: Option<(u32, u32)> = None;
+    let mut prev_index_skipped = false;
 
     for d in &footer.index {
         let Some(entry_kind) = content_kinds.get(d.slot as usize) else {
             record_mark(marks, footer.first_footer_slot(), DamageCheck::Rules);
             hasher = None;
+            large_start = None;
+            prev_index_skipped = true;
             continue;
         };
         if let Some((k, _, got)) = *entry_kind {
             if k != BlockKind::Index {
                 record_mark(marks, d.slot, DamageCheck::Rules);
                 hasher = None;
+                large_start = None;
+                prev_index_skipped = true;
                 continue;
             }
             if got != d.crc {
@@ -703,11 +708,15 @@ fn verify_footer_links(
             }
         } else {
             hasher = None;
+            large_start = None;
+            prev_index_skipped = true;
             continue;
         }
         if run::read_exact(file, u64::from(d.slot) * bs as u64, &mut idx_buf, reads).is_err() {
             record_mark(marks, d.slot, DamageCheck::Read);
             hasher = None;
+            large_start = None;
+            prev_index_skipped = true;
             continue;
         }
         *bytes_read += bs as u64;
@@ -716,12 +725,15 @@ fn verify_footer_links(
         }
         let Ok(ib) = IndexBlock::parse(&idx_buf, id, d.slot) else {
             record_mark(marks, d.slot, DamageCheck::Rules);
+            large_start = None;
+            prev_index_skipped = true;
             continue;
         };
         for entry in ib.iter() {
             if entry.slot >= footer.data_blocks || (entry.slot as usize) >= content_kinds.len() {
                 record_mark(marks, d.slot, DamageCheck::Rules);
                 large_start = None;
+                prev_index_skipped = false;
                 continue;
             }
             if let Some((k, _, got)) = content_kinds[entry.slot as usize] {
@@ -733,6 +745,7 @@ fn verify_footer_links(
             }
             match entry.kind {
                 BlockKind::Large => {
+                    prev_index_skipped = false;
                     if let Some((ls, cnt)) = large_start.take() {
                         verify_large_entry(
                             file,
@@ -749,6 +762,9 @@ fn verify_footer_links(
                     large_start = Some((entry.slot, 1));
                 }
                 BlockKind::LargeNext => {
+                    if prev_index_skipped {
+                        continue;
+                    }
                     let updated = large_start.and_then(|(ls, cnt)| {
                         if ls.checked_add(cnt) == Some(entry.slot) {
                             cnt.checked_add(1).map(|n| (ls, n))
@@ -764,6 +780,7 @@ fn verify_footer_links(
                     }
                 }
                 _ => {
+                    prev_index_skipped = false;
                     if let Some((ls, cnt)) = large_start.take() {
                         verify_large_entry(
                             file,

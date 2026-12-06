@@ -10,7 +10,7 @@ use zero_rs_state::block::{self, BlockKind, DataBlock, DataBlockBuilder, Op};
 use zero_rs_state::erase::KeyRange;
 use zero_rs_state::footer::Footer;
 use zero_rs_state::format::{FileId, Parity, Settings, TableSettings};
-use zero_rs_state::index::{BlockEntry, IndexBlockBuilder};
+use zero_rs_state::index::{BlockEntry, IndexBlock, IndexBlockBuilder};
 use zero_rs_state::listing::{self, DamageCheck, DamageMark, Intent, Piece, Seal, SealedFile};
 use zero_rs_state::merge::{self, Adoption, DeviceCounters};
 use zero_rs_state::parity::{self, Layout};
@@ -1080,13 +1080,25 @@ fn scrub_propagates_damage_mark_io_errors() {
         )
         .unwrap();
         let ro = ReadOnlyDir::wrap(dir);
+        let (pre_marks, _) = scrub::verify_run(
+            &*ro,
+            id,
+            BS,
+            Parity::OneInSixteen,
+            Some(&fhash),
+            Reads::ThroughCache,
+        );
+        assert!(
+            pre_marks.is_empty(),
+            "read-only verification through cache must succeed so scrub_run reaches clear_damage_marks"
+        );
         let err = scrub::scrub_run(
             &*ro,
             id,
             BS,
             Parity::OneInSixteen,
             Some(&fhash),
-            Reads::Direct,
+            Reads::ThroughCache,
             ScrubMode::VerifyOnly,
             true,
             None,
@@ -1108,7 +1120,7 @@ fn scrub_propagates_damage_mark_io_errors() {
             BS,
             Parity::OneInSixteen,
             Some(&fhash),
-            Reads::Direct,
+            Reads::ThroughCache,
             ScrubMode::VerifyOnly,
             true,
             None,
@@ -1116,7 +1128,7 @@ fn scrub_propagates_damage_mark_io_errors() {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        let mut scrubber = Scrubber::new(0, Reads::Direct, ScrubMode::VerifyOnly, true, None);
+        let mut scrubber = Scrubber::new(0, Reads::ThroughCache, ScrubMode::VerifyOnly, true, None);
         scrubber.start_pass(vec![PartitionScrubTarget {
             partition: 1,
             dir: ro,
@@ -1162,4 +1174,94 @@ fn scrubber_initial_passes_zero_and_damage_mark_cleans_tmp_on_error() {
             .all(|n| !n.ends_with(".tmp")),
         "failed write_damage_mark must remove its temporary file"
     );
+}
+
+/// Skipping a damaged index block immediately before a `LargeNext` continuation in the following
+/// index block must not falsely mark the healthy index block as `DamageCheck::Rules` or prevent
+/// parity repair of the damaged index block.
+#[test]
+fn damaged_index_block_before_large_continuation_repairs_cleanly() {
+    let s = settings(Parity::OneInSixteen);
+    let id = FileId::new(45, 0, 0).unwrap();
+    let spec = RunSpec {
+        id,
+        level: 1,
+        last_level: false,
+        last: true,
+        first_position: 1,
+        last_position: 10,
+        inputs: Vec::new(),
+    };
+    let mut long_key = 1u16.to_be_bytes().to_vec();
+    long_key.resize(200, b'k');
+    let mut after_key = 1u16.to_be_bytes().to_vec();
+    after_key.resize(200, b'm');
+    let mut b = RunBuilder::with_capacity(spec, &s, 256 * 1024);
+    b.add(Op::Put, &long_key, &vec![0xA5u8; 25 * (BS - 20)])
+        .unwrap();
+    b.add(Op::Put, &after_key, b"after").unwrap();
+    let built = b.finish().unwrap();
+    let fhash = built.footer_hash();
+    assert!(
+        built.footer.index.len() >= 2,
+        "large entry must span at least two index blocks, got {}",
+        built.footer.index.len()
+    );
+    let idx0 = built.footer.index[0].slot;
+    let idx1 = built.footer.index[1].slot;
+    let ib1 = IndexBlock::parse(
+        &built.image[idx1 as usize * BS..(idx1 as usize + 1) * BS],
+        id,
+        idx1,
+    )
+    .unwrap();
+    assert_eq!(ib1.entry(0).kind, BlockKind::LargeNext);
+
+    let disk = sim_disk(409);
+    let dir: Arc<dyn Dir> = disk.dir("runs");
+    write_run(&dir, &built);
+    corrupt_slot(&disk, &id.file_name(), idx0, 32);
+
+    let (marks, _) = scrub::verify_run(
+        &*dir,
+        id,
+        BS,
+        Parity::OneInSixteen,
+        Some(&fhash),
+        Reads::Direct,
+    );
+    assert!(
+        marks
+            .iter()
+            .any(|m| m.block == idx0 && m.check == DamageCheck::Checksum),
+        "expected Checksum mark on damaged index block {idx0}, got {marks:?}"
+    );
+    assert!(
+        !marks
+            .iter()
+            .any(|m| m.block == idx1 && m.check == DamageCheck::Rules),
+        "healthy continuation index block {idx1} must not get a false Rules mark, got {marks:?}"
+    );
+
+    let repaired = scrub::scrub_run(
+        &*dir,
+        id,
+        BS,
+        Parity::OneInSixteen,
+        Some(&fhash),
+        Reads::Direct,
+        ScrubMode::VerifyAndRepair,
+        true,
+        None,
+    )
+    .unwrap();
+    match repaired {
+        RunScrubOutcome::Repaired { blocks, .. } => assert!(blocks.contains(&idx0)),
+        other => panic!("expected Repaired for damaged index block {idx0}, got {other:?}"),
+    }
+    assert_eq!(
+        disk.read_file("runs", &id.file_name()).unwrap(),
+        built.image
+    );
+    assert!(scrub::read_damage_marks(&*dir).unwrap().is_empty());
 }

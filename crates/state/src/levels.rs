@@ -1435,7 +1435,19 @@ impl Levels {
                     })
                 };
                 let (src_level, dst_level, is_sweep) = if min_in_lvl == 0 {
-                    (0, 1, false)
+                    // Depth growth shifts an active L0 merge's destination level down past 1 while
+                    // keeping its L0 inputs at level 0; infer the shifted destination from any
+                    // output referencing `orig_inputs`.
+                    let inferred_dst = remaining
+                        .values()
+                        .filter(|f| {
+                            f.level > 0 && f.inputs.iter().any(|inp| orig_inputs.contains(inp))
+                        })
+                        .map(|f| f.level)
+                        .max()
+                        .unwrap_or(1)
+                        .min(max_lvl);
+                    (0, inferred_dst, false)
                 } else if appended_table.is_some() {
                     let dst = if min_in_lvl == max_lvl {
                         max_lvl
@@ -1565,8 +1577,30 @@ impl Levels {
                     });
                 }
                 for cid in candidates {
-                    let overlaps = rm.outputs.iter().any(|o| o.overlaps_file(&remaining[&cid]));
-                    if !overlaps && let Some(meta) = remaining.remove(&cid) {
+                    let claim = {
+                        let f = &remaining[&cid];
+                        let overlaps_out = rm.outputs.iter().any(|o| o.overlaps_file(f));
+                        let inputs_unlinked = !f.inputs.is_empty()
+                            && !f.inputs.iter().any(|inp| {
+                                rm.orig_inputs.contains(inp)
+                                    || intent_known
+                                        .get(inp)
+                                        .is_some_and(|kf| kf.level == rm.dst_level)
+                            });
+                        let f_key = chrono_order_key(f);
+                        let inverts_remaining = remaining.values().any(|other| {
+                            other.id != cid
+                                && other.level == rm.dst_level
+                                && other.overlaps_file(f)
+                                && if rm.src_level < rm.dst_level {
+                                    chrono_order_key(other) < f_key
+                                } else {
+                                    chrono_order_key(other) > f_key
+                                }
+                        });
+                        !overlaps_out && !inputs_unlinked && !inverts_remaining
+                    };
+                    if claim && let Some(meta) = remaining.remove(&cid) {
                         rm.outputs.push(meta);
                     }
                 }
@@ -1615,6 +1649,11 @@ impl Levels {
         }
 
         // Insert restored active merges at their exact chronological positions with cursors.
+        let same_level_last_appended: BTreeSet<u16> = restored_merges
+            .iter()
+            .filter(|rm| rm.src_level == last_level && rm.dst_level == last_level)
+            .filter_map(|rm| rm.appended_table)
+            .collect();
         let mut next_merge_id = 1u64;
         let mut logical_merges = Vec::with_capacity(restored_merges.len());
         let mut merge_tracks = BTreeMap::new();
@@ -1691,9 +1730,10 @@ impl Levels {
                             && chrono_order_key(f) > oldest_in
                     })
                 } else {
-                    !remaining.values().any(|f| {
-                        f.level == last_level && appended_table_of(f, settings) == Some(tid)
-                    })
+                    !same_level_last_appended.contains(&tid)
+                        && !remaining.values().any(|f| {
+                            f.level == last_level && appended_table_of(f, settings) == Some(tid)
+                        })
                 }
             } else {
                 false
@@ -3295,33 +3335,52 @@ impl Levels {
                     continue;
                 }
                 // Pick the oldest T runs (highest indices in `logical_levels[l_idx]`).
+                let first_taken = positions[positions.len() - t_ratio];
                 let take_pos: BTreeSet<usize> = positions[positions.len() - t_ratio..]
                     .iter()
                     .copied()
                     .collect();
                 let mut input_runs = Vec::with_capacity(t_ratio);
                 let mut keep = Vec::with_capacity(self.logical_levels[l_idx].len() - t_ratio);
+                let mut older_same_level = false;
                 for (i, r) in self.logical_levels[l_idx].drain(..).enumerate() {
                     if take_pos.contains(&i) {
                         if let LogicalRun::Realized(g) = r {
                             input_runs.push(g);
                         }
                     } else {
+                        if l == self.last_level && i > first_taken {
+                            let matches_tid = match &r {
+                                LogicalRun::Realized(g) => g.appended_table == Some(tid),
+                                LogicalRun::Pending {
+                                    appended_tables, ..
+                                } => appended_tables.contains(&tid),
+                            };
+                            if matches_tid {
+                                older_same_level = true;
+                            }
+                        }
                         keep.push(r);
                     }
                 }
                 self.logical_levels[l_idx] = keep;
                 let dst = if l == self.last_level { l } else { l + 1 };
-                // Bottommost only when merging into last_level and no older run of `tid` remains
-                // at last_level.
-                let older_at_last = self.logical_levels[usize::from(self.last_level)]
-                    .iter()
-                    .any(|r| match r {
-                        LogicalRun::Realized(g) => g.appended_table == Some(tid),
-                        LogicalRun::Pending {
-                            appended_tables, ..
-                        } => appended_tables.contains(&tid),
-                    });
+                // Bottommost only when merging into last_level and no strictly older run of `tid`
+                // remains at last_level.
+                let older_at_last = if l == self.last_level {
+                    older_same_level
+                } else if dst == self.last_level {
+                    self.logical_levels[usize::from(self.last_level)]
+                        .iter()
+                        .any(|r| match r {
+                            LogicalRun::Realized(g) => g.appended_table == Some(tid),
+                            LogicalRun::Pending {
+                                appended_tables, ..
+                            } => appended_tables.contains(&tid),
+                        })
+                } else {
+                    false
+                };
                 let bottommost = dst == self.last_level && !older_at_last;
                 self.open_merge(boundary, l, dst, Some(tid), false, bottommost, input_runs);
             }
