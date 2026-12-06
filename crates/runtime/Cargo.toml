@@ -17,6 +17,7 @@ zr-store.workspace = true
 zr-cluster.workspace = true
 zr-state.workspace = true
 bytes.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 zr-testkit.workspace = true

@@ -271,8 +271,8 @@ use zero_rs_bench::drive::{
 use zero_rs_bench::link::{self, LINK_OPTIONS, LinkEnd};
 use zero_rs_bench::node::{NODE_OPTIONS, Node, NodeLinks, NodeOptions, wait_for_peers};
 use zero_rs_bench::{
-    Args, Caller, Counted, Listeners, Load, LocalGroup, Options, Placement, REPLICAS, Wire,
-    closed_loop, group_loop, h3, network, open_loop,
+    Args, Caller, Counted, Listeners, Load, LocalGroup, Options, Placement, REPLICAS, ROUTING_SEED,
+    Wire, closed_loop, group_loop, h3, network, open_loop,
 };
 use zr_base::alloc::Counting;
 use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
@@ -375,12 +375,16 @@ fn main() {
             let dir = StdDir::open(path, options).expect("the directory did not open");
             let storage = describe(path, &options);
             (
-                builder.storage(DirStorage::new(dir.clone())),
+                builder.storage(DirStorage::new(dir.clone()).routing_seed(ROUTING_SEED)),
                 storage,
                 Some(dir),
             )
         }
-        None => (builder.memory(), "memory".to_string(), None),
+        None => (
+            builder.storage(DirStorage::memory().routing_seed(ROUTING_SEED)),
+            "memory".to_string(),
+            None,
+        ),
     };
     let runtime = builder.start().expect("the runtime did not start");
     let handle = runtime.handle();
@@ -1202,9 +1206,13 @@ fn run_compare(args: &Args) {
         let (builder, dir) = match path {
             Some(path) => {
                 let dir = StdDir::open(path, options).expect("the directory did not open");
-                (builder.storage(DirStorage::new(dir.clone())), Some(dir))
+                let storage = DirStorage::new(dir.clone()).routing_seed(ROUTING_SEED);
+                (builder.storage(storage), Some(dir))
             }
-            None => (builder.memory(), None),
+            None => (
+                builder.storage(DirStorage::memory().routing_seed(ROUTING_SEED)),
+                None,
+            ),
         };
         println!(
             "one runtime, one partition, {} durability, bells {}, storage {}",

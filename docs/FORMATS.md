@@ -33,7 +33,7 @@ the code named in its row; this page does not repeat it.
 | Sweep mark | `swept.time`, `swept.tmp` | 1: `ZRSW` | none | writes, reads | `crates/blob/src/file.rs` |
 | JSON Lines export | `<name>-<number>.jsonl`, `<name>-<number>.jsonl.tmp`, `<name>.lock` | none; in this version every line ends with its `crc32c` | writes, reads its newest file's header; refuses an export this version has opened | reads both forms, writes lines with checksums | `ext/sinks/src/jsonl.rs` |
 | Sealed envelope | the sealed bytes of a fact, a reply or a snapshot | 1, its first byte | writes, reads | writes, reads | `ext/seal/src/envelope.rs` |
-| Partition count | `partitions`, `partitions.tmp` | none: the count in decimal and a line feed | writes, reads | writes, reads | `crates/runtime/src/storage.rs` |
+| Partition count | `partitions`, `partitions.tmp` | none: the count in decimal and a line feed; then, when the directory has a routing seed, `seed siphash-1-3 ` and the seed's 16 bytes in 32 lowercase hex digits and a line feed, written with the count in one write | writes and reads the count; refuses a seed line as damage | writes, reads both; leaves a count alone as it is; refuses another routing scheme by name | `crates/runtime/src/storage.rs` |
 | Storage lock | `lock`, empty | none: held by an exclusive lock (`flock`) while a runtime's threads run | none | makes, locks | `crates/runtime/src/storage.rs` |
 
 Numbers in file names are decimal and padded with zeros: ten digits for a

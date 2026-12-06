@@ -8,7 +8,7 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use zr_base::{CachePadded, mpsc};
-use zr_core::{App, LogHalt, PartitionId, Refusal, RefusalCode, partition_of};
+use zr_core::{App, LogHalt, PartitionId, Partitioner, Refusal, RefusalCode};
 use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
 
@@ -536,6 +536,9 @@ pub(crate) struct Shared<A: App> {
     pub(crate) cfg: RuntimeConfig,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) parts: Vec<PartShared<A>>,
+    /// Where each key goes: the number of partitions and the routing seed
+    /// the storage keeps.
+    pub(crate) placement: Partitioner,
     pub(crate) edges: Box<[OnceLock<Arc<EdgeShared<A>>>]>,
     pub(crate) next_edge: AtomicU32,
     pub(crate) embedded_share: EmbeddedShare,
@@ -584,8 +587,9 @@ pub(crate) fn later(at: Instant, by: Duration) -> Instant {
 }
 
 impl<A: App> Shared<A> {
+    #[inline]
     pub(crate) fn partition_of(&self, key: &[u8]) -> PartitionId {
-        partition_of(key, self.parts.len() as u32)
+        self.placement.partition_of(key)
     }
 
     /// Queues a request of the embedding program's for a partition and wakes

@@ -58,6 +58,7 @@ socket2 = { version = "0.6", features = ["all"] }
 quinn-udp = { version = "0.6", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+getrandom = "0.4"
 
 [profile.release]
 opt-level = 3

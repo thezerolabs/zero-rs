@@ -82,6 +82,40 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   (D74). A sink that remembers its position, like `JsonlSink`, sees each
   record once.
 
+## Where a key goes
+
+- **A key's partition is fixed for the life of its data.** It is chosen
+  by the number of partitions and the routing seed, and both are recorded
+  in the file `partitions` when the directory is made, in one write, and
+  never change: a runtime opened with another number is refused, and so is
+  a replica given another seed, by name, with the fingerprints of both
+  seeds. Neither can be changed in place; to change one, the data is
+  copied into a new directory.
+- **A new directory of the operating system gets a seed of its own:** 128
+  bits from the operating system's randomness, never 0 (`DirStorage::open`,
+  `Builder::dir`). If none can be had, the runtime does not start; it never
+  falls back to no seed. A key is placed by SipHash-1-3 keyed with a subkey
+  of the seed, so that someone who does not know the seed cannot choose
+  keys that all go to one partition. The seed is never in a message or a
+  log line; a message names it by a fingerprint, a hash of it under a
+  label of its own.
+- **Every replica of a group places keys alike:** the group's seed is
+  given to each node in its configuration (`GroupConfig::new`), and a node
+  never makes one. A node whose disk was lost takes the seed it is given.
+- **Without a seed, keys are placed as 0.2.0 placed them,** by `hash64`
+  and the remainder of the number of partitions. A data directory of 0.2.0
+  keeps no seed: this version places each of its keys where 0.2.0 did, and
+  leaves its `partitions` file byte for byte as it was. Storage made with
+  `DirStorage::new` or `DirStorage::memory`, for tests and simulations,
+  keeps no seed unless it is given one, so that a run places keys the same
+  way each time. The limit of no seed: `hash64` is a public function with
+  no key, so anyone can compute where a key goes and choose many keys for
+  one partition, which then takes every command for them while the others
+  wait. A directory exposed to keys that clients choose should have a seed.
+- **0.2.0 refuses a directory with a seed** as damage, at its `partitions`
+  file, and opens nothing; it never places the keys of a seeded directory
+  where the seed did not.
+
 ## Resuming a subscription
 
 - **A subscription made with a position resumes after it, with no gap and
@@ -641,8 +675,9 @@ A data directory that zero-rs 0.2.0 wrote, with any of the stores it writes
 this version and answers what 0.2.0 answered: each balance at its position,
 each view entry and checkpoint, each blob's bytes, the export's positions,
 and each command remembered by its idempotency key as a duplicate, with its
-first reply and position. This version then writes to it, and opens it
-again. `crates/zero-rs/tests/upgrade_0_2.rs` checks this on every commit
+first reply and position, with every key in the partition 0.2.0 put it in.
+This version then writes to it, and opens it again, and leaves its
+`partitions` file as 0.2.0 wrote it. `crates/zero-rs/tests/upgrade_0_2.rs` checks this on every commit
 against a directory 0.2.0 itself wrote.
 
 A view journal, a view base, a snapshot file, a partition's snapshot or a

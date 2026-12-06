@@ -27,10 +27,10 @@ use std::time::{Duration, Instant};
 
 use zr_base::Histogram;
 use zr_client::{Client, Message, RefusalCode, Reply, RequestId};
-use zr_core::partition_of;
+use zr_core::Partitioner;
 
 use crate::node::addresses;
-use crate::{Args, ClientShare, KeyBuf, Load, Report, on_their_way_at_most};
+use crate::{Args, ClientShare, KeyBuf, Load, ROUTING_SEED, Report, on_their_way_at_most};
 
 /// How long the driver waits before it asks again which node is the
 /// primary of a partition.
@@ -131,7 +131,8 @@ impl DriveOptions {
 /// commands of each partition go to now.
 pub struct RemoteGroup {
     nodes: Arc<[SocketAddr]>,
-    partitions: u32,
+    /// Where each key goes: as the nodes place it, with the bench's seed.
+    placement: Partitioner,
     routes: Arc<[AtomicUsize]>,
 }
 
@@ -144,7 +145,7 @@ impl RemoteGroup {
         assert!(partitions > 0, "a node has one partition or more");
         RemoteGroup {
             nodes: nodes.into(),
-            partitions,
+            placement: Partitioner::new(partitions, ROUTING_SEED),
             routes: (0..partitions).map(|_| AtomicUsize::new(0)).collect(),
         }
     }
@@ -170,7 +171,7 @@ impl RemoteGroup {
         for (partition, route) in self.routes.iter().enumerate() {
             let key = (0u64..)
                 .map(|i| format!("ready{i}"))
-                .find(|key| partition_of(key.as_bytes(), self.partitions) as usize == partition)
+                .find(|key| self.placement.partition_of(key.as_bytes()) as usize == partition)
                 .expect("some key falls in every partition");
             let mut node = route.load(Ordering::Relaxed);
             loop {
@@ -308,7 +309,7 @@ impl Lines {
 fn caller(
     mut lines: Lines,
     routes: &[AtomicUsize],
-    partitions: u32,
+    placement: Partitioner,
     thread: usize,
     depth: usize,
     load: Load,
@@ -333,7 +334,7 @@ fn caller(
                 let sent = Instant::now();
                 next += 1;
                 let key = KeyBuf::new(next, load.keys);
-                let partition = partition_of(key.as_bytes(), partitions) as usize;
+                let partition = placement.partition_of(key.as_bytes()) as usize;
                 let node = routes[partition].load(Ordering::Relaxed);
                 match lines.send(node, load.message(&key, &mut idem)) {
                     Ok(request) => waiting.push_back((sent, partition, node, request)),
@@ -411,8 +412,8 @@ pub fn drive_loop(
         .map(|t| {
             let lines = Lines::new(group.nodes.clone(), depth);
             let routes = group.routes.clone();
-            let partitions = group.partitions;
-            std::thread::spawn(move || caller(lines, &routes, partitions, t, depth, load, duration))
+            let placement = group.placement;
+            std::thread::spawn(move || caller(lines, &routes, placement, t, depth, load, duration))
         })
         .collect();
     let mut report = Report {

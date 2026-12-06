@@ -66,8 +66,8 @@ use zr_cluster::{
     Replica, Role,
 };
 use zr_core::{
-    App, Hooks, LogError, LogReader, Lsn, Nanos, PartitionId, Refusal, RefusalCode, RoutingSeed,
-    SnapshotStore,
+    App, Hooks, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner, Refusal, RefusalCode,
+    RoutingSeed, SnapshotStore,
 };
 use zr_engine::{
     Caller, CatchUpFollower, Core, EngineConfig, EngineError, EngineStats, Follower, Member,
@@ -1866,6 +1866,8 @@ pub(crate) struct Start<A: App, H: Hooks<A>> {
     pub(crate) sinks: Vec<MakeSink>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) group: GroupConfig,
+    /// Where the group's keys go: its seed, which the storage keeps.
+    pub(crate) placement: Partitioner,
     pub(crate) links: Arc<dyn PeerLinks>,
     pub(crate) threads: usize,
     /// What the runtime's threads are started with: the storage's lock.
@@ -1902,6 +1904,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         mut sinks,
         clock,
         group,
+        placement,
         links,
         threads,
         lease,
@@ -2071,6 +2074,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         app,
         clock,
         parts,
+        placement,
         edges: (0..cfg.max_edges).map(|_| OnceLock::new()).collect(),
         next_edge: AtomicU32::new(0),
         embedded_share: EmbeddedShare::default(),

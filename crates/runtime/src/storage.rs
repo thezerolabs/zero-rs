@@ -187,10 +187,35 @@ pub struct DirStorage {
     /// Once [`Storage::lock`] has taken the storage where
     /// `allow_not_local` let it: the type of the file system.
     not_local: Option<String>,
+    /// The routing seed of a directory this storage makes, when no group
+    /// gives one.
+    new_seed: NewSeed,
 }
 
+/// The routing seed a storage gives a directory it makes.
+#[derive(Clone, Copy, Debug)]
+enum NewSeed {
+    /// One drawn from the operating system's randomness when the directory
+    /// is made.
+    Drawn,
+    /// This one.
+    Fixed(RoutingSeed),
+}
+
+/// The file that records the number of partitions, and the routing seed
+/// when there is one: `<count>\n`, or `<count>\nseed siphash-1-3 <32 hex
+/// digits>\n`. A directory of 0.2.0 has the first, which this build leaves
+/// as it is.
 const PARTITIONS: &str = "partitions";
 const PARTITIONS_TMP: &str = "partitions.tmp";
+/// The first word of the line that holds the seed.
+const SEED_WORD: &str = "seed";
+/// The routing scheme of that line: SipHash-1-3 keyed with a subkey of the
+/// seed ([`RoutingSeed::routing_key`]).
+const ROUTING_SCHEME: &str = "siphash-1-3";
+/// The longest the file of partitions can be: what this build writes is at
+/// most 61 bytes.
+const PARTITIONS_MAX: usize = 128;
 /// The file whose lock a runtime holds while its threads run.
 const LOCK: &str = "lock";
 
@@ -206,6 +231,12 @@ fn fresh_secret() -> LogSecret {
 
 impl DirStorage {
     /// Storage in `root`.
+    ///
+    /// A directory it makes keeps no routing seed, unless it is given one
+    /// with [`routing_seed`](Self::routing_seed) or by a group: its keys are
+    /// placed as 0.2.0 placed them, so that a simulation places each key the
+    /// same way on each run. [`open`](Self::open) draws a seed for a
+    /// directory it makes.
     pub fn new(root: Arc<dyn Dir>) -> DirStorage {
         DirStorage {
             root,
@@ -214,13 +245,16 @@ impl DirStorage {
             keep_snapshots: zr_store::DEFAULT_KEEP,
             allow_not_local: false,
             not_local: None,
+            new_seed: NewSeed::Fixed(RoutingSeed::NONE),
         }
     }
 
     /// Storage in a directory of the operating system, created if it is not
     /// there, with the directories above it that are missing. Each
     /// directory made is on the disk before this returns: the one it was
-    /// made in is synced.
+    /// made in is synced. A directory it makes for partitions is given a
+    /// routing seed drawn from the operating system's randomness, unless a
+    /// group gives one; one that has partitions keeps the seed it has.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<DirStorage> {
         DirStorage::open_with(path, StdOptions::default())
     }
@@ -240,11 +274,14 @@ impl DirStorage {
         for parent in above {
             StdDir::open(parent, plain)?.sync()?;
         }
-        Ok(DirStorage::new(root))
+        let mut storage = DirStorage::new(root);
+        storage.new_seed = NewSeed::Drawn;
+        Ok(storage)
     }
 
     /// Storage in memory that is gone when the process ends. For tests and
-    /// for trying things out.
+    /// for trying things out. Its keys are placed with no routing seed,
+    /// unless it is given one, as with [`new`](Self::new).
     pub fn memory() -> DirStorage {
         let disk = SimDisk::new(0, SimClock::new(0));
         // A write completes at once and nothing ever fails.
@@ -274,9 +311,82 @@ impl DirStorage {
     }
 
     /// Sets the routing seed that a directory this storage makes is given,
-    /// when no group gives one.
-    pub fn routing_seed(self, _seed: RoutingSeed) -> DirStorage {
+    /// when no group gives one. A directory that has partitions keeps the
+    /// seed it has.
+    pub fn routing_seed(mut self, seed: RoutingSeed) -> DirStorage {
+        self.new_seed = NewSeed::Fixed(seed);
         self
+    }
+
+    /// The number of partitions and the routing seed the directory records,
+    /// or `None` if it records none.
+    fn read_partitions(&self) -> Result<Option<(u32, RoutingSeed)>, StoreError> {
+        if !self.root.exists(PARTITIONS)? {
+            return Ok(None);
+        }
+        let file = self.root.open(PARTITIONS)?;
+        let mut buf = [0u8; PARTITIONS_MAX + 1];
+        let mut n = 0;
+        while n < buf.len() {
+            match file.read_at(n as u64, &mut buf[n..])? {
+                0 => break,
+                read => n += read,
+            }
+        }
+        let damaged =
+            || StoreError::Corrupt("the file that records the number of partitions".to_string());
+        if n > PARTITIONS_MAX {
+            return Err(damaged());
+        }
+        let text = std::str::from_utf8(&buf[..n]).map_err(|_| damaged())?;
+        let (count, rest) = text.split_once('\n').unwrap_or((text, ""));
+        let count: u32 = count.trim().parse().map_err(|_| damaged())?;
+        // As 0.2.0 wrote it.
+        if rest.trim().is_empty() {
+            return Ok(Some((count, RoutingSeed::NONE)));
+        }
+        let line = rest
+            .strip_suffix('\n')
+            .filter(|line| !line.contains('\n'))
+            .ok_or_else(damaged)?;
+        let mut words = line.split(' ');
+        let (Some(SEED_WORD), Some(scheme), Some(hex), None) =
+            (words.next(), words.next(), words.next(), words.next())
+        else {
+            return Err(damaged());
+        };
+        if scheme != ROUTING_SCHEME {
+            return Err(StoreError::Invalid(format!(
+                "the file that records the number of partitions places keys by {scheme:?}, \
+                 which this build does not know: a later build made it"
+            )));
+        }
+        let seed = seed_from_hex(hex).ok_or_else(damaged)?;
+        Ok(Some((count, seed)))
+    }
+
+    /// Records the number of partitions and the routing seed, in one write:
+    /// to a file of another name, synced, and then renamed over the file's
+    /// name, so that a crash leaves the file whole or not there.
+    fn record_partitions(&self, partitions: u32, seed: RoutingSeed) -> Result<(), StoreError> {
+        let text = if seed.is_none() {
+            format!("{partitions}\n")
+        } else {
+            format!(
+                "{partitions}\n{SEED_WORD} {ROUTING_SCHEME} {}\n",
+                seed_hex(seed)
+            )
+        };
+        if self.root.exists(PARTITIONS_TMP)? {
+            self.root.remove(PARTITIONS_TMP)?;
+        }
+        let mut file = self.root.create(PARTITIONS_TMP)?;
+        file.write_at(0, text.as_bytes())?;
+        file.sync()?;
+        drop(file);
+        self.root.rename(PARTITIONS_TMP, PARTITIONS)?;
+        self.root.sync()?;
+        Ok(())
     }
 
     /// The directory of a partition, made if it is not there. The storage's
@@ -288,9 +398,46 @@ impl DirStorage {
 }
 
 /// A routing seed for a new directory or a new group: 128 bits from the
-/// operating system's source of randomness, never all zero.
+/// operating system's source of randomness, never all zero. Fails if the
+/// operating system gives none: nothing then falls back to no seed.
 pub fn draw_routing_seed() -> std::io::Result<RoutingSeed> {
-    Ok(RoutingSeed::NONE)
+    let mut bytes = [0u8; 16];
+    loop {
+        getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+        let seed = RoutingSeed::from_bytes(bytes);
+        if !seed.is_none() {
+            return Ok(seed);
+        }
+    }
+}
+
+/// A seed's bytes in hex, as the file of partitions holds them.
+fn seed_hex(seed: RoutingSeed) -> String {
+    seed.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The seed of 32 hex digits, if it is one and not all zero.
+fn seed_from_hex(hex: &str) -> Option<RoutingSeed> {
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(RoutingSeed::from_bytes(bytes)).filter(|seed| !seed.is_none())
+}
+
+/// A seed as a message names it: by its fingerprint, never itself.
+fn named(seed: RoutingSeed) -> String {
+    if seed.is_none() {
+        "no routing seed".to_string()
+    } else {
+        format!(
+            "the routing seed of fingerprint {:016x}",
+            seed.fingerprint()
+        )
+    }
 }
 
 /// The directory `name` in `parent`, made if it is not there, with `parent`
@@ -373,32 +520,42 @@ impl Storage for DirStorage {
         self.not_local.clone()
     }
 
+    /// Refuses a directory that keeps a routing seed: its keys are placed
+    /// with it, which [`check_routing`](Storage::check_routing) returns. A
+    /// directory it makes keeps none.
     fn check_partitions(&mut self, partitions: u32) -> Result<(), StoreError> {
-        if self.root.exists(PARTITIONS)? {
-            let file = self.root.open(PARTITIONS)?;
-            let mut buf = [0u8; 32];
-            let n = file.read_at(0, &mut buf)?;
-            let text = std::str::from_utf8(&buf[..n]).unwrap_or("").trim();
-            let found: u32 = text.parse().map_err(|_| {
-                StoreError::Corrupt("the file that records the number of partitions".to_string())
-            })?;
-            if found != partitions {
-                return Err(StoreError::Invalid(format!(
-                    "this storage was made for {found} partitions and cannot be opened with {partitions}"
-                )));
-            }
-            return Ok(());
+        self.check_routing(partitions, Some(RoutingSeed::NONE))
+            .map(drop)
+    }
+
+    fn check_routing(
+        &mut self,
+        partitions: u32,
+        given: Option<RoutingSeed>,
+    ) -> Result<RoutingSeed, StoreError> {
+        let Some((found, seed)) = self.read_partitions()? else {
+            // A new directory: a group's seed, or else this storage's.
+            let seed = match (given, self.new_seed) {
+                (Some(seed), _) | (None, NewSeed::Fixed(seed)) => seed,
+                (None, NewSeed::Drawn) => draw_routing_seed()?,
+            };
+            self.record_partitions(partitions, seed)?;
+            return Ok(seed);
+        };
+        if found != partitions {
+            return Err(StoreError::Invalid(format!(
+                "this storage was made for {found} partitions and cannot be opened with {partitions}"
+            )));
         }
-        if self.root.exists(PARTITIONS_TMP)? {
-            self.root.remove(PARTITIONS_TMP)?;
+        match given {
+            Some(given) if given != seed => Err(StoreError::Invalid(format!(
+                "this storage places keys with {}, and is given {}: each key is in the \
+                 partition its own seed chose, so a storage keeps one seed for its life",
+                named(seed),
+                named(given)
+            ))),
+            _ => Ok(seed),
         }
-        let mut file = self.root.create(PARTITIONS_TMP)?;
-        file.write_at(0, format!("{partitions}\n").as_bytes())?;
-        file.sync()?;
-        drop(file);
-        self.root.rename(PARTITIONS_TMP, PARTITIONS)?;
-        self.root.sync()?;
-        Ok(())
     }
 
     fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {

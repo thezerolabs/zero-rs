@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
 use zr_core::{
-    App, BlobRef, BlobStore, Hooks, IdemKey, Lsn, PartitionId, Position, Projection, Refusal,
-    RefusalCode, ScrubDamage, Sink, StoreError, Timestamp, ViewStore,
+    App, BlobRef, BlobStore, Hooks, IdemKey, Lsn, PartitionId, Partitioner, Position, Projection,
+    Refusal, RefusalCode, ScrubDamage, Sink, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Engine, EngineConfig, EngineStats,
@@ -299,7 +299,11 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // Before anything of the storage is read: no other runtime has it,
         // nor any thread one left running at its shutdown.
         let lease = Lease::new(storage.lock()?);
-        storage.check_partitions(cfg.partitions)?;
+        // A replica places keys with its group's seed, which its storage
+        // must keep; a runtime on its own, with the seed its storage keeps.
+        let seed =
+            storage.check_routing(cfg.partitions, group.as_ref().map(|g| g.cfg.routing_seed))?;
+        let placement = Partitioner::new(cfg.partitions, seed);
         // Before any log is opened. A replica keeps its log apart, as files
         // of batches, which the setting does not reach.
         if cfg.direct_io {
@@ -337,6 +341,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 sinks,
                 clock,
                 group: setup.cfg,
+                placement,
                 links: setup.links,
                 threads,
                 lease,
@@ -623,6 +628,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             app,
             clock,
             parts,
+            placement,
             edges: (0..cfg.max_edges).map(|_| OnceLock::new()).collect(),
             next_edge: AtomicU32::new(0),
             embedded_share: EmbeddedShare::default(),

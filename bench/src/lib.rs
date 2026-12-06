@@ -67,6 +67,7 @@ use std::time::{Duration, Instant};
 
 use zr_base::Histogram;
 use zr_client::{Client, Reply, RequestId};
+use zr_core::RoutingSeed;
 use zr_runtime::{Call, Handle, Outcome};
 use zr_testkit::Ledger;
 
@@ -75,6 +76,12 @@ use load::IdemKeys;
 pub use cluster::{LocalGroup, REPLICAS, Wire, group_loop};
 pub use load::{Counted, Listeners, Load};
 pub use options::{Options, Placement};
+
+/// The routing seed of the bench's runtimes and groups. Fixed, so that every
+/// node, each in a process of its own, places keys alike, and a process that
+/// drives them sends each command to its partition's node; a key is placed
+/// with the keyed hash, as a directory of the operating system places it.
+pub const ROUTING_SEED: RoutingSeed = RoutingSeed::from_bytes(*b"zero-rs bench 01");
 
 /// What one run measured.
 pub struct Report {

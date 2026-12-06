@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use zr_base::Histogram;
-use zr_core::{RefusalCode, RoutingSeed};
+use zr_core::RefusalCode;
 use zr_io::StdDir;
 use zr_runtime::{
     DirStorage, GroupConfig, Handle, Health, LinkConfig, LinkStats, Outcome, PartitionStats,
@@ -41,9 +41,6 @@ pub const REPLICAS: usize = 3;
 /// The identity of the group. A directory that a run left holds a group of
 /// this identity, which a later run continues.
 const CLUSTER_ID: u64 = 0x7a72_6265_6e63_6801;
-/// The routing seed of the bench's groups. Fixed, so that every node, each
-/// in a process of its own, places keys alike.
-const ROUTING_SEED: RoutingSeed = RoutingSeed::from_bytes(*b"zero-rs bench 01");
 
 /// How long [`LocalGroup::wait_ready`] waits before it asks again.
 const READY_POLL: Duration = Duration::from_millis(5);
@@ -275,7 +272,7 @@ impl LocalGroup {
                     LinkConfig::default(),
                 )?)),
             };
-            let mut cfg = GroupConfig::new(CLUSTER_ID, me, REPLICAS as u16, ROUTING_SEED);
+            let mut cfg = GroupConfig::new(CLUSTER_ID, me, REPLICAS as u16, crate::ROUTING_SEED);
             cfg.new_group = true;
             let builder = Runtime::builder(Ledger)
                 .partitions(partitions)

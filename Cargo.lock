@@ -1235,6 +1235,7 @@ name = "zero-rs-runtime"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "getrandom 0.4.3",
  "loom",
  "zero-rs-base",
  "zero-rs-blob",
