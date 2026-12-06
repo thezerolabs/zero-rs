@@ -25,10 +25,11 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use zr_base::Rng;
+use zr_base::chain::siphash24;
 use zr_core::{Log, LogError, Lsn, Records};
 use zr_io::{SimClock, SimDisk};
 
-use zero_rs_wal::{Wal, WalConfig};
+use zero_rs_wal::{LogSecret, Wal, WalConfig};
 
 const SEGMENT: u64 = 64 * 1024;
 const SECTOR: usize = 512;
@@ -495,4 +496,356 @@ fn damage_no_crash_leaves_over_the_last_acknowledged_header_on_a_unit_of_one_byt
         0,
         "acknowledged batches cut off without a refusal:\n{crash_table}{close_table}"
     );
+}
+
+const REUSE_SECRET: u64 = 0x1b2c_3d4e_5f60_7182;
+
+fn magic_v5(secret: u64, seq: u64) -> [u8; 4] {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&secret.to_le_bytes());
+    key[8..].copy_from_slice(b"ZRB5magc");
+    let raw = siphash24(&key, &seq.to_le_bytes()) as u32;
+    (if raw == 0 { 1 } else { raw }).to_le_bytes()
+}
+
+fn batches_kind1(bytes: &[u8], secret: u64, seq: u64) -> Vec<Found> {
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let magic = magic_v5(secret, seq);
+    let mut found = Vec::new();
+    let mut at = SEG_HEADER;
+    while at + HEADER <= bytes.len() && bytes[at + 44..at + 48] == magic {
+        let body = u32_at(at + 32);
+        let pad = u32_at(at + 40) >> 16;
+        found.push(Found { at, body });
+        at += HEADER + body + pad;
+    }
+    found
+}
+
+fn header_sector_from(bytes: &[u8], found: &[Found], in_sector: bool) -> Option<Vec<u8>> {
+    found
+        .iter()
+        .skip(1)
+        .find(|b| (HEADER + b.body <= SECTOR) == in_sector && b.at + SECTOR <= bytes.len())
+        .map(|b| bytes[b.at..b.at + SECTOR].to_vec())
+}
+
+fn open_reused(disk: &SimDisk) -> Result<Wal, LogError> {
+    Wal::open_with_secret(
+        disk.dir(DIR),
+        WalConfig {
+            segment_size: SEGMENT,
+            reuse_segments: 4,
+        },
+        LogSecret::new(REUSE_SECRET),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ReusedShape {
+    Intact,
+    Zeros,
+    Noise,
+    OtherKind0InSector,
+    OtherKind0PastSector,
+    OtherKind1InSector,
+    OtherKind1PastSector,
+    PooledKind1Header,
+    EarlierOwnHeader,
+    Field,
+    SealAndField,
+    MagicOnly,
+    /// Two-byte burst spanning the last byte of flags (43) and first byte of magic (44).
+    Burst43_45,
+    /// Two-byte burst spanning the last byte of magic (47) and first byte of body (48).
+    Burst47_49,
+}
+
+impl ReusedShape {
+    const ALL: [ReusedShape; 14] = [
+        ReusedShape::Intact,
+        ReusedShape::Zeros,
+        ReusedShape::Noise,
+        ReusedShape::OtherKind0InSector,
+        ReusedShape::OtherKind0PastSector,
+        ReusedShape::OtherKind1InSector,
+        ReusedShape::OtherKind1PastSector,
+        ReusedShape::PooledKind1Header,
+        ReusedShape::EarlierOwnHeader,
+        ReusedShape::Field,
+        ReusedShape::SealAndField,
+        ReusedShape::MagicOnly,
+        ReusedShape::Burst43_45,
+        ReusedShape::Burst47_49,
+    ];
+}
+
+struct BuiltReused {
+    disk: SimDisk,
+    wal: Wal,
+    model: Vec<Vec<u8>>,
+    last_seq: u64,
+    last: Found,
+    live_kind0: Vec<u8>,
+    live_kind1: (u64, Vec<u8>),
+    pooled_kind1: (u64, Vec<u8>),
+    earlier_own: Vec<u8>,
+}
+
+/// Builds a log with reuse enabled whose active segment is kind 1 (renamed
+/// from a released pool file), alongside a live kind-0 segment, a live kind-1
+/// segment, a pooled kind-1 `.pool` file, and a snapshot of the active
+/// segment's own earlier life (no longer listed).
+fn build_reused(seed: u64, unit: usize) -> BuiltReused {
+    let (disk, clock) = sim(seed, unit);
+    let mut wal = open_reused(&disk).unwrap();
+    let mut rng = Rng::new(seed ^ 0x5265_7573);
+    let mut model: Vec<Vec<u8>> = Vec::new();
+    let mut starts: Vec<(u64, u64)> = vec![(1, 1)];
+    let mut highest = 1u64;
+    let mut i = 0u64;
+    let mut append_until_seq = |wal: &mut Wal, target: u64, model: &mut Vec<Vec<u8>>| {
+        while highest < target {
+            let b = records(&mut rng, i % 3);
+            let first = model.len() as u64 + 1;
+            append(wal, &clock, &b);
+            model.extend(b);
+            if disk
+                .read_file(DIR, &segment(highest + 1))
+                .is_some_and(|raw| {
+                    raw[..8] == *b"ZRWAL\0\0\x05"
+                        && u64::from_le_bytes(raw[8..16].try_into().unwrap()) == highest + 1
+                })
+            {
+                highest += 1;
+                starts.push((highest, first));
+            }
+            i += 1;
+        }
+    };
+    let start_of =
+        |starts: &[(u64, u64)], seq: u64| starts.iter().find(|(s, _)| *s == seq).unwrap().1;
+
+    // Roll through 3 fresh segments (1, 2, 3), release 1 -> 1.pool and 2 -> 2.pool.
+    // Segment 4 was prepared fresh before the release; 5 and 6 come from 1.pool
+    // and 2.pool (both kind 1), while 3 and 4 remain live kind 0.
+    append_until_seq(&mut wal, 3, &mut model);
+    wal.release_before(Lsn(start_of(&starts, 3))).unwrap();
+    append_until_seq(&mut wal, 6, &mut model);
+    assert_eq!(disk.read_file(DIR, &segment(5)).unwrap()[56], 1);
+    assert_eq!(disk.read_file(DIR, &segment(6)).unwrap()[56], 1);
+
+    // Roll into 7 (fresh, pool empty), then capture segment 5 (kind 1) and
+    // release 3 (kind 0), 4 (kind 0), 5 (kind 1) into the pool. Release order
+    // puts 3, 4, 5 in pool; capture 3 (first to pop when 9 is prepared).
+    append_until_seq(&mut wal, 7, &mut model);
+    let earlier_3 = disk.read_file(DIR, &segment(3)).unwrap();
+    let seg5_bytes = disk.read_file(DIR, &segment(5)).unwrap();
+    wal.release_before(Lsn(start_of(&starts, 6))).unwrap();
+    assert!(disk.read_file(DIR, "0000000005.pool").is_some());
+
+    // Segment 8 was already prepared fresh when rolling into 7. Rolling into 8
+    // prepares 9 from 3.pool (kind 1), leaving 4.pool and 5.pool in the pool,
+    // 6 live (kind 1), and 7, 8 live (kind 0).
+    append_until_seq(&mut wal, 9, &mut model);
+    let last_seq = 9u64;
+    for size in [rng.below(3), if seed.is_multiple_of(2) { 0 } else { 2 }] {
+        let b = records(&mut rng, size);
+        append(&mut wal, &clock, &b);
+        model.extend(b);
+    }
+    let last_bytes = disk.read_file(DIR, &segment(last_seq)).unwrap();
+    assert_eq!(
+        last_bytes[56], 1,
+        "seed {seed}: segment {last_seq} is kind 1"
+    );
+    assert!(
+        disk.read_file(DIR, "0000000003.pool").is_none(),
+        "3.pool was renamed into 9.seg"
+    );
+    assert!(
+        disk.read_file(DIR, "0000000005.pool").is_some(),
+        "5.pool stays listed"
+    );
+    let found = batches_kind1(&last_bytes, REUSE_SECRET, last_seq);
+    assert_eq!(found.len(), 3, "seed {seed}");
+    let last = found[2];
+    let live_kind0 = disk.read_file(DIR, &segment(7)).unwrap();
+    assert_eq!(live_kind0[56], 0);
+    let live_kind1 = disk.read_file(DIR, &segment(6)).unwrap();
+    assert_eq!(live_kind1[56], 1);
+    BuiltReused {
+        disk,
+        wal,
+        model,
+        last_seq,
+        last,
+        live_kind0,
+        live_kind1: (6, live_kind1),
+        pooled_kind1: (5, seg5_bytes),
+        earlier_own: earlier_3,
+    }
+}
+
+fn case_reused(seed: u64, unit: usize, shape: ReusedShape, restart: Restart) -> Option<Verdict> {
+    let BuiltReused {
+        disk,
+        mut wal,
+        model,
+        last_seq,
+        last,
+        live_kind0,
+        live_kind1,
+        pooled_kind1,
+        earlier_own,
+    } = build_reused(seed, unit);
+    let mut rng = Rng::new(seed ^ shape as u64 ^ 0x6b31_7368);
+    let at = last.at;
+    let damage = match shape {
+        ReusedShape::Intact => Damage::None,
+        ReusedShape::Zeros => Damage::Sector(vec![0u8; SECTOR]),
+        ReusedShape::Noise => {
+            let mut s = vec![0u8; SECTOR];
+            rng.fill(&mut s);
+            s[0] = b'N';
+            Damage::Sector(s)
+        }
+        ReusedShape::OtherKind0InSector => Damage::Sector(header_sector_from(
+            &live_kind0,
+            &batches(&live_kind0),
+            true,
+        )?),
+        ReusedShape::OtherKind0PastSector => Damage::Sector(header_sector_from(
+            &live_kind0,
+            &batches(&live_kind0),
+            false,
+        )?),
+        ReusedShape::OtherKind1InSector => {
+            let f = batches_kind1(&live_kind1.1, REUSE_SECRET, live_kind1.0);
+            Damage::Sector(header_sector_from(&live_kind1.1, &f, true)?)
+        }
+        ReusedShape::OtherKind1PastSector => {
+            let f = batches_kind1(&live_kind1.1, REUSE_SECRET, live_kind1.0);
+            Damage::Sector(header_sector_from(&live_kind1.1, &f, false)?)
+        }
+        ReusedShape::PooledKind1Header => {
+            let f = batches_kind1(&pooled_kind1.1, REUSE_SECRET, pooled_kind1.0);
+            Damage::Sector(header_sector_from(&pooled_kind1.1, &f, true)?)
+        }
+        ReusedShape::EarlierOwnHeader => Damage::Sector(header_sector_from(
+            &earlier_own,
+            &batches(&earlier_own),
+            true,
+        )?),
+        ReusedShape::Field => Damage::Bytes(vec![at + 10]),
+        ReusedShape::SealAndField => Damage::Bytes(vec![at, at + 10]),
+        ReusedShape::MagicOnly => Damage::Bytes(vec![at + 47]),
+        ReusedShape::Burst43_45 => Damage::Bytes(vec![at + 43, at + 44]),
+        ReusedShape::Burst47_49 => Damage::Bytes(vec![at + 47, at + 48]),
+    };
+    if restart == Restart::Close {
+        wal.close().unwrap();
+    }
+    drop(wal);
+    let name = segment(last_seq);
+    match damage {
+        Damage::None => {}
+        Damage::Sector(sector) => {
+            let now = disk.read_file(DIR, &name).unwrap();
+            for (i, b) in sector.iter().enumerate() {
+                let mask = now[at + i] ^ b;
+                if mask != 0 {
+                    assert!(disk.corrupt(DIR, &name, (at + i) as u64, mask));
+                }
+            }
+        }
+        Damage::Bytes(bytes) => {
+            for b in bytes {
+                assert!(disk.corrupt(DIR, &name, b as u64, rng.below(255) as u8 + 1));
+            }
+        }
+    }
+    disk.crash();
+    Some(match open_reused(&disk) {
+        Err(_) => Verdict::Refused,
+        Ok(mut wal) => match holds(&mut wal, &model) {
+            Ok(()) => Verdict::Kept,
+            Err(e) => Verdict::Cut(e),
+        },
+    })
+}
+
+/// In a reused (kind-1) segment, every single-region damage shape (a field,
+/// seal plus field, magic alone, or another listed `.seg`/`.pool` segment's
+/// header of either kind) is refused after a crash, and every shape is refused
+/// after a close in order. The two documented two-byte bursts spanning the
+/// keyed magic (`43..45` and `47..49`) are cut after a crash and refused after
+/// a close in order.
+#[test]
+fn kind_1_single_region_damage_is_refused_and_two_byte_magic_bursts_match_documented_trade() {
+    let refused_on_crash = [
+        ReusedShape::OtherKind0InSector,
+        ReusedShape::OtherKind0PastSector,
+        ReusedShape::OtherKind1InSector,
+        ReusedShape::OtherKind1PastSector,
+        ReusedShape::PooledKind1Header,
+        ReusedShape::Field,
+        ReusedShape::SealAndField,
+        ReusedShape::MagicOnly,
+    ];
+    let documented_crash_cuts = [
+        ReusedShape::Zeros,
+        ReusedShape::Noise,
+        ReusedShape::EarlierOwnHeader,
+        ReusedShape::Burst43_45,
+        ReusedShape::Burst47_49,
+    ];
+    for unit in [512, 4096] {
+        for seed in 1..=SEEDS {
+            assert!(
+                matches!(
+                    case_reused(seed, unit, ReusedShape::Intact, Restart::Crash),
+                    Some(Verdict::Kept)
+                ),
+                "unit {unit} seed {seed}: intact crash not kept"
+            );
+            assert!(
+                matches!(
+                    case_reused(seed, unit, ReusedShape::Intact, Restart::Close),
+                    Some(Verdict::Kept)
+                ),
+                "unit {unit} seed {seed}: intact close not kept"
+            );
+            for shape in refused_on_crash {
+                assert!(
+                    matches!(
+                        case_reused(seed, unit, shape, Restart::Crash),
+                        Some(Verdict::Refused)
+                    ),
+                    "unit {unit} seed {seed} crash {shape:?} was not refused"
+                );
+            }
+            for shape in documented_crash_cuts {
+                assert!(
+                    matches!(
+                        case_reused(seed, unit, shape, Restart::Crash),
+                        Some(Verdict::Cut(_))
+                    ),
+                    "unit {unit} seed {seed} crash {shape:?} was not cut as documented"
+                );
+            }
+            for shape in ReusedShape::ALL {
+                if shape == ReusedShape::Intact {
+                    continue;
+                }
+                assert!(
+                    matches!(
+                        case_reused(seed, unit, shape, Restart::Close),
+                        Some(Verdict::Refused)
+                    ),
+                    "unit {unit} seed {seed} close {shape:?} was not refused"
+                );
+            }
+        }
+    }
 }

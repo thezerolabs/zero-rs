@@ -1242,6 +1242,46 @@ fn closed_matches(closed: Option<Closed>, seq: u64, offset: u64, next: Lsn) -> b
     })
 }
 
+/// Rejects a slot in a reused (kind-1) segment `seq` that carries a sealed
+/// batch header of another live or pooled segment: either a kind-1 header for
+/// any other sequence number listed in the directory (`.seg` or `.pool`), or a
+/// kind-0 (`ZRB3`) header whose first position is at or above `oldest_first`,
+/// the first position of the oldest live `.seg` segment.
+fn check_listed_header(
+    raw: &[u8; FRAME_HEADER],
+    seq: u64,
+    next: Lsn,
+    secret: LogSecret,
+    listed: &[u64],
+    oldest_first: Lsn,
+) -> Result<(), LogError> {
+    let tail_magic = &raw[FRAME_HEADER - 4..FRAME_HEADER];
+    for &other in listed {
+        if other == seq {
+            continue;
+        }
+        let seal = Seal::reused(secret, other);
+        if tail_magic == seal.magic()
+            && matches!(peek_frame(raw, seal), Peek::Header(_) | Peek::Wrong(_))
+        {
+            return Err(corrupt(
+                next,
+                format!("found a batch header of segment {other}"),
+            ));
+        }
+    }
+    let plain = Seal::new(Format::V3, secret);
+    if let Peek::Header(h) = peek_frame(raw, plain)
+        && h.first >= oldest_first
+    {
+        return Err(corrupt(
+            next,
+            format!("found a batch that starts at {}", h.first),
+        ));
+    }
+    Ok(())
+}
+
 /// Scans a reused (kind-1) format-5 last segment using the four-class slot
 /// rule without requiring zeros after the tail.
 fn find_end_reused(
@@ -1249,6 +1289,8 @@ fn find_end_reused(
     info: SegInfo,
     closed: Option<Closed>,
     secret: LogSecret,
+    listed: &[u64],
+    oldest_first: Lsn,
 ) -> Result<End, LogError> {
     let seal = Seal::of_segment(info.format, info.kind, secret, info.seq);
     let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, seal);
@@ -1268,6 +1310,7 @@ fn find_end_reused(
         };
         let mut raw = [0u8; FRAME_HEADER];
         raw.copy_from_slice(slice);
+        let mut checked_listed = false;
         if raw[FRAME_HEADER - 4..FRAME_HEADER] == seal.magic() {
             match peek_frame(&raw, seal) {
                 Peek::Header(hdr) => {
@@ -1355,6 +1398,8 @@ fn find_end_reused(
                     }
                 }
                 Peek::End | Peek::Bad(_) => {
+                    check_listed_header(&raw, info.seq, next, secret, listed, oldest_first)?;
+                    checked_listed = true;
                     // Class 4: trusted without reading further after a matching
                     // close in order; otherwise a hole.
                     if closed_matches(closed, info.seq, offset, next) {
@@ -1363,6 +1408,9 @@ fn find_end_reused(
                     }
                 }
             }
+        }
+        if !checked_listed {
+            check_listed_header(&raw, info.seq, next, secret, listed, oldest_first)?;
         }
         // Hole at `offset`: at K = 1, any sealed header of this segment's life
         // after `offset` with `first >= next` is damage.
@@ -1394,9 +1442,11 @@ fn find_end(
     info: SegInfo,
     closed: Option<Closed>,
     secret: LogSecret,
+    listed: &[u64],
+    oldest_first: Lsn,
 ) -> Result<End, LogError> {
     if info.kind == SegKind::Reused {
-        return find_end_reused(dir, info, closed, secret);
+        return find_end_reused(dir, info, closed, secret, listed, oldest_first);
     }
     let seal = Seal::of_segment(info.format, info.kind, secret, info.seq);
     let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, seal);
@@ -1651,6 +1701,11 @@ impl Wal {
         seqs.sort_unstable();
         let mut pool_seqs: Vec<u64> = names.iter().filter_map(|n| parse_pool_name(n)).collect();
         pool_seqs.sort_unstable();
+        let mut listed = Vec::with_capacity(seqs.len() + pool_seqs.len());
+        listed.extend_from_slice(&seqs);
+        listed.extend_from_slice(&pool_seqs);
+        listed.sort_unstable();
+        listed.dedup();
         let has_pool = !pool_seqs.is_empty();
         let reuse_on = cfg.reuse_segments > 0 || has_pool;
 
@@ -1999,7 +2054,17 @@ impl Wal {
         }
 
         let end = match valid.last() {
-            Some(info) => Some(find_end(&*dir, *info, closed, secret)?),
+            Some(info) => {
+                let oldest_first = valid.first().map_or(info.first, |s| s.first);
+                Some(find_end(
+                    &*dir,
+                    *info,
+                    closed,
+                    secret,
+                    &listed,
+                    oldest_first,
+                )?)
+            }
             None => None,
         };
         // A segment is prepared only once the one before it has its name in
