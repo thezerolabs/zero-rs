@@ -17,8 +17,9 @@
 #       Writes every target's seed corpus into <dir> (default fuzz/corpus).
 #   scripts/fuzz.sh check
 #       Lints the fuzz workspace, runs its tests, and runs every seed once with debug assertions,
-#       and fails unless the binaries in fuzz/fuzz_targets, the targets "run all" runs and the
-#       targets that have seeds are the same. These, and the seeds, need only the stable
+#       and fails unless the binaries in fuzz/fuzz_targets, less those set apart below, the
+#       targets "run all" runs and the targets that have seeds are the same, and each binary set
+#       apart is still a binary. These, and the seeds, need only the stable
 #       toolchain; the fuzzing itself needs nightly.
 #
 # The corpus a run grows, what it finds and its logs go to target/fuzz/ (FUZZ_WORK), which the
@@ -44,6 +45,11 @@ work="${FUZZ_WORK:-$root/target/fuzz}"
 all="fuzz_wire_frame fuzz_gateway_codec fuzz_record_wal fuzz_h1 fuzz_h2 fuzz_hcodec fuzz_h3
   fuzz_ws fuzz_mqtt fuzz_smtp fuzz_jmap fuzz_snapshot_blob fuzz_replica_segment fuzz_h1_diff
   fuzz_hcodec_diff fuzz_cluster_message fuzz_quic_group fuzz_auth_token fuzz_seal_envelope"
+# The binaries that hold their target in themselves, not in the library with its seeds, limits
+# and time limit (D459): "run all" does not run them, and the check below leaves them out.
+apart="fuzz_state_block fuzz_state_damage fuzz_state_device fuzz_state_filter fuzz_state_footer
+  fuzz_state_id fuzz_state_index fuzz_state_intent fuzz_state_ranges fuzz_state_seal
+  fuzz_state_trailer"
 
 # limits <target>: the longest input in bytes, the seconds after which libFuzzer takes an input
 # for a hang (each target's own time limit, which grows with the input, is far less: D462), the
@@ -201,8 +207,15 @@ case "$what" in
       --manifest-path fuzz/Cargo.toml --lib)
     rm -rf "$work/seeds-check"
     "$0" seeds "$work/seeds-check"
-    # Every binary is run by "run all" and has seeds, and nothing else is.
-    binaries="$(ls "$root/fuzz/fuzz_targets" | sed -n 's/\.rs$//p' | sort)"
+    # Every binary not set apart is run by "run all" and has seeds, and nothing else is.
+    for t in $apart; do
+      if [ ! -e "$root/fuzz/fuzz_targets/$t.rs" ]; then
+        echo "fuzz: $t is set apart and is not a binary" >&2
+        exit 1
+      fi
+    done
+    binaries="$(ls "$root/fuzz/fuzz_targets" | sed -n 's/\.rs$//p' |
+      grep -vxF -e "$(printf '%s\n' $apart)" | sort)"
     listed="$(printf '%s\n' $all | sort)"
     seeded="$(ls "$work/seeds-check" | sort)"
     if [ "$binaries" != "$listed" ] || [ "$binaries" != "$seeded" ]; then
