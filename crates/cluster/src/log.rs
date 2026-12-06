@@ -70,6 +70,11 @@ pub(crate) struct Log {
     entries: VecDeque<Entry>,
     faulty: BTreeSet<u64>,
     unknown: BTreeSet<u64>,
+    /// The first positions of batches split or cut out of a faulty run
+    /// without a header whose preceding batch has not yet been rewritten:
+    /// the store holds no batch starting there until the batch before it
+    /// is written, or released through it.
+    joined: BTreeSet<u64>,
     /// Since when the log has held at most a quarter of its room, at every
     /// look [`Log::trim`] took: `None` while it holds more.
     low_since: Option<Nanos>,
@@ -103,6 +108,7 @@ impl Log {
             entries: VecDeque::new(),
             faulty: BTreeSet::new(),
             unknown: BTreeSet::new(),
+            joined: BTreeSet::new(),
             low_since: None,
             base_total: 0,
             headerless: 0,
@@ -171,6 +177,18 @@ impl Log {
     /// The first positions of the batches whose chain hash is not known.
     pub fn unknown(&self) -> &BTreeSet<u64> {
         &self.unknown
+    }
+
+    /// Whether the batch starting at `first` was split or cut from a
+    /// joined run and waits for the batch before it to be rewritten before
+    /// the store holds a batch starting there.
+    pub fn is_joined(&self, first: u64) -> bool {
+        self.joined.contains(&first)
+    }
+
+    #[cfg(test)]
+    pub fn joined(&self) -> &BTreeSet<u64> {
+        &self.joined
     }
 
     /// The last position: the base for an empty log.
@@ -298,6 +316,7 @@ impl Log {
         e.header = Some(header);
         self.unknown.remove(&e.first);
         self.faulty.insert(rest.first);
+        self.joined.insert(rest.first);
         if rest.hash.is_none() {
             self.unknown.insert(rest.first);
         }
@@ -331,6 +350,7 @@ impl Log {
         e.hash = None;
         self.unknown.insert(e.first);
         self.faulty.insert(rest.first);
+        self.joined.insert(rest.first);
         if rest.hash.is_none() {
             self.unknown.insert(rest.first);
         }
@@ -344,6 +364,8 @@ impl Log {
         e.header = Some(header);
         e.written = seq;
         self.faulty.remove(&e.first);
+        self.joined.remove(&e.first);
+        self.joined.remove(&header.last().0.saturating_add(1));
     }
 
     /// Sets the last position of the last batch, whose end was unknown.
@@ -373,6 +395,10 @@ impl Log {
         // round, at every size from 8,192 batches to the bound.
         self.faulty = self.faulty.split_off(&(upto + 1));
         self.unknown = self.unknown.split_off(&(upto + 1));
+        self.joined = self.joined.split_off(&(upto + 1));
+        // A release through a headerless run relabels what remains to start
+        // right after `upto`, so the store holds a batch there.
+        self.joined.remove(&(upto + 1));
         self.base = upto;
         self.base_hash = Some(hash);
         Some(gone)
@@ -393,6 +419,7 @@ impl Log {
         self.entries.clear();
         self.faulty.clear();
         self.unknown.clear();
+        self.joined.clear();
         self.base = base;
         self.base_hash = Some(hash);
         gone
@@ -409,6 +436,7 @@ impl Log {
         // at every size.
         let _ = self.faulty.split_off(&(after + 1));
         let _ = self.unknown.split_off(&(after + 1));
+        let _ = self.joined.split_off(&(after + 1));
         removed
     }
 
@@ -996,6 +1024,7 @@ mod tests {
         entries: Vec<Entry>,
         faulty: BTreeSet<u64>,
         unknown: BTreeSet<u64>,
+        joined: BTreeSet<u64>,
     }
 
     impl VecLog {
@@ -1013,6 +1042,7 @@ mod tests {
                 entries: Vec::new(),
                 faulty: BTreeSet::new(),
                 unknown: BTreeSet::new(),
+                joined: BTreeSet::new(),
             }
         }
 
@@ -1114,6 +1144,7 @@ mod tests {
             e.header = Some(header);
             self.unknown.remove(&e.first);
             self.faulty.insert(rest.first);
+            self.joined.insert(rest.first);
             if rest.hash.is_none() {
                 self.unknown.insert(rest.first);
             }
@@ -1137,6 +1168,7 @@ mod tests {
             e.hash = None;
             self.unknown.insert(e.first);
             self.faulty.insert(rest.first);
+            self.joined.insert(rest.first);
             if rest.hash.is_none() {
                 self.unknown.insert(rest.first);
             }
@@ -1149,6 +1181,8 @@ mod tests {
             e.header = Some(header);
             e.written = seq;
             self.faulty.remove(&e.first);
+            self.joined.remove(&e.first);
+            self.joined.remove(&header.last().0.saturating_add(1));
         }
 
         fn set_last_end(&mut self, last: u64) {
@@ -1166,6 +1200,8 @@ mod tests {
             self.entries.drain(..gone);
             self.faulty = self.faulty.split_off(&(upto + 1));
             self.unknown = self.unknown.split_off(&(upto + 1));
+            self.joined = self.joined.split_off(&(upto + 1));
+            self.joined.remove(&(upto + 1));
             self.base = upto;
             self.base_hash = Some(hash);
             Some(gone)
@@ -1186,6 +1222,7 @@ mod tests {
             self.entries.truncate(keep);
             let _ = self.faulty.split_off(&(after + 1));
             let _ = self.unknown.split_off(&(after + 1));
+            let _ = self.joined.split_off(&(after + 1));
             removed
         }
 
@@ -1258,6 +1295,8 @@ mod tests {
         );
         assert_eq!(log.faulty(), &model.faulty, "{at:?}");
         assert_eq!(log.unknown(), &model.unknown, "{at:?}");
+        assert_eq!(log.joined(), &model.joined, "{at:?}");
+        assert!(log.joined().is_subset(log.faulty()), "{at:?}");
         assert_eq!(
             log.first_without_header(),
             model.first_without_header(),

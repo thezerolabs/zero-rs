@@ -1697,6 +1697,12 @@ fn a_cluster_primary_that_took_its_view_with_a_run_of_lost_headers_on_segments_l
     });
 }
 
+#[test]
+fn a_cluster_primary_with_a_split_run_on_segments_repairs_parts_in_order_on_pinned_seeds() {
+    primary_with_a_run_on_segments(86_000_026, 3);
+    primary_with_a_run_on_segments(88_000_174, 5);
+}
+
 /// A calm group whose replicas keep their logs in segments of `units`
 /// units of 4096 bytes.
 fn calm_on_segments(seed: u64, replicas: u16, units: u32) -> ClusterConfig {

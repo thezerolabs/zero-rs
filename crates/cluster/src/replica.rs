@@ -783,6 +783,9 @@ pub struct Replica {
     // Fetching, repairing, serving and reading back.
     fetch: BTreeMap<u64, Fetch>,
     arrived: BTreeMap<u64, Bytes>,
+    /// Verified repair frames for later parts of a split or cut run, held
+    /// until the preceding part has been given to the store.
+    repairs: BTreeMap<u64, (BatchHeader, Bytes)>,
     serving: usize,
     cache: BTreeMap<u64, (u64, Bytes)>,
     cache_order: VecDeque<u64>,
@@ -908,6 +911,7 @@ impl Replica {
             recovery_sent: now,
             fetch: BTreeMap::new(),
             arrived: BTreeMap::new(),
+            repairs: BTreeMap::new(),
             serving: 0,
             cache: BTreeMap::new(),
             cache_order: VecDeque::new(),
@@ -2086,6 +2090,7 @@ impl Replica {
 
     fn replace(&mut self, i: usize, h: BatchHeader, frame: Bytes, out: &mut Vec<Output>) {
         let first = h.first.0;
+        debug_assert!(!self.log.is_joined(first));
         let op = DiskOp::Replace {
             first,
             frame: frame.clone(),
@@ -2121,6 +2126,7 @@ impl Replica {
         self.issue(DiskOp::Truncate { after }, Pending::Truncate, out);
         self.fetch
             .retain(|&first, f| f.kind == Kind::Append || first <= after);
+        self.repairs.retain(|&first, _| first <= after);
     }
 
     /// Keeps a recent batch for peers that ask for it.
@@ -2283,6 +2289,7 @@ impl Replica {
             }
         }
         self.probe_progress(now, out);
+        self.drain_repairs(out);
         self.request_repairs(now, out);
         self.transfer_progress(now, out);
         self.advance_readable();
@@ -3467,6 +3474,7 @@ impl Replica {
                         // Asked for as one batch, which no peer has.
                         self.fetch.remove(&first);
                     }
+                    self.repairs.remove(&first);
                     self.counters.splits += 1;
                     self.matched_to(h);
                     return true;
@@ -3564,6 +3572,7 @@ impl Replica {
             peer,
             at: now,
         };
+        self.repairs.remove(&first);
         self.fetch.insert(first, fetch);
         self.send(peer, Body::RepairRequest { first, hash }, out);
     }
@@ -4011,11 +4020,19 @@ impl Replica {
                     self.truncate(first - 1, out);
                     return;
                 }
+                if self.log.is_joined(first) {
+                    // Wait until the preceding part of the run has been given
+                    // to the store, which creates the batch starting here.
+                    self.fetch.remove(&first);
+                    self.repairs.insert(first, (h, frame));
+                    return;
+                }
                 if !self.room() {
                     return;
                 }
                 self.fetch.remove(&first);
                 self.replace(i, h, frame, out);
+                self.drain_repairs(out);
             }
             Kind::Overwrite { view } => {
                 // Still the batch that could not be read, above the commit
@@ -4032,13 +4049,53 @@ impl Replica {
                     self.fetch.remove(&first);
                     return;
                 }
-                if !self.room() {
+                if self.log.is_joined(first) || !self.room() {
                     return;
                 }
+                debug_assert!(!self.log.is_joined(first));
                 self.fetch.remove(&first);
                 self.held = self.held.min(first - 1);
                 let op = DiskOp::Overwrite { first, frame };
                 self.issue(op, Pending::Overwrite { header: h, view }, out);
+            }
+        }
+    }
+
+    /// Writes held repair frames of split or cut runs in position order once
+    /// the preceding part of each run has been given to the store.
+    fn drain_repairs(&mut self, out: &mut Vec<Output>) {
+        if self.repairs.is_empty() {
+            return;
+        }
+        let mut from = 0u64;
+        while let Some(&first) = self.repairs.range(from..).next().map(|(k, _)| k) {
+            let Some(i) = self.log.index_starting(first) else {
+                self.repairs.remove(&first);
+                continue;
+            };
+            let h = self.repairs[&first].0;
+            let e = self.log.get(i);
+            if e.intact || e.hash != Some(h.hash()) || e.last != h.last().0 {
+                self.repairs.remove(&first);
+                continue;
+            }
+            if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
+                self.repairs.remove(&first);
+                self.truncate(first - 1, out);
+                continue;
+            }
+            if self.log.is_joined(first) {
+                let Some(next) = first.checked_add(1) else {
+                    break;
+                };
+                from = next;
+                continue;
+            }
+            if !self.room() {
+                return;
+            }
+            if let Some((h, frame)) = self.repairs.remove(&first) {
+                self.replace(i, h, frame, out);
             }
         }
     }
@@ -4054,12 +4111,18 @@ impl Replica {
             .values()
             .filter(|f| f.kind == Kind::Replace)
             .count();
+        let held = self.repairs.len();
         let mut new = Vec::new();
         for &first in self.log.faulty() {
             if busy >= window {
                 break;
             }
-            if self.fetch.contains_key(&first) {
+            if self.fetch.contains_key(&first) || self.repairs.contains_key(&first) {
+                continue;
+            }
+            // Keep buffered joined repairs within `fetch_window` without
+            // starving unjoined batches whose write unblocks them.
+            if self.log.is_joined(first) && busy + held >= window {
                 continue;
             }
             if let Some(hash) = self.log.starting(first).and_then(|e| e.hash) {
@@ -4345,6 +4408,7 @@ impl Replica {
                 // Asked for with the chain hash of the whole.
                 self.fetch.remove(&first);
             }
+            self.repairs.remove(&first);
             self.counters.splits += 1;
         } else if e.hash.is_some_and(|x| x != hash) {
             self.counters.anomalies += 1;
@@ -4379,6 +4443,7 @@ impl Replica {
                     // Asked for as one batch, which no peer has.
                     self.fetch.remove(&first);
                 }
+                self.repairs.remove(&first);
                 self.counters.splits += 1;
             } else if last == e.last && e.hash.is_none_or(|x| x == h.hash()) {
                 self.log.learn(i, h.hash(), Some(h));
@@ -4462,6 +4527,7 @@ impl Replica {
         let base = self.log.base();
         self.fetch.retain(|&first, _| first > base);
         self.arrived.retain(|&first, _| first > base);
+        self.repairs.retain(|&first, _| first > base);
         self.early.retain(|&first, _| first > base);
         self.scrub_after = self.scrub_after.max(base);
         if self.checking.is_some_and(|first| first <= base) {
@@ -4930,6 +4996,7 @@ impl Replica {
             // or kept to be judged again from the base.
             self.fetch.clear();
             self.arrived.clear();
+            self.repairs.clear();
             self.early.clear();
             self.cache.clear();
             self.cache_order.clear();
@@ -5285,5 +5352,215 @@ mod tests {
         assert!(!r.fetch.contains_key(&4));
         assert_eq!(r.counters.repaired, 0);
         assert_eq!(r.counters.anomalies, 0);
+    }
+
+    fn encoded_batch(first: u64, count: usize, parent: u64) -> (BatchHeader, Bytes) {
+        let mut records = Records::new();
+        for k in 0..count {
+            records.push(format!("b{first}-{k}").as_bytes());
+        }
+        let mut frame = Vec::new();
+        encode_batch(&mut frame, Lsn(first), 1, parent, &records);
+        let frame = Bytes::from(frame);
+        let h = check_batch(&frame).expect("a whole batch");
+        (h, frame)
+    }
+
+    #[test]
+    fn a_split_run_issues_replaces_in_position_order_when_later_parts_arrive_first() {
+        let h1 = header(1, 0);
+        let (h2, f2) = encoded_batch(2, 2, h1.hash());
+        let (h4, f4) = encoded_batch(4, 2, h2.hash());
+        let (h6, f6) = encoded_batch(6, 2, h4.hash());
+        let h8 = header(8, h6.hash());
+        let cfg = Config::new(CLUSTER, 0, 2, 3, 5);
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(8),
+                commit_chain_hash: h8.hash(),
+                ..SuperblockState::default()
+            }),
+            batches: vec![
+                Found {
+                    first: 1,
+                    header: Some(h1),
+                    intact: true,
+                },
+                Found {
+                    first: 2,
+                    header: None,
+                    intact: false,
+                },
+                Found {
+                    first: 8,
+                    header: Some(h8),
+                    intact: true,
+                },
+            ],
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        r.take_run_headers(vec![h2, h4, h6]);
+        assert!(!r.log.is_joined(2));
+        assert!(r.log.is_joined(4));
+        assert!(r.log.is_joined(6));
+        out.clear();
+        r.request_repairs(1, &mut out);
+        assert!(r.fetch.contains_key(&2));
+        assert!(r.fetch.contains_key(&4));
+        assert!(r.fetch.contains_key(&6));
+
+        // Later parts arrive first: they stay held until batch 2 is written.
+        out.clear();
+        r.on_repair(2, 0, 6, h6.hash(), 0, Some(f6), &mut out);
+        r.on_repair(3, 0, 4, h4.hash(), 0, Some(f4), &mut out);
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Replace { .. }))),
+            "no replace before batch 2 arrives: {out:?}"
+        );
+        assert_eq!(r.repairs.len(), 2);
+        assert_eq!(r.log.faulty().len(), 3);
+
+        // Once batch 2 arrives, all three writes go out in ascending order.
+        r.on_repair(4, 0, 2, h2.hash(), 0, Some(f2), &mut out);
+        let written: Vec<u64> = out
+            .iter()
+            .filter_map(|o| match o {
+                Output::Disk(DiskOp::Replace { first, .. }) => Some(*first),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(written, vec![2, 4, 6]);
+        assert!(r.repairs.is_empty());
+        assert!(r.log.faulty().is_empty());
+        assert!(!r.log.is_joined(4));
+        assert!(!r.log.is_joined(6));
+        assert_eq!(r.counters.repaired, 3);
+        assert_eq!(r.counters.anomalies, 0);
+    }
+
+    #[test]
+    fn a_full_repair_buffer_for_joined_parts_does_not_starve_the_runs_first_batch() {
+        let h1 = header(1, 0);
+        let (h2, _) = encoded_batch(2, 1, h1.hash());
+        let (h3, f3) = encoded_batch(3, 1, h2.hash());
+        let (h4, f4) = encoded_batch(4, 1, h3.hash());
+        let (h5, _) = encoded_batch(5, 1, h4.hash());
+        let h6 = header(6, h5.hash());
+        let mut cfg = Config::new(CLUSTER, 0, 2, 3, 5);
+        cfg.fetch_window = 2;
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(6),
+                commit_chain_hash: h6.hash(),
+                ..SuperblockState::default()
+            }),
+            batches: vec![
+                Found {
+                    first: 1,
+                    header: Some(h1),
+                    intact: true,
+                },
+                Found {
+                    first: 2,
+                    header: None,
+                    intact: false,
+                },
+                Found {
+                    first: 6,
+                    header: Some(h6),
+                    intact: true,
+                },
+            ],
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        r.take_run_headers(vec![h2, h3, h4, h5]);
+        r.fetch.clear();
+        r.repairs.insert(3, (h3, f3));
+        r.repairs.insert(4, (h4, f4));
+        out.clear();
+        r.request_repairs(1, &mut out);
+        assert!(r.fetch.contains_key(&2), "unjoined start is still asked");
+        assert!(
+            !r.fetch.contains_key(&5),
+            "joined tail waits while fetch_window is full"
+        );
+    }
+
+    #[test]
+    fn an_overwrite_of_a_tail_cut_across_the_commit_point_waits_for_the_first_part() {
+        let h1 = header(1, 0);
+        let (h2, f2) = encoded_batch(2, 2, h1.hash());
+        let (h4, f4) = encoded_batch(4, 1, h2.hash());
+        let h5 = header(5, h4.hash());
+        let h6 = header(6, h5.hash());
+        let cfg = Config::new(CLUSTER, 0, 2, 3, 5);
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(3),
+                commit_chain_hash: h2.hash(),
+                ..SuperblockState::default()
+            }),
+            batches: vec![
+                Found {
+                    first: 1,
+                    header: Some(h1),
+                    intact: true,
+                },
+                Found {
+                    first: 2,
+                    header: None,
+                    intact: false,
+                },
+                Found {
+                    first: 6,
+                    header: Some(h6),
+                    intact: true,
+                },
+            ],
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        assert!(!r.log.is_joined(2));
+        assert!(r.log.is_joined(4));
+        r.ask_over(1, 4, h4.hash(), 0, &mut out);
+        r.request_repairs(1, &mut out);
+
+        // Overwrite arrives before batch 2 is replaced: deferred, kept in fetch.
+        out.clear();
+        r.on_repair(2, 0, 4, h4.hash(), 0, Some(f4.clone()), &mut out);
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Overwrite { .. }))),
+            "no overwrite before batch 2 is written: {out:?}"
+        );
+        assert!(r.fetch.contains_key(&4));
+
+        // Replace batch 2, then deliver batch 4 again: now overwrite is issued.
+        r.on_repair(3, 0, 2, h2.hash(), 0, Some(f2), &mut out);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Replace { first: 2, .. }))),
+            "batch 2 replaced: {out:?}"
+        );
+        assert!(!r.log.is_joined(4));
+        out.clear();
+        r.on_repair(4, 0, 4, h4.hash(), 0, Some(f4), &mut out);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Overwrite { first: 4, .. }))),
+            "batch 4 overwritten once batch 2 was written: {out:?}"
+        );
     }
 }

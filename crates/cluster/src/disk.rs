@@ -31,7 +31,10 @@ pub enum DiskOp {
     },
     /// Write the batch over the damaged batch that starts at the same
     /// position. The batch is the one that was there: same positions, same
-    /// chain hash.
+    /// chain hash. Where a store reported a run of batches without headers
+    /// as one batch, the replica writes the run's parts in order of
+    /// position, starting at the batch the store reported, so that each
+    /// write leaves what follows starting at the next position.
     Replace {
         /// The batch's first position.
         first: u64,
