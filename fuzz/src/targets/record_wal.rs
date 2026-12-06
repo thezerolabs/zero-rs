@@ -42,7 +42,7 @@ use zr_base::chain::siphash24;
 use zr_base::crc::crc32c_append;
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::record::{
-    RecordView, RecordWriter, SYSTEM_KEY_MAX, put_group_record, put_system_record,
+    RecordView, RecordWriter, SYSTEM_KEY_MAX, put_group_record, put_system_record, put_var,
 };
 use zr_core::{IdemKey, Log, LogError, Lsn, Records, Timestamp};
 use zr_io::{Dir, Faults, SimClock, SimDisk};
@@ -58,6 +58,35 @@ const LOG_ALLOCATIONS: Linear = Linear {
     base: 20_000,
     per_unit: 16,
 };
+
+/// What parsing a single record payload may allocate: zero on valid records
+/// (zero-copy borrow) and at most a constant-size error message on refusal.
+const RECORD_PARSE_ALLOCATIONS: Linear = Linear {
+    base: 16,
+    per_unit: 0,
+};
+
+/// Offset of the scope length varint in a version-2 record (version, flags,
+/// 8-byte timestamp, 16-byte idempotency key).
+const SCOPE_AT: usize = 2 + 8 + 16;
+
+/// Boundary raw scope lengths exercising 1-, 2-, and 3-byte varints and the
+/// default 512-byte engine scope limit.
+const RAW_SCOPE_LENS: [usize; 10] = [0, 1, 2, 127, 128, 511, 512, 513, 16_383, 16_384];
+
+/// Boundary `(tenant, principal)` lengths encoded as
+/// `varint(len(tenant)) || tenant || principal`, including the default 512-byte
+/// maximum (`2 + 255 + 255`) and one byte over (`2 + 255 + 256`).
+const STRUCTURED_SCOPE_LENS: [(usize, usize); 8] = [
+    (0, 0),
+    (1, 0),
+    (0, 1),
+    (127, 0),
+    (128, 0),
+    (128, 128),
+    (255, 255),
+    (255, 256),
+];
 
 /// The size of the segments of the logs here: the smallest the log takes,
 /// so that a few batches fill one.
@@ -105,7 +134,7 @@ const SUPERBLOCK_MAGIC: [u8; 8] = *b"ZRSUP\0\0\x04";
 /// Runs one input.
 pub fn run(data: &[u8]) {
     let mut input = Input::new(data);
-    match input.byte() % 9 {
+    match input.byte() % 10 {
         0 => record_bytes(input.rest()),
         1 => record_value(&mut input),
         2 => segment_header(&mut input),
@@ -114,7 +143,8 @@ pub fn run(data: &[u8]) {
         5 => body(&mut input),
         6 => superblock(&mut input),
         7 => damaged_log(&mut input, data.len()),
-        _ => built_log(&mut input, data.len()),
+        8 => built_log(&mut input, data.len()),
+        _ => scoped_record(&mut input),
     }
 }
 
@@ -198,10 +228,42 @@ fn seal_frame(h: &mut [u8], format: u8, kind: u8, secret: u64, seq: u64) {
 
 // Records.
 
+fn encode_scope(tenant: &[u8], principal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + tenant.len() + principal.len());
+    put_var(&mut out, tenant.len() as u64);
+    out.extend_from_slice(tenant);
+    out.extend_from_slice(principal);
+    out
+}
+
+fn parse_bounded(bytes: &[u8]) -> Result<RecordView<'_>, zr_core::CodecError> {
+    let (parsed, allocations) = counted(|| RecordView::parse(bytes));
+    RECORD_PARSE_ALLOCATIONS.check("record parse allocations", allocations, bytes.len() as u64);
+    if parsed.is_ok() {
+        assert_eq!(allocations, 0, "valid record parse must not allocate");
+    }
+    parsed
+}
+
+fn assert_refused_bounded(bytes: &[u8], what: &str) {
+    assert!(parse_bounded(bytes).is_err(), "{what}");
+}
+
 fn record_bytes(bytes: &[u8]) {
-    let Ok(view) = RecordView::parse(bytes) else {
+    let Ok(view) = parse_bounded(bytes) else {
         return;
     };
+    assert_eq!(
+        view.scope.is_some(),
+        bytes[0] == 2,
+        "scope presence must match record version 2"
+    );
+    if view.scope.is_some() {
+        assert!(
+            view.idem.is_some(),
+            "a version-2 record must hold an idempotency key"
+        );
+    }
     assert!(
         RecordView::parse(&bytes[..bytes.len() - 1]).is_err(),
         "a record one byte short parses"
@@ -213,6 +275,7 @@ fn record_bytes(bytes: &[u8]) {
         "a record one byte over parses"
     );
     let once = write_record(&view);
+    assert_eq!(once, bytes, "one record, two encodings");
     let again = RecordView::parse(&once).expect("a written record reads back");
     same_record(&view, &again);
     assert_eq!(write_record(&again), once, "one record, two encodings");
@@ -230,9 +293,19 @@ fn write_record(view: &RecordView<'_>) -> Vec<u8> {
             .expect("a system record read is written");
         return out;
     }
-    let mut writer = RecordWriter::begin(
-        &mut out, view.at, view.idem, view.timer, view.key, view.reply,
-    );
+    let mut writer = match (view.idem, view.scope) {
+        (Some(idem), Some(scope)) => RecordWriter::begin_scoped(
+            &mut out,
+            view.at,
+            Some((idem, scope)),
+            view.timer,
+            view.key,
+            view.reply,
+        ),
+        _ => RecordWriter::begin(
+            &mut out, view.at, view.idem, view.timer, view.key, view.reply,
+        ),
+    };
     for fact in view.facts() {
         writer.fact(|out| out.extend_from_slice(fact));
     }
@@ -242,8 +315,8 @@ fn write_record(view: &RecordView<'_>) -> Vec<u8> {
 
 fn same_record(a: &RecordView<'_>, b: &RecordView<'_>) {
     assert_eq!(
-        (a.at, a.idem, a.timer, a.key, a.reply),
-        (b.at, b.idem, b.timer, b.key, b.reply)
+        (a.at, a.idem, a.scope, a.timer, a.key, a.reply),
+        (b.at, b.idem, b.scope, b.timer, b.key, b.reply)
     );
     assert_eq!(a.fact_count(), b.fact_count());
     assert!(a.facts().eq(b.facts()), "the facts differ");
@@ -296,19 +369,28 @@ fn record_value(input: &mut Input<'_>) {
     let out = if how & 16 != 0 {
         system_value(input, at)
     } else {
+        let scope = (how & 32 != 0 && idem.is_some()).then(|| input.piece());
         let key = input.piece();
         let reply = input.piece();
         let facts: Vec<&[u8]> = (0..input.byte() % 8).map(|_| input.piece()).collect();
         let mut out = Vec::new();
-        let mut writer = RecordWriter::begin(&mut out, at, idem, timer, key, reply);
+        let mut writer = match (idem, scope) {
+            (Some(k), Some(scope)) => {
+                RecordWriter::begin_scoped(&mut out, at, Some((k, scope)), timer, key, reply)
+            }
+            _ => RecordWriter::begin(&mut out, at, idem, timer, key, reply),
+        };
         for fact in &facts {
             writer.fact(|out| out.extend_from_slice(fact));
         }
         writer.finish();
+        assert_eq!(out[0], if scope.is_some() { 2 } else { 1 });
         let view = RecordView::parse(&out).expect("a record built here reads back");
         assert_eq!(
-            (view.at, view.idem, view.timer, view.key, view.reply),
-            (at, idem, timer, key, reply)
+            (
+                view.at, view.idem, view.scope, view.timer, view.key, view.reply
+            ),
+            (at, idem, scope, timer, key, reply)
         );
         assert!(view.facts().eq(facts.iter().copied()), "the facts differ");
         assert!(
@@ -338,6 +420,202 @@ fn record_value(input: &mut Input<'_>) {
         }
     }
     record_bytes(&damaged);
+}
+
+/// Builds a version-2 scoped record with structured or boundary scopes, checks
+/// v1/v2 canonical round-trip invariants, and exercises malformed scope and
+/// header mutations under bounded allocation checks.
+fn scoped_record(input: &mut Input<'_>) {
+    let at = Timestamp(input.u64());
+    let how = input.byte();
+    let idem = IdemKey(u128::from(input.u64()) | u128::from(input.u64()) << 64);
+    let timer = (how & 0x80 != 0).then(|| input.u64());
+    let scope = match how & 0x03 {
+        0 => {
+            let tenant = input.piece();
+            let principal = input.piece();
+            encode_scope(tenant, principal)
+        }
+        1 => {
+            let (t_len, p_len) =
+                STRUCTURED_SCOPE_LENS[usize::from(input.byte()) % STRUCTURED_SCOPE_LENS.len()];
+            let seed = input.byte();
+            let tenant: Vec<u8> = (0..t_len).map(|i| seed.wrapping_add(i as u8)).collect();
+            let principal: Vec<u8> = (0..p_len)
+                .map(|i| seed.wrapping_mul(3).wrapping_add(i as u8))
+                .collect();
+            encode_scope(&tenant, &principal)
+        }
+        2 => input.piece().to_vec(),
+        _ => {
+            let len = RAW_SCOPE_LENS[usize::from(input.byte()) % RAW_SCOPE_LENS.len()];
+            let seed = input.byte();
+            (0..len).map(|i| seed.wrapping_add(i as u8)).collect()
+        }
+    };
+    let key = input.piece();
+    let reply = input.piece();
+    let facts: Vec<&[u8]> = (0..input.byte() % 6).map(|_| input.piece()).collect();
+
+    let mut v2 = Vec::new();
+    let mut writer =
+        RecordWriter::begin_scoped(&mut v2, at, Some((idem, &scope)), timer, key, reply);
+    for fact in &facts {
+        writer.fact(|out| out.extend_from_slice(fact));
+    }
+    writer.finish();
+    assert_eq!(v2[0], 2, "scoped keyed record must be version 2");
+    let view = parse_bounded(&v2).expect("a scoped version-2 record built here reads back");
+    assert_eq!(
+        (
+            view.at, view.idem, view.scope, view.timer, view.key, view.reply
+        ),
+        (at, Some(idem), Some(&scope[..]), timer, key, reply)
+    );
+    assert!(view.facts().eq(facts.iter().copied()), "the facts differ");
+    assert!(view.body.is_none() && view.system.is_none());
+    record_bytes(&v2);
+
+    // Matching version-1 record without a scope must encode canonically as v1.
+    let mut v1 = Vec::new();
+    let mut writer = RecordWriter::begin(&mut v1, at, Some(idem), timer, key, reply);
+    for fact in &facts {
+        writer.fact(|out| out.extend_from_slice(fact));
+    }
+    writer.finish();
+    assert_eq!(v1[0], 1, "unscoped keyed record must be version 1");
+    record_bytes(&v1);
+
+    // `begin_scoped` without an idempotency key writes the exact v1 bytes of `begin`.
+    let mut bare_a = Vec::new();
+    let mut bare_b = Vec::new();
+    RecordWriter::begin(&mut bare_a, at, None, timer, key, reply).finish();
+    RecordWriter::begin_scoped(&mut bare_b, at, None, timer, key, reply).finish();
+    assert_eq!(bare_a, bare_b);
+    assert_eq!(bare_a[0], 1);
+
+    let mut scope_var = Vec::new();
+    put_var(&mut scope_var, scope.len() as u64);
+    let tail_start = SCOPE_AT + scope_var.len();
+    let after_scope = tail_start + scope.len();
+
+    match ((how >> 2) & 0x1f) % 9 {
+        0 => {
+            // Truncated scope length varint (unfinished continuation bytes).
+            let cont = 1 + usize::from(input.byte() % 9);
+            let mut bad = v2[..SCOPE_AT].to_vec();
+            bad.resize(SCOPE_AT + cont, 0x80);
+            assert_refused_bounded(&bad, "truncated scope length varint parsed");
+        }
+        1 => {
+            // Truncated scope payload and scope lengths reaching past the end.
+            if !scope.is_empty() {
+                let cut = tail_start + input.below(scope.len());
+                assert_refused_bounded(&v2[..cut], "record truncated inside scope parsed");
+            }
+            let mut past = v2[..SCOPE_AT].to_vec();
+            put_var(&mut past, (v2.len() - tail_start + 1) as u64);
+            past.extend_from_slice(&v2[tail_start..]);
+            assert_refused_bounded(&past, "scope length past end of record parsed");
+
+            let mut max_len = v2[..SCOPE_AT].to_vec();
+            put_var(&mut max_len, u64::MAX);
+            max_len.extend_from_slice(&v2[tail_start..]);
+            assert_refused_bounded(&max_len, "u64::MAX scope length parsed");
+        }
+        2 => {
+            // Non-shortest (overlong) scope length varint: pad with trailing 0x00.
+            if scope_var.len() < 10 {
+                let mut overlong = v2[..SCOPE_AT].to_vec();
+                let mut padded = scope_var.clone();
+                if let Some(last) = padded.last_mut() {
+                    *last |= 0x80;
+                }
+                padded.push(0x00);
+                overlong.extend_from_slice(&padded);
+                overlong.extend_from_slice(&v2[tail_start..]);
+                assert_refused_bounded(&overlong, "overlong scope length varint parsed");
+            }
+            let mut zero_two = v2[..SCOPE_AT].to_vec();
+            zero_two.extend_from_slice(&[0x80, 0x00]);
+            zero_two.extend_from_slice(&v2[after_scope..]);
+            assert_refused_bounded(&zero_two, "two-byte zero scope length parsed");
+        }
+        3 => {
+            // Scope length varint past 64 bits.
+            for bad_var in [
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02][..],
+                &[0x80; 10][..],
+            ] {
+                let mut bad = v2[..SCOPE_AT].to_vec();
+                bad.extend_from_slice(bad_var);
+                bad.extend_from_slice(&v2[tail_start..]);
+                assert_refused_bounded(&bad, "past-64-bit scope length parsed");
+            }
+        }
+        4 => {
+            // Version 2 without the idempotency flag, including group and system records.
+            bare_a[0] = 2;
+            assert_refused_bounded(&bare_a, "version-2 record without idempotency key parsed");
+
+            let mut group = Vec::new();
+            put_group_record(&mut group, at, b"m").expect("group record");
+            group[0] = 2;
+            assert_refused_bounded(&group, "version-2 group record parsed");
+
+            let mut sys = Vec::new();
+            put_system_record(&mut sys, at, 1, &[(b"k", Timestamp(1))]).expect("system record");
+            sys[0] = 2;
+            assert_refused_bounded(&sys, "version-2 system record parsed");
+        }
+        5 => {
+            // Unknown flag bits set on a version-2 record.
+            let bit = 1u8 << (4 + (input.byte() % 4));
+            let mut bad = v2.clone();
+            bad[1] |= bit;
+            assert_refused_bounded(&bad, "version-2 record with unknown flag parsed");
+        }
+        6 => {
+            // Unknown version bytes and truncated idempotency key.
+            for ver in [0u8, 3, 127, 255] {
+                let mut bad = v2.clone();
+                bad[0] = ver;
+                assert_refused_bounded(&bad, "record with unknown version parsed");
+            }
+            let cut = 10 + input.below(16);
+            assert_refused_bounded(
+                &v2[..cut],
+                "version-2 record cut inside idempotency key parsed",
+            );
+        }
+        7 => {
+            // Trailing byte(s) after the final fact.
+            let extra = input.piece();
+            let mut bad = v2.clone();
+            if extra.is_empty() {
+                bad.push(0x00);
+            } else {
+                bad.extend_from_slice(extra);
+            }
+            assert_refused_bounded(&bad, "version-2 record with trailing bytes parsed");
+        }
+        _ => {
+            // Swapping version byte or arbitrary mutation must never panic and,
+            // if it happens to form a valid record, must round-trip canonically.
+            let mut swapped = v2.clone();
+            swapped[0] = 1;
+            record_bytes(&swapped);
+
+            let mut swapped_v1 = v1.clone();
+            swapped_v1[0] = 2;
+            record_bytes(&swapped_v1);
+
+            let mut mutated = v2;
+            let pos = input.below(mutated.len());
+            mutated[pos] ^= input.byte() | 1;
+            record_bytes(&mutated);
+        }
+    }
 }
 
 // Segment headers.
@@ -1995,6 +2273,115 @@ fn record_seeds(seeds: &mut Vec<Vec<u8>>) {
             .piece(b"junk")
             .build(),
     );
+    // Version-2 scoped records (raw mode 0): empty, anonymous zero-byte scope,
+    // tenant + principal with timer and facts, 2-byte varint length (128), and
+    // the default 512-byte token scope maximum (2 + 255 + 255).
+    let max_token_scope = encode_scope(&[b't'; 255], &[b'p'; 255]);
+    assert_eq!(max_token_scope.len(), 512);
+    let scoped_samples: [(Vec<u8>, Option<u64>); 5] = [
+        (Vec::new(), None),
+        (encode_scope(b"", b""), None),
+        (encode_scope(b"t1", b"alice"), Some(9)),
+        (vec![b's'; 128], None),
+        (max_token_scope, Some(42)),
+    ];
+    for (scope, timer) in &scoped_samples {
+        let mut out = Vec::new();
+        let mut writer = RecordWriter::begin_scoped(
+            &mut out,
+            Timestamp(77),
+            Some((IdemKey(TEST_IDEM), scope)),
+            *timer,
+            b"acct-1",
+            b"ok",
+        );
+        writer.fact(|b| b.extend_from_slice(b"deposited:5"));
+        writer.fact(|_| {});
+        writer.finish();
+        seeds.push(Script::new().byte(0).raw(&out).build());
+    }
+    // Malformed version-2 raw records (mode 0): truncated varint, truncated
+    // payload, overlong varint, past-64-bit varint, missing HAS_IDEM, trailing.
+    let mut base_v2 = Vec::new();
+    let mut writer = RecordWriter::begin_scoped(
+        &mut base_v2,
+        Timestamp(77),
+        Some((IdemKey(TEST_IDEM), &encode_scope(b"t1", b"alice"))),
+        None,
+        b"acct",
+        b"ok",
+    );
+    writer.fact(|b| b.extend_from_slice(b"f"));
+    writer.finish();
+    let mut trunc_var = base_v2[..SCOPE_AT].to_vec();
+    trunc_var.push(0x80);
+    seeds.push(Script::new().byte(0).raw(&trunc_var).build());
+    seeds.push(Script::new().byte(0).raw(&base_v2[..SCOPE_AT + 3]).build());
+    let mut overlong = base_v2[..SCOPE_AT].to_vec();
+    overlong.extend_from_slice(&[0x88, 0x00]);
+    overlong.extend_from_slice(&base_v2[SCOPE_AT + 1..]);
+    seeds.push(Script::new().byte(0).raw(&overlong).build());
+    let mut past64 = base_v2[..SCOPE_AT].to_vec();
+    past64.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]);
+    past64.extend_from_slice(&base_v2[SCOPE_AT + 1..]);
+    seeds.push(Script::new().byte(0).raw(&past64).build());
+    let mut no_idem = Vec::new();
+    RecordWriter::begin(&mut no_idem, Timestamp(1), None, None, b"k", b"").finish();
+    no_idem[0] = 2;
+    seeds.push(Script::new().byte(0).raw(&no_idem).build());
+    let mut trailing = base_v2;
+    trailing.push(0x00);
+    seeds.push(Script::new().byte(0).raw(&trailing).build());
+    // Scoped `record_value` (mode 1 with bit 32 set).
+    seeds.push(
+        Script::new()
+            .byte(1)
+            .u64(77)
+            .byte(1 | 2 | 32)
+            .u64(TEST_IDEM as u64)
+            .u64((TEST_IDEM >> 64) as u64)
+            .u64(9)
+            .piece(&encode_scope(b"t1", b"bob"))
+            .piece(b"acct-1")
+            .piece(b"ok")
+            .byte(1)
+            .piece(b"fact")
+            .build(),
+    );
+    // Dedicated version-2 scoped record cases (mode 9): all 9 mutation arms
+    // across structured, max-token, raw, and 16 KiB boundary scopes.
+    for arm in 0u8..9 {
+        let shape = arm % 4;
+        let timer_bit = if arm.is_multiple_of(2) { 0x80 } else { 0 };
+        let how = shape | (arm << 2) | timer_bit;
+        let mut s = Script::new();
+        s.byte(9)
+            .u64(100 + u64::from(arm))
+            .byte(how)
+            .u64(TEST_IDEM as u64)
+            .u64((TEST_IDEM >> 64) as u64);
+        if timer_bit != 0 {
+            s.u64(55);
+        }
+        match shape {
+            0 => {
+                s.piece(b"tenant-1").piece(b"alice");
+            }
+            1 => {
+                // Covers 255+255 = 512 bytes (index 6) and 128+0 (index 4).
+                s.byte(if arm == 1 { 6 } else { 4 }).byte(0x41);
+            }
+            2 => {
+                s.piece(b"");
+            }
+            _ => {
+                // Covers 16,383 and 16,384 (3-byte varint boundary).
+                s.byte(if arm == 3 { 8 } else { 9 }).byte(0x2a);
+            }
+        }
+        s.piece(b"acct").piece(b"reply").byte(1).piece(b"fact");
+        seeds.push(s.build());
+    }
 }
 
 /// The start of the script of a batch of the format numbered `format`: the
@@ -2606,4 +2993,153 @@ fn log_seeds(seeds: &mut Vec<Vec<u8>>) {
     s.byte(8).byte(0).piece(b"two").byte(2);
     s.byte(0);
     seeds.push(s.build());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_v2(scope: &[u8], timer: Option<u64>) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut writer = RecordWriter::begin_scoped(
+            &mut out,
+            Timestamp(1234),
+            Some((IdemKey(TEST_IDEM), scope)),
+            timer,
+            b"acct",
+            b"ok",
+        );
+        writer.fact(|b| b.extend_from_slice(b"deposited:5"));
+        writer.fact(|_| {});
+        writer.finish();
+        out
+    }
+
+    #[test]
+    fn every_record_wal_seed_runs_cleanly() {
+        for (idx, seed) in seeds().iter().enumerate() {
+            assert!(
+                seed.len() <= 8192,
+                "seed {idx} length {} exceeds fuzz_record_wal max_len 8192",
+                seed.len()
+            );
+            run(seed);
+        }
+    }
+
+    #[test]
+    fn v1_and_v2_canonical_round_trip_preserves_scope_distinctness() {
+        let mut v1 = Vec::new();
+        let mut w = RecordWriter::begin(
+            &mut v1,
+            Timestamp(1234),
+            Some(IdemKey(TEST_IDEM)),
+            None,
+            b"acct",
+            b"ok",
+        );
+        w.fact(|b| b.extend_from_slice(b"deposited:5"));
+        w.fact(|_| {});
+        w.finish();
+        assert_eq!(v1[0], 1);
+        record_bytes(&v1);
+        assert_eq!(parse_bounded(&v1).unwrap().scope, None);
+
+        let v2_empty = build_v2(b"", None);
+        let v2_anon = build_v2(&encode_scope(b"", b""), None);
+        let v2_alice = build_v2(&encode_scope(b"t1", b"alice"), Some(9));
+        let v2_max = build_v2(&encode_scope(&[b't'; 255], &[b'p'; 255]), Some(1));
+        for (bytes, expected) in [
+            (&v2_empty, &b""[..]),
+            (&v2_anon, &b"\x00"[..]),
+            (&v2_alice, &b"\x02t1alice"[..]),
+        ] {
+            assert_eq!(bytes[0], 2);
+            record_bytes(bytes);
+            assert_eq!(parse_bounded(bytes).unwrap().scope, Some(expected));
+        }
+        assert_eq!(parse_bounded(&v2_max).unwrap().scope.unwrap().len(), 512);
+        record_bytes(&v2_max);
+        assert_ne!(v1, v2_empty);
+        assert_ne!(v2_empty, v2_anon);
+
+        for len in RAW_SCOPE_LENS {
+            let scope: Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
+            let rec = build_v2(&scope, None);
+            assert_eq!(rec[0], 2);
+            record_bytes(&rec);
+            assert_eq!(parse_bounded(&rec).unwrap().scope, Some(&scope[..]));
+        }
+    }
+
+    #[test]
+    fn malformed_v2_scopes_are_rejected_without_panic_and_with_bounded_allocations() {
+        let valid = build_v2(&encode_scope(b"t1", b"alice"), Some(7));
+        // Every prefix truncation is refused with bounded allocations.
+        for cut in 0..valid.len() {
+            assert_refused_bounded(&valid[..cut], "truncated v2 record parsed");
+        }
+        // Unterminated scope length varints (1..=9 continuation bytes).
+        for n in 1..=9 {
+            let mut bad = valid[..SCOPE_AT].to_vec();
+            bad.resize(SCOPE_AT + n, 0x80);
+            assert_refused_bounded(&bad, "unterminated scope varint parsed");
+        }
+        // Scope lengths past the end of the buffer, including u64::MAX.
+        for claimed in [9u64, 127, 128, 1 << 20, u64::from(u32::MAX), u64::MAX] {
+            let mut bad = valid[..SCOPE_AT].to_vec();
+            put_var(&mut bad, claimed);
+            bad.extend_from_slice(&valid[SCOPE_AT + 1..]);
+            assert_refused_bounded(&bad, "over-declared scope length parsed");
+        }
+        // Non-shortest (overlong) varint encodings for scope length.
+        for overlong in [
+            &[0x80, 0x00][..],
+            &[0x88, 0x00][..],
+            &[0x88, 0x80, 0x00][..],
+            &[0x88, 0x80, 0x80, 0x80, 0x00][..],
+        ] {
+            let mut bad = valid[..SCOPE_AT].to_vec();
+            bad.extend_from_slice(overlong);
+            bad.extend_from_slice(&valid[SCOPE_AT + 1..]);
+            assert_refused_bounded(&bad, "overlong scope length varint parsed");
+        }
+        // Varints exceeding 64 bits.
+        for past64 in [
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02][..],
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f][..],
+            &[0x80; 10][..],
+        ] {
+            let mut bad = valid[..SCOPE_AT].to_vec();
+            bad.extend_from_slice(past64);
+            bad.extend_from_slice(&valid[SCOPE_AT + 1..]);
+            assert_refused_bounded(&bad, "past-64-bit scope length varint parsed");
+        }
+        // Version 2 without HAS_IDEM, version 2 group/system, unknown flags, unknown versions, trailing.
+        let mut bare = Vec::new();
+        RecordWriter::begin(&mut bare, Timestamp(1), None, Some(5), b"acct", b"ok").finish();
+        bare[0] = 2;
+        assert_refused_bounded(&bare, "v2 without HAS_IDEM parsed");
+        let mut group = Vec::new();
+        put_group_record(&mut group, Timestamp(1), b"members").unwrap();
+        group[0] = 2;
+        assert_refused_bounded(&group, "v2 group record parsed");
+        let mut sys = Vec::new();
+        put_system_record(&mut sys, Timestamp(1), 1, &[(b"k", Timestamp(10))]).unwrap();
+        sys[0] = 2;
+        assert_refused_bounded(&sys, "v2 system record parsed");
+        for flag in [0x04u8, 0x08, 0x10, 0x20, 0x40, 0x80] {
+            let mut bad = valid.clone();
+            bad[1] |= flag;
+            assert_refused_bounded(&bad, "v2 with invalid flag bit parsed");
+        }
+        for ver in [0u8, 1, 3, 255] {
+            let mut bad = valid.clone();
+            bad[0] = ver;
+            assert_refused_bounded(&bad, "v2 with wrong version byte parsed");
+        }
+        let mut trailing = valid;
+        trailing.push(0);
+        assert_refused_bounded(&trailing, "v2 with trailing byte parsed");
+    }
 }
