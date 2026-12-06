@@ -3,8 +3,10 @@
 //! its file, or that lists the next part of the store. Its read buffer is
 //! made once, with the scrubber.
 //!
-//! The allocator counts every thread's allocations, so this file holds one
-//! test: another running beside it would be counted too.
+//! The allocator counts this test's own thread alone: the test harness's
+//! thread may allocate while the test runs, once it has started it. The
+//! counter is still one for the whole process, so this file holds this one
+//! test only.
 
 use zero_rs_blob::FileBlobStore;
 use zr_base::alloc::Counting;
@@ -35,7 +37,7 @@ fn a_step_of_the_blob_scrub_allocates_nothing_unless_it_begins_a_blob() {
         let mut allocating = 0u64;
         let mut total = 0u64;
         loop {
-            ALLOCATOR.start();
+            ALLOCATOR.start_here();
             // One chunk a step.
             let step = scrub.step(1);
             let made = ALLOCATOR.stop();
