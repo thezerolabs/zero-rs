@@ -63,7 +63,18 @@ pub trait Follower: Send {
 }
 
 /// Runs `visit` over up to `max` records from `from`, carrying an engine
-/// error out through the log's visitor.
+/// error out through the log's visitor. Returns the position after the
+/// last record visited.
+///
+/// A read that the log fails after `visit` took records returns where it
+/// got to, as a read that ended there would. The caller keeps what it
+/// took, and its next read starts where the log failed and meets the
+/// failure with nothing before it, so a follower takes every record before
+/// damage in the log and stops at the damage, not at the start of the read
+/// that met it. The log visits a record whole or not at all, and the
+/// wal's reader visits the records of a batch only once the whole batch
+/// has passed its checks. An error of `visit` fails the read whatever it
+/// took before: `visit` may hold part of the record it failed on.
 pub(crate) fn read_records(
     reader: &mut dyn LogReader,
     from: Lsn,
@@ -71,17 +82,26 @@ pub(crate) fn read_records(
     mut visit: impl FnMut(Lsn, &[u8]) -> Result<(), EngineError>,
 ) -> Result<Lsn, EngineError> {
     let mut failed = None;
-    let read = reader.read(from, max, &mut |lsn, payload| {
-        visit(lsn, payload).map_err(|e| {
+    let mut reached = from;
+    let read = reader.read(from, max, &mut |lsn, payload| match visit(lsn, payload) {
+        Ok(()) => {
+            reached = lsn.next();
+            Ok(())
+        }
+        Err(e) => {
             let detail = e.to_string();
             failed = Some(e);
-            LogError::Corrupt { lsn, detail }
-        })
+            Err(LogError::Corrupt { lsn, detail })
+        }
     });
     if let Some(e) = failed {
         return Err(e);
     }
-    Ok(read?)
+    match read {
+        Ok(next) => Ok(next),
+        Err(_) if reached > from => Ok(reached),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The largest snapshot buffer a replica keeps for its next snapshot. A
