@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use zr_core::{Refusal, RefusalCode, Timestamp};
-use zr_gateway::{Changed, Check, CheckCtx, Ends, Grant, Message, Revoke, Unrevoke, Verdict};
+use zr_gateway::{
+    ChangeRefusal, Changed, Check, CheckCtx, Ends, Grant, Message, Revoke, Unrevoke, Verdict,
+};
 
 use crate::failures::{DEFAULT_FAILURE_LIMIT, DEFAULT_MAX_SOURCES, FailureLimit, Failures, Source};
 use crate::keys::Keys;
@@ -720,31 +722,39 @@ impl Check for TokenAuth {
     /// as [`TokenAuth::set_keys`] would, a [`Revoke`], whose id is refused
     /// from `wall` on as [`TokenAuth::revoke`] would refuse it, and an
     /// [`Unrevoke`], whose id is taken again as [`TokenAuth::unrevoke`]
-    /// would. Keys that bind a held id to another secret are not applied,
-    /// nor is a revoke whose time has passed or that cannot be held, because
+    /// would. Each is refused with its reason, and nothing of it applied:
+    /// keys that bind a held id to another secret
+    /// ([`ChangeRefusal::Rebound`]), a revoke whose time has passed
+    /// ([`ChangeRefusal::Passed`]), and one that cannot be held, because
     /// [`MAX_REVOKED`](crate::MAX_REVOKED) ids are held and none has run
-    /// out. An unrevoke is applied whether or not the id is held, so that
-    /// one that did not reach every edge core can be sent again.
+    /// out ([`ChangeRefusal::Full`]). An unrevoke is applied whether or not
+    /// the id is held, so that one that did not reach every edge core can
+    /// be sent again.
+    ///
+    /// Keys that remove some say that the subscriptions made under those
+    /// keys may end ([`Ends::Keys`]). Every other change says
+    /// [`Ends::Nothing`]: adding keys or unrevoking an id drops no grant,
+    /// and the gateway finds the subscriptions under a revoked id by the id
+    /// itself.
     fn change(&mut self, change: &dyn Any, wall: Timestamp) -> Changed {
-        let applied = |ok: bool| {
-            if ok {
-                Changed::Applied(Ends::Any)
-            } else {
-                Changed::NotMine
-            }
-        };
         if let Some(keys) = change.downcast_ref::<Keys>() {
-            return applied(self.set_keys(keys.clone()).is_ok());
+            let removed: Vec<u32> = self.keys.ids().filter(|&id| !keys.contains(id)).collect();
+            return match self.set_keys(keys.clone()) {
+                Ok(()) if removed.is_empty() => Changed::Applied(Ends::Nothing),
+                Ok(()) => Changed::Applied(Ends::Keys(removed)),
+                Err(SetKeysError::Rebound(key)) => Changed::Refused(ChangeRefusal::Rebound { key }),
+            };
         }
         if let Some(revoke) = change.downcast_ref::<Revoke>() {
-            return applied(
-                self.revoke(TokenId::new(revoke.id), revoke.until, wall)
-                    .is_ok(),
-            );
+            return match self.revoke(TokenId::new(revoke.id), revoke.until, wall) {
+                Ok(()) => Changed::Applied(Ends::Nothing),
+                Err(RevokeError::Full) => Changed::Refused(ChangeRefusal::Full),
+                Err(RevokeError::Passed) => Changed::Refused(ChangeRefusal::Passed),
+            };
         }
         if let Some(unrevoke) = change.downcast_ref::<Unrevoke>() {
             self.unrevoke(TokenId::new(unrevoke.id));
-            return applied(true);
+            return Changed::Applied(Ends::Nothing);
         }
         Changed::NotMine
     }

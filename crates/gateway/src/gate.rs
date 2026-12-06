@@ -40,7 +40,7 @@ use zr_core::{BlobRef, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
 
 use crate::budget::{Budget, Charge};
 use crate::carrier::{Dispatch, SharedCredential};
-use crate::check::{CheckCtx, Checks, Grant, Revoke, Taken, Verdict};
+use crate::check::{CheckCtx, Checks, Ends, Grant, Revoke, Taken, Verdict};
 use crate::conn::{ConnInfo, VerifiedName};
 use crate::message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};
 
@@ -254,8 +254,9 @@ fn lapsed_refusal(grant: Grant, wall: Timestamp) -> Refusal {
 }
 
 /// The subscriptions the connections of one edge core hold under a
-/// credential that runs out, by when it does and by its id, so that a round
-/// asks one question of them all: see [`Gateway::lapsing`].
+/// credential that runs out, by when it does, by its id and by its key, so
+/// that a round asks one question of them all (see [`Gateway::lapsing`]),
+/// and a change finds those it can end without looking at the others.
 ///
 /// An entry is added when such a subscription is made and taken away when
 /// it ends, in whatever way, so the table holds no more than the
@@ -266,6 +267,9 @@ struct Lapses {
     by_time: BTreeSet<(Timestamp, u64, RequestId)>,
     /// By the credential's id, for those that have one.
     by_id: BTreeSet<([u8; 16], u64, RequestId)>,
+    /// By the key that verified the credential, for those whose grant
+    /// names one.
+    by_key: BTreeSet<(u32, u64, RequestId)>,
     /// Each one's grant, by connection and request, for the checks to be
     /// asked whether they still hold it after a change.
     held: BTreeMap<(u64, RequestId), Grant>,
@@ -283,6 +287,7 @@ impl Lapses {
         Lapses {
             by_time: BTreeSet::new(),
             by_id: BTreeSet::new(),
+            by_key: BTreeSet::new(),
             held: BTreeMap::new(),
             revoked: Vec::new(),
             due: Timestamp(u64::MAX),
@@ -304,6 +309,9 @@ impl Lapses {
         if let Some(id) = grant.id {
             self.by_id.insert((id, conn, request));
         }
+        if let Some(key) = grant.key {
+            self.by_key.insert((key, conn, request));
+        }
         self.held.insert((conn, request), grant);
         self.due = self.due.min(grant.expires);
     }
@@ -313,23 +321,29 @@ impl Lapses {
         if let Some(id) = grant.id {
             self.by_id.remove(&(id, conn, request));
         }
+        if let Some(key) = grant.key {
+            self.by_key.remove(&(key, conn, request));
+        }
         self.held.remove(&(conn, request));
         if removed && grant.expires == self.due {
             self.refresh();
         }
     }
 
+    /// Names, as lapsed, every subscription made under the id `id`,
+    /// found by it.
     fn revoke(&mut self, id: [u8; 16]) {
+        let before = self.revoked.len();
         let under = self
             .by_id
             .range((id, 0, 0)..=(id, u64::MAX, RequestId::MAX))
             .map(|&(_, conn, request)| (conn, request));
         self.revoked.extend(under);
-        self.refresh();
+        self.named(before);
     }
 
     /// Names, as lapsed, every subscription whose grant `holds` no longer
-    /// holds. Each is named once, however many ways it lapsed.
+    /// holds, asking about each one that holds a grant.
     fn withdraw(&mut self, holds: impl Fn(&Grant) -> bool) {
         let before = self.revoked.len();
         self.revoked.extend(
@@ -338,6 +352,35 @@ impl Lapses {
                 .filter(|(_, grant)| !holds(grant))
                 .map(|(&at, _)| at),
         );
+        self.named(before);
+    }
+
+    /// Names, as lapsed, every subscription made under one of `keys` whose
+    /// grant `holds` no longer holds. Only those are asked about: the
+    /// others are not looked at.
+    fn withdraw_keys(&mut self, keys: &[u32], holds: impl Fn(&Grant) -> bool) {
+        let before = self.revoked.len();
+        for &key in keys {
+            let under = self
+                .by_key
+                .range((key, 0, 0)..=(key, u64::MAX, RequestId::MAX));
+            for &(_, conn, request) in under {
+                if self
+                    .held
+                    .get(&(conn, request))
+                    .is_some_and(|grant| !holds(grant))
+                {
+                    self.revoked.push((conn, request));
+                }
+            }
+        }
+        self.named(before);
+    }
+
+    /// After subscriptions were named from `before` on, keeps each one
+    /// named once, however many ways it lapsed, and says when the owner
+    /// has something to take.
+    fn named(&mut self, before: usize) {
         if self.revoked.len() > before {
             self.revoked.sort_unstable();
             self.revoked.dedup();
@@ -548,11 +591,17 @@ impl<B: Backend> Gateway<B> {
     /// the time of the round, as set by [`Gateway::set_time`].
     ///
     /// A [`Revoke`] also ends every subscription the connections hold
-    /// under its id, whether or not a check applied it. And after a change
-    /// some check applied, every check is asked, once for each
-    /// subscription that holds a grant, whether it still holds that grant
-    /// (see [`Check::holds`]): a subscription whose grant one no longer
-    /// holds ends too. Those that end are named by the next call to
+    /// under its id, whether or not a check applied it: they are found by
+    /// the id, and no check is asked about them. And the checks that
+    /// applied a change say which subscriptions they may no longer hold the
+    /// grant of (see [`Ends`]): every check is asked, once for each of
+    /// those, whether it still holds the grant (see [`Check::holds`]), and
+    /// a subscription whose grant one no longer holds ends too. With
+    /// [`Ends::Keys`], those are the subscriptions whose grant names one of
+    /// the keys, found by the key; with [`Ends::Any`], every subscription
+    /// that holds a grant; with [`Ends::Nothing`], none. So a change costs
+    /// work in proportion to the subscriptions it can end, not to all the
+    /// connections hold. Those that end are named by the next call to
     /// [`Gateway::lapsed`].
     ///
     /// [`Check::holds`]: crate::Check::holds
@@ -562,9 +611,11 @@ impl<B: Backend> Gateway<B> {
         if let Some(revoke) = change.downcast_ref::<Revoke>() {
             self.lapses.revoke(revoke.id);
         }
-        if taken.applied > 0 {
-            let checks = &self.checks;
-            self.lapses.withdraw(|grant| checks.holds(grant));
+        let checks = &self.checks;
+        match &taken.ends {
+            Ends::Nothing => {}
+            Ends::Keys(keys) => self.lapses.withdraw_keys(keys, |grant| checks.holds(grant)),
+            Ends::Any => self.lapses.withdraw(|grant| checks.holds(grant)),
         }
         taken
     }

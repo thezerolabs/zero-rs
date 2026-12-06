@@ -1162,11 +1162,13 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// [`ChangeError::NotApplied`] when no check of some edge applied the
-    /// change, so that a change that reaches nothing fails loudly;
-    /// [`ChangeError::NotEverywhere`] when some edge that runs had not taken
-    /// it in after the wait; [`ChangeError::NoEdge`] when every edge has
-    /// ended.
+    /// [`ChangeError::Refused`] when a check of some edge turned the change
+    /// down, with the reason it gave; [`ChangeError::NotApplied`] when no
+    /// check of some edge takes a change of its type, so that a change that
+    /// reaches nothing fails loudly; [`ChangeError::NotEverywhere`] when
+    /// some edge that runs had not taken it in after the wait;
+    /// [`ChangeError::NoEdge`] when every edge has ended. The first two name
+    /// the first such edge in the order of the edges.
     pub fn change_checks(&self, change: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
         let what: Arc<dyn Any + Send + Sync> = Arc::new(change);
         let inboxes = &self.shared.inboxes;
@@ -1228,11 +1230,21 @@ impl Server {
                 None => applied.dead += 1,
             }
         }
-        if let Some(edge) = took
-            .iter()
-            .position(|took| took.as_ref().is_some_and(|taken| taken.applied == 0))
-        {
-            Err(ChangeError::NotApplied { edge })
+        // The first edge that turned the change down, or took none of it,
+        // says why.
+        let failed = took.iter().enumerate().find_map(|(edge, took)| {
+            let taken = took.as_ref()?;
+            match &taken.refused {
+                Some(reason) => Some(ChangeError::Refused {
+                    edge,
+                    reason: reason.clone(),
+                }),
+                None if taken.applied == 0 => Some(ChangeError::NotApplied { edge }),
+                None => None,
+            }
+        });
+        if let Some(failed) = failed {
+            Err(failed)
         } else if waiting > 0 {
             Err(ChangeError::NotEverywhere { applied, waiting })
         } else if applied.edges == 0 {
@@ -1251,9 +1263,10 @@ impl Server {
     /// # Errors
     ///
     /// As [`Server::change_checks`]: [`ChangeError::NotApplied`] if `keys`
-    /// is not of the type an edge's token check takes, an edge has none, or
-    /// `keys` binds the id of a key the checks hold to another secret, which
-    /// they turn down: a new secret takes a new id.
+    /// is not of the type an edge's token check takes or an edge has none;
+    /// [`ChangeError::Refused`], with [`ChangeRefusal::Rebound`], if `keys`
+    /// binds the id of a key the checks hold to another secret, which they
+    /// turn down: a new secret takes a new id.
     pub fn rotate_token_keys(&self, keys: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
         self.change_checks(keys)
     }
@@ -1268,7 +1281,14 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// As [`Server::change_checks`].
+    /// As [`Server::change_checks`]: [`ChangeError::Refused`], with
+    /// [`ChangeRefusal::Passed`], if `until`, with the checks' leeway, has
+    /// passed, since a token that expired then cannot pass now; with
+    /// [`ChangeRefusal::Full`] if the checks hold as many revoked ids as
+    /// they can and none has run out. The checks then do not hold the id,
+    /// though the subscriptions made under it end all the same: unrevoke
+    /// some ids, or retire the key the tokens were signed with instead,
+    /// which refuses all of them.
     pub fn revoke_token(&self, id: [u8; 16], until: Timestamp) -> Result<Applied, ChangeError> {
         self.change_checks(Revoke::new(id, until))
     }
