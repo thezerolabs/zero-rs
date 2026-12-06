@@ -288,7 +288,7 @@ pub use superblock::{
     verify_superblock,
 };
 pub use verify::{
-    CopiedSegment, SegmentSummary, WalFinding, WalReport, drop_prepared_above_gap, list_segments,
-    read_segment_header, scan_copied_segment, verify_wal,
+    CopiedSegment, SegmentSummary, WalFinding, WalReport, drop_prepared_above_gap,
+    list_headed_segments, list_segments, read_segment_header, scan_copied_segment, verify_wal,
 };
 pub use wal::{Wal, WalConfig};

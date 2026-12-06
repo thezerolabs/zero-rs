@@ -1,10 +1,10 @@
 //! Files of the operating system.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -1155,25 +1155,105 @@ impl Dir for StdDir {
 }
 
 impl StdDir {
+    /// Opens an existing regular file strictly read-only without following a
+    /// final-component symbolic link.
+    pub fn open_readonly_nofollow(path: impl AsRef<Path>) -> io::Result<fs::File> {
+        let path = path.as_ref();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Opens an existing directory strictly read-only without following a
+    /// final-component symbolic link.
+    pub fn open_dir_nofollow(path: impl AsRef<Path>) -> io::Result<fs::File> {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(path.as_ref())
+    }
+
     /// Whether the exclusive lock file `name` in `path` is currently held by
-    /// this process or another. Never creates the file or directory.
+    /// this process or another. Never creates the file or directory, and probes
+    /// with a shared lock so concurrent read-only checks do not contend with
+    /// each other.
     pub fn is_locked(path: impl AsRef<Path>, name: &str) -> io::Result<bool> {
         check_name(name)?;
         let path = path.as_ref();
         let dir = fs::metadata(path)?;
         let place = (dir.dev(), dir.ino(), name.to_string());
-        if held_locks().contains(&place) {
+        if matches!(held_locks().get(&place), Some(LockMode::Exclusive)) {
             return Ok(true);
         }
         let lock_path = path.join(name);
-        let file = match fs::File::open(&lock_path) {
+        let file = match Self::open_readonly_nofollow(&lock_path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
         };
-        match file.try_lock() {
+        match file.try_lock_shared() {
             Ok(()) => Ok(false),
             Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    /// Acquires and holds a non-blocking shared lock on an existing lock file
+    /// `name` in `path` without ever creating it.
+    ///
+    /// Returns `Ok(None)` when `name` does not exist, or
+    /// [`io::ErrorKind::WouldBlock`] if an exclusive lock is held.
+    pub fn try_lock_shared_existing(
+        path: impl AsRef<Path>,
+        name: &str,
+    ) -> io::Result<Option<crate::fs::DirLock>> {
+        check_name(name)?;
+        let path = path.as_ref();
+        let dir = fs::metadata(path)?;
+        let place = (dir.dev(), dir.ino(), name.to_string());
+        {
+            let mut held = held_locks();
+            match held.get_mut(&place) {
+                Some(LockMode::Exclusive) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("{} is locked by this process", path.join(name).display()),
+                    ));
+                }
+                Some(LockMode::Shared(count)) => *count += 1,
+                None => {
+                    held.insert(place.clone(), LockMode::Shared(1));
+                }
+            }
+        }
+        let mut held = HeldLock {
+            file: None,
+            place,
+            shared: true,
+        };
+        let lock_path = path.join(name);
+        let file = match Self::open_readonly_nofollow(&lock_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {
+                held.file = Some(file);
+                Ok(Some(crate::fs::DirLock::new(Box::new(held))))
+            }
+            Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{} is locked", lock_path.display()),
+            )),
             Err(fs::TryLockError::Error(e)) => Err(e),
         }
     }
@@ -1185,18 +1265,26 @@ impl StdDir {
     fn flock(&self, name: &str) -> io::Result<Option<crate::fs::DirLock>> {
         let dir = fs::metadata(&self.path)?;
         let place = (dir.dev(), dir.ino(), name.to_string());
-        if !held_locks().insert(place.clone()) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!(
-                    "{} is locked by this process",
-                    self.path.join(name).display()
-                ),
-            ));
+        {
+            let mut held = held_locks();
+            if held.contains_key(&place) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "{} is locked by this process",
+                        self.path.join(name).display()
+                    ),
+                ));
+            }
+            held.insert(place.clone(), LockMode::Exclusive);
         }
         // Gives the place back as it drops, whatever ends the try: declared
         // before the file, so that it drops after the file is closed.
-        let mut held = HeldLock { file: None, place };
+        let mut held = HeldLock {
+            file: None,
+            place,
+            shared: false,
+        };
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1217,34 +1305,51 @@ impl StdDir {
     }
 }
 
-/// The places of the locks this process holds through [`StdDir::flock`]:
-/// the device and inode of the directory and the name of the file. A lock
-/// is kept out of this process by this record, not only by the file's
-/// `flock`, which on some file systems keeps out no other open of this
-/// process (Linux takes it on NFS as a lock of the process's own, and drops
-/// that at any close of the file), and which a file removed under it no
-/// longer guards.
-static HELD: Mutex<BTreeSet<(u64, u64, String)>> = Mutex::new(BTreeSet::new());
+enum LockMode {
+    Exclusive,
+    Shared(usize),
+}
+
+/// The places of the locks this process holds through [`StdDir::flock`] or
+/// [`StdDir::try_lock_shared_existing`]: the device and inode of the directory
+/// and the name of the file. A lock is kept out of this process by this record,
+/// not only by the file's `flock`, which on some file systems keeps out no
+/// other open of this process (Linux takes it on NFS as a lock of the process's
+/// own, and drops that at any close of the file), and which a file removed
+/// under it no longer guards.
+static HELD: Mutex<BTreeMap<(u64, u64, String), LockMode>> = Mutex::new(BTreeMap::new());
 
 /// The record of this process's locks: a panic of another holder of it
 /// left it whole, since each change is one call.
-fn held_locks() -> MutexGuard<'static, BTreeSet<(u64, u64, String)>> {
+fn held_locks() -> MutexGuard<'static, BTreeMap<(u64, u64, String), LockMode>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A lock [`StdDir::flock`] took, or is taking: its file, and its place in
-/// [`HELD`], given back only once the file is closed, so that the next
-/// taker of this process opens the file only then, and no close of the file
-/// drops a lock of the next.
+/// A lock [`StdDir::flock`] or [`StdDir::try_lock_shared_existing`] took, or is
+/// taking: its file, and its place in [`HELD`], given back only once the file
+/// is closed, so that the next taker of this process opens the file only then,
+/// and no close of the file drops a lock of the next.
 struct HeldLock {
     file: Option<fs::File>,
     place: (u64, u64, String),
+    shared: bool,
 }
 
 impl Drop for HeldLock {
     fn drop(&mut self) {
         drop(self.file.take());
-        held_locks().remove(&self.place);
+        let mut held = held_locks();
+        if self.shared {
+            if let Some(LockMode::Shared(count)) = held.get_mut(&self.place) {
+                if *count <= 1 {
+                    held.remove(&self.place);
+                } else {
+                    *count -= 1;
+                }
+            }
+        } else {
+            held.remove(&self.place);
+        }
     }
 }
 

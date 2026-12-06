@@ -134,7 +134,7 @@ impl Dir for ReadOnlyDir {
                         format!("{} is not a regular file", full.display()),
                     ));
                 }
-                let file = fs::File::open(full)?;
+                let file = crate::std_fs::StdDir::open_readonly_nofollow(&full)?;
                 Ok(Box::new(OsReadOnlyFile { file, unit: *unit }))
             }
             Backing::Wrapped(inner) => Ok(Box::new(WrappedReadOnlyFile {
@@ -184,6 +184,10 @@ impl Dir for ReadOnlyDir {
         Box::new(Ready(Some(Err(read_only_error()))))
     }
 
+    fn begin_rename(&self, _from: &str, _to: &str) -> Box<dyn Pending> {
+        Box::new(Ready(Some(Err(read_only_error()))))
+    }
+
     fn direct(&self) -> io::Result<Arc<dyn Dir>> {
         Err(read_only_error())
     }
@@ -221,7 +225,10 @@ impl File for OsReadOnlyFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut got = 0;
         while got < buf.len() {
-            match self.file.read_at(&mut buf[got..], offset + got as u64) {
+            let at = offset.checked_add(got as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow")
+            })?;
+            match self.file.read_at(&mut buf[got..], at) {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -291,5 +298,117 @@ impl File for WrappedReadOnlyFile {
 
     fn write_unit(&self) -> usize {
         self.inner.write_unit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::std_fs::{StdDir, StdOptions};
+
+    static TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("zr-io-{tag}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shared_lock_probe_does_not_conflict_with_shared_holds() {
+        let tmp = TempDir::new("lock-sh");
+        assert!(!StdDir::is_locked(&tmp.0, "lock").unwrap());
+        assert!(
+            StdDir::try_lock_shared_existing(&tmp.0, "lock")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!tmp.0.join("lock").exists());
+
+        fs::write(tmp.0.join("lock"), b"").unwrap();
+        let sh1 = StdDir::try_lock_shared_existing(&tmp.0, "lock")
+            .unwrap()
+            .expect("shared lock 1");
+        let sh2 = StdDir::try_lock_shared_existing(&tmp.0, "lock")
+            .unwrap()
+            .expect("shared lock 2");
+        // Shared holders do not cause is_locked to report an exclusive lock.
+        assert!(!StdDir::is_locked(&tmp.0, "lock").unwrap());
+        // An exclusive lock is blocked while a shared lock is held.
+        let std_dir = StdDir::open(&tmp.0, StdOptions::default()).unwrap();
+        let ex_err = std_dir.lock_anywhere("lock").unwrap_err();
+        assert_eq!(ex_err.kind(), io::ErrorKind::WouldBlock);
+        drop(sh1);
+        assert_eq!(
+            std_dir.lock_anywhere("lock").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(sh2);
+
+        let (ex, _) = std_dir.lock_anywhere("lock").unwrap();
+        let _ex = ex.expect("exclusive lock");
+        assert!(StdDir::is_locked(&tmp.0, "lock").unwrap());
+        assert_eq!(
+            StdDir::try_lock_shared_existing(&tmp.0, "lock")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(_ex);
+
+        // External OS shared flock does not make is_locked report true.
+        let raw_sh = fs::File::open(tmp.0.join("lock")).unwrap();
+        raw_sh.try_lock_shared().unwrap();
+        assert!(!StdDir::is_locked(&tmp.0, "lock").unwrap());
+        drop(raw_sh);
+
+        // External OS exclusive flock makes is_locked report true.
+        let raw_ex = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tmp.0.join("lock"))
+            .unwrap();
+        raw_ex.try_lock().unwrap();
+        assert!(StdDir::is_locked(&tmp.0, "lock").unwrap());
+        drop(raw_ex);
+    }
+
+    #[test]
+    fn readonly_begin_rename_offset_overflow_and_nofollow() {
+        let tmp = TempDir::new("ro-nits");
+        let real = tmp.0.join("real.txt");
+        fs::write(&real, b"hello").unwrap();
+        let link = tmp.0.join("link.txt");
+        symlink(&real, &link).unwrap();
+
+        assert!(StdDir::open_readonly_nofollow(&link).is_err());
+
+        let ro = ReadOnlyDir::open(&tmp.0).unwrap();
+        let mut pend = ro.begin_rename("real.txt", "other.txt");
+        let err = pend.poll().expect("ready").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        assert!(ro.open("link.txt").is_err());
+        let file = ro.open("real.txt").unwrap();
+        let mut buf = [0u8; 4];
+        // Offset u64::MAX must never panic from overflow (Linux pread rejects
+        // negative signed offsets with EINVAL; EOF returns 0).
+        let res = file.read_at(u64::MAX, &mut buf);
+        assert!(matches!(res, Ok(0) | Err(_)), "unexpected result: {res:?}");
     }
 }
