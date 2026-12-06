@@ -1627,7 +1627,8 @@ impl SegmentStore {
     /// the positions the batch was found to take; if it ends before those
     /// positions do, what is left of the units is a batch without a header
     /// that starts after it, and a repair of the open end of the
-    /// log closes it.
+    /// log closes it, on the disk too: marks after the end that name a
+    /// later position are written again first.
     ///
     /// `None` where the frame does not fit and what the store holds shows
     /// that the batch found there is another one: its header is known and
@@ -1702,15 +1703,63 @@ impl SegmentStore {
         if !fits {
             return Ok(None);
         }
+        let seq = self.segs[si].seq;
+        let mut ios = Vec::new();
+        // The marks after an open end name the first position of the last
+        // batch, and a run whose frames lost their headers, with the marks
+        // between them, starts before it. A batch that closes the log and
+        // ends before that position would leave them naming positions
+        // after it: a start would find the rest of the run a batch of its
+        // own, or positions that no unit holds, and an append after them
+        // one of a position the log holds. They are written first as the
+        // marks of an end open at the batch's first position, the copies
+        // they hold kept, so that a crash before the frame leaves the log
+        // as the store knows it now; the frame then closes it.
+        if closes && self.last.is_some_and(|end| end > last) {
+            if si + 1 != self.segs.len() {
+                return Err(refuse(
+                    "an open end of the log in a segment before the last",
+                ));
+            }
+            let shape = self.disk.shape;
+            let from = batch.at + batch.units;
+            let to = self.tail.unwrap_or(shape.segment_units);
+            let room = to.saturating_sub(from) as usize * layout.copies();
+            let mut copies: Vec<HeaderCopy> = self.segs[si].batches[..bi]
+                .iter()
+                .rev()
+                .filter_map(|b| b.header.map(|header| HeaderCopy { unit: b.at, header }))
+                .take(room)
+                .collect();
+            // A mark holds its copies in the order of their frames.
+            copies.reverse();
+            let mut chunks = copies.chunks(layout.copies().max(1));
+            let mut marks = Vec::with_capacity(to.saturating_sub(from) as usize * shape.unit());
+            for at in from..to {
+                let mut m = mark(shape, seq, at, at + 1, first, 0, true);
+                if let Some(chunk) = chunks.next() {
+                    m.copies = chunk.to_vec();
+                }
+                m.encode(layout, &mut marks);
+            }
+            if !marks.is_empty() {
+                self.disk.counters.marks_alone += u64::from(to - from);
+                ios.push(Io::Write {
+                    seq,
+                    at: from,
+                    bytes: marks,
+                });
+            }
+        }
         self.held.push(Held::Writing {
             first,
             hash: header.hash(),
         });
-        let ios = vec![Io::Write {
-            seq: self.segs[si].seq,
+        ios.push(Io::Write {
+            seq,
             at: batch.at,
             bytes,
-        }];
+        });
         let after = After::Repair {
             si,
             bi,
@@ -3590,6 +3639,89 @@ mod tests {
             let found = agrees(&disk, 12, &store);
             assert_eq!(report(&found), want(&frames));
             assert!(found.batches.iter().all(|b| b.intact));
+        }
+    }
+
+    #[test]
+    fn a_batch_that_closes_an_open_end_before_the_position_its_marks_name_closes_it_on_the_disk_too()
+     {
+        // Where the log's end is open, the marks after it name the first
+        // position of its last batch. When the frames of two batches and
+        // the marks between them are lost, one run of units holds both,
+        // and it starts before that position. A batch of the run's first
+        // position, written over it, ends before that position and
+        // closes the log: a start that follows finds the log the store
+        // knows, with nothing after the batch, and the log goes on. The
+        // marks written again keep the copies of the headers before it.
+        for over in [false, true] {
+            let disk = formatted(125 + u64::from(over));
+            let (mut store, _, _) = boot_n(&disk, 24);
+            let mut frames = append(&mut store, 4, b"run");
+            let parent = check_batch(&frames[3]).unwrap().hash();
+            let (long, _) = frame(5, parent, &[7; 5000]);
+            let op = DiskOp::Append {
+                first: 5,
+                frame: long,
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            assert_eq!(place(&store, 4), (1, 11, 1));
+            assert_eq!(place(&store, 5), (1, 14, 2));
+            drop(store);
+            // The last batch loses its header and the mark that covers
+            // it: a start marks the end open at 5.
+            for unit in [14, 16] {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            let (store, found, _) = boot_n(&disk, 24);
+            let whole = vec![(1, true, true), (2, true, true), (3, true, true)];
+            let mut open = whole.clone();
+            open.extend([(4, true, true), (5, false, false)]);
+            assert_eq!(found_as(&found), open);
+            assert!(store.open);
+            drop(store);
+            // The batch before it loses its header, the mark that covers
+            // it and the mark that heads the last: one run from 4.
+            for unit in [11, 12, 13] {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            let (mut store, found, _) = boot_n(&disk, 24);
+            let mut run = whole.clone();
+            run.push((4, false, false));
+            assert_eq!(found_as(&found), run);
+            assert!(store.open);
+            assert_eq!(store.last, Some(5));
+            let parent = check_batch(&frames[2]).unwrap().hash();
+            let (other, _) = frame(4, parent, b"other");
+            let op = if over {
+                DiskOp::Overwrite {
+                    first: 4,
+                    frame: other.clone(),
+                }
+            } else {
+                DiskOp::Replace {
+                    first: 4,
+                    frame: other.clone(),
+                }
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            assert!(!store.open);
+            assert_eq!(store.last, Some(4));
+            frames.truncate(3);
+            frames.push(other);
+            assert_eq!(report(&agrees(&disk, 24, &store)), want(&frames));
+            extend(&mut store, &mut frames, 2, b"closed");
+            let found = agrees(&disk, 24, &store);
+            assert_eq!(report(&found), want(&frames));
+            assert!(found.batches.iter().all(|b| b.intact));
+            drop(store);
+            // The third batch loses its header and the mark that covers
+            // it: the marks written again still tell its header.
+            for unit in [8, 9] {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            let (_, found, _) = boot_n(&disk, 24);
+            assert_eq!(report(&found), want(&frames));
+            assert_eq!(found_as(&found)[2], (3, true, false));
         }
     }
 
