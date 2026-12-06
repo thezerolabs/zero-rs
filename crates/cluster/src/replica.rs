@@ -3676,13 +3676,13 @@ impl Replica {
         let Some(s) = self.sync.as_mut() else {
             return;
         };
-        s.answered = Some(now);
         if s.asked.is_some_and(|(a, _)| a == after) {
             s.asked = None;
         }
         if after != s.shown {
             return;
         }
+        s.answered = Some(now);
         if !s.exact {
             s.goal = s.goal.max(head);
         }
@@ -3861,11 +3861,6 @@ impl Replica {
         frame: Option<Bytes>,
         out: &mut Vec<Output>,
     ) {
-        if let Some(s) = self.sync.as_mut()
-            && s.source == from
-        {
-            s.answered = Some(now);
-        }
         let Some(f) = self.fetch.get(&first) else {
             return;
         };
@@ -3929,6 +3924,11 @@ impl Replica {
         };
         if h.first.0 != first || h.hash() != hash {
             return;
+        }
+        if let Some(s) = self.sync.as_mut()
+            && s.source == from
+        {
+            s.answered = Some(now);
         }
         match kind {
             Kind::Append => {
@@ -4587,11 +4587,6 @@ impl Replica {
         crc: u32,
         chunk: Bytes,
     ) {
-        if let Some(s) = self.sync.as_mut()
-            && s.source == from
-        {
-            s.answered = Some(now);
-        }
         let base = self.log.base();
         let chunk_bytes = self.cfg.snapshot_chunk as u64;
         let window = self.cfg.snapshot_window;
@@ -4652,6 +4647,11 @@ impl Replica {
             return;
         }
         t.ahead.insert(offset, chunk);
+        if let Some(s) = self.sync.as_mut()
+            && s.source == from
+        {
+            s.answered = Some(now);
+        }
         if self.install.is_some() {
             // A new primary taking the chosen log through a snapshot is at
             // work on the view.
@@ -4746,8 +4746,11 @@ impl Replica {
         out: &mut Vec<Output>,
     ) {
         self.serving -= 1;
-        if let Some(sent) = self.snap_sent.get_mut(to as usize) {
-            *sent = (total > 0).then_some((lsn, total));
+        if total > 0
+            && let Some(sent) = self.snap_sent.get_mut(to as usize)
+            && sent.is_none_or(|(at, _)| lsn >= at)
+        {
+            *sent = Some((lsn, total));
         }
         if total == 0 {
             if lsn == self.snapshot {

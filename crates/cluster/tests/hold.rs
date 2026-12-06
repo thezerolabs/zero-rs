@@ -1218,6 +1218,40 @@ fn a_released_from_another_peer_starts_its_snapshot_once_the_source_has_been_sil
 }
 
 #[test]
+fn a_released_from_another_peer_starts_its_snapshot_when_the_source_answers_without_the_batch() {
+    let (mut g, p, s, b) = back_behind_a_released_peer(231);
+    // The primary cannot serve the earliest uncached batches from disk, so it
+    // keeps answering without a frame while its base stays below them. Hold
+    // any snapshot install on the primary so its base does not advance first.
+    g.nodes[p].store.batches.retain(|&first, _| first > 20);
+    g.nodes[p].store.install_waits = true;
+    assert!(
+        g.run_until(2_000, |g| sent(g, p, b, released) > 0
+            && sent(g, s, b, released) > 0),
+        "expected empty repair answers from both the source and the released peer"
+    );
+    assert!(
+        g.run_until(((2 * HOLD) / MS) as usize, |g| sent(
+            g,
+            b,
+            s,
+            snapshot_request
+        ) > 0),
+        "empty repair answers from the source must not keep delaying snapshot fallback past the hold timeout"
+    );
+    assert!(
+        sent(&g, p, b, released) > 1,
+        "expected repeated empty repair answers from the source before fallback"
+    );
+    g.nodes[p].store.install_waits = false;
+    assert!(
+        g.run_until(10_000, |g| g.settled()),
+        "the group did not settle after snapshot fallback"
+    );
+    assert!(!g.nodes[b].installed.is_empty());
+}
+
+#[test]
 fn a_source_keeps_its_log_for_a_backup_that_takes_long_to_install() {
     let (mut g, p, s, b) = with_a_peer_away(224, chunks_of_64, 20);
     // The replicas that are up save a snapshot at their head and release
