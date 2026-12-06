@@ -3,8 +3,10 @@
 //! revocation list than where it asked for none: the check is made once,
 //! in the handshake.
 //!
-//! The allocator counts every thread's allocations, so this file holds one
-//! test: another running beside it would be counted too.
+//! The allocator counts this test's own thread alone: the test harness's
+//! thread may allocate while the test runs, once it has started it. The
+//! counter is still one for the whole process, so this file holds this one
+//! test only.
 
 mod common;
 
@@ -48,7 +50,7 @@ fn count(client: &mut TlsClientLink, server: &mut TlsLink, wire: &mut Wire, roun
         send(client, server, wire, &message);
         send(server, client, wire, &message);
     }
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for _ in 0..rounds {
         send(client, server, wire, &message);
         send(server, client, wire, &message);
