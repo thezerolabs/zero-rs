@@ -1,15 +1,25 @@
-//! What an operator can change in a running server: its certificates, by a
-//! call on [`Server`](crate::Server) or through the operator's path,
-//! `/admin/reload-tls`, which a server serves only on the listeners named in
-//! [`ServerConfig::admin_listeners`](crate::ServerConfig::admin_listeners).
+//! What an operator can change in a running server: its certificates and its
+//! token keys and revocations, by calls on [`Server`](crate::Server) or through
+//! the operator's paths served only on the listeners named in
+//! [`ServerConfig::admin_listeners`](crate::ServerConfig::admin_listeners):
 //!
-//! A reload reads, parses and checks on the thread that asks for it, never
-//! on an edge thread. The path's binding runs on an edge thread, so it only
-//! hands the reload to the server's admin thread, `zr-admin`, and answers
-//! at once with the reload's number; a `GET` of the same path says which
-//! reload was done last and how it went. Every request there needs a
-//! credential: the operator's token, or a client certificate of the admin
-//! roots.
+//! * `/admin/reload-tls`: re-read TLS certificates, roots, and revocation lists
+//!   from their configured files.
+//! * `/admin/rotate-token-keys`: re-read token signing keys through the loader
+//!   configured with [`ServerBuilder::token_keys_loader`](crate::ServerBuilder::token_keys_loader)
+//!   (carries no body, so raw key material never crosses HTTP).
+//! * `/admin/retire-token-keys`: permanently retire one or more numeric key ids.
+//! * `/admin/revoke-token`: revoke a 16-byte token id until a Unix timestamp in
+//!   nanoseconds.
+//! * `/admin/unrevoke-token`: clear an active token revocation.
+//!
+//! File reading, parsing, key loading, and log writes run on the calling thread
+//! or on the server's admin thread, `zr-admin`, never on an edge thread. The
+//! binding validates input on the edge thread, queues the job to `zr-admin`,
+//! and answers `202 Accepted` at once with the reload or job number; a `GET` of
+//! the same path reports its outcome (with `?id=N` for an individual token
+//! job). Every request needs a credential: the operator's token, or a client
+//! certificate chaining to the admin roots.
 //!
 //! A reload that replaces what client certificates are checked against
 //! raises a count every edge reads once a turn, and wakes the edges: each
@@ -24,23 +34,34 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use mio::Waker;
-use zr_gateway::{ConnInfo, Reply};
+use zr_core::Timestamp;
+use zr_gateway::{ChangeRefusal, ConnInfo, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_transport::{CertTable, ClientCerts, ServerCerts};
-use zr_web::error::{error_response, json_string};
+use zr_web::error::{error_response, json_string, refusal_name};
 
 use crate::config::{AdminToken, TlsSettings};
 use crate::error::ServerError;
 use crate::peer::{LAST_UNTRUSTED, PeerState, PeerTls};
+use crate::server::{Applied, ChangeError, ReloadKeysError, TokenOps};
 
 /// The operator's path that reloads the certificates from their files.
 pub(crate) const RELOAD_TLS: &str = "/admin/reload-tls";
+/// The operator's path that reloads token signing keys via the configured loader.
+pub(crate) const ROTATE_TOKEN_KEYS: &str = "/admin/rotate-token-keys";
+/// The operator's path that permanently retires token signing key ids.
+pub(crate) const RETIRE_TOKEN_KEYS: &str = "/admin/retire-token-keys";
+/// The operator's path that revokes a token id until a timestamp.
+pub(crate) const REVOKE_TOKEN: &str = "/admin/revoke-token";
+/// The operator's path that clears a token id revocation.
+pub(crate) const UNREVOKE_TOKEN: &str = "/admin/unrevoke-token";
 
 /// The header a request that changes something must carry: a form or a
 /// link on a page in a browser cannot send it.
 const OPERATOR_HEADER: &str = "x-zr-admin";
 
-/// The query parameters of a `POST` that name new files for the lists.
+/// The query parameters of a `POST /admin/reload-tls` that name new files for
+/// the lists.
 const CLIENT_CRLS: &str = "client-crls";
 const PEER_CRLS: &str = "peer-crls";
 
@@ -50,13 +71,79 @@ const PEER_CRLS: &str = "peer-crls";
 /// files again and again gets here.
 const MOST_WAITING: usize = 16;
 
-/// What the operator's path can ask the admin thread for: a reload of the
-/// files, with new files for the revocation lists if the request names
+/// The most token admin jobs that may wait for `zr-admin` at once across all
+/// token admin routes; past it a request is answered `503`.
+const MOST_WAITING_TOKEN: usize = 64;
+
+/// How many completed job outcomes are kept per token admin route for `?id=N`.
+const KEPT_OUTCOMES: usize = 64;
+
+/// Maximum key ids accepted in one `POST /admin/retire-token-keys` body.
+const MAX_RETIRE_KEYS: usize = 256;
+
+/// Body limits for token admin `POST` requests.
+const MAX_RETIRE_BODY: usize = 4096;
+const MAX_REVOKE_BODY: usize = 512;
+const MAX_UNREVOKE_BODY: usize = 256;
+
+/// Which token admin route a request targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenOpKind {
+    Rotate = 0,
+    Retire = 1,
+    Revoke = 2,
+    Unrevoke = 3,
+}
+
+impl TokenOpKind {
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Which operator route an HTTP request matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    ReloadTls,
+    Token(TokenOpKind),
+}
+
+impl Route {
+    fn from_path(path: &str) -> Option<Route> {
+        match path {
+            RELOAD_TLS => Some(Route::ReloadTls),
+            ROTATE_TOKEN_KEYS => Some(Route::Token(TokenOpKind::Rotate)),
+            RETIRE_TOKEN_KEYS => Some(Route::Token(TokenOpKind::Retire)),
+            REVOKE_TOKEN => Some(Route::Token(TokenOpKind::Revoke)),
+            UNREVOKE_TOKEN => Some(Route::Token(TokenOpKind::Unrevoke)),
+            _ => None,
+        }
+    }
+}
+
+/// What the operator's TLS reload path asks the admin thread for: a reload of
+/// the files, with new files for the revocation lists if the request names
 /// them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Job {
     client_crls: Option<PathBuf>,
     peer_crls: Option<PathBuf>,
+}
+
+/// What a token admin route asks `zr-admin` to execute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TokenJob {
+    Rotate,
+    Retire(Vec<u32>),
+    Revoke { id: [u8; 16], until: Timestamp },
+    Unrevoke { id: [u8; 16] },
+}
+
+/// One queued unit of work for `zr-admin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Work {
+    Tls(u64, Job),
+    Token(TokenOpKind, u64, TokenJob),
 }
 
 /// The certificates of a running server that can be reloaded, and what is
@@ -366,31 +453,132 @@ pub(crate) struct Admin {
     gone: Condvar,
 }
 
-/// The reloads asked for and done.
+/// The TLS reloads asked for and done.
 #[derive(Debug, Default)]
-struct Queue {
+struct TlsState {
     /// The number of the last reload asked for; the first is 1.
     asked: u64,
     /// The number of the last reload the admin thread began.
     begun: u64,
     /// The number of the last reload done.
     done: u64,
-    /// The reloads asked for and not begun, in order, each with its number.
-    waiting: VecDeque<(u64, Job)>,
+    /// How many TLS reloads wait in `work`.
+    waiting: usize,
     /// How the last reload done went.
     last: Option<Outcome>,
+}
+
+/// The token jobs asked for and done for one [`TokenOpKind`].
+#[derive(Debug, Default)]
+struct TokenState {
+    asked: u64,
+    begun: u64,
+    done: u64,
+    last: Option<(u64, TokenOutcome)>,
+    outcomes: VecDeque<(u64, TokenOutcome)>,
+}
+
+/// The queued work and per-route state shared with `zr-admin`.
+#[derive(Debug, Default)]
+struct Queue {
+    tls: TlsState,
+    tokens: [TokenState; 4],
+    token_waiting: usize,
+    work: VecDeque<Work>,
     /// Set when the server stops.
     stop: bool,
     /// Set when the admin thread has ended.
     exited: bool,
 }
 
-/// How a reload went.
+/// How a TLS reload went.
 #[derive(Clone, Debug)]
 enum Outcome {
     Reloaded,
     Unchanged,
     Refused(String),
+}
+
+/// How a token admin job went. Never carries raw secret bytes.
+#[derive(Clone, Debug)]
+enum TokenOutcome {
+    Applied(Applied),
+    Refused {
+        reason: &'static str,
+        refusal_code: Option<&'static str>,
+        leader: Option<u16>,
+        unwritten_keys: Vec<u32>,
+        detail: String,
+    },
+}
+
+fn outcome_of_change(result: Result<Applied, ChangeError>) -> TokenOutcome {
+    match result {
+        Ok(applied) => TokenOutcome::Applied(applied),
+        Err(err) => {
+            let detail = err.to_string();
+            let (reason, refusal_code, leader, unwritten_keys) = match err {
+                ChangeError::Refused {
+                    reason: ChangeRefusal::Full,
+                    ..
+                } => ("full", None, None, Vec::new()),
+                ChangeError::Refused {
+                    reason: ChangeRefusal::Passed,
+                    ..
+                } => ("passed", None, None, Vec::new()),
+                ChangeError::Refused {
+                    reason: ChangeRefusal::Rebound { .. },
+                    ..
+                } => ("rebound", None, None, Vec::new()),
+                ChangeError::Refused {
+                    reason: ChangeRefusal::Retired { .. },
+                    ..
+                } => ("retired", None, None, Vec::new()),
+                ChangeError::Refused {
+                    reason: ChangeRefusal::Other(_),
+                    ..
+                } => ("other", None, None, Vec::new()),
+                ChangeError::Refused { .. } => ("refused", None, None, Vec::new()),
+                ChangeError::NotApplied { .. } => ("not_applied", None, None, Vec::new()),
+                ChangeError::NotEverywhere { .. } => ("not_everywhere", None, None, Vec::new()),
+                ChangeError::NoEdge => ("no_edge", None, None, Vec::new()),
+                ChangeError::NotWritten { refusal, keys } => (
+                    "not_written",
+                    Some(refusal_name(refusal.code)),
+                    refusal.leader,
+                    keys,
+                ),
+            };
+            TokenOutcome::Refused {
+                reason,
+                refusal_code,
+                leader,
+                unwritten_keys,
+                detail,
+            }
+        }
+    }
+}
+
+fn outcome_of_reload(result: Result<Applied, ReloadKeysError>) -> TokenOutcome {
+    match result {
+        Ok(applied) => TokenOutcome::Applied(applied),
+        Err(ReloadKeysError::Unconfigured) => TokenOutcome::Refused {
+            reason: "unconfigured",
+            refusal_code: None,
+            leader: None,
+            unwritten_keys: Vec::new(),
+            detail: ReloadKeysError::Unconfigured.to_string(),
+        },
+        Err(ReloadKeysError::Load(why)) => TokenOutcome::Refused {
+            reason: "load_failed",
+            refusal_code: None,
+            leader: None,
+            unwritten_keys: Vec::new(),
+            detail: why,
+        },
+        Err(ReloadKeysError::Change(err)) => outcome_of_change(Err(err)),
+    }
 }
 
 /// Marks the admin thread ended when it is dropped, however the thread
@@ -418,61 +606,119 @@ impl Admin {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Asks for a reload and returns its number; `None` if too many wait.
-    /// A request for the same files as the last reload waiting shares it:
+    /// Asks for a TLS reload and returns its number; `None` if too many wait.
+    /// A request for the same files as the last TLS reload waiting shares it:
     /// that reload reads the files after the request came.
-    fn ask(&self, job: Job) -> Option<u64> {
+    fn ask_tls(&self, job: Job) -> Option<u64> {
         let mut queue = self.queue();
-        if let Some((number, waiting)) = queue.waiting.back()
+        if let Some(Work::Tls(number, waiting)) = queue.work.back()
             && *waiting == job
         {
             return Some(*number);
         }
-        if queue.waiting.len() >= MOST_WAITING {
+        if queue.tls.waiting >= MOST_WAITING {
             return None;
         }
-        queue.asked += 1;
-        let number = queue.asked;
-        queue.waiting.push_back((number, job));
+        queue.tls.asked += 1;
+        queue.tls.waiting += 1;
+        let number = queue.tls.asked;
+        queue.work.push_back(Work::Tls(number, job));
         drop(queue);
         self.wake.notify_all();
         Some(number)
     }
 
-    /// The admin thread's work: each reload asked for, one at a time,
-    /// until the server stops.
-    pub(crate) fn run(&self) {
+    /// Asks for a token admin job and returns its per-route job number, or
+    /// `None` if too many token jobs are already queued.
+    fn ask_token(&self, kind: TokenOpKind, job: TokenJob) -> Option<u64> {
+        let mut queue = self.queue();
+        if kind == TokenOpKind::Rotate
+            && let Some(Work::Token(TokenOpKind::Rotate, number, TokenJob::Rotate)) =
+                queue.work.back()
+        {
+            return Some(*number);
+        }
+        if queue.token_waiting >= MOST_WAITING_TOKEN {
+            return None;
+        }
+        let state = &mut queue.tokens[kind.index()];
+        state.asked += 1;
+        let number = state.asked;
+        queue.token_waiting += 1;
+        queue.work.push_back(Work::Token(kind, number, job));
+        drop(queue);
+        self.wake.notify_all();
+        Some(number)
+    }
+
+    /// The admin thread's work: each queued job, one at a time, until the
+    /// server stops. `tokens` is owned by this thread rather than stored in
+    /// [`Admin`], avoiding any `Arc` cycle through `Shared`'s router.
+    pub(crate) fn run(&self, tokens: Arc<TokenOps>) {
         let _exit = Exit(self);
         loop {
-            let (number, job) = {
+            let work = {
                 let mut queue = self.queue();
-                while !queue.stop && queue.waiting.is_empty() {
+                while !queue.stop && queue.work.is_empty() {
                     queue = self
                         .wake
                         .wait(queue)
                         .unwrap_or_else(PoisonError::into_inner);
                 }
-                let Some((number, job)) = queue.waiting.pop_front().filter(|_| !queue.stop) else {
+                let Some(work) = queue.work.pop_front().filter(|_| !queue.stop) else {
                     return;
                 };
-                queue.begun = number;
-                (number, job)
+                match &work {
+                    Work::Tls(number, _) => {
+                        queue.tls.waiting -= 1;
+                        queue.tls.begun = *number;
+                    }
+                    Work::Token(kind, number, _) => {
+                        queue.token_waiting -= 1;
+                        queue.tokens[kind.index()].begun = *number;
+                    }
+                }
+                work
             };
-            let outcome = match self
-                .certificates
-                .reload_files(job.client_crls.as_deref(), job.peer_crls.as_deref())
-            {
-                Ok(true) => Outcome::Reloaded,
-                Ok(false) => Outcome::Unchanged,
-                Err(e) => Outcome::Refused(e.to_string()),
-            };
-            let mut queue = self.queue();
-            queue.done = number;
-            queue.last = Some(outcome);
+            match work {
+                Work::Tls(number, job) => {
+                    let outcome = match self
+                        .certificates
+                        .reload_files(job.client_crls.as_deref(), job.peer_crls.as_deref())
+                    {
+                        Ok(true) => Outcome::Reloaded,
+                        Ok(false) => Outcome::Unchanged,
+                        Err(e) => Outcome::Refused(e.to_string()),
+                    };
+                    let mut queue = self.queue();
+                    queue.tls.done = number;
+                    queue.tls.last = Some(outcome);
+                }
+                Work::Token(kind, number, job) => {
+                    let outcome = match job {
+                        TokenJob::Rotate => outcome_of_reload(tokens.reload_token_keys()),
+                        TokenJob::Retire(keys) => {
+                            outcome_of_change(tokens.retire_token_keys(&keys))
+                        }
+                        TokenJob::Revoke { id, until } => {
+                            outcome_of_change(tokens.revoke_token(id, until))
+                        }
+                        TokenJob::Unrevoke { id } => outcome_of_change(tokens.unrevoke_token(id)),
+                    };
+                    let mut queue = self.queue();
+                    let state = &mut queue.tokens[kind.index()];
+                    state.done = number;
+                    if state.outcomes.len() == KEPT_OUTCOMES {
+                        state.outcomes.pop_front();
+                    }
+                    state.outcomes.push_back((number, outcome.clone()));
+                    state.last = Some((number, outcome));
+                }
+            }
         }
     }
 
-    /// Tells the admin thread to stop once the reload it is doing, if any,
+    /// Tells the admin thread to stop once the job it is doing, if any,
     /// is done.
     pub(crate) fn stop(&self) {
         self.queue().stop = true;
@@ -505,10 +751,11 @@ impl Admin {
         true
     }
 
-    /// What `GET` on the path says.
-    fn report(&self) -> String {
+    /// What `GET /admin/reload-tls` says.
+    fn report_tls(&self) -> String {
         let queue = self.queue();
-        let (result, detail) = match &queue.last {
+        let tls = &queue.tls;
+        let (result, detail) = match &tls.last {
             None => ("none", ""),
             Some(Outcome::Reloaded) => ("reloaded", ""),
             Some(Outcome::Unchanged) => ("unchanged", ""),
@@ -518,12 +765,105 @@ impl Admin {
         let _ = write!(
             out,
             "{{\"asked\":{},\"begun\":{},\"done\":{},\"result\":\"{result}\",\"detail\":",
-            queue.asked, queue.begun, queue.done
+            tls.asked, tls.begun, tls.done
         );
         json_string(&mut out, detail);
         out.push('}');
         out
     }
+
+    /// What `GET` on a token admin route says, either for `?id=N` or the latest
+    /// completed job of that kind.
+    fn report_token(&self, kind: TokenOpKind, requested_id: Option<u64>) -> HttpResponse {
+        let queue = self.queue();
+        let state = &queue.tokens[kind.index()];
+        match requested_id {
+            Some(id) => {
+                if id > state.asked {
+                    return error_response(404, "notfound", &format!("unknown job id {id}"));
+                }
+                if let Some((_, outcome)) = state.outcomes.iter().find(|(n, _)| *n == id) {
+                    return HttpResponse::json(200, format_token_report(state, Some(id), outcome));
+                }
+                if id > state.done {
+                    return HttpResponse::json(
+                        200,
+                        format!(
+                            "{{\"job\":{id},\"asked\":{},\"begun\":{},\"done\":{},\"result\":\"pending\",\"detail\":\"\"}}",
+                            state.asked, state.begun, state.done
+                        ),
+                    );
+                }
+                error_response(
+                    410,
+                    "gone",
+                    &format!("job {id} completed earlier and is no longer retained"),
+                )
+            }
+            None => match &state.last {
+                Some((id, outcome)) => {
+                    HttpResponse::json(200, format_token_report(state, Some(*id), outcome))
+                }
+                None => HttpResponse::json(
+                    200,
+                    format!(
+                        "{{\"asked\":{},\"begun\":{},\"done\":{},\"result\":\"none\",\"detail\":\"\"}}",
+                        state.asked, state.begun, state.done
+                    ),
+                ),
+            },
+        }
+    }
+}
+
+fn format_token_report(state: &TokenState, job: Option<u64>, outcome: &TokenOutcome) -> String {
+    let mut out = String::from("{");
+    if let Some(id) = job {
+        let _ = write!(out, "\"job\":{id},");
+    }
+    let _ = write!(
+        out,
+        "\"asked\":{},\"begun\":{},\"done\":{},",
+        state.asked, state.begun, state.done
+    );
+    match outcome {
+        TokenOutcome::Applied(applied) => {
+            let _ = write!(
+                out,
+                "\"result\":\"applied\",\"edges\":{},\"checks\":{},\"dead\":{},\"detail\":\"\"}}",
+                applied.edges, applied.checks, applied.dead
+            );
+        }
+        TokenOutcome::Refused {
+            reason,
+            refusal_code,
+            leader,
+            unwritten_keys,
+            detail,
+        } => {
+            let _ = write!(out, "\"result\":\"refused\",\"reason\":\"{reason}\",");
+            if let Some(code) = refusal_code {
+                let _ = write!(out, "\"refusal_code\":\"{code}\",");
+            }
+            if let Some(leader) = leader {
+                let _ = write!(out, "\"leader\":{leader},");
+            }
+            if !unwritten_keys.is_empty() {
+                out.push_str("\"unwritten_keys\":[");
+                for (i, key) in unwritten_keys.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{key}");
+                }
+                out.push_str("],");
+            }
+            out.push_str("\"detail\":");
+            json_string(&mut out, detail);
+            out.push('}');
+        }
+    }
+    out
 }
 
 /// The operator's path, `/admin/reload-tls`.
@@ -582,18 +922,332 @@ fn job_of(request: &HttpRequest) -> Result<Job, HttpResponse> {
     })
 }
 
-impl HttpBinding for AdminBinding {
-    fn matches(&self, head: &HttpRequest) -> bool {
-        head.path_str() == RELOAD_TLS
+/// Ensures a `POST` carrying a JSON payload declares `content-type: application/json`.
+fn require_json_content_type(request: &HttpRequest) -> Result<(), HttpResponse> {
+    let Some(raw) = request.headers.get("content-type") else {
+        return Err(error_response(
+            415,
+            "unsupportedmediatype",
+            "content-type must be application/json",
+        ));
+    };
+    let media = std::str::from_utf8(raw)
+        .ok()
+        .and_then(|text| text.split(';').next())
+        .map(str::trim);
+    if media.is_some_and(|m| m.eq_ignore_ascii_case("application/json")) {
+        Ok(())
+    } else {
+        Err(error_response(
+            415,
+            "unsupportedmediatype",
+            "content-type must be application/json",
+        ))
+    }
+}
+
+/// Parses the optional `?id=N` query on a token admin `GET` request.
+fn query_job_id(request: &HttpRequest) -> Result<Option<u64>, HttpResponse> {
+    if request.query.is_empty() {
+        return Ok(None);
+    }
+    let query = std::str::from_utf8(&request.query)
+        .map_err(|_| error_response(400, "badrequest", "query string must be valid UTF-8"))?;
+    let Some(raw_id) = query.strip_prefix("id=") else {
+        return Err(error_response(
+            400,
+            "badrequest",
+            "only the query parameter id=<positive integer> is accepted",
+        ));
+    };
+    if raw_id.is_empty()
+        || !raw_id.bytes().all(|b| b.is_ascii_digit())
+        || (raw_id.len() > 1 && raw_id.starts_with('0'))
+    {
+        return Err(error_response(
+            400,
+            "badrequest",
+            "id must be a positive decimal integer",
+        ));
+    }
+    let id: u64 = raw_id.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
+        error_response(400, "badrequest", "id must be a positive decimal integer")
+    })?;
+    Ok(Some(id))
+}
+
+/// Minimal strict RFC 8259 cursor for bounded admin JSON bodies.
+struct JsonCursor<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(body: &'a [u8]) -> Result<JsonCursor<'a>, &'static str> {
+        std::str::from_utf8(body).map_err(|_| "request body must be valid UTF-8")?;
+        Ok(JsonCursor { rest: body })
     }
 
-    /// The path takes no body: a reload carries no key material, the server
-    /// reads its own files.
-    fn body_limit(&self, _head: &HttpRequest) -> Option<usize> {
-        Some(0)
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.rest.first() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.rest = &self.rest[1..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect(&mut self, expected: u8) -> Result<(), &'static str> {
+        match self.rest.first() {
+            Some(&b) if b == expected => {
+                self.rest = &self.rest[1..];
+                Ok(())
+            }
+            _ => Err("malformed JSON body"),
+        }
+    }
+
+    fn parse_plain_string(&mut self) -> Result<&'a str, &'static str> {
+        self.expect(b'"')?;
+        let mut end = 0;
+        while end < self.rest.len() {
+            let b = self.rest[end];
+            if b == b'"' {
+                let text =
+                    std::str::from_utf8(&self.rest[..end]).map_err(|_| "invalid UTF-8 string")?;
+                self.rest = &self.rest[end + 1..];
+                return Ok(text);
+            }
+            if b < 0x20 || b == b'\\' {
+                return Err("string must contain plain unescaped characters");
+            }
+            end += 1;
+        }
+        Err("unterminated JSON string")
+    }
+
+    fn parse_u64(&mut self) -> Result<u64, &'static str> {
+        let mut end = 0;
+        while end < self.rest.len() && self.rest[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == 0 {
+            return Err("expected unsigned integer");
+        }
+        if end > 1 && self.rest[0] == b'0' {
+            return Err("integer must not have leading zeros");
+        }
+        let text = std::str::from_utf8(&self.rest[..end]).map_err(|_| "invalid integer")?;
+        let value = text.parse::<u64>().map_err(|_| "integer out of range")?;
+        self.rest = &self.rest[end..];
+        Ok(value)
+    }
+
+    fn parse_u32(&mut self) -> Result<u32, &'static str> {
+        let value = self.parse_u64()?;
+        u32::try_from(value).map_err(|_| "key id exceeds u32::MAX")
+    }
+
+    fn parse_u32_array(&mut self, max: usize) -> Result<Vec<u32>, &'static str> {
+        self.expect(b'[')?;
+        self.skip_ws();
+        let mut out = Vec::new();
+        if self.rest.first() == Some(&b']') {
+            self.rest = &self.rest[1..];
+            return Ok(out);
+        }
+        loop {
+            if out.len() >= max {
+                return Err("keys exceeds maximum count per request");
+            }
+            out.push(self.parse_u32()?);
+            self.skip_ws();
+            match self.rest.first() {
+                Some(&b',') => {
+                    self.rest = &self.rest[1..];
+                    self.skip_ws();
+                }
+                Some(&b']') => {
+                    self.rest = &self.rest[1..];
+                    return Ok(out);
+                }
+                _ => return Err("malformed keys array"),
+            }
+        }
+    }
+
+    fn parse_object(
+        &mut self,
+        mut on_field: impl FnMut(&str, &mut JsonCursor<'a>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        self.skip_ws();
+        self.expect(b'{')?;
+        self.skip_ws();
+        if self.rest.first() == Some(&b'}') {
+            self.rest = &self.rest[1..];
+        } else {
+            loop {
+                let key = self.parse_plain_string()?;
+                self.skip_ws();
+                self.expect(b':')?;
+                self.skip_ws();
+                on_field(key, self)?;
+                self.skip_ws();
+                match self.rest.first() {
+                    Some(&b',') => {
+                        self.rest = &self.rest[1..];
+                        self.skip_ws();
+                    }
+                    Some(&b'}') => {
+                        self.rest = &self.rest[1..];
+                        break;
+                    }
+                    _ => return Err("malformed JSON object"),
+                }
+            }
+        }
+        self.skip_ws();
+        if !self.rest.is_empty() {
+            return Err("trailing bytes after JSON object");
+        }
+        Ok(())
+    }
+}
+
+fn decode_hex_16(text: &str) -> Result<[u8; 16], &'static str> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 32 {
+        return Err("id must be exactly 32 hexadecimal characters");
+    }
+    let nibble = |b: u8| -> Result<u8, &'static str> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err("id must contain only hexadecimal characters"),
+        }
+    };
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = (nibble(bytes[i * 2])? << 4) | nibble(bytes[i * 2 + 1])?;
+    }
+    Ok(out)
+}
+
+fn bad_json(why: &str) -> HttpResponse {
+    error_response(400, "badrequest", why)
+}
+
+fn token_job_of(kind: TokenOpKind, request: &HttpRequest) -> Result<TokenJob, HttpResponse> {
+    if !request.query.is_empty() {
+        return Err(error_response(
+            400,
+            "badrequest",
+            "token admin POST requests take no query parameters",
+        ));
+    }
+    match kind {
+        TokenOpKind::Rotate => Ok(TokenJob::Rotate),
+        TokenOpKind::Retire => {
+            require_json_content_type(request)?;
+            let mut cursor = JsonCursor::new(&request.body).map_err(bad_json)?;
+            let mut keys: Option<Vec<u32>> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "keys" => {
+                        if keys.is_some() {
+                            return Err("duplicate field 'keys'");
+                        }
+                        keys = Some(c.parse_u32_array(MAX_RETIRE_KEYS)?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in retire-token-keys request"),
+                })
+                .map_err(bad_json)?;
+            let keys = keys.ok_or_else(|| bad_json("missing required field 'keys'"))?;
+            if keys.is_empty() {
+                return Err(bad_json("keys must list at least one key id"));
+            }
+            Ok(TokenJob::Retire(keys))
+        }
+        TokenOpKind::Revoke => {
+            require_json_content_type(request)?;
+            let mut cursor = JsonCursor::new(&request.body).map_err(bad_json)?;
+            let mut id: Option<[u8; 16]> = None;
+            let mut until_ns: Option<u64> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "id" => {
+                        if id.is_some() {
+                            return Err("duplicate field 'id'");
+                        }
+                        id = Some(decode_hex_16(c.parse_plain_string()?)?);
+                        Ok(())
+                    }
+                    "until_ns" => {
+                        if until_ns.is_some() {
+                            return Err("duplicate field 'until_ns'");
+                        }
+                        until_ns = Some(c.parse_u64()?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in revoke-token request"),
+                })
+                .map_err(bad_json)?;
+            let id = id.ok_or_else(|| bad_json("missing required field 'id'"))?;
+            let until =
+                Timestamp(until_ns.ok_or_else(|| bad_json("missing required field 'until_ns'"))?);
+            Ok(TokenJob::Revoke { id, until })
+        }
+        TokenOpKind::Unrevoke => {
+            require_json_content_type(request)?;
+            let mut cursor = JsonCursor::new(&request.body).map_err(bad_json)?;
+            let mut id: Option<[u8; 16]> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "id" => {
+                        if id.is_some() {
+                            return Err("duplicate field 'id'");
+                        }
+                        id = Some(decode_hex_16(c.parse_plain_string()?)?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in unrevoke-token request"),
+                })
+                .map_err(bad_json)?;
+            let id = id.ok_or_else(|| bad_json("missing required field 'id'"))?;
+            Ok(TokenJob::Unrevoke { id })
+        }
+    }
+}
+
+impl HttpBinding for AdminBinding {
+    fn matches(&self, head: &HttpRequest) -> bool {
+        Route::from_path(head.path_str()).is_some()
+    }
+
+    /// Strict per-route body limit. Certificate and token key reloads take no
+    /// body so secret key material never crosses HTTP.
+    fn body_limit(&self, head: &HttpRequest) -> Option<usize> {
+        if head.method_str() != "POST" {
+            return Some(0);
+        }
+        match Route::from_path(head.path_str()) {
+            Some(Route::ReloadTls | Route::Token(TokenOpKind::Rotate)) => Some(0),
+            Some(Route::Token(TokenOpKind::Retire)) => Some(MAX_RETIRE_BODY),
+            Some(Route::Token(TokenOpKind::Revoke)) => Some(MAX_REVOKE_BODY),
+            Some(Route::Token(TokenOpKind::Unrevoke)) => Some(MAX_UNREVOKE_BODY),
+            None => Some(0),
+        }
     }
 
     fn start(&self, request: HttpRequest, conn: &ConnInfo) -> Step {
+        let Some(route) = Route::from_path(request.path_str()) else {
+            return Step::Respond(
+                error_response(404, "notfound", "no such resource")
+                    .header("cache-control", "no-store"),
+            );
+        };
         let answer = if request.headers.get("origin").is_some() {
             // A browser sends it with a request a page made, of this site
             // or another: no page has a say here.
@@ -616,22 +1270,50 @@ impl HttpBinding for AdminBinding {
                     "forbidden",
                     "a request that changes something carries the header x-zr-admin",
                 ),
-                "POST" => match job_of(&request) {
-                    Err(refused) => refused,
-                    Ok(job) => match self.admin.ask(job) {
-                        Some(number) => HttpResponse::json(202, format!("{{\"reload\":{number}}}")),
-                        None => error_response(
-                            503,
-                            "unavailable",
-                            "too many reloads with files of their own wait already",
-                        ),
+                "POST" if request.early => error_response(
+                    425,
+                    "tooearly",
+                    "a request that changes something cannot be sent as early data",
+                ),
+                "POST" => match route {
+                    Route::ReloadTls => match job_of(&request) {
+                        Err(refused) => refused,
+                        Ok(job) => match self.admin.ask_tls(job) {
+                            Some(number) => {
+                                HttpResponse::json(202, format!("{{\"reload\":{number}}}"))
+                            }
+                            None => error_response(
+                                503,
+                                "unavailable",
+                                "too many reloads with files of their own wait already",
+                            ),
+                        },
+                    },
+                    Route::Token(kind) => match token_job_of(kind, &request) {
+                        Err(refused) => refused,
+                        Ok(job) => match self.admin.ask_token(kind, job) {
+                            Some(number) => {
+                                HttpResponse::json(202, format!("{{\"job\":{number}}}"))
+                            }
+                            None => error_response(
+                                503,
+                                "unavailable",
+                                "too many token admin jobs wait already",
+                            ),
+                        },
                     },
                 },
-                "GET" | "HEAD" => HttpResponse::json(200, self.admin.report()),
+                "GET" | "HEAD" => match route {
+                    Route::ReloadTls => HttpResponse::json(200, self.admin.report_tls()),
+                    Route::Token(kind) => match query_job_id(&request) {
+                        Err(refused) => refused,
+                        Ok(id) => self.admin.report_token(kind, id),
+                    },
+                },
                 _ => error_response(
                     405,
                     "methodnotallowed",
-                    "use POST to ask for a reload, GET to see how the last one went",
+                    "use POST to submit an operator job, GET to inspect its status",
                 )
                 .header("allow", "GET, HEAD, POST"),
             }

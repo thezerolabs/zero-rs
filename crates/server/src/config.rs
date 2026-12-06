@@ -882,12 +882,13 @@ pub struct ServerConfig {
     /// Zero is taken as one nanosecond.
     pub h3_reset_window: zr_core::Nanos,
     /// The listeners, by their place in [`ServerConfig::listeners`], that
-    /// also serve the operator's path, `/admin/reload-tls`: a `POST` there
-    /// has the server read its certificates' files again, as
-    /// [`Server::reload_tls_files`] does, on a thread of the server's own,
-    /// and answers `202` with the reload's number; a `GET` says which
-    /// reload was done last and how it went. `zr-ctl reload-tls` asks
-    /// there. Only HTTP, HTTPS and HTTP/3 listeners can.
+    /// also serve the operator's admin paths: `/admin/reload-tls`,
+    /// `/admin/rotate-token-keys`, `/admin/retire-token-keys`,
+    /// `/admin/revoke-token`, and `/admin/unrevoke-token`. A `POST` submits
+    /// work to the server's `zr-admin` thread and answers `202` at once with
+    /// the reload or job number; a `GET` reports its outcome (with `?id=N` on
+    /// token admin routes). Matching `zr-ctl` subcommands call them. Only
+    /// HTTP, HTTPS and HTTP/3 listeners can serve them.
     ///
     /// None does by default. Every request to the path needs a credential:
     /// the token of [`ServerConfig::admin_token`], or, on an HTTPS
@@ -904,8 +905,6 @@ pub struct ServerConfig {
     /// reload was refused, file names included. Name a listener only the
     /// operator can reach all the same. See also
     /// [`ServerBuilder::listen_with_admin`](crate::ServerBuilder::listen_with_admin).
-    ///
-    /// [`Server::reload_tls_files`]: crate::Server::reload_tls_files
     pub admin_listeners: Vec<usize>,
     /// The listeners, by their place in [`ServerConfig::listeners`], that
     /// ask each client for a certificate, each with whether a client that

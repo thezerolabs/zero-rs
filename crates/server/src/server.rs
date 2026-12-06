@@ -484,6 +484,207 @@ impl Shared {
     }
 }
 
+/// Type-erased loader that reads fresh token signing keys from a configured
+/// source (such as a file on disk), returning a value accepted by
+/// `Check::change` (for example `zero_rs_auth::Keys`).
+pub(crate) type KeyLoader =
+    Arc<dyn Fn() -> Result<Arc<dyn Any + Send + Sync>, String> + Send + Sync>;
+
+/// Why [`TokenOps::reload_token_keys`] refused to reload keys.
+#[derive(Debug)]
+pub(crate) enum ReloadKeysError {
+    /// No loader was installed with [`ServerBuilder::token_keys_loader`].
+    Unconfigured,
+    /// The loader itself returned an error.
+    Load(String),
+    /// The loaded keys were rejected by the edges or partition 0's log.
+    Change(ChangeError),
+}
+
+impl fmt::Display for ReloadKeysError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReloadKeysError::Unconfigured => {
+                write!(
+                    f,
+                    "no token keys loader was configured: call token_keys_loader()"
+                )
+            }
+            ReloadKeysError::Load(why) => write!(f, "could not load token keys: {why}"),
+            ReloadKeysError::Change(err) => err.fmt(f),
+        }
+    }
+}
+
+/// Shared runtime path for token key rotation, key retirement, and token
+/// revocation/unrevocation, used by both [`Server`] methods and `zr-admin`.
+pub(crate) struct TokenOps {
+    shared: Arc<Shared>,
+    wakers: Arc<[Arc<Waker>]>,
+    revokes: Option<Arc<Revokes>>,
+    key_loader: Option<KeyLoader>,
+    /// Serializes `reload_token_keys` so two concurrent reloads cannot load
+    /// older and newer key files out of order and deliver the older set last.
+    reload_lock: Mutex<()>,
+}
+
+impl TokenOps {
+    pub(crate) fn new(
+        shared: Arc<Shared>,
+        wakers: Arc<[Arc<Waker>]>,
+        revokes: Option<Arc<Revokes>>,
+        key_loader: Option<KeyLoader>,
+    ) -> TokenOps {
+        TokenOps {
+            shared,
+            wakers,
+            revokes,
+            key_loader,
+            reload_lock: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn change_checks(
+        &self,
+        what: Arc<dyn Any + Send + Sync>,
+    ) -> Result<Applied, ChangeError> {
+        self.shared
+            .deliver(&self.wakers, &[what])
+            .pop()
+            .map_or(Err(ChangeError::NoEdge), |d| d.result())
+    }
+
+    pub(crate) fn rotate_token_keys(
+        &self,
+        what: Arc<dyn Any + Send + Sync>,
+    ) -> Result<Applied, ChangeError> {
+        let Some(delivery) = self.shared.deliver(&self.wakers, &[what]).pop() else {
+            return Err(ChangeError::NoEdge);
+        };
+        let applied = delivery.result()?;
+        if let Some(revokes) = &self.revokes {
+            let removed = revokes.unretired(delivery.ended_keys());
+            if !removed.is_empty() {
+                self.retire_unretired(revokes, removed)?;
+            }
+        }
+        Ok(applied)
+    }
+
+    pub(crate) fn reload_token_keys(&self) -> Result<Applied, ReloadKeysError> {
+        let Some(loader) = &self.key_loader else {
+            return Err(ReloadKeysError::Unconfigured);
+        };
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let keys = loader().map_err(ReloadKeysError::Load)?;
+        self.rotate_token_keys(keys)
+            .map_err(ReloadKeysError::Change)
+    }
+
+    pub(crate) fn retire_token_keys(&self, keys: &[u32]) -> Result<Applied, ChangeError> {
+        let Some(revokes) = &self.revokes else {
+            let mut last = None;
+            for &key in keys {
+                last = Some(self.change_checks(Arc::new(RetireKey::new(key)))?);
+            }
+            return match last {
+                Some(applied) => Ok(applied),
+                None => self.idle_applied(),
+            };
+        };
+        let mut unique = keys.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let todo = revokes.unretired(unique);
+        if todo.is_empty() {
+            return self.idle_applied();
+        }
+        self.retire_unretired(revokes, todo)
+    }
+
+    pub(crate) fn revoke_token(
+        &self,
+        id: [u8; 16],
+        until: Timestamp,
+    ) -> Result<Applied, ChangeError> {
+        let Some((revokes, policy)) = self
+            .revokes
+            .as_ref()
+            .and_then(|r| r.revocation.map(|policy| (r, policy)))
+        else {
+            return self.change_checks(Arc::new(Revoke::new(id, until)));
+        };
+        let end = match policy.end(until, self.shared.clock.wall(), revokes.skew) {
+            Ok(end) => end,
+            Err(reason) => {
+                let _ = self.change_checks(Arc::new(Hold::new(id, Timestamp(0))));
+                return Err(ChangeError::Refused { edge: 0, reason });
+            }
+        };
+        match revokes.write(KIND_REVOKE, vec![(id.to_vec(), end)], &self.shared) {
+            Ok(outcome) => outcome,
+            Err(refusal) if refusal.code == RefusalCode::TooLarge => {
+                let _ = self.change_checks(Arc::new(Hold::new(id, Timestamp(0))));
+                Err(ChangeError::Refused {
+                    edge: 0,
+                    reason: ChangeRefusal::Full,
+                })
+            }
+            Err(refusal) => Err(ChangeError::NotWritten {
+                refusal,
+                keys: Vec::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn unrevoke_token(&self, id: [u8; 16]) -> Result<Applied, ChangeError> {
+        let Some(revokes) = self.revokes.as_ref().filter(|r| r.revocation.is_some()) else {
+            return self.change_checks(Arc::new(Unrevoke::new(id)));
+        };
+        revokes
+            .write(KIND_REVOKE, vec![(id.to_vec(), Timestamp(0))], &self.shared)
+            .map_err(|refusal| ChangeError::NotWritten {
+                refusal,
+                keys: Vec::new(),
+            })?
+    }
+
+    fn idle_applied(&self) -> Result<Applied, ChangeError> {
+        let running = self.shared.running();
+        if running == 0 {
+            Err(ChangeError::NoEdge)
+        } else {
+            Ok(Applied {
+                edges: running,
+                checks: 0,
+                dead: self.shared.inboxes.len() - running,
+            })
+        }
+    }
+
+    fn retire_unretired(&self, revokes: &Revokes, keys: Vec<u32>) -> Result<Applied, ChangeError> {
+        const CHUNK: usize = (SYSTEM_BODY_MAX - 1) / (1 + 4 + 8);
+        let mut last = Applied::default();
+        for (offset, chunk) in keys.chunks(CHUNK).enumerate() {
+            let start = offset * CHUNK;
+            let entries = chunk
+                .iter()
+                .map(|key| (key.to_le_bytes().to_vec(), Timestamp(u64::MAX)))
+                .collect();
+            last = revokes
+                .write(KIND_RETIRE, entries, &self.shared)
+                .map_err(|refusal| ChangeError::NotWritten {
+                    refusal,
+                    keys: keys[start..].to_vec(),
+                })??;
+        }
+        Ok(last)
+    }
+}
+
 /// Sets up a server over a runtime.
 pub struct ServerBuilder<'r, A: App> {
     runtime: &'r Runtime<A>,
@@ -491,6 +692,7 @@ pub struct ServerBuilder<'r, A: App> {
     checks: Box<dyn FnMut(usize) -> Checks + 'r>,
     bindings: Vec<Arc<dyn HttpBinding>>,
     peer: Option<PeerTls>,
+    token_keys_loader: Option<KeyLoader>,
 }
 
 impl<'r, A: App> ServerBuilder<'r, A> {
@@ -522,8 +724,10 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
-    /// Adds a listener that also serves the operator's path,
-    /// `/admin/reload-tls`. It must speak HTTP: [`Protocol::Http`],
+    /// Adds a listener that also serves the operator's admin paths
+    /// (`/admin/reload-tls`, `/admin/rotate-token-keys`,
+    /// `/admin/retire-token-keys`, `/admin/revoke-token`, and
+    /// `/admin/unrevoke-token`). It must speak HTTP: [`Protocol::Http`],
     /// [`Protocol::Https`] or [`Protocol::Http3`]. See
     /// [`ServerConfig::admin_listeners`].
     pub fn listen_with_admin(mut self, protocol: Protocol, addr: SocketAddr) -> Self {
@@ -577,12 +781,17 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// command-line arguments. Error messages from `E` are returned in the
     /// admin status report's `detail` field and must never include secret
     /// key bytes.
-    pub fn token_keys_loader<K, E, F>(self, _load: F) -> Self
+    pub fn token_keys_loader<K, E, F>(mut self, load: F) -> Self
     where
         K: Any + Send + Sync + 'static,
         E: fmt::Display,
         F: Fn() -> Result<K, E> + Send + Sync + 'static,
     {
+        self.token_keys_loader = Some(Arc::new(move || {
+            load()
+                .map(|keys| Arc::new(keys) as Arc<dyn Any + Send + Sync>)
+                .map_err(|err| err.to_string())
+        }));
         self
     }
 
@@ -1059,15 +1268,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             addrs,
             certificates,
             admin: None,
-            revokes: None,
+            tokens: Arc::new(TokenOps::new(shared.clone(), wakers.clone(), None, None)),
             feed: None,
         };
-        if let Some(admin) = admin {
-            let run = admin.clone();
-            let thread = zr_io::thread::spawn("zr-admin", None, move || run.run())
-                .map_err(|e| ServerError::io("could not start the admin thread", e))?;
-            server.admin = Some((admin, thread));
-        }
         // Every edge's checks are made and asked before any edge takes its
         // port or starts, so a server refused here leaves nothing running.
         // A listener with TLS carries the server name a client asks for.
@@ -1107,7 +1310,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             }
         }
         let skew = u64::try_from(shared.config.clock_skew.as_nanos()).unwrap_or(u64::MAX);
-        let feed = if gated {
+        let (revokes_handle, feed) = if gated {
             let Some((revokes, feed, published)) = Revokes::start(
                 self.runtime.system(),
                 revocation,
@@ -1123,11 +1326,17 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 ));
             };
             let revokes = Arc::new(revokes);
-            server.revokes = Some(revokes.clone());
-            Some((feed, revokes, published))
+            (Some(revokes.clone()), Some((feed, revokes, published)))
         } else {
-            None
+            (None, None)
         };
+        let tokens = Arc::new(TokenOps::new(
+            shared.clone(),
+            wakers.clone(),
+            revokes_handle,
+            self.token_keys_loader.take(),
+        ));
+        server.tokens = tokens.clone();
         for (index, poll) in polls.into_iter().enumerate() {
             let waker = wakers[index].clone();
             let wake = waker.clone();
@@ -1224,6 +1433,12 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             .map_err(|e| ServerError::io("could not start the revokes feed thread", e))?;
             server.feed = Some(thread);
         }
+        if let Some(admin) = admin {
+            let run = admin.clone();
+            let thread = zr_io::thread::spawn("zr-admin", None, move || run.run(tokens))
+                .map_err(|e| ServerError::io("could not start the admin thread", e))?;
+            server.admin = Some((admin, thread));
+        }
         Ok(server)
     }
 }
@@ -1281,9 +1496,9 @@ pub struct Server {
     /// The operator's jobs and the thread that does them, where a listener
     /// serves the operator's path.
     admin: Option<(Arc<Admin>, JoinHandle<()>)>,
-    /// Partition 0's durable revokes and retired keys, when some edge has a
-    /// check gated by [`zr_gateway::Freshness`].
-    revokes: Option<Arc<Revokes>>,
+    /// Shared path for token key rotation, retirement, and revocation across
+    /// edges and partition 0's system log.
+    tokens: Arc<TokenOps>,
     /// The thread that feeds partition 0's system records to the edges.
     feed: Option<JoinHandle<()>>,
 }
@@ -1297,6 +1512,7 @@ impl Server {
             checks: Box::new(|_| Checks::new()),
             bindings: Vec::new(),
             peer: None,
+            token_keys_loader: None,
         }
     }
 
@@ -1498,11 +1714,7 @@ impl Server {
     /// [`ChangeError::NoEdge`] when every edge has ended. The first two name
     /// the first such edge in the order of the edges.
     pub fn change_checks(&self, change: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
-        let what: Arc<dyn Any + Send + Sync> = Arc::new(change);
-        self.shared
-            .deliver(&self.wakers, &[what])
-            .pop()
-            .map_or(Err(ChangeError::NoEdge), |d| d.result())
+        self.tokens.change_checks(Arc::new(change))
     }
 
     /// Gives the token checks of every edge `keys`, the keys of the
@@ -1529,27 +1741,19 @@ impl Server {
     /// unwritten ids in `keys` to pass to [`Server::retire_token_keys`] on
     /// partition 0's primary.
     pub fn rotate_token_keys(&self, keys: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
-        let what: Arc<dyn Any + Send + Sync> = Arc::new(keys);
-        let Some(delivery) = self.shared.deliver(&self.wakers, &[what]).pop() else {
-            return Err(ChangeError::NoEdge);
-        };
-        let applied = delivery.result()?;
-        if let Some(revokes) = &self.revokes {
-            let removed = revokes.unretired(delivery.ended_keys());
-            if !removed.is_empty() {
-                self.retire_unretired(revokes, removed)?;
-            }
-        }
-        Ok(applied)
+        self.tokens.rotate_token_keys(Arc::new(keys))
     }
 
     /// Reads the token signing keys again through the loader given to
     /// [`ServerBuilder::token_keys_loader`] and delivers them to the token
     /// checks of every edge, as [`Server::rotate_token_keys`] does.
+    ///
+    /// The operator's path, `POST /admin/rotate-token-keys` on a listener of
+    /// [`ServerConfig::admin_listeners`], asks for the same, run on `zr-admin`.
     pub fn reload_token_keys(&self) -> Result<Applied, ServerError> {
-        Err(ServerError::Config(
-            "no token keys loader was configured: call token_keys_loader()".into(),
-        ))
+        self.tokens
+            .reload_token_keys()
+            .map_err(|err| ServerError::Config(err.to_string()))
     }
 
     /// Retires the token key ids in `keys` for good in partition 0's log
@@ -1570,56 +1774,7 @@ impl Server {
     /// the key ids still unwritten in `keys`; otherwise as
     /// [`Server::change_checks`].
     pub fn retire_token_keys(&self, keys: &[u32]) -> Result<Applied, ChangeError> {
-        let Some(revokes) = &self.revokes else {
-            let mut last = None;
-            for &key in keys {
-                last = Some(self.change_checks(RetireKey::new(key))?);
-            }
-            return match last {
-                Some(applied) => Ok(applied),
-                None => self.idle_applied(),
-            };
-        };
-        let mut unique = keys.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        let todo = revokes.unretired(unique);
-        if todo.is_empty() {
-            return self.idle_applied();
-        }
-        self.retire_unretired(revokes, todo)
-    }
-
-    fn idle_applied(&self) -> Result<Applied, ChangeError> {
-        let running = self.shared.running();
-        if running == 0 {
-            Err(ChangeError::NoEdge)
-        } else {
-            Ok(Applied {
-                edges: running,
-                checks: 0,
-                dead: self.shared.inboxes.len() - running,
-            })
-        }
-    }
-
-    fn retire_unretired(&self, revokes: &Revokes, keys: Vec<u32>) -> Result<Applied, ChangeError> {
-        const CHUNK: usize = (SYSTEM_BODY_MAX - 1) / (1 + 4 + 8);
-        let mut last = Applied::default();
-        for (offset, chunk) in keys.chunks(CHUNK).enumerate() {
-            let start = offset * CHUNK;
-            let entries = chunk
-                .iter()
-                .map(|key| (key.to_le_bytes().to_vec(), Timestamp(u64::MAX)))
-                .collect();
-            last = revokes
-                .write(KIND_RETIRE, entries, &self.shared)
-                .map_err(|refusal| ChangeError::NotWritten {
-                    refusal,
-                    keys: keys[start..].to_vec(),
-                })??;
-        }
-        Ok(last)
+        self.tokens.retire_token_keys(keys)
     }
 
     /// Revokes the token with the id `id` on every edge: the token checks
@@ -1649,34 +1804,7 @@ impl Server {
     /// all of them. [`ChangeError::NotWritten`] when partition 0 refused
     /// the record for another reason, such as `NotLeader` on a backup.
     pub fn revoke_token(&self, id: [u8; 16], until: Timestamp) -> Result<Applied, ChangeError> {
-        let Some((revokes, policy)) = self
-            .revokes
-            .as_ref()
-            .and_then(|r| r.revocation.map(|policy| (r, policy)))
-        else {
-            return self.change_checks(Revoke::new(id, until));
-        };
-        let end = match policy.end(until, self.shared.clock.wall(), revokes.skew) {
-            Ok(end) => end,
-            Err(reason) => {
-                let _ = self.change_checks(Hold::new(id, Timestamp(0)));
-                return Err(ChangeError::Refused { edge: 0, reason });
-            }
-        };
-        match revokes.write(KIND_REVOKE, vec![(id.to_vec(), end)], &self.shared) {
-            Ok(outcome) => outcome,
-            Err(refusal) if refusal.code == RefusalCode::TooLarge => {
-                let _ = self.change_checks(Hold::new(id, Timestamp(0)));
-                Err(ChangeError::Refused {
-                    edge: 0,
-                    reason: ChangeRefusal::Full,
-                })
-            }
-            Err(refusal) => Err(ChangeError::NotWritten {
-                refusal,
-                keys: Vec::new(),
-            }),
-        }
+        self.tokens.revoke_token(id, until)
     }
 
     /// Takes the token with the id `id` again on every edge, which ends
@@ -1695,15 +1823,7 @@ impl Server {
     /// [`ChangeError::NotWritten`] when partition 0 refused the record;
     /// otherwise as [`Server::change_checks`].
     pub fn unrevoke_token(&self, id: [u8; 16]) -> Result<Applied, ChangeError> {
-        let Some(revokes) = self.revokes.as_ref().filter(|r| r.revocation.is_some()) else {
-            return self.change_checks(Unrevoke::new(id));
-        };
-        revokes
-            .write(KIND_REVOKE, vec![(id.to_vec(), Timestamp(0))], &self.shared)
-            .map_err(|refusal| ChangeError::NotWritten {
-                refusal,
-                keys: Vec::new(),
-            })?
+        self.tokens.unrevoke_token(id)
     }
 
     /// Stops taking connections, tells every open connection to drain at once
