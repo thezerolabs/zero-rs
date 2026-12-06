@@ -1296,3 +1296,109 @@ fn noise_in_the_unit_of_a_header_whose_last_byte_is_zero_is_reported_after_a_clo
         &wrong[..wrong.len().min(8)]
     );
 }
+
+/// The records of the third batch of [`rotted_on_unit`]: for one unit, one
+/// record of [`RECORD`] bytes of `fill`; for two, 1,012 empty records, the
+/// 4,048 bytes of the first block after the header as zeros, and then one
+/// of 20,000 bytes of `fill`, which reaches into the second unit.
+fn rotted_records(units: u64, fill: u8) -> Records {
+    let mut records = Records::new();
+    if units == 2 {
+        for _ in 0..1012 {
+            records.push(&[]);
+        }
+        records.push(&vec![fill; 20_000]);
+    } else {
+        records.push(&vec![fill; RECORD]);
+    }
+    records
+}
+
+/// A log on a disk whose files report a unit of 16 KiB, in segments of 8
+/// units, of two acknowledged batches of one record each and a third,
+/// acknowledged too, that takes `units` units ([`rotted_records`]), after a
+/// crash that lost nothing; then the last byte of the third batch's header,
+/// the top byte of its checksum, rots to zero. The first fill whose header
+/// did not end in zero already is taken. Returns the disk.
+fn rotted_on_unit(on: OnUnit, units: u64) -> SimDisk {
+    let header = 2 * on.unit as usize;
+    for fill in 1..=255u8 {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(u64::from(fill), clock.clone());
+        disk.set_write_unit(on.unit as usize);
+        let mut wal = Wal::open(disk.dir("wal"), on.config()).unwrap();
+        for i in 0..on.whole {
+            append(&mut wal, &clock, &vec![i as u8 + 1; on.len]);
+        }
+        wal.begin_append(&rotted_records(units, fill)).unwrap();
+        let last = loop {
+            if let Some(result) = wal.poll_append() {
+                break result.unwrap();
+            }
+            clock.advance(25_000);
+        };
+        let first = on.whole as u64 + 1;
+        let count = if units == 2 { 1013 } else { 1 };
+        assert_eq!(last, Lsn(first + count - 1), "{units} units");
+        drop(wal);
+        disk.crash();
+        let (name, bytes) = last_segment(&disk);
+        assert!(bytes[header..].starts_with(b"ZRB"), "{units} units");
+        let next = header + (units * on.unit) as usize;
+        assert!(
+            bytes[next..].iter().all(|b| *b == 0),
+            "{units} units: the third batch is the last"
+        );
+        if units == 2 {
+            assert!(
+                bytes[header + 48..header + BLOCK as usize]
+                    .iter()
+                    .all(|b| *b == 0)
+            );
+            assert!(
+                bytes[header + on.unit as usize..next]
+                    .iter()
+                    .any(|b| *b != 0)
+            );
+        }
+        if bytes[header + 47] == 0 {
+            continue;
+        }
+        let mut file = disk.dir("wal").open(&name).unwrap();
+        file.write_at(header as u64 + 47, &[0]).unwrap();
+        file.sync().unwrap();
+        return disk;
+    }
+    panic!("every header ended in zero");
+}
+
+/// What the rule for a unit of several blocks must still report after a
+/// crash: the last batch, acknowledged, whose header's last byte rotted to
+/// zero, with its body after the header in the header's block, on a batch
+/// of one unit; and with the rest of that block zeros, as 1,012 empty
+/// records leave it, and its body in the unit after, on a batch of two.
+/// Neither is what a write that stopped inside the header leaves, whose
+/// zeros run to the end of its block and on from the end of its unit, and
+/// the open reports each where the batch is.
+#[test]
+fn a_header_whose_last_byte_rotted_to_zero_with_a_body_after_it_is_reported_on_a_unit_of_several_blocks()
+ {
+    let on = OnUnit {
+        segment: 8 * ON_16K.unit,
+        ..ON_16K
+    };
+    let mut wrong = Vec::new();
+    for units in [1, 2] {
+        let disk = rotted_on_unit(on, units);
+        let at = Lsn(on.whole as u64 + 1);
+        match Wal::open(disk.dir("wal"), on.config()) {
+            Err(LogError::Corrupt { lsn, .. }) if lsn == at => {}
+            Ok(wal) => wrong.push(format!(
+                "{units} units: the log opened, ending at {}",
+                wal.last()
+            )),
+            Err(e) => wrong.push(format!("{units} units: the open failed: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

@@ -1000,12 +1000,16 @@ struct End {
 /// no write was in flight, and that is damage. A header written whole and
 /// damaged since in its last byte mostly still has its body after it in its
 /// own block, and is reported. The exception, of the same class as the
-/// zeros of D132: after a crash, a last batch whose header's last byte
-/// rotted to zero and whose body is zeros to the end of the 4 KiB block its
-/// header starts in, its first 4,048 bytes (3,984 where it is a segment's
-/// first batch, after the segment's header), is taken as torn, whatever the
-/// rest of its unit holds, as long as zeros follow that unit to the end of
-/// the segment and no batch that goes on from it lies after the header.
+/// zeros of D132: after a crash, a last batch whose header fails its
+/// checks, damaged anywhere in it, its magic included, and ends in a zero
+/// byte, the top byte of its checksum, whether the damage zeroed it or it
+/// was zero already, as it is in about one header in 256, and whose body is
+/// zeros to the end of the 4 KiB block its header starts in, its first
+/// 4,048 bytes (3,984 where it is a segment's first batch, after the
+/// segment's header; 4,064 and 4,000 under the 32-byte header of format 1),
+/// is taken as torn, whatever the rest of its unit holds, as long as zeros
+/// follow that unit to the end of the segment and no batch that goes on
+/// from it lies after the header.
 ///
 /// A batch whose header and body pass their checksums is whole, whatever its
 /// padding holds: a crash or a bit that rotted can leave padding that is not
@@ -1753,8 +1757,10 @@ impl Wal {
         }
         if dir.exists(COPY_NEW)? {
             // Left by an open that stopped before it renamed its copy: no
-            // write over the segment followed it.
+            // write over the segment followed it. Synced, as the removal of
+            // the copy is, so that the name does not come back.
             dir.remove(COPY_NEW)?;
+            dir.sync()?;
         }
         // The record of a close in order describes the log as long as
         // nothing is written to it. An open that writes, here or in

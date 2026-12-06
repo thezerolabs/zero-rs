@@ -15,7 +15,7 @@ the code named in its row; this page does not repeat it.
 | Log segment | `NNNNNNNNNN.seg` | 3: the log's secret in the header, batches `ZRB3`, sealed | refuses | writes, reads | as above |
 | A replica's log segment | `<seq>.rseg` | 4: `ZRWAL\0\0` and 4, marks `ZRM4` | none | writes, reads; nothing uses it yet | `crates/wal/src/format.rs` (`segments`), `crates/store/src/segments.rs` |
 | Close record | `closed` | 1: `ZRWALC\0` and 1 | writes, reads | writes, reads | `crates/wal/src/format.rs` |
-| Copy of the log's end | `settle` | 1: `ZRWALS\0` and 1 | none | writes, reads | `crates/wal/src/format.rs` |
+| Copy of the log's end | `settle`, `settle.new` | 1: `ZRWALS\0` and 1 | none | writes, reads | `crates/wal/src/format.rs` |
 | Superblock | `superblock`, `superblock.new` | 1, 2 and 3: `ZRSUP\0\0` and the version, in each of two copies, one per write unit | none | writes, reads | `crates/wal/src/superblock.rs`, form in [A replica](#a-replica) |
 | Superblock mark | `superblock.unsynced`, empty | none | none | writes, reads | `crates/wal/src/superblock.rs` |
 | A replica's batch file | `<first>.batch` | the batch in format 2, after a sector that holds its persist record | none | writes, reads | `crates/store/src/batches.rs`, `crates/wal/src/batch.rs` |
@@ -122,6 +122,11 @@ below it is refused, where 0.2 opens it short.
 The copy `settle` is written by an open that writes the end of the last
 segment again (D133), before it starts, and removed by the same open once
 those writes are durable, emptied and synced first as the close record is.
+It is never written over in place: it is written as `settle.new`, synced,
+renamed to `settle`, and the directory synced. An open that puts a copy
+back makes it durable anew so first, since a copy whose sync failed can read
+back whole from the cache while the disk does not hold it. A `settle.new`
+that a crash left is never read as a copy, and is removed.
 It holds the segment's sequence number, the offset of the copy in it and
 its length, a CRC-32C of what follows the 40-byte head, a CRC-32C of the 36
 bytes before it, then the segment's 64-byte header and the bytes: from the

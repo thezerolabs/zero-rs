@@ -243,14 +243,20 @@ Four cases cannot be told apart from a torn write:
    reached; without one the segment is taken for one never written and
    removed with its batches, and if it is the log's first, the log starts
    again empty. Of the same class: on a write unit larger than 4 KiB,
-   after a crash, a last batch whose header's last byte rotted to zero and
+   after a crash, a last batch whose header fails its checks, damaged
+   anywhere in it, its magic included, and whose header ends in a zero
+   byte, the top byte of the header's checksum, whether the damage zeroed
+   it or it was zero already, as it is in about one header in 256, and
    whose body is zeros to the end of the 4 KiB block its header starts in,
-   its first 4,048 bytes (3,984 in a segment's first batch), looks like a
-   header a write stopped inside of, as the open's own writes leave one
-   (D509), so that batch is cut off too, whatever the rest of its unit
-   holds, as long as zeros follow the unit and no batch after it shows that
-   the log went on. After a close in order, no write was in flight, and it
-   is reported unless all that follows its header is zeros.
+   its first 4,048 bytes (3,984 in a segment's first batch; 4,064 and
+   4,000 in a log zero-rs 0.2 wrote, whose batch headers are 32 bytes),
+   looks like a header a write stopped inside of, as the open's own writes
+   leave one (D509), so that batch is cut off too, whatever the rest of
+   its unit holds, as long as zeros follow the unit to the end of the
+   segment and no batch after it shows that the log went on. After a close
+   in order no write was in flight, and this does not apply: such a batch
+   is reported where it is, and so is such a header past where the close
+   says the log ended, though no acknowledged record is missing then.
 4. Damage to the header of the last batch that destroys its magic, beyond
    one that puts back to a header that passes its checksum, looks like the
    noise a disk that writes in blocks leaves, so that batch is cut off.
