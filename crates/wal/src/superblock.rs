@@ -404,9 +404,12 @@ impl Superblock {
                         // Best effort: the room what was made holds. A file
                         // left is removed before the next one is made.
                         let _ = dir.remove(NEW_NAME);
-                        let why = if marked {
-                            "a write of it did not end in a good sync, so it must be made \
-                             anew before it is given out"
+                        // A mark with no file beside it was left by a
+                        // making refused before this one: nothing of it was
+                        // ever given out.
+                        let why = if marked && bytes.is_some() {
+                            "a write or a making of it did not end in a good sync, so it must \
+                             be made anew before it is given out"
                         } else {
                             "it must be made"
                         };

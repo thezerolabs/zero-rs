@@ -207,6 +207,9 @@ pub(crate) struct GroupInbox<A: App> {
     /// application has panicked in it. The replica then leaves its group
     /// (DX11211).
     failure: Mutex<Option<String>>,
+    /// Why the disk thread failed an operation, once it has: the first
+    /// reason, which the stop of the replica that follows gives health.
+    disk_failure: Mutex<Option<String>>,
     cap: usize,
     cap_bytes: usize,
     /// What the replica counts of its work, read by whoever asks for the
@@ -249,6 +252,7 @@ impl<A: App> GroupInbox<A> {
             installed: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             failure: Mutex::new(None),
+            disk_failure: Mutex::new(None),
             cap: cap.max(1),
             cap_bytes,
             counts: AtomicGroupStats::new(disk),
@@ -299,6 +303,20 @@ impl<A: App> GroupInbox<A> {
             return None;
         }
         lock(&self.failure).clone()
+    }
+
+    /// The disk thread's side: an operation failed, for `why`. The first
+    /// reason is kept.
+    fn disk_failed(&self, why: &str) {
+        let mut held = lock(&self.disk_failure);
+        if held.is_none() {
+            *held = Some(why.to_string());
+        }
+    }
+
+    /// Why the disk thread failed an operation, if it has.
+    fn disk_failure(&self) -> Option<String> {
+        lock(&self.disk_failure).clone()
     }
 
     /// Asks for a copy of the standby that has applied up to `at`.
@@ -877,9 +895,20 @@ fn disk_run<A: App>(
                 if given.woke {
                     counts.disk_side.wake.record(waited);
                 }
-                run_from(&mut store, &counts.disk, given.op, began, &part.stall)
+                let report = run_from(&mut store, &counts.disk, given.op, began, &part.stall);
+                if report.0 == DiskDone::Failed {
+                    inbox.disk_failed(
+                        store
+                            .failure()
+                            .unwrap_or("an operation of the store failed"),
+                    );
+                }
+                report
             }
-            None => (DiskDone::Failed, began),
+            None => {
+                inbox.disk_failed("an operation for the disk found the disk thread's queue full");
+                (DiskDone::Failed, began)
+            }
         };
         part.note_resubmits(&mut resubmits);
         lock(&inbox.disk).push_back(report);
@@ -1605,13 +1634,18 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
     }
 
-    /// Reports the partition stopped once its replica has: a write or a
-    /// sync failed. The member refuses every request from then on.
+    /// Reports the partition stopped once its replica has: an operation of
+    /// its disk failed, which the reason names, with the error the store
+    /// met. The member refuses every request from then on.
     fn report_stop(&mut self) {
         if self.reported_stop || self.replica.role() != Role::Stopped {
             return;
         }
-        self.stopped("the replica stopped after a write or a sync failed".to_string());
+        let reason = match self.inbox.disk_failure() {
+            Some(why) => format!("the replica stopped: {why}"),
+            None => "the replica stopped after a write or a sync failed".to_string(),
+        };
+        self.stopped(reason);
     }
 
     fn stopped(&mut self, reason: String) {

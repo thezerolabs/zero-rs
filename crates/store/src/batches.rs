@@ -240,6 +240,24 @@ enum Job {
 pub struct Pending {
     job: Job,
     phase: u32,
+    /// What the operation is, for the error that stops the store.
+    what: &'static str,
+}
+
+/// What `op` is, as [`BatchStore::failure`] names it.
+fn what_of(op: &DiskOp) -> &'static str {
+    match op {
+        DiskOp::Append { .. } => "the append of a batch to the log",
+        DiskOp::Replace { .. } => "the write of a batch over a damaged one",
+        DiskOp::Overwrite { .. } => "the write of a batch over one that cannot be read",
+        DiskOp::Truncate { .. } => "the cut of the log",
+        DiskOp::Read { .. } => "a read of a batch",
+        DiskOp::Superblock(_) => "a write of the superblock",
+        DiskOp::Release { .. } => "the release of the log",
+        DiskOp::SnapRead { .. } => "a read of a snapshot",
+        DiskOp::SnapWrite { .. } => "a write of a snapshot received",
+        DiskOp::SnapInstall { .. } => "the install of a snapshot received",
+    }
 }
 
 /// One replica's store, while the replica runs.
@@ -254,6 +272,8 @@ pub struct BatchStore {
     sending: Option<(u64, Box<dyn File>)>,
     superblock: Superblock,
     stopped: bool,
+    /// What stopped the store: the operation that failed and its error.
+    failure: Option<String>,
     stats: StoreStats,
     held: Vec<Held>,
     tracked: bool,
@@ -379,6 +399,7 @@ impl BatchStore {
             sending: None,
             superblock,
             stopped: false,
+            failure: None,
             stats: StoreStats::default(),
             held,
             tracked: false,
@@ -406,12 +427,23 @@ impl BatchStore {
         if !self.tracked {
             self.held.clear();
         }
+        let what = what_of(&op);
         let job = if self.stopped {
             Job::Failed
         } else {
-            self.job(op).unwrap_or(Job::Failed)
+            match self.job(op) {
+                Ok(job) => job,
+                Err(e) => {
+                    self.failed_with(what, &e);
+                    Job::Failed
+                }
+            }
         };
-        Pending { job, phase: 0 }
+        Pending {
+            job,
+            phase: 0,
+            what,
+        }
     }
 
     /// Takes the next phase of `pending`. Returns its report once it is
@@ -421,7 +453,10 @@ impl BatchStore {
         let done = match self.phase(&mut pending.job, pending.phase) {
             Ok(None) => return None,
             Ok(Some(done)) => done,
-            Err(_) => DiskDone::Failed,
+            Err(e) => {
+                self.failed_with(pending.what, &e);
+                DiskDone::Failed
+            }
         };
         if done == DiskDone::Failed && !self.stopped {
             self.stats.failed += 1;
@@ -443,6 +478,19 @@ impl BatchStore {
     /// Whether the store has stopped after a failure.
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Why the store stopped, once it has: the operation that failed and
+    /// the error it met, as text for an operator.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// Keeps the first failure, for [`BatchStore::failure`].
+    fn failed_with(&mut self, what: &str, e: &io::Error) {
+        if self.failure.is_none() {
+            self.failure = Some(format!("{what} failed: {e}"));
+        }
     }
 
     /// What the store has done.
@@ -1553,6 +1601,41 @@ mod tests {
         disk.crash();
         let (_, found, _) = boot(&disk);
         assert_eq!(found.superblock, Some(next));
+    }
+
+    /// A store that stops says why: the operation that failed and the error
+    /// it met, the first one, which a failure after it does not replace.
+    #[test]
+    fn a_store_that_stops_says_which_operation_failed_and_how() {
+        let disk = formatted(1322);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 2, b"kept");
+        assert_eq!(store.failure(), None);
+        let parent = check_batch(&frames[1]).unwrap().hash();
+        let (three, _) = frame(3, parent, b"refused");
+        disk.fail_next_creates_in(LOG, 1);
+        let op = DiskOp::Append {
+            first: 3,
+            frame: three,
+        };
+        assert_eq!(store.run(op), DiskDone::Failed);
+        let why = store.failure().expect("why the store stopped").to_string();
+        assert!(why.contains("the append of a batch"), "{why}");
+        assert!(why.contains("simulated create failure"), "{why}");
+        let state = SuperblockState {
+            cluster_id: 9,
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Failed);
+        assert_eq!(store.failure(), Some(why.as_str()));
+        drop(store);
+
+        let (mut store, _, _) = boot(&disk);
+        disk.fail_next_creates_in(META, 1);
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Failed);
+        let why = store.failure().expect("why the store stopped");
+        assert!(why.contains("a write of the superblock"), "{why}");
+        assert!(why.contains("simulated create failure"), "{why}");
     }
 
     /// A superblock write whose sync failed leaves a copy the disk may not
