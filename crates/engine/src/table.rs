@@ -2342,6 +2342,133 @@ mod tests {
         assert!(next_command(&mut t, 256).is_some(), "{:?}", t.short());
     }
 
+    /// The five operations of path 1 on the engine's table alone, at its
+    /// size by default, with 4,096 keys of each table resident as there: a
+    /// read, a counter's count, a put, an add and a put of another table at
+    /// each position, R moved on every thousand, as the standby's versions
+    /// move it, and the hand asked for room before each. Beside it, each
+    /// call alone. Reported by the timing turn (path 1's parts); here it is
+    /// only printed.
+    #[test]
+    fn the_five_operations_on_the_table_alone() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITEMS: TableId = TableId(1);
+        const TAGS: TableId = TableId(2);
+        const COUNTS: TableId = TableId(3);
+        let specs = [
+            TableSpec::records(ITEMS, "items"),
+            TableSpec::records(TAGS, "tags").point_only(),
+            TableSpec::counters(COUNTS, "counts", 1),
+        ];
+        let sizes = Sizes {
+            bytes: 256 << 20,
+            pin_bytes: 128 << 20,
+            range_slots: 1024,
+        };
+        let mut t = Table::new(&specs, sizes);
+        let name = |what: &str, i: usize| format!("{what}-{i:08}").into_bytes();
+        let keys: Vec<[Vec<u8>; 3]> = (0..4096)
+            .map(|i| [name("item", i), name("count", i), name("tag", i)])
+            .collect();
+        for [item, counter, tag] in &keys {
+            assert!(t.install(ITEMS, item, None, Lsn::ZERO));
+            assert!(t.install(COUNTS, counter, None, Lsn::ZERO));
+            assert!(t.install(TAGS, tag, None, Lsn::ZERO));
+        }
+        let ops = if cfg!(debug_assertions) {
+            20_000
+        } else {
+            4_000_000
+        };
+        let mut lsn = 0u64;
+        // One command's five calls at the next position.
+        let mut five = |t: &mut Table, i: usize, room: bool| {
+            let [item, counter, tag] = &keys[i % keys.len()];
+            lsn += 1;
+            if lsn.is_multiple_of(1000) {
+                t.advance(Lsn(lsn - 1));
+            }
+            if room {
+                assert!(t.make_room(3));
+            }
+            let n = match t.get(ITEMS, item) {
+                Look::Known(v) => v.map_or(0, |v| v.len() as u64),
+                Look::Unknown => panic!("resident"),
+            };
+            let mut lanes = [0i128; 1];
+            assert!(matches!(
+                t.count(COUNTS, counter, &mut lanes),
+                Look::Known(_)
+            ));
+            t.put(ITEMS, item, &(n + 1).to_le_bytes(), Lsn(lsn));
+            t.add(COUNTS, counter, &[1], Lsn(lsn));
+            t.put(TAGS, tag, &n.to_le_bytes(), Lsn(lsn));
+        };
+        for i in 0..2 * keys.len() {
+            five(&mut t, i, true);
+        }
+        let start = Instant::now();
+        for i in 0..ops {
+            five(&mut t, i, true);
+        }
+        let whole = start.elapsed().as_nanos() as f64 / ops as f64;
+        let start = Instant::now();
+        for i in 0..ops {
+            five(&mut t, i, false);
+        }
+        let no_room = start.elapsed().as_nanos() as f64 / ops as f64;
+        // Each call alone, over the same keys in the same order.
+        let each = |f: &mut dyn FnMut(usize)| {
+            let start = Instant::now();
+            for i in 0..ops {
+                f(i);
+            }
+            start.elapsed().as_nanos() as f64 / ops as f64
+        };
+        let get = each(&mut |i| {
+            black_box(t.get(ITEMS, &keys[i % keys.len()][0]));
+        });
+        let count = each(&mut |i| {
+            let mut lanes = [0i128; 1];
+            black_box(t.count(COUNTS, &keys[i % keys.len()][1], &mut lanes));
+        });
+        let mut at = lsn;
+        let mut put = |table: TableId, which: usize| {
+            let t = &mut t;
+            each(&mut |i| {
+                at += 1;
+                if at.is_multiple_of(1000) {
+                    t.advance(Lsn(at - 1));
+                }
+                t.put(
+                    table,
+                    &keys[i % keys.len()][which],
+                    &at.to_le_bytes(),
+                    Lsn(at),
+                );
+            })
+        };
+        let put_item = put(ITEMS, 0);
+        let put_tag = put(TAGS, 2);
+        let add = each(&mut |i| {
+            at += 1;
+            if at.is_multiple_of(1000) {
+                t.advance(Lsn(at - 1));
+            }
+            t.add(COUNTS, &keys[i % keys.len()][1], &[1], Lsn(at));
+        });
+        println!(
+            "timing: the five operations on the engine's table alone, {} keys of each table, \
+             {ops} commands: {whole:.0} ns a command with the hand asked for room before each, \
+             {no_room:.0} ns without; each call alone: a read {get:.0} ns, a count {count:.0} \
+             ns, a put of an item {put_item:.0} ns, of a tag {put_tag:.0} ns, an add {add:.0} \
+             ns",
+            keys.len()
+        );
+    }
+
     /// A store call through the trait object `decide` is given, against the
     /// same call on the type itself, for a key the table holds: what the
     /// object adds. Reported by the timing turn (T: at most 2 ns); here it

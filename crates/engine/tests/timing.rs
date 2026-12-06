@@ -20,11 +20,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zr_core::{App, Log, LogReader, Lsn, StateStore, StateVersion, Timestamp, limits};
+use zr_core::{
+    App, ApplyCtx, CodecError, DecideCtx, Log, LogReader, Lsn, PartitionId, QueryCtx, ReadSet,
+    StateStore, StateVersion, TableSpec, Timestamp, limits,
+};
 use zr_state::MemStore;
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{self, Ledger};
-use zr_testkit::shelf::{COUNTS, Command, ITEMS, Shelf, TAGS};
+use zr_testkit::shelf::{Answer, COUNTS, Command, Fact, ITEMS, Query, Shelf, TAGS};
 
 use zero_rs_engine::{Caller, Core, Engine, EngineConfig, Outcome};
 
@@ -722,48 +725,237 @@ fn path_1_parts() {
     );
 }
 
+/// The shelf, with the five operations' two reads, or their three writes,
+/// left out: `decide` makes the same three facts, with the same
+/// allocations, and the record is the same length; only the store's calls
+/// differ. With `standby` false the standby, which applies as a replay,
+/// writes nothing, so that its work on the same thread leaves the caches
+/// as the engine left them. Path 1's parts by difference.
+struct Split {
+    shelf: Shelf,
+    reads: bool,
+    writes: bool,
+    standby: bool,
+}
+
+impl App for Split {
+    type Command = Command;
+    type Query = Query;
+    type Fact = Fact;
+    type Reply = u64;
+    type Answer = Answer;
+    type Rejection = String;
+    type State = u64;
+
+    fn init(&self, partition: PartitionId) -> u64 {
+        self.shelf.init(partition)
+    }
+
+    fn decide(
+        &self,
+        state: &u64,
+        command: &Command,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<Fact>,
+    ) -> Result<u64, String> {
+        match command {
+            Command::Five { item, counter, tag } if !self.reads => {
+                let n = 0u64;
+                facts.push(Fact::Item(
+                    item.clone(),
+                    n.wrapping_add(1).to_le_bytes().to_vec(),
+                ));
+                facts.push(Fact::Added(counter.clone(), 1));
+                facts.push(Fact::Tag(tag.clone(), n.to_le_bytes().to_vec()));
+                Ok(n)
+            }
+            _ => self.shelf.decide(state, command, ctx, facts),
+        }
+    }
+
+    fn apply(&self, state: &mut u64, fact: &Fact, ctx: &mut ApplyCtx<'_>) {
+        if self.writes && (self.standby || !ctx.replay) {
+            self.shelf.apply(state, fact, ctx);
+        } else {
+            *state += 1;
+        }
+    }
+
+    fn query(&self, state: &u64, query: &Query, ctx: &QueryCtx<'_>) -> Answer {
+        self.shelf.query(state, query, ctx)
+    }
+
+    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
+        self.shelf.encode_fact(fact, out);
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
+        self.shelf.decode_fact(bytes)
+    }
+
+    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+        self.shelf.encode_reply(reply, out);
+    }
+
+    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+        self.shelf.decode_reply(bytes)
+    }
+
+    fn tables(&self) -> &[TableSpec] {
+        self.shelf.tables()
+    }
+
+    fn prefetch(&self, command: &Command, key: &[u8], reads: &mut ReadSet) {
+        if self.reads {
+            self.shelf.prefetch(command, key, reads);
+        }
+    }
+
+    fn prefetch_query(&self, query: &Query, key: &[u8], reads: &mut ReadSet) {
+        self.shelf.prefetch_query(query, key, reads);
+    }
+
+    fn apply_reads(&self, fact: &Fact, reads: &mut ReadSet) {
+        self.shelf.apply_reads(fact, reads);
+    }
+}
+
+/// Path 1's parts by difference: the five operations' command decided by
+/// the engine alone with its two reads and three writes left out, with the
+/// reads alone, with the writes alone, and whole, and whole with the
+/// standby writing nothing; beside the ledger's deposit, with no table. The
+/// same facts, allocations and record in the arms of the shelf: what is
+/// between them is the store's calls, and what the standby's own writes,
+/// run on the same thread between the engine's turns, leave the engine to
+/// fetch again. Each command's nanoseconds at the median of the rounds, the
+/// arms taking turns at going first. Printed.
+#[test]
+fn path_1_split() {
+    let rounds = rounds();
+    let split = |reads: bool, writes: bool, standby: bool| {
+        let mut alone = Alone::new(Split {
+            shelf: Shelf::new(),
+            reads,
+            writes,
+            standby,
+        });
+        alone.warm(&five);
+        alone.warm(&five);
+        alone.rate(&five)
+    };
+    let mut arms: [Vec<f64>; 6] = Default::default();
+    for round in 0..rounds {
+        let mut order = [0, 1, 2, 3, 4, 5];
+        order.rotate_left(round % 6);
+        for arm in order {
+            let rate = match arm {
+                0 => {
+                    let mut alone = Alone::new(Ledger);
+                    alone.warm(&deposit);
+                    alone.warm(&deposit);
+                    alone.rate(&deposit)
+                }
+                1 => split(false, false, true),
+                2 => split(true, false, true),
+                3 => split(false, true, true),
+                4 => split(true, true, true),
+                _ => split(true, true, false),
+            };
+            arms[arm].push(1e9 / rate);
+        }
+    }
+    let [ledger, none, reads, writes, both, quiet] = arms.map(|mut v| median(&mut v));
+    println!(
+        "timing: path 1 split, the engine alone, ns a command at the median of {rounds} rounds \
+         (low to high): the ledger's deposit, no table, {:.0} ({:.0} to {:.0}); the five \
+         operations' facts with no read and no write {:.0} ({:.0} to {:.0}); with the two \
+         reads {:.0} ({:.0} to {:.0}); with the three writes {:.0} ({:.0} to {:.0}); with both \
+         {:.0} ({:.0} to {:.0}); with both and the standby writing nothing {:.0} ({:.0} to \
+         {:.0}); so the facts and the record over the deposit {:.0}, the reads {:.0}, the writes \
+         {:.0} (with the reads {:.0}; with the reads and the standby writing nothing {:.0}), the \
+         standby's writes on the same thread {:.0}",
+        ledger.0,
+        ledger.1,
+        ledger.2,
+        none.0,
+        none.1,
+        none.2,
+        reads.0,
+        reads.1,
+        reads.2,
+        writes.0,
+        writes.1,
+        writes.2,
+        both.0,
+        both.1,
+        both.2,
+        quiet.0,
+        quiet.1,
+        quiet.2,
+        none.0 - ledger.0,
+        reads.0 - none.0,
+        writes.0 - none.0,
+        both.0 - reads.0,
+        quiet.0 - reads.0,
+        both.0 - quiet.0
+    );
+}
+
 /// Path 1's tail: the five operations one at a time, each tagged with
 /// whether the standby handed the engine a version just before it, and
 /// with what the engine evicted, loaded and missed while it ran; what
 /// share of all, of the slowest 1% and of the slowest 0.1% carry each tag.
 /// Then the same with the standby following after every 64 commands in
 /// place of every one: the ledger's arm has no tables, so its standby
-/// never runs between its commands. Printed.
+/// never runs between its commands. Then after every one again with the
+/// standby writing nothing ([`Split`]), so that its work leaves the caches
+/// as the engine left them. Printed.
 #[test]
 fn path_1_tail() {
     let n = if long() { 200_000 } else { 2_000 };
     for every in [1, 64] {
-        let mut alone = Alone::new(Shelf::new());
-        alone.warm(&five);
-        let mut samples = alone.one_at_a_time_tagged(&five, n, every);
-        samples.sort_by_key(|s| s.nanos);
-        let len = samples.len();
-        let q = |f: f64| samples[((len - 1) as f64 * f).round() as usize].nanos as f64 / 1000.0;
-        let share = |from: usize| {
-            let top = &samples[from..];
-            let pct = |n: usize| 100.0 * n as f64 / top.len() as f64;
-            format!(
-                "{} of them, {:.1}% after a version, {:.1}% evicting, {:.1}% with a load, \
-                 {:.1}% missing",
-                top.len(),
-                pct(top.iter().filter(|s| s.version).count()),
-                pct(top.iter().filter(|s| s.evicted > 0).count()),
-                pct(top.iter().filter(|s| s.loads > 0).count()),
-                pct(top.iter().filter(|s| s.misses > 0).count())
-            )
-        };
-        println!(
-            "timing: path 1's tail, the five operations one at a time, the standby following \
-             after every {every}: p50 {:.2} us, p99 {:.2} us, p99.9 {:.2} us; all: {}; the \
-             slowest 1%: {}; the slowest 0.1%: {}",
-            q(0.5),
-            q(0.99),
-            q(0.999),
-            share(0),
-            share(len - len / 100),
-            share(len - len / 1000)
-        );
+        tail(Alone::new(Shelf::new()), n, every, "");
     }
+    let quiet = Split {
+        shelf: Shelf::new(),
+        reads: true,
+        writes: true,
+        standby: false,
+    };
+    tail(Alone::new(quiet), n, 1, ", writing nothing");
+}
+
+/// One line of [`path_1_tail`].
+fn tail<A: App<Command = Command>>(mut alone: Alone<A>, n: u64, every: u64, standby: &str) {
+    alone.warm(&five);
+    let mut samples = alone.one_at_a_time_tagged(&five, n, every);
+    samples.sort_by_key(|s| s.nanos);
+    let len = samples.len();
+    let q = |f: f64| samples[((len - 1) as f64 * f).round() as usize].nanos as f64 / 1000.0;
+    let share = |from: usize| {
+        let top = &samples[from..];
+        let pct = |n: usize| 100.0 * n as f64 / top.len() as f64;
+        format!(
+            "{} of them, {:.1}% after a version, {:.1}% evicting, {:.1}% with a load, \
+             {:.1}% missing",
+            top.len(),
+            pct(top.iter().filter(|s| s.version).count()),
+            pct(top.iter().filter(|s| s.evicted > 0).count()),
+            pct(top.iter().filter(|s| s.loads > 0).count()),
+            pct(top.iter().filter(|s| s.misses > 0).count())
+        )
+    };
+    println!(
+        "timing: path 1's tail, the five operations one at a time, the standby following \
+         after every {every}{standby}: p50 {:.2} us, p99 {:.2} us, p99.9 {:.2} us; all: {}; \
+         the slowest 1%: {}; the slowest 0.1%: {}",
+        q(0.5),
+        q(0.99),
+        q(0.999),
+        share(0),
+        share(len - len / 100),
+        share(len - len / 1000)
+    );
 }
 
 /// Path 3's parts: the records of path 3 applied through the standby's
