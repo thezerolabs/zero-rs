@@ -286,6 +286,9 @@ struct Shared {
     /// The first position a reader may ask for: the one after the last
     /// released.
     start: AtomicU64,
+    /// The last position held in the segments (`0` when empty, `u64::MAX` when
+    /// the last segment batch has no known end).
+    seg_end: AtomicU64,
     /// The index of each segment, in order. The store takes the lock when
     /// a segment is added, removed or given a new index; a reader when it
     /// moves to another segment, or finds nothing where it looked.
@@ -1221,8 +1224,11 @@ impl SegmentStore {
                 },
             ));
         }
-        let park = log.subdir(PARK)?;
-        refuse_legacy(&*park)?;
+        match log.open_subdir(PARK) {
+            Ok(existing) => refuse_legacy(&*existing)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let mut stats = BootStats::default();
         let mut superblock = match Superblock::open(meta.clone()) {
             Ok(sb) => sb,
@@ -1243,6 +1249,7 @@ impl SegmentStore {
         if trusted && state.cluster_id != shape.cluster_id {
             return Err(unsound("the superblock is of another cluster"));
         }
+        let park = log.subdir(PARK)?;
         let base = if trusted { state.base.0 } else { 0 };
         let layout = shape.layout;
         let unit = shape.unit();
@@ -1548,6 +1555,7 @@ impl SegmentStore {
             layout,
             segment_bytes: u64::from(shape.segment_units()).saturating_mul(layout.unit() as u64),
             start: AtomicU64::new(1),
+            seg_end: AtomicU64::new(0),
             segs: Mutex::new(Vec::new()),
             park,
             parked: AtomicUsize::new(0),
@@ -1859,9 +1867,19 @@ impl SegmentStore {
     }
 
     /// Gives readers the list of segments as it is now.
+    fn publish_end(&self) {
+        let end = if self.open {
+            u64::MAX
+        } else {
+            self.last.unwrap_or(0)
+        };
+        self.shared.seg_end.store(end, Ordering::Release);
+    }
+
     fn publish(&self) {
         let list = self.segs.iter().map(|seg| seg.index.clone()).collect();
         *self.shared.segs() = list;
+        self.publish_end();
     }
 
     /// Gives readers the park as it is now and refreshes the park counters.
@@ -3420,6 +3438,8 @@ impl SegmentStore {
         }
         if gone > 0 || relabelled {
             self.publish();
+        } else if all {
+            self.publish_end();
         }
         (ios, hidden, leftovers)
     }
@@ -3830,6 +3850,7 @@ impl SegmentStore {
                 }
                 self.open = false;
                 self.tail = Some(tail);
+                self.publish_end();
                 match kind {
                     AppendAs::Append => {
                         self.stats.appended += 1;
@@ -3934,6 +3955,7 @@ impl SegmentStore {
                     self.last = Some(header.last().0);
                     self.hash = Some(header.hash());
                     self.open = false;
+                    self.publish_end();
                 } else if ends && rest.is_none() && self.last == Some(header.last().0) {
                     self.hash = Some(header.hash());
                 }
@@ -4400,10 +4422,10 @@ impl SegmentReader {
             return Ok(Got::Nothing);
         }
         let view = self.shared.park_view();
-        let Some((&first, &last)) = view.range(..=lsn).next_back() else {
+        let Some((&first, &entry)) = view.range(..=lsn).next_back() else {
             return Ok(Got::Nothing);
         };
-        if last.is_some_and(|last| last < lsn) {
+        if entry.last.is_some_and(|last| last < lsn) {
             return Ok(Got::Nothing);
         }
         let file = match self.shared.park.open(&batch_file(first)) {
@@ -4433,7 +4455,7 @@ impl SegmentReader {
         }
         let view = self.shared.park_view();
         view.get(&first)
-            .is_some_and(|last| last.is_some_and(|last| last < lsn))
+            .is_some_and(|entry| entry.last.is_some_and(|last| last < lsn))
     }
 
     /// Reads the batch that holds `lsn` into the buffer and returns what
@@ -4543,15 +4565,33 @@ impl LogReader for SegmentReader {
         if from == Lsn(u64::MAX) {
             return Some(0);
         }
-        let segs = self.shared.segs();
-        if segs.is_empty() {
-            return Some(0);
+        let seg_bytes = {
+            let segs = self.shared.segs();
+            let seg_end = self.shared.seg_end.load(Ordering::Acquire);
+            if segs.is_empty() || from.0 > seg_end {
+                0
+            } else {
+                let start = segs
+                    .partition_point(|s| s.first <= from.0)
+                    .saturating_sub(1);
+                let count = (segs.len() - start) as u64;
+                count.saturating_mul(self.shared.segment_bytes)
+            }
+        };
+        let mut park_bytes = 0u64;
+        if self.shared.parked.load(Ordering::Acquire) != 0 {
+            let view = self.shared.park_view();
+            let mut iter = view.iter().peekable();
+            while let Some((_, &entry)) = iter.next() {
+                let end = entry
+                    .last
+                    .or_else(|| iter.peek().map(|&(&next, _)| next.saturating_sub(1)));
+                if end.is_none_or(|end| end >= from.0) {
+                    park_bytes = park_bytes.saturating_add(entry.bytes);
+                }
+            }
         }
-        let start = segs
-            .partition_point(|s| s.first <= from.0)
-            .saturating_sub(1);
-        let count = (segs.len() - start) as u64;
-        Some(count.saturating_mul(self.shared.segment_bytes))
+        Some(seg_bytes.saturating_add(park_bytes))
     }
 }
 
@@ -11669,6 +11709,7 @@ mod tests {
         assert_eq!(reader.held_bytes(Lsn(5)), Some(2 * seg_bytes));
         assert_eq!(reader.held_bytes(Lsn(8)), Some(2 * seg_bytes));
         assert_eq!(reader.held_bytes(Lsn(9)), Some(seg_bytes));
+        assert_eq!(reader.held_bytes(Lsn(10)), Some(0));
         assert_eq!(reader.held_bytes(Lsn(u64::MAX)), Some(0));
 
         // Releasing through 4 drops the first segment.
@@ -11677,6 +11718,19 @@ mod tests {
         assert_eq!(reader.held_bytes(Lsn(1)), Some(2 * seg_bytes));
         assert_eq!(reader.held_bytes(Lsn(5)), Some(2 * seg_bytes));
         assert_eq!(reader.held_bytes(Lsn(9)), Some(seg_bytes));
+        assert_eq!(reader.held_bytes(Lsn(10)), Some(0));
+
+        // Parked batches above the segments are included when at or past `from`.
+        let (f11, _) = frame(11, 0x11, b"parked-eleven");
+        drop(store);
+        park_at(&disk, 11, Some(&f11));
+        let (store, _, _) = boot(&disk);
+        let reader = store.reader();
+        let park_len = BATCH_AT + f11.len() as u64;
+        assert_eq!(reader.held_bytes(Lsn(9)), Some(seg_bytes + park_len));
+        assert_eq!(reader.held_bytes(Lsn(10)), Some(park_len));
+        assert_eq!(reader.held_bytes(Lsn(11)), Some(park_len));
+        assert_eq!(reader.held_bytes(Lsn(12)), Some(0));
     }
 
     #[test]
@@ -12055,7 +12109,12 @@ mod tests {
         let (f4, _) = frame(4, h2, b"gap-torn");
         let (f6, _) = frame(6, 0x66, b"later-intact");
         drop(store);
-        park_raw(&disk, 4, &[&[0; 512][..], &f4[..f4.len() - 1]].concat());
+        let dir = disk.dir(PARKED);
+        let mut part = dir.create(&crate::batches::part_file(4)).unwrap();
+        part.write_at(0, &[&[0; 512][..], &f4[..f4.len() - 1]].concat())
+            .unwrap();
+        part.sync().unwrap();
+        dir.sync().unwrap();
         park_at(&disk, 6, Some(&f6));
         disk.crash();
 

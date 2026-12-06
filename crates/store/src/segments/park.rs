@@ -89,9 +89,17 @@ pub(super) struct Parked {
     pub(super) since: u64,
 }
 
+/// One parked batch as a reader sees it: its last position when its header is
+/// known, and its file size in bytes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct ViewEntry {
+    pub(super) last: Option<u64>,
+    pub(super) bytes: u64,
+}
+
 /// What a reader is given of the park: the first position of each parked
-/// batch, with its last where its header says it.
-pub(super) type View = BTreeMap<u64, Option<u64>>;
+/// batch, with its last position where its header says it and its file size.
+pub(super) type View = BTreeMap<u64, ViewEntry>;
 
 /// The batches the park holds, by their first positions. None overlaps
 /// the segments: each lies above the end of what they hold.
@@ -112,10 +120,17 @@ impl Park {
 
     /// What a reader is given of it.
     pub(super) fn view(&self) -> View {
-        let last = |parked: &Parked| parked.header.map(|h| h.last().0);
         self.entries
             .iter()
-            .map(|(first, parked)| (*first, last(parked)))
+            .map(|(first, parked)| {
+                (
+                    *first,
+                    ViewEntry {
+                        last: parked.header.map(|h| h.last().0),
+                        bytes: parked.bytes,
+                    },
+                )
+            })
             .collect()
     }
 }
@@ -284,6 +299,8 @@ pub(super) fn walk(
     let base = ends.base;
     let after = base.saturating_add(1);
     let mut relabelled_from: Option<u64> = None;
+    let mut relabelled_copied_from: Option<u64> = None;
+    let mut relabelled_uncopied = false;
     if let Some(i) = entries.iter().rposition(|e| e.first <= base)
         && entries[i].header.is_none()
         && ends_of[i].is_none_or(|end| end > base)
@@ -294,11 +311,35 @@ pub(super) fn walk(
             MarkPolicy::BelowHighest => highest.is_some_and(|hi| after <= hi),
             MarkPolicy::None => false,
         };
-        walked.ios.push(Io::ParkRename {
-            from,
-            to: after,
-            mark,
-        });
+        if mark_read.set.contains(&from) {
+            let bytes = read_all(&*dir.open(&batch_file(from))?)?;
+            match copy_into_part(dir, after, None, &bytes) {
+                Ok(copied_len) => {
+                    dir.rename(&part_file(after), &batch_file(after))?;
+                    walked.ios.push(Io::ParkSync);
+                    entries[i].bytes = copied_len;
+                    relabelled_copied_from = Some(from);
+                    walked.in_doubt += 1;
+                }
+                Err(e) if no_room(&e) => {
+                    walked.ios.push(Io::ParkRename {
+                        from,
+                        to: after,
+                        mark,
+                    });
+                    entries[i].intact = false;
+                    relabelled_uncopied = true;
+                    walked.uncopied += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            walked.ios.push(Io::ParkRename {
+                from,
+                to: after,
+                mark,
+            });
+        }
         relabelled_from = Some(from);
         entries[i].first = after;
         entries[i].relabelled = true;
@@ -338,12 +379,20 @@ pub(super) fn walk(
         }
     }
     let kept_firsts: BTreeSet<u64> = kept.iter().map(|e| e.first).collect();
+    let relabel_settled = relabelled_from.is_some() && !relabelled_uncopied;
     let mut remaining: BTreeSet<u64> = mark_read
         .set
         .iter()
         .copied()
-        .filter(|f| kept_firsts.contains(f) && Some(*f) != relabelled_from)
+        .filter(|f| {
+            kept_firsts.contains(f)
+                && Some(*f) != relabelled_from
+                && !(relabel_settled && *f == after)
+        })
         .collect();
+    if relabelled_uncopied && kept_firsts.contains(&after) {
+        remaining.insert(after);
+    }
     let last_first = kept.last().map(|e| e.first);
     for entry in &mut kept {
         if entry.relabelled || !remaining.contains(&entry.first) {
@@ -370,6 +419,11 @@ pub(super) fn walk(
             }
             Err(e) => return Err(e),
         }
+    }
+    if let Some(from) = relabelled_copied_from
+        && from != after
+    {
+        gone.push(from);
     }
     gone.sort_unstable();
     walked
