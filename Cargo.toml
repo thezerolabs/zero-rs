@@ -67,3 +67,35 @@ debug = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The slowest tests spend their time in the code of these crates: simulated disks, crash matrices,
+# every history up to a size, and the replicas that the simulations run. Built at opt-level 0 that
+# code runs four to thirteen times slower. The other crates, whose tests mostly wait or which cost
+# more to build at 1 than they save, stay at 0. Debug assertions and overflow checks stay on. This
+# is the profile of `cargo test` only; `cargo build` and the release build are as they were.
+[profile.test.package.zero-rs-base]
+opt-level = 1
+
+[profile.test.package.zero-rs-io]
+opt-level = 1
+
+[profile.test.package.zero-rs-core]
+opt-level = 1
+
+[profile.test.package.zero-rs-wal]
+opt-level = 1
+
+[profile.test.package.zero-rs-cluster]
+opt-level = 1
+
+[profile.test.package.zero-rs-store]
+opt-level = 1
+
+[profile.test.package.zero-rs-blob]
+opt-level = 1
+
+[profile.test.package.zero-rs-testkit]
+opt-level = 1
+
+[profile.test.package.zero-rs-engine]
+opt-level = 1
