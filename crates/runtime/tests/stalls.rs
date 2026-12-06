@@ -838,7 +838,7 @@ fn a_stall_after_shorter_than_ten_milliseconds_is_refused() {
 #[test]
 fn a_runtime_cannot_open_the_storage_of_one_that_runs() {
     let (path, root) = system_dir("in-use");
-    let first = start(root, false);
+    let first = start_with(root, false, |c| c.shutdown_grace = PATIENCE, None).unwrap();
     assert_eq!(deposit(&first.handle(), "a", 1), 1);
     for group in [false, true] {
         let again: Arc<dyn Dir> = StdDir::open(&path, StdOptions::default()).unwrap();
@@ -849,7 +849,13 @@ fn a_runtime_cannot_open_the_storage_of_one_that_runs() {
         }
     }
     first.shutdown();
-    let again = start(StdDir::open(&path, StdOptions::default()).unwrap(), false);
+    let again = start_with(
+        StdDir::open(&path, StdOptions::default()).unwrap(),
+        false,
+        |c| c.shutdown_grace = PATIENCE,
+        None,
+    )
+    .unwrap();
     assert_eq!(deposit(&again.handle(), "a", 2), 2);
     again.shutdown();
     std::fs::remove_dir_all(&path).unwrap();
@@ -1002,7 +1008,7 @@ fn a_second_runtime_of_this_process_is_kept_out_where_the_lock_file_does_not_kee
     for group in [false, true] {
         let (path, root) = system_dir(if group { "own-group" } else { "own" });
         let remote = || DirStorage::new(Arc::new(Remote(root.clone()))).allow_not_local(true);
-        let runtime = match start_on(remote(), group, |_| {}, None) {
+        let runtime = match start_on(remote(), group, |c| c.shutdown_grace = PATIENCE, None) {
             Ok(runtime) => runtime,
             Err(e) => panic!("the runtime did not start on a storage allowed there: {e}"),
         };
@@ -1016,7 +1022,7 @@ fn a_second_runtime_of_this_process_is_kept_out_where_the_lock_file_does_not_kee
             }
         }
         runtime.shutdown();
-        let again = match start_on(remote(), group, |_| {}, None) {
+        let again = match start_on(remote(), group, |c| c.shutdown_grace = PATIENCE, None) {
             Ok(runtime) => runtime,
             Err(e) => panic!("the runtime did not start once the first had shut down: {e}"),
         };
@@ -1089,7 +1095,7 @@ fn a_runtime_on_an_applications_own_directory_holds_the_storage_through_it() {
     for group in [false, true] {
         let (path, root) = system_dir(if group { "app-group" } else { "app" });
         let app = || -> Arc<dyn Dir> { Arc::new(AppDir(root.clone())) };
-        let runtime = start(app(), group);
+        let runtime = start_with(app(), group, |c| c.shutdown_grace = PATIENCE, None).unwrap();
         assert_eq!(deposit(&runtime.handle(), "a", 1), 1);
         for second in [app(), root.clone()] {
             match start_with(second, group, |_| {}, None) {
@@ -1099,7 +1105,7 @@ fn a_runtime_on_an_applications_own_directory_holds_the_storage_through_it() {
             }
         }
         runtime.shutdown();
-        let again = start(app(), group);
+        let again = start_with(app(), group, |c| c.shutdown_grace = PATIENCE, None).unwrap();
         assert_eq!(deposit(&again.handle(), "b", 2), 1);
         again.shutdown();
         std::fs::remove_dir_all(&path).unwrap();
