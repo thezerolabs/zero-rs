@@ -16,8 +16,9 @@
 //! * **Missing bodies:** a [`want`](BlobCopier::want) or
 //!   [`load`](BlobCopier::load) concludes [`BlobOutput::Absent`] (or
 //!   [`RefusalCode::NotFound`]) only once `f + 1` **whole** replicas in every
-//!   active member set (including this replica only when whole and locally
-//!   checked absent while whole) report that they do not hold it.
+//!   active member set (including this replica only when whole continuously
+//!   since issuing the local `stat`) report absence on requests issued at or
+//!   after that waiter was registered.
 //! * **Wholeness sync:** a replica that starts or enters the not-whole state
 //!   (new blob store beside a non-empty log, lost disk, or skipped pin
 //!   checkpoint) still accepts uploads and serves bodies it holds, never sends
@@ -25,14 +26,15 @@
 //!   whole ([`BlobOutput::Whole`]) only after merging complete covering name
 //!   lists from `f + 1` **other** whole replicas in every active member set
 //!   whose pin checkpoints have reached all required starting positions, and
-//!   holding every listed body (unless `f + 1` whole peers confirm a staged
-//!   body has since been swept).
+//!   holding every listed body (unless `f + 1` other whole peers confirm on
+//!   requests issued at or after listing that a listed body — staged or kept —
+//!   is no longer held, so no quorum holds it).
 //!
 //! Every internal table is strictly bounded by [`BlobConfig`] and
 //! [`BlobMembers`]. Failed store operations are never retried: the copier emits
 //! [`BlobOutput::Stopped`] once and ignores all later work.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use zr_base::{Rng, crc32c};
@@ -72,8 +74,11 @@ impl From<BlobKey> for BlobRef {
 /// One replica set, or two overlapping sets during a membership change.
 ///
 /// Quorum is a strict majority (`len / 2 + 1`, which equals `f + 1` for
-/// `2f + 1` replicas). When a second (`next`) set is present, quorum checks
-/// require a majority in **both** sets simultaneously.
+/// `2f + 1` replicas). Transient even-sized sets during reconfiguration are
+/// accepted and require a strict majority (for example, a 2-node set has
+/// quorum `2`, so both replicas must participate and `has_other_quorum` cannot
+/// succeed without a third member). When a second (`next`) set is present,
+/// quorum checks require a majority in **both** sets simultaneously.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlobMembers {
     current: Vec<u16>,
@@ -219,7 +224,7 @@ pub enum BlobStart {
     NotWhole {
         /// Starting pin positions `(partition, lsn)` that each peer's list
         /// must cover. Distinct partition numbers, at most
-        /// `BlobConfig::partitions`.
+        /// [`BlobConfig::partitions`].
         pins: Vec<(u32, u64)>,
     },
 }
@@ -284,7 +289,8 @@ pub enum BlobOp {
     ///
     /// An `expires` of `0` keeps the blob permanently; a non-zero timestamp
     /// stages it until at least that time, keeping permanent status or any
-    /// later expiry if the blob is already stored.
+    /// later expiry if the blob is already stored. The returned
+    /// [`BlobDone::Finished`] expiry must cover `expires`.
     FinishCopy {
         /// Write handle from [`BlobDone::Begun`].
         id: BlobWriteId,
@@ -296,6 +302,9 @@ pub enum BlobOp {
         expires: u64,
     },
     /// Abandon an in-progress incoming copy (`BlobStore::abort`).
+    ///
+    /// The write-concurrency slot remains reserved until the driver reports
+    /// [`BlobDone::Done`] for this operation.
     Abort {
         /// Write handle from [`BlobDone::Begun`].
         id: BlobWriteId,
@@ -324,7 +333,8 @@ pub enum BlobDone {
     /// Result of [`BlobOp::FinishCopy`] when the body passed verification and
     /// is now durable.
     Finished {
-        /// Effective expiry now stored (`0` = kept permanently).
+        /// Effective expiry now stored (`0` = kept permanently); must cover the
+        /// requested `expires`.
         expires: u64,
     },
     /// Result of [`BlobOp::FinishCopy`] when the written length or SHA-256
@@ -420,8 +430,8 @@ pub enum BlobOutput {
     /// whole replicas and holds every listed body; it is now whole.
     Whole,
     /// A peer sent `Have` carrying a tenant-secret `scope` check value that
-    /// differs from this replica's `BlobConfig::scope`. Reported once per peer
-    /// until that peer's scope changes.
+    /// differs from this replica's [`BlobConfig::scope`]. Reported once per
+    /// peer until that peer's scope changes.
     ScopeMismatch {
         /// Sender node number.
         peer: u16,
@@ -450,7 +460,8 @@ pub struct BlobCounters {
     pub loads_absent: u64,
     /// Client loads ended with `Overloaded` on timeout.
     pub loads_timed_out: u64,
-    /// Incoming chunks rejected for CRC-32C failure or SHA-256 mismatch.
+    /// Incoming chunks rejected for CRC-32C failure, SHA-256 mismatch, or
+    /// sub-minimum non-EOF length.
     pub bad_chunks: u64,
     /// Finished copies rejected by the store for length or SHA-256 mismatch.
     pub bad_bodies: u64,
@@ -520,15 +531,97 @@ fn is_strictly_sorted_names(entries: &[BlobName]) -> bool {
         .all(|w| key(&w[0].blob) < key(&w[1].blob))
 }
 
+struct HaveMsg {
+    from: u16,
+    ask: u64,
+    scope: u64,
+    blob: BlobRef,
+    sha256: [u8; 32],
+    expires: u64,
+}
+
+struct ChunkMsg {
+    from: u16,
+    ask: u64,
+    blob: BlobRef,
+    sha256: [u8; 32],
+    expires: u64,
+    offset: u64,
+    crc: u32,
+    chunk: Bytes,
+}
+
+struct NamesReply {
+    from: u16,
+    ask: u64,
+    covers: bool,
+    end: bool,
+    entries: Vec<BlobName>,
+}
+
+struct TaskStatOp {
+    key: BlobKey,
+    from_sync_budget: bool,
+    stat_seq: u64,
+    issued_whole_gen: Option<u64>,
+}
+
+struct HaveStatOp {
+    from: u16,
+    key: BlobKey,
+    stat_seq: u64,
+    issued_whole_gen: Option<u64>,
+}
+
+struct ServeChunkOp {
+    to: u16,
+    ask: u64,
+    blob: BlobRef,
+    offset: u64,
+    requested: usize,
+    issued_whole_gen: Option<u64>,
+}
+
+struct ServeEndOp {
+    to: u16,
+    ask: u64,
+    blob: BlobRef,
+    issued_whole_gen: Option<u64>,
+}
+
+struct ServeNamesOp {
+    to: u16,
+    ask: u64,
+    after: Option<BlobRef>,
+    max: usize,
+    issued_whole_gen: Option<u64>,
+}
+
+struct CopyWriteOp {
+    key: BlobKey,
+    attempt: u64,
+    write_id: BlobWriteId,
+    len: u64,
+}
+
+struct CopyFinishOp {
+    key: BlobKey,
+    attempt: u64,
+    sha256: [u8; 32],
+    requested_expires: u64,
+}
+
 struct Offer {
     blob: BlobRef,
     sha256: [u8; 32],
     expires: u64,
     effective_expires: u64,
+    stat_op: BlobOpId,
     local_confirmed: bool,
     holders: BTreeSet<u16>,
     peer_asks: BTreeMap<u16, u64>,
-    peer_progress: BTreeMap<u16, u64>,
+    /// Next byte offset a peer must reach before extending `deadline` again.
+    peer_next_offset: BTreeMap<u16, u64>,
     peer_last_want: BTreeMap<u16, Nanos>,
     next_send: Nanos,
     deadline: Nanos,
@@ -544,6 +637,7 @@ struct OfferReply {
 
 struct LoadWaiter {
     key: BlobKey,
+    started_seq: u64,
     deadline: Nanos,
 }
 
@@ -576,6 +670,9 @@ impl PeerTrack {
 struct InFlightChunk {
     peer: u16,
     ask: u64,
+    /// Monotonic sequence number when this `ask` was first sent. Preserved on
+    /// same-`ask` retries so a delayed `None` cannot satisfy a newer waiter.
+    sent_seq: u64,
     expected_len: u64,
     backoff: Nanos,
     retry_at: Nanos,
@@ -587,7 +684,7 @@ enum WriteState {
     Beginning,
     Ready { id: BlobWriteId },
     Writing { id: BlobWriteId, len: u64 },
-    Finishing { id: BlobWriteId },
+    Finishing,
 }
 
 struct Transfer {
@@ -638,7 +735,7 @@ impl Transfer {
     fn has_store_op_in_flight(&self) -> bool {
         matches!(
             self.write_state,
-            WriteState::Beginning | WriteState::Writing { .. } | WriteState::Finishing { .. }
+            WriteState::Beginning | WriteState::Writing { .. } | WriteState::Finishing
         )
     }
 
@@ -676,30 +773,42 @@ impl Transfer {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum StatState {
-    /// Initial `Stat` has not been issued yet (used to pace sync name pages).
-    Needed,
-    /// A `Stat` operation is currently in flight.
-    Pending,
-    /// Confirmed absent in local store; `while_whole` indicates whether this
-    /// replica was whole when the `Stat(None)` result arrived.
-    Absent { while_whole: bool },
-    /// Already stored durably with `expires`, kept only because a peer offer
-    /// or sync entry requires a longer expiry.
-    PresentNeedsUpgrade { expires: u64 },
+    /// No local `Stat` result has completed yet for this task.
+    Unchecked,
+    /// Confirmed absent in local store on a `Stat` issued at `stat_seq`.
+    /// `whole_gen` is `Some(g)` only if this replica stayed whole throughout
+    /// that `Stat` in epoch `g`.
+    Absent {
+        whole_gen: Option<u64>,
+        stat_seq: u64,
+    },
+    /// Observed present locally with a shorter expiry than an active offer or
+    /// sync entry required. Never trusted to short-circuit future `want`/`load`
+    /// or `on_names` calls because a staged blob may be swept concurrently.
+    PresentNeedsUpgrade,
 }
 
 struct FetchTask {
     blob: BlobRef,
     stat_state: StatState,
-    is_wanted: bool,
+    /// Exact in-flight `(BlobOpId, issued_stat_seq)` for `TaskStat`, if any.
+    pending_stat: Option<(BlobOpId, u64)>,
+    /// Whether this task is waiting for a paced sync `Stat` (counted in
+    /// `BlobCopier::needed_stat_count`).
+    needs_paced_stat: bool,
+    /// Whether another immediate `TaskStat` must be emitted once `pending_stat`
+    /// completes (because a newer waiter arrived or `whole_gen` changed).
+    needs_restat: bool,
+    want_started_seq: Option<u64>,
     load_ids: BTreeSet<u64>,
     offer_reply: BTreeMap<u16, OfferReply>,
-    is_sync: bool,
+    sync_started_seq: Option<u64>,
     sync_min_expires: Option<u64>,
     min_expires: Option<u64>,
     have_sha256: Option<[u8; 32]>,
     known_holders: BTreeSet<u16>,
-    none_from: BTreeSet<u16>,
+    /// Whole-replica `BlobBody::None` votes: `peer -> max Want sent_seq`.
+    none_from: BTreeMap<u16, u64>,
     peer_track: BTreeMap<u16, PeerTrack>,
     rr_offset: usize,
     ready_at: Nanos,
@@ -711,15 +820,18 @@ impl FetchTask {
         Self {
             blob,
             stat_state,
-            is_wanted: false,
+            pending_stat: None,
+            needs_paced_stat: false,
+            needs_restat: false,
+            want_started_seq: None,
             load_ids: BTreeSet::new(),
             offer_reply: BTreeMap::new(),
-            is_sync: false,
+            sync_started_seq: None,
             sync_min_expires: None,
             min_expires: None,
             have_sha256: None,
             known_holders: BTreeSet::new(),
-            none_from: BTreeSet::new(),
+            none_from: BTreeMap::new(),
             peer_track: BTreeMap::new(),
             rr_offset,
             ready_at: now,
@@ -727,36 +839,109 @@ impl FetchTask {
         }
     }
 
+    fn is_wanted(&self) -> bool {
+        self.want_started_seq.is_some()
+    }
+
+    fn is_sync(&self) -> bool {
+        self.sync_started_seq.is_some()
+    }
+
     fn has_waiters(&self) -> bool {
-        self.is_wanted || !self.load_ids.is_empty() || !self.offer_reply.is_empty() || self.is_sync
+        self.is_wanted()
+            || !self.load_ids.is_empty()
+            || !self.offer_reply.is_empty()
+            || self.is_sync()
     }
 
     fn is_foreground(&self) -> bool {
-        self.is_wanted || !self.load_ids.is_empty() || !self.offer_reply.is_empty()
+        self.is_wanted() || !self.load_ids.is_empty() || !self.offer_reply.is_empty()
     }
 
-    fn recompute_min_expires(&mut self) {
+    fn recompute_offer_meta(&mut self) {
         let mut req: Option<u64> = None;
         for reply in self.offer_reply.values() {
             req = merge_opt_expiry(req, reply.expires);
         }
-        if self.is_sync
+        if self.is_sync()
             && let Some(se) = self.sync_min_expires
         {
             req = merge_opt_expiry(req, se);
         }
         self.min_expires = req;
+        let still_offered = self
+            .have_sha256
+            .is_some_and(|sha| self.offer_reply.values().any(|r| r.sha256 == sha));
+        if !still_offered {
+            self.have_sha256 = self.offer_reply.values().next().map(|r| r.sha256);
+        }
     }
 
     fn can_transfer(&self) -> bool {
         matches!(
             self.stat_state,
-            StatState::Absent { .. } | StatState::PresentNeedsUpgrade { .. }
+            StatState::Absent { .. } | StatState::PresentNeedsUpgrade
         )
     }
 
-    fn local_absent_while_whole(&self) -> bool {
-        matches!(self.stat_state, StatState::Absent { while_whole: true })
+    fn has_fresh_stat_for(&self, whole: bool, current_whole_gen: u64, started_seq: u64) -> bool {
+        match self.stat_state {
+            StatState::Absent {
+                whole_gen,
+                stat_seq,
+            } => stat_seq >= started_seq && (!whole || whole_gen == Some(current_whole_gen)),
+            StatState::Unchecked | StatState::PresentNeedsUpgrade => false,
+        }
+    }
+
+    /// Returns the maximum `started_seq` across active absence-eligible
+    /// waiters (`want`, `load`, `sync`), if any.
+    fn max_waiter_seq(&self, loads: &BTreeMap<u64, LoadWaiter>) -> Option<u64> {
+        let mut max_s: Option<u64> = None;
+        let mut push = |s: u64| {
+            max_s = Some(max_s.map_or(s, |m| m.max(s)));
+        };
+        if let Some(s) = self.want_started_seq {
+            push(s);
+        }
+        if let Some(s) = self.sync_started_seq {
+            push(s);
+        }
+        for lid in &self.load_ids {
+            if let Some(w) = loads.get(lid) {
+                push(w.started_seq);
+            }
+        }
+        max_s
+    }
+
+    /// A peer is completely exhausted (skipped by `choose_peer`) only when no
+    /// `offer_reply` is waiting on it and its latest `None` vote covers every
+    /// active waiter's `started_seq`.
+    fn peer_exhausted(&self, peer: u16, loads: &BTreeMap<u64, LoadWaiter>) -> bool {
+        if self.offer_reply.contains_key(&peer) {
+            return false;
+        }
+        let Some(&vote_seq) = self.none_from.get(&peer) else {
+            return false;
+        };
+        match self.max_waiter_seq(loads) {
+            Some(need) => vote_seq >= need,
+            // Offer-only task (from another peer): skip a peer that already
+            // answered `None` since the offer task started.
+            None => true,
+        }
+    }
+
+    fn peer_has_stale_none(&self, peer: u16) -> bool {
+        self.none_from.contains_key(&peer)
+    }
+
+    fn record_none(&mut self, peer: u16, sent_seq: u64) {
+        self.none_from
+            .entry(peer)
+            .and_modify(|prev| *prev = (*prev).max(sent_seq))
+            .or_insert(sent_seq);
     }
 }
 
@@ -794,56 +979,23 @@ struct SyncState {
 }
 
 struct HaveStatEntry {
+    op_id: BlobOpId,
     ask: u64,
     sha256: [u8; 32],
     expires: u64,
 }
 
 enum PendingOp {
-    OfferStat {
-        offer_id: u64,
-    },
-    TaskStat {
-        key: BlobKey,
-        from_sync_budget: bool,
-    },
-    HaveStat {
-        from: u16,
-        key: BlobKey,
-    },
-    ServeEnd {
-        to: u16,
-        ask: u64,
-        blob: BlobRef,
-    },
-    ServeChunk {
-        to: u16,
-        ask: u64,
-        blob: BlobRef,
-        offset: u64,
-        requested: usize,
-    },
-    ServeNames {
-        to: u16,
-        ask: u64,
-        after: Option<BlobRef>,
-        max: usize,
-    },
-    CopyBegin {
-        key: BlobKey,
-        attempt: u64,
-    },
-    CopyWrite {
-        key: BlobKey,
-        attempt: u64,
-        write_id: BlobWriteId,
-        len: u64,
-    },
-    CopyFinish {
-        key: BlobKey,
-        attempt: u64,
-        sha256: [u8; 32],
-    },
+    OfferStat { offer_id: u64, stat_seq: u64 },
+    TaskStat(TaskStatOp),
+    HaveStat(HaveStatOp),
+    ServeEnd(ServeEndOp),
+    ServeChunk(ServeChunkOp),
+    ServeNames(ServeNamesOp),
+    CopyBegin { key: BlobKey, attempt: u64 },
+    CopyWrite(CopyWriteOp),
+    CopyFinish(CopyFinishOp),
+    CopyAbort,
 }
 
 /// Sans-IO state machine coordinating peer blob uploads, missing-blob pulls,
@@ -854,9 +1006,11 @@ pub struct BlobCopier {
     members: BlobMembers,
     rng: Rng,
     whole: bool,
+    whole_gen: u64,
     stopped: bool,
     next_op_id: u64,
     next_attempt_id: u64,
+    next_seq: u64,
     task_rr: usize,
 
     pins: BTreeMap<u32, u64>,
@@ -870,6 +1024,7 @@ pub struct BlobCopier {
     wanted_count: usize,
     taking_count: usize,
     sync_count: usize,
+    needed_stat_count: usize,
     active_count: usize,
     closing_writes: usize,
     want_by_ask: BTreeMap<u64, (BlobKey, u64)>,
@@ -883,12 +1038,16 @@ pub struct BlobCopier {
     sync: Option<SyncState>,
 
     pending_ops: BTreeMap<BlobOpId, PendingOp>,
-    pending_aborts: VecDeque<BlobOpId>,
 
     counters: BlobCounters,
 }
 
 impl BlobCopier {
+    /// Minimum accepted payload size in bytes for a non-EOF chunk when
+    /// `config.chunk >= 4096`. For smaller configured chunks (such as in tests),
+    /// the floor scales to `(config.chunk / 4).max(1)`.
+    pub const MIN_NON_EOF_CHUNK: usize = 4096;
+
     /// Creates a new blob copier for `partition` using validated `config`,
     /// `members`, and initial wholeness `start`.
     pub fn new(
@@ -901,8 +1060,8 @@ impl BlobCopier {
         if !members.contains(config.replica) {
             return Err("this replica is not in the member set");
         }
-        let (whole, sync) = match start {
-            BlobStart::Whole => (true, None),
+        let (whole, whole_gen, sync) = match start {
+            BlobStart::Whole => (true, 1, None),
             BlobStart::NotWhole { pins } => {
                 let pins = validate_pins(pins, config.partitions)?;
                 let mut peers = BTreeMap::new();
@@ -911,6 +1070,7 @@ impl BlobCopier {
                 }
                 (
                     false,
+                    0,
                     Some(SyncState {
                         pins,
                         peers,
@@ -927,9 +1087,11 @@ impl BlobCopier {
             members,
             rng,
             whole,
+            whole_gen,
             stopped: false,
             next_op_id: 1,
             next_attempt_id: 1,
+            next_seq: 1,
             task_rr: 0,
             pins: BTreeMap::new(),
             scope_mismatches: BTreeMap::new(),
@@ -940,6 +1102,7 @@ impl BlobCopier {
             wanted_count: 0,
             taking_count: 0,
             sync_count: 0,
+            needed_stat_count: 0,
             active_count: 0,
             closing_writes: 0,
             want_by_ask: BTreeMap::new(),
@@ -949,7 +1112,6 @@ impl BlobCopier {
             have_stats: BTreeMap::new(),
             sync,
             pending_ops: BTreeMap::new(),
-            pending_aborts: VecDeque::new(),
             counters: BlobCounters::default(),
         })
     }
@@ -1023,14 +1185,24 @@ impl BlobCopier {
         self.sync_count
     }
 
-    /// Returns the number of tracked pending store operations.
+    /// Returns the number of tracked pending store operations (including
+    /// in-flight aborts).
     pub fn pending_ops(&self) -> usize {
-        self.pending_ops.len() + self.pending_aborts.len()
+        self.pending_ops.len()
     }
 
     /// Returns the copier's diagnostic counters.
     pub fn counters(&self) -> &BlobCounters {
         &self.counters
+    }
+
+    /// Minimum accepted payload size for a non-EOF chunk under this config.
+    pub fn min_non_eof_chunk(&self) -> usize {
+        if self.config.chunk >= Self::MIN_NON_EOF_CHUNK {
+            Self::MIN_NON_EOF_CHUNK
+        } else {
+            (self.config.chunk / 4).max(1)
+        }
     }
 
     /// Advances this replica's durable pin checkpoint for `partition`
@@ -1061,16 +1233,13 @@ impl BlobCopier {
         pins: Vec<(u32, u64)>,
         out: &mut Vec<BlobOutput>,
     ) -> Result<(), &'static str> {
-        if self.stopped {
-            return Ok(());
-        }
+        let validated = validate_pins(pins, self.config.partitions)?;
         let mut merged: BTreeMap<u32, u64> = BTreeMap::new();
         if let Some(existing) = &self.sync {
             for &(p, lsn) in &existing.pins {
                 merged.insert(p, lsn);
             }
         }
-        let validated = validate_pins(pins, self.config.partitions)?;
         for (p, lsn) in validated {
             let entry = merged.entry(p).or_insert(0);
             if lsn > *entry {
@@ -1080,11 +1249,15 @@ impl BlobCopier {
         if merged.len() > self.config.partitions {
             return Err("more partitions than configured");
         }
+        if self.stopped {
+            return Ok(());
+        }
 
         self.whole = false;
+        self.whole_gen = self.whole_gen.wrapping_add(1);
         for task in self.tasks.values_mut() {
-            if let StatState::Absent { while_whole } = &mut task.stat_state {
-                *while_whole = false;
+            if let StatState::Absent { whole_gen, .. } = &mut task.stat_state {
+                *whole_gen = None;
             }
         }
         let mut peers = BTreeMap::new();
@@ -1132,7 +1305,9 @@ impl BlobCopier {
                     continue;
                 };
                 offer.holders.retain(|&r| self.members.contains(r));
-                offer.peer_progress.retain(|&p, _| self.members.contains(p));
+                offer
+                    .peer_next_offset
+                    .retain(|&p, _| self.members.contains(p));
                 offer
                     .peer_last_want
                     .retain(|&p, _| self.members.contains(p));
@@ -1195,7 +1370,7 @@ impl BlobCopier {
         }
 
         // Update tasks: prune departed peers, cancel their in-flight requests,
-        // and re-check R2 absent quorum.
+        // and re-check absence quorum.
         let keys: Vec<BlobKey> = self.tasks.keys().copied().collect();
         for key in keys {
             let mut drop_asks = Vec::new();
@@ -1205,7 +1380,7 @@ impl BlobCopier {
                 task.known_holders
                     .retain(|&p| p != self_id && self.members.contains(p));
                 task.none_from
-                    .retain(|&p| p != self_id && self.members.contains(p));
+                    .retain(|&p, _| p != self_id && self.members.contains(p));
                 task.peer_track
                     .retain(|&p, _| p != self_id && self.members.contains(p));
                 task.offer_reply
@@ -1213,7 +1388,7 @@ impl BlobCopier {
                 if had_reply && task.offer_reply.is_empty() {
                     emptied_taking = true;
                 }
-                task.recompute_min_expires();
+                task.recompute_offer_meta();
                 if let Some(tr) = &mut task.transfer {
                     if tr
                         .source_peer
@@ -1297,6 +1472,15 @@ impl BlobCopier {
             peer_asks.insert(p, ask);
             self.offer_by_ask.insert(ask, id);
         }
+        let stat_seq = self.take_seq();
+        let stat_op = self.emit_store(
+            BlobOp::Stat { blob },
+            PendingOp::OfferStat {
+                offer_id: id,
+                stat_seq,
+            },
+            out,
+        );
         let key = BlobKey::from(blob);
         self.offers.insert(
             id,
@@ -1305,21 +1489,17 @@ impl BlobCopier {
                 sha256,
                 expires,
                 effective_expires: expires,
+                stat_op,
                 local_confirmed: false,
                 holders: BTreeSet::new(),
                 peer_asks,
-                peer_progress: BTreeMap::new(),
+                peer_next_offset: BTreeMap::new(),
                 peer_last_want: BTreeMap::new(),
                 next_send: now.saturating_add(self.config.retry),
                 deadline: now.saturating_add(self.config.offer_timeout),
             },
         );
         self.offers_by_blob.entry(key).or_default().insert(id);
-        self.emit_store(
-            BlobOp::Stat { blob },
-            PendingOp::OfferStat { offer_id: id },
-            out,
-        );
         Ok(())
     }
 
@@ -1327,7 +1507,8 @@ impl BlobCopier {
     ///
     /// Idempotent if `blob` is already wanted. Pin-follower wants never time
     /// out: they conclude only with [`BlobOutput::Fetched`] or
-    /// [`BlobOutput::Absent`] (once `f + 1` whole replicas confirm absence).
+    /// [`BlobOutput::Absent`] (once `f + 1` whole replicas confirm absence on
+    /// checks issued at or after this call).
     pub fn want(
         &mut self,
         now: Nanos,
@@ -1338,43 +1519,25 @@ impl BlobCopier {
             return Err(stopped_refusal());
         }
         let key = BlobKey::from(blob);
-        if let Some(task) = self.tasks.get(&key) {
-            if task.is_wanted {
-                return Ok(());
-            }
-            if let StatState::PresentNeedsUpgrade { expires } = task.stat_state {
-                self.counters.wants_fetched += 1;
-                out.push(BlobOutput::Fetched { blob, expires });
-                return Ok(());
-            }
+        if self.tasks.get(&key).is_some_and(FetchTask::is_wanted) {
+            return Ok(());
         }
         if self.wanted_count >= self.config.wanted {
             return Err(self.overloaded());
         }
-        let mut need_stat = false;
+        let started_seq = self.take_seq();
         let rr = self.next_task_rr();
-        let task = self.tasks.entry(key).or_insert_with(|| {
-            need_stat = true;
-            FetchTask::new(blob, StatState::Pending, now, rr)
-        });
-        if task.stat_state == StatState::Needed {
-            task.stat_state = StatState::Pending;
-            need_stat = true;
-        }
-        task.is_wanted = true;
+        let task = self
+            .tasks
+            .entry(key)
+            .or_insert_with(|| FetchTask::new(blob, StatState::Unchecked, now, rr));
+        task.want_started_seq = Some(started_seq);
         task.ready_at = task.ready_at.min(now);
         self.wanted_count += 1;
-        if need_stat {
-            self.emit_store(
-                BlobOp::Stat { blob },
-                PendingOp::TaskStat {
-                    key,
-                    from_sync_budget: false,
-                },
-                out,
-            );
-        } else {
-            self.resolve_absent_if_quorum(key, out);
+
+        self.ensure_fresh_stat(key, started_seq, out);
+        self.resolve_absent_if_quorum(key, out);
+        if !self.cleanup_task_if_idle(key, out) {
             self.schedule_transfers(now, out);
         }
         Ok(())
@@ -1384,8 +1547,8 @@ impl BlobCopier {
     ///
     /// Multiple loads for the same blob share one underlying fetch. Each load
     /// finishes with [`BlobOutput::LoadReady`] or [`BlobOutput::LoadFailed`]
-    /// (`NotFound` on whole-quorum absence, or `Overloaded` after
-    /// `load_timeout` without chunk progress).
+    /// (`NotFound` on whole-quorum absence on checks issued at or after this
+    /// call, or `Overloaded` after `load_timeout` without chunk progress).
     pub fn load(
         &mut self,
         now: Nanos,
@@ -1405,39 +1568,28 @@ impl BlobCopier {
         if self.loads.len() >= self.config.loads {
             return Err(self.overloaded());
         }
+        let started_seq = self.take_seq();
         let key = BlobKey::from(blob);
-        if let Some(task) = self.tasks.get(&key)
-            && let StatState::PresentNeedsUpgrade { expires } = task.stat_state
-        {
-            self.counters.loads_ready += 1;
-            out.push(BlobOutput::LoadReady { id, blob, expires });
-            return Ok(());
-        }
         let deadline = now.saturating_add(self.config.load_timeout);
-        self.loads.insert(id, LoadWaiter { key, deadline });
-        let mut need_stat = false;
+        self.loads.insert(
+            id,
+            LoadWaiter {
+                key,
+                started_seq,
+                deadline,
+            },
+        );
         let rr = self.next_task_rr();
-        let task = self.tasks.entry(key).or_insert_with(|| {
-            need_stat = true;
-            FetchTask::new(blob, StatState::Pending, now, rr)
-        });
-        if task.stat_state == StatState::Needed {
-            task.stat_state = StatState::Pending;
-            need_stat = true;
-        }
+        let task = self
+            .tasks
+            .entry(key)
+            .or_insert_with(|| FetchTask::new(blob, StatState::Unchecked, now, rr));
         task.load_ids.insert(id);
         task.ready_at = task.ready_at.min(now);
-        if need_stat {
-            self.emit_store(
-                BlobOp::Stat { blob },
-                PendingOp::TaskStat {
-                    key,
-                    from_sync_budget: false,
-                },
-                out,
-            );
-        } else {
-            self.resolve_absent_if_quorum(key, out);
+
+        self.ensure_fresh_stat(key, started_seq, out);
+        self.resolve_absent_if_quorum(key, out);
+        if !self.cleanup_task_if_idle(key, out) {
             self.schedule_transfers(now, out);
         }
         Ok(())
@@ -1468,7 +1620,18 @@ impl BlobCopier {
                 blob,
                 sha256,
                 expires,
-            } => self.on_have(now, from, ask, scope, blob, sha256, expires, out),
+            } => self.on_have(
+                now,
+                HaveMsg {
+                    from,
+                    ask,
+                    scope,
+                    blob,
+                    sha256,
+                    expires,
+                },
+                out,
+            ),
             BlobBody::Held { blob, expires } => self.on_held(now, from, ask, blob, expires, out),
             BlobBody::Want { blob, offset } => self.on_want(from, ask, blob, offset, out),
             BlobBody::Chunk {
@@ -1479,7 +1642,18 @@ impl BlobCopier {
                 crc,
                 chunk,
             } => self.on_chunk(
-                now, from, ask, blob, sha256, expires, offset, crc, chunk, out,
+                now,
+                ChunkMsg {
+                    from,
+                    ask,
+                    blob,
+                    sha256,
+                    expires,
+                    offset,
+                    crc,
+                    chunk,
+                },
+                out,
             ),
             BlobBody::None { blob } => self.on_none(now, from, ask, blob, out),
             BlobBody::List { after, max, pins } => self.on_list(from, ask, after, max, pins, out),
@@ -1487,7 +1661,17 @@ impl BlobCopier {
                 covers,
                 end,
                 entries,
-            } => self.on_names(now, from, ask, covers, end, entries, out),
+            } => self.on_names(
+                now,
+                NamesReply {
+                    from,
+                    ask,
+                    covers,
+                    end,
+                    entries,
+                },
+                out,
+            ),
         }
     }
 
@@ -1500,13 +1684,6 @@ impl BlobCopier {
         out: &mut Vec<BlobOutput>,
     ) {
         if self.stopped {
-            return;
-        }
-        if let Some(pos) = self.pending_aborts.iter().position(|&aid| aid == id) {
-            self.pending_aborts.remove(pos);
-            if done == BlobDone::Failed {
-                self.stop(out);
-            }
             return;
         }
         let Some(op) = self.pending_ops.remove(&id) else {
@@ -1522,42 +1699,26 @@ impl BlobCopier {
             return;
         }
         match op {
-            PendingOp::OfferStat { offer_id } => self.on_offer_stat(now, offer_id, done, out),
-            PendingOp::TaskStat {
-                key,
-                from_sync_budget,
-            } => self.on_task_stat(now, key, from_sync_budget, done, out),
-            PendingOp::HaveStat { from, key } => self.on_have_stat(now, from, key, done, out),
-            PendingOp::ServeEnd { to, ask, blob } => {
-                self.on_serve_end(now, to, ask, blob, done, out)
+            PendingOp::OfferStat { offer_id, stat_seq } => {
+                self.on_offer_stat(now, id, offer_id, stat_seq, done, out)
             }
-            PendingOp::ServeChunk {
-                to,
-                ask,
-                blob,
-                offset,
-                requested,
-            } => self.on_serve_chunk(now, to, ask, blob, offset, requested, done, out),
-            PendingOp::ServeNames {
-                to,
-                ask,
-                after,
-                max,
-            } => self.on_serve_names(to, ask, after, max, done, out),
+            PendingOp::TaskStat(info) => self.on_task_stat(now, id, info, done, out),
+            PendingOp::HaveStat(info) => self.on_have_stat(now, id, info, done, out),
+            PendingOp::ServeEnd(info) => self.on_serve_end(now, info, done, out),
+            PendingOp::ServeChunk(info) => self.on_serve_chunk(now, info, done, out),
+            PendingOp::ServeNames(info) => self.on_serve_names(info, done, out),
             PendingOp::CopyBegin { key, attempt } => {
                 self.on_copy_begin(now, key, attempt, done, out)
             }
-            PendingOp::CopyWrite {
-                key,
-                attempt,
-                write_id,
-                len,
-            } => self.on_copy_write(now, key, attempt, write_id, len, done, out),
-            PendingOp::CopyFinish {
-                key,
-                attempt,
-                sha256,
-            } => self.on_copy_finish(now, key, attempt, sha256, done, out),
+            PendingOp::CopyWrite(info) => self.on_copy_write(now, info, done, out),
+            PendingOp::CopyFinish(info) => self.on_copy_finish(now, info, done, out),
+            PendingOp::CopyAbort => {
+                self.closing_writes = self.closing_writes.saturating_sub(1);
+                if done != BlobDone::Done {
+                    self.counters.anomalies += 1;
+                }
+                self.schedule_transfers(now, out);
+            }
         }
     }
 
@@ -1578,29 +1739,21 @@ impl BlobCopier {
     // Incoming peer messages
     // -----------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
-    fn on_have(
-        &mut self,
-        now: Nanos,
-        from: u16,
-        ask: u64,
-        scope: u64,
-        blob: BlobRef,
-        sha256: [u8; 32],
-        expires: u64,
-        out: &mut Vec<BlobOutput>,
-    ) {
-        if scope != self.config.scope {
+    fn on_have(&mut self, now: Nanos, msg: HaveMsg, out: &mut Vec<BlobOutput>) {
+        if msg.scope != self.config.scope {
             self.counters.scope_mismatches += 1;
-            if self.scope_mismatches.get(&from) != Some(&scope) {
-                self.scope_mismatches.insert(from, scope);
-                out.push(BlobOutput::ScopeMismatch { peer: from, scope });
+            if self.scope_mismatches.get(&msg.from) != Some(&msg.scope) {
+                self.scope_mismatches.insert(msg.from, msg.scope);
+                out.push(BlobOutput::ScopeMismatch {
+                    peer: msg.from,
+                    scope: msg.scope,
+                });
             }
             return;
         }
-        self.scope_mismatches.remove(&from);
+        self.scope_mismatches.remove(&msg.from);
 
-        let key = BlobKey::from(blob);
+        let key = BlobKey::from(msg.blob);
         if self.tasks.contains_key(&key) {
             let reply_deadline = now.saturating_add(self.config.offer_timeout);
             let mut need_taking_slot = false;
@@ -1616,40 +1769,52 @@ impl BlobCopier {
             if need_taking_slot {
                 self.taking_count += 1;
             }
+            let mut need_stat = false;
             if let Some(task) = self.tasks.get_mut(&key) {
-                task.none_from.remove(&from);
-                task.known_holders.insert(from);
-                if let Some(pt) = task.peer_track.get_mut(&from) {
+                task.none_from.remove(&msg.from);
+                task.known_holders.insert(msg.from);
+                if let Some(pt) = task.peer_track.get_mut(&msg.from) {
                     pt.cooldown_until = pt.cooldown_until.min(now);
                 }
                 let merged_expires = task
                     .offer_reply
-                    .get(&from)
-                    .map_or(expires, |old| merge_expiry(old.expires, expires));
+                    .get(&msg.from)
+                    .map_or(msg.expires, |old| merge_expiry(old.expires, msg.expires));
                 task.offer_reply.insert(
-                    from,
+                    msg.from,
                     OfferReply {
-                        ask,
-                        sha256,
+                        ask: msg.ask,
+                        sha256: msg.sha256,
                         expires: merged_expires,
                         deadline: reply_deadline,
                     },
                 );
                 if task.have_sha256.is_none() {
-                    task.have_sha256 = Some(sha256);
+                    task.have_sha256 = Some(msg.sha256);
                 }
-                task.recompute_min_expires();
+                task.recompute_offer_meta();
                 task.ready_at = task.ready_at.min(now);
+                if task.stat_state == StatState::Unchecked && task.pending_stat.is_none() {
+                    if task.needs_paced_stat {
+                        task.needs_paced_stat = false;
+                        self.needed_stat_count -= 1;
+                    }
+                    need_stat = true;
+                }
             }
-            self.schedule_transfers(now, out);
+            if need_stat {
+                self.issue_task_stat(key, false, out);
+            } else {
+                self.schedule_transfers(now, out);
+            }
             return;
         }
 
         // Deduplicate concurrent HaveStat checks for the same (peer, blob).
-        if let Some(existing) = self.have_stats.get_mut(&(from, key)) {
-            existing.ask = ask;
-            existing.sha256 = sha256;
-            existing.expires = merge_expiry(existing.expires, expires);
+        if let Some(existing) = self.have_stats.get_mut(&(msg.from, key)) {
+            existing.ask = msg.ask;
+            existing.sha256 = msg.sha256;
+            existing.expires = merge_expiry(existing.expires, msg.expires);
             return;
         }
         if self.serving_count >= self.config.serving {
@@ -1657,18 +1822,26 @@ impl BlobCopier {
             return;
         }
         self.serving_count += 1;
-        self.have_stats.insert(
-            (from, key),
-            HaveStatEntry {
-                ask,
-                sha256,
-                expires,
-            },
-        );
-        self.emit_store(
-            BlobOp::Stat { blob },
-            PendingOp::HaveStat { from, key },
+        let stat_seq = self.take_seq();
+        let issued_whole_gen = self.current_whole_gen();
+        let op_id = self.emit_store(
+            BlobOp::Stat { blob: msg.blob },
+            PendingOp::HaveStat(HaveStatOp {
+                from: msg.from,
+                key,
+                stat_seq,
+                issued_whole_gen,
+            }),
             out,
+        );
+        self.have_stats.insert(
+            (msg.from, key),
+            HaveStatEntry {
+                op_id,
+                ask: msg.ask,
+                sha256: msg.sha256,
+                expires: msg.expires,
+            },
         );
     }
 
@@ -1739,64 +1912,56 @@ impl BlobCopier {
             return;
         }
         self.serving_count += 1;
+        let issued_whole_gen = self.current_whole_gen();
         if offset == blob.len {
             self.emit_store(
                 BlobOp::Stat { blob },
-                PendingOp::ServeEnd {
+                PendingOp::ServeEnd(ServeEndOp {
                     to: from,
                     ask,
                     blob,
-                },
+                    issued_whole_gen,
+                }),
                 out,
             );
         } else {
             let len = (blob.len - offset).min(self.config.chunk as u64) as usize;
             self.emit_store(
                 BlobOp::ReadRaw { blob, offset, len },
-                PendingOp::ServeChunk {
+                PendingOp::ServeChunk(ServeChunkOp {
                     to: from,
                     ask,
                     blob,
                     offset,
                     requested: len,
-                },
+                    issued_whole_gen,
+                }),
                 out,
             );
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn on_chunk(
-        &mut self,
-        now: Nanos,
-        from: u16,
-        ask: u64,
-        blob: BlobRef,
-        sha256: [u8; 32],
-        expires: u64,
-        offset: u64,
-        crc: u32,
-        chunk: Bytes,
-        out: &mut Vec<BlobOutput>,
-    ) {
+    fn on_chunk(&mut self, now: Nanos, msg: ChunkMsg, out: &mut Vec<BlobOutput>) {
         let max_payload = self
             .config
             .max_frame
             .saturating_sub(BlobMessage::CHUNK_OVERHEAD);
-        if chunk.len() > max_payload
-            || offset
-                .checked_add(chunk.len() as u64)
-                .is_none_or(|end| end > blob.len)
-            || (chunk.is_empty() && offset != blob.len)
+        let Some(end) = msg.offset.checked_add(msg.chunk.len() as u64) else {
+            self.counters.dropped_messages += 1;
+            return;
+        };
+        if msg.chunk.len() > max_payload
+            || end > msg.blob.len
+            || (msg.chunk.is_empty() && msg.offset != msg.blob.len)
         {
             self.counters.dropped_messages += 1;
             return;
         }
-        let Some(&(key, expected_off)) = self.want_by_ask.get(&ask) else {
+        let Some(&(key, expected_off)) = self.want_by_ask.get(&msg.ask) else {
             self.counters.dropped_messages += 1;
             return;
         };
-        if key != BlobKey::from(blob) || offset != expected_off {
+        if key != BlobKey::from(msg.blob) || msg.offset != expected_off {
             self.counters.dropped_messages += 1;
             return;
         }
@@ -1804,30 +1969,33 @@ impl BlobCopier {
             .tasks
             .get(&key)
             .and_then(|t| t.transfer.as_ref())
-            .and_then(|tr| tr.in_flight.get(&offset))
-            .is_some_and(|req| req.peer == from && req.ask == ask);
+            .and_then(|tr| tr.in_flight.get(&msg.offset))
+            .is_some_and(|req| req.peer == msg.from && req.ask == msg.ask);
         if !matches_req {
             self.counters.dropped_messages += 1;
             return;
         }
 
-        // Remove matched in-flight entry before validating payload so a corrupt
+        // Remove matched in-flight entry before validating payload so a bad
         // chunk is rejected and re-requested under a fresh `ask`.
-        self.want_by_ask.remove(&ask);
+        self.want_by_ask.remove(&msg.ask);
         if let Some(tr) = self.tasks.get_mut(&key).and_then(|t| t.transfer.as_mut()) {
-            tr.in_flight.remove(&offset);
+            tr.in_flight.remove(&msg.offset);
         }
 
-        if crc32c(&chunk) != crc {
+        // Reject CRC mismatch or sub-minimum non-EOF chunks (prevents 1-byte
+        // slowloris deadline stretching and incoming-slot pinning).
+        let is_tiny_non_eof = end < msg.blob.len && msg.chunk.len() < self.min_non_eof_chunk();
+        if crc32c(&msg.chunk) != msg.crc || is_tiny_non_eof {
             self.counters.bad_chunks += 1;
             if let Some(task) = self.tasks.get_mut(&key) {
-                task.peer_track.entry(from).or_default().record_failure(
+                task.peer_track.entry(msg.from).or_default().record_failure(
                     now,
                     self.config.retry,
                     self.config.pause,
                 );
                 if let Some(tr) = &mut task.transfer
-                    && tr.source_peer == Some(from)
+                    && tr.source_peer == Some(msg.from)
                 {
                     tr.source_peer = None;
                 }
@@ -1840,18 +2008,18 @@ impl BlobCopier {
             .tasks
             .get(&key)
             .and_then(|t| t.transfer.as_ref())
-            .is_some_and(|tr| tr.expected_sha256.is_none_or(|exp| exp == sha256));
+            .is_some_and(|tr| tr.expected_sha256.is_none_or(|exp| exp == msg.sha256));
         if !sha_ok {
             self.counters.bad_chunks += 1;
             if let Some(task) = self.tasks.get_mut(&key) {
-                task.peer_track.entry(from).or_default().record_failure(
+                task.peer_track.entry(msg.from).or_default().record_failure(
                     now,
                     self.config.retry,
                     self.config.pause,
                 );
                 if let Some(tr) = &mut task.transfer {
                     tr.saw_sha_conflict = true;
-                    if tr.source_peer == Some(from) {
+                    if tr.source_peer == Some(msg.from) {
                         tr.source_peer = None;
                     }
                 }
@@ -1860,45 +2028,53 @@ impl BlobCopier {
             return;
         }
 
-        let load_ids_to_extend: Vec<u64>;
-        {
-            let Some(task) = self.tasks.get_mut(&key) else {
-                return;
-            };
-            task.none_from.remove(&from);
-            task.known_holders.insert(from);
-            task.peer_track.entry(from).or_default().record_success();
-            let reply_deadline = now.saturating_add(self.config.offer_timeout);
-            for reply in task.offer_reply.values_mut() {
-                reply.deadline = reply.deadline.max(reply_deadline);
-            }
-            load_ids_to_extend = task.load_ids.iter().copied().collect();
+        let load_deadline = now.saturating_add(self.config.load_timeout);
+        let reply_deadline = now.saturating_add(self.config.offer_timeout);
+        let tasks = &mut self.tasks;
+        let loads = &mut self.loads;
+        if let Some(task) = tasks.get_mut(&key) {
+            task.none_from.remove(&msg.from);
+            task.known_holders.insert(msg.from);
+            task.peer_track
+                .entry(msg.from)
+                .or_default()
+                .record_success();
 
+            let mut made_progress = false;
             if let Some(tr) = &mut task.transfer {
-                tr.last_progress = now;
-                tr.source_peer = Some(from);
+                tr.source_peer = Some(msg.from);
                 if tr.expected_sha256.is_none() {
-                    tr.expected_sha256 = Some(sha256);
+                    tr.expected_sha256 = Some(msg.sha256);
+                    if msg.blob.len == 0 {
+                        made_progress = true;
+                    }
                 }
-                tr.copy_expires = merge_opt_expiry(tr.copy_expires, expires);
-                tr.contributors.insert(from);
-                if !chunk.is_empty() {
-                    let end = offset.saturating_add(chunk.len() as u64);
+                tr.copy_expires = merge_opt_expiry(tr.copy_expires, msg.expires);
+                tr.contributors.insert(msg.from);
+                if !msg.chunk.is_empty() {
                     // Record observed peer chunk size on non-EOF chunks so
                     // replicas with different chunk settings copy smoothly.
-                    if end < blob.len {
-                        tr.peer_chunk = Some(chunk.len() as u64);
+                    if end < msg.blob.len {
+                        tr.peer_chunk = Some(msg.chunk.len() as u64);
                     }
                     if end > tr.writing_end() {
-                        tr.buffered.insert(offset, chunk);
+                        tr.buffered.insert(msg.offset, msg.chunk);
+                        made_progress = true;
                     }
                 }
+                if made_progress {
+                    tr.last_progress = now;
+                }
             }
-        }
-        let load_deadline = now.saturating_add(self.config.load_timeout);
-        for lid in load_ids_to_extend {
-            if let Some(w) = self.loads.get_mut(&lid) {
-                w.deadline = w.deadline.max(load_deadline);
+            if made_progress {
+                for reply in task.offer_reply.values_mut() {
+                    reply.deadline = reply.deadline.max(reply_deadline);
+                }
+                for lid in &task.load_ids {
+                    if let Some(w) = loads.get_mut(lid) {
+                        w.deadline = w.deadline.max(load_deadline);
+                    }
+                }
             }
         }
 
@@ -1922,23 +2098,24 @@ impl BlobCopier {
             self.counters.dropped_messages += 1;
             return;
         }
-        let matches_req = self
+        let Some(sent_seq) = self
             .tasks
             .get(&key)
             .and_then(|t| t.transfer.as_ref())
             .and_then(|tr| tr.in_flight.get(&expected_off))
-            .is_some_and(|req| req.peer == from && req.ask == ask);
-        if !matches_req {
+            .and_then(|req| (req.peer == from && req.ask == ask).then_some(req.sent_seq))
+        else {
             self.counters.dropped_messages += 1;
             return;
-        }
+        };
 
         // Cancel every in-flight chunk request currently directed to `from` for
-        // this blob and record its whole-replica absence vote.
+        // this blob and record its whole-replica absence vote tagged with the
+        // `Want`'s original `sent_seq`.
         let mut cancel_asks = Vec::new();
         if let Some(task) = self.tasks.get_mut(&key) {
             task.known_holders.remove(&from);
-            task.none_from.insert(from);
+            task.record_none(from, sent_seq);
             if let Some(tr) = &mut task.transfer {
                 if tr.source_peer == Some(from) {
                     tr.source_peer = None;
@@ -2004,36 +2181,29 @@ impl BlobCopier {
         }
         let page_max = (max as usize).min(self.config.names_page);
         self.serving_count += 1;
+        let issued_whole_gen = self.current_whole_gen();
         self.emit_store(
             BlobOp::Names {
                 after,
                 max: page_max,
             },
-            PendingOp::ServeNames {
+            PendingOp::ServeNames(ServeNamesOp {
                 to: from,
                 ask,
                 after,
                 max: page_max,
-            },
+                issued_whole_gen,
+            }),
             out,
         );
     }
 
-    fn on_names(
-        &mut self,
-        now: Nanos,
-        from: u16,
-        ask: u64,
-        covers: bool,
-        end: bool,
-        entries: Vec<BlobName>,
-        out: &mut Vec<BlobOutput>,
-    ) {
+    fn on_names(&mut self, now: Nanos, reply: NamesReply, out: &mut Vec<BlobOutput>) {
         let Some(sync) = &mut self.sync else {
             self.counters.dropped_messages += 1;
             return;
         };
-        let Some(sp) = sync.peers.get_mut(&from) else {
+        let Some(sp) = sync.peers.get_mut(&reply.from) else {
             self.counters.dropped_messages += 1;
             return;
         };
@@ -2041,19 +2211,19 @@ impl BlobCopier {
             self.counters.dropped_messages += 1;
             return;
         };
-        if req.ask != ask {
+        if req.ask != reply.ask {
             self.counters.dropped_messages += 1;
             return;
         }
-        if covers {
-            if entries.len() > req.max
-                || !is_strictly_sorted_names(&entries)
-                || (entries.is_empty() && !end)
+        if reply.covers {
+            if reply.entries.len() > req.max
+                || !is_strictly_sorted_names(&reply.entries)
+                || (reply.entries.is_empty() && !reply.end)
             {
                 self.counters.dropped_messages += 1;
                 return;
             }
-            if let (Some(cursor), Some(first)) = (req.after, entries.first())
+            if let (Some(cursor), Some(first)) = (req.after, reply.entries.first())
                 && key(&first.blob) <= key(&cursor)
             {
                 self.counters.dropped_messages += 1;
@@ -2064,7 +2234,7 @@ impl BlobCopier {
         sp.in_flight = None;
         sync.reserved = sync.reserved.saturating_sub(reserved);
 
-        if !covers {
+        if !reply.covers {
             // Peer is not whole or its pins have not yet reached our required
             // positions; reset cursor in case the peer restarted.
             sp.after = None;
@@ -2073,39 +2243,44 @@ impl BlobCopier {
             return;
         }
 
-        if end {
+        if reply.end {
             sp.done = true;
             sp.next_send = None;
         } else {
-            sp.after = entries.last().map(|e| e.blob);
+            sp.after = reply.entries.last().map(|e| e.blob);
             sp.next_send = Some(now);
         }
 
-        for entry in entries {
+        for entry in reply.entries {
             let bkey = BlobKey::from(entry.blob);
-            if let Some(existing) = self.tasks.get(&bkey)
-                && let StatState::PresentNeedsUpgrade { expires } = existing.stat_state
-                && expiry_covers(expires, entry.expires)
-            {
-                continue;
-            }
+            let started_seq = self.take_seq();
             let rr = self.next_task_rr();
             let task = self
                 .tasks
                 .entry(bkey)
-                .or_insert_with(|| FetchTask::new(entry.blob, StatState::Needed, now, rr));
-            if !task.is_sync {
-                task.is_sync = true;
+                .or_insert_with(|| FetchTask::new(entry.blob, StatState::Unchecked, now, rr));
+            if !task.is_sync() {
                 self.sync_count += 1;
             }
+            task.sync_started_seq = Some(started_seq);
             task.sync_min_expires = merge_opt_expiry(task.sync_min_expires, entry.expires);
-            task.recompute_min_expires();
-            task.none_from.remove(&from);
-            task.known_holders.insert(from);
-            if let Some(pt) = task.peer_track.get_mut(&from) {
+            task.recompute_offer_meta();
+            task.none_from.remove(&reply.from);
+            task.known_holders.insert(reply.from);
+            if let Some(pt) = task.peer_track.get_mut(&reply.from) {
                 pt.cooldown_until = pt.cooldown_until.min(now);
             }
             task.ready_at = task.ready_at.min(now);
+            // Always verify against the local store via a fresh `Stat` rather
+            // than trusting a cached staged `PresentNeedsUpgrade`.
+            if !task.has_fresh_stat_for(self.whole, self.whole_gen, started_seq) {
+                if task.pending_stat.is_some() {
+                    task.needs_restat = true;
+                } else if !task.needs_paced_stat {
+                    task.needs_paced_stat = true;
+                    self.needed_stat_count += 1;
+                }
+            }
         }
 
         self.drive_sync(now, out);
@@ -2120,7 +2295,9 @@ impl BlobCopier {
     fn on_offer_stat(
         &mut self,
         now: Nanos,
+        op_id: BlobOpId,
         offer_id: u64,
+        stat_seq: u64,
         done: BlobDone,
         out: &mut Vec<BlobOutput>,
     ) {
@@ -2128,6 +2305,21 @@ impl BlobCopier {
             self.counters.anomalies += 1;
             return;
         };
+        let matches = self
+            .offers
+            .get(&offer_id)
+            .is_some_and(|o| o.stat_op == op_id);
+        if !matches {
+            return;
+        }
+        let offer_blob = self.offers.get(&offer_id).map(|o| o.blob);
+        if let (Some(s), Some(blob)) = (stat, offer_blob) {
+            let key = BlobKey::from(blob);
+            if self.tasks.contains_key(&key) {
+                self.complete_local_blob(key, Some(s.sha256), s.expires, stat_seq, out);
+                self.maybe_finish_sync(out);
+            }
+        }
         let Some(offer) = self.offers.get_mut(&offer_id) else {
             return;
         };
@@ -2183,41 +2375,75 @@ impl BlobCopier {
     fn on_task_stat(
         &mut self,
         now: Nanos,
-        key: BlobKey,
-        from_sync_budget: bool,
+        op_id: BlobOpId,
+        info: TaskStatOp,
         done: BlobDone,
         out: &mut Vec<BlobOutput>,
     ) {
-        if from_sync_budget {
+        if info.from_sync_budget {
             self.sync_stat_count = self.sync_stat_count.saturating_sub(1);
+        }
+        let matches = self
+            .tasks
+            .get(&info.key)
+            .and_then(|t| t.pending_stat)
+            .is_some_and(|(expected, _)| expected == op_id);
+        if !matches {
+            self.drive_sync(now, out);
+            return;
+        }
+        if let Some(task) = self.tasks.get_mut(&info.key) {
+            task.pending_stat = None;
         }
         let BlobDone::Stat(stat) = done else {
             self.counters.anomalies += 1;
-            if let Some(task) = self.tasks.get_mut(&key)
-                && task.stat_state == StatState::Pending
+            if let Some(task) = self.tasks.get_mut(&info.key)
+                && !task.needs_paced_stat
             {
-                task.stat_state = StatState::Needed;
+                task.needs_paced_stat = true;
+                self.needed_stat_count += 1;
             }
             self.drive_sync(now, out);
             return;
         };
-        if !self.tasks.contains_key(&key) {
-            self.drive_sync(now, out);
-            return;
-        }
         match stat {
             Some(s) => {
-                self.complete_local_blob(key, Some(s.sha256), s.expires, out);
+                self.complete_local_blob(info.key, Some(s.sha256), s.expires, info.stat_seq, out);
             }
             None => {
-                if let Some(task) = self.tasks.get_mut(&key) {
+                let whole_gen = self
+                    .is_whole_since(info.issued_whole_gen)
+                    .then_some(self.whole_gen);
+                if let Some(task) = self.tasks.get_mut(&info.key) {
                     task.stat_state = StatState::Absent {
-                        while_whole: self.whole,
+                        whole_gen,
+                        stat_seq: info.stat_seq,
                     };
                 }
-                self.resolve_absent_if_quorum(key, out);
-                self.cleanup_task_if_idle(key, out);
+                self.resolve_absent_if_quorum(info.key, out);
+                self.cleanup_task_if_idle(info.key, out);
             }
+        }
+        let need_restat = self.tasks.get_mut(&info.key).is_some_and(|task| {
+            let stale_whole = self.whole
+                && (task.is_wanted() || !task.load_ids.is_empty())
+                && matches!(
+                    task.stat_state,
+                    StatState::Absent { whole_gen, .. } if whole_gen != Some(self.whole_gen)
+                );
+            if task.needs_restat || stale_whole {
+                task.needs_restat = false;
+                if task.needs_paced_stat {
+                    task.needs_paced_stat = false;
+                    self.needed_stat_count -= 1;
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if need_restat {
+            self.issue_task_stat(info.key, false, out);
         }
         self.drive_sync(now, out);
         self.maybe_finish_sync(out);
@@ -2227,24 +2453,31 @@ impl BlobCopier {
     fn on_have_stat(
         &mut self,
         now: Nanos,
-        from: u16,
-        key: BlobKey,
+        op_id: BlobOpId,
+        info: HaveStatOp,
         done: BlobDone,
         out: &mut Vec<BlobOutput>,
     ) {
         self.serving_count = self.serving_count.saturating_sub(1);
-        let Some(entry) = self.have_stats.remove(&(from, key)) else {
+        let matches = self
+            .have_stats
+            .get(&(info.from, info.key))
+            .is_some_and(|e| e.op_id == op_id);
+        if !matches {
             self.counters.anomalies += 1;
+            return;
+        }
+        let Some(entry) = self.have_stats.remove(&(info.from, info.key)) else {
             return;
         };
         let BlobDone::Stat(stat) = done else {
             self.counters.anomalies += 1;
             return;
         };
-        let blob = BlobRef::from(key);
+        let blob = BlobRef::from(info.key);
         if let Some(s) = stat {
-            if self.tasks.contains_key(&key) {
-                self.complete_local_blob(key, Some(s.sha256), s.expires, out);
+            if self.tasks.contains_key(&info.key) {
+                self.complete_local_blob(info.key, Some(s.sha256), s.expires, info.stat_seq, out);
             }
             if s.sha256 != entry.sha256 {
                 // Local store already holds a durable body under this name with
@@ -2253,9 +2486,9 @@ impl BlobCopier {
                 return;
             }
             if expiry_covers(s.expires, entry.expires) {
-                if self.members.contains(from) && from != self.config.replica {
+                if self.members.contains(info.from) && info.from != self.config.replica {
                     self.send(
-                        from,
+                        info.from,
                         entry.ask,
                         BlobBody::Held {
                             blob,
@@ -2268,11 +2501,11 @@ impl BlobCopier {
                 return;
             }
         }
-        if !self.members.contains(from) || from == self.config.replica {
+        if !self.members.contains(info.from) || info.from == self.config.replica {
             return;
         }
         let reply_deadline = now.saturating_add(self.config.offer_timeout);
-        if let Some(task) = self.tasks.get(&key) {
+        if let Some(task) = self.tasks.get(&info.key) {
             if task.offer_reply.is_empty() && self.taking_count >= self.config.taking {
                 self.counters.dropped_overloaded += 1;
                 return;
@@ -2283,37 +2516,50 @@ impl BlobCopier {
         }
 
         let initial_stat = match stat {
-            Some(s) => StatState::PresentNeedsUpgrade { expires: s.expires },
+            Some(_) => StatState::PresentNeedsUpgrade,
             None => StatState::Absent {
-                while_whole: self.whole,
+                whole_gen: self
+                    .is_whole_since(info.issued_whole_gen)
+                    .then_some(self.whole_gen),
+                stat_seq: info.stat_seq,
             },
         };
         let rr = self.next_task_rr();
         let task = self
             .tasks
-            .entry(key)
+            .entry(info.key)
             .or_insert_with(|| FetchTask::new(blob, initial_stat, now, rr));
         if task.offer_reply.is_empty() {
             self.taking_count += 1;
         }
-        if matches!(task.stat_state, StatState::Needed | StatState::Pending) {
+        if task.stat_state == StatState::Unchecked {
             task.stat_state = initial_stat;
+            if task.needs_paced_stat && task.sync_started_seq.is_none_or(|s| info.stat_seq >= s) {
+                task.needs_paced_stat = false;
+                self.needed_stat_count -= 1;
+            }
         }
-        task.none_from.remove(&from);
-        task.known_holders.insert(from);
-        task.offer_reply.insert(
-            from,
-            OfferReply {
-                ask: entry.ask,
-                sha256: entry.sha256,
-                expires: entry.expires,
-                deadline: reply_deadline,
-            },
-        );
+        task.none_from.remove(&info.from);
+        task.known_holders.insert(info.from);
+        // Preserve any newer `OfferReply` installed while `HaveStat` was in flight.
+        if let Some(existing) = task.offer_reply.get_mut(&info.from) {
+            existing.expires = merge_expiry(existing.expires, entry.expires);
+            existing.deadline = existing.deadline.max(reply_deadline);
+        } else {
+            task.offer_reply.insert(
+                info.from,
+                OfferReply {
+                    ask: entry.ask,
+                    sha256: entry.sha256,
+                    expires: entry.expires,
+                    deadline: reply_deadline,
+                },
+            );
+        }
         if task.have_sha256.is_none() {
             task.have_sha256 = Some(entry.sha256);
         }
-        task.recompute_min_expires();
+        task.recompute_offer_meta();
         task.ready_at = task.ready_at.min(now);
         self.schedule_transfers(now, out);
     }
@@ -2321,9 +2567,7 @@ impl BlobCopier {
     fn on_serve_end(
         &mut self,
         now: Nanos,
-        to: u16,
-        ask: u64,
-        blob: BlobRef,
+        info: ServeEndOp,
         done: BlobDone,
         out: &mut Vec<BlobOutput>,
     ) {
@@ -2332,42 +2576,37 @@ impl BlobCopier {
             self.counters.anomalies += 1;
             return;
         };
-        if !self.members.contains(to) || to == self.config.replica {
+        if !self.members.contains(info.to) || info.to == self.config.replica {
             return;
         }
         match stat {
             Some(s) => {
-                self.record_offer_progress(now, to, BlobKey::from(blob), blob.len);
+                self.record_offer_probe(now, info.to, BlobKey::from(info.blob));
                 self.send(
-                    to,
-                    ask,
+                    info.to,
+                    info.ask,
                     BlobBody::Chunk {
-                        blob,
+                        blob: info.blob,
                         sha256: s.sha256,
                         expires: s.expires,
-                        offset: blob.len,
+                        offset: info.blob.len,
                         crc: 0,
                         chunk: Bytes::new(),
                     },
                     out,
                 );
             }
-            None if self.whole => {
-                self.send(to, ask, BlobBody::None { blob }, out);
+            None if self.is_whole_since(info.issued_whole_gen) => {
+                self.send(info.to, info.ask, BlobBody::None { blob: info.blob }, out);
             }
             None => {}
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn on_serve_chunk(
         &mut self,
         now: Nanos,
-        to: u16,
-        ask: u64,
-        blob: BlobRef,
-        offset: u64,
-        requested: usize,
+        info: ServeChunkOp,
         done: BlobDone,
         out: &mut Vec<BlobOutput>,
     ) {
@@ -2379,73 +2618,77 @@ impl BlobCopier {
         match res {
             Some(read) => {
                 if read.data.is_empty()
-                    || read.data.len() > requested
-                    || offset
+                    || read.data.len() > info.requested
+                    || info
+                        .offset
                         .checked_add(read.data.len() as u64)
-                        .is_none_or(|end| end > blob.len)
+                        .is_none_or(|end| end > info.blob.len)
                 {
                     self.stop(out);
                     return;
                 }
-                if !self.members.contains(to) || to == self.config.replica {
+                if !self.members.contains(info.to) || info.to == self.config.replica {
                     return;
                 }
-                self.record_offer_progress(now, to, BlobKey::from(blob), offset);
+                let step = (read.data.len() as u64).max(self.config.chunk as u64);
+                let next_offset = info.offset.saturating_add(step);
+                self.record_offer_progress(
+                    now,
+                    info.to,
+                    BlobKey::from(info.blob),
+                    info.offset,
+                    next_offset,
+                );
                 let crc = crc32c(&read.data);
                 self.send(
-                    to,
-                    ask,
+                    info.to,
+                    info.ask,
                     BlobBody::Chunk {
-                        blob,
+                        blob: info.blob,
                         sha256: read.stat.sha256,
                         expires: read.stat.expires,
-                        offset,
+                        offset: info.offset,
                         crc,
                         chunk: read.data,
                     },
                     out,
                 );
             }
-            None if self.whole => {
-                if self.members.contains(to) && to != self.config.replica {
-                    self.send(to, ask, BlobBody::None { blob }, out);
+            None if self.is_whole_since(info.issued_whole_gen) => {
+                if self.members.contains(info.to) && info.to != self.config.replica {
+                    self.send(info.to, info.ask, BlobBody::None { blob: info.blob }, out);
                 }
             }
             None => {}
         }
     }
 
-    fn on_serve_names(
-        &mut self,
-        to: u16,
-        ask: u64,
-        after: Option<BlobRef>,
-        max: usize,
-        done: BlobDone,
-        out: &mut Vec<BlobOutput>,
-    ) {
+    fn on_serve_names(&mut self, info: ServeNamesOp, done: BlobDone, out: &mut Vec<BlobOutput>) {
         self.serving_count = self.serving_count.saturating_sub(1);
         let BlobDone::Names { entries, end } = done else {
             self.counters.anomalies += 1;
             return;
         };
-        if entries.len() > max || !is_strictly_sorted_names(&entries) {
+        if entries.len() > info.max
+            || !is_strictly_sorted_names(&entries)
+            || (entries.is_empty() && !end)
+        {
             self.stop(out);
             return;
         }
-        if let (Some(cursor), Some(first)) = (after, entries.first())
+        if let (Some(cursor), Some(first)) = (info.after, entries.first())
             && key(&first.blob) <= key(&cursor)
         {
             self.stop(out);
             return;
         }
-        if !self.members.contains(to) || to == self.config.replica {
+        if !self.members.contains(info.to) || info.to == self.config.replica {
             return;
         }
-        if !self.whole {
+        if !self.is_whole_since(info.issued_whole_gen) {
             self.send(
-                to,
-                ask,
+                info.to,
+                info.ask,
                 BlobBody::Names {
                     covers: false,
                     end: false,
@@ -2456,8 +2699,8 @@ impl BlobCopier {
             return;
         }
         self.send(
-            to,
-            ask,
+            info.to,
+            info.ask,
             BlobBody::Names {
                 covers: true,
                 end,
@@ -2515,36 +2758,42 @@ impl BlobCopier {
     fn on_copy_write(
         &mut self,
         now: Nanos,
-        key: BlobKey,
-        attempt: u64,
-        write_id: BlobWriteId,
-        len: u64,
+        info: CopyWriteOp,
         done: BlobDone,
         out: &mut Vec<BlobOutput>,
     ) {
         let is_current = self
             .tasks
-            .get(&key)
+            .get(&info.key)
             .and_then(|t| t.transfer.as_ref())
             .is_some_and(|tr| {
-                tr.attempt == attempt && tr.write_state == WriteState::Writing { id: write_id, len }
+                tr.attempt == info.attempt
+                    && tr.write_state
+                        == WriteState::Writing {
+                            id: info.write_id,
+                            len: info.len,
+                        }
             });
         if !is_current {
             self.closing_writes = self.closing_writes.saturating_sub(1);
-            self.emit_abort(write_id, out);
+            self.emit_abort(info.write_id, out);
             self.schedule_transfers(now, out);
             return;
         }
         if done != BlobDone::Done {
             self.counters.anomalies += 1;
-            self.detach_transfer(key, Some(write_id), out);
+            self.detach_transfer(info.key, Some(info.write_id), out);
             self.schedule_transfers(now, out);
             return;
         }
         let mut stale_asks = Vec::new();
-        if let Some(tr) = self.tasks.get_mut(&key).and_then(|t| t.transfer.as_mut()) {
-            tr.written = tr.written.saturating_add(len);
-            tr.write_state = WriteState::Ready { id: write_id };
+        if let Some(tr) = self
+            .tasks
+            .get_mut(&info.key)
+            .and_then(|t| t.transfer.as_mut())
+        {
+            tr.written = tr.written.saturating_add(info.len);
+            tr.write_state = WriteState::Ready { id: info.write_id };
             tr.prune_written_buffered();
             let written = tr.written;
             tr.in_flight.retain(|&off, req| {
@@ -2559,32 +2808,37 @@ impl BlobCopier {
         for ask in stale_asks {
             self.want_by_ask.remove(&ask);
         }
-        self.drive_write(key, out);
-        self.fill_window(now, key, out);
+        self.drive_write(info.key, out);
+        self.fill_window(now, info.key, out);
     }
 
     fn on_copy_finish(
         &mut self,
         now: Nanos,
-        key: BlobKey,
-        attempt: u64,
-        sha256: [u8; 32],
+        info: CopyFinishOp,
         done: BlobDone,
         out: &mut Vec<BlobOutput>,
     ) {
+        if let BlobDone::Finished { expires } = done
+            && !expiry_covers(expires, info.requested_expires)
+        {
+            self.stop(out);
+            return;
+        }
         let is_current = self
             .tasks
-            .get(&key)
+            .get(&info.key)
             .and_then(|t| t.transfer.as_ref())
             .is_some_and(|tr| {
-                tr.attempt == attempt && matches!(tr.write_state, WriteState::Finishing { .. })
+                tr.attempt == info.attempt && tr.write_state == WriteState::Finishing
             });
         if !is_current {
             self.closing_writes = self.closing_writes.saturating_sub(1);
             if let BlobDone::Finished { expires } = done
-                && self.tasks.contains_key(&key)
+                && self.tasks.contains_key(&info.key)
             {
-                self.complete_local_blob(key, Some(sha256), expires, out);
+                let seq = self.take_seq();
+                self.complete_local_blob(info.key, Some(info.sha256), expires, seq, out);
                 self.maybe_finish_sync(out);
             }
             self.schedule_transfers(now, out);
@@ -2592,7 +2846,10 @@ impl BlobCopier {
         }
 
         // `FinishCopy` consumes the write handle in every outcome.
-        let taken = self.tasks.get_mut(&key).and_then(|t| t.transfer.take());
+        let taken = self
+            .tasks
+            .get_mut(&info.key)
+            .and_then(|t| t.transfer.take());
         let contributors = if let Some(tr) = taken {
             for req in tr.in_flight.values() {
                 self.want_by_ask.remove(&req.ask);
@@ -2605,48 +2862,67 @@ impl BlobCopier {
 
         match done {
             BlobDone::Finished { expires } => {
-                self.complete_local_blob(key, Some(sha256), expires, out);
+                let seq = self.take_seq();
+                self.complete_local_blob(info.key, Some(info.sha256), expires, seq, out);
             }
             BlobDone::Mismatch => {
                 self.counters.bad_bodies += 1;
-                if let Some(task) = self.tasks.get_mut(&key) {
+                let self_id = self.config.replica;
+                if let Some(task) = self.tasks.get_mut(&info.key) {
                     for &peer in &contributors {
-                        task.peer_track
-                            .entry(peer)
-                            .or_default()
-                            .record_pause(now, self.config.pause);
+                        if peer != self_id && self.members.contains(peer) {
+                            task.peer_track
+                                .entry(peer)
+                                .or_default()
+                                .record_pause(now, self.config.pause);
+                        }
                     }
                     // If a peer offered `Have` with this exact failing digest
                     // and supplied the body alone (or it was a 0-byte `Have`),
                     // drop its offer so we do not loop on a bogus digest.
                     let had_reply = !task.offer_reply.is_empty();
+                    let mut dropped_peers = Vec::new();
                     task.offer_reply.retain(|&peer, reply| {
-                        let bogus = reply.sha256 == sha256
+                        let bogus = reply.sha256 == info.sha256
                             && (contributors.is_empty()
                                 || (contributors.len() == 1 && contributors.contains(&peer)));
+                        if bogus {
+                            dropped_peers.push(peer);
+                        }
                         !bogus
                     });
+                    if contributors.is_empty() {
+                        for peer in dropped_peers {
+                            if peer != self_id && self.members.contains(peer) {
+                                task.peer_track
+                                    .entry(peer)
+                                    .or_default()
+                                    .record_pause(now, self.config.pause);
+                            }
+                        }
+                    }
                     if had_reply && task.offer_reply.is_empty() {
                         self.taking_count -= 1;
                     }
-                    if task.have_sha256 == Some(sha256) {
-                        task.have_sha256 = task.offer_reply.values().next().map(|r| r.sha256);
+                    if task.have_sha256 == Some(info.sha256) {
+                        task.have_sha256 = None;
                     }
-                    task.recompute_min_expires();
+                    task.recompute_offer_meta();
                     task.ready_at = earliest_peer_ready(
                         &self.members,
                         self.config.replica,
                         self.config.pause,
                         task,
+                        &self.loads,
                         now,
                     );
                 }
-                self.cleanup_task_if_idle(key, out);
+                self.cleanup_task_if_idle(info.key, out);
             }
             BlobDone::Full => {
                 self.counters.store_full += 1;
-                self.drop_offers_and_backoff(now, key);
-                self.cleanup_task_if_idle(key, out);
+                self.drop_offers_and_backoff(now, info.key);
+                self.cleanup_task_if_idle(info.key, out);
             }
             _ => {
                 self.counters.anomalies += 1;
@@ -2661,7 +2937,35 @@ impl BlobCopier {
     // Completion, absence, and transfer scheduling
     // -----------------------------------------------------------------------
 
-    fn record_offer_progress(&mut self, now: Nanos, peer: u16, key: BlobKey, offset: u64) {
+    fn record_offer_probe(&mut self, now: Nanos, peer: u16, key: BlobKey) {
+        let Some(ids) = self.offers_by_blob.get(&key) else {
+            return;
+        };
+        let timeout = self.config.offer_timeout;
+        for &id in ids {
+            if let Some(offer) = self.offers.get_mut(&id) {
+                if !offer.local_confirmed || offer.holders.contains(&peer) {
+                    continue;
+                }
+                offer.peer_last_want.insert(peer, now);
+                if let std::collections::btree_map::Entry::Vacant(v) =
+                    offer.peer_next_offset.entry(peer)
+                {
+                    v.insert(offer.blob.len.saturating_add(1));
+                    offer.deadline = offer.deadline.max(now.saturating_add(timeout));
+                }
+            }
+        }
+    }
+
+    fn record_offer_progress(
+        &mut self,
+        now: Nanos,
+        peer: u16,
+        key: BlobKey,
+        offset: u64,
+        next_offset: u64,
+    ) {
         let Some(ids) = self.offers_by_blob.get(&key) else {
             return;
         };
@@ -2673,11 +2977,11 @@ impl BlobCopier {
                 }
                 offer.peer_last_want.insert(peer, now);
                 let advanced = offer
-                    .peer_progress
+                    .peer_next_offset
                     .get(&peer)
-                    .is_none_or(|&prev| offset > prev);
+                    .is_none_or(|&req| offset >= req);
                 if advanced {
-                    offer.peer_progress.insert(peer, offset);
+                    offer.peer_next_offset.insert(peer, next_offset);
                     offer.deadline = offer.deadline.max(now.saturating_add(timeout));
                 }
             }
@@ -2689,6 +2993,7 @@ impl BlobCopier {
         key: BlobKey,
         local_sha256: Option<[u8; 32]>,
         effective_expires: u64,
+        observed_seq: u64,
         out: &mut Vec<BlobOutput>,
     ) {
         let mut held_replies = Vec::new();
@@ -2696,17 +3001,30 @@ impl BlobCopier {
         let mut ready_loads = Vec::new();
         let mut need_remove = false;
         let blob = BlobRef::from(key);
+        let permanent = effective_expires == 0;
 
         if let Some(task) = self.tasks.get_mut(&key) {
-            if task.is_wanted {
-                task.is_wanted = false;
+            if let Some(ws) = task.want_started_seq
+                && (permanent || observed_seq >= ws)
+            {
+                task.want_started_seq = None;
                 self.wanted_count -= 1;
                 emit_fetched = true;
             }
-            for lid in std::mem::take(&mut task.load_ids) {
-                self.loads.remove(&lid);
-                ready_loads.push(lid);
-            }
+            let loads = &mut self.loads;
+            task.load_ids.retain(|&lid| {
+                let eligible = permanent
+                    || loads
+                        .get(&lid)
+                        .is_some_and(|w| observed_seq >= w.started_seq);
+                if eligible {
+                    loads.remove(&lid);
+                    ready_loads.push(lid);
+                    false
+                } else {
+                    true
+                }
+            });
             let had_reply = !task.offer_reply.is_empty();
             task.offer_reply.retain(|&peer, reply| {
                 if let Some(sha) = local_sha256
@@ -2726,28 +3044,26 @@ impl BlobCopier {
             if had_reply && task.offer_reply.is_empty() {
                 self.taking_count -= 1;
             }
-            if task.is_sync
+            if let Some(ss) = task.sync_started_seq
+                && (permanent || observed_seq >= ss)
                 && task
                     .sync_min_expires
                     .is_none_or(|need| expiry_covers(effective_expires, need))
             {
-                task.is_sync = false;
+                task.sync_started_seq = None;
                 task.sync_min_expires = None;
                 self.sync_count -= 1;
             }
-            task.recompute_min_expires();
+            task.recompute_offer_meta();
             if task.has_waiters() {
-                task.stat_state = StatState::PresentNeedsUpgrade {
-                    expires: effective_expires,
-                };
+                task.stat_state = StatState::PresentNeedsUpgrade;
             } else {
                 need_remove = true;
             }
         }
 
         if need_remove {
-            self.cancel_transfer_for_removal(key, out);
-            self.tasks.remove(&key);
+            self.remove_task(key, out);
         }
         for (peer, ask) in held_replies {
             if self.members.contains(peer) && peer != self.config.replica {
@@ -2781,38 +3097,65 @@ impl BlobCopier {
 
     fn resolve_absent_if_quorum(&mut self, key: BlobKey, out: &mut Vec<BlobOutput>) {
         let self_id = self.config.replica;
-        let is_absent = self.tasks.get(&key).is_some_and(|task| {
-            let local_vote = self.whole && task.local_absent_while_whole();
-            self.members.has_quorum(|r| {
-                if r == self_id {
-                    local_vote
-                } else {
-                    task.none_from.contains(&r)
-                }
-            })
-        });
-        if !is_absent {
-            return;
-        }
+        let whole = self.whole;
+        let whole_gen = self.whole_gen;
+        let members = &self.members;
         let blob = BlobRef::from(key);
         let mut emit_absent = false;
         let mut fail_loads = Vec::new();
+
+        let is_absent_for =
+            |stat_state: StatState, none_from: &BTreeMap<u16, u64>, started_seq: u64| -> bool {
+                let local_vote = whole
+                    && matches!(
+                        stat_state,
+                        StatState::Absent {
+                            whole_gen: Some(g),
+                            stat_seq,
+                        } if g == whole_gen && stat_seq >= started_seq
+                    );
+                members.has_quorum(|r| {
+                    if r == self_id {
+                        local_vote
+                    } else {
+                        none_from
+                            .get(&r)
+                            .is_some_and(|&vote_seq| vote_seq >= started_seq)
+                    }
+                })
+            };
+
         if let Some(task) = self.tasks.get_mut(&key) {
-            if task.is_wanted {
-                task.is_wanted = false;
+            let stat_state = task.stat_state;
+            if let Some(ws) = task.want_started_seq
+                && is_absent_for(stat_state, &task.none_from, ws)
+            {
+                task.want_started_seq = None;
                 self.wanted_count -= 1;
                 emit_absent = true;
             }
-            for lid in std::mem::take(&mut task.load_ids) {
-                self.loads.remove(&lid);
-                fail_loads.push(lid);
-            }
-            if task.is_sync {
-                task.is_sync = false;
+            let none_from = &task.none_from;
+            let loads = &mut self.loads;
+            task.load_ids.retain(|&lid| {
+                let absent = loads
+                    .get(&lid)
+                    .is_some_and(|w| is_absent_for(stat_state, none_from, w.started_seq));
+                if absent {
+                    loads.remove(&lid);
+                    fail_loads.push(lid);
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(ss) = task.sync_started_seq
+                && is_absent_for(stat_state, &task.none_from, ss)
+            {
+                task.sync_started_seq = None;
                 task.sync_min_expires = None;
                 self.sync_count -= 1;
             }
-            task.recompute_min_expires();
+            task.recompute_offer_meta();
         }
         if emit_absent {
             self.counters.wants_absent += 1;
@@ -2831,11 +3174,19 @@ impl BlobCopier {
     fn cleanup_task_if_idle(&mut self, key: BlobKey, out: &mut Vec<BlobOutput>) -> bool {
         let remove = self.tasks.get(&key).is_some_and(|t| !t.has_waiters());
         if remove {
-            self.cancel_transfer_for_removal(key, out);
-            self.tasks.remove(&key);
+            self.remove_task(key, out);
             true
         } else {
             false
+        }
+    }
+
+    fn remove_task(&mut self, key: BlobKey, out: &mut Vec<BlobOutput>) {
+        self.cancel_transfer_for_removal(key, out);
+        if let Some(removed) = self.tasks.remove(&key)
+            && removed.needs_paced_stat
+        {
+            self.needed_stat_count = self.needed_stat_count.saturating_sub(1);
         }
     }
 
@@ -2850,10 +3201,9 @@ impl BlobCopier {
         match tr.write_state {
             WriteState::Idle => {}
             WriteState::Ready { id } => self.emit_abort(id, out),
-            WriteState::Beginning | WriteState::Writing { .. } | WriteState::Finishing { .. } => {
+            WriteState::Beginning | WriteState::Writing { .. } | WriteState::Finishing => {
                 // Keep store write concurrency bounded until the in-flight op
-                // returns, at which point `store_done` emits `Abort` (except
-                // for `FinishCopy`, which consumes its handle).
+                // returns (and, for `Begin`/`Write`, until its `Abort` completes).
                 self.closing_writes += 1;
             }
         }
@@ -2895,8 +3245,54 @@ impl BlobCopier {
                 self.taking_count -= 1;
             }
             task.have_sha256 = None;
-            task.recompute_min_expires();
+            task.recompute_offer_meta();
             task.ready_at = now.saturating_add(self.config.pause);
+        }
+    }
+
+    fn ensure_fresh_stat(&mut self, key: BlobKey, started_seq: u64, out: &mut Vec<BlobOutput>) {
+        let action = {
+            let Some(task) = self.tasks.get_mut(&key) else {
+                return;
+            };
+            if task.has_fresh_stat_for(self.whole, self.whole_gen, started_seq) {
+                return;
+            }
+            if let Some((_, in_flight_seq)) = task.pending_stat {
+                if in_flight_seq < started_seq {
+                    task.needs_restat = true;
+                }
+                false
+            } else {
+                if task.needs_paced_stat {
+                    task.needs_paced_stat = false;
+                    self.needed_stat_count -= 1;
+                }
+                true
+            }
+        };
+        if action {
+            self.issue_task_stat(key, false, out);
+        }
+    }
+
+    fn issue_task_stat(&mut self, key: BlobKey, from_sync_budget: bool, out: &mut Vec<BlobOutput>) {
+        let stat_seq = self.take_seq();
+        let issued_whole_gen = self.current_whole_gen();
+        let op_id = self.emit_store(
+            BlobOp::Stat {
+                blob: BlobRef::from(key),
+            },
+            PendingOp::TaskStat(TaskStatOp {
+                key,
+                from_sync_budget,
+                stat_seq,
+                issued_whole_gen,
+            }),
+            out,
+        );
+        if let Some(task) = self.tasks.get_mut(&key) {
+            task.pending_stat = Some((op_id, stat_seq));
         }
     }
 
@@ -2909,7 +3305,15 @@ impl BlobCopier {
                 .filter(|(_, t)| {
                     // A 0-byte `Have` needs no peer at all once we know sha256.
                     (t.blob.len == 0 && t.have_sha256.is_some())
-                        || choose_peer(&self.members, self.config.replica, t, None, now).is_some()
+                        || choose_peer(
+                            &self.members,
+                            self.config.replica,
+                            t,
+                            &self.loads,
+                            None,
+                            now,
+                        )
+                        .is_some()
                 })
                 .min_by_key(|(&k, t)| (!t.is_foreground(), t.ready_at, k))
                 .map(|(&k, _)| k);
@@ -2920,7 +3324,7 @@ impl BlobCopier {
             self.next_attempt_id = self.next_attempt_id.wrapping_add(1);
             let mut tr = Transfer::new(attempt, now);
             if let Some(task) = self.tasks.get_mut(&key) {
-                let offer_only = !task.is_wanted && task.load_ids.is_empty() && !task.is_sync;
+                let offer_only = !task.is_wanted() && task.load_ids.is_empty() && !task.is_sync();
                 if task.blob.len == 0
                     && let Some(sha) = task.have_sha256
                 {
@@ -2943,7 +3347,15 @@ impl BlobCopier {
                 && t.can_transfer()
                 && t.ready_at <= now
                 && ((t.blob.len == 0 && t.have_sha256.is_some())
-                    || choose_peer(&self.members, self.config.replica, t, None, now).is_some())
+                    || choose_peer(
+                        &self.members,
+                        self.config.replica,
+                        t,
+                        &self.loads,
+                        None,
+                        now,
+                    )
+                    .is_some())
         })
     }
 
@@ -2956,7 +3368,7 @@ impl BlobCopier {
                 let Some(tr) = &task.transfer else {
                     return;
                 };
-                if matches!(tr.write_state, WriteState::Finishing { .. }) {
+                if tr.write_state == WriteState::Finishing {
                     return;
                 }
                 if tr.window_used() >= self.config.window {
@@ -2970,6 +3382,7 @@ impl BlobCopier {
                         &self.members,
                         self.config.replica,
                         task,
+                        &self.loads,
                         tr.source_peer,
                         now,
                     ) else {
@@ -2986,6 +3399,7 @@ impl BlobCopier {
                         &self.members,
                         self.config.replica,
                         task,
+                        &self.loads,
                         tr.source_peer,
                         now,
                     ) else {
@@ -2998,12 +3412,14 @@ impl BlobCopier {
             };
             let (peer, offset, expected_len, blob) = plan;
             let ask = self.draw_ask();
+            let sent_seq = self.take_seq();
             if let Some(tr) = self.tasks.get_mut(&key).and_then(|t| t.transfer.as_mut()) {
                 tr.in_flight.insert(
                     offset,
                     InFlightChunk {
                         peer,
                         ask,
+                        sent_seq,
                         expected_len,
                         backoff: self.config.retry,
                         retry_at: now.saturating_add(self.config.retry),
@@ -3057,7 +3473,7 @@ impl BlobCopier {
                         }
                         tr.in_flight.clear();
                         tr.buffered.clear();
-                        tr.write_state = WriteState::Finishing { id };
+                        tr.write_state = WriteState::Finishing;
                         Some(WriteAction::Finish {
                             attempt: tr.attempt,
                             id,
@@ -3079,9 +3495,7 @@ impl BlobCopier {
                         None
                     }
                 }
-                WriteState::Beginning
-                | WriteState::Writing { .. }
-                | WriteState::Finishing { .. } => None,
+                WriteState::Beginning | WriteState::Writing { .. } | WriteState::Finishing => None,
             }
         };
         match action {
@@ -3096,12 +3510,12 @@ impl BlobCopier {
             }) => {
                 self.emit_store(
                     BlobOp::Write { id, data },
-                    PendingOp::CopyWrite {
+                    PendingOp::CopyWrite(CopyWriteOp {
                         key,
                         attempt,
                         write_id: id,
                         len,
-                    },
+                    }),
                     out,
                 );
             }
@@ -3123,11 +3537,12 @@ impl BlobCopier {
                         sha256,
                         expires,
                     },
-                    PendingOp::CopyFinish {
+                    PendingOp::CopyFinish(CopyFinishOp {
                         key,
                         attempt,
                         sha256,
-                    },
+                        requested_expires: expires,
+                    }),
                     out,
                 );
             }
@@ -3136,7 +3551,21 @@ impl BlobCopier {
     }
 
     fn maybe_demote_if_stuck(&mut self, now: Nanos, key: BlobKey, out: &mut Vec<BlobOutput>) {
-        let waiting_other = self.has_waiting_ready_task(now);
+        let stall_limit = {
+            let Some(tr) = self.tasks.get(&key).and_then(|t| t.transfer.as_ref()) else {
+                return;
+            };
+            if tr.has_store_op_in_flight() {
+                return;
+            }
+            // Give partially written bodies more grace before aborting written work.
+            if tr.written > 0 {
+                self.config.pause.saturating_mul(3)
+            } else {
+                self.config.pause
+            }
+        };
+
         let decision = {
             let Some(task) = self.tasks.get(&key) else {
                 return;
@@ -3144,13 +3573,9 @@ impl BlobCopier {
             let Some(tr) = &task.transfer else {
                 return;
             };
-            if tr.has_store_op_in_flight() || !tr.in_flight.is_empty() {
-                // Still actively waiting on disk or network unless a transfer
-                // has made no chunk progress for a full pause while another
-                // ready task is waiting for an incoming slot.
-                if !tr.has_store_op_in_flight()
-                    && waiting_other
-                    && now >= tr.last_progress.saturating_add(self.config.pause)
+            if !tr.in_flight.is_empty() {
+                if now >= tr.last_progress.saturating_add(stall_limit)
+                    && self.has_waiting_ready_task(now)
                 {
                     DemoteAction::Demote(now.saturating_add(self.config.pause))
                 } else {
@@ -3158,40 +3583,57 @@ impl BlobCopier {
                 }
             } else if tr.saw_sha_conflict {
                 DemoteAction::ResetConflict
-            } else if tr.write_state == WriteState::Idle
-                || (waiting_other && now >= tr.last_progress.saturating_add(self.config.pause))
-                || now
-                    >= tr
-                        .last_progress
-                        .saturating_add(self.config.pause.saturating_mul(2))
-            {
+            } else if tr.write_state == WriteState::Idle {
                 DemoteAction::Demote(earliest_peer_ready(
                     &self.members,
                     self.config.replica,
                     self.config.pause,
                     task,
+                    &self.loads,
                     now,
                 ))
             } else {
-                return;
+                let solo_limit = if tr.written > 0 {
+                    self.config.pause.saturating_mul(4)
+                } else {
+                    self.config.pause.saturating_mul(2)
+                };
+                let stalled = now >= tr.last_progress.saturating_add(solo_limit)
+                    || (now >= tr.last_progress.saturating_add(stall_limit)
+                        && self.has_waiting_ready_task(now));
+                if stalled {
+                    DemoteAction::Demote(earliest_peer_ready(
+                        &self.members,
+                        self.config.replica,
+                        self.config.pause,
+                        task,
+                        &self.loads,
+                        now,
+                    ))
+                } else {
+                    return;
+                }
             }
         };
 
         match decision {
             DemoteAction::ResetConflict => {
-                let contributors = self
+                let (contributors, failed_sha) = self
                     .tasks
                     .get(&key)
                     .and_then(|t| t.transfer.as_ref())
-                    .map(|tr| tr.contributors.clone())
+                    .map(|tr| (tr.contributors.clone(), tr.expected_sha256))
                     .unwrap_or_default();
                 self.detach_transfer(key, None, out);
+                let self_id = self.config.replica;
                 if let Some(task) = self.tasks.get_mut(&key) {
                     for &p in &contributors {
-                        task.peer_track
-                            .entry(p)
-                            .or_default()
-                            .record_pause(now, self.config.pause);
+                        if p != self_id && self.members.contains(p) {
+                            task.peer_track
+                                .entry(p)
+                                .or_default()
+                                .record_pause(now, self.config.pause);
+                        }
                     }
                     // Allow non-contributor peers a fresh attempt from offset 0
                     // with their own SHA-256 digest.
@@ -3201,12 +3643,24 @@ impl BlobCopier {
                             track.strikes = 0;
                         }
                     }
+                    // Rotate away from any poisoned `have_sha256` so an honest
+                    // peer's offer or chunk digest can proceed.
+                    if let Some(bad_sha) = failed_sha
+                        && task.have_sha256 == Some(bad_sha)
+                    {
+                        task.have_sha256 = task
+                            .offer_reply
+                            .iter()
+                            .find(|(p, r)| !contributors.contains(p) && r.sha256 != bad_sha)
+                            .map(|(_, r)| r.sha256);
+                    }
                     task.rr_offset = task.rr_offset.wrapping_add(1);
                     task.ready_at = earliest_peer_ready(
                         &self.members,
                         self.config.replica,
                         self.config.pause,
                         task,
+                        &self.loads,
                         now,
                     );
                 }
@@ -3226,6 +3680,9 @@ impl BlobCopier {
     // -----------------------------------------------------------------------
 
     fn tick_offers(&mut self, now: Nanos, out: &mut Vec<BlobOutput>) {
+        if self.offers.is_empty() {
+            return;
+        }
         let ids: Vec<u64> = self.offers.keys().copied().collect();
         for id in ids {
             let (expired, blob, sends) = {
@@ -3281,46 +3738,60 @@ impl BlobCopier {
     }
 
     fn tick_deadlines(&mut self, now: Nanos, out: &mut Vec<BlobOutput>) {
-        let expired_loads: Vec<(u64, BlobKey)> = self
-            .loads
-            .iter()
-            .filter(|(_, w)| now >= w.deadline)
-            .map(|(&id, w)| (id, w.key))
-            .collect();
-        for (id, key) in expired_loads {
-            self.loads.remove(&id);
-            if let Some(task) = self.tasks.get_mut(&key) {
-                task.load_ids.remove(&id);
+        if !self.loads.is_empty() && self.loads.values().any(|w| now >= w.deadline) {
+            let expired_loads: Vec<(u64, BlobKey)> = self
+                .loads
+                .iter()
+                .filter(|(_, w)| now >= w.deadline)
+                .map(|(&id, w)| (id, w.key))
+                .collect();
+            for (id, key) in expired_loads {
+                self.loads.remove(&id);
+                if let Some(task) = self.tasks.get_mut(&key) {
+                    task.load_ids.remove(&id);
+                }
+                self.counters.loads_timed_out += 1;
+                out.push(BlobOutput::LoadFailed {
+                    id,
+                    blob: BlobRef::from(key),
+                    refusal: self.overloaded(),
+                });
+                self.cleanup_task_if_idle(key, out);
             }
-            self.counters.loads_timed_out += 1;
-            out.push(BlobOutput::LoadFailed {
-                id,
-                blob: BlobRef::from(key),
-                refusal: self.overloaded(),
-            });
-            self.cleanup_task_if_idle(key, out);
         }
 
-        let keys: Vec<BlobKey> = self.tasks.keys().copied().collect();
-        for key in keys {
-            let mut emptied = false;
-            if let Some(task) = self.tasks.get_mut(&key)
-                && !task.offer_reply.is_empty()
-            {
-                task.offer_reply.retain(|_, r| now < r.deadline);
-                if task.offer_reply.is_empty() {
-                    emptied = true;
+        if self.taking_count > 0 {
+            let keys: Vec<BlobKey> = self
+                .tasks
+                .iter()
+                .filter(|(_, t)| {
+                    !t.offer_reply.is_empty() && t.offer_reply.values().any(|r| now >= r.deadline)
+                })
+                .map(|(&k, _)| k)
+                .collect();
+            for key in keys {
+                let mut emptied = false;
+                if let Some(task) = self.tasks.get_mut(&key)
+                    && !task.offer_reply.is_empty()
+                {
+                    task.offer_reply.retain(|_, r| now < r.deadline);
+                    if task.offer_reply.is_empty() {
+                        emptied = true;
+                    }
+                    task.recompute_offer_meta();
                 }
-                task.recompute_min_expires();
-            }
-            if emptied {
-                self.taking_count -= 1;
-                self.cleanup_task_if_idle(key, out);
+                if emptied {
+                    self.taking_count -= 1;
+                    self.cleanup_task_if_idle(key, out);
+                }
             }
         }
     }
 
     fn tick_transfers(&mut self, now: Nanos, out: &mut Vec<BlobOutput>) {
+        if self.active_count == 0 {
+            return;
+        }
         let active_keys: Vec<BlobKey> = self
             .tasks
             .iter()
@@ -3342,8 +3813,6 @@ impl BlobCopier {
             let blob = BlobRef::from(key);
             for (offset, old_peer, old_ask, old_backoff) in timed_out {
                 let next_backoff = old_backoff.saturating_mul(2).min(self.config.pause);
-                // Look for an alternate healthy peer before putting `old_peer`
-                // on cooldown.
                 let alt_peer = {
                     let Some(task) = self.tasks.get_mut(&key) else {
                         continue;
@@ -3358,12 +3827,20 @@ impl BlobCopier {
                     {
                         tr.source_peer = None;
                     }
-                    choose_peer(&self.members, self.config.replica, task, None, now)
+                    choose_peer(
+                        &self.members,
+                        self.config.replica,
+                        task,
+                        &self.loads,
+                        None,
+                        now,
+                    )
                 };
                 match alt_peer {
                     Some(new_peer) if new_peer != old_peer => {
                         self.want_by_ask.remove(&old_ask);
                         let new_ask = self.draw_ask();
+                        let sent_seq = self.take_seq();
                         if let Some(req) = self
                             .tasks
                             .get_mut(&key)
@@ -3372,6 +3849,7 @@ impl BlobCopier {
                         {
                             req.peer = new_peer;
                             req.ask = new_ask;
+                            req.sent_seq = sent_seq;
                             req.backoff = next_backoff;
                             req.retry_at = now.saturating_add(next_backoff);
                             self.want_by_ask.insert(new_ask, (key, offset));
@@ -3380,8 +3858,9 @@ impl BlobCopier {
                     }
                     _ => {
                         // No alternate ready peer right now: keep waiting on
-                        // `old_peer` by re-sending the SAME `ask` so slow links
-                        // with RTT > `retry` do not livelock.
+                        // `old_peer` by re-sending the SAME `ask` (keeping the
+                        // original `sent_seq`) so slow links with RTT > `retry`
+                        // do not livelock.
                         if let Some(req) = self
                             .tasks
                             .get_mut(&key)
@@ -3401,36 +3880,28 @@ impl BlobCopier {
     }
 
     // -----------------------------------------------------------------------
-    // Wholeness name-list sync (R3)
+    // Wholeness name-list sync
     // -----------------------------------------------------------------------
 
     fn drive_sync(&mut self, now: Nanos, out: &mut Vec<BlobOutput>) {
-        // First issue bounded local `Stat` checks for discovered sync entries.
+        // Issue bounded local `Stat` checks for discovered sync entries.
         let stat_cap = self.config.serving;
-        if self.sync_stat_count < stat_cap {
-            let need = stat_cap - self.sync_stat_count;
+        if self.needed_stat_count > 0 && self.sync_stat_count < stat_cap {
+            let need = (stat_cap - self.sync_stat_count).min(self.needed_stat_count);
             let to_stat: Vec<BlobKey> = self
                 .tasks
                 .iter()
-                .filter(|(_, t)| t.stat_state == StatState::Needed)
+                .filter(|(_, t)| t.needs_paced_stat && t.pending_stat.is_none())
                 .take(need)
                 .map(|(&k, _)| k)
                 .collect();
             for key in to_stat {
                 if let Some(task) = self.tasks.get_mut(&key) {
-                    task.stat_state = StatState::Pending;
+                    task.needs_paced_stat = false;
+                    self.needed_stat_count -= 1;
                 }
                 self.sync_stat_count += 1;
-                self.emit_store(
-                    BlobOp::Stat {
-                        blob: BlobRef::from(key),
-                    },
-                    PendingOp::TaskStat {
-                        key,
-                        from_sync_budget: true,
-                    },
-                    out,
-                );
+                self.issue_task_stat(key, true, out);
             }
         }
 
@@ -3446,35 +3917,47 @@ impl BlobCopier {
             return;
         }
 
-        // Retry any timed-out in-flight `List` requests reusing their `ask` and
-        // reservation.
+        // Retry timed-out in-flight `List` requests reusing their `ask` and
+        // reservation, or release stalled reservations at `pause` backoff when
+        // another non-done peer is starved with `avail == 0`.
         let mut retries = Vec::new();
-        let pins_snapshot = match &mut self.sync {
-            Some(sync) => {
-                for (&peer, sp) in &mut sync.peers {
-                    if let Some(req) = &mut sp.in_flight
-                        && now >= req.retry_at
-                    {
+        if let Some(sync) = &mut self.sync {
+            let initial_avail = self
+                .config
+                .taking
+                .saturating_sub(self.sync_count.saturating_add(sync.reserved));
+            let other_waiting = sync.peers.values().any(|sp| {
+                !sp.done && sp.in_flight.is_none() && sp.next_send.is_none_or(|t| now >= t)
+            });
+            for (&peer, sp) in &mut sync.peers {
+                let mut release_max = None;
+                if let Some(req) = &mut sp.in_flight
+                    && now >= req.retry_at
+                {
+                    if initial_avail == 0 && other_waiting && req.backoff >= self.config.pause {
+                        release_max = Some(req.max);
+                    } else {
                         req.backoff = req.backoff.saturating_mul(2).min(self.config.pause);
                         req.retry_at = now.saturating_add(req.backoff);
                         retries.push((peer, req.ask, req.after, req.max as u32));
                     }
                 }
-                sync.pins.clone()
+                if let Some(max) = release_max {
+                    sp.in_flight = None;
+                    sync.reserved = sync.reserved.saturating_sub(max);
+                    sp.next_send = Some(now.saturating_add(self.config.pause));
+                }
             }
-            None => return,
-        };
+        } else {
+            return;
+        }
         for (peer, ask, after, max) in retries {
-            self.send(
-                peer,
-                ask,
-                BlobBody::List {
-                    after,
-                    max,
-                    pins: pins_snapshot.clone(),
-                },
-                out,
-            );
+            let pins = self
+                .sync
+                .as_ref()
+                .map(|s| s.pins.clone())
+                .unwrap_or_default();
+            self.send(peer, ask, BlobBody::List { after, max, pins }, out);
         }
 
         // Issue new `List` pages within the `taking` sync budget so memory stays
@@ -3517,7 +4000,7 @@ impl BlobCopier {
             }
             let max = per_peer.min(left);
             let ask = self.draw_ask();
-            let after = {
+            let (after, pins) = {
                 let Some(sync) = &mut self.sync else {
                     break;
                 };
@@ -3533,7 +4016,7 @@ impl BlobCopier {
                     retry_at: now.saturating_add(self.config.retry),
                 });
                 sync.reserved += max;
-                after
+                (after, sync.pins.clone())
             };
             left -= max;
             sent_any = true;
@@ -3543,7 +4026,7 @@ impl BlobCopier {
                 BlobBody::List {
                     after,
                     max: max as u32,
-                    pins: pins_snapshot.clone(),
+                    pins,
                 },
                 out,
             );
@@ -3566,44 +4049,60 @@ impl BlobCopier {
             return;
         }
         self.whole = true;
+        self.whole_gen = self.whole_gen.wrapping_add(1);
         self.sync = None;
         out.push(BlobOutput::Whole);
 
-        // Re-stat any open `want` or `load` whose prior local absence was
-        // observed while not whole, so this replica only votes absent after a
-        // fresh whole check.
+        // Re-stat every open `want` or `load` whose prior local absence was not
+        // observed in this whole epoch, without disrupting any active transfer.
         let to_recheck: Vec<BlobKey> = self
             .tasks
             .iter()
             .filter(|(_, t)| {
-                (t.is_wanted || !t.load_ids.is_empty())
-                    && t.transfer
-                        .as_ref()
-                        .is_none_or(|tr| tr.write_state == WriteState::Idle)
-                    && matches!(t.stat_state, StatState::Absent { while_whole: false })
+                (t.is_wanted() || !t.load_ids.is_empty())
+                    && matches!(
+                        t.stat_state,
+                        StatState::Absent { whole_gen, .. } if whole_gen != Some(self.whole_gen)
+                    )
             })
             .map(|(&k, _)| k)
             .collect();
         for key in to_recheck {
-            if let Some(task) = self.tasks.get_mut(&key) {
-                task.stat_state = StatState::Pending;
+            let issue_now = self.tasks.get_mut(&key).is_some_and(|task| {
+                if task.pending_stat.is_some() {
+                    task.needs_restat = true;
+                    false
+                } else {
+                    if task.needs_paced_stat {
+                        task.needs_paced_stat = false;
+                        self.needed_stat_count -= 1;
+                    }
+                    true
+                }
+            });
+            if issue_now {
+                self.issue_task_stat(key, false, out);
             }
-            self.emit_store(
-                BlobOp::Stat {
-                    blob: BlobRef::from(key),
-                },
-                PendingOp::TaskStat {
-                    key,
-                    from_sync_budget: false,
-                },
-                out,
-            );
         }
     }
 
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+
+    fn current_whole_gen(&self) -> Option<u64> {
+        self.whole.then_some(self.whole_gen)
+    }
+
+    fn is_whole_since(&self, issued_whole_gen: Option<u64>) -> bool {
+        self.whole && issued_whole_gen == Some(self.whole_gen)
+    }
+
+    fn take_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        s
+    }
 
     fn remove_offer(&mut self, id: u64) {
         let Some(offer) = self.offers.remove(&id) else {
@@ -3634,25 +4133,22 @@ impl BlobCopier {
         });
     }
 
-    fn emit_store(&mut self, op: BlobOp, pending: PendingOp, out: &mut Vec<BlobOutput>) {
+    fn emit_store(
+        &mut self,
+        op: BlobOp,
+        pending: PendingOp,
+        out: &mut Vec<BlobOutput>,
+    ) -> BlobOpId {
         let id = BlobOpId(self.next_op_id);
         self.next_op_id = self.next_op_id.wrapping_add(1);
         self.pending_ops.insert(id, pending);
         out.push(BlobOutput::Store { id, op });
+        id
     }
 
     fn emit_abort(&mut self, write_id: BlobWriteId, out: &mut Vec<BlobOutput>) {
-        let id = BlobOpId(self.next_op_id);
-        self.next_op_id = self.next_op_id.wrapping_add(1);
-        let cap = self.config.incoming.saturating_mul(4).max(16);
-        if self.pending_aborts.len() >= cap {
-            self.pending_aborts.pop_front();
-        }
-        self.pending_aborts.push_back(id);
-        out.push(BlobOutput::Store {
-            id,
-            op: BlobOp::Abort { id: write_id },
-        });
+        self.closing_writes += 1;
+        self.emit_store(BlobOp::Abort { id: write_id }, PendingOp::CopyAbort, out);
     }
 
     fn draw_ask(&mut self) -> u64 {
@@ -3699,6 +4195,7 @@ impl BlobCopier {
         self.wanted_count = 0;
         self.taking_count = 0;
         self.sync_count = 0;
+        self.needed_stat_count = 0;
         self.active_count = 0;
         self.closing_writes = 0;
         self.want_by_ask.clear();
@@ -3708,7 +4205,6 @@ impl BlobCopier {
         self.have_stats.clear();
         self.sync = None;
         self.pending_ops.clear();
-        self.pending_aborts.clear();
         out.push(BlobOutput::Stopped);
     }
 }
@@ -3721,23 +4217,25 @@ fn choose_peer(
     members: &BlobMembers,
     self_id: u16,
     task: &FetchTask,
+    loads: &BTreeMap<u64, LoadWaiter>,
     preferred: Option<u16>,
     now: Nanos,
 ) -> Option<u16> {
-    let mut best: Option<((u32, bool, bool, usize), u16)> = None;
-    let peer_count = members.all.len().max(1);
+    let mut best: Option<((bool, u32, bool, bool, usize), u16)> = None;
+    let peer_count = members.all.len().saturating_sub(1).max(1);
     for (idx, p) in members.peers(self_id).enumerate() {
-        if task.none_from.contains(&p) {
+        if task.peer_exhausted(p, loads) {
             continue;
         }
         let track = task.peer_track.get(&p).copied().unwrap_or_default();
         if track.cooldown_until > now {
             continue;
         }
+        let stale_none = task.peer_has_stale_none(p);
         let not_preferred = preferred != Some(p) || track.strikes > 0;
         let not_known = !task.known_holders.contains(&p);
         let rot = (idx + peer_count - (task.rr_offset % peer_count)) % peer_count;
-        let rank = (track.strikes, not_preferred, not_known, rot);
+        let rank = (stale_none, track.strikes, not_preferred, not_known, rot);
         if best.is_none_or(|(b, _)| rank < b) {
             best = Some((rank, p));
         }
@@ -3750,11 +4248,12 @@ fn earliest_peer_ready(
     self_id: u16,
     pause: Nanos,
     task: &FetchTask,
+    loads: &BTreeMap<u64, LoadWaiter>,
     now: Nanos,
 ) -> Nanos {
     let mut earliest: Option<Nanos> = None;
     for p in members.peers(self_id) {
-        if task.none_from.contains(&p) {
+        if task.peer_exhausted(p, loads) {
             continue;
         }
         let ready = task
