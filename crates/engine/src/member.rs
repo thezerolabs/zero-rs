@@ -444,6 +444,19 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
         }
     }
 
+    /// Writes a system record, if the replica is the primary and its engine
+    /// is up ([`Engine::system`]); refuses it otherwise, as a command is
+    /// refused there, with the primary named when it is known.
+    pub fn system(&mut self, kind: u8, entries: &[(&[u8], Timestamp)]) -> Result<Lsn, Refusal> {
+        match self.seat.as_mut() {
+            Some(seat) => seat.engine.system(kind, entries),
+            None => {
+                self.stats.refused_without_engine += 1;
+                Err(self.refusal.clone())
+            }
+        }
+    }
+
     /// Passes a signal to the engine, or refuses it.
     pub fn signal(&mut self, token: T, key: &[u8], payload: Bytes) {
         match self.seat.as_mut() {

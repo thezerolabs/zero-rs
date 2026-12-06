@@ -1204,7 +1204,7 @@ fn a_partition_snapshot_of_a_later_version_is_refused_and_named() {
                 b"ZRSNAP\0\x02",
                 "a partition's snapshot of version 2"
             );
-            b[39] = 4;
+            b[39] = 5;
             let end = b.len() - 4;
             let crc = crc32c(&b[32..end]);
             set_u32(b, end, crc);
@@ -1214,7 +1214,7 @@ fn a_partition_snapshot_of_a_later_version_is_refused_and_named() {
         });
     });
     assert!(
-        said.contains("format version 4; this code reads versions 2 and 3"),
+        said.contains("format version 5; this code reads versions 2 to 4"),
         "{said}"
     );
 }

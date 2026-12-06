@@ -44,6 +44,7 @@ mod park;
 mod part;
 mod pins;
 mod subs;
+mod system;
 mod table;
 mod timers;
 
@@ -60,3 +61,4 @@ pub use load::{LoadJob, Residency};
 pub use member::{Member, MemberStats};
 pub use part::Core;
 pub use pins::{BlobPinFollower, BlobPins, MissingBlob, RECENT_MISSING, SharedBlobStore};
+pub use system::{SYSTEM_ENTRIES_MAX, SystemApplied, SystemTable};

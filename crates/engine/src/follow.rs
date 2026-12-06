@@ -136,6 +136,12 @@ pub struct Replica<A: App> {
     /// bytes.
     buf: Vec<u8>,
     unsupported: bool,
+    /// Whether the system records the copy applies are kept
+    /// ([`Replica::watch_system`]).
+    watching: bool,
+    /// Whether the copy started afresh since the system records were last
+    /// taken ([`Replica::take_system`]).
+    rebuilt: bool,
 }
 
 impl<A: App> Replica<A> {
@@ -167,7 +173,26 @@ impl<A: App> Replica<A> {
             whole: None,
             buf: Vec::new(),
             unsupported: false,
+            watching: false,
+            rebuilt: false,
         }
+    }
+
+    /// Keeps, from now on, each system record the copy applies, to be taken
+    /// with [`Replica::take_system`]. What it held before is in
+    /// [`Replica::core`].
+    pub fn watch_system(&mut self) {
+        self.watching = true;
+        self.core.watch_system();
+    }
+
+    /// The system records the copy applied since the last call, in the
+    /// order of the log, after [`Replica::watch_system`]; and whether the
+    /// copy started afresh since ([`Replica::rebuild`]), when what its
+    /// system table holds ([`Replica::core`]) replaces whatever was taken
+    /// before, and the records follow it.
+    pub fn take_system(&mut self) -> (bool, Vec<crate::system::SystemApplied>) {
+        (std::mem::take(&mut self.rebuilt), self.core.take_system())
     }
 
     /// The copy of the partition.
@@ -203,6 +228,10 @@ impl<A: App> Replica<A> {
             None => self.core.emptied(),
         };
         self.core = core;
+        if self.watching {
+            self.core.watch_system();
+            self.rebuilt = true;
+        }
         self.newest = self.core.applied();
         self.whole = None;
         if self.older >= self.newest {

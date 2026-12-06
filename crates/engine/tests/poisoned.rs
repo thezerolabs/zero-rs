@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use zr_core::{
     App, ApplyCtx, CodecError, DecideCtx, Hooks, KeyRange, LogError, Lsn, NotLoaded, PartitionId,
-    Promise, QueryCtx, Refusal, RefusalCode, StateVersion, StoreError, TableId,
+    Promise, QueryCtx, Refusal, RefusalCode, StateVersion, StoreError, TableId, Timestamp,
 };
 use zr_testkit::MemLog;
 
@@ -226,6 +226,7 @@ const CALLS: &[(&str, &str)] = &[
     ("unsubscribe", "refused"),
     ("change", "refused"),
     ("command_with", "refused"),
+    ("system", "refused"),
     ("query_with", "refused"),
     ("subscribe_with", "refused"),
     ("subscribe_after_with", "refused"),
@@ -237,6 +238,8 @@ const CALLS: &[(&str, &str)] = &[
     ("drop_subscription", "nothing"),
     ("cut_subscription", "nothing"),
     ("take_catch_up", "nothing"),
+    ("watch_system", "nothing"),
+    ("next_system", "nothing"),
     ("caught_up", "nothing"),
     ("end_subscriptions", "nothing"),
     ("tick", "nothing"),
@@ -295,6 +298,11 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
         .expect_err("a change of the members was taken");
     assert_eq!(refusal.code, RefusalCode::Stopped);
     assert_eq!(refusal.detail, POISONED);
+    let refusal = e
+        .system(1, &[(b"k", Timestamp(1))])
+        .expect_err("a system record was taken");
+    assert_eq!(refusal.code, RefusalCode::Stopped);
+    assert_eq!(refusal.detail, POISONED);
     // error
     assert!(matches!(e.close(), Err(LogError::Stopped)));
     assert!(matches!(e.reader(), Err(LogError::Stopped)));
@@ -308,6 +316,8 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     assert!(!e.drop_subscription(&13, b"a"));
     assert!(!e.cut_subscription(&13, b"a"));
     assert!(e.take_catch_up().is_none());
+    e.watch_system();
+    assert!(e.next_system().is_none());
     e.caught_up(1, Lsn(0), CaughtUp::Done);
     e.end_subscriptions(Refusal::new(RefusalCode::ShuttingDown, "over"));
     assert!(!e.tick());

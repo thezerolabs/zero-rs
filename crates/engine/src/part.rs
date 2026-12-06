@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zr_base::crc32c;
-use zr_core::record::{RecordView, VarRefusal, put_var, read_var};
+use zr_core::record::{RecordView, SYSTEM_KEY_MAX, SystemBody, VarRefusal, put_var, read_var};
 use zr_core::{
     App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, ReadSet, StateStore, StateVersion,
     StateWrite, TableId, TableSpec, Timer, TimerOps, Timestamp, check_tables, hash64, limits,
@@ -15,6 +15,7 @@ use zr_state::MemStore;
 
 use crate::error::EngineError;
 use crate::idem::{IdemTable, Place};
+use crate::system::{SystemApplied, SystemTable};
 use crate::timers::Timers;
 
 /// The snapshot's first bytes, which end with its version. Version 2 holds
@@ -23,8 +24,15 @@ use crate::timers::Timers;
 /// byte that says whether it answers any caller ([`LEGACY`]) or the callers
 /// of one scope ([`SCOPED`]), and then that scope after its length. A
 /// partition that remembers no command for a scope is written in version 2,
-/// byte for byte as before scopes, and both versions are read.
+/// byte for byte as before scopes, and both versions are read. Version 4
+/// is version 3 with the system's entries after the timers and before the
+/// tables' section, if there is one ([`crate::system`]); a partition that
+/// holds none in force is written in version 3 or 2, byte for byte as
+/// before them.
 const MAGIC: &[u8; 8] = b"ZRSNAP\0\x03";
+
+/// The first bytes of a snapshot of version 4.
+const MAGIC_V4: &[u8; 8] = b"ZRSNAP\0\x04";
 
 /// The first bytes of a snapshot of version 2.
 const MAGIC_V2: &[u8; 8] = b"ZRSNAP\0\x02";
@@ -62,6 +70,11 @@ pub struct Core<A: App> {
     pub(crate) applied: Lsn,
     /// The time on the last record applied.
     pub(crate) at: Timestamp,
+    /// The entries of the system records applied.
+    pub(crate) system: SystemTable,
+    /// The system records applied since they were last taken, kept only
+    /// once someone watches ([`Core::watch_system`]).
+    watched: Option<Vec<SystemApplied>>,
     idem_entries: usize,
     idem_bytes: usize,
     scratch: Vec<A::Fact>,
@@ -119,6 +132,8 @@ impl<A: App> Core<A> {
             stamps,
             applied: Lsn::ZERO,
             at: Timestamp(0),
+            system: SystemTable::default(),
+            watched: None,
             idem_entries,
             idem_bytes,
             scratch: Vec::new(),
@@ -286,6 +301,48 @@ impl<A: App> Core<A> {
     #[doc(hidden)]
     pub fn timer(&self, id: u64) -> Option<&Timer> {
         self.timers.in_order().find(|t| t.id == id)
+    }
+
+    /// The entries of the system records applied ([`crate::system`]).
+    pub fn system(&self) -> &SystemTable {
+        &self.system
+    }
+
+    /// The time on the last record applied.
+    pub fn at(&self) -> Timestamp {
+        self.at
+    }
+
+    /// Keeps, from now on, each system record applied, to be taken with
+    /// [`Core::take_system`].
+    pub fn watch_system(&mut self) {
+        self.watched.get_or_insert_with(Vec::new);
+    }
+
+    /// The system records applied since the last call, in the order of the
+    /// log; none unless [`Core::watch_system`] was called.
+    pub fn take_system(&mut self) -> Vec<SystemApplied> {
+        self.watched
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Applies a system record at `lsn`, the one after the last applied:
+    /// its entries, then the record's place in the log, as a record with no
+    /// key, no reply and no facts.
+    pub(crate) fn commit_system(
+        &mut self,
+        lsn: Lsn,
+        at: Timestamp,
+        body: &SystemBody<'_>,
+        replay: bool,
+    ) {
+        self.system.apply(at, body);
+        if let Some(watched) = &mut self.watched {
+            watched.push(SystemTable::applied(lsn, at, body));
+        }
+        self.commit(lsn, at, b"", None, None, b"", &[], replay, None);
     }
 
     /// The one place a record changes the partition. A command with an
@@ -525,6 +582,10 @@ impl<A: App> Core<A> {
         self.admit(lsn)?;
         let view =
             RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
+        if let Some(body) = &view.system {
+            self.commit_system(lsn, view.at, body, true);
+            return Ok(());
+        }
         let mut facts = std::mem::take(&mut self.scratch);
         facts.clear();
         for bytes in view.facts() {
@@ -630,9 +691,15 @@ impl<A: App> Core<A> {
             out.clear();
             return false;
         }
-        let scoped = self.idem.scoped() > 0;
+        let system = self.system.in_force(self.at).count();
+        // Version 4 writes the scope of each command as version 3 does.
+        let scoped = self.idem.scoped() > 0 || system > 0;
         let mut header = [0u8; HEADER];
-        header[..8].copy_from_slice(if scoped { MAGIC } else { MAGIC_V2 });
+        header[..8].copy_from_slice(match (system > 0, scoped) {
+            (true, _) => MAGIC_V4,
+            (false, true) => MAGIC,
+            (false, false) => MAGIC_V2,
+        });
         header[8..12].copy_from_slice(&self.partition.to_le_bytes());
         header[12..20].copy_from_slice(&self.applied.0.to_le_bytes());
         header[20..28].copy_from_slice(&self.at.0.to_le_bytes());
@@ -671,6 +738,15 @@ impl<A: App> Core<A> {
             put_var(out, timer.payload.len() as u64);
             out.extend_from_slice(&timer.payload);
         }
+        if system > 0 {
+            put_var(out, system as u64);
+            for (kind, key, end) in self.system.in_force(self.at) {
+                out.push(kind);
+                out.push(key.len() as u8);
+                out.extend_from_slice(key);
+                out.extend_from_slice(&end.0.to_le_bytes());
+            }
+        }
         if let Some(store) = self.store.as_ref().filter(|_| tables) {
             let mut section = Vec::new();
             let mut store = store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -707,19 +783,20 @@ impl<A: App> Core<A> {
             return Err(bad("checksum does not match"));
         }
         let mut cur = Cur(body);
-        let scoped = match cur.take(MAGIC.len()) {
-            Some(magic) if magic == MAGIC => true,
-            Some(magic) if magic == MAGIC_V2 => false,
+        let (scoped, with_system) = match cur.take(MAGIC.len()) {
+            Some(magic) if magic == MAGIC_V4 => (true, true),
+            Some(magic) if magic == MAGIC => (true, false),
+            Some(magic) if magic == MAGIC_V2 => (false, false),
             // The magic with another version in its last byte: a snapshot
             // of a partition that this build does not read, named as the
             // other formats name theirs.
             Some(magic) if magic[..MAGIC.len() - 1] == MAGIC[..MAGIC.len() - 1] => {
                 return Err(EngineError::Snapshot(format!(
                     "the partition's snapshot has format version {}; this code reads \
-                     versions {} and {}",
+                     versions {} to {}",
                     magic[MAGIC.len() - 1],
                     MAGIC_V2[MAGIC.len() - 1],
-                    MAGIC[MAGIC.len() - 1]
+                    MAGIC_V4[MAGIC.len() - 1]
                 )));
             }
             _ => return Err(bad("not a partition's snapshot")),
@@ -777,6 +854,33 @@ impl<A: App> Core<A> {
                 payload,
             });
         }
+        // Version 4: the system's entries, before the tables' section, which
+        // runs to the end.
+        let mut system = SystemTable::default();
+        if with_system {
+            let count = cur.var().map_err(bad)?;
+            if count == 0 {
+                return Err(bad("of version 4 holds no entry of the system"));
+            }
+            let mut last: Option<(u8, &[u8])> = None;
+            for _ in 0..count {
+                let kind = cur.take(1).ok_or_else(truncated)?[0];
+                let len = usize::from(cur.take(1).ok_or_else(truncated)?[0]);
+                let key = cur.take(len).ok_or_else(truncated)?;
+                let end = Timestamp(cur.u64().ok_or_else(truncated)?);
+                if kind == 0 || !(1..=SYSTEM_KEY_MAX).contains(&len) {
+                    return Err(bad("holds an entry of the system that is none"));
+                }
+                if last.is_some_and(|last| last >= (kind, key)) {
+                    return Err(bad("holds the entries of the system out of order"));
+                }
+                if end.0 <= at {
+                    return Err(bad("holds an entry of the system that has ended"));
+                }
+                system.restore(kind, key, end);
+                last = Some((kind, key));
+            }
+        }
         // An application with tables: the store's checkpoint, which only a
         // snapshot of the standby's copy holds.
         let store = match new_store(app.tables()) {
@@ -813,6 +917,8 @@ impl<A: App> Core<A> {
             stamps,
             applied: lsn,
             at: Timestamp(at),
+            system,
+            watched: None,
             idem_entries,
             idem_bytes,
             scratch: Vec::new(),

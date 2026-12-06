@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use zr_base::CachePadded;
-use zr_core::record::{GROUP_RECORD_MAX, RecordWriter, put_group_record, put_var};
+use zr_core::record::{
+    GROUP_RECORD_MAX, RecordView, RecordWriter, put_group_record, put_system_record, put_var,
+};
 use zr_core::{
     App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, Promise,
     QueryCtx, ReadSet, Records, Refusal, RefusalCode, Release, StateVersion, TableId, TableSpec,
@@ -25,6 +27,7 @@ use crate::load::{HINT, LoadJob, Residency, Shape};
 use crate::park::{NONE, Park, Request};
 use crate::part::{Breach, Breaches, Core, Stamps, TimerOp, Writing};
 use crate::subs::Subs;
+use crate::system::{SYSTEM_ENTRIES_MAX, SystemApplied};
 use crate::table::{
     Holding, Look, MISSES_MAX, Misses, Overlay, Reads, Sizes, Table, Writes, reserved,
 };
@@ -726,6 +729,9 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     taken: u64,
     pushes: usize,
     commits: VecDeque<Commit<A>>,
+    /// The system records written since [`Engine::watch_system`], until
+    /// [`Engine::next_system`] hands each out once it is durable.
+    system_out: VecDeque<SystemApplied>,
     subs: Subs<T>,
     /// The subscriptions made at the settled point, whose every item waits
     /// for that point. Kept apart from `subs`, which wait for the durable
@@ -921,6 +927,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             taken: 0,
             pushes: 0,
             commits: VecDeque::new(),
+            system_out: VecDeque::new(),
             subs: Subs::new(),
             mem_subs: Subs::new(),
             jobs: Jobs::new(),
@@ -2061,6 +2068,108 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.fire_timers(self.cfg.timer_burst);
         self.inside = poisoned;
         Ok(at)
+    }
+
+    /// Writes a system record ([`zr_core::record`]) of kind `kind` with
+    /// `entries`, each a key and the time it ends, zero for a key it
+    /// removes, and returns its position. It goes into the batch being
+    /// built, as a command's record does, with the engine's time; it is
+    /// durable when the records around it are ([`Engine::durable`]).
+    ///
+    /// To the partition it is a record with no key, no reply and no facts;
+    /// its entries go into the partition's system table
+    /// ([`Core::system`]), which drops first the entries of its kind that
+    /// have ended at its time. The application never sees it.
+    ///
+    /// Refused, with nothing changed: when the engine has stopped; when the
+    /// log has no position left; `BadMessage` when the kind is zero, there
+    /// is no entry, a key is empty or longer than
+    /// [`SYSTEM_KEY_MAX`](zr_core::record::SYSTEM_KEY_MAX), or the entries
+    /// are too many for one record; `TooLarge` when the record would leave
+    /// more than [`SYSTEM_ENTRIES_MAX`] entries of its kind in force; and
+    /// `Overloaded`, with the retry hint, when the batch being built has no
+    /// room for it.
+    pub fn system(&mut self, kind: u8, entries: &[(&[u8], Timestamp)]) -> Result<Lsn, Refusal> {
+        self.check();
+        if let Some(refusal) = &self.stopped {
+            return Err(refusal.clone());
+        }
+        if self.assigned.0 >= u64::MAX - 1 {
+            // No record takes the last position there is (D478).
+            return Err(Refusal::new(
+                RefusalCode::Internal,
+                "the log has no position left for another record",
+            ));
+        }
+        let mut record = Vec::new();
+        put_system_record(&mut record, self.now, kind, entries)
+            .map_err(|e| Refusal::new(RefusalCode::BadMessage, e.to_string()))?;
+        if !self.core.system.fits(self.now, kind, entries) {
+            return Err(Refusal::new(
+                RefusalCode::TooLarge,
+                format!(
+                    "the record would leave more than {SYSTEM_ENTRIES_MAX} entries of kind {kind} \
+                     in force, the most a partition holds"
+                ),
+            ));
+        }
+        let framed = record.len() + 4;
+        if framed > self.hard {
+            return Err(Refusal::new(
+                RefusalCode::TooLarge,
+                format!(
+                    "the record would be {framed} bytes and the most is {}",
+                    self.hard
+                ),
+            ));
+        }
+        if self.building.len() >= self.cfg.max_batch_records
+            || self.building.framed_len() + framed > self.hard
+        {
+            return Err(Refusal::overloaded(self.cfg.retry_after_ms));
+        }
+        let lsn = self.assigned.next();
+        let view = RecordView::parse(&record).expect("a system record written here reads back");
+        let body = view.system.expect("a system record");
+        self.core.commit_system(lsn, self.now, &body, false);
+        self.building.push(&record);
+        self.assigned = lsn;
+        self.stats.records += 1;
+        if H::AFTER_COMMIT {
+            self.commits.push_back(Commit {
+                lsn,
+                key: Vec::new(),
+                facts: Vec::new(),
+            });
+        }
+        Ok(lsn)
+    }
+
+    /// Keeps, from now on, each system record this engine writes, to hand
+    /// out once durable with [`Engine::next_system`]. What the partition
+    /// held before is in [`Core::system`].
+    /// Does nothing once the engine is stopped.
+    pub fn watch_system(&mut self) {
+        self.check();
+        if self.stopped.is_none() {
+            self.core.watch_system();
+        }
+    }
+
+    /// The next system record written since [`Engine::watch_system`], in
+    /// the order of the log, once it is durable.
+    /// Nothing once the engine is stopped.
+    pub fn next_system(&mut self) -> Option<SystemApplied> {
+        self.check();
+        if self.stopped.is_some() {
+            return None;
+        }
+        self.system_out.extend(self.core.take_system());
+        if self.system_out.front()?.lsn <= self.durable {
+            self.system_out.pop_front()
+        } else {
+            None
+        }
     }
 
     // ---- progress
