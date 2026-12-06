@@ -2642,6 +2642,10 @@ impl Replica {
         let m = s.matched;
         if self.log.head() > m {
             self.truncate(m, out);
+        } else {
+            // Drain any parked batches at or below the matched head before
+            // the superblock that anchors this view.
+            self.issue(DiskOp::Truncate { after: m }, Pending::Truncate, out);
         }
         self.log_view = self.view;
         self.write_superblock(out);
@@ -5566,5 +5570,72 @@ mod tests {
                 .any(|o| matches!(o, Output::Disk(DiskOp::Overwrite { first: 4, .. }))),
             "batch 4 overwritten once batch 2 was written: {out:?}"
         );
+    }
+
+    /// Declaring a view issues `Truncate { after: matched }` before the
+    /// anchoring superblock even when the log head does not exceed `matched`,
+    /// so a store with parked batches drains them before anchoring.
+    #[test]
+    fn declare_issues_truncate_at_matched_head_before_anchoring_superblock() {
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        let h1 = header(1, 0);
+        let h2 = header(2, h1.hash());
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 2,
+                ..SuperblockState::default()
+            }),
+            batches: vec![
+                Found {
+                    first: 1,
+                    header: Some(h1),
+                    intact: true,
+                },
+                Found {
+                    first: 2,
+                    header: Some(h2),
+                    intact: true,
+                },
+            ],
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        r.view = 2;
+        r.log_view = 1;
+        r.sync = Some(Sync {
+            source: 2,
+            exact: false,
+            goal: 2,
+            matched: 2,
+            shown: 2,
+            shown_hash: h2.hash(),
+            asked: None,
+            want: VecDeque::new(),
+            answered: None,
+            renewed: None,
+        });
+        assert_eq!(r.log.head(), 2);
+        out.clear();
+        r.declare(&mut out);
+        let disk_ops: Vec<&DiskOp> = out
+            .iter()
+            .filter_map(|o| match o {
+                Output::Disk(op) => Some(op),
+                _ => None,
+            })
+            .collect();
+        let trunc = disk_ops
+            .iter()
+            .position(|op| matches!(op, DiskOp::Truncate { after: 2 }));
+        let sb = disk_ops
+            .iter()
+            .position(|op| matches!(op, DiskOp::Superblock(_)));
+        assert!(trunc.is_some(), "missing Truncate {{ after: 2 }}: {out:?}");
+        assert!(sb.is_some(), "missing Superblock: {out:?}");
+        assert!(trunc < sb, "truncate must precede superblock: {out:?}");
+        assert_eq!(r.log_view, 2);
     }
 }

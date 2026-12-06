@@ -34,7 +34,7 @@ pub struct Store {
     pub batches: BTreeMap<u64, Bytes>,
     /// Operations given and not yet carried out. A crash loses them.
     pub pending: VecDeque<DiskOp>,
-    /// The `after` of every truncation carried out.
+    /// The `after` of every truncation that removed at least one batch.
     pub truncated: Vec<u64>,
     /// While set, operations wait.
     pub paused: bool,
@@ -183,8 +183,10 @@ impl Store {
                 }
             }
             DiskOp::Truncate { after } => {
-                let _ = self.batches.split_off(&(after + 1));
-                self.truncated.push(after);
+                let removed = self.batches.split_off(&(after + 1));
+                if !removed.is_empty() {
+                    self.truncated.push(after);
+                }
                 DiskDone::Done
             }
             DiskOp::Remove { first, last } => {
