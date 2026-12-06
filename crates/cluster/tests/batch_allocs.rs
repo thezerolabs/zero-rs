@@ -3,8 +3,10 @@
 //! that nothing is added to the path of a prepare or of its acknowledgement
 //! unseen.
 //!
-//! The allocator counts every thread's allocations, so this file holds one
-//! test: another running beside it would be counted too.
+//! Only the allocations of the thread that calls the replicas are counted.
+//! The test harness's own thread makes two allocations, of 48 and 96 bytes,
+//! as it starts the test; a loaded machine can run them late, inside a
+//! count, and a count of every thread then took them in.
 
 mod support;
 
@@ -44,7 +46,7 @@ impl Pair {
     /// Calls replica `i` and takes what it asked for: messages for the
     /// other one are kept for it, and its disk operations wait their turn.
     fn call(&mut self, i: usize, f: impl FnOnce(&mut Replica, u64, &mut Vec<Output>)) {
-        ALLOCATOR.start();
+        ALLOCATOR.start_here();
         f(&mut self.replicas[i], self.now, &mut self.out);
         self.made += ALLOCATOR.stop();
         let other = 1 - i;

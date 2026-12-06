@@ -5,18 +5,20 @@
 //! use. No library installs it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// The system allocator, counting the allocations made while counting is on
 /// and, when made with [`Counting::keeping_bytes`], the bytes in use.
 ///
-/// Counting allocations costs one load of a flag that stays off until
-/// [`Counting::start`]. Keeping the bytes in use costs an atomic addition on
-/// every allocation and every release, so [`Counting::new`] does not keep
-/// them.
+/// Counting allocations costs one load of a word that stays off until
+/// [`Counting::start`] or [`Counting::start_here`]. Keeping the bytes in use
+/// costs an atomic addition on every allocation and every release, so
+/// [`Counting::new`] does not keep them.
 #[derive(Debug)]
 pub struct Counting {
-    counting: AtomicBool,
+    /// Whose allocations are counted: [`OFF`], [`EVERY`] thread's, or the
+    /// thread with that [`this_thread`].
+    counted: AtomicUsize,
     allocations: AtomicU64,
     keep_bytes: bool,
     bytes: AtomicUsize,
@@ -26,7 +28,7 @@ impl Counting {
     /// An allocator that counts allocations while counting is on.
     pub const fn new() -> Counting {
         Counting {
-            counting: AtomicBool::new(false),
+            counted: AtomicUsize::new(OFF),
             allocations: AtomicU64::new(0),
             keep_bytes: false,
             bytes: AtomicUsize::new(0),
@@ -42,16 +44,26 @@ impl Counting {
         }
     }
 
-    /// Starts counting allocations, from zero.
+    /// Starts counting allocations, from zero, made by any thread.
     pub fn start(&self) {
         self.allocations.store(0, Ordering::Relaxed);
-        self.counting.store(true, Ordering::Relaxed);
+        self.counted.store(EVERY, Ordering::Relaxed);
     }
 
-    /// Stops counting allocations. Returns how many were made, by any
-    /// thread, since [`Counting::start`]; a reallocation counts as one.
+    /// Starts counting allocations, from zero, made by the calling thread
+    /// only. Another thread's are not counted: the test harness's own thread,
+    /// for one, allocates as it starts a test, and a loaded machine can run
+    /// that late, while the test counts.
+    pub fn start_here(&self) {
+        self.allocations.store(0, Ordering::Relaxed);
+        self.counted.store(this_thread(), Ordering::Relaxed);
+    }
+
+    /// Stops counting allocations. Returns how many were made since
+    /// [`Counting::start`] or [`Counting::start_here`], by the threads it
+    /// counts; a reallocation counts as one.
     pub fn stop(&self) -> u64 {
-        self.counting.store(false, Ordering::Relaxed);
+        self.counted.store(OFF, Ordering::Relaxed);
         self.allocations.load(Ordering::Relaxed)
     }
 
@@ -62,10 +74,30 @@ impl Counting {
     }
 
     fn count(&self) {
-        if self.counting.load(Ordering::Relaxed) {
+        let counted = self.counted.load(Ordering::Relaxed);
+        if counted == EVERY || (counted != OFF && counted == this_thread()) {
             self.allocations.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// [`Counting::counted`] while no allocation is counted.
+const OFF: usize = 0;
+/// [`Counting::counted`] while every thread's allocations are counted.
+const EVERY: usize = 1;
+
+thread_local! {
+    /// A byte of each thread's own. It is initialized in place and has
+    /// nothing to drop, so reaching it never allocates, even from inside the
+    /// allocator.
+    static MARK: u8 = const { 0 };
+}
+
+/// What tells the calling thread apart from every other thread running: the
+/// address of its [`MARK`], which is neither [`OFF`] nor [`EVERY`].
+fn this_thread() -> usize {
+    MARK.try_with(|mark| std::ptr::from_ref(mark).addr())
+        .unwrap_or(OFF)
 }
 
 impl Default for Counting {
@@ -151,5 +183,33 @@ mod tests {
         }
         assert_eq!(plain.bytes(), 0);
         assert_eq!(plain.stop(), 0);
+    }
+
+    #[test]
+    fn started_here_counts_the_calling_thread_only() {
+        let counting = Counting::new();
+        let one = |counting: &Counting| {
+            let layout = Layout::from_size_align(64, 8).unwrap();
+            // SAFETY: the layout has a non-zero size, and the block is
+            // released once, with the layout it was allocated with.
+            unsafe {
+                let a = counting.alloc(layout);
+                assert!(!a.is_null());
+                counting.dealloc(a, layout);
+            }
+        };
+        counting.start_here();
+        one(&counting);
+        std::thread::scope(|s| {
+            s.spawn(|| one(&counting));
+        });
+        assert_eq!(counting.stop(), 1);
+
+        counting.start();
+        one(&counting);
+        std::thread::scope(|s| {
+            s.spawn(|| one(&counting));
+        });
+        assert_eq!(counting.stop(), 2);
     }
 }
