@@ -34,9 +34,10 @@ use crate::table::{
 const FORMAT_LIMIT: usize = (1 << 28) - 1;
 
 /// The most room the buffer each fact is encoded into keeps from one record
-/// to the next: 1 MiB. A fact larger than that is rare, and the buffer is let
-/// go after it, so one large fact does not hold its room twice, in this
-/// buffer and in the record's, until the engine stops.
+/// to the next, and the buffer each reply is encoded into from one command
+/// to the next: 1 MiB. A fact or a reply larger than that is rare, and the
+/// buffer is let go after it, so one large fact or reply does not hold its
+/// room twice, in this buffer and in the record's, until the engine stops.
 const ENCODED_KEEP: usize = 1 << 20;
 
 /// The fewest bytes a command's record takes besides its key, with its
@@ -752,6 +753,9 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// The framed bytes of the record last refused for want of room in the
     /// batch being built: what a request set aside for it waits for.
     wanted: u32,
+    /// The reply of the command being written, as the application encodes
+    /// it, into this buffer emptied first. It keeps at most [`ENCODED_KEEP`]
+    /// of room from one command to the next.
     reply: Vec<u8>,
     /// The scope of the command being decided, if it has an idempotency key
     /// and the scope is used: to write it into the record, while
@@ -1463,7 +1467,16 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if idem.is_some() {
             self.core.app.encode_reply(&reply, &mut self.reply);
         }
-        let lsn = match self.write_record(caller.key, place, None, caller.tenant) {
+        let written = self.write_record(caller.key, place, None, caller.tenant);
+        if self.reply.capacity() > ENCODED_KEEP {
+            // The room of one rare large reply is not kept for every command
+            // after it, written or refused. A run of such replies grows the
+            // buffer again for each, from empty: one allocation if the
+            // application writes its reply in one piece, one for each time
+            // the buffer doubles if it writes it in many.
+            self.reply = Vec::new();
+        }
+        let lsn = match written {
             Ok(lsn) => lsn,
             Err((Cause::Room, _)) if self.tables.is_some() && !self.building.is_empty() => {
                 // The record does not fit what is left of the batch: the run
