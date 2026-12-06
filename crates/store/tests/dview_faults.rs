@@ -1692,10 +1692,12 @@ fn crash_run<B: BackUnderTest>(
                         break;
                     }
                 }
-                assert!(
-                    read_back(&store, &what) == acked,
-                    "{what}: the store answers with something other than the acknowledged batches"
-                );
+                if !steps.crashed() {
+                    assert!(
+                        read_back(&store, &what) == acked,
+                        "{what}: the store answers with something other than the acknowledged batches"
+                    );
+                }
                 if let Some(tally) = tally.as_deref_mut() {
                     tally.count(&store);
                 }

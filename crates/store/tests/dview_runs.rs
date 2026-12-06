@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -17,12 +17,12 @@ use zero_rs_store::dview::manifest::{
     parse_manifest_name, read_manifest_header, run_header_crc,
 };
 use zero_rs_store::dview::run::{
-    RunHeader, RunMeta, parse_run_name, parse_run_tmp_name, run_file_name, run_tmp_name,
+    RunHeader, RunMeta, RunReader, parse_run_name, parse_run_tmp_name, run_file_name, run_tmp_name,
 };
 use zero_rs_store::dview::{DEFAULT_L0_STOP, DiskViewConfig, DiskViewStore};
 use zr_base::{Rng, crc32c};
 use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
-use zr_io::{Dir, Faults, File, Pending, SimClock, SimDisk};
+use zr_io::{Dir, DirLock, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_testkit::stores::{IoSteps, StepKind};
 
 const DIR: &str = "view";
@@ -243,6 +243,70 @@ fn verify_durable_mark_after_crash(
     assert_refuses_all(&mut reopened, text, &format!("{what} (after crash)"));
 }
 
+fn is_cut_mark_text(text: &str) -> bool {
+    text.contains(
+        "is marked as damaged: the file DAMAGE of the view's directory is a mark that was cut \
+         short",
+    )
+}
+
+/// Verifies a durable `DAMAGE` mark when corrupting faults (`lost_write`,
+/// `misdirected_write`, or `rot`) were active while `DAMAGE.tmp` was written.
+/// In that case the durable `DAMAGE` file itself may be zeroed or altered so
+/// reopen reports the cut-mark text at checkpoint `0`, while still refusing
+/// every call.
+fn verify_durable_mark_under_corrupting_faults(
+    disk: &SimDisk,
+    cfg: &DiskViewConfig,
+    mut store: DiskViewStore,
+    text: &str,
+    what: &str,
+) {
+    let durable = disk.durable_names(DIR);
+    assert!(
+        durable.iter().any(|n| n == "DAMAGE"),
+        "{what}: DAMAGE not durable in {durable:?}"
+    );
+    assert_refuses_all(&mut store, text, what);
+    let on_disk = DiskViewStore::damage_at(&*disk.dir(DIR), cfg)
+        .expect("damage_at")
+        .unwrap_or_else(|| panic!("{what}: missing DAMAGE mark on disk"));
+    assert!(
+        on_disk == text || is_cut_mark_text(&on_disk),
+        "{what}: unexpected on-disk mark text: {on_disk}"
+    );
+    let cp = store.checkpoint();
+    drop(store);
+    disk.set_faults(Faults {
+        crash_keep: (0, 1),
+        crash_tear: (0, 1),
+        ..Faults::default()
+    });
+    disk.crash();
+    let mut reopened = open_runs(disk, cfg);
+    let reopened_text = reopened
+        .damage()
+        .unwrap_or_else(|| panic!("{what}: reopened store lost damage mark"));
+    if reopened_text == text {
+        assert_eq!(reopened.checkpoint(), cp, "{what}: checkpoint after crash");
+    } else {
+        assert!(
+            is_cut_mark_text(&reopened_text),
+            "{what}: unexpected reopened mark text: {reopened_text}"
+        );
+        assert_eq!(
+            reopened.checkpoint(),
+            Lsn(0),
+            "{what}: cut mark checkpoint after crash"
+        );
+    }
+    assert_refuses_all(
+        &mut reopened,
+        &reopened_text,
+        &format!("{what} (after crash)"),
+    );
+}
+
 /// Directory wrapper counting `open` calls targeting `.run` files.
 struct CountingOpenDir {
     inner: Arc<dyn Dir>,
@@ -290,6 +354,12 @@ impl Dir for CountingOpenDir {
     }
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.inner.begin_prepare(name, len)
+    }
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
     }
     fn write_unit(&self) -> usize {
         self.inner.write_unit()
@@ -735,8 +805,15 @@ fn manifest_write_once_identity_unit_epoch_and_map_view_refusal() {
     s8.commit(&put_batch("k", "v"), Lsn(1)).expect("commit");
     drop(s8);
     disk8.set_write_unit(4096);
+    let mut s8 = open_runs(&disk8, &cfg8);
+    assert_eq!(s8.get(b"k").unwrap(), Some(b"v".to_vec()));
+    s8.commit(&put_batch("k2", "v2"), Lsn(2))
+        .expect("commit after smaller write_unit reopen");
+    while s8.step().expect("step after smaller write_unit reopen") > 0 {}
+    drop(s8);
     let s8 = open_runs(&disk8, &cfg8);
     assert_eq!(s8.get(b"k").unwrap(), Some(b"v".to_vec()));
+    assert_eq!(s8.get(b"k2").unwrap(), Some(b"v2".to_vec()));
 }
 
 #[test]
@@ -1096,7 +1173,7 @@ fn open_treats_runs_or_journal_without_manifest_and_corrupt_or_missing_runs_as_d
     assert!(!disk.dir(JOURNAL).list().unwrap().is_empty());
     verify_durable_mark_after_crash(&disk, &cfg, store, &text, "journal without manifest");
 
-    // 4. Journal with no manifest opened through IoSteps (where open_subdir is Unsupported).
+    // 4. Journal with no manifest opened through IoSteps must mark without creating MANIFEST-1.
     let disk = SimDisk::new(504, SimClock::new(0));
     let mut s = open_runs(&disk, &cfg);
     s.commit(&put_batch("a", "1"), Lsn(1)).unwrap();
@@ -1117,6 +1194,14 @@ fn open_treats_runs_or_journal_without_manifest_and_corrupt_or_missing_runs_as_d
     assert!(
         store.damage().is_some(),
         "IoSteps journal without manifest must mark"
+    );
+    assert!(
+        disk.dir(DIR)
+            .list()
+            .unwrap()
+            .iter()
+            .all(|n| parse_manifest_name(n).is_none()),
+        "IoSteps open must not create a fresh manifest beside an existing journal"
     );
 
     // 5. Empty journal/ subdir with no manifest -> opens marked.
@@ -1403,7 +1488,10 @@ fn sleeping_scan_visitor_does_not_pin_old_version_runs_on_disk() {
 
 #[test]
 fn damage_from_rot_lost_write_and_misdirected_write_is_marked_and_refused_after_crash() {
-    let cfg = small_runs_config(2);
+    let cfg = DiskViewConfig {
+        run_bytes: 32 << 10,
+        ..small_runs_config(2)
+    };
 
     // Helper: corrupt unit 1 (data block) of run 1 with one of three damage patterns.
     #[derive(Clone, Copy, Debug)]
@@ -1416,12 +1504,14 @@ fn damage_from_rot_lost_write_and_misdirected_write_is_marked_and_refused_after_
         let disk = SimDisk::new(seed, SimClock::new(0));
         let mut s = open_runs(&disk, &cfg);
         let mut b = ViewBatch::new();
-        // Put enough entries so run 1 has at least 2 data blocks (units 1 and 2).
+        // Put enough entries so run 1 stays a single run (< l0_stop = 2) with 2 data blocks (units 1 and 2).
         for i in 0..8u32 {
             b.put(format!("key/{i:02}"), vec![i as u8 + 1; 700]);
         }
         s.commit(&b, Lsn(1)).unwrap();
         drop(s);
+        let (_, runs) = assert_no_orphans(&disk, "single run with two data blocks");
+        assert_eq!(runs.len(), 1, "expected all 8 entries in a single run");
         let rname = run_file_name(1);
         match kind {
             Kind::Rot => {
@@ -1654,7 +1744,7 @@ fn every_fault_alone_and_all_together_against_runs() {
         crash_scramble: (1, 1),
         ..Faults::default()
     };
-    let clean_cases: Vec<(&str, Faults)> = vec![
+    let clean_cases = [
         (
             "crash_keep",
             Faults {
@@ -1983,7 +2073,9 @@ fn every_fault_alone_and_all_together_against_runs() {
                     if !store.is_failed() {
                         disk.set_room(None);
                         disk.set_faults(Faults::default());
-                        verify_durable_mark_after_crash(&disk, &cfg, store, &text, &what);
+                        verify_durable_mark_under_corrupting_faults(
+                            &disk, &cfg, store, &text, &what,
+                        );
                     }
                     ever_marked = true;
                     break;
@@ -2019,7 +2111,9 @@ fn every_fault_alone_and_all_together_against_runs() {
                         if !store.is_failed() {
                             disk.set_room(None);
                             disk.set_faults(Faults::default());
-                            verify_durable_mark_after_crash(&disk, &cfg, store, &text, &what);
+                            verify_durable_mark_under_corrupting_faults(
+                                &disk, &cfg, store, &text, &what,
+                            );
                         }
                         ever_marked = true;
                         break;
@@ -2053,7 +2147,9 @@ fn every_fault_alone_and_all_together_against_runs() {
                             if !store.is_failed() {
                                 disk.set_room(None);
                                 disk.set_faults(Faults::default());
-                                verify_durable_mark_after_crash(&disk, &cfg, store, &text, &what);
+                                verify_durable_mark_under_corrupting_faults(
+                                    &disk, &cfg, store, &text, &what,
+                                );
                             }
                             ever_marked = true;
                             break;
@@ -2117,4 +2213,482 @@ fn same_seed_produces_byte_identical_runs_and_manifests() {
         first, second,
         "run and manifest files must be deterministic"
     );
+}
+
+#[derive(Clone, Default)]
+struct FullFaultFlags {
+    journal_write: Arc<AtomicBool>,
+    run_sync: Arc<AtomicBool>,
+    run_rename: Arc<AtomicBool>,
+    run_dir_sync: Arc<AtomicBool>,
+}
+
+struct FaultInjectFile {
+    inner: Box<dyn File>,
+    fail_write: Option<Arc<AtomicBool>>,
+    fail_sync: Option<Arc<AtomicBool>>,
+}
+
+impl File for FaultInjectFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if self
+            .fail_write
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::SeqCst))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected journal write full",
+            ));
+        }
+        self.inner.write_at(offset, data)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        if self
+            .fail_sync
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::SeqCst))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected run sync full",
+            ));
+        }
+        self.inner.sync()
+    }
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        self.inner.begin_write_sync(offset, buf)
+    }
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        self.inner.poll_write_sync()
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+struct FaultInjectDir {
+    inner: Arc<dyn Dir>,
+    in_journal: bool,
+    flags: FullFaultFlags,
+}
+
+impl Dir for FaultInjectDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        let file = self.inner.open(name)?;
+        if self.in_journal {
+            Ok(Box::new(FaultInjectFile {
+                inner: file,
+                fail_write: Some(Arc::clone(&self.flags.journal_write)),
+                fail_sync: None,
+            }))
+        } else {
+            Ok(file)
+        }
+    }
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        let file = self.inner.create(name)?;
+        if !self.in_journal && parse_run_tmp_name(name).is_some() {
+            Ok(Box::new(FaultInjectFile {
+                inner: file,
+                fail_write: None,
+                fail_sync: Some(Arc::clone(&self.flags.run_sync)),
+            }))
+        } else {
+            Ok(file)
+        }
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        if !self.in_journal
+            && parse_run_tmp_name(from).is_some()
+            && self.flags.run_rename.swap(false, Ordering::SeqCst)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected run rename full",
+            ));
+        }
+        self.inner.rename(from, to)
+    }
+    fn sync(&self) -> io::Result<()> {
+        if !self.in_journal && self.flags.run_dir_sync.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected dir sync full",
+            ));
+        }
+        self.inner.sync()
+    }
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        Ok(Arc::new(FaultInjectDir {
+            inner: self.inner.subdir(name)?,
+            in_journal: self.in_journal || name == "journal",
+            flags: self.flags.clone(),
+        }))
+    }
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        Ok(self.inner.open_subdir(name)?.map(|d| {
+            Arc::new(FaultInjectDir {
+                inner: d,
+                in_journal: self.in_journal || name == "journal",
+                flags: self.flags.clone(),
+            }) as Arc<dyn Dir>
+        }))
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+/// Directory wrapper intentionally inheriting the default `open_subdir` (`Unsupported`).
+struct NoOpenSubdirDir {
+    inner: Arc<dyn Dir>,
+}
+
+impl Dir for NoOpenSubdirDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.open(name)
+    }
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.create(name)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        Ok(Arc::new(NoOpenSubdirDir {
+            inner: self.inner.subdir(name)?,
+        }))
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+#[test]
+fn journal_storage_full_during_step_poisons_store() {
+    let disk = SimDisk::new(910, SimClock::new(0));
+    let flags = FullFaultFlags::default();
+    let wrapped: Arc<dyn Dir> = Arc::new(FaultInjectDir {
+        inner: disk.dir(DIR),
+        in_journal: false,
+        flags: flags.clone(),
+    });
+    let cfg = DiskViewConfig {
+        table_bytes: 128 << 10,
+        max_batch_bytes: 1024,
+        journal_segment_bytes: 8 * UNIT,
+        ..small_runs_config(4)
+    };
+    let mut store =
+        DiskViewStore::open_runs_with_clock(wrapped, cfg, Arc::new(disk.clock())).expect("open");
+
+    // Each tiny commit writes 2 units (mark + frame) after the 1-unit header:
+    // commit 1 -> tail 3, commit 2 -> tail 5 (>= half of 8, prepares seg 2),
+    // commit 3 -> tail 7 (polls seg 2 to Made without writing its header yet).
+    for i in 1..=3u64 {
+        store
+            .commit(&put_batch(format!("k{i}"), "v"), Lsn(i))
+            .expect("commit");
+    }
+    assert!(
+        disk.dir(JOURNAL)
+            .exists("00000000000000000002.seg")
+            .expect("exists seg 2")
+    );
+    flags.journal_write.store(true, Ordering::SeqCst);
+    let err = store.step().expect_err("tend write_header must fail");
+    assert!(
+        matches!(err, StoreError::Io(ref io) if io.kind() == io::ErrorKind::StorageFull),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !flags.journal_write.load(Ordering::SeqCst),
+        "expected injected journal write fault to fire"
+    );
+    assert!(
+        store.is_failed(),
+        "journal StorageFull during step must poison the store"
+    );
+    assert!(matches!(store.step(), Err(StoreError::Io(_))));
+    assert!(matches!(
+        store.commit(&put_batch("late", "v"), Lsn(4)),
+        Err(StoreError::Io(_))
+    ));
+}
+
+#[test]
+fn run_sync_and_rename_storage_full_stop_store_in_step_and_wait() {
+    // 1. File::sync returning StorageFull during step() stops the store.
+    {
+        let disk = SimDisk::new(911, SimClock::new(0));
+        let flags = FullFaultFlags::default();
+        let wrapped: Arc<dyn Dir> = Arc::new(FaultInjectDir {
+            inner: disk.dir(DIR),
+            in_journal: false,
+            flags: flags.clone(),
+        });
+        let cfg = DiskViewConfig {
+            table_bytes: 1000,
+            step_cap_bytes: 200,
+            run_bytes: 32 << 10,
+            ..small_runs_config(4)
+        };
+        let mut store = DiskViewStore::open_runs_with_clock(wrapped, cfg, Arc::new(disk.clock()))
+            .expect("open");
+        let mut b = ViewBatch::new();
+        b.put("a", vec![1u8; 600]);
+        b.put("b", vec![2u8; 600]);
+        store.commit(&b, Lsn(1)).expect("commit pauses mid-flush");
+        assert!(!store.is_failed());
+
+        flags.run_sync.store(true, Ordering::SeqCst);
+        let err = store.step().expect_err("run file.sync full must fail");
+        assert!(
+            matches!(err, StoreError::Io(ref io) if io.kind() == io::ErrorKind::StorageFull),
+            "unexpected error: {err:?}"
+        );
+        assert!(!flags.run_sync.load(Ordering::SeqCst));
+        assert!(store.is_failed());
+        assert!(matches!(store.step(), Err(StoreError::Io(_))));
+        assert!(matches!(
+            store.commit(&put_batch("c", "v"), Lsn(2)),
+            Err(StoreError::Io(_))
+        ));
+    }
+
+    // 2. File::sync, Dir::rename, and Dir::sync returning StorageFull during
+    //    commit() wait() all stop the store instead of treating it as recoverable.
+    for (idx, kind) in ["sync", "rename", "dir_sync"].into_iter().enumerate() {
+        let disk = SimDisk::new(912 + idx as u64, SimClock::new(0));
+        let flags = FullFaultFlags::default();
+        let wrapped: Arc<dyn Dir> = Arc::new(FaultInjectDir {
+            inner: disk.dir(DIR),
+            in_journal: false,
+            flags: flags.clone(),
+        });
+        let cfg = DiskViewConfig {
+            run_bytes: 32 << 10,
+            ..small_runs_config(2)
+        };
+        let mut store = DiskViewStore::open_runs_with_clock(wrapped, cfg, Arc::new(disk.clock()))
+            .expect("open");
+        store.commit(&put_batch("k1", "v1"), Lsn(1)).expect("c1");
+        store.commit(&put_batch("k2", "v2"), Lsn(2)).expect("c2");
+        assert!(!store.is_failed());
+
+        match kind {
+            "sync" => flags.run_sync.store(true, Ordering::SeqCst),
+            "rename" => flags.run_rename.store(true, Ordering::SeqCst),
+            _ => flags.run_dir_sync.store(true, Ordering::SeqCst),
+        }
+        let err = store
+            .commit(&put_batch("k3", "v3"), Lsn(3))
+            .expect_err("wait drain must fail");
+        assert!(
+            matches!(err, StoreError::Io(ref io) if io.kind() == io::ErrorKind::StorageFull),
+            "{kind}: unexpected error: {err:?}"
+        );
+        assert!(store.is_failed(), "{kind}: store must be poisoned");
+        assert_eq!(store.checkpoint(), Lsn(2), "{kind}: commit 3 not applied");
+        assert!(matches!(
+            store.commit(&put_batch("k4", "v4"), Lsn(3)),
+            Err(StoreError::Io(_))
+        ));
+    }
+}
+
+#[test]
+fn max_key_bytes_above_u16_max_is_rejected_at_open() {
+    let disk = SimDisk::new(920, SimClock::new(0));
+    let too_big = DiskViewConfig {
+        max_key_bytes: usize::from(u16::MAX) + 1,
+        ..small_runs_config(4)
+    };
+    let err = DiskViewStore::open_runs(disk.dir(DIR), too_big).err();
+    assert!(matches!(err, Some(StoreError::Invalid(_))), "{err:?}");
+    assert!(disk.dir(DIR).list().expect("list").is_empty());
+
+    let at_limit = DiskViewConfig {
+        max_key_bytes: usize::from(u16::MAX),
+        ..small_runs_config(4)
+    };
+    let _ok = DiskViewStore::open_runs(disk.dir(DIR), at_limit).expect("u16::MAX allowed");
+}
+
+#[test]
+fn unsupported_open_subdir_and_spare_only_journal_never_create_manifest() {
+    let cfg = small_runs_config(4);
+
+    // 1. Empty directory behind a wrapper without open_subdir fails without creating MANIFEST-1.
+    let disk = SimDisk::new(930, SimClock::new(0));
+    let wrapped: Arc<dyn Dir> = Arc::new(NoOpenSubdirDir {
+        inner: disk.dir(DIR),
+    });
+    let err = DiskViewStore::open_runs(wrapped, cfg.clone()).err();
+    assert!(
+        matches!(err, Some(StoreError::Io(ref io)) if io.kind() == io::ErrorKind::Unsupported),
+        "{err:?}"
+    );
+    assert!(disk.dir(DIR).list().expect("list").is_empty());
+
+    // 2. Existing journal with no manifest behind NoOpenSubdirDir also leaves zero MANIFEST-1.
+    let disk = SimDisk::new(931, SimClock::new(0));
+    let mut s = open_runs(&disk, &cfg);
+    s.commit(&put_batch("a", "1"), Lsn(1)).expect("commit");
+    drop(s);
+    for name in disk.dir(DIR).list().expect("list") {
+        if parse_manifest_name(&name).is_some() || parse_run_name(&name).is_some() {
+            disk.dir(DIR).remove(&name).expect("remove");
+        }
+    }
+    disk.dir(DIR).sync().expect("sync");
+    let wrapped: Arc<dyn Dir> = Arc::new(NoOpenSubdirDir {
+        inner: disk.dir(DIR),
+    });
+    let err = DiskViewStore::open_runs(wrapped, cfg.clone()).err();
+    assert!(
+        matches!(err, Some(StoreError::Io(ref io)) if io.kind() == io::ErrorKind::Unsupported),
+        "{err:?}"
+    );
+    assert!(disk.dir(DIR).list().expect("list").is_empty());
+
+    // 3. Spare-only journal segment with no manifest opens marked with zero manifest written.
+    let disk = SimDisk::new(932, SimClock::new(0));
+    let jdir = disk.dir(DIR).subdir("journal").expect("subdir");
+    let mut seg = jdir
+        .create("00000000000000000001.seg")
+        .expect("create spare");
+    seg.write_at(0, &vec![0u8; cfg.journal_segment_bytes as usize])
+        .expect("write");
+    seg.sync().expect("sync");
+    drop(seg);
+    jdir.sync().expect("jdir sync");
+    disk.dir(DIR).sync().expect("dir sync");
+    let store = open_runs(&disk, &cfg);
+    assert!(store.damage().is_some());
+    assert!(
+        disk.dir(DIR)
+            .list()
+            .expect("list")
+            .iter()
+            .all(|n| parse_manifest_name(n).is_none())
+    );
+}
+
+#[test]
+fn backup_overwrites_stale_target_run_and_marks_wrong_length_source_run() {
+    let cfg = small_runs_config(4);
+    let disk = SimDisk::new(940, SimClock::new(0));
+    let mut store = open_runs(&disk, &cfg);
+    store
+        .commit(&put_batch("k1", "val1"), Lsn(1))
+        .expect("commit");
+    let (gen_num, runs) = assert_no_orphans(&disk, "source before backup");
+    assert_eq!(runs.len(), 1);
+    let rname = run_file_name(1);
+    let src_bytes = disk.read_file(DIR, &rname).expect("src run bytes");
+
+    // Pre-populate backup target with corrupt bytes under the same run name.
+    let bk_disk = SimDisk::new(941, SimClock::new(0));
+    let bk1 = bk_disk.dir("bk1");
+    let mut planted = bk1.create(&rname).expect("create stale");
+    planted.write_at(0, &[0xAB; 4096]).expect("write stale");
+    planted.sync().expect("sync stale");
+    drop(planted);
+    let mut old_mf = bk1.create(&manifest_file_name(1)).expect("create old mf");
+    old_mf.write_at(0, &[0xCD; 4096]).expect("write old mf");
+    old_mf.sync().expect("sync old mf");
+    drop(old_mf);
+    bk1.sync().expect("sync bk1");
+
+    let backed_at = store.backup(&*bk1).expect("backup overwrites stale run");
+    assert_eq!(backed_at, Lsn(1));
+    assert_eq!(bk_disk.read_file("bk1", &rname).unwrap(), src_bytes);
+    let mf_raw = bk_disk
+        .read_file("bk1", &manifest_file_name(gen_num))
+        .expect("manifest in backup");
+    let decoded = Manifest::decode(&mf_raw, Some(gen_num)).expect("decode backup manifest");
+    assert_eq!(decoded.runs.len(), 1);
+    let reader =
+        RunReader::open_expected(&*bk1, &decoded.runs[0].meta, UNIT as usize).expect("open run");
+    reader.check(&cfg.filter_key).expect("check backup run");
+    assert!(!bk1.exists(&manifest_file_name(1)).expect("old mf swept"));
+
+    // Truncated source run -> backup reports Corrupt and persists DAMAGE.
+    let mut src = disk.dir(DIR).open(&rname).expect("open src");
+    let orig_len = src.len().expect("len");
+    src.set_len(orig_len - UNIT).expect("truncate");
+    src.sync().expect("sync truncated");
+    drop(src);
+    let bk2 = bk_disk.dir("bk2");
+    let Err(StoreError::Corrupt(text)) = store.backup(&*bk2) else {
+        panic!("expected Corrupt on truncated source run backup");
+    };
+    verify_durable_mark_after_crash(&disk, &cfg, store, &text, "truncated source backup");
+
+    // Extended source run -> backup also reports Corrupt and persists DAMAGE.
+    let disk2 = SimDisk::new(942, SimClock::new(0));
+    let mut store2 = open_runs(&disk2, &cfg);
+    store2
+        .commit(&put_batch("k1", "val1"), Lsn(1))
+        .expect("commit");
+    let mut src2 = disk2.dir(DIR).open(&rname).expect("open src2");
+    let orig_len2 = src2.len().expect("len2");
+    src2.set_len(orig_len2 + UNIT).expect("extend");
+    src2.sync().expect("sync extended");
+    drop(src2);
+    let bk3 = bk_disk.dir("bk3");
+    let Err(StoreError::Corrupt(text2)) = store2.backup(&*bk3) else {
+        panic!("expected Corrupt on extended source run backup");
+    };
+    verify_durable_mark_after_crash(&disk2, &cfg, store2, &text2, "extended source backup");
 }
