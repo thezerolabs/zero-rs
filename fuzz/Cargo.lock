@@ -700,6 +700,7 @@ name = "zero-rs-auth"
 version = "0.2.0"
 dependencies = [
  "ring",
+ "zero-rs-base",
  "zero-rs-core",
  "zero-rs-gateway",
 ]
@@ -875,6 +876,7 @@ name = "zero-rs-seal"
 version = "0.2.0"
 dependencies = [
  "ring",
+ "zero-rs-base",
  "zero-rs-core",
 ]
 
