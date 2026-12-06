@@ -4827,13 +4827,19 @@ impl Parts {
     }
 }
 
-/// Verifies every format-4 replica log segment (`<seq>.rseg`) in `dir`
-/// strictly read-only.
+/// The subdirectory name holding parked replica batch files beside `.rseg` segments.
+pub const PARK_DIR: &str = park::PARK;
+
+/// Verifies every format-4 replica log segment (`<seq>.rseg`) and any `park/`
+/// subdirectory in `dir` strictly read-only.
 ///
 /// Discovers the layout (unit size and secret) from the first intact segment
 /// header, verifies every subsequent segment shares the same unit, secret, and
-/// cluster id, validates all marks and frames (including bodies and padding),
-/// and reports any damaged frame or unsealed non-zero unit.
+/// cluster id, validates all marks and frames (including bodies, padding, and
+/// short reads), verifies parked `.frame` files, flags legacy `.batch` files,
+/// leftover `.part` files, and damaged/non-empty `doubt.mark` in `park/`, and
+/// checks position/chain continuity and `superblock` `base` / `commit_lsn`
+/// consistency across segments and `park/`.
 pub fn verify_segments(
     dir: &dyn Dir,
     superblock: Option<&SuperblockState>,
@@ -4848,165 +4854,427 @@ pub fn verify_segments(
         .collect();
     seqs.sort_unstable();
 
-    if seqs.is_empty() {
-        return Ok(report);
-    }
+    let mut batches: BTreeMap<u64, (BatchHeader, String, u64)> = BTreeMap::new();
 
-    let mut layout: Option<(Layout, u32, u64)> = None;
-    for (seq, name) in &seqs {
-        let file = dir.open(name)?;
-        let len = file.len()?;
-        if len < 64 {
-            continue;
-        }
-        let mut head = [0u8; 64];
-        if !crate::util::read_full(&*file, 0, &mut head)? || head.iter().all(|&b| b == 0) {
-            continue;
-        }
-        let unit = u32::from_le_bytes([head[56], head[57], head[58], head[59]]);
-        if Layout::new(unit, LogSecret::PUBLIC).is_none() || len < u64::from(unit) {
-            continue;
-        }
-        let mut first_unit = vec![0u8; unit as usize];
-        if !crate::util::read_full(&*file, 0, &mut first_unit)? {
-            continue;
-        }
-        if let Some((seg_hdr, u, secret)) = ReplicaSegment::inspect(&first_unit)
-            && seg_hdr.seq == *seq
-            && let Some(l) = Layout::new(u, secret)
-        {
-            let seg_units = (seg_hdr.size / u64::from(u)) as u32;
-            layout = Some((l, seg_units, seg_hdr.cluster_id));
-            break;
-        }
-    }
-
-    let Some((layout, seg_units, cluster_id)) = layout else {
-        for (_, name) in seqs {
-            let file = dir.open(&name)?;
+    if !seqs.is_empty() {
+        let mut layout: Option<(Layout, u32, u64)> = None;
+        for (seq, name) in &seqs {
+            let file = dir.open(name)?;
             let len = file.len()?;
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut at = 0u64;
-            while at < len {
-                let want = (len - at).min(buf.len() as u64) as usize;
-                let _ = crate::util::read_full(&*file, at, &mut buf[..want])?;
-                report.bytes_checked += want as u64;
-                if let Some(pos) = buf[..want].iter().position(|&b| b != 0) {
-                    report.findings.push(StoreFinding::new(
-                        &name,
-                        at + pos as u64,
-                        "replica segment has no valid format-4 header",
-                    ));
-                    break;
-                }
-                at += want as u64;
+            if len < 64 {
+                continue;
             }
-            report.files_checked += 1;
+            let mut head = [0u8; 64];
+            if !crate::util::read_full(&*file, 0, &mut head)? || head.iter().all(|&b| b == 0) {
+                continue;
+            }
+            let unit = u32::from_le_bytes([head[56], head[57], head[58], head[59]]);
+            if Layout::new(unit, LogSecret::PUBLIC).is_none() || len < u64::from(unit) {
+                continue;
+            }
+            let mut first_unit = vec![0u8; unit as usize];
+            if !crate::util::read_full(&*file, 0, &mut first_unit)? {
+                continue;
+            }
+            if let Some((seg_hdr, u, secret)) = ReplicaSegment::inspect(&first_unit)
+                && seg_hdr.seq == *seq
+                && let Some(l) = Layout::new(u, secret)
+            {
+                let seg_units = (seg_hdr.size / u64::from(u)) as u32;
+                layout = Some((l, seg_units, seg_hdr.cluster_id));
+                break;
+            }
         }
-        return Ok(report);
-    };
 
-    if let Some(sb) = superblock
-        && sb.cluster_id != 0
-        && sb.cluster_id != cluster_id
-    {
-        report.findings.push(StoreFinding::new(
-            seqs[0].1.clone(),
-            0,
-            format!(
-                "replica segment cluster id {cluster_id} does not match superblock cluster id {}",
-                sb.cluster_id
-            ),
-        ));
-    }
-
-    let seg_bytes = u64::from(seg_units) * layout.unit() as u64;
-    let mut prev_seq: Option<u64> = None;
-    for (seq, name) in seqs {
-        let file = dir.open(&name)?;
-        let len = file.len()?;
-        report.files_checked += 1;
-        report.bytes_checked += len;
-        if len > seg_bytes {
-            report.findings.push(StoreFinding::new(
-                &name,
-                seg_bytes,
-                format!("replica segment is {len} bytes, longer than expected {seg_bytes}"),
-            ));
-            continue;
-        }
-        let scanned = scan_segment(layout, seg_units, seq, len, 0, |at, dst| {
-            let _ = crate::util::read_full(&*file, at, dst)?;
-            Ok::<(), io::Error>(())
-        })?;
-        if scanned.is_zero() {
-            continue;
-        }
-        match scanned.header {
-            None => {
+        if let Some((layout, seg_units, cluster_id)) = layout {
+            if let Some(sb) = superblock
+                && sb.cluster_id != 0
+                && sb.cluster_id != cluster_id
+            {
                 report.findings.push(StoreFinding::new(
-                    &name,
+                    seqs[0].1.clone(),
                     0,
-                    format!("replica segment {seq} has a missing or damaged header"),
+                    format!(
+                        "replica segment cluster id {cluster_id} does not match superblock cluster id {}",
+                        sb.cluster_id
+                    ),
                 ));
             }
-            Some(ref hdr) => {
-                if hdr.cluster_id != cluster_id {
+
+            let seg_bytes = u64::from(seg_units) * layout.unit() as u64;
+            let mut prev_seq: Option<u64> = None;
+            for (seq, name) in &seqs {
+                let seq = *seq;
+                let file = dir.open(name)?;
+                let len = file.len()?;
+                report.files_checked += 1;
+                report.bytes_checked = report.bytes_checked.saturating_add(len);
+                if len > seg_bytes {
                     report.findings.push(StoreFinding::new(
-                        &name,
-                        0,
-                        format!(
-                            "replica segment {seq} belongs to cluster {}, expected {cluster_id}",
-                            hdr.cluster_id
-                        ),
+                        name,
+                        seg_bytes,
+                        format!("replica segment is {len} bytes, longer than expected {seg_bytes}"),
                     ));
+                    continue;
                 }
-                if let Some(ps) = prev_seq
-                    && seq != ps + 1
-                {
+                let mut short_read: Option<u64> = None;
+                let scanned = scan_segment(layout, seg_units, seq, len, 0, |at, dst| {
+                    if !crate::util::read_full(&*file, at, dst)? {
+                        short_read.get_or_insert(at);
+                        dst.fill(0);
+                    }
+                    Ok::<(), io::Error>(())
+                })?;
+                if let Some(at) = short_read {
                     report.findings.push(StoreFinding::new(
-                        &name,
-                        0,
-                        format!("replica segment {} is missing before segment {seq}", ps + 1),
+                        name,
+                        at,
+                        format!("replica segment ended unexpectedly at offset {at}"),
                     ));
+                    continue;
                 }
-                prev_seq = Some(seq);
+                if scanned.is_zero() {
+                    continue;
+                }
+                match scanned.header {
+                    None => {
+                        report.findings.push(StoreFinding::new(
+                            name,
+                            0,
+                            format!("replica segment {seq} has a missing or damaged header"),
+                        ));
+                    }
+                    Some(ref hdr) => {
+                        if hdr.cluster_id != cluster_id {
+                            report.findings.push(StoreFinding::new(
+                                name,
+                                0,
+                                format!(
+                                    "replica segment {seq} belongs to cluster {}, expected {cluster_id}",
+                                    hdr.cluster_id
+                                ),
+                            ));
+                        }
+                        if let Some(ps) = prev_seq
+                            && ps.checked_add(1) != Some(seq)
+                        {
+                            report.findings.push(StoreFinding::new(
+                                name,
+                                0,
+                                format!(
+                                    "replica segment {} is missing before segment {seq}",
+                                    ps.saturating_add(1)
+                                ),
+                            ));
+                        }
+                        prev_seq = Some(seq);
+                    }
+                }
+                for item in &scanned.items {
+                    let offset = u64::from(item.at) * layout.unit() as u64;
+                    match &item.kind {
+                        ItemKind::Zero | ItemKind::Mark(_) => {}
+                        ItemKind::Frame { header, whole } => {
+                            if !whole {
+                                report.findings.push(StoreFinding::new(
+                                    name,
+                                    offset,
+                                    format!(
+                                        "replica batch frame at position {} fails body or padding check",
+                                        header.first.0
+                                    ),
+                                ));
+                            } else {
+                                let Some(last) = header
+                                    .count
+                                    .checked_sub(1)
+                                    .and_then(|d| header.first.0.checked_add(u64::from(d)))
+                                    .map(Lsn)
+                                else {
+                                    report.findings.push(StoreFinding::new(
+                                        name,
+                                        offset,
+                                        "replica batch frame position overflows",
+                                    ));
+                                    continue;
+                                };
+                                if report.first_lsn.is_none_or(|f| header.first < f) {
+                                    report.first_lsn = Some(header.first);
+                                }
+                                if report.last_lsn.is_none_or(|l| last > l) {
+                                    report.last_lsn = Some(last);
+                                }
+                                report.batches_checked += 1;
+                                report.records_checked += u64::from(header.count);
+                                if let Some((existing, _, _)) = batches.get(&header.first.0) {
+                                    if existing != header {
+                                        report.findings.push(StoreFinding::new(
+                                            name,
+                                            offset,
+                                            format!(
+                                                "duplicate conflicting replica batch frame at position {}",
+                                                header.first.0
+                                            ),
+                                        ));
+                                    }
+                                } else {
+                                    batches.insert(header.first.0, (*header, name.clone(), offset));
+                                }
+                            }
+                        }
+                        ItemKind::Other => {
+                            report.findings.push(StoreFinding::new(
+                                name,
+                                offset,
+                                format!("unsealed non-zero unit at offset {offset}"),
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut buf = vec![0u8; 64 * 1024];
+            for (_, name) in &seqs {
+                let file = dir.open(name)?;
+                let len = file.len()?;
+                let mut at = 0u64;
+                while at < len {
+                    let want = (len - at).min(buf.len() as u64) as usize;
+                    if !crate::util::read_full(&*file, at, &mut buf[..want])? {
+                        report.findings.push(StoreFinding::new(
+                            name,
+                            at,
+                            format!("replica segment ended unexpectedly at offset {at}"),
+                        ));
+                        break;
+                    }
+                    report.bytes_checked = report.bytes_checked.saturating_add(want as u64);
+                    if let Some(pos) = buf[..want].iter().position(|&b| b != 0) {
+                        report.findings.push(StoreFinding::new(
+                            name,
+                            at + pos as u64,
+                            "replica segment has no valid format-4 header",
+                        ));
+                        break;
+                    }
+                    at += want as u64;
+                }
+                report.files_checked += 1;
             }
         }
-        for item in &scanned.items {
-            let offset = u64::from(item.at) * layout.unit() as u64;
-            match &item.kind {
-                ItemKind::Zero | ItemKind::Mark(_) => {}
-                ItemKind::Frame { header, whole } => {
-                    if !whole {
-                        report.findings.push(StoreFinding::new(
-                            &name,
-                            offset,
-                            format!(
-                                "replica batch frame at position {} fails body or padding check",
-                                header.first.0
-                            ),
-                        ));
-                    } else {
-                        let last = Lsn(header.first.0 + u64::from(header.count) - 1);
-                        if report.first_lsn.is_none_or(|f| header.first < f) {
-                            report.first_lsn = Some(header.first);
+    }
+
+    // Verify `park/` subdirectory strictly read-only when present.
+    if let Some(park_dir) = dir.open_subdir(park::PARK)? {
+        let mut entries = park_dir.list()?;
+        entries.sort_unstable();
+        let mut buf = vec![0u8; 64 * 1024];
+        for name in &entries {
+            let rel = format!("{}/{name}", park::PARK);
+            if crate::batches::legacy_batch_of(name).is_some() {
+                report.findings.push(StoreFinding::new(
+                    rel,
+                    0,
+                    "legacy layout-1 batch file is unsupported (expected .frame)",
+                ));
+            } else if crate::batches::part_of(name).is_some() {
+                report.findings.push(StoreFinding::new(
+                    rel,
+                    0,
+                    "leftover temporary batch staging file",
+                ));
+            } else if name == MARK {
+                crate::batches::verify_doubt_mark(
+                    &*park_dir,
+                    &format!("{}/", park::PARK),
+                    &mut report,
+                )?;
+            } else if let Some(first) = batch_of(name) {
+                if let Some(sb) = superblock
+                    && first <= sb.base.0
+                {
+                    report.findings.push(StoreFinding::new(
+                        rel,
+                        0,
+                        format!(
+                            "leftover released parked batch file at {first} at or below superblock base {}",
+                            sb.base.0
+                        ),
+                    ));
+                    continue;
+                }
+                let file = park_dir.open(name)?;
+                report.files_checked += 1;
+                match crate::batches::verify_one_batch_file(
+                    &*file,
+                    first,
+                    &mut buf,
+                    &mut report.bytes_checked,
+                )? {
+                    Ok(h) => {
+                        let Some(last) = h
+                            .count
+                            .checked_sub(1)
+                            .and_then(|d| h.first.0.checked_add(u64::from(d)))
+                            .map(Lsn)
+                        else {
+                            report.findings.push(StoreFinding::new(
+                                rel,
+                                BATCH_AT,
+                                "parked batch position overflows",
+                            ));
+                            continue;
+                        };
+                        if report.first_lsn.is_none_or(|f| h.first < f) {
+                            report.first_lsn = Some(h.first);
                         }
                         if report.last_lsn.is_none_or(|l| last > l) {
                             report.last_lsn = Some(last);
                         }
                         report.batches_checked += 1;
-                        report.records_checked += u64::from(header.count);
+                        report.records_checked += u64::from(h.count);
+                        if let Some((existing, _, _)) = batches.get(&first) {
+                            if existing != &h {
+                                report.findings.push(StoreFinding::new(
+                                    rel,
+                                    BATCH_AT,
+                                    format!("parked batch at {first} conflicts with segment batch"),
+                                ));
+                            }
+                        } else {
+                            batches.insert(first, (h, rel, BATCH_AT));
+                        }
+                    }
+                    Err((offset, detail)) => {
+                        report.findings.push(StoreFinding::new(rel, offset, detail));
                     }
                 }
-                ItemKind::Other => {
+            }
+        }
+    }
+
+    // Check position/chain continuity and superblock base/commit consistency.
+    if let Some(sb) = superblock {
+        let base = sb.base.0;
+        if !sb.recovering && sb.commit_lsn < sb.base {
+            report.findings.push(StoreFinding::new(
+                "superblock",
+                0,
+                format!(
+                    "superblock commit position {} is below base {base}",
+                    sb.commit_lsn.0
+                ),
+            ));
+        }
+        let mut expected_next = base.checked_add(1);
+        let mut expected_parent = Some(sb.base_chain_hash);
+        let mut commit_matched = sb.recovering || sb.commit_lsn == sb.base;
+        let commit_target = (!sb.recovering && sb.commit_lsn > sb.base)
+            .then_some((sb.commit_lsn.0, sb.commit_chain_hash));
+
+        for (&first, (h, file_label, off)) in &batches {
+            let last = first + u64::from(h.count - 1);
+            let hash = h.hash();
+            if first <= base {
+                if last > base {
                     report.findings.push(StoreFinding::new(
-                        &name,
-                        offset,
-                        format!("unsealed non-zero unit at offset {offset}"),
+                        file_label,
+                        *off,
+                        format!("batch {first}..={last} straddles superblock base {base}"),
+                    ));
+                } else if base > 0 && last == base && hash != sb.base_chain_hash {
+                    report.findings.push(StoreFinding::new(
+                        file_label,
+                        *off,
+                        format!(
+                            "chain hash at base position {base} is {hash:016x}, superblock says {:016x}",
+                            sb.base_chain_hash
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if let Some(want_first) = expected_next
+                && first != want_first
+            {
+                report.findings.push(StoreFinding::new(
+                    file_label,
+                    *off,
+                    format!("batch starts at {first}, expected {want_first}"),
+                ));
+            } else if let Some(want_parent) = expected_parent
+                && h.parent != want_parent
+            {
+                report.findings.push(StoreFinding::new(
+                    file_label,
+                    *off,
+                    format!(
+                        "batch at {first} breaks chain (expected {want_parent:016x}, found {:016x})",
+                        h.parent
+                    ),
+                ));
+            }
+            if let Some((c_lsn, c_hash)) = commit_target
+                && last == c_lsn
+            {
+                commit_matched = true;
+                if hash != c_hash {
+                    report.findings.push(StoreFinding::new(
+                        file_label,
+                        *off,
+                        format!(
+                            "chain hash at commit position {c_lsn} is {hash:016x}, superblock says {c_hash:016x}"
+                        ),
                     ));
                 }
             }
+            expected_next = last.checked_add(1);
+            expected_parent = Some(hash);
+        }
+
+        if let Some((c_lsn, _)) = commit_target
+            && !commit_matched
+        {
+            let target_file = seqs
+                .last()
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| segment_file(1));
+            report.findings.push(StoreFinding::new(
+                target_file,
+                0,
+                format!(
+                    "replica log does not reach superblock commit position {c_lsn} (last found: {})",
+                    report.last_lsn.map_or(0, |l| l.0)
+                ),
+            ));
+        }
+    } else {
+        let mut expected_next: Option<u64> = None;
+        let mut expected_parent: Option<u64> = None;
+        for (&first, (h, file_label, off)) in &batches {
+            let last = first + u64::from(h.count - 1);
+            if let Some(want_first) = expected_next
+                && first != want_first
+            {
+                report.findings.push(StoreFinding::new(
+                    file_label,
+                    *off,
+                    format!("batch starts at {first}, expected {want_first}"),
+                ));
+            } else if let Some(want_parent) = expected_parent
+                && h.parent != want_parent
+            {
+                report.findings.push(StoreFinding::new(
+                    file_label,
+                    *off,
+                    format!(
+                        "batch at {first} breaks chain (expected {want_parent:016x}, found {:016x})",
+                        h.parent
+                    ),
+                ));
+            }
+            expected_next = last.checked_add(1);
+            expected_parent = Some(h.hash());
         }
     }
 

@@ -112,8 +112,11 @@ pub(crate) fn part_of(name: &str) -> Option<u64> {
     numbered(name, ".part")
 }
 
+/// The file name of the directory-sync doubt mark inside a batch or park directory.
+pub const DOUBT_MARK: &str = mark::MARK;
+
 /// The first position of an earlier-layout batch file, if `name` is one.
-pub(crate) fn legacy_batch_of(name: &str) -> Option<u64> {
+pub fn legacy_batch_of(name: &str) -> Option<u64> {
     numbered(name, ".batch")
 }
 
@@ -857,9 +860,10 @@ impl LogReader for BatchReader {
     }
 }
 
-/// Inspects a single `<first>.batch` file strictly read-only in bounded memory.
+/// Inspects a single `<first:020>.frame` file strictly read-only in bounded
+/// memory.
 ///
-/// Returns `Ok(Some(header))` when the persist record sector and format-2 batch
+/// Returns `Ok(Ok(header))` when the persist record sector and format-2 batch
 /// frame are both intact, agree on `header`, start at `first`, pass their
 /// checksums, and contain exact length-prefixed record framing.
 pub fn inspect_batch_file(
@@ -871,13 +875,87 @@ pub fn inspect_batch_file(
     verify_one_batch_file(file, first, &mut buf, &mut counted)
 }
 
-/// Verifies every `<first>.batch` file in `dir` strictly read-only in bounded
-/// memory.
+/// Checks `doubt.mark` in `dir` strictly read-only, prefixing any reported
+/// path with `prefix` (e.g. `""` or `"park/"`).
+///
+/// A two-copy empty mark of exact length [`mark::MARK_LEN`] is a normal clean
+/// resting state left after a completed replace, overwrite, or parked rename.
+/// Any unreadable, damaged, short, oversized, divergent, or non-empty mark is
+/// recorded as a finding.
+pub(crate) fn verify_doubt_mark(
+    dir: &dyn Dir,
+    prefix: &str,
+    report: &mut crate::util::ReplicaLogReport,
+) -> io::Result<()> {
+    use crate::util::StoreFinding;
+
+    let file = match dir.open(mark::MARK) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let len = file.len()?;
+    drop(file);
+    report.bytes_checked = report
+        .bytes_checked
+        .saturating_add(len.min(mark::MARK_LEN as u64));
+
+    let label = format!("{prefix}{}", mark::MARK);
+    let read = mark::read_mark(dir)?;
+    if !read.existed {
+        return Ok(());
+    }
+    if read.unread {
+        report.findings.push(StoreFinding::new(
+            label,
+            0,
+            "doubt mark has no readable copy",
+        ));
+        return Ok(());
+    }
+    if len > mark::MARK_LEN as u64 {
+        report.findings.push(StoreFinding::new(
+            &label,
+            mark::MARK_LEN as u64,
+            format!("doubt mark is {len} bytes, expected {}", mark::MARK_LEN),
+        ));
+    }
+    if read.needs_rewrite {
+        report.findings.push(StoreFinding::new(
+            &label,
+            0,
+            "doubt mark has a damaged, short, or divergent copy",
+        ));
+    }
+    if !read.set.is_empty() {
+        let positions = read
+            .set
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        report.findings.push(StoreFinding::new(
+            label,
+            0,
+            format!(
+                "doubt mark records {} batch(es) with unsynced directory entry: [{positions}]",
+                read.set.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies every `<first:020>.frame` file in `dir` strictly read-only in
+/// bounded memory.
 ///
 /// Checks each file's 512-byte persist record, format-2 batch header, exact
 /// length, streamed body CRC-32C and record framing, position/chain continuity,
 /// and (when `superblock` is provided and not recovering) that the commit point
-/// and its chain hash are reached. Ignores the normal preallocated `spare.part`.
+/// and its chain hash are reached. Flags legacy layout-1 `<first:020>.batch`
+/// files, leftover `<first:020>.part` staging files, and damaged, divergent,
+/// unreadable, or non-empty `doubt.mark` files. Ignores the normal preallocated
+/// `spare.part` and a clean two-copy empty `doubt.mark`.
 pub fn verify_batches(
     dir: &dyn Dir,
     superblock: Option<&SuperblockState>,
@@ -885,17 +963,23 @@ pub fn verify_batches(
     use crate::util::{ReplicaLogReport, StoreFinding};
 
     let mut report = ReplicaLogReport::default();
-    let entries = dir.list()?;
+    let mut entries = dir.list()?;
+    entries.sort_unstable();
     for name in &entries {
-        if let Some(stem) = name.strip_suffix(".batch")
-            && stem.len() == 20
-            && stem.bytes().all(|b| b.is_ascii_digit())
-        {
+        if legacy_batch_of(name).is_some() {
             report.findings.push(StoreFinding::new(
                 name,
                 0,
                 "legacy layout-1 batch file is unsupported (expected .frame)",
             ));
+        } else if part_of(name).is_some() {
+            report.findings.push(StoreFinding::new(
+                name,
+                0,
+                "leftover temporary batch staging file",
+            ));
+        } else if name == mark::MARK {
+            verify_doubt_mark(dir, "", &mut report)?;
         }
     }
     let mut names: Vec<(u64, String)> = entries
@@ -904,8 +988,22 @@ pub fn verify_batches(
         .collect();
     names.sort_unstable();
 
+    if let Some(sb) = superblock
+        && !sb.recovering
+        && sb.commit_lsn < sb.base
+    {
+        report.findings.push(StoreFinding::new(
+            "superblock",
+            0,
+            format!(
+                "superblock commit position {} is below base {}",
+                sb.commit_lsn.0, sb.base.0
+            ),
+        ));
+    }
+
     let mut buf = vec![0u8; 64 * 1024];
-    let mut expected_next = superblock.map(|sb| sb.base.0 + 1);
+    let mut expected_next = superblock.and_then(|sb| sb.base.0.checked_add(1));
     let mut expected_parent = superblock.map(|sb| sb.base_chain_hash);
     let mut commit_matched = superblock.is_some_and(|sb| sb.recovering || sb.commit_lsn == sb.base);
     let commit_target = superblock
@@ -951,7 +1049,20 @@ pub fn verify_batches(
                         ),
                     ));
                 }
-                let batch_last = h.first.0 + u64::from(h.count) - 1;
+                let Some(batch_last) = h
+                    .count
+                    .checked_sub(1)
+                    .and_then(|d| h.first.0.checked_add(u64::from(d)))
+                else {
+                    report.findings.push(StoreFinding::new(
+                        &name,
+                        BATCH_AT,
+                        "batch position overflows",
+                    ));
+                    expected_next = None;
+                    expected_parent = None;
+                    continue;
+                };
                 let hash = h.hash();
                 if let Some((c_lsn, c_hash)) = commit_target
                     && batch_last == c_lsn
@@ -973,7 +1084,7 @@ pub fn verify_batches(
                 report.last_lsn = Some(Lsn(batch_last));
                 report.batches_checked += 1;
                 report.records_checked += u64::from(h.count);
-                expected_next = Some(batch_last + 1);
+                expected_next = batch_last.checked_add(1);
                 expected_parent = Some(hash);
             }
             Err((offset, detail)) => {
@@ -1002,7 +1113,7 @@ pub fn verify_batches(
     Ok(report)
 }
 
-fn verify_one_batch_file(
+pub(crate) fn verify_one_batch_file(
     file: &dyn File,
     first: u64,
     buf: &mut [u8],

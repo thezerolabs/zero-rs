@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use zero_rs_store::batches::{BATCH_AT, BatchStore, batch_file, verify_batches};
-use zero_rs_store::segments::{SegmentStore, Shape, segment_file, verify_segments};
+use zero_rs_store::batches::{BATCH_AT, BatchStore, DOUBT_MARK, batch_file, verify_batches};
+use zero_rs_store::segments::{PARK_DIR, SegmentStore, Shape, segment_file, verify_segments};
 use zero_rs_store::{
     FileSnapshotStore, FileViewStore, ViewConfig, latest_intact_snapshot, verify_snapshots,
     verify_view,
@@ -226,4 +226,392 @@ fn replica_batch_and_segment_verifiers_detect_damage() {
     let sbad = verify_segments(&*ReadOnlyDir::wrap(sdisk.dir("slog")), Some(&sinit)).unwrap();
     assert!(!sbad.is_clean());
     assert!(sbad.findings.iter().any(|f| f.file == sname));
+}
+
+fn encode_doubt_mark(entries: &[u64]) -> Vec<u8> {
+    let mut sector = [0u8; 512];
+    sector[0..8].copy_from_slice(b"zr-doubt");
+    sector[8..10].copy_from_slice(&1u16.to_le_bytes());
+    sector[10..12].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (i, &first) in entries.iter().enumerate() {
+        let at = 16 + i * 8;
+        sector[at..at + 8].copy_from_slice(&first.to_le_bytes());
+    }
+    let crc = zr_base::crc::crc32c_append(zr_base::crc32c(&sector[..12]), &sector[16..512]);
+    sector[12..16].copy_from_slice(&crc.to_le_bytes());
+    let mut out = vec![0u8; 4096 + 512];
+    out[0..512].copy_from_slice(&sector);
+    out[4096..4096 + 512].copy_from_slice(&sector);
+    out
+}
+
+#[test]
+fn verify_batches_flags_legacy_part_doubt_mark_and_handles_max_base() {
+    let disk = sim(31);
+    BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 7, 0).unwrap();
+    let (mut store, _, _) = BatchStore::boot(disk.dir("log"), disk.dir("meta")).unwrap();
+    let mut recs = Records::new();
+    recs.push(b"one");
+    let mut frame = Vec::new();
+    let h1 = encode_batch(&mut frame, Lsn(1), 1, 0, &recs);
+    let _ = store.run(DiskOp::Append {
+        first: 1,
+        frame: Bytes::from(frame),
+    });
+    let sb = SuperblockState {
+        cluster_id: 7,
+        partition: 0,
+        view: 1,
+        voted_view: 1,
+        commit_lsn: Lsn(1),
+        commit_chain_hash: h1,
+        ..SuperblockState::default()
+    };
+    let _ = store.run(DiskOp::Superblock(sb));
+    drop(store);
+
+    let dir = disk.dir("log");
+    // Normal preallocated spare.part and a clean two-copy empty doubt.mark stay clean.
+    drop(dir.create("spare.part").unwrap());
+    {
+        let mut mf = dir.create(DOUBT_MARK).unwrap();
+        mf.write_at(0, &encode_doubt_mark(&[])).unwrap();
+        mf.sync().unwrap();
+    }
+    let clean = verify_batches(&*ReadOnlyDir::wrap(dir.clone()), Some(&sb)).unwrap();
+    assert!(clean.is_clean(), "{:?}", clean.findings);
+
+    // Non-empty doubt.mark is flagged.
+    {
+        let mut mf = dir.open(DOUBT_MARK).unwrap();
+        mf.write_at(0, &encode_doubt_mark(&[1])).unwrap();
+        mf.sync().unwrap();
+    }
+    let nonempty = verify_batches(&*ReadOnlyDir::wrap(dir.clone()), Some(&sb)).unwrap();
+    assert!(
+        nonempty
+            .findings
+            .iter()
+            .any(|f| f.file == DOUBT_MARK && f.detail.contains("unsynced directory entry")),
+        "{:?}",
+        nonempty.findings
+    );
+
+    // Damaged single copy and unread (both copies corrupt) doubt.mark are flagged.
+    assert!(disk.corrupt("log", DOUBT_MARK, 4096 + 2, 0xff));
+    let one_bad = verify_batches(&*ReadOnlyDir::wrap(dir.clone()), Some(&sb)).unwrap();
+    assert!(
+        one_bad
+            .findings
+            .iter()
+            .any(|f| f.file == DOUBT_MARK && f.detail.contains("damaged")),
+        "{:?}",
+        one_bad.findings
+    );
+    assert!(disk.corrupt("log", DOUBT_MARK, 2, 0xff));
+    let unread = verify_batches(&*ReadOnlyDir::wrap(dir.clone()), Some(&sb)).unwrap();
+    assert!(
+        unread
+            .findings
+            .iter()
+            .any(|f| f.file == DOUBT_MARK && f.detail.contains("no readable copy")),
+        "{:?}",
+        unread.findings
+    );
+    dir.remove(DOUBT_MARK).unwrap();
+
+    // Leftover `<first:020>.part` and legacy `<first:020>.batch` are both flagged.
+    drop(dir.create("00000000000000000002.part").unwrap());
+    drop(dir.create("00000000000000000003.batch").unwrap());
+    let staged = verify_batches(&*ReadOnlyDir::wrap(dir.clone()), Some(&sb)).unwrap();
+    assert!(
+        staged
+            .findings
+            .iter()
+            .any(|f| f.file == "00000000000000000002.part" && f.detail.contains("staging")),
+        "{:?}",
+        staged.findings
+    );
+    assert!(
+        staged
+            .findings
+            .iter()
+            .any(|f| f.file == "00000000000000000003.batch" && f.detail.contains("legacy")),
+        "{:?}",
+        staged.findings
+    );
+    dir.remove("00000000000000000002.part").unwrap();
+    dir.remove("00000000000000000003.batch").unwrap();
+
+    // `base == u64::MAX` must not overflow `sb.base.0 + 1`.
+    let max_sb = SuperblockState {
+        cluster_id: 7,
+        base: Lsn(u64::MAX),
+        commit_lsn: Lsn(u64::MAX),
+        ..SuperblockState::default()
+    };
+    let overflow_check = verify_batches(&*ReadOnlyDir::wrap(dir), Some(&max_sb)).unwrap();
+    assert!(!overflow_check.is_clean());
+}
+
+#[test]
+fn verify_segments_checks_park_subdir_and_superblock_chain() {
+    let disk = sim(32);
+    let shape = Shape::new(4096, 16, LogSecret::new(0x0102_0304_0506_0708), 11).unwrap();
+    SegmentStore::format(&*disk.dir("slog"), disk.dir("smeta"), 11, 0).unwrap();
+    let (mut store, _, _) = SegmentStore::boot(disk.dir("slog"), disk.dir("smeta"), shape).unwrap();
+
+    let mut parent = 0u64;
+    let mut hashes = Vec::new();
+    for first in 1..=4u64 {
+        let mut recs = Records::new();
+        recs.push(format!("fact-{first}").as_bytes());
+        let mut frame = Vec::new();
+        parent = encode_batch(&mut frame, Lsn(first), 1, parent, &recs);
+        hashes.push(parent);
+        let _ = store.run(DiskOp::Append {
+            first,
+            frame: Bytes::from(frame),
+        });
+    }
+    let good_sb = SuperblockState {
+        cluster_id: 11,
+        view: 1,
+        voted_view: 1,
+        commit_lsn: Lsn(4),
+        commit_chain_hash: hashes[3],
+        ..SuperblockState::default()
+    };
+    let _ = store.run(DiskOp::Superblock(good_sb));
+    drop(store);
+
+    // Matching superblock verifies clean.
+    let ok = verify_segments(&*ReadOnlyDir::wrap(disk.dir("slog")), Some(&good_sb)).unwrap();
+    assert!(ok.is_clean(), "{:?}", ok.findings);
+
+    // Wrong commit chain hash or commit position past end is flagged.
+    let mut bad_hash_sb = good_sb;
+    bad_hash_sb.commit_chain_hash ^= 1;
+    let bad_h = verify_segments(&*ReadOnlyDir::wrap(disk.dir("slog")), Some(&bad_hash_sb)).unwrap();
+    assert!(
+        bad_h
+            .findings
+            .iter()
+            .any(|f| f.detail.contains("chain hash at commit position 4")),
+        "{:?}",
+        bad_h.findings
+    );
+
+    let mut past_sb = good_sb;
+    past_sb.commit_lsn = Lsn(5);
+    let bad_c = verify_segments(&*ReadOnlyDir::wrap(disk.dir("slog")), Some(&past_sb)).unwrap();
+    assert!(
+        bad_c.findings.iter().any(|f| f
+            .detail
+            .contains("does not reach superblock commit position 5")),
+        "{:?}",
+        bad_c.findings
+    );
+
+    // Wrong base chain hash is flagged when base batch is still present.
+    let mut bad_base_sb = good_sb;
+    bad_base_sb.base = Lsn(2);
+    bad_base_sb.base_chain_hash = hashes[1] ^ 1;
+    let bad_b = verify_segments(&*ReadOnlyDir::wrap(disk.dir("slog")), Some(&bad_base_sb)).unwrap();
+    assert!(
+        bad_b
+            .findings
+            .iter()
+            .any(|f| f.detail.contains("chain hash at base position 2")),
+        "{:?}",
+        bad_b.findings
+    );
+
+    // Truncating read (short read_full returning Ok(false)) is flagged.
+    struct ShortFile {
+        inner: Box<dyn zr_io::File>,
+        cutoff: u64,
+    }
+    impl zr_io::File for ShortFile {
+        fn len(&self) -> std::io::Result<u64> {
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if offset >= self.cutoff {
+                return Ok(0);
+            }
+            let allow = ((self.cutoff - offset) as usize).min(buf.len());
+            self.inner.read_at(offset, &mut buf[..allow])
+        }
+        fn write_at(&mut self, _: u64, _: &[u8]) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn sync(&mut self) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn set_len(&mut self, _: u64) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn begin_write_sync(&mut self, _: u64, _: zr_io::IoBuf) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, std::io::Result<()>)> {
+            None
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+    struct ShortDir {
+        inner: std::sync::Arc<dyn zr_io::Dir>,
+        cutoff: u64,
+    }
+    impl zr_io::Dir for ShortDir {
+        fn list(&self) -> std::io::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn exists(&self, name: &str) -> std::io::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn open(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+            Ok(Box::new(ShortFile {
+                inner: self.inner.open(name)?,
+                cutoff: self.cutoff,
+            }))
+        }
+        fn open_subdir(
+            &self,
+            name: &str,
+        ) -> std::io::Result<Option<std::sync::Arc<dyn zr_io::Dir>>> {
+            self.inner.open_subdir(name)
+        }
+        fn create(&self, _: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+            unreachable!()
+        }
+        fn remove(&self, _: &str) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn rename(&self, _: &str, _: &str) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn link_into(&self, _: &str, _: &str, _: &str) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn begin_sync(&self) -> Box<dyn zr_io::Pending> {
+            unreachable!()
+        }
+        fn subdir(&self, _: &str) -> std::io::Result<std::sync::Arc<dyn zr_io::Dir>> {
+            unreachable!()
+        }
+        fn begin_prepare(&self, _: &str, _: u64) -> Box<dyn zr_io::Pending> {
+            unreachable!()
+        }
+        fn direct(&self) -> std::io::Result<std::sync::Arc<dyn zr_io::Dir>> {
+            unreachable!()
+        }
+        fn writes_in_flight(&self, _: usize) -> std::io::Result<std::sync::Arc<dyn zr_io::Dir>> {
+            unreachable!()
+        }
+        fn lock(&self, _: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+            unreachable!()
+        }
+        fn lock_anywhere(
+            &self,
+            _: &str,
+        ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+            unreachable!()
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+    let short_dir = ShortDir {
+        inner: disk.dir("slog"),
+        cutoff: 4096,
+    };
+    let short_r = verify_segments(&short_dir, Some(&good_sb)).unwrap();
+    assert!(
+        short_r
+            .findings
+            .iter()
+            .any(|f| f.detail.contains("ended unexpectedly")),
+        "{:?}",
+        short_r.findings
+    );
+
+    // Park anomalies (`.part`, legacy `.batch`, non-empty `doubt.mark`, and
+    // corrupt `.frame`) are all reported without creating or mutating files.
+    let park_path = format!("slog/{PARK_DIR}");
+    let pdir = disk.dir(&park_path);
+    drop(pdir.create("00000000000000000005.part").unwrap());
+    drop(pdir.create("00000000000000000006.batch").unwrap());
+    {
+        let mut mf = pdir.create(DOUBT_MARK).unwrap();
+        mf.write_at(0, &encode_doubt_mark(&[5])).unwrap();
+        mf.sync().unwrap();
+    }
+    {
+        let mut ff = pdir.create(&batch_file(5)).unwrap();
+        ff.write_at(0, &[0xff; 512]).unwrap();
+        ff.sync().unwrap();
+    }
+    let parked_bad =
+        verify_segments(&*ReadOnlyDir::wrap(disk.dir("slog")), Some(&good_sb)).unwrap();
+    assert!(
+        parked_bad
+            .findings
+            .iter()
+            .any(|f| f.file == "park/00000000000000000005.part"),
+        "{:?}",
+        parked_bad.findings
+    );
+    assert!(
+        parked_bad
+            .findings
+            .iter()
+            .any(|f| f.file == "park/00000000000000000006.batch"),
+        "{:?}",
+        parked_bad.findings
+    );
+    assert!(
+        parked_bad
+            .findings
+            .iter()
+            .any(|f| f.file == "park/doubt.mark"),
+        "{:?}",
+        parked_bad.findings
+    );
+    assert!(
+        parked_bad
+            .findings
+            .iter()
+            .any(|f| f.file == format!("park/{}", batch_file(5))),
+        "{:?}",
+        parked_bad.findings
+    );
+
+    // Remove a middle batch via SegmentStore so batches 3 and 4 move into `park/`;
+    // `verify_segments` inspects `park/` and flags the missing batch at position 2.
+    pdir.remove("00000000000000000005.part").unwrap();
+    pdir.remove("00000000000000000006.batch").unwrap();
+    pdir.remove(DOUBT_MARK).unwrap();
+    pdir.remove(&batch_file(5)).unwrap();
+    let (mut store2, _, _) =
+        SegmentStore::boot(disk.dir("slog"), disk.dir("smeta"), shape).unwrap();
+    assert_eq!(
+        store2.run(DiskOp::Remove { first: 2, last: 2 }),
+        zr_cluster::DiskDone::Done
+    );
+    drop(store2);
+    let gap = verify_segments(&*ReadOnlyDir::wrap(disk.dir("slog")), Some(&good_sb)).unwrap();
+    assert!(
+        gap.findings
+            .iter()
+            .any(|f| f.detail.contains("batch starts at 3, expected 2")),
+        "{:?}",
+        gap.findings
+    );
 }
