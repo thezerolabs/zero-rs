@@ -113,7 +113,7 @@ pub fn siphash24_128(key: &[u8; 16], bytes: &[u8]) -> u128 {
 ///
 /// [`RoutingSeed::NONE`] is the seed of a directory made before seeds: its keys are
 /// placed by [`hash64`], and its derived keys are made as before.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RoutingSeed([u8; 16]);
 
 impl RoutingSeed {
@@ -137,28 +137,101 @@ impl RoutingSeed {
 
     /// The key that places routing keys on partitions.
     pub fn routing_key(self) -> [u8; 16] {
-        self.0
+        siphash24_128(&self.0, ROUTING_LABEL).to_le_bytes()
     }
 
     /// The key that makes idempotency keys from what a protocol carries. It
     /// never leaves the servers.
     pub fn derivation_key(self) -> [u8; 16] {
-        self.0
+        siphash24_128(&self.0, DERIVATION_LABEL).to_le_bytes()
     }
 
     /// Eight bytes that tell two seeds apart and nothing of either: what the
     /// nodes of a group compare to find that they share one.
     pub fn fingerprint(self) -> u64 {
-        0
+        siphash24_128(&self.0, FINGERPRINT_LABEL) as u64
     }
 }
+
+/// What a seed prints is its fingerprint, never the seed.
+impl std::fmt::Debug for RoutingSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutingSeed")
+            .field("fingerprint", &format_args!("{:016x}", self.fingerprint()))
+            .finish()
+    }
+}
+
+/// The labels of a seed's subkeys and fingerprint: part of the on-disk
+/// contract of a directory with a seed, as the hashes are.
+const ROUTING_LABEL: &[u8] = b"zero-rs routing key";
+const DERIVATION_LABEL: &[u8] = b"zero-rs derivation key";
+const FINGERPRINT_LABEL: &[u8] = b"zero-rs seed fingerprint";
 
 /// SipHash with `C` rounds for each block of eight bytes and `D` to finish,
 /// as its reference implementation computes it: the 64 bits of output, or,
 /// when `wide`, the low and the high halves of 128.
+#[inline]
 fn sip<const C: usize, const D: usize>(key: &[u8; 16], bytes: &[u8], wide: bool) -> (u64, u64) {
-    let _ = (key, wide);
-    (hash64(bytes), 0)
+    let (k0, k1) = key.split_at(8);
+    let k0 = u64::from_le_bytes(k0.try_into().expect("eight bytes"));
+    let k1 = u64::from_le_bytes(k1.try_into().expect("eight bytes"));
+    let mut v = [
+        k0 ^ 0x736f_6d65_7073_6575,
+        k1 ^ 0x646f_7261_6e64_6f6d,
+        k0 ^ 0x6c79_6765_6e65_7261,
+        k1 ^ 0x7465_6462_7974_6573,
+    ];
+    if wide {
+        v[1] ^= 0xee;
+    }
+    let (words, rest) = bytes.as_chunks::<8>();
+    for word in words {
+        sip_word::<C>(&mut v, u64::from_le_bytes(*word));
+    }
+    // The last word holds what is left, and the length of the whole message
+    // modulo 256 in its top byte.
+    let mut last = [0u8; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    last[7] = bytes.len() as u8;
+    sip_word::<C>(&mut v, u64::from_le_bytes(last));
+    v[2] ^= if wide { 0xee } else { 0xff };
+    for _ in 0..D {
+        sip_round(&mut v);
+    }
+    let low = v[0] ^ v[1] ^ v[2] ^ v[3];
+    if !wide {
+        return (low, 0);
+    }
+    v[1] ^= 0xdd;
+    for _ in 0..D {
+        sip_round(&mut v);
+    }
+    (low, v[0] ^ v[1] ^ v[2] ^ v[3])
+}
+
+/// Takes in one word of the message with `C` rounds.
+#[inline]
+fn sip_word<const C: usize>(v: &mut [u64; 4], m: u64) {
+    v[3] ^= m;
+    for _ in 0..C {
+        sip_round(v);
+    }
+    v[0] ^= m;
+}
+
+#[inline]
+fn sip_round(v: &mut [u64; 4]) {
+    v[0] = v[0].wrapping_add(v[1]);
+    v[1] = v[1].rotate_left(13) ^ v[0];
+    v[0] = v[0].rotate_left(32);
+    v[2] = v[2].wrapping_add(v[3]);
+    v[3] = v[3].rotate_left(16) ^ v[2];
+    v[0] = v[0].wrapping_add(v[3]);
+    v[3] = v[3].rotate_left(21) ^ v[0];
+    v[2] = v[2].wrapping_add(v[1]);
+    v[1] = v[1].rotate_left(17) ^ v[2];
+    v[2] = v[2].rotate_left(32);
 }
 
 #[cfg(test)]
