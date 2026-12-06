@@ -689,3 +689,93 @@ fn an_open_writes_over_the_end_of_the_log_only_once_its_copy_is_durable() {
     );
     assert!(failed.is_empty(), "{failed:?}");
 }
+
+/// What a torn batch left where its header goes, in
+/// [`a_block_of_the_zeros_after_a_torn_batch_left_as_noise_never_makes_the_next_open_refuse`].
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    /// Its header, whole, over a body torn after its first sector.
+    Whole,
+    /// A header a write stopped inside of: its last byte zero, and nothing
+    /// after it.
+    StoppedInside,
+    /// Such a header on the disk, and zeros in the cache: an open wrote
+    /// them, and the sync of that write failed.
+    ZerosInTheCacheAlone,
+}
+
+/// An open after a crash that tore the last batch writes zeros after the
+/// end of the log (D133). Where the torn batch left its header, whole or
+/// one a write stopped inside of, the next open takes the batch as torn only
+/// if zeros follow what it left (D132), and the open makes the header zeros
+/// last (D509). A crash that leaves a block of the open's zeros as noise
+/// then leaves a log the next open must not refuse, since it lost nothing:
+/// no zeros go past what the torn batch left until its header is zeros, and
+/// durable so, whatever the cache shows.
+#[test]
+fn a_block_of_the_zeros_after_a_torn_batch_left_as_noise_never_makes_the_next_open_refuse() {
+    let lose = Faults {
+        crash_keep: (0, 1),
+        crash_tear: (0, 1),
+        ..Faults::default()
+    };
+    let mut failed = Vec::new();
+    let mut cases = 0;
+    // The torn batch is the first of its segment, its header in the unit
+    // of the segment's header, or the second, its header at the start of
+    // a unit.
+    for whole in [16, 17] {
+        for slot in [Slot::Whole, Slot::StoppedInside, Slot::ZerosInTheCacheAlone] {
+            let header = (whole % 16) as u64 * BLOCK;
+            let header = header.max(64);
+            // Every block after the unit that holds the torn header.
+            for block in (header / BLOCK + 1..SEGMENT / BLOCK).map(|b| b * BLOCK) {
+                cases += 1;
+                let what = format!("{whole} whole, {slot:?}, a block at {block}");
+                let (disk, model) = torn_log(whole, false);
+                let (name, bytes) = last_segment(&disk);
+                assert_eq!(
+                    &bytes[header as usize..header as usize + 3],
+                    b"ZRB",
+                    "{what}"
+                );
+                if !matches!(slot, Slot::Whole) {
+                    // Its last byte and the rest of its sector zeros.
+                    let sector_end = (header / 512 + 1) * 512;
+                    for i in (header + 47..sector_end).filter(|i| bytes[*i as usize] != 0) {
+                        assert!(disk.corrupt("wal", &name, i, bytes[i as usize]));
+                    }
+                }
+                if matches!(slot, Slot::ZerosInTheCacheAlone) {
+                    let mut file = disk.dir("wal").open(&name).unwrap();
+                    file.write_at(header, &[0u8; 48]).unwrap();
+                    disk.set_faults(lose.clone());
+                    disk.fail_next_syncs_in("wal", 1);
+                    assert!(file.sync().is_err(), "{what}");
+                    disk.set_faults(Faults::default());
+                }
+                let (wal, plan) = open_planned(
+                    &disk,
+                    Plan {
+                        noise: Some((name.clone(), block)),
+                        ..Plan::default()
+                    },
+                );
+                if wal.is_ok() || plan.lock().unwrap().noise.is_some() {
+                    failed.push(format!("{what}: the open did not write the block"));
+                    continue;
+                }
+                disk.crash();
+                if let Err(e) = opens_holding(&disk, &model) {
+                    failed.push(format!("{what}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {cases} failed, the first: {:?}",
+        failed.len(),
+        &failed[..failed.len().min(8)]
+    );
+}

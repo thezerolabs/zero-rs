@@ -703,22 +703,32 @@ fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
 /// there, torn so, left the header as noise, in a log that had lost
 /// nothing. So where `tail` is not at the start of a unit, the batch and
 /// the first zeros go out as one write, from the start of the unit `from`
-/// is in to the next megabyte of the segment or to its end, and the zeros
-/// after them megabyte by megabyte. Everywhere else the batch is one write
-/// and the zeros are others, as they always were (DX11324).
+/// is in, and the zeros after them megabyte by megabyte. Everywhere else
+/// the batch is one write and the zeros are others, as they always were
+/// (DX11324).
 ///
 /// A write that fails can leave any first part of itself, to the byte. Had
 /// the zeros gone over what an unfinished batch left where the next batch
 /// header goes, a part of them could leave that header zeros up to some
 /// byte and the batch's bytes after it: neither zeros nor anything a
 /// crash leaves, which the next open reads as damage. So the bytes where a
-/// header would go are kept by the first write and become zeros in two
-/// more, after the rest: first the last of them, then all, each write
-/// synced before the next. Whatever part of any of these writes reaches
-/// the disk, the end of the log reads as it did. A write that fails is
-/// followed by a sync, so that what it left is not a write on its way when
-/// a crash comes, which could leave the sector it stopped in as noise
-/// (D509).
+/// header would go are kept by the first step and become zeros in two
+/// more, after it: first the last of them, then all, each write synced
+/// before the next. Whatever part of any of these writes reaches the disk,
+/// the end of the log reads as it did. A write that fails is followed by a
+/// sync, so that what it left is not a write on its way when a crash comes,
+/// which could leave the sector it stopped in as noise (D509).
+///
+/// While those bytes hold a header, whole or one a write stopped inside of,
+/// the end of the log is there only if zeros follow what its batch left,
+/// from `zeros_from` (D132). A crash in the middle of a write of zeros over
+/// zeros can still leave a block of it as noise on a disk that writes in
+/// blocks, and the next open would refuse a log that lost nothing. So the
+/// first step reaches no further than the units that hold where the header
+/// goes and what its batch left, up to `zeros_from`, and is synced. The
+/// zeros after that go out last, once the header is zeros and durable so,
+/// whatever reading it showed: after a sync that failed, the cache can show
+/// zeros where the disk still holds a header.
 ///
 /// What these writes put again where it was holds acknowledged records, and
 /// a crash in the middle of a write can leave the units it covers as noise
@@ -730,16 +740,18 @@ fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
 /// Where the last batch's padding is not zero, from `padding` to `tail`, the
 /// first write puts zeros there: the batch is whole, and its padding is what
 /// the log's readers check (D512).
+#[allow(clippy::too_many_arguments)]
 fn settle_tail(
     file: &mut dyn File,
     from: u64,
     tail: u64,
     padding: Option<u64>,
+    zeros_from: Option<u64>,
     size: u64,
     align: u64,
     header: usize,
 ) -> io::Result<()> {
-    let settled = settle_in_steps(file, from, tail, padding, size, align, header);
+    let settled = settle_in_steps(file, from, tail, padding, zeros_from, size, align, header);
     if settled.is_err() {
         // What the failure is reported for, not this.
         let _ = file.sync();
@@ -748,22 +760,24 @@ fn settle_tail(
 }
 
 /// The writes of [`settle_tail`].
+#[allow(clippy::too_many_arguments)]
 fn settle_in_steps(
     file: &mut dyn File,
     from: u64,
     tail: u64,
     padding: Option<u64>,
+    zeros_from: Option<u64>,
     size: u64,
     align: u64,
     header: usize,
 ) -> io::Result<()> {
     const STEP: u64 = 1 << 20;
-    // Where the first write starts, and where it ends and the zeros that
-    // are writes of their own start.
-    let (start, first_end) = if align > 1 && !tail.is_multiple_of(align) {
-        (from - from % align, size.min((tail / STEP + 1) * STEP))
-    } else {
-        (from, tail)
+    let to_unit = |at: u64| {
+        if align > 1 {
+            at.next_multiple_of(align)
+        } else {
+            at
+        }
     };
     // What lies where the next batch header would be. Where there is room
     // for one and it is not zeros, the first step keeps it.
@@ -780,6 +794,17 @@ fn settle_in_steps(
     if torn.len() < header {
         torn.fill(0);
     }
+    // How far the first step reaches: the units that hold where the next
+    // header goes, and what a torn batch whose header is there left, up to
+    // where the zeros after it had to start.
+    let kept_end = size.min(to_unit(torn_end).max(zeros_from.map_or(0, to_unit)));
+    // Where the first write starts, and where it ends and the zeros that
+    // are writes of their own start.
+    let (start, first_end) = if align > 1 && !tail.is_multiple_of(align) {
+        (from - from % align, kept_end.min((tail / STEP + 1) * STEP))
+    } else {
+        (from, tail)
+    };
     let held = (tail - start) as usize;
     let mut first = vec![0u8; (first_end - start) as usize];
     let mut got = 0;
@@ -795,47 +820,68 @@ fn settle_in_steps(
     }
     overlay(&mut first, start, &torn, tail);
     file.write_at(start, &first)?;
-    let mut zeros = vec![0u8; STEP.min(size - first_end) as usize];
-    let mut at = first_end;
-    while at < size {
-        let n = zeros.len().min((size - at) as usize);
+    write_zeros(file, first_end, kept_end, &torn, tail)?;
+    file.sync()?;
+    if torn.iter().any(|b| *b != 0) {
+        // The unit or units that hold where the header would be, written
+        // from the start of the first of them with what the first step
+        // left before `tail`.
+        let (unit_start, unit_end) = if align > 1 {
+            (
+                tail - tail % align,
+                size.min(torn_end.next_multiple_of(align)),
+            )
+        } else {
+            (tail, torn_end)
+        };
+        let mut unit = vec![0u8; (unit_end - unit_start) as usize];
+        let before = (tail - unit_start) as usize;
+        unit[..before].copy_from_slice(&first[(unit_start - start) as usize..held]);
+        // A header whose last byte is zero is one a write stopped inside
+        // of, whatever came before that byte, and the zeros after it are
+        // the end of the log.
+        if torn[header - 1] != 0 {
+            unit[before..before + header - 1].copy_from_slice(&torn[..header - 1]);
+            file.write_at(unit_start, &unit)?;
+            file.sync()?;
+            unit[before..before + header - 1].fill(0);
+        }
+        file.write_at(unit_start, &unit)?;
+        file.sync()?;
+    }
+    // Where the next header would be is zeros now, and durable so: noise
+    // after it is no longer read as damage.
+    if kept_end < size {
+        write_zeros(file, kept_end, size, &[], tail)?;
+        file.sync()?;
+    }
+    Ok(())
+}
+
+/// Writes zeros from `from` to `to`, megabyte by megabyte, but for the
+/// bytes of `kept`, which stand for those from `kept_at` on: those go out
+/// as they are.
+fn write_zeros(
+    file: &mut dyn File,
+    from: u64,
+    to: u64,
+    kept: &[u8],
+    kept_at: u64,
+) -> io::Result<()> {
+    const STEP: u64 = 1 << 20;
+    let mut zeros = vec![0u8; STEP.min(to.saturating_sub(from)) as usize];
+    let mut at = from;
+    while at < to {
+        let n = zeros.len().min((to - at) as usize);
         let chunk = &mut zeros[..n];
-        let kept = overlay(chunk, at, &torn, tail);
+        let overlaid = overlay(chunk, at, kept, kept_at);
         file.write_at(at, chunk)?;
-        if kept {
+        if overlaid {
             chunk.fill(0);
         }
         at += n as u64;
     }
-    file.sync()?;
-    if torn.iter().all(|b| *b == 0) {
-        return Ok(());
-    }
-    // The unit or units that hold where the header would be, written from
-    // the start of the first of them with what the first step left before
-    // `tail`.
-    let (unit_start, unit_end) = if align > 1 {
-        (
-            tail - tail % align,
-            size.min(torn_end.next_multiple_of(align)),
-        )
-    } else {
-        (tail, torn_end)
-    };
-    let mut unit = vec![0u8; (unit_end - unit_start) as usize];
-    let before = (tail - unit_start) as usize;
-    unit[..before].copy_from_slice(&first[(unit_start - start) as usize..held]);
-    // A header whose last byte is zero is one a write stopped inside of,
-    // whatever came before that byte, and the zeros after it are the end
-    // of the log.
-    if torn[header - 1] != 0 {
-        unit[before..before + header - 1].copy_from_slice(&torn[..header - 1]);
-        file.write_at(unit_start, &unit)?;
-        file.sync()?;
-        unit[before..before + header - 1].fill(0);
-    }
-    file.write_at(unit_start, &unit)?;
-    file.sync()
+    Ok(())
 }
 
 /// Copies into `buf`, which stands for the bytes of a file from `at` on,
@@ -891,6 +937,9 @@ struct End {
     /// Where the padding of the last whole batch starts, when it is not
     /// zero: the open writes it as zeros (D512).
     padding: Option<u64>,
+    /// Where zeros had to start, after what a torn batch left at `offset`,
+    /// for it to be the end of the log (D132), when that was the test.
+    zeros_from: Option<u64>,
 }
 
 /// Reads the last segment through to its last whole batch, checking that
@@ -934,6 +983,8 @@ fn find_end(
     // Where the padding of the last whole batch starts, and the position of
     // its first record, while that padding is not zero.
     let mut padding: Option<(u64, Lsn)> = None;
+    // Where zeros had to start after a torn batch, for it to be the end.
+    let mut torn_zeros = None;
     loop {
         let (batch, padded) = match reader.scan(offset, info.size)? {
             Scan::Frame(batch) => (batch, None),
@@ -980,6 +1031,9 @@ fn find_end(
                             Some(at) => !batch_after(file, at, info.size, next, &[seal])?,
                             None => true,
                         };
+                        if zeros && no_batch {
+                            torn_zeros = zeros_from;
+                        }
                         zeros && no_batch
                     }
                 };
@@ -1029,6 +1083,7 @@ fn find_end(
         chain,
         trusted,
         padding: padding.map(|(at, _)| at),
+        zeros_from: torn_zeros,
     })
 }
 
@@ -1555,6 +1610,7 @@ impl Wal {
                         end.last_start,
                         end.offset,
                         end.padding,
+                        end.zeros_from,
                         info.size,
                         align,
                         info.format.frame_header(),
