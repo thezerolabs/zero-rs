@@ -211,9 +211,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
-use zr_core::{
-    App, BlobRef, IdemDomain, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode,
-};
+use zr_core::{App, BlobRef, IdemDomain, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode};
 use zr_engine::Outcome;
 
 use crate::blob::{BlobJob, LoadTo, StoreTo, too_large};
