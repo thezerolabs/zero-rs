@@ -653,7 +653,7 @@ fn a_reminder_set_by_a_command_sent_after_a_replica_read_the_time_does_not_come_
     // held up while the command that sets the reminder is sent.
     let clock = HeldClock::new(SimClock::new(1_000_000_000));
     let net = Net::new(1);
-    let mut cfg = GroupConfig::new(9, 0, 1);
+    let mut cfg = GroupConfig::new(9, 0, 1, GROUP_SEED);
     cfg.new_group = true;
     cfg.tune = quick;
     let node = Runtime::builder(Ledger)
@@ -716,7 +716,7 @@ fn a_reminder_set_by_a_later_command_of_a_replicas_turn_does_not_come_early() {
     // is sent, which the same turn takes.
     let clock = HeldClock::new(SimClock::new(1_000_000_000));
     let net = Net::new(1);
-    let mut cfg = GroupConfig::new(9, 0, 1);
+    let mut cfg = GroupConfig::new(9, 0, 1, GROUP_SEED);
     cfg.new_group = true;
     cfg.tune = quick;
     let node = Runtime::builder(Ledger)
@@ -867,7 +867,7 @@ fn replica_path(name: &str) -> String {
 #[test]
 fn a_node_whose_superblock_directory_refuses_an_empty_file_is_refused_at_its_start_naming_it() {
     let disk = disk();
-    let mut cfg = GroupConfig::new(7, 0, 1);
+    let mut cfg = GroupConfig::new(7, 0, 1, GROUP_SEED);
     cfg.new_group = true;
     cfg.tune = quick;
     let net = Net::new(1);
@@ -905,7 +905,7 @@ fn a_node_whose_superblock_directory_refuses_an_empty_file_is_refused_at_its_sta
 #[test]
 fn a_replica_stopped_by_a_failed_write_says_in_health_which_write_failed_and_how() {
     let disk = disk();
-    let mut cfg = GroupConfig::new(7, 0, 1);
+    let mut cfg = GroupConfig::new(7, 0, 1, GROUP_SEED);
     cfg.new_group = true;
     cfg.tune = quick;
     let net = Net::new(1);
