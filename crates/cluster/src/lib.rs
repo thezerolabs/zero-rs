@@ -47,13 +47,16 @@
 //!   snapshot from one of them, sent in chunks that are each checked, and
 //!   checked whole before it is installed (D367, D368).
 //!
-//! # Blob messages and settings
+//! # Blob replication
 //!
 //! [`BlobMessage`], [`BlobBody`] and [`BlobName`] define the sans-IO wire
 //! format (tags 64 to 70) that replicas use to copy blob bodies across peer
 //! links with the 35-byte group header carrying the partition number, without
-//! copying chunk payloads or allocating ahead of checked counts, and
-//! [`BlobConfig`] holds the validated size, table and timing bounds.
+//! copying chunk payloads or allocating ahead of checked counts.
+//! [`BlobConfig`] holds the validated size, table and timing bounds, and
+//! [`BlobCopier`] implements the bounded peer replication state machine
+//! (quorum upload acknowledgment, missing-blob fetch and whole-replica absence
+//! counting, and paginated name-list sync for not-whole replicas).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -66,7 +69,10 @@ mod message;
 mod replica;
 mod replicated;
 
-pub use blob::{BlobBody, BlobConfig, BlobMessage, BlobName};
+pub use blob::{
+    BlobBody, BlobConfig, BlobCopier, BlobCounters, BlobDone, BlobMembers, BlobMessage, BlobName,
+    BlobOp, BlobOpId, BlobOutput, BlobRead, BlobStart, BlobStat,
+};
 pub use config::{Config, MAX_REPLICAS, QueryMode};
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found};
 pub use message::{Body, DecodeError, EncodeError, Message, StorePosition, Versions};

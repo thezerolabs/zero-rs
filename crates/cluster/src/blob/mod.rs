@@ -1,10 +1,15 @@
-//! Wire messages and settings for copying blob bodies between the replicas of
-//! a partition's group.
+//! Wire messages, settings and sans-IO state machine for copying blob bodies
+//! between the replicas of a partition's group.
 
 mod config;
+mod copier;
 mod message;
 
 pub use config::BlobConfig;
+pub use copier::{
+    BlobCopier, BlobCounters, BlobDone, BlobMembers, BlobOp, BlobOpId, BlobOutput, BlobRead,
+    BlobStart, BlobStat,
+};
 pub use message::{BlobBody, BlobMessage, BlobName};
 
 use zr_core::BlobRef;
