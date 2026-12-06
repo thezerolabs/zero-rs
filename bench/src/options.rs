@@ -41,6 +41,7 @@ const KNOWN: &[&str] = &[
     "ring",
     "direct-io",
     "shared-flush",
+    "tls",
 ];
 
 /// How many commands each caller of the closed loop and of `cluster` keeps

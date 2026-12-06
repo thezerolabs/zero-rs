@@ -26,10 +26,12 @@ use zr_core::RefusalCode;
 use zr_io::StdDir;
 use zr_runtime::{
     DirStorage, GroupConfig, Handle, Health, LinkConfig, LinkStats, Outcome, PartitionStats,
-    Runtime, RuntimeConfig, TcpLinks,
+    PeerLinks, Runtime, RuntimeConfig, TcpLinks,
 };
+use zr_server::{PeerTls, TlsLinks, TlsSettings};
 use zr_testkit::Ledger;
 use zr_testkit::ledger::Query;
+use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::{Counted, KeyBuf, Load, Report, keep_on_their_way_from, micros, on_their_way_at_most};
 
@@ -43,13 +45,130 @@ const CLUSTER_ID: u64 = 0x7a72_6265_6e63_6801;
 /// How long [`LocalGroup::wait_ready`] waits before it asks again.
 const READY_POLL: Duration = Duration::from_millis(5);
 
+/// The names of the nodes of a group linked over TLS, by their numbers:
+/// what each node's certificate names, and what the others check it for.
+const NAMES: [&str; REPLICAS] = [
+    "node-0.cluster.zr-bench.test",
+    "node-1.cluster.zr-bench.test",
+    "node-2.cluster.zr-bench.test",
+];
+
+/// How the nodes of a group are linked to each other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Wire {
+    /// Plain TCP: what every figure of `cluster` from before there was a
+    /// choice was measured over.
+    #[default]
+    Plain,
+    /// TLS that proves both ends, as the links of a `node` given the options
+    /// of TLS are: each node presents a certificate that an authority made
+    /// for this group alone names it by, and checks the other's.
+    Tls,
+}
+
+impl std::fmt::Display for Wire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Wire::Plain => "plain TCP",
+            Wire::Tls => "TLS",
+        })
+    }
+}
+
+/// The links of one node, by their kind, each kept for what it counts.
+enum Kind {
+    Plain(Arc<TcpLinks>),
+    Tls(Arc<TlsLinks>),
+}
+
+impl Kind {
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            Kind::Plain(links) => links.local_addr(),
+            Kind::Tls(links) => links.local_addr(),
+        }
+    }
+
+    fn stats(&self) -> LinkStats {
+        match self {
+            Kind::Plain(links) => links.stats(),
+            Kind::Tls(links) => links.stats(),
+        }
+    }
+
+    /// The links as a runtime takes them.
+    fn shared(&self) -> Arc<dyn PeerLinks> {
+        match self {
+            Kind::Plain(links) => links.clone(),
+            Kind::Tls(links) => links.clone(),
+        }
+    }
+}
+
+/// What the nodes of a group linked over TLS prove themselves with: an
+/// authority of the group's own, made for the run and kept in memory, and
+/// for each node a certificate for its name alone, for server and client
+/// authentication both.
+struct Proofs {
+    ca: CertificateDer<'static>,
+    nodes: Vec<TlsSettings>,
+}
+
+impl Proofs {
+    fn new() -> io::Result<Proofs> {
+        let made = |e: rcgen::Error| io::Error::other(format!("a certificate of the group: {e}"));
+        let ca_key = rcgen::KeyPair::generate().map_err(made)?;
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).map_err(made)?;
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "zr-bench cluster authority");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca = params.self_signed(&ca_key).map_err(made)?;
+        let nodes = NAMES
+            .iter()
+            .map(|name| {
+                let key = rcgen::KeyPair::generate().map_err(made)?;
+                let mut params =
+                    rcgen::CertificateParams::new(vec![name.to_string()]).map_err(made)?;
+                params.extended_key_usages = vec![
+                    rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+                    rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+                ];
+                let cert = params.signed_by(&key, &ca, &ca_key).map_err(made)?;
+                Ok(TlsSettings::new(
+                    vec![cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(Proofs {
+            ca: ca.der().clone(),
+            nodes,
+        })
+    }
+
+    /// What node `me` proves itself with and checks the others against.
+    fn peer(&self, me: u16) -> io::Result<PeerTls> {
+        let identity = self.nodes[usize::from(me)].clone();
+        PeerTls::new(me, &NAMES, vec![self.ca.clone()], identity)
+            .map_err(|e| io::Error::other(format!("node {me}: {e}")))
+    }
+}
+
 /// A replication group of three nodes on this machine: three runtimes,
 /// each a replica of every partition, whose replicas talk over TCP on the
 /// loopback interface.
 pub struct LocalGroup {
     runtimes: Vec<Runtime<Ledger>>,
     handles: Vec<Handle<Ledger>>,
-    links: Vec<Arc<TcpLinks>>,
+    links: Vec<Kind>,
+    /// How the nodes are linked.
+    wire: Wire,
     /// For each partition, the node its commands go to: the one that last
     /// answered for it, or that a refusal named.
     routes: Arc<[AtomicUsize]>,
@@ -100,6 +219,17 @@ impl LocalGroup {
         dirs: &[Arc<StdDir>],
         configure: impl Fn(usize, &mut RuntimeConfig),
     ) -> io::Result<LocalGroup> {
+        LocalGroup::start_over(Wire::Plain, partitions, dirs, configure)
+    }
+
+    /// Starts a group as [`LocalGroup::start_with`] does, whose nodes are
+    /// linked as `wire` says.
+    pub fn start_over(
+        wire: Wire,
+        partitions: u32,
+        dirs: &[Arc<StdDir>],
+        configure: impl Fn(usize, &mut RuntimeConfig),
+    ) -> io::Result<LocalGroup> {
         if !dirs.is_empty() && dirs.len() != REPLICAS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -113,22 +243,35 @@ impl LocalGroup {
             .iter()
             .map(TcpListener::local_addr)
             .collect::<io::Result<Vec<_>>>()?;
+        let proofs = match wire {
+            Wire::Plain => None,
+            Wire::Tls => Some(Proofs::new()?),
+        };
         let mut group = LocalGroup {
             runtimes: Vec::new(),
             handles: Vec::new(),
             links: Vec::new(),
+            wire,
             routes: (0..partitions).map(|_| AtomicUsize::new(0)).collect(),
             journals: journals(dirs),
             loops: Mutex::new(Vec::new()),
         };
         for (me, listener) in listeners.into_iter().enumerate() {
             let me = me as u16;
-            let links = Arc::new(TcpLinks::new(
-                me,
-                listener,
-                peers.clone(),
-                LinkConfig::default(),
-            )?);
+            let links = match &proofs {
+                None => Kind::Plain(Arc::new(TcpLinks::new(
+                    me,
+                    listener,
+                    peers.clone(),
+                    LinkConfig::default(),
+                )?)),
+                Some(proofs) => Kind::Tls(Arc::new(TlsLinks::new(
+                    listener,
+                    peers.clone(),
+                    proofs.peer(me)?,
+                    LinkConfig::default(),
+                )?)),
+            };
             let mut cfg = GroupConfig::new(CLUSTER_ID, me, REPLICAS as u16);
             cfg.new_group = true;
             let builder = Runtime::builder(Ledger)
@@ -139,7 +282,7 @@ impl LocalGroup {
                 None => builder.memory(),
             };
             let runtime = builder
-                .group(cfg, links.clone())
+                .group(cfg, links.shared())
                 .start()
                 .map_err(|e| io::Error::other(format!("node {me}: {e}")))?;
             group.handles.push(runtime.handle());
@@ -164,7 +307,12 @@ impl LocalGroup {
     /// in the group: an address of the loopback interface whose port the
     /// system gave it as the group started.
     pub fn addresses(&self) -> Vec<SocketAddr> {
-        self.links.iter().map(|links| links.local_addr()).collect()
+        self.links.iter().map(Kind::local_addr).collect()
+    }
+
+    /// How the nodes are linked.
+    pub fn wire(&self) -> Wire {
+        self.wire
     }
 
     /// Waits until the primary of every partition answers, for at most

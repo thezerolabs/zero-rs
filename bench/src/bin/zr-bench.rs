@@ -9,7 +9,7 @@
 //!          [--ring deferred|single|coop|plain] [--direct-io on|off]
 //!          [--shared-flush on|off] [--bell on|off]
 //!          [--profile frugal|latency] [--pin-from N] [--edge-pin-from N]
-//!          [--prefault on|off]
+//!          [--prefault on|off] [--tls on|off]
 //! zr-bench compare --level none|disk|quorum [--payload 100] [--rate 100000]
 //!          [--seconds 1800] [--warmup 60] [--grace 30] [--dir PATH]
 //!          [the options after --dir above] [--bell on|off]
@@ -113,15 +113,20 @@
 //! `cluster` is run only when it is asked for, too. It starts a new
 //! replication group of three nodes in this process, each with
 //! `--partitions` partitions, whose replicas talk over TCP on the loopback
-//! interface, and runs the closed loop against it: `--threads` callers in
-//! this process keep `--depth` commands each on their way, each sent to
-//! the primary of its partition, and an answer means a majority of the
-//! group has the command. With `--dir`, node `n` keeps its partitions in
+//! interface, plain unless `--tls on` is given, and runs the closed loop
+//! against it: `--threads` callers in this process keep `--depth` commands
+//! each on their way, each sent to the primary of its partition, and an
+//! answer means a majority of the group has the command. With `--dir`, node `n` keeps its partitions in
 //! `PATH/node<n>`, synced as `--sync` says, and a directory a run left is
 //! taken up where that run ended. A replica's log makes plain writes and
 //! syncs, so `cluster` refuses the options of asynchronous writes
 //! (`--uring`, `--ring`, `--direct-io`, `--shared-flush`). Its subscribers
-//! subscribe at the primary of each key's partition.
+//! subscribe at the primary of each key's partition. With `--tls on` the
+//! links prove both ends, as those of a `node` given the options of TLS do:
+//! the run makes an authority of its own and a certificate for each node,
+//! in memory, so that its figures count what TLS costs the replicas. Its
+//! head line says which links a run had: every figure of `cluster` from
+//! before there was a choice was had over plain TCP.
 //!
 //! `compare` is run only when it is asked for, and reads options of its
 //! own. It is the zero-rs driver of the load shape that
@@ -266,8 +271,8 @@ use zero_rs_bench::drive::{
 use zero_rs_bench::link::{self, LINK_OPTIONS, LinkEnd};
 use zero_rs_bench::node::{NODE_OPTIONS, Node, NodeLinks, NodeOptions, wait_for_peers};
 use zero_rs_bench::{
-    Args, Caller, Counted, Listeners, Load, LocalGroup, Options, Placement, REPLICAS, closed_loop,
-    group_loop, h3, network, open_loop,
+    Args, Caller, Counted, Listeners, Load, LocalGroup, Options, Placement, REPLICAS, Wire,
+    closed_loop, group_loop, h3, network, open_loop,
 };
 use zr_base::alloc::Counting;
 use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
@@ -661,17 +666,23 @@ fn cluster(args: &Args, options: &Options) {
     // Node `n`'s partitions are pinned from `--pin-from` plus `n` times the
     // partitions, so that no two nodes share a processor.
     let placement = Placement::from_args(args);
-    let group = if placement.is_default() {
-        LocalGroup::start(partitions, &dirs)
+    let wire = if args.switch("tls", false) {
+        Wire::Tls
     } else {
-        LocalGroup::start_with(partitions, &dirs, |node, cfg| {
+        Wire::Plain
+    };
+    let group = if placement.is_default() {
+        LocalGroup::start_over(wire, partitions, &dirs, |_, _| {})
+    } else {
+        LocalGroup::start_over(wire, partitions, &dirs, |node, cfg| {
             placement.configure(cfg, node * partitions as usize, 0)
         })
     }
     .expect("the group did not start");
     println!(
-        "zero-rs {}: a group of {REPLICAS} on the loopback interface, {partitions} partitions, storage {storage}",
+        "zero-rs {}: a group of {REPLICAS} on the loopback interface, {partitions} partitions, links over {}, storage {storage}",
         env!("CARGO_PKG_VERSION"),
+        group.wire(),
     );
     let Placement {
         profile, pin_from, ..
@@ -1122,7 +1133,8 @@ fn run_compare(args: &Args) {
             })
             .collect();
         println!(
-            "a group of {REPLICAS} on the loopback interface, one partition, storage {}",
+            "a group of {REPLICAS} on the loopback interface, one partition, links over {}, storage {}",
+            Wire::Plain,
             describe_group(path, options.sync)
         );
         let group = LocalGroup::start(1, &dirs).expect("the group did not start");
