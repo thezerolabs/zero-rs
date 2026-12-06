@@ -771,3 +771,101 @@ fn an_offer_not_whole_that_arrives_after_the_whole_one_its_sender_made_since_hol
     }
     assert!(g.nodes[p].store.truncated.is_empty());
 }
+
+/// A replica whose store reports the last batches of its log, their
+/// headers gone, as one batch without a header at the first of them, open
+/// at its end, beside a superblock it trusts: the report of a store that
+/// tells where a batch starts only by its header, as the segment store
+/// gives it today, against the second rule of the contract on `Found` (the
+/// last batch is reported by itself, at its own first position). The last
+/// of those batches was committed with this replica's acknowledgement; the
+/// primary is down, and the only other member up holds all but that one.
+/// Whatever view starts, and every replica once the group settles, holds
+/// the committed batch. While the store reports so, the replica's log
+/// seems to end where the run starts, a view starts from the peer's log,
+/// and this fails.
+#[test]
+fn a_batch_committed_with_a_replica_whose_store_reports_its_last_batches_without_headers_as_one_is_never_lost()
+ {
+    for seed in [81, 82, 83] {
+        // Three batches of two records each. Every replica holds the first
+        // two; the last is committed with the acknowledgement of one
+        // backup, the other cut off.
+        let mut g = Group::new(3, seed);
+        assert!(
+            g.run_until(5_000, |g| g.settled()),
+            "seed {seed}: the group settles"
+        );
+        g.commit_batches(2);
+        assert!(g.run_until(2_000, |g| g.settled()));
+        let p = g.primary().unwrap();
+        let (r, t) = ((p + 1) % 3, (p + 2) % 3);
+        let mut tail = Vec::new();
+        for k in 0..3u8 {
+            if k == 2 {
+                g.isolate(t, true);
+            }
+            let (a, b) = ([b'a', k], [b'b', k]);
+            let last = g.submit(p, &[&a, &b]).unwrap();
+            let hash = g.replica(p).hash_at(last).unwrap();
+            if k < 2 {
+                assert!(
+                    g.run_until(2_000, |g| g.settled()),
+                    "seed {seed}: batch {k} everywhere"
+                );
+            } else {
+                assert!(
+                    g.run_until(2_000, |g| g.replica(p).commit() == last),
+                    "seed {seed}: the last batch is committed with one backup's acknowledgement"
+                );
+            }
+            tail.push((last.0 - 1, last, hash));
+        }
+        let (x, y, z) = (tail[0].0, tail[1].0, tail[2].0);
+        let (_, z_last, z_hash) = tail[2];
+        assert_eq!(g.replica(r).hash_at(z_last), Some(z_hash), "seed {seed}");
+        for i in 0..3 {
+            g.crash(i);
+        }
+        g.isolate(t, false);
+        let recorded = g.nodes[r].store.superblock.unwrap().commit_lsn;
+        assert!(
+            recorded.0 < x,
+            "seed {seed}: the superblock vouches for none"
+        );
+        // The three are reported as one batch at the first, without a
+        // header: the store finds no start of a batch after it.
+        g.nodes[r].store.damage_header(x);
+        g.nodes[r].store.batches.remove(&y);
+        g.nodes[r].store.batches.remove(&z);
+        // The primary stays down.
+        g.start(r);
+        g.start(t);
+        g.sent.clear();
+        g.recording = true;
+        let started = g.run_until(30_000, |g| g.settled_among(&[r, t]));
+        g.recording = false;
+        if started {
+            let q = g.primary().unwrap();
+            assert_eq!(
+                g.replica(q).hash_at(z_last),
+                Some(z_hash),
+                "seed {seed}: a view started from a log without the batch committed at {z}; offered by {r}: {:?}, by {t}: {:?}",
+                offers(&g, r),
+                offers(&g, t)
+            );
+        }
+        g.start(p);
+        assert!(
+            g.run_until(30_000, |g| g.settled()),
+            "seed {seed}: the group settles"
+        );
+        for i in 0..3 {
+            assert_eq!(
+                g.replica(i).hash_at(z_last),
+                Some(z_hash),
+                "seed {seed}: replica {i} holds the batch committed at {z}"
+            );
+        }
+    }
+}
