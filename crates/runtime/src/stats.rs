@@ -63,7 +63,8 @@ pub struct PartitionStats {
     /// The bytes of the log the scrub has read back and checked.
     pub scrub_bytes: u64,
     /// The damage the scrub has found in the log: each a segment that failed
-    /// a check, counted once. Runtime health lists the latest.
+    /// a check, counted once. Runtime health lists the latest. It counts
+    /// the damage the start found and went on from a snapshot past, too.
     pub scrub_damage: u64,
     /// The writes to the partition's log found stalled since the runtime
     /// started: outstanding for longer than

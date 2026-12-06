@@ -303,8 +303,10 @@ impl WalScrub {
         Ok(header)
     }
 
-    /// Keeps `seq` among the damaged segments.
-    fn remember(&mut self, seq: u64) {
+    /// Keeps `seq` among the damaged segments, which a pass goes by: one
+    /// this scrub found, or one whose damage the open of the log kept and
+    /// whoever opened it reports.
+    pub(crate) fn remember(&mut self, seq: u64) {
         if self.damaged.len() == REMEMBERED {
             self.damaged.remove(0);
         }

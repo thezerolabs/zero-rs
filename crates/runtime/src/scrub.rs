@@ -47,14 +47,20 @@ impl ScrubCounts {
             self.passes.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(damage) = step.damage {
-            let mut found = self.lock();
-            if found.len() == RECENT_DAMAGE {
-                found.pop_front();
-            }
-            found.push_back(damage);
-            drop(found);
-            self.damage.fetch_add(1, Ordering::Relaxed);
+            self.count_damage(damage);
         }
+    }
+
+    /// Counts damage found once: by a step, or by the start, in the log's
+    /// open.
+    pub(crate) fn count_damage(&self, damage: ScrubDamage) {
+        let mut found = self.lock();
+        if found.len() == RECENT_DAMAGE {
+            found.pop_front();
+        }
+        found.push_back(damage);
+        drop(found);
+        self.damage.fetch_add(1, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<ScrubDamage>> {

@@ -382,6 +382,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut followers = Vec::new();
         let mut senders = Vec::new();
         let mut halts = Vec::new();
+        // The damage each partition's log kept at its open, which the
+        // partition's snapshot covers: reported once the partitions are made.
+        let mut covered = Vec::new();
         let mut queues = Vec::new();
         // For an application with tables, what each partition's threads
         // share and the ends each is given.
@@ -422,11 +425,34 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             // Made before the engine takes the log; run on the follower
             // thread.
             let scrub = log.scrubber();
-            let mut snapshots = storage.snapshots(partition)?;
+            // Damage the log's open kept rather than refuse to open. A start
+            // from a snapshot that covers it goes on, and reports it; any
+            // other start is refused with the error of an open that keeps
+            // nothing, as it was before the open kept any, also where the
+            // snapshots cannot be read.
+            let kept = log.damage_at_open();
+            let refused = |error: RuntimeError| match &kept {
+                Some(damage) => RuntimeError::Log {
+                    partition,
+                    error: damage.error(),
+                },
+                None => error,
+            };
+            let mut snapshots = storage.snapshots(partition).map_err(refused)?;
             let snapshot = match &mut snapshots {
-                Some(store) => store.latest()?,
+                Some(store) => store.latest().map_err(|e| refused(e.into()))?,
                 None => None,
             };
+            if let Some(damage) = &kept {
+                let from = snapshot.as_ref().map_or(Lsn::ZERO, |(lsn, _)| *lsn);
+                if !damage.covered(from) {
+                    return Err(RuntimeError::Log {
+                        partition,
+                        error: damage.error(),
+                    });
+                }
+            }
+            covered.push(kept.map(|damage| damage.damage().clone()));
             let partition_hooks = early_hooks.unwrap_or_else(|| hooks(partition));
             let engine_cfg = EngineConfig {
                 partition,
@@ -557,6 +583,11 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         }
 
         let parts: Vec<PartShared<A>> = senders.into_iter().map(PartShared::new).collect();
+        for (part, damage) in parts.iter().zip(covered) {
+            if let Some(damage) = damage {
+                part.scrub.count_damage(damage);
+            }
+        }
         for (part, halt) in parts.iter().zip(halts) {
             if let Some(halt) = halt {
                 let _ = part.halt.set(halt);
@@ -1321,6 +1352,13 @@ pub struct Health {
     /// scrub reports damage and changes nothing; each partition's
     /// [`PartitionStats::scrub_damage`](crate::PartitionStats::scrub_damage)
     /// counts it all.
+    ///
+    /// First among it, the damage the start found in the segment before the
+    /// last of a partition's log, which the snapshot the partition started
+    /// from covers ([`Log::damage_at_open`](zr_core::Log::damage_at_open)):
+    /// listed at every start while the segment is there, and not reported
+    /// again by the scrub. Readers that reach into that segment, such as a view or
+    /// sink that has got less far, meet the damage there as an error.
     pub log_damage: Vec<(PartitionId, ScrubDamage)>,
     /// How many blobs the scrub has found damaged since the start: blobs
     /// whose bytes no longer match their name.

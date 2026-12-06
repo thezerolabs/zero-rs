@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, Records};
+use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenDamage, Records, ScrubDamage};
 use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
@@ -317,6 +317,9 @@ pub struct Wal {
     /// wrote nothing and left it. The first append removes it before its
     /// batch, and a close keeps it if it says what the close would write.
     marked: bool,
+    /// The damage the open kept rather than refuse to open, with the
+    /// number of the segment it is in ([`Wal::open_deferring`]).
+    open_damage: Option<(u64, OpenDamage)>,
 }
 
 impl Drop for Wal {
@@ -430,7 +433,7 @@ fn last_chain_of(
     info: SegInfo,
     until: Lsn,
     secret: LogSecret,
-) -> Result<u64, LogError> {
+) -> Result<Result<u64, Inside>, LogError> {
     let seal = Seal::new(info.format, secret);
     let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, seal);
     let mut offset = SEG_HEADER as u64;
@@ -440,18 +443,44 @@ fn last_chain_of(
         let batch = match reader.skim(offset, info.size)? {
             Ok(batch) => batch,
             Err(why) => {
-                return Err(corrupt(
-                    next,
-                    format!(
+                return Ok(Err(Inside {
+                    damage: ScrubDamage {
+                        unit: segment_name(info.seq),
+                        offset,
+                        why: why.to_string(),
+                        expected: String::new(),
+                        found: String::new(),
+                    },
+                    lsn: next,
+                    detail: format!(
                         "{why}, in segment {} before position {until}, where segment {} starts",
                         info.seq,
                         info.seq + 1
                     ),
-                ));
+                }));
             }
         };
         if let Some(why) = batch.out_of_place(info.format, next, chain) {
-            return Err(corrupt(next, why));
+            // As the scrub reports it: the position, or else the chain.
+            let (expected, found) = if batch.first != next {
+                (
+                    format!("{:016x}", next.0),
+                    format!("{:016x}", batch.first.0),
+                )
+            } else {
+                (format!("{chain:016x}"), format!("{:016x}", batch.parent))
+            };
+            return Ok(Err(Inside {
+                damage: ScrubDamage {
+                    unit: segment_name(info.seq),
+                    offset,
+                    why: why.clone(),
+                    expected,
+                    found,
+                },
+                lsn: next,
+                detail: why,
+            }));
         }
         offset = batch.end;
         next = Lsn(next.0 + batch.count as u64);
@@ -467,7 +496,16 @@ fn last_chain_of(
             ),
         ));
     }
-    Ok(chain)
+    Ok(Ok(chain))
+}
+
+/// Damage inside a segment before the last, found reading its batch headers
+/// up to where the last starts: as the scrub reports it, and as the error
+/// of an open that refuses it.
+struct Inside {
+    damage: ScrubDamage,
+    lsn: Lsn,
+    detail: String,
 }
 
 /// Removes the record of a close in order, durably, before anything is
@@ -990,9 +1028,10 @@ impl Wal {
     /// Opens the log in `dir` as [`Wal::open_with_secret`] does, but keeps
     /// the damage it finds inside the segment before the last, rather than
     /// refuse to open: a batch header that fails its check, zeros or the end
-    /// of the file where one should be, or a batch out of its place. The
-    /// open reads only the batch headers of that segment, up to the first
-    /// damage (D296). What it keeps is [`Log::damage_at_open`], with the
+    /// of the file where one should be, or a batch out of its place. Of the
+    /// segments before the last, the open reads only the batch headers of
+    /// that one, up to the first damage: the others are checked when they
+    /// are read (D296). What it keeps is [`Log::damage_at_open`], with the
     /// position a snapshot must reach to cover it: the last position before
     /// the last segment. Whoever opens the log so decides whether to go on
     /// from such a snapshot, or to refuse with the error the other open
@@ -1011,7 +1050,7 @@ impl Wal {
         cfg: WalConfig,
         secret: LogSecret,
     ) -> Result<Wal, LogError> {
-        Wal::open_with_secret(dir, cfg, secret)
+        Wal::opened(dir, cfg, secret, true)
     }
 
     /// Opens the log in `dir` as [`Wal::open`] does, creating it with
@@ -1031,6 +1070,17 @@ impl Wal {
         dir: Arc<dyn Dir>,
         cfg: WalConfig,
         secret: LogSecret,
+    ) -> Result<Wal, LogError> {
+        Wal::opened(dir, cfg, secret, false)
+    }
+
+    /// The open of both: one that `keeps` the damage inside the segment
+    /// before the last, or one that refuses it.
+    fn opened(
+        dir: Arc<dyn Dir>,
+        cfg: WalConfig,
+        secret: LogSecret,
+        keeps: bool,
     ) -> Result<Wal, LogError> {
         if !(MIN_SEGMENT..=MAX_SEGMENT).contains(&cfg.segment_size) {
             return Err(LogError::Io(io::Error::new(
@@ -1285,16 +1335,40 @@ impl Wal {
         // keyed segment.
         let on_disk = keyed.map(|(_, s)| s);
         let secret = on_disk.unwrap_or(secret);
+        let mut open_damage = None;
         if let [.., prev, last] = valid.as_slice() {
-            let chain = last_chain_of(&*dir, *prev, last.first, secret)?;
-            if prev.format.chained() && last.format.chained() && chain != last.prev_chain_hash {
-                return Err(corrupt(
-                    last.first,
-                    format!(
-                        "segment {} does not continue the chain of segment {}",
-                        last.seq, prev.seq
-                    ),
-                ));
+            match last_chain_of(&*dir, *prev, last.first, secret)? {
+                Ok(chain) => {
+                    if prev.format.chained()
+                        && last.format.chained()
+                        && chain != last.prev_chain_hash
+                    {
+                        return Err(corrupt(
+                            last.first,
+                            format!(
+                                "segment {} does not continue the chain of segment {}",
+                                last.seq, prev.seq
+                            ),
+                        ));
+                    }
+                }
+                // Damage among the records of the segment before the last,
+                // which a start from a snapshot of every record before the
+                // last segment never reads. It leaves no chain for the last
+                // segment to be checked against: that segment is read from
+                // the chain its header names, as a reader reads it.
+                Err(inside) => {
+                    let damage = OpenDamage::new(
+                        inside.damage,
+                        Lsn(last.first.0 - 1),
+                        inside.lsn,
+                        inside.detail,
+                    );
+                    if !keeps {
+                        return Err(damage.error());
+                    }
+                    open_damage = Some((prev.seq, damage));
+                }
             }
         }
 
@@ -1555,6 +1629,7 @@ impl Wal {
             // A new log's first segment has just been given it.
             keyed: on_disk.is_some() || !found,
             marked: kept_mark,
+            open_damage,
         };
         if matches!(wal.spare, Spare::None) {
             wal.prepare_spare();
@@ -2024,8 +2099,15 @@ impl Log for Wal {
 
     /// A scrub of the segments below the one being written, which reads
     /// through handles of its own and takes none of the log's locks.
+    ///
+    /// The segment that holds the damage the open kept is passed by: the
+    /// damage is reported already, by whoever opened the log.
     fn scrubber(&self) -> Option<Box<dyn zr_core::Scrub>> {
-        Some(Box::new(crate::scrub::WalScrub::new(self.shared.clone())))
+        let mut scrub = crate::scrub::WalScrub::new(self.shared.clone());
+        if let Some((seq, _)) = &self.open_damage {
+            scrub.remember(*seq);
+        }
+        Some(Box::new(scrub))
     }
 
     /// Halts the log as a failed write or sync stops it: what is in
@@ -2033,6 +2115,12 @@ impl Log for Wal {
     /// by a release either.
     fn halt_handle(&self) -> Option<LogHalt> {
         Some(LogHalt::new(self.shared.halted.clone()))
+    }
+
+    /// What [`Wal::open_deferring`] kept; never anything after
+    /// [`Wal::open`] or [`Wal::open_with_secret`].
+    fn damage_at_open(&self) -> Option<OpenDamage> {
+        self.open_damage.as_ref().map(|(_, damage)| damage.clone())
     }
 }
 
