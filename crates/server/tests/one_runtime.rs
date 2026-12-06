@@ -19,13 +19,7 @@ fn local() -> SocketAddr {
 /// The reply as it goes over the wire, with the request id set aside.
 fn wire(reply: &Reply) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_outbound(
-        &Outbound {
-            request: 0,
-            reply: reply.clone(),
-        },
-        &mut out,
-    );
+    encode_outbound(&Outbound::new(0, reply.clone()), &mut out);
     out
 }
 
