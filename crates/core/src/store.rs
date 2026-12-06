@@ -703,6 +703,50 @@ pub struct Committed<'a> {
     pub facts: Vec<&'a [u8]>,
 }
 
+/// Which replicas of a replication group deliver records to a [`Sink`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SinkMode {
+    /// Every replica delivers committed records to its own instance of the
+    /// sink. The default.
+    #[default]
+    Every,
+    /// Only the replica that currently leads a partition delivers records to
+    /// the sink.
+    ///
+    /// A backup delivers nothing and polls [`Sink::position`] periodically so
+    /// its log can be released as the shared output advances. On promotion to
+    /// a new view, the follower forgets its cursor, reads [`Sink::position`]
+    /// afresh, and delivers from the record after it. Delivery stays at least
+    /// once across failover, with no gap.
+    LeaderOnly,
+}
+
+/// An out-of-band lifecycle event raised by a sink follower.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SinkEvent {
+    /// The log no longer retains the record after the sink's held position.
+    ///
+    /// A sink that handles this event returns `Ok(())`, rebuilds its output
+    /// from a snapshot covering at least `first` less one (such as `snapshot`
+    /// when non-zero), and advances [`Sink::position`] to that snapshot's
+    /// position. The follower polls [`Sink::position`] until it reaches at
+    /// least `first` less one, then resumes delivering from the record after
+    /// it and holds the log again.
+    ReseedRequired {
+        /// The partition whose log moved past the sink.
+        partition: PartitionId,
+        /// The last position the sink reported before the gap.
+        held: Lsn,
+        /// The first position the partition's log still holds.
+        first: Lsn,
+        /// The newest durable snapshot position on this node, or [`Lsn::ZERO`]
+        /// if none is available.
+        snapshot: Lsn,
+    },
+}
+
 /// Delivers committed facts to something outside: a file, a queue, a
 /// database, a webhook.
 ///
@@ -720,6 +764,26 @@ pub trait Sink: Send + 'static {
 
     /// Delivers a batch of records from one partition.
     fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError>;
+
+    /// Handles a lifecycle event such as [`SinkEvent::ReseedRequired`].
+    ///
+    /// The default refuses every event with an error, leaving a sink behind
+    /// the start of the log reported failing and refused at the next start.
+    /// A sink that wraps another must forward this method to the inner sink.
+    fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+        match *event {
+            SinkEvent::ReseedRequired {
+                partition,
+                held,
+                first,
+                snapshot,
+            } => Err(SinkError(format!(
+                "sink {} on partition {partition} requires reseed: held {held}, log starts at \
+                 {first}, snapshot {snapshot}",
+                self.name()
+            ))),
+        }
+    }
 }
 
 /// A store of a partition's tables, as its standby keeps it: the kernel's

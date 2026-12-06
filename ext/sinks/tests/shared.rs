@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use common::{Rec, deliver, of_partition, run};
 use zero_rs_sinks::{JsonlConfig, JsonlSink, MemoryHandle, MemorySink, Shared};
-use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError};
+use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError, SinkEvent};
 
 fn dir(test: &str) -> PathBuf {
     common::fresh_dir("shared", test)
@@ -210,4 +210,46 @@ fn sinks_and_handles_can_be_moved_to_where_they_are_used() {
     a_sink::<Shared<MemorySink>>();
     a_sink::<Shared<JsonlSink>>();
     a_sink::<Shared<Shared<JsonlSink>>>();
+}
+
+#[derive(Default)]
+struct EventSink {
+    events: Vec<SinkEvent>,
+}
+
+impl Sink for EventSink {
+    fn name(&self) -> &str {
+        "events"
+    }
+
+    fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+        Ok(Lsn::ZERO)
+    }
+
+    fn deliver(&mut self, _batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+        self.events.push(event.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn shared_forwards_events_and_default_event_refuses() {
+    let event = SinkEvent::ReseedRequired {
+        partition: 1,
+        held: Lsn(3),
+        first: Lsn(9),
+        snapshot: Lsn(12),
+    };
+    let mut plain = Shared::new(MemorySink::new().named("plain"));
+    assert!(plain.event(&event).is_err());
+
+    let shared = Shared::new(EventSink::default());
+    let mut clone = shared.clone();
+    clone.event(&event).unwrap();
+    let seen = shared.with(|s| s.events.clone()).unwrap();
+    assert_eq!(seen, vec![event]);
 }

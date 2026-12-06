@@ -1,6 +1,6 @@
 //! A sink that is given the facts of a sealed application opened.
 
-use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError};
+use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError, SinkEvent};
 
 use crate::envelope::{self, Kind};
 use crate::keys::KeyRing;
@@ -129,5 +129,9 @@ impl<S: Sink> Sink for OpeningSink<S> {
             })
             .collect();
         self.inner.deliver(&plain)
+    }
+
+    fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+        self.inner.event(event)
     }
 }

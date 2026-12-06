@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError};
+use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError, SinkEvent};
 
 /// A sink that several owners deliver into.
 ///
@@ -68,5 +68,9 @@ impl<S: Sink> Sink for Shared<S> {
 
     fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
         self.lock()?.deliver(batch)
+    }
+
+    fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+        self.lock()?.event(event)
     }
 }

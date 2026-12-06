@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use common::{Fact, Ledger};
 use zero_rs_seal::{Algorithm, KeyRing, NONCE_LEN, OpeningSink, Sealed};
-use zr_core::{App, Committed, Lsn, PartitionId, Sink, SinkError, Timestamp};
+use zr_core::{App, Committed, Lsn, PartitionId, Sink, SinkError, SinkEvent, Timestamp};
 
 const KEY_A: [u8; 32] = [0xA1; 32];
 const KEY_B: [u8; 32] = [0xB2; 32];
@@ -21,6 +21,7 @@ type Record = (PartitionId, Lsn, Timestamp, Vec<u8>, Vec<Vec<u8>>);
 struct Recording {
     records: Vec<Record>,
     positions: BTreeMap<PartitionId, Lsn>,
+    events: Vec<SinkEvent>,
 }
 
 impl Sink for Recording {
@@ -43,6 +44,11 @@ impl Sink for Recording {
             ));
             self.positions.insert(record.partition, record.lsn);
         }
+        Ok(())
+    }
+
+    fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+        self.events.push(event.clone());
         Ok(())
     }
 }
@@ -214,4 +220,18 @@ fn a_fact_that_does_not_open_stops_the_batch_and_nothing_is_exported() {
     let mut sink = OpeningSink::new(Recording::default(), keys);
     assert!(sink.deliver(&batch(&plain)).is_err());
     assert!(sink.inner().records.is_empty());
+}
+
+#[test]
+fn opening_sink_forwards_lifecycle_events() {
+    let keys = KeyRing::new(1, Algorithm::Aes256Gcm, &KEY_A).unwrap();
+    let mut sink = OpeningSink::new(Recording::default(), keys);
+    let event = SinkEvent::ReseedRequired {
+        partition: 2,
+        held: Lsn(4),
+        first: Lsn(12),
+        snapshot: Lsn(16),
+    };
+    sink.event(&event).unwrap();
+    assert_eq!(sink.inner().events, vec![event]);
 }

@@ -32,7 +32,7 @@ pub use state::{
     encode_tables, limits,
 };
 pub use store::{
-    BlobPin, BlobRef, BlobStore, BlobWriteId, Committed, Projection, Sink, SnapshotStore,
-    StateStore, StateVersion, Submitted, TenantUse, ViewBatch, ViewRead, ViewReader, ViewStore,
-    counter_add, counter_lanes,
+    BlobPin, BlobRef, BlobStore, BlobWriteId, Committed, Projection, Sink, SinkEvent, SinkMode,
+    SnapshotStore, StateStore, StateVersion, Submitted, TenantUse, ViewBatch, ViewRead, ViewReader,
+    ViewStore, counter_add, counter_lanes,
 };
