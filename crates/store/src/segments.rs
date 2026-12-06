@@ -3790,8 +3790,16 @@ impl SegmentStore {
                             } = io
                             {
                                 let (first, sector, frame) = (*first, *sector, frame.clone());
-                                if !self.disk.park_mark.contains(first) {
-                                    self.disk.park_mark.add(&*self.disk.park, first)?;
+                                if !self.disk.park_mark.contains(first)
+                                    && let Err(w2_err) =
+                                        self.disk.park_mark.add(&*self.disk.park, first)
+                                {
+                                    if let Ok(file) = self.disk.parked(first)
+                                        && file.set_len(0).is_ok()
+                                    {
+                                        let _ = file.sync();
+                                    }
+                                    return Err(w2_err);
                                 }
                                 self.stats.retried += 1;
                                 let retry = vec![

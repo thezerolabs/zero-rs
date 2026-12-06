@@ -696,8 +696,16 @@ impl BatchFiles {
                         if *retried {
                             return Err(e);
                         }
-                        if !self.mark.contains(*first) {
-                            self.mark.add(&*self.dir, *first)?;
+                        if !self.mark.contains(*first)
+                            && let Err(w2_err) = self.mark.add(&*self.dir, *first)
+                        {
+                            // A tail append whose mark write fails is emptied
+                            // and synced before stopping so every later start
+                            // removes it.
+                            if file.set_len(0).is_ok() {
+                                let _ = file.sync();
+                            }
+                            return Err(w2_err);
                         }
                         stats.retried += 1;
                         *file = write_part(&*self.dir, *first, &record_for(frame), frame)?;
