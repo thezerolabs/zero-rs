@@ -222,6 +222,13 @@ fn admin_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String, String)
     raw_http(addr, "POST", path, &headers, body.as_bytes())
 }
 
+fn admin_post_json(addr: SocketAddr, path: &str, body: &str) -> (u16, String, String) {
+    let headers = format!(
+        "authorization: Bearer {ADMIN_SECRET}\r\nx-zr-admin: 1\r\ncontent-type: application/json\r\n"
+    );
+    raw_http(addr, "POST", path, &headers, body.as_bytes())
+}
+
 fn admin_get(addr: SocketAddr, path: &str) -> (u16, String, String) {
     let headers = format!("authorization: Bearer {ADMIN_SECRET}\r\n");
     raw_http(addr, "GET", path, &headers, b"")
@@ -531,7 +538,7 @@ fn non_admin_listener_and_unauthorized_or_malformed_requests_are_refused() {
         "{\"keys\":[1]} trailing",
     ] {
         assert_eq!(
-            admin_post(admin_http, "/admin/retire-token-keys", bad).0,
+            admin_post_json(admin_http, "/admin/retire-token-keys", bad).0,
             400,
             "retire accepted {bad:?}"
         );

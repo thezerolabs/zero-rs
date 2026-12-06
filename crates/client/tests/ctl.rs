@@ -467,6 +467,7 @@ fn token_admin_subcommands_send_expected_requests_and_exit_codes() {
         "123456789",
     ]);
     let _ = std::fs::remove_file(&tok_path);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let (h1, b1, h2, h3) = server.join().unwrap();
     assert!(
         h1.starts_with("POST /admin/revoke-token HTTP/1.1\r\n"),
@@ -497,6 +498,5 @@ fn token_admin_subcommands_send_expected_requests_and_exit_codes() {
         h3.starts_with("GET /admin/revoke-token?id=7 HTTP/1.1\r\n"),
         "{h3}"
     );
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(text(&output.stdout).contains("job 7"), "{output:?}");
 }
