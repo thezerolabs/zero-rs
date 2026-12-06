@@ -1119,18 +1119,28 @@ fn compare(back: &ReadBack, wrote: &Wrote) -> (Vec<String>, bool) {
     (lines, misread)
 }
 
-/// Opens a copy of the directory with a runtime of this release, as an
-/// application would, with every store but the sink (whose files `read`
-/// reads on their own), and asks it for each balance the writer read.
-/// Returns the lines it printed, and whether a balance it answered differs.
-fn open_runtime(dir: &Path, wrote: Option<&Wrote>) -> (Vec<String>, bool) {
-    let mut lines = Vec::new();
+/// Copies the directory beside itself for `open_runtime`, before `read_all`
+/// changes it.
+fn runtime_copy(dir: &Path) -> Result<PathBuf, String> {
     let copy = dir.with_extension("runtime");
     let _ = fs::remove_dir_all(&copy);
-    if let Err(e) = copy_dir(dir, &copy) {
-        lines.push(format!("runtime: not tried, the copy failed: {e}"));
-        return (lines, true);
-    }
+    copy_dir(dir, &copy)?;
+    Ok(copy)
+}
+
+/// Opens the copy that `runtime_copy` made with a runtime of this release,
+/// as an application would, with every store but the sink (whose files
+/// `read` reads on their own), and asks it for each balance the writer read.
+/// Returns the lines it printed, and whether a balance it answered differs.
+fn open_runtime(copy: Result<PathBuf, String>, wrote: Option<&Wrote>) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let copy = match copy {
+        Ok(copy) => copy,
+        Err(e) => {
+            lines.push(format!("runtime: not tried, the copy failed: {e}"));
+            return (lines, true);
+        }
+    };
     let started = (|| -> Result<Runtime<Ledger>, String> {
         let storage = DirStorage::open(&copy).map_err(text)?.segment_size(SEGMENT);
         let blobs = FileBlobStore::open(
@@ -1201,6 +1211,7 @@ fn main() -> ExitCode {
         Some("write") if args.len() == 4 => write(Path::new(&args[2]), Path::new(&args[3])),
         Some("read") if args.len() == 3 || args.len() == 4 => {
             let dir = Path::new(&args[2]);
+            let copy = runtime_copy(dir);
             let back = read_all(dir);
             for line in &back.lines {
                 println!("{line}");
@@ -1214,7 +1225,7 @@ fn main() -> ExitCode {
                     Some(wrote) => compare(&back, wrote),
                     None => (Vec::new(), false),
                 };
-                let (opened, differs) = open_runtime(dir, wrote.as_ref());
+                let (opened, differs) = open_runtime(copy, wrote.as_ref());
                 lines.extend(opened);
                 misread |= differs;
                 for line in &lines {
