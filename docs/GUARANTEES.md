@@ -623,9 +623,10 @@ A view journal, a view base, a snapshot file, a partition's snapshot or a
 blob file of a later version is refused with the version it has. When the
 logs were closed in order with their next segment prepared, and no
 temporary file of a write cut short is left, the refusal changes nothing in
-the directory but what a JSON Lines export adds when it opens: its lock
-file, and, when its newest file has no checksums, a new file begun with its
-header. `crates/zero-rs/tests/upgrade_0_2.rs` compares the directory 0.2.0
+the directory but the runtime's lock file, `lock`, empty, which the runtime
+takes before it reads anything and which 0.2.0 never reads, and what a JSON
+Lines export adds when it opens: its lock file, and, when its newest file
+has no checksums, a new file begun with its header. `crates/zero-rs/tests/upgrade_0_2.rs` compares the directory 0.2.0
 left byte for byte before and after each of these refusals. An open with
 recovery or preparation to do, after a crash or with no segment prepared,
 writes before the later stores are checked.

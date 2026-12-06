@@ -277,8 +277,9 @@ of a directory this version wrote to:
 | JSON Lines export | refuses it, its newest file being one this version began |
 
 Opened and stopped that way, the fixtures are as 0.2.0 left them, byte
-for byte, but for the export: this version adds its lock file and begins a
-new file of it, with its header alone. 0.2.0 then opens the log, reads the
+for byte, but for the runtime's lock file, `lock`, which this version adds
+empty and 0.2.0 never reads, and for the export: this version adds its lock
+file and begins a new file of it, with its header alone. 0.2.0 then opens the log, reads the
 snapshots and the views, and its runtime answers every balance as before
 (D294); it refuses the export, whose newest file is the one this version
 began.

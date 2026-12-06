@@ -404,8 +404,10 @@ fn changes(before: &Tree, after: &Tree) -> Vec<String> {
     out
 }
 
-/// Checks that `after` is `before` but for what the sink adds when this
-/// build opens it on 0.2.0's files for the first time: its lock file, empty,
+/// Checks that `after` is `before` but for the runtime's lock file, `lock`,
+/// empty, which the runtime takes before it reads anything and which 0.2.0,
+/// opening its files by name, never reads; and for what the sink adds when
+/// this build opens it on 0.2.0's files for the first time: its lock file, empty,
 /// and the file it begins at once because the newest of 0.2.0's files has no
 /// checksums, which holds its header alone, padded with spaces to `unit`, the
 /// write unit of the sink's directory (D504). Those two are written when the
@@ -426,6 +428,14 @@ fn assert_unchanged_but_the_sink(before: &Tree, after: &Tree, unit: usize, what:
         .expect("the files of 0.2.0's sink");
     let begun = sink.join(format!("{SINK}-{:06}.jsonl", newest + 1));
     let mut rest = after.clone();
+    let runtime_lock = Path::new("lock");
+    if !before.contains_key(runtime_lock) {
+        assert_eq!(
+            rest.remove(runtime_lock),
+            Some(Some(Vec::new())),
+            "{what}: the runtime's lock file"
+        );
+    }
     if !before.contains_key(&lock) {
         assert_eq!(
             rest.remove(&lock),
