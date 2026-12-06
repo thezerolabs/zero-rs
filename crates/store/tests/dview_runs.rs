@@ -2441,7 +2441,7 @@ fn journal_storage_full_during_step_poisons_store() {
     }
     assert!(
         disk.dir(JOURNAL)
-            .exists("00000000000000000002.seg")
+            .exists("00000000000000000002.jseg")
             .expect("exists seg 2")
     );
     flags.journal_write.store(true, Ordering::SeqCst);
@@ -2605,7 +2605,7 @@ fn unsupported_open_subdir_and_spare_only_journal_never_create_manifest() {
     let disk = SimDisk::new(932, SimClock::new(0));
     let jdir = disk.dir(DIR).subdir("journal").expect("subdir");
     let mut seg = jdir
-        .create("00000000000000000001.seg")
+        .create("00000000000000000001.jseg")
         .expect("create spare");
     seg.write_at(0, &vec![0u8; cfg.journal_segment_bytes as usize])
         .expect("write");
