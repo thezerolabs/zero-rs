@@ -13,8 +13,12 @@ use zr_wal::batch::BatchHeader;
 use super::{Io, unsound};
 #[cfg(test)]
 use crate::batches::files::record_for;
-use crate::batches::files::{classify_frame, sector_of};
-use crate::batches::{BATCH_AT, SECTOR, SPARE_MARK, batch_file, batch_of, part_of, read_all};
+use crate::batches::files::{classify_frame, copy_into_part, sector_of};
+use crate::batches::mark::{MARK, MarkPolicy, MarkRead, read_mark};
+use crate::batches::{
+    BATCH_AT, SECTOR, SPARE_MARK, batch_file, batch_of, part_file, part_of, read_all,
+};
+use crate::util::no_room;
 
 /// The name of the park's directory inside the log's directory.
 pub(super) const PARK: &str = "park";
@@ -145,6 +149,16 @@ pub(super) struct Walked {
     pub(super) empty: u64,
     /// Temporary `.part` files without a matching `.frame`, removed.
     pub(super) dropped: u64,
+    /// Marked entries copied into fresh parts to make their names durable.
+    pub(super) in_doubt: u64,
+    /// Marked entries whose copy was refused for want of room.
+    pub(super) uncopied: u64,
+    /// Whether `park/doubt.mark` existed with no whole copy.
+    pub(super) marks_unread: u64,
+    /// Doubt mark read before scanning `.frame` files.
+    pub(super) mark_read: MarkRead,
+    /// Entries still remaining in doubt after the start's copies.
+    pub(super) remaining: BTreeSet<u64>,
 }
 
 /// One file of the park, as a start reads it.
@@ -153,6 +167,8 @@ struct Entry {
     header: Option<BatchHeader>,
     intact: bool,
     bytes: u64,
+    /// Whether this entry is renamed from an earlier position in `walked.ios`.
+    relabelled: bool,
 }
 
 /// Reads the park in `dir` as a start does, beside segments that stand at
@@ -160,39 +176,33 @@ struct Entry {
 /// what to do about it.
 ///
 /// Every `<first>.part` is removed (counted as dropped when no `.frame` of the
-/// same first exists), and every empty `.frame` is removed before reading.
-/// Every remaining `.frame` is classified without modifying it. A batch
-/// without a header reaches to the next file, and past the last without end.
-/// Then:
-///
-/// - The last file named at or below the base, if it has no header and
-///   reaches past the base, is named again after the base: a release whose
-///   base fell inside it keeps what follows.
-/// - Files named at or below the base are what a release left.
-/// - A file whose batch the segments hold is a copy a crash left: one
-///   that ends at or below the end of what they hold whole, one that starts
-///   where they hold a batch, and one without a header at the first
-///   position of their last batch, whose end nothing says. One with a
-///   header there is kept, in that batch's place.
-/// - A file that starts inside what the segments hold, where they hold no
-///   batch, is one no crash leaves: the start is refused.
-///
-/// What goes is emptied, lowest first, and synced, before the names go:
-/// a removal a crash undid leaves files without a byte, and those are
-/// removed before any end is judged.
-pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> io::Result<Walked> {
+/// same first exists), every empty `.frame` is removed before reading, and the
+/// park's `doubt.mark` is read once before any `.frame` is read. Every
+/// remaining `.frame` is classified without modifying it, and marked entries
+/// kept after filtering are copied into fresh parts (including the last when
+/// `copy_last` is true).
+pub(super) fn walk(
+    dir: &dyn Dir,
+    ends: &Ends,
+    copy_last: bool,
+    policy: MarkPolicy,
+    holds: impl Fn(u64) -> bool,
+) -> io::Result<Walked> {
     let mut walked = Walked::default();
     let listed = dir.list()?;
     let mut parts: Vec<(u64, String)> = Vec::new();
     let mut firsts: Vec<u64> = Vec::new();
+    let mut has_mark = false;
     for name in listed {
         if let Some(first) = part_of(&name) {
             parts.push((first, name));
         } else if let Some(first) = batch_of(&name) {
             firsts.push(first);
+        } else if name == MARK {
+            has_mark = true;
         }
     }
-    if parts.is_empty() && firsts.is_empty() {
+    if parts.is_empty() && firsts.is_empty() && !has_mark {
         return Ok(walked);
     }
     parts.sort_unstable();
@@ -204,21 +214,28 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
             walked.dropped += 1;
         }
     }
-    let mut entries = Vec::with_capacity(firsts.len());
-    let mut zero = Vec::new();
+    let mut non_empty = Vec::with_capacity(firsts.len());
     for first in firsts {
         let name = batch_file(first);
-        let file = dir.open(&name)?;
-        let len = file.len()?;
+        let len = dir.open(&name)?.len()?;
         if len == 0 {
-            drop(file);
-            zero.push(first);
-            continue;
+            dir.remove(&name)?;
+            walked.empty += 1;
+        } else {
+            non_empty.push(first);
         }
-        let bytes = read_all(&*file)?;
-        drop(file);
+    }
+    let mark_read = read_mark(dir)?;
+    if mark_read.unread {
+        walked.marks_unread += 1;
+    }
+    let mut entries = Vec::with_capacity(non_empty.len());
+    for first in non_empty {
+        let name = batch_file(first);
+        let bytes = read_all(&*dir.open(&name)?)?;
         if bytes.is_empty() {
-            zero.push(first);
+            dir.remove(&name)?;
+            walked.empty += 1;
             continue;
         }
         let (header, intact) = classify_frame(first, &bytes);
@@ -227,8 +244,10 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
             header,
             intact,
             bytes: bytes.len() as u64,
+            relabelled: false,
         });
     }
+    let highest = entries.last().map(|e| e.first);
     // Where each ends: its header says, or else the next file's name, or
     // nothing past the last.
     let ends_of: Vec<Option<u64>> = (0..entries.len())
@@ -239,17 +258,25 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
         .collect();
     let base = ends.base;
     let after = base.saturating_add(1);
+    let mut relabelled_from: Option<u64> = None;
     if let Some(i) = entries.iter().rposition(|e| e.first <= base)
         && entries[i].header.is_none()
         && ends_of[i].is_none_or(|end| end > base)
     {
+        let from = entries[i].first;
+        let mark = match policy {
+            MarkPolicy::Every => true,
+            MarkPolicy::BelowHighest => highest.is_some_and(|hi| after <= hi),
+            MarkPolicy::None => false,
+        };
         walked.ios.push(Io::ParkRename {
-            from: entries[i].first,
+            from,
             to: after,
+            mark,
         });
-        // The new name takes the place of an empty file there.
-        zero.retain(|first| *first != after);
+        relabelled_from = Some(from);
         entries[i].first = after;
+        entries[i].relabelled = true;
     }
     let held = base.max(ends.closed);
     let mut gone = Vec::new();
@@ -282,16 +309,46 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
             kept.push(entry);
         }
     }
+    let kept_firsts: BTreeSet<u64> = kept.iter().map(|e| e.first).collect();
+    let mut remaining: BTreeSet<u64> = mark_read
+        .set
+        .iter()
+        .copied()
+        .filter(|f| kept_firsts.contains(f) && Some(*f) != relabelled_from)
+        .collect();
+    let last_first = kept.last().map(|e| e.first);
+    for entry in &mut kept {
+        if entry.relabelled || !remaining.contains(&entry.first) {
+            continue;
+        }
+        if !copy_last && Some(entry.first) == last_first {
+            continue;
+        }
+        let name = batch_file(entry.first);
+        let bytes = read_all(&*dir.open(&name)?)?;
+        let (header, intact) = classify_frame(entry.first, &bytes);
+        entry.header = header;
+        entry.intact = intact;
+        match copy_into_part(dir, entry.first, entry.header.as_ref(), &bytes) {
+            Ok(copied_len) => {
+                dir.rename(&part_file(entry.first), &name)?;
+                entry.bytes = copied_len;
+                remaining.remove(&entry.first);
+                walked.in_doubt += 1;
+            }
+            Err(e) if no_room(&e) => {
+                entry.intact = false;
+                walked.uncopied += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     gone.sort_unstable();
     walked
         .ios
         .extend(gone.iter().map(|&first| Io::ParkEmpty { first }));
-    walked.empty = zero.len() as u64;
-    let mut unlinked = zero;
-    unlinked.extend_from_slice(&gone);
-    if !unlinked.is_empty() {
-        unlinked.sort_unstable();
-        walked.ios.push(Io::ParkUnlink { firsts: unlinked });
+    if !gone.is_empty() {
+        walked.ios.push(Io::ParkUnlink { firsts: gone });
     }
     if !matches!(
         walked.ios.last(),
@@ -308,6 +365,8 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
         };
         walked.park.entries.insert(entry.first, parked);
     }
+    walked.mark_read = mark_read;
+    walked.remaining = remaining;
     Ok(walked)
 }
 

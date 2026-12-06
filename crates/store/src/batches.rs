@@ -54,8 +54,10 @@ use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
 
 use files::{BatchFiles, FileJob};
+use mark::MarkPolicy;
 
 pub(crate) mod files;
+pub(crate) mod mark;
 
 /// Where a batch starts in its file. The sector before it holds the
 /// persist record.
@@ -224,10 +226,13 @@ pub struct BootStats {
     /// crash undid, or an append's whose first write never reached the
     /// disk.
     pub empty: u64,
-    /// Starts that could not copy the file of the log's last batch for
-    /// want of room, the disk full or a quota used up: its name is left as
-    /// the write that made it left it.
+    /// Starts that could not copy the file of the log's last batch (or a
+    /// marked batch) for want of room, the disk full or a quota used up.
     pub uncopied: u64,
+    /// Marked batches whose names a start made durable again by copying them.
+    pub in_doubt: u64,
+    /// Starts that found a doubt mark with no whole copy and read it as empty.
+    pub marks_unread: u64,
 }
 
 /// What a store did while it ran, for the report of a run.
@@ -260,6 +265,8 @@ pub struct StoreStats {
     pub superblocks: u64,
     /// Operations that failed, after which the store stopped.
     pub failed: u64,
+    /// Writes retried once after a sync of the directory failed.
+    pub retried: u64,
 }
 
 enum Job {
@@ -439,7 +446,7 @@ impl BatchStore {
         } else {
             0
         };
-        let files = BatchFiles::new(log);
+        let mut files = BatchFiles::new(log, MarkPolicy::BelowHighest);
         let (batches, held) = files.boot(base, &mut stats)?;
         let boot = Boot {
             superblock: trusted.then(|| *superblock.state()),

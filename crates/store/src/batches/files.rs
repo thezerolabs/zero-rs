@@ -21,6 +21,7 @@ use zr_wal::batch::{
 
 use crate::util::{no_room, remove_if_present};
 
+use super::mark::{DoubtMark, MarkPolicy, read_mark};
 use super::{
     BATCH_AT, BootStats, Held, SECTOR, SPARE, SPARE_MARK, StoreStats, batch_file, batch_of,
     part_file, part_of, read_all,
@@ -135,6 +136,29 @@ pub(crate) fn copy_frame(
     Ok(len)
 }
 
+/// Copies a marked batch file into a fresh `<first:020>.part`, removing the
+/// part if any step fails.
+pub(crate) fn copy_into_part(
+    dir: &dyn Dir,
+    first: u64,
+    header: Option<&BatchHeader>,
+    bytes: &[u8],
+) -> io::Result<u64> {
+    let part_name = part_file(first);
+    let mut part = dir.create(&part_name)?;
+    match copy_frame(&mut *part, header, bytes) {
+        Ok(len) => {
+            drop(part);
+            Ok(len)
+        }
+        Err(e) => {
+            drop(part);
+            let _ = remove_if_present(dir, &part_name);
+            Err(e)
+        }
+    }
+}
+
 /// The chain hash of the batch in `frame`, if it has a header.
 fn hash_of(frame: &[u8]) -> Option<(u64, u64)> {
     decode_batch_header(frame)
@@ -204,15 +228,27 @@ pub(crate) enum Wrote {
     Overwritten,
 }
 
+/// Current phase of a single batch write, including its optional retry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteStage {
+    /// Part written in cache; next step syncs part, writes W1 if needed, and
+    /// renames to `.frame`.
+    SyncAndRename,
+    /// Renamed to `.frame`; next step syncs directory and clears mark (or
+    /// retries once on failure).
+    SyncDir,
+}
+
 /// The work on the files of an operation under way.
 pub(crate) enum FileJob {
-    /// An append, a replace or an overwrite: written to `<first>.part`,
-    /// synced and renamed in phase 1, directory synced in phase 2.
+    /// An append, a replace or an overwrite through `<first>.part`.
     Write {
         first: u64,
         frame: Bytes,
         file: Box<dyn File>,
         wrote: Wrote,
+        stage: WriteStage,
+        retried: bool,
     },
     /// A batch that does not take the place of the one it was to be
     /// written over: nothing is written.
@@ -220,7 +256,11 @@ pub(crate) enum FileJob {
     /// A cut: the files of the batches after it, highest first, each
     /// emptied and synced in a phase of its own (`emptied` of them so far),
     /// then all removed, and the directory synced once.
-    Truncate { names: Vec<String>, emptied: usize },
+    Truncate {
+        after: u64,
+        names: Vec<String>,
+        emptied: usize,
+    },
     /// A removal: the files of the batches that start in its range, lowest
     /// first, each emptied and synced in a phase of its own, then all
     /// removed, and the directory synced once.
@@ -235,22 +275,43 @@ pub(crate) enum FileJob {
 /// The files of batches in one directory.
 pub(crate) struct BatchFiles {
     dir: Arc<dyn Dir>,
+    policy: MarkPolicy,
+    mark: DoubtMark,
+    /// Highest batch first seen at boot or renamed since; lowered only by a
+    /// completed `Truncate`.
+    highest: Option<u64>,
 }
 
 impl BatchFiles {
-    /// The files of batches in `dir`.
-    pub(crate) fn new(dir: Arc<dyn Dir>) -> BatchFiles {
-        BatchFiles { dir }
+    /// The files of batches in `dir`, marking renames according to `policy`.
+    pub(crate) fn new(dir: Arc<dyn Dir>, policy: MarkPolicy) -> BatchFiles {
+        BatchFiles {
+            dir,
+            policy,
+            mark: DoubtMark::default(),
+            highest: None,
+        }
+    }
+
+    fn should_mark(&self, wrote: Wrote, first: u64) -> bool {
+        match self.policy {
+            MarkPolicy::None => false,
+            MarkPolicy::Every => true,
+            MarkPolicy::BelowHighest => {
+                wrote != Wrote::Appended || self.highest.is_some_and(|hi| first <= hi)
+            }
+        }
     }
 
     /// The start's walk of the files: removes every `<first>.part` (counting
     /// those without a matching `.frame` as dropped), removes leftovers at or
-    /// below `base`, removes empty `.frame` files, reads and classifies every
-    /// remaining `.frame` without writing to it, copies the last batch through
-    /// the spare, touches and removes the name after it, and syncs the
-    /// directory.
+    /// below `base`, removes empty `.frame` files, reads the doubt mark, reads
+    /// and classifies every remaining `.frame` without writing to it, copies
+    /// marked batches into fresh parts and the last batch through the spare,
+    /// touches and removes the name after it, syncs the directory, and updates
+    /// the doubt mark.
     pub(crate) fn boot(
-        &self,
+        &mut self,
         base: u64,
         stats: &mut BootStats,
     ) -> io::Result<(Vec<Found>, Vec<Held>)> {
@@ -293,7 +354,14 @@ impl BatchFiles {
                 non_empty.push((first, name));
             }
         }
+        // Read the doubt mark once right after removing empty files and before
+        // reading any `.frame`.
+        let mark_read = read_mark(log)?;
+        if mark_read.unread {
+            stats.marks_unread += 1;
+        }
         let mut entries = Vec::with_capacity(non_empty.len());
+        let mut present = BTreeSet::new();
         let mut longest = 0u64;
         let mut last_bytes: Option<Vec<u8>> = None;
         let total = non_empty.len();
@@ -308,6 +376,7 @@ impl BatchFiles {
             }
             longest = longest.max(bytes.len() as u64);
             let (header, intact) = classify_frame(first, &bytes);
+            present.insert(first);
             entries.push(Found {
                 first,
                 header,
@@ -317,8 +386,43 @@ impl BatchFiles {
                 last_bytes = Some(bytes);
             }
         }
-        if let Some(last) = entries.last() {
+        // Drop entries naming no `.frame` read in this start.
+        let mut remaining: BTreeSet<u64> = mark_read
+            .set
+            .iter()
+            .copied()
+            .filter(|f| present.contains(f))
+            .collect();
+        // Copy marked batches other than the last, in ascending order, into
+        // fresh parts so a failed directory sync cannot swap another batch
+        // into place through the spare.
+        let last_first = entries.last().map(|e| e.first);
+        for entry in &mut entries {
+            if Some(entry.first) == last_first || !remaining.contains(&entry.first) {
+                continue;
+            }
+            let name = batch_file(entry.first);
+            let bytes = read_all(&*log.open(&name)?)?;
+            let (header, intact) = classify_frame(entry.first, &bytes);
+            entry.header = header;
+            entry.intact = intact;
+            match copy_into_part(log, entry.first, entry.header.as_ref(), &bytes) {
+                Ok(copied_len) => {
+                    log.rename(&part_file(entry.first), &name)?;
+                    longest = longest.max(copied_len);
+                    remaining.remove(&entry.first);
+                    stats.in_doubt += 1;
+                }
+                Err(e) if no_room(&e) => {
+                    entry.intact = false;
+                    stats.uncopied += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(last) = entries.last_mut() {
             let name = batch_file(last.first);
+            let last_marked = remaining.contains(&last.first);
             let bytes = match last_bytes {
                 Some(bytes) => bytes,
                 None => read_all(&*log.open(&name)?)?,
@@ -327,9 +431,18 @@ impl BatchFiles {
                 Ok((had, copied_len)) => {
                     log.rename(SPARE, &name)?;
                     longest = longest.max(copied_len);
+                    if last_marked {
+                        remaining.remove(&last.first);
+                        stats.in_doubt += 1;
+                    }
                     make_spare(log, had.max(longest))?;
                 }
-                Err(e) if no_room(&e) => stats.uncopied += 1,
+                Err(e) if no_room(&e) => {
+                    stats.uncopied += 1;
+                    if last_marked {
+                        last.intact = false;
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -349,6 +462,8 @@ impl BatchFiles {
             log.remove(&gone)?;
         }
         log.sync()?;
+        self.mark = DoubtMark::finish_boot(log, mark_read, remaining)?;
+        self.highest = entries.last().map(|e| e.first);
         let mut held = Vec::new();
         for found in &entries {
             if found.intact {
@@ -379,6 +494,8 @@ impl BatchFiles {
             frame,
             file,
             wrote: Wrote::Appended,
+            stage: WriteStage::SyncAndRename,
+            retried: false,
         })
     }
 
@@ -404,6 +521,8 @@ impl BatchFiles {
             frame,
             file,
             wrote: Wrote::Replaced,
+            stage: WriteStage::SyncAndRename,
+            retried: false,
         })
     }
 
@@ -429,6 +548,8 @@ impl BatchFiles {
             frame,
             file,
             wrote: Wrote::Overwritten,
+            stage: WriteStage::SyncAndRename,
+            retried: false,
         })
     }
 
@@ -449,6 +570,7 @@ impl BatchFiles {
         // file, which a start removes.
         left.sort_unstable_by(|a, b| b.cmp(a));
         Ok(FileJob::Truncate {
+            after,
             names: left.into_iter().map(|(_, name)| name).collect(),
             emptied: 0,
         })
@@ -530,7 +652,7 @@ impl BatchFiles {
     /// One phase of the work under way on the files. Returns the report
     /// once it is done.
     pub(crate) fn phase(
-        &self,
+        &mut self,
         job: &mut FileJob,
         phase: u32,
         held: &mut Vec<Held>,
@@ -543,24 +665,73 @@ impl BatchFiles {
                 frame,
                 file,
                 wrote,
-            } => {
-                if phase == 1 {
+                stage,
+                retried,
+            } => match *stage {
+                WriteStage::SyncAndRename => {
                     file.sync()?;
+                    if !*retried && self.should_mark(*wrote, *first) {
+                        // Invariant: W1 completes in the cache before rename is asked for.
+                        self.mark.add(&*self.dir, *first)?;
+                    }
                     self.dir.rename(&part_file(*first), &batch_file(*first))?;
+                    self.highest = Some(self.highest.map_or(*first, |hi| hi.max(*first)));
+                    *stage = WriteStage::SyncDir;
+                    Ok(None)
+                }
+                WriteStage::SyncDir => match self.dir.sync() {
+                    Ok(()) => {
+                        self.mark.remove_best_effort(&*self.dir, *first);
+                        match *wrote {
+                            Wrote::Appended => stats.appended += 1,
+                            Wrote::Replaced => stats.replaced += 1,
+                            Wrote::Overwritten => stats.overwritten += 1,
+                        }
+                        if let Some((at, hash)) = hash_of(frame) {
+                            held.push(Held::Durable { first: at, hash });
+                        }
+                        Ok(Some(DiskDone::Done))
+                    }
+                    Err(e) => {
+                        if *retried {
+                            return Err(e);
+                        }
+                        if !self.mark.contains(*first) {
+                            self.mark.add(&*self.dir, *first)?;
+                        }
+                        stats.retried += 1;
+                        *file = write_part(&*self.dir, *first, &record_for(frame), frame)?;
+                        *retried = true;
+                        *stage = WriteStage::SyncAndRename;
+                        Ok(None)
+                    }
+                },
+            },
+            FileJob::Truncate {
+                after,
+                names,
+                emptied,
+            } => {
+                if let Some(name) = names.get(*emptied) {
+                    let mut file = self.dir.open(name)?;
+                    file.set_len(0)?;
+                    file.sync()?;
+                    *emptied += 1;
                     return Ok(None);
                 }
+                if names.is_empty() {
+                    self.highest = self.highest.map(|hi| hi.min(*after)).filter(|&hi| hi > 0);
+                    return Ok(Some(DiskDone::Done));
+                }
+                for name in names.iter() {
+                    self.dir.remove(name)?;
+                }
                 self.dir.sync()?;
-                match *wrote {
-                    Wrote::Appended => stats.appended += 1,
-                    Wrote::Replaced => stats.replaced += 1,
-                    Wrote::Overwritten => stats.overwritten += 1,
-                }
-                if let Some((at, hash)) = hash_of(frame) {
-                    held.push(Held::Durable { first: at, hash });
-                }
+                self.highest = self.highest.map(|hi| hi.min(*after)).filter(|&hi| hi > 0);
+                stats.removed += names.len() as u64;
                 Ok(Some(DiskDone::Done))
             }
-            FileJob::Truncate { names, emptied } | FileJob::Remove { names, emptied } => {
+            FileJob::Remove { names, emptied } => {
                 if let Some(name) = names.get(*emptied) {
                     let mut file = self.dir.open(name)?;
                     file.set_len(0)?;

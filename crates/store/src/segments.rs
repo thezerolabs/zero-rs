@@ -70,7 +70,10 @@ use zr_wal::segments::{
 use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
 use crate::batches::files::{record_for, write_part};
-use crate::batches::{BATCH_AT, SECTOR, batch_file, part_file, read_all, refuse_legacy};
+use crate::batches::mark::{DoubtMark, MARK, MarkPolicy};
+use crate::batches::{
+    BATCH_AT, SECTOR, batch_file, batch_of, part_file, part_of, read_all, refuse_legacy,
+};
 pub use crate::batches::{BootStats, Held, RECEIVED_SNAPSHOT, StoreStats};
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::util::{parse_number, read_full, remove_if_present};
@@ -364,15 +367,24 @@ enum Io {
     /// failed fails it.
     Quiet,
     /// Writes a batch for `first` into `<first>.part` (`sector` at 0 and
-    /// `frame` at `BATCH_AT`), then syncs the part and renames it to
-    /// `<first>.frame`.
+    /// `frame` at `BATCH_AT`), then syncs the part, writes `doubt.mark` if
+    /// `mark` is set, and renames it to `<first>.frame`.
     ParkPart {
         first: u64,
         sector: [u8; SECTOR],
         frame: Bytes,
+        mark: bool,
     },
-    /// One sync of the park directory.
+    /// One sync of the park directory (bulk P3 or boot, never retried).
     ParkSync,
+    /// Sync of the park directory for a single park write: clears `first` from
+    /// `doubt.mark` on success, or marks W2 and retries once on failure.
+    ParkSyncSingle {
+        first: u64,
+        sector: [u8; SECTOR],
+        frame: Bytes,
+        retried: bool,
+    },
     /// The park's file of the batch at `first` emptied, then a sync of the
     /// file.
     ParkEmpty { first: u64 },
@@ -381,7 +393,7 @@ enum Io {
     ParkUnlink { firsts: Vec<u64> },
     /// The park's file of the batch at `from` named for the batch at `to`,
     /// then a sync of the park.
-    ParkRename { from: u64, to: u64 },
+    ParkRename { from: u64, to: u64, mark: bool },
 }
 
 /// The files of the log and the steps taken on them.
@@ -408,6 +420,12 @@ struct Disk {
     parked: BTreeMap<u64, Box<dyn File>>,
     /// The park's `.part` files open now, by the first position of their batch.
     parked_parts: BTreeMap<u64, Box<dyn File>>,
+    /// The park's unsynced doubt mark.
+    park_mark: DoubtMark,
+    /// Which single-batch renames in the park are marked at W1.
+    park_policy: MarkPolicy,
+    /// Highest batch first seen in the park; lowered only by a completed cut.
+    park_highest: Option<u64>,
 }
 
 impl Disk {
@@ -415,6 +433,33 @@ impl Disk {
         match self.files.entry(seq) {
             Entry::Occupied(e) => Ok(e.into_mut()),
             Entry::Vacant(e) => Ok(e.insert(self.dir.open(&segment_file(seq))?)),
+        }
+    }
+
+    /// Removes `park/doubt.mark` when the park holds no `.frame` or `.part`
+    /// files.
+    fn prune_empty_park_mark(&mut self) -> io::Result<()> {
+        if !self.park_mark.existed() {
+            return Ok(());
+        }
+        let has_files = self
+            .park
+            .list()?
+            .iter()
+            .any(|n| batch_of(n).is_some() || part_of(n).is_some());
+        if !has_files {
+            remove_if_present(&*self.park, MARK)?;
+            self.park_mark.cleared();
+        }
+        Ok(())
+    }
+
+    /// Whether a single park write or relabel at `first` is marked at W1.
+    fn should_mark_park(&self, append: bool, first: u64) -> bool {
+        match self.park_policy {
+            MarkPolicy::None => false,
+            MarkPolicy::Every => true,
+            MarkPolicy::BelowHighest => !append || self.park_highest.is_some_and(|hi| first <= hi),
         }
     }
 
@@ -560,24 +605,31 @@ impl Disk {
                 first,
                 sector,
                 frame,
+                ..
             } => {
                 let file = write_part(&*self.park, *first, sector, frame)?;
                 self.parked_parts.insert(*first, file);
                 Ok(())
             }
-            Io::ParkSync => Ok(()),
+            Io::ParkSync | Io::ParkSyncSingle { .. } => Ok(()),
             Io::ParkEmpty { first } => self.parked(*first)?.set_len(0),
             Io::ParkUnlink { firsts } => {
                 for first in firsts {
                     self.parked.remove(first);
                     self.park.remove(&batch_file(*first))?;
                 }
+                self.prune_empty_park_mark()?;
                 Ok(())
             }
-            Io::ParkRename { from, to } => {
+            Io::ParkRename { from, to, mark } => {
                 self.parked.remove(from);
                 self.parked.remove(to);
-                self.park.rename(&batch_file(*from), &batch_file(*to))
+                if *mark {
+                    self.park_mark.add(&*self.park, *to)?;
+                }
+                self.park.rename(&batch_file(*from), &batch_file(*to))?;
+                self.park_highest = Some(self.park_highest.map_or(*to, |hi| hi.max(*to)));
+                Ok(())
             }
         }
     }
@@ -626,22 +678,35 @@ impl Disk {
                     Spare::None | Spare::Ready(_) => Ok(true),
                 }
             }
-            Io::ParkPart { first, .. } => {
+            Io::ParkPart { first, mark, .. } => {
                 let mut file = self.parked_parts.remove(first).ok_or_else(|| {
                     io::Error::other("park temporary file handle missing before sync")
                 })?;
                 file.sync()?;
-                drop(file);
-                self.parked.remove(first);
+                if *mark {
+                    self.park_mark.add(&*self.park, *first)?;
+                }
                 self.park.rename(&part_file(*first), &batch_file(*first))?;
+                self.parked.insert(*first, file);
+                self.park_highest = Some(self.park_highest.map_or(*first, |hi| hi.max(*first)));
                 Ok(true)
             }
             Io::ParkEmpty { first } => {
                 self.parked(*first)?.sync()?;
                 Ok(true)
             }
-            Io::ParkSync | Io::ParkUnlink { .. } | Io::ParkRename { .. } => {
+            Io::ParkSync | Io::ParkUnlink { .. } => {
                 self.park.sync()?;
+                Ok(true)
+            }
+            Io::ParkSyncSingle { first, .. } => {
+                self.park.sync()?;
+                self.park_mark.remove_best_effort(&*self.park, *first);
+                Ok(true)
+            }
+            Io::ParkRename { to, .. } => {
+                self.park.sync()?;
+                self.park_mark.remove_best_effort(&*self.park, *to);
                 Ok(true)
             }
         }
@@ -773,6 +838,7 @@ fn push_pieces(shape: Shape, ios: Vec<Io>, out: &mut VecDeque<Piece>) {
             }
             Io::ParkPart { .. }
             | Io::ParkSync
+            | Io::ParkSyncSingle { .. }
             | Io::ParkEmpty { .. }
             | Io::ParkUnlink { .. }
             | Io::ParkRename { .. } => {}
@@ -1295,6 +1361,9 @@ impl SegmentStore {
             park: park.clone(),
             parked: BTreeMap::new(),
             parked_parts: BTreeMap::new(),
+            park_mark: DoubtMark::default(),
+            park_policy: MarkPolicy::BelowHighest,
+            park_highest: None,
         };
         // What the rule asks for, as steps.
         let mut ios: Vec<Io> = passed
@@ -1488,18 +1557,35 @@ impl SegmentStore {
             },
             open_at: store.last.filter(|_| store.open),
         };
-        let walked = park::walk(&*store.disk.park, &ends, |first| {
+        let park_policy = store.disk.park_policy;
+        let walked = park::walk(&*store.disk.park, &ends, false, park_policy, |first| {
             store.find(first).is_some()
         })?;
+        store.disk.park_mark.seed(&walked.mark_read);
         if !store.disk.carry(&walked.ios, &mut done, stop)? {
             return Ok(None);
         }
         store.disk.parked.clear();
+        store.disk.parked_parts.clear();
+        let mut mark_read = walked.mark_read;
+        mark_read.existed |= store.disk.park_mark.existed();
+        if walked.park.entries.is_empty() && mark_read.existed {
+            remove_if_present(&*store.disk.park, MARK)?;
+            store.disk.park.sync()?;
+            store.disk.park_mark.cleared();
+        } else {
+            store.disk.park_mark =
+                DoubtMark::finish_boot(&*store.disk.park, mark_read, walked.remaining)?;
+        }
+        store.disk.park_highest = walked.park.entries.keys().next_back().copied();
         store.park = walked.park;
         store.publish_park();
         stats.leftovers += walked.leftovers;
         stats.empty += walked.empty;
         stats.dropped += walked.dropped;
+        stats.in_doubt += walked.in_doubt;
+        stats.uncopied += walked.uncopied;
+        stats.marks_unread += walked.marks_unread;
         store.disk.counters.start_steps = done;
 
         let kept: BTreeSet<(usize, u32)> = classed.batches.iter().map(|b| (b.seg, b.at)).collect();
@@ -2011,6 +2097,7 @@ impl SegmentStore {
                         Piece::ParkUnlink { first } => {
                             self.disk.parked.remove(&first);
                             self.disk.park.remove(&batch_file(first))?;
+                            self.disk.prune_empty_park_mark()?;
                         }
                         Piece::ParkSyncDir => {
                             self.disk.park.sync()?;
@@ -2185,6 +2272,11 @@ impl SegmentStore {
                 Ok(Some((park::remove_ios(firsts), After::Nothing, Then::None)))
             }
             Then::CutSegments { after, hidden_dup } => {
+                self.disk.park_highest = self
+                    .disk
+                    .park_highest
+                    .map(|hi| hi.min(after))
+                    .filter(|&hi| hi > 0);
                 let ios = self.plan_cut(after);
                 if hidden_dup {
                     self.stats.removed = self.stats.removed.saturating_sub(1);
@@ -2232,7 +2324,8 @@ impl SegmentStore {
         {
             let from = entries[i].0;
             let to = base.saturating_add(1);
-            ios.push(Io::ParkRename { from, to });
+            let mark = self.disk.should_mark_park(true, to);
+            ios.push(Io::ParkRename { from, to, mark });
             if let Some(parked) = self.park.entries.remove(&from) {
                 self.park.entries.insert(to, parked);
                 changed = true;
@@ -2382,6 +2475,7 @@ impl SegmentStore {
                 first: batch.first,
                 sector,
                 frame,
+                mark: false,
             });
             parked.push((batch.first, entry));
         }
@@ -2511,13 +2605,22 @@ impl SegmentStore {
             return Err(refuse("an append that overlaps a later parked batch"));
         }
         let intact = check_batch(frame).is_ok_and(|h| h == header);
+        let sector = record_for(frame);
+        let bytes = Bytes::copy_from_slice(frame);
+        let mark = self.disk.should_mark_park(true, first);
         let ios = vec![
             Io::ParkPart {
                 first,
-                sector: record_for(frame),
-                frame: Bytes::copy_from_slice(frame),
+                sector,
+                frame: bytes.clone(),
+                mark,
             },
-            Io::ParkSync,
+            Io::ParkSyncSingle {
+                first,
+                sector,
+                frame: bytes,
+                retried: false,
+            },
         ];
         let after = After::ParkWrite {
             first,
@@ -2586,13 +2689,22 @@ impl SegmentStore {
             first,
             hash: header.hash(),
         });
+        let sector = record_for(frame);
+        let bytes = Bytes::copy_from_slice(frame);
+        let mark = self.disk.should_mark_park(false, first);
         let ios = vec![
             Io::ParkPart {
                 first,
-                sector: record_for(frame),
-                frame: Bytes::copy_from_slice(frame),
+                sector,
+                frame: bytes.clone(),
+                mark,
             },
-            Io::ParkSync,
+            Io::ParkSyncSingle {
+                first,
+                sector,
+                frame: bytes,
+                retried: false,
+            },
         ];
         let wrote = if over {
             ParkWrote::Overwritten
@@ -3667,7 +3779,44 @@ impl SegmentStore {
                 then,
             } => {
                 if let Some(io) = ios.get(*at) {
-                    if !self.disk.settle(io)? {
+                    let settled = match self.disk.settle(io) {
+                        Ok(done) => done,
+                        Err(e) => {
+                            if let Io::ParkSyncSingle {
+                                first,
+                                sector,
+                                frame,
+                                retried: false,
+                            } = io
+                            {
+                                let (first, sector, frame) = (*first, *sector, frame.clone());
+                                if !self.disk.park_mark.contains(first) {
+                                    self.disk.park_mark.add(&*self.disk.park, first)?;
+                                }
+                                self.stats.retried += 1;
+                                let retry = vec![
+                                    Io::ParkPart {
+                                        first,
+                                        sector,
+                                        frame: frame.clone(),
+                                        mark: false,
+                                    },
+                                    Io::ParkSyncSingle {
+                                        first,
+                                        sector,
+                                        frame,
+                                        retried: true,
+                                    },
+                                ];
+                                self.disk.issue(&retry[0])?;
+                                *ios = retry;
+                                *at = 0;
+                                return Ok(None);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if !settled {
                         pending.waiting = true;
                         return Ok(None);
                     }
