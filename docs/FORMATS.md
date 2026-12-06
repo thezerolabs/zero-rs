@@ -213,10 +213,12 @@ writes any of it (D317).
     copies as read, and the mark then removed; on a disk with no room for
     that, the open is refused with the error of a full disk, naming the
     superblock, nothing is written and the mark is left. A file `2 * H`
-    bytes long, `H` a power of two from 512 to 65,536 other than `U`, is
-    read the same way, copies at `0` and `H`, and made again in this form;
-    1,024 bytes, copies side by side, is how development builds before this
-    form laid it out. A file of any other length is refused.
+    bytes long, `H` a power of two from 512 to 65,536 other than `U`, or of
+    1,024 bytes, copies side by side, as development builds before this
+    form laid it out, stops the open as unsupported, naming the superblock,
+    and is left as it is, when a copy's magic starts either half: no release
+    holds one. With no such magic it holds no copy, and is reported as two
+    damaged copies. A file of any other length is refused.
   - A superblock is made, new or again, with the mark made first if it is
     not there, as `superblock.new`, removed first if a crash left one,
     written whole, synced, renamed over `superblock`, and the directory

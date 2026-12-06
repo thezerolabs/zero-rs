@@ -229,6 +229,14 @@ fn read_exact_at(file: &mut dyn File, at: u64, buf: &mut [u8]) -> io::Result<()>
     Ok(())
 }
 
+/// Whether the 8 bytes of `file` at `at` are the magic of a copy, of any
+/// state.
+fn copy_at(file: &mut dyn File, at: u64) -> io::Result<bool> {
+    let mut b = [0u8; 8];
+    read_exact_at(file, at, &mut b)?;
+    Ok([MAGIC, MAGIC_RELEASED, MAGIC_RECOVERING].contains(&b))
+}
+
 /// A [`SuperblockState`] kept in a file of two copies of 512 bytes each,
 /// written in turn, for the replicated cluster. A log on its own does not
 /// use it: its clean close is the `closed` file (D201).
@@ -246,9 +254,9 @@ fn read_exact_at(file: &mut dyn File, at: u64, buf: &mut [u8]) -> io::Result<()>
 /// is zero. A crash that tears a write of one copy, even one that leaves
 /// whole sectors or blocks as noise, so reaches only the unit of that copy
 /// (D515). A file whose units are of another size, a power of two from 512
-/// bytes to 64 KiB, is read the same way, and the open lays it out again on
-/// the unit of its directory; one of 1024 bytes, its two copies side by
-/// side, is how the file was first laid out.
+/// bytes to 64 KiB, or one of 1024 bytes, its two copies side by side,
+/// stops the open as unsupported when a copy's magic starts either half,
+/// and is left as it is: no release holds one.
 ///
 /// Each copy, all integers little-endian:
 ///
@@ -305,8 +313,14 @@ impl Superblock {
     /// disk when the one taken was read from the cache after a sync that
     /// failed (D516).
     ///
-    /// A file laid out on the write unit of `dir`, with no mark beside it,
-    /// is not written. The open syncs it and takes the newer whole copy:
+    /// A file laid out on another unit than the write unit of `dir`, or with
+    /// its copies side by side, stops the open with [`LogError::Io`] of kind
+    /// [`io::ErrorKind::Unsupported`] when a copy's magic starts either half,
+    /// and nothing is written: no release holds one. One with no such magic
+    /// holds no copy, and is reported as two damaged copies.
+    ///
+    /// A file with no mark beside it is not written. The open syncs it and
+    /// takes the newer whole copy:
     /// with no mark, each copy written since the last crash was synced, or
     /// is synced now. A `superblock.new` that a crash left is removed, and an
     /// empty one is made and removed: every write makes an empty file, the
@@ -322,8 +336,7 @@ impl Superblock {
     /// the directory fails leaves the mark, and the next open makes the file
     /// again. So it is with a mark, which says that a write began and its sync
     /// did not succeed, so that the copy it wrote may be in the cache and not
-    /// on the disk; with a file laid out on another unit, or as the file was
-    /// first laid out; and with no superblock, made new. When the file cannot
+    /// on the disk; and with no superblock, made new. When the file cannot
     /// be made for want of room, the open is refused with the error of a full
     /// disk, which names the superblock, and leaves the mark: it never gives
     /// out a copy the disk may not hold, and once there is room the next open
@@ -344,6 +357,26 @@ impl Superblock {
                 return Err(corrupt(format!(
                     "the superblock is {len} bytes long, not two units of a power of two from \
                      {COPY} to {MAX_WRITE_UNIT} bytes"
+                )));
+            }
+            // No release holds a superblock laid out otherwise: only
+            // builds made before this layout did, and the file is left as
+            // it is. One with no copy's magic at the start of either half
+            // holds no copy and is read as before.
+            if len != 2 * unit as u64 && (copy_at(&mut *file, 0)? || copy_at(&mut *file, half)?) {
+                let laid = if len == 2 * COPY as u64 {
+                    "with its copies side by side".to_string()
+                } else {
+                    format!("on units of {half} bytes")
+                };
+                return Err(LogError::Io(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "the superblock is laid out {laid}, not on the {unit} bytes of its \
+                         directory's unit, which this build does not read: remove the replica's \
+                         directory, then start the replica without new_group, so that it \
+                         recovers from its peers"
+                    ),
                 )));
             }
             let mut bytes = vec![0u8; len as usize];
@@ -370,10 +403,9 @@ impl Superblock {
             .into_iter()
             .max_by_key(|(generation, _)| *generation)
             .ok_or_else(|| corrupt("both copies of the superblock are damaged"))?;
-        let on_unit = bytes.as_ref().is_some_and(|b| b.len() == 2 * unit);
         let marked = dir.exists(SUPERBLOCK_MARK_NAME)?;
         let file = match found {
-            Some(mut file) if on_unit && !marked => {
+            Some(mut file) if !marked => {
                 // Left by a making that a crash cut short, which took the
                 // mark with it.
                 if dir.exists(NEW_NAME)? {
