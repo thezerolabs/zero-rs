@@ -2354,7 +2354,11 @@ impl FileViewStore {
         if self.failed {
             return Err(stopped("view"));
         }
+        let was = self.generation;
         self.drain()?;
+        if self.generation > was {
+            return Ok(());
+        }
         if self.generation == u64::MAX {
             return Err(StoreError::Invalid(
                 "the store is at its last generation and cannot be compacted".into(),
@@ -2922,6 +2926,7 @@ impl Drop for FileViewStore {
         if self.marked
             && !self.failed
             && self.flying.is_empty()
+            && !self.finishing()
             && self.journal.len().is_ok()
             && remove_if_present(&*self.dir, MARK_NAME).is_ok()
         {

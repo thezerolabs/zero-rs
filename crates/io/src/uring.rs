@@ -1716,11 +1716,16 @@ impl crate::fs::Pending for DirSync {
 
 impl Drop for DirSync {
     fn drop(&mut self) {
+        if !self.told {
+            let _ = self.poll();
+        }
         // A sync never seen to end may not have looked the directory's
         // descriptor up yet: it is left open rather than closed under the
         // kernel, which could then sync whatever file took the number.
         if !self.told {
             std::mem::forget(self.dir.take());
+            #[cfg(test)]
+            std::mem::forget(self._gate.take());
         }
     }
 }
