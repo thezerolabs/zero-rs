@@ -727,8 +727,8 @@ fn a_cluster_replica_whose_superblock_cannot_be_trusted_recovers_before_it_takes
         // Both copies damaged: the replica makes a new superblock and does
         // not know its view.
         world.crash(b);
-        assert!(world.corrupt_superblock(b, 30, 0x01));
-        assert!(world.corrupt_superblock(b, 512 + 30, 0x01));
+        assert!(world.corrupt_superblock(b, 0, 30, 0x01));
+        assert!(world.corrupt_superblock(b, 1, 30, 0x01));
         world.restart(b);
         assert_eq!(settle(&mut world), before);
         assert!(world.counters(b).recoveries >= 1, "{:?}", world.counters(b));

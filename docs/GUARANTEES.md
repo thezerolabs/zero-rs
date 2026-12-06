@@ -386,11 +386,16 @@ it runs one node, as before, and nothing in this section applies to it.
 ### Damage to a replica's disk
 
 - **The superblock keeps the last generation written.** It is two copies
-  written in turn. A crash, or a write or sync that fails, never loses the
-  last generation whose write was synced, nor one an open gave out; an open
-  takes the newer whole copy. Damage to the newer copy gives the older one,
-  which cannot be told from a write that never finished. Damage to both is
-  reported, never guessed at (D300).
+  written in turn, each in a unit of its own; an open never writes over a
+  copy, and makes the file anew when a write, or a making, that did not
+  end in a good sync left its mark. A crash, or a write or sync that
+  fails, never loses the last generation whose write was synced, nor one
+  an open gave out, even where the crash leaves a sector or a whole unit
+  of a write as noise (D515, D516); the one exception, on a disk with no
+  room, is under "What is not promised". An open takes the newer whole
+  copy. Damage to the newer copy gives the older one, which cannot be told
+  from a write that never finished. Damage to both is reported, never
+  guessed at (D300).
 - **A damaged batch is faulty, never taken for absent** (D315). A replica
   finds damage when it starts and while it runs, by reading its log back
   (D319).
@@ -653,11 +658,16 @@ writes before the later stores are checked.
   journal record again (D503, D514), with no copy of it such as the log
   keeps of its last batch (D511), and in a journal of 0.2, until its first
   commit moves it to a new one, into a unit it shares with the records
-  before it, as 0.2 did; a replica writes the two copies of its superblock
-  in turn within one 4 KiB unit, and the persist record of a replica's
+  before it, as 0.2 did; and a replica writes the persist record of its
   batch file into the sector before the batch, in the batch's unit. A
   drive without power-loss protection that leaves such a unit as noise can
   cost what it held (D502).
+- **A superblock copy left in the cache after a sync that failed, on a
+  disk with no room:** the next open, run before a crash, finds the mark
+  the write left but has no room to make the file anew, cannot tell the
+  copy from one on the disk, and gives it out. A crash before a later
+  write has synced can take it back, and, if it tears that write, the
+  generation before it too (D516).
 - **A node whose disk is lost whole must be started without `new_group`.**
   Started with it, the node cannot be told from a new one: it is formatted
   afresh, and the group may lose what it acknowledged (D354).

@@ -6,14 +6,20 @@ use std::sync::Arc;
 
 use zr_base::crc32c;
 use zr_core::{LogError, Lsn};
-use zr_io::{Dir, File};
+use zr_io::{Dir, File, MAX_WRITE_UNIT, check_write_unit};
 
 /// The name of the superblock's file in its directory.
 pub const SUPERBLOCK_NAME: &str = "superblock";
 /// The name the file is made under, and renamed from once it is durable.
 const NEW_NAME: &str = "superblock.new";
+/// The name of the mark: an empty file that a write makes before it writes
+/// a copy and removes once the copy's sync has succeeded, never synced
+/// itself. An open that finds it makes the file anew (D516).
+pub const SUPERBLOCK_MARK_NAME: &str = "superblock.unsynced";
 /// The size of one copy: one sector, so that a crash leaves each copy as it
-/// was or as it was written, never a mixture.
+/// was or as it was written, never a mixture. Each copy starts a unit of
+/// its own, so that no write of one shares a sector or a block with the
+/// other (D515).
 const COPY: usize = 512;
 const MAGIC: [u8; 8] = *b"ZRSUP\0\0\x01";
 /// The magic of a copy that records a released log: format version 2.
@@ -147,23 +153,67 @@ fn corrupt(detail: impl Into<String>) -> LogError {
     }
 }
 
-/// Makes the superblock's file, holding generation 0 in its first copy and
-/// zeros in its second. It is made under another name and renamed once it
-/// is durable, so that a crash leaves it whole or not there at all.
-fn make(dir: &dyn Dir) -> io::Result<()> {
-    // Left by a crash while the file was being made.
-    match dir.remove(NEW_NAME) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+/// Removes `name` from `dir`, if it is there.
+fn remove_if_there(dir: &dyn Dir, name: &str) -> io::Result<()> {
+    match dir.remove(name) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
+}
+
+/// Makes the mark, unless it is there already.
+fn mark(dir: &dyn Dir) -> io::Result<()> {
+    match dir.create(SUPERBLOCK_MARK_NAME) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `e` says the disk has no room: it is full, or a quota is used
+/// up.
+fn no_room(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
+/// Makes the superblock's file anew, holding `bytes`, and returns it. It is
+/// made under another name and renamed over the file once it is durable, so
+/// that a crash at any point leaves the file as it was or as it is made, and
+/// no sector of the file it replaces is written over (D516).
+fn replace(dir: &dyn Dir, bytes: &[u8]) -> io::Result<Box<dyn File>> {
+    // Left by a crash or a failure while the file was being made.
+    remove_if_there(dir, NEW_NAME)?;
     let mut file = dir.create(NEW_NAME)?;
-    let mut bytes = vec![0u8; 2 * COPY];
-    bytes[..COPY].copy_from_slice(&encode(0, &SuperblockState::default()));
-    file.write_at(0, &bytes)?;
+    file.write_at(0, bytes)?;
     file.sync()?;
     dir.rename(NEW_NAME, SUPERBLOCK_NAME)?;
-    dir.sync()
+    dir.sync()?;
+    Ok(file)
+}
+
+/// The bytes of the superblock's file on `unit`: each copy of `copies` at
+/// the start of a unit of its own, and zeros after it.
+fn lay_out(unit: usize, copies: [&[u8]; 2]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 2 * unit];
+    for (slot, copy) in copies.into_iter().enumerate() {
+        bytes[slot * unit..slot * unit + COPY].copy_from_slice(copy);
+    }
+    bytes
+}
+
+/// Fills `buf` from `file` at `at`.
+fn read_exact_at(file: &mut dyn File, at: u64, buf: &mut [u8]) -> io::Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        let n = file.read_at(at + got as u64, &mut buf[got..])?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        got += n;
+    }
+    Ok(())
 }
 
 /// A [`SuperblockState`] kept in a file of two copies of 512 bytes each,
@@ -177,6 +227,15 @@ fn make(dir: &dyn Dir) -> io::Result<()> {
 /// is whole and has the higher generation: the last write whose sync
 /// succeeded, or a later one that reached the disk all the same. When
 /// neither copy is whole, opening reports it, and does not guess (D300).
+///
+/// The file is two units long, of the write unit of its directory: copy 0
+/// starts the first unit and copy 1 the second, and the rest of each unit
+/// is zero. A crash that tears a write of one copy, even one that leaves
+/// whole sectors or blocks as noise, so reaches only the unit of that copy
+/// (D515). A file whose units are of another size, a power of two from 512
+/// bytes to 64 KiB, is read the same way, and the open lays it out again on
+/// the unit of its directory; one of 1024 bytes, its two copies side by
+/// side, is how the file was first laid out.
 ///
 /// Each copy, all integers little-endian:
 ///
@@ -204,7 +263,9 @@ fn make(dir: &dyn Dir) -> io::Result<()> {
 /// recovering is written as version 3, which an earlier version refuses
 /// rather than takes for views the replica vouches for.
 pub struct Superblock {
-    file: Box<dyn File>,
+    files: Box<Files>,
+    /// The unit the file is laid out on: at most [`MAX_WRITE_UNIT`].
+    unit: u32,
     generation: u64,
     state: SuperblockState,
     /// One of the two copies was not whole when the superblock was opened.
@@ -213,54 +274,121 @@ pub struct Superblock {
     stopped: bool,
 }
 
+/// The superblock's file and its directory, in which a write makes and
+/// removes the mark. Boxed, so that a store that holds a superblock is no
+/// larger for it.
+struct Files {
+    dir: Arc<dyn Dir>,
+    file: Box<dyn File>,
+}
+
 impl Superblock {
     /// Opens the superblock in `dir`, making it if there is none. A new
     /// superblock is at generation 0, and its state is all zeros.
     ///
-    /// The copy that is taken is written and synced again before this
-    /// returns. The next write goes over the other copy, and if the copy
-    /// taken was read from the cache after a sync that failed, it may not be
-    /// on the disk: then the other copy would be the only one there, and the
-    /// write would put the last durable generation at risk (as D133 does for
-    /// the log).
+    /// No open writes over a copy: a write over the copy it takes, cut short
+    /// by a crash, could leave the only copy of the newest generation as
+    /// noise, and a write over the other could take the only copy on the
+    /// disk when the one taken was read from the cache after a sync that
+    /// failed (D516).
+    ///
+    /// A file laid out on the write unit of `dir`, with no mark beside it,
+    /// is not written. The open syncs it and takes the newer whole copy:
+    /// with no mark, each copy written since the last crash was synced, or
+    /// is synced now. A `superblock.new` that a crash left is removed.
+    ///
+    /// Otherwise the mark is made, if it is not there, and the file is made
+    /// again under another name, both copies as they were read, whole or not,
+    /// each at the start of a unit of the directory's write unit, renamed over
+    /// the old one once it is durable, so that a crash at any step leaves one
+    /// of the two whole, and then the mark is removed: a making whose sync of
+    /// the directory fails leaves the mark, and the next open makes the file
+    /// again. So it is with a mark, which says that a write began and its sync
+    /// did not succeed, so that the copy it wrote may be in the cache and not
+    /// on the disk; with a file laid out on another unit, or as the file was
+    /// first laid out; and with no superblock, made new. When a file on the
+    /// unit with a mark cannot be made again for want of room, the open syncs
+    /// it, writes nothing and leaves the mark, and the copy it takes may not be
+    /// on the disk.
+    ///
+    /// An open that finds the file of a length it does not read, or neither
+    /// copy whole, reports it and writes nothing.
     pub fn open(dir: Arc<dyn Dir>) -> Result<Superblock, LogError> {
-        if !dir.exists(SUPERBLOCK_NAME)? {
-            make(&*dir)?;
-        }
-        let mut file = dir.open(SUPERBLOCK_NAME)?;
-        let len = file.len()?;
-        if len != 2 * COPY as u64 {
-            return Err(corrupt(format!(
-                "the superblock is {len} bytes long, not {}",
-                2 * COPY
-            )));
-        }
-        let mut bytes = vec![0u8; 2 * COPY];
-        let mut got = 0;
-        while got < bytes.len() {
-            let n = file.read_at(got as u64, &mut bytes[got..])?;
-            if n == 0 {
-                return Err(LogError::Io(io::ErrorKind::UnexpectedEof.into()));
+        let unit = check_write_unit(dir.write_unit())?.max(COPY);
+        let (found, bytes) = if dir.exists(SUPERBLOCK_NAME)? {
+            let mut file = dir.open(SUPERBLOCK_NAME)?;
+            let len = file.len()?;
+            let half = len / 2;
+            if !len.is_multiple_of(2)
+                || !half.is_power_of_two()
+                || !(COPY as u64..=MAX_WRITE_UNIT as u64).contains(&half)
+            {
+                return Err(corrupt(format!(
+                    "the superblock is {len} bytes long, not two units of a power of two from \
+                     {COPY} to {MAX_WRITE_UNIT} bytes"
+                )));
             }
-            got += n;
-        }
-        let copies: Vec<(u64, SuperblockState)> = [0, 1]
+            let mut bytes = vec![0u8; len as usize];
+            read_exact_at(&mut *file, 0, &mut bytes)?;
+            (Some(file), Some(bytes))
+        } else {
+            (None, None)
+        };
+        let new = encode(0, &SuperblockState::default());
+        let zeros = [0u8; COPY];
+        let copies: [&[u8]; 2] = match &bytes {
+            Some(bytes) => {
+                let half = bytes.len() / 2;
+                [&bytes[..COPY], &bytes[half..half + COPY]]
+            }
+            None => [&new, &zeros],
+        };
+        let whole: Vec<(u64, SuperblockState)> = [0, 1]
             .into_iter()
-            .filter_map(|slot| {
-                let at = slot as usize * COPY;
-                decode(&bytes[at..at + COPY], slot)
-            })
+            .filter_map(|slot| decode(copies[slot as usize], slot))
             .collect();
-        let damaged_copy = copies.len() < 2;
-        let (generation, state) = copies
+        let damaged_copy = whole.len() < 2;
+        let (generation, state) = whole
             .into_iter()
             .max_by_key(|(generation, _)| *generation)
             .ok_or_else(|| corrupt("both copies of the superblock are damaged"))?;
-        let at = (generation % 2) as usize * COPY;
-        file.write_at(at as u64, &bytes[at..at + COPY])?;
-        file.sync()?;
+        let on_unit = bytes.as_ref().is_some_and(|b| b.len() == 2 * unit);
+        let marked = dir.exists(SUPERBLOCK_MARK_NAME)?;
+        let file = match found {
+            Some(mut file) if on_unit && !marked => {
+                // Left by a making that a crash cut short, which took the
+                // mark with it.
+                if dir.exists(NEW_NAME)? {
+                    dir.remove(NEW_NAME)?;
+                }
+                file.sync()?;
+                file
+            }
+            found => {
+                // The mark first: a making whose sync of the directory
+                // fails leaves it, and the next open makes the file again
+                // rather than take a name the disk may never hold.
+                let ready = if marked { Ok(()) } else { mark(&*dir) };
+                match ready.and_then(|()| replace(&*dir, &lay_out(unit, copies))) {
+                    Ok(file) => {
+                        remove_if_there(&*dir, SUPERBLOCK_MARK_NAME)?;
+                        file
+                    }
+                    Err(e) if on_unit && no_room(&e) => {
+                        // Best effort: the room what was made holds. A file
+                        // left is removed before the next one is made.
+                        let _ = dir.remove(NEW_NAME);
+                        let mut file = found.ok_or(e)?;
+                        file.sync()?;
+                        file
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
         Ok(Superblock {
-            file,
+            files: Box::new(Files { dir, file }),
+            unit: unit as u32,
             generation,
             state,
             damaged_copy,
@@ -293,8 +421,15 @@ impl Superblock {
     /// Records `state` as the next generation, over the older copy, and
     /// syncs it. Returns the generation.
     ///
-    /// After a write or a sync fails nothing more is written, and above all
-    /// the sync is not tried again: every later write fails with
+    /// The write makes the mark first, writes the whole unit of the copy,
+    /// syncs the file, and removes the mark; neither change to the
+    /// directory is synced. A mark left, by a failure or by a process that
+    /// stopped, makes the next open make the file anew, so that a copy the
+    /// cache holds and the disk may not is made durable before it is given
+    /// out (D516). A mark a crash brings back costs that open the same.
+    ///
+    /// After any of these steps fails, the state is not written again and
+    /// its sync is not tried again: every later write fails with
     /// [`LogError::Stopped`]. The state written may or may not be on the
     /// disk; opening the superblock again tells.
     ///
@@ -310,12 +445,16 @@ impl Superblock {
             .generation
             .checked_add(1)
             .ok_or_else(|| corrupt("the superblock is at its last generation"))?;
-        let at = (generation % 2) * COPY as u64;
-        let copy = encode(generation, state);
-        if let Err(e) = self
-            .file
-            .write_at(at, &copy)
-            .and_then(|()| self.file.sync())
+        let unit = self.unit as usize;
+        let at = (generation % 2) * unit as u64;
+        // The whole unit, so that the write covers no sector of it in part.
+        let mut page = vec![0u8; unit];
+        page[..COPY].copy_from_slice(&encode(generation, state));
+        let Files { dir, file } = &mut *self.files;
+        if let Err(e) = mark(&**dir)
+            .and_then(|()| file.write_at(at, &page))
+            .and_then(|()| file.sync())
+            .and_then(|()| remove_if_there(&**dir, SUPERBLOCK_MARK_NAME))
         {
             self.stopped = true;
             return Err(LogError::Io(e));

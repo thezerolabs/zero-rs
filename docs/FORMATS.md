@@ -16,7 +16,8 @@ the code named in its row; this page does not repeat it.
 | A replica's log segment | `<seq>.rseg` | 4: `ZRWAL\0\0` and 4, marks `ZRM4` | none | writes, reads; nothing uses it yet | `crates/wal/src/format.rs` (`segments`), `crates/store/src/segments.rs` |
 | Close record | `closed` | 1: `ZRWALC\0` and 1 | writes, reads | writes, reads | `crates/wal/src/format.rs` |
 | Copy of the log's end | `settle` | 1: `ZRWALS\0` and 1 | none | writes, reads | `crates/wal/src/format.rs` |
-| Superblock | `superblock`, `superblock.new` | 1, 2 and 3: `ZRSUP\0\0` and the version | none | writes, reads | `crates/wal/src/superblock.rs` |
+| Superblock | `superblock`, `superblock.new` | 1, 2 and 3: `ZRSUP\0\0` and the version, in each of two copies, one per write unit | none | writes, reads | `crates/wal/src/superblock.rs`, form in [A replica](#a-replica) |
+| Superblock mark | `superblock.unsynced`, empty | none | none | writes, reads | `crates/wal/src/superblock.rs` |
 | A replica's batch file | `<first>.batch` | the batch in format 2, after a sector that holds its persist record | none | writes, reads | `crates/store/src/batches.rs`, `crates/wal/src/batch.rs` |
 | Snapshot file | `snap-<P>.snap`, `snap-<P>.tmp` | 1: `ZRSS` | writes, reads | writes, reads | `crates/store/src/snapshot.rs` |
 | Snapshot mark | `snap-<P>.unsynced`, empty | none | none | writes, reads | `crates/store/src/snapshot.rs` |
@@ -173,12 +174,46 @@ open refuses again until the files change.
 What a replica keeps is new in this version, and 0.2 neither reads nor
 writes any of it (D317).
 
-- **The superblock** is a file of two copies of 512 bytes, written in
-  turn. It is made as `superblock.new` and renamed once it is durable. A
-  copy is of version 1 while the replica's log has never been released, 2
-  once it has, and 3 while the replica recovers. This version reads all
-  three; a copy of another version is taken for one a crash tore, as a
-  copy whose checksum fails is.
+- **The superblock** is the file `superblock` in `meta`. Its exact form,
+  integers little-endian (D515, D516):
+  - The file is `2 * U` bytes long, where `U` is the write unit of its
+    directory (`Dir::write_unit`, a power of two of at most 65,536 bytes;
+    512 where it is smaller). Copy 0 is bytes `0..512` and copy 1 bytes
+    `U..U + 512`; every other byte is zero.
+  - A copy: `0..8` the magic `ZRSUP\0\0` and its version, 1 for a log never
+    released, 2 for one released, 3 for a replica that is recovering;
+    `8..16` the generation; `16..24` the cluster; `24..28` the partition;
+    `28..32` zero; `32..40` the view; `40..48` the highest view voted in;
+    `48..56` the highest position known to be committed; `56..64` the
+    chain hash there; `64..72` the last position released and `72..80` the
+    chain hash there, in versions 2 and 3 only; then zeros to `508`, and
+    `508..512` the CRC-32C of bytes `0..508`. A copy is whole when its
+    magic is one of these three, its checksum holds, the bytes its version
+    gives no meaning to are zero, a version 2 copy records a release, and
+    its generation is even in copy 0 and odd in copy 1.
+  - The copy of generation `g` is copy `g % 2`. A write of it makes the
+    mark, the empty file `superblock.unsynced`, unless it is there; writes
+    the whole of its unit, `U` bytes at `(g % 2) * U`; syncs the file; and
+    removes the mark. Neither change to the directory is synced. No
+    generation follows `u64::MAX` (D473).
+  - An open takes the whole copy of the higher generation, and refuses a
+    file in which neither copy is whole (D300). It never writes over a copy.
+    A file of this form with no mark beside it is synced and nothing is
+    written, and a `superblock.new` a crash left is removed. With the mark,
+    the file is made again in this form, from the copies as read, and the
+    mark then removed; on a disk with no room for that, the file is synced,
+    nothing is written and the mark is left. A file `2 * H` bytes long, `H`
+    a power of two from 512 to 65,536 other than `U`, is read the same way,
+    copies at `0` and `H`, and made again in this form; 1,024 bytes, copies
+    side by side, is how development builds before this form laid it out. A
+    file of any other length is refused.
+  - A superblock is made, new or again, with the mark made first if it is
+    not there, as `superblock.new`, removed first if a crash left one,
+    written whole, synced, renamed over `superblock`, and the directory
+    synced; then the mark is removed. A making whose sync of the directory
+    fails so leaves the mark, and the next open makes the file again. A new
+    one holds generation 0 in copy 0, all its fields zero and of version 1,
+    and zeros in copy 1.
 - **Batch files** hold one batch each, at byte 512, in format 2 of the
   log's batches. The sector before it holds the persist record, a copy of
   the batch's header written once the batch is durable. A snapshot

@@ -907,8 +907,14 @@ mod tests {
     #[test]
     fn a_superblock_with_both_copies_damaged_is_made_again_and_not_trusted() {
         let disk = disk();
+        // A byte of each copy: each starts a half of the file.
+        let half = disk
+            .read_file(CLUSTER_META_DIR, SUPERBLOCK_NAME)
+            .unwrap()
+            .len() as u64
+            / 2;
         assert!(disk.corrupt(CLUSTER_META_DIR, SUPERBLOCK_NAME, 20, 0x01));
-        assert!(disk.corrupt(CLUSTER_META_DIR, SUPERBLOCK_NAME, 520, 0x01));
+        assert!(disk.corrupt(CLUSTER_META_DIR, SUPERBLOCK_NAME, half + 8, 0x01));
         let (_, found, stats) = boot(&disk).unwrap();
         assert!(found.superblock.is_none());
         assert_eq!(stats.remade, 1);

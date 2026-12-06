@@ -4,10 +4,13 @@
 use zr_base::Rng;
 use zr_core::{LogError, Lsn};
 use zr_io::{Faults, SimClock, SimDisk};
+use zr_testkit::stores::IoSteps;
 
-use zero_rs_wal::{SUPERBLOCK_NAME, Superblock, SuperblockState};
+use zero_rs_wal::{SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, Superblock, SuperblockState};
 
 const DIR: &str = "replica";
+/// The write unit of a simulated disk, unless a test sets another.
+const UNIT: usize = 4096;
 
 fn sim(seed: u64) -> SimDisk {
     SimDisk::new(seed, SimClock::new(0))
@@ -41,6 +44,11 @@ fn file(disk: &SimDisk) -> Vec<u8> {
     disk.read_file(DIR, SUPERBLOCK_NAME).unwrap()
 }
 
+/// Where the second copy starts in the superblock's file.
+fn second(disk: &SimDisk) -> usize {
+    file(disk).len() / 2
+}
+
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("eight bytes"))
 }
@@ -67,10 +75,13 @@ fn a_new_superblock_is_at_generation_0_and_holds_zeros() {
     let sb = open(&disk).unwrap();
     assert_eq!(held(&sb), (0, SuperblockState::default()));
     let bytes = file(&disk);
-    assert_eq!(bytes.len(), 1024);
+    assert_eq!(bytes.len(), 2 * UNIT);
     assert_eq!(&bytes[..8], b"ZRSUP\0\0\x01");
     assert_eq!(u64_at(&bytes, 8), 0);
-    assert!(bytes[512..].iter().all(|b| *b == 0), "the second copy");
+    assert!(
+        bytes[512..].iter().all(|b| *b == 0),
+        "the rest of the first unit, and the second copy"
+    );
     assert_eq!(
         disk.dir(DIR).list().unwrap(),
         vec![SUPERBLOCK_NAME.to_string()]
@@ -89,9 +100,10 @@ fn each_write_goes_over_the_older_copy_and_outlasts_a_crash() {
         assert_eq!(sb.write(&state(g)).unwrap(), g);
         assert_eq!(held(&sb), (g, state(g)));
         let bytes = file(&disk);
-        let at = (g % 2) as usize * 512;
+        assert_eq!(bytes.len(), 2 * UNIT);
+        let at = (g % 2) as usize * UNIT;
         assert_eq!(u64_at(&bytes, at + 8), g, "copy {}", g % 2);
-        assert_eq!(u64_at(&bytes, 512 - at + 8), g - 1, "the other copy");
+        assert_eq!(u64_at(&bytes, UNIT - at + 8), g - 1, "the other copy");
         drop(sb);
         disk.crash();
         sb = open(&disk).unwrap();
@@ -127,15 +139,16 @@ fn a_newer_copy_torn_at_any_byte_gives_way_to_the_older_one() {
     let disk = sim(4);
     let mut sb = open(&disk).unwrap();
     sb.write(&state(1)).unwrap();
-    let old = file(&disk)[512..].to_vec();
+    let at = second(&disk);
+    let old = file(&disk)[at..at + 512].to_vec();
     sb.write(&state(2)).unwrap();
     sb.write(&state(3)).unwrap();
-    let new = file(&disk)[512..].to_vec();
+    let new = file(&disk)[at..at + 512].to_vec();
     drop(sb);
     for n in 0..=512 {
         let mut torn = new[..n].to_vec();
         torn.extend_from_slice(&old[n..]);
-        set(&disk, 512, &torn);
+        set(&disk, at, &torn);
         let sb = open(&disk).unwrap();
         let expect = if torn == new {
             (3, state(3))
@@ -153,7 +166,8 @@ fn two_damaged_copies_are_reported_and_not_guessed_at() {
     sb.write(&state(1)).unwrap();
     drop(sb);
     assert!(disk.corrupt(DIR, SUPERBLOCK_NAME, 20, 4));
-    assert!(disk.corrupt(DIR, SUPERBLOCK_NAME, 512 + 300, 1));
+    let at = second(&disk) as u64;
+    assert!(disk.corrupt(DIR, SUPERBLOCK_NAME, at + 300, 1));
     let before = file(&disk);
     for _ in 0..2 {
         match open(&disk) {
@@ -177,11 +191,12 @@ fn a_superblock_at_the_last_generation_takes_no_write_and_keeps_its_state() {
     let mut sb = open(&disk).unwrap();
     sb.write(&state(1)).unwrap();
     drop(sb);
-    let mut copy = file(&disk)[512..].to_vec();
+    let at = second(&disk);
+    let mut copy = file(&disk)[at..at + 512].to_vec();
     copy[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
     let crc = zr_base::crc32c(&copy[..508]);
     copy[508..].copy_from_slice(&crc.to_le_bytes());
-    set(&disk, 512, &copy);
+    set(&disk, at, &copy);
     let mut sb = open(&disk).unwrap();
     assert_eq!(held(&sb), (u64::MAX, state(1)));
     let before = file(&disk);
@@ -203,7 +218,21 @@ fn a_superblock_at_the_last_generation_takes_no_write_and_keeps_its_state() {
 
 #[test]
 fn a_superblock_file_that_is_not_two_copies_long_or_holds_only_zeros_is_reported() {
-    for len in [0usize, 1, 511, 512, 1023, 1024, 1025, 2048] {
+    // Two units of a power of two from 512 bytes to 64 KiB are read, and
+    // hold no whole copy here; any other length is not read.
+    let lengths = [
+        0usize,
+        1,
+        511,
+        512,
+        1023,
+        1024,
+        1025,
+        2048,
+        3 * UNIT,
+        2 * UNIT,
+    ];
+    for len in lengths.into_iter().chain([2 * UNIT + 2, 1 << 17, 1 << 18]) {
         let disk = sim(6);
         let dir = disk.dir(DIR);
         let mut f = dir.create(SUPERBLOCK_NAME).unwrap();
@@ -292,6 +321,354 @@ fn the_copy_an_open_takes_is_durable_before_the_other_is_written_over() {
     drop(sb);
     disk.crash();
     assert_eq!(held(&open(&disk).unwrap()), (2, state(2)));
+}
+
+/// Where a superblock stands when an open begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// At generation 3, laid out on the unit of its directory.
+    OnTheUnit,
+    /// The same, its two copies side by side in a file of 1024 bytes, as
+    /// the file was first laid out.
+    SideBySide,
+    /// The same, laid out on units of 16 KiB, in a directory whose unit is
+    /// 4 KiB.
+    OnAnotherUnit,
+    /// The same, its copy of generation 2 damaged.
+    OneDamaged,
+    /// At generation 2, and generation 3 read back from the cache after its
+    /// sync failed: on the disk or not.
+    NewestInTheCache,
+}
+
+const STARTS: [Start; 5] = [
+    Start::OnTheUnit,
+    Start::SideBySide,
+    Start::OnAnotherUnit,
+    Start::OneDamaged,
+    Start::NewestInTheCache,
+];
+
+/// A disk whose superblock stands at `start`, the generation last given out
+/// and a newer one an open may yet take.
+fn build(
+    start: Start,
+    seed: u64,
+) -> (
+    SimDisk,
+    (u64, SuperblockState),
+    Option<(u64, SuperblockState)>,
+) {
+    let disk = sim(seed);
+    if start == Start::OnAnotherUnit {
+        disk.set_write_unit(4 * UNIT);
+    }
+    let mut sb = open(&disk).unwrap();
+    sb.write(&state(1)).unwrap();
+    sb.write(&state(2)).unwrap();
+    if start == Start::NewestInTheCache {
+        disk.fail_next_syncs(1);
+        assert!(sb.write(&state(3)).is_err());
+        return (disk, (2, state(2)), Some((3, state(3))));
+    }
+    sb.write(&state(3)).unwrap();
+    drop(sb);
+    match start {
+        Start::SideBySide => {
+            let bytes = file(&disk);
+            let at = bytes.len() / 2;
+            let mut side = bytes[..512].to_vec();
+            side.extend_from_slice(&bytes[at..at + 512]);
+            let dir = disk.dir(DIR);
+            dir.remove(SUPERBLOCK_NAME).unwrap();
+            let mut f = dir.create(SUPERBLOCK_NAME).unwrap();
+            f.write_at(0, &side).unwrap();
+            f.sync().unwrap();
+            dir.sync().unwrap();
+        }
+        Start::OnAnotherUnit => {
+            assert_eq!(file(&disk).len(), 8 * UNIT);
+            disk.set_write_unit(UNIT);
+        }
+        // Generation 2 is in the first copy.
+        Start::OneDamaged => assert!(disk.corrupt(DIR, SUPERBLOCK_NAME, 20, 1)),
+        Start::OnTheUnit | Start::NewestInTheCache => {}
+    }
+    (disk, (3, state(3)), None)
+}
+
+#[test]
+fn a_file_of_copies_side_by_side_or_on_another_unit_is_laid_out_on_the_unit_of_its_directory() {
+    for start in [Start::SideBySide, Start::OnAnotherUnit] {
+        let (disk, given, _) = build(start, 10);
+        let before = file(&disk);
+        let half = before.len() / 2;
+        assert_ne!(half, UNIT, "{start:?}");
+        let mut sb = open(&disk).unwrap();
+        assert_eq!(held(&sb), given, "{start:?}");
+        assert!(!sb.damaged_copy(), "{start:?}");
+        let after = file(&disk);
+        assert_eq!(after.len(), 2 * UNIT, "{start:?}");
+        assert_eq!(after[..512], before[..512], "{start:?}: the first copy");
+        assert_eq!(
+            after[UNIT..UNIT + 512],
+            before[half..half + 512],
+            "{start:?}: the second copy"
+        );
+        assert!(
+            after[512..UNIT]
+                .iter()
+                .chain(&after[UNIT + 512..])
+                .all(|b| *b == 0),
+            "{start:?}"
+        );
+        assert_eq!(
+            disk.dir(DIR).list().unwrap(),
+            vec![SUPERBLOCK_NAME.to_string()],
+            "{start:?}"
+        );
+        assert_eq!(sb.write(&state(4)).unwrap(), 4, "{start:?}");
+        assert_eq!(u64_at(&file(&disk), 8), 4, "{start:?}");
+        drop(sb);
+        disk.crash();
+        assert_eq!(held(&open(&disk).unwrap()), (4, state(4)), "{start:?}");
+    }
+}
+
+/// An open of a file laid out on the unit of its directory writes nothing,
+/// so it needs no room on a full disk, and a superblock opened beside it
+/// keeps its file: what it writes, the next open takes.
+#[test]
+fn an_open_on_the_unit_writes_nothing_and_needs_no_room() {
+    for start in [Start::OnTheUnit, Start::OneDamaged] {
+        let (disk, given, _) = build(start, 11);
+        let before = file(&disk);
+        disk.set_room(Some(0));
+        let mut first = open(&disk).unwrap_or_else(|e| panic!("{start:?}: {e}"));
+        let second = open(&disk).unwrap_or_else(|e| panic!("{start:?}: {e}"));
+        assert_eq!(held(&first), given, "{start:?}");
+        assert_eq!(held(&second), given, "{start:?}");
+        assert_eq!(file(&disk), before, "{start:?}");
+        drop(second);
+        let next = first.write(&state(4)).unwrap();
+        assert_eq!(next, given.0 + 1, "{start:?}");
+        drop(first);
+        disk.crash();
+        assert_eq!(held(&open(&disk).unwrap()), (next, state(4)), "{start:?}");
+    }
+}
+
+/// The names in the superblock's directory, in order.
+fn names(disk: &SimDisk) -> Vec<String> {
+    let mut names = disk.dir(DIR).list().unwrap();
+    names.sort();
+    names
+}
+
+/// A write whose sync fails leaves the mark beside the file, and the next
+/// open makes the file anew, so that the copy it takes from the cache is on
+/// the disk. On a full disk that open cannot: it writes nothing and leaves
+/// the mark, and the copy it takes may not be on the disk.
+#[test]
+fn an_open_after_a_write_whose_sync_failed_makes_the_file_anew_unless_the_disk_is_full() {
+    for full in [false, true] {
+        let disk = sim(12);
+        // At a crash, and at a failed sync, every write that was not synced
+        // is lost.
+        disk.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        });
+        let mut sb = open(&disk).unwrap();
+        sb.write(&state(1)).unwrap();
+        assert_eq!(names(&disk), [SUPERBLOCK_NAME]);
+        disk.fail_next_syncs(1);
+        assert!(sb.write(&state(2)).is_err());
+        drop(sb);
+        assert_eq!(names(&disk), [SUPERBLOCK_NAME, SUPERBLOCK_MARK_NAME]);
+        if full {
+            disk.set_room(Some(0));
+        }
+        let sb = open(&disk).unwrap_or_else(|e| panic!("full {full}: {e}"));
+        // Generation 2 reads back from the cache, though the disk does not
+        // have it.
+        assert_eq!(held(&sb), (2, state(2)), "full {full}");
+        drop(sb);
+        if full {
+            assert_eq!(names(&disk), [SUPERBLOCK_NAME, SUPERBLOCK_MARK_NAME]);
+            disk.crash();
+            disk.set_room(None);
+            assert_eq!(held(&open(&disk).unwrap()), (1, state(1)));
+        } else {
+            assert_eq!(names(&disk), [SUPERBLOCK_NAME]);
+            disk.crash();
+            assert_eq!(held(&open(&disk).unwrap()), (2, state(2)));
+        }
+        assert_eq!(names(&disk), [SUPERBLOCK_NAME], "full {full}");
+    }
+}
+
+/// An open that makes the file, with none there or one laid out otherwise,
+/// and whose sync of the directory fails, leaves the rename in doubt: the
+/// disk may never hold it, though the cache shows the file on the unit. The
+/// next open, with no crash between, makes the file again, so a generation
+/// it then gives out outlasts a crash.
+#[test]
+fn a_making_whose_directory_sync_failed_is_made_again_by_the_next_open() {
+    for start in [None, Some(Start::SideBySide), Some(Start::OnAnotherUnit)] {
+        for seed in 0..8 {
+            let what = format!("{start:?}, seed {seed}");
+            let (disk, given) = match start {
+                None => (sim(seed), (0, SuperblockState::default())),
+                Some(start) => {
+                    let (disk, given, _) = build(start, seed);
+                    (disk, given)
+                }
+            };
+            disk.fail_next_dir_syncs_in(DIR, 1);
+            assert!(open(&disk).is_err(), "{what}");
+            // The process goes on, opens again and writes.
+            let mut sb = open(&disk).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(held(&sb), given, "{what}");
+            let next = sb.write(&state(7)).unwrap();
+            assert_eq!(next, given.0 + 1, "{what}");
+            drop(sb);
+            disk.crash();
+            let sb = open(&disk).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(held(&sb), (next, state(7)), "{what}");
+            drop(sb);
+            assert_eq!(names(&disk), [SUPERBLOCK_NAME], "{what}");
+        }
+    }
+}
+
+/// A crash of the machine before each step of an open, or that step
+/// failing, from each start, where a crash tears every write it finds not
+/// yet synced: sector by sector with each sector it covers in part left as
+/// noise, or in whole blocks with each block left as noise. The open after
+/// it gives out the generation last given out, or the newer one in the
+/// cache; an open that gave out a generation before the crash gives out
+/// the same after it; a damaged copy is still reported; and the superblock
+/// goes on.
+#[test]
+fn a_crash_or_a_failure_at_any_step_of_an_open_loses_no_generation_given_out() {
+    let torn = [
+        Faults {
+            crash_keep: (0, 1),
+            crash_tear: (1, 1),
+            crash_scramble: (1, 1),
+            ..Faults::default()
+        },
+        Faults {
+            crash_keep: (0, 1),
+            crash_tear: (1, 1),
+            crash_tear_block: (1, 1),
+            ..Faults::default()
+        },
+    ];
+    let mut steps_seen = 0;
+    for start in STARTS {
+        for (way, faults) in torn.iter().enumerate() {
+            for seed in 0..8 {
+                let run = |what: &str| {
+                    let (disk, given, newer) = build(start, seed);
+                    disk.set_faults(faults.clone());
+                    let what = format!("{start:?}, tear {way}, seed {seed}, {what}");
+                    (disk, given, newer, what)
+                };
+                // The steps of an open.
+                let (disk, _, _, _) = run("counting");
+                let count = IoSteps::new();
+                Superblock::open(count.wrap(disk.dir(DIR))).unwrap();
+                let total = count.count();
+                // On the unit with no mark, the sync alone; else the file
+                // made again.
+                let made = matches!(
+                    start,
+                    Start::SideBySide | Start::OnAnotherUnit | Start::NewestInTheCache
+                );
+                assert!(if made { total >= 5 } else { total == 1 }, "{total}");
+                steps_seen = steps_seen.max(total);
+
+                for step in 1..=total + 1 {
+                    let (disk, given, newer, what) =
+                        run(&format!("a crash at step {step} of {total}"));
+                    let shown = if step <= total {
+                        let crash = disk.clone();
+                        let steps = IoSteps::crash_at(step, move || crash.crash());
+                        assert!(
+                            Superblock::open(steps.wrap(disk.dir(DIR))).is_err(),
+                            "{what}"
+                        );
+                        assert!(steps.crashed(), "{what}");
+                        None
+                    } else {
+                        let sb = open(&disk).unwrap();
+                        let shown = held(&sb);
+                        drop(sb);
+                        disk.crash();
+                        Some(shown)
+                    };
+                    after(&disk, given, newer, shown, start, &what);
+                }
+                for step in 1..=total {
+                    let (disk, given, newer, what) =
+                        run(&format!("step {step} of {total} failing"));
+                    let steps = IoSteps::fail_at(step);
+                    assert!(
+                        Superblock::open(steps.wrap(disk.dir(DIR))).is_err(),
+                        "{what}"
+                    );
+                    // The process goes on, and opens again.
+                    let sb = open(&disk).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let shown = held(&sb);
+                    assert!(shown == given || Some(shown) == newer, "{what}: {shown:?}");
+                    drop(sb);
+                    disk.crash();
+                    after(&disk, given, newer, Some(shown), start, &what);
+                }
+            }
+        }
+    }
+    assert!(steps_seen >= 6, "{steps_seen}");
+}
+
+/// What an open finds after a crash in the sweep above, and that the
+/// superblock goes on from there.
+fn after(
+    disk: &SimDisk,
+    given: (u64, SuperblockState),
+    newer: Option<(u64, SuperblockState)>,
+    shown: Option<(u64, SuperblockState)>,
+    start: Start,
+    what: &str,
+) {
+    let mut sb = open(disk).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let got = held(&sb);
+    assert!(
+        got == given || Some(got) == newer,
+        "{what}: the open gave out {got:?}, after {given:?}"
+    );
+    if let Some(shown) = shown {
+        assert_eq!(
+            got, shown,
+            "{what}: an open gave out {shown:?} before the crash"
+        );
+    }
+    if start != Start::NewestInTheCache {
+        assert_eq!(sb.damaged_copy(), start == Start::OneDamaged, "{what}");
+    }
+    assert_eq!(file(disk).len(), 2 * UNIT, "{what}");
+    assert_eq!(
+        disk.dir(DIR).list().unwrap(),
+        vec![SUPERBLOCK_NAME.to_string()],
+        "{what}"
+    );
+    assert_eq!(sb.write(&state(9)).unwrap(), got.0 + 1, "{what}");
+    drop(sb);
+    disk.crash();
+    assert_eq!(held(&open(disk).unwrap()), (got.0 + 1, state(9)), "{what}");
 }
 
 /// What one seed of the soak saw happen.
@@ -500,7 +877,8 @@ fn an_open_says_whether_a_copy_was_not_whole() {
     sb.write(&state(3)).unwrap();
     drop(sb);
     assert!(!open(&disk).unwrap().damaged_copy());
-    assert!(disk.corrupt(DIR, SUPERBLOCK_NAME, 512 + 40, 0x04));
+    let at = second(&disk) as u64;
+    assert!(disk.corrupt(DIR, SUPERBLOCK_NAME, at + 40, 0x04));
     let sb = open(&disk).unwrap();
     assert_eq!(held(&sb), (2, state(3)));
     assert!(sb.damaged_copy());

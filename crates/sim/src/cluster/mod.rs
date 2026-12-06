@@ -1663,17 +1663,28 @@ impl ClusterWorld {
         }
     }
 
-    /// Flips the bits of `mask` in byte `offset` of replica `i`'s
-    /// superblock.
-    pub fn corrupt_superblock(&mut self, i: usize, offset: u64, mask: u8) -> bool {
-        let hit =
-            self.nodes[i]
-                .disk
-                .corrupt(CLUSTER_META_DIR, zr_wal::SUPERBLOCK_NAME, offset, mask);
+    /// Flips the bits of `mask` in byte `at` of copy `copy` (0 or 1) of
+    /// replica `i`'s superblock: each copy is the first 512 bytes of a half
+    /// of the file.
+    pub fn corrupt_superblock(&mut self, i: usize, copy: u64, at: u64, mask: u8) -> bool {
+        let disk = &self.nodes[i].disk;
+        let half = disk
+            .read_file(CLUSTER_META_DIR, zr_wal::SUPERBLOCK_NAME)
+            .map_or(0, |bytes| bytes.len() as u64 / 2);
+        let hit = copy < 2
+            && at < 512
+            && disk.corrupt(
+                CLUSTER_META_DIR,
+                zr_wal::SUPERBLOCK_NAME,
+                copy * half + at,
+                mask,
+            );
         if hit {
             self.report.superblock_damage += 1;
-            self.mix(0x5b ^ (offset << 8) ^ i as u64);
-            self.note(|| format!("replica {i}: byte {offset} of the superblock flipped"));
+            self.mix(0x5b ^ ((copy * 512 + at) << 8) ^ i as u64);
+            self.note(|| {
+                format!("replica {i}: byte {at} of copy {copy} of the superblock flipped")
+            });
         }
         hit
     }
@@ -2364,7 +2375,7 @@ impl ClusterWorld {
         {
             let offset = self.rng.below(1024);
             let mask = 1u8 << self.rng.below(8);
-            self.corrupt_superblock(i, offset, mask);
+            self.corrupt_superblock(i, offset / 512, offset % 512, mask);
         }
         if self.rng.chance(plan.fail_write.0, plan.fail_write.1)
             && let Some(i) = self.pick(&damaged)
