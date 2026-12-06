@@ -52,8 +52,8 @@ fn hex(bytes: &[u8]) -> String {
 /// The first segment of a log of two batches, written unpadded, to the end
 /// of its data: the segment header, then the batches one after the other.
 const WRITTEN: &str = concat!(
-    "5a5257414c000003010000000000000001000000000000000010000000000000",
-    "00000000000000000000000000000000f4e7c25e6b0ec952000000006f1c1312",
+    "5a5257414c000005010000000000000001000000000000000010000000000000",
+    "00000000000000000000000000000000f4e7c25e6b0ec95200000000f1dae7af",
     "5a52423302000000010000000000000000000000000000000000000000000000",
     "0e00000061032bd100000000cd28fae9030000006f6e650300000074776f5a52",
     "42330100000003000000000000000000000000000000ec498292ccb5195d0900",
@@ -68,14 +68,14 @@ const WRITTEN: &str = concat!(
 /// else differs from [`WRITTEN`] but the header of the second segment.
 const PADDED: [&str; 2] = [
     concat!(
-        "5a5257414c000003010000000000000001000000000000000010000000000000",
-        "00000000000000000000000000000000f4e7c25e6b0ec952000000006f1c1312",
+        "5a5257414c000005010000000000000001000000000000000010000000000000",
+        "00000000000000000000000000000000f4e7c25e6b0ec95200000000f1dae7af",
         "5a52423302000000010000000000000000000000000000000000000000000000",
         "0e00000061032bd10000820f4684b964030000006f6e650300000074776f",
     ),
     concat!(
-        "5a5257414c000003020000000000000003000000000000000010000000000000",
-        "0000000000000000ec498292ccb5195df4e7c25e6b0ec95200000000c190b7aa",
+        "5a5257414c000005020000000000000003000000000000000010000000000000",
+        "0000000000000000ec498292ccb5195df4e7c25e6b0ec952000000005f564317",
         "5a5242330100000003000000000000000000000000000000ec498292ccb5195d",
         "09000000515b22c80000870fbb61e6b7050000007468726565",
     ),
@@ -168,7 +168,7 @@ fn a_log_on_its_own_refuses_a_segment_of_a_replicas_format_that_holds_anything()
         let disk = disk_with_segment(&header_ending_in_zero(zero), b"a unit of a replica's log");
         let said = refusal(&disk);
         assert!(
-            said.contains("segment 1 is of format 4, and this build reads formats 1, 2 and 3"),
+            said.contains("segment 1 is of format 4, and this build reads formats 1, 2, 3 and 5"),
             "last byte zero: {zero}: {said}"
         );
     }
@@ -179,7 +179,7 @@ fn a_log_on_its_own_refuses_a_header_of_a_replicas_format_alone_whatever_it_ends
     let disk = disk_with_segment(&header_ending_in_zero(false), b"");
     let said = refusal(&disk);
     assert!(
-        said.contains("segment 1 is of format 4, and this build reads formats 1, 2 and 3"),
+        said.contains("segment 1 is of format 4, and this build reads formats 1, 2, 3 and 5"),
         "{said}"
     );
     // One header in 256 ends in a zero byte. With nothing after it, the log
@@ -189,7 +189,43 @@ fn a_log_on_its_own_refuses_a_header_of_a_replicas_format_alone_whatever_it_ends
     let disk = disk_with_segment(&header_ending_in_zero(true), b"");
     let said = refusal(&disk);
     assert!(
-        said.contains("segment 1 is of format 4, and this build reads formats 1, 2 and 3"),
+        said.contains("segment 1 is of format 4, and this build reads formats 1, 2, 3 and 5"),
         "{said}"
     );
+}
+
+#[test]
+fn a_pinned_segment_of_format_3_opens_and_appends_roll_into_format_5() {
+    let (disk, clock) = sim();
+    let hex_v3 = concat!(
+        "5a5257414c000003010000000000000001000000000000000010000000000000",
+        "00000000000000000000000000000000f4e7c25e6b0ec952000000006f1c1312",
+        "5a52423302000000010000000000000000000000000000000000000000000000",
+        "0e00000061032bd10000820f4684b964030000006f6e650300000074776f",
+    );
+    let mut bytes = vec![0u8; SIZE as usize];
+    for (i, chunk) in hex_v3.as_bytes().chunks_exact(2).enumerate() {
+        bytes[i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
+    }
+    let dir = disk.dir("wal");
+    let mut file = dir.create("0000000001.seg").unwrap();
+    file.write_at(0, &bytes).unwrap();
+    file.sync().unwrap();
+    dir.sync().unwrap();
+
+    let mut wal = open(&disk).unwrap();
+    assert_eq!(wal.last(), Lsn(2));
+    let mut got = Vec::new();
+    wal.replay(Lsn(1), &mut |_, p| {
+        got.push(p.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got, vec![b"one".to_vec(), b"two".to_vec()]);
+    assert_eq!(append(&mut wal, &clock, &[b"three"]), Lsn(3));
+    assert_eq!(wal.segments(), 2);
+    drop(wal);
+    let second = disk.read_file("wal", "0000000002.seg").unwrap();
+    assert_eq!(&second[..8], b"ZRWAL\0\0\x05");
+    assert_eq!(second[56], 0);
 }

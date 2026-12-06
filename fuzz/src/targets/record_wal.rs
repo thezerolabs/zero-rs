@@ -73,10 +73,18 @@ const MAX_FILE: u64 = 16 << 10;
 /// The unit in which the disk tears a write.
 const SECTOR: u64 = 512;
 
+/// The format numbers the log knows, oldest first.
+const FORMATS: [u8; 4] = [1, 2, 3, 5];
+
 /// The magic of a segment header and of a batch header, for each format
 /// from the first.
-const SEGMENT_MAGIC: [[u8; 8]; 3] = [*b"ZRWAL\0\0\x01", *b"ZRWAL\0\0\x02", *b"ZRWAL\0\0\x03"];
-const FRAME_MAGIC: [[u8; 4]; 3] = [*b"ZRB1", *b"ZRB2", *b"ZRB3"];
+const SEGMENT_MAGIC: [[u8; 8]; 4] = [
+    *b"ZRWAL\0\0\x01",
+    *b"ZRWAL\0\0\x02",
+    *b"ZRWAL\0\0\x03",
+    *b"ZRWAL\0\0\x05",
+];
+const FRAME_MAGIC: [[u8; 4]; 4] = [*b"ZRB1", *b"ZRB2", *b"ZRB3", *b"ZRB3"];
 
 /// The second half of the key that the batch headers of format 3 are sealed
 /// under; the first half is the log's secret.
@@ -120,14 +128,20 @@ fn seal(b: &mut [u8]) {
     b[at..].copy_from_slice(&crc.to_le_bytes());
 }
 
-/// The number of a format, 1, 2 or 3, as the input chooses.
+/// The number of a format, 1, 2, 3 or 5, as the input chooses.
 fn format(input: &mut Input<'_>) -> u8 {
-    1 + input.byte() % 3
+    FORMATS[usize::from(input.byte()) % FORMATS.len()]
 }
 
 /// Where the magics of the format numbered `format` are.
 fn magic_of(format: u8) -> usize {
-    usize::from(format - 1)
+    match format {
+        1 => 0,
+        2 => 1,
+        3 => 2,
+        5 => 3,
+        _ => panic!("unknown format {format}"),
+    }
 }
 
 /// What the last four bytes of a batch header hold for the bytes before
@@ -307,6 +321,9 @@ fn encode_segment_header(h: &SegmentHeader) -> Vec<u8> {
     b[32..40].copy_from_slice(&h.cluster_id.to_le_bytes());
     b[40..48].copy_from_slice(&h.prev_chain_hash.to_le_bytes());
     b[48..56].copy_from_slice(&h.secret.to_le_bytes());
+    if h.format == 5 {
+        b[56] = h.kind;
+    }
     seal(&mut b);
     b
 }
@@ -317,7 +334,8 @@ fn free_from(format: u8) -> usize {
     match format {
         1 => 32,
         2 => 48,
-        _ => 56,
+        3 => 56,
+        _ => 57,
     }
 }
 
@@ -335,6 +353,7 @@ fn segment_header(input: &mut Input<'_>) {
         cluster_id: if format >= 2 { input.u64() } else { 0 },
         prev_chain_hash: if format >= 2 { input.u64() } else { 0 },
         secret: if format >= 3 { input.u64() } else { 0 },
+        kind: 0,
     };
     let mut b = encode_segment_header(&header);
     if format == 1 {
@@ -573,15 +592,16 @@ fn batch(input: &mut Input<'_>) {
         assert_eq!((*lsn, record.as_slice()), (first + i as u64, *written));
     }
     if chained {
-        // Formats 2 and 3 lay their batch headers out alike, and neither
-        // takes a header of the other for its own, whatever the secret.
+        // Formats 2 and 3 (and format 5 kind 0) lay their batch headers out
+        // alike, and neither takes a header of the other magic for its own,
+        // whatever the secret.
+        let other = if format == 2 { 3 } else { 2 };
         assert!(
             matches!(
-                fuzzing::peek_frame(header, 5 - format, secret),
+                fuzzing::peek_frame(header, other, secret),
                 FramePeek::Bad(_)
             ),
-            "a batch header of format {format} read as one of format {}",
-            5 - format
+            "a batch header of format {format} read as one of format {other}"
         );
     }
     if format >= 3 {
@@ -1410,6 +1430,7 @@ fn built_log(input: &mut Input<'_>, given: usize) {
                 (true, true) => input.u64(),
                 (true, false) => secret,
             },
+            kind: 0,
         };
         if chained {
             cluster = header.cluster_id;
@@ -1915,7 +1936,7 @@ fn record_seeds(seeds: &mut Vec<Vec<u8>>) {
 /// format and, where it has one, the secret.
 fn batch_script(format: u8) -> Script {
     let mut s = Script::new();
-    s.byte(4).byte(format - 1);
+    s.byte(4).byte(magic_of(format) as u8);
     if format >= 3 {
         s.u64(SECRET);
     }
@@ -1942,6 +1963,7 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
         cluster_id: 0,
         prev_chain_hash: 0,
         secret: SECRET,
+        kind: 0,
     };
     // The header of a log's first segment, as read from its file, and that
     // of a log that format 2 began.
@@ -1969,7 +1991,7 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
         Script::new()
             .byte(2)
             .byte(0)
-            .byte(written - 1)
+            .byte(magic_of(written) as u8)
             .u64(1)
             .u64(1)
             .u64(SEGMENT)
@@ -1988,7 +2010,7 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
         Script::new()
             .byte(2)
             .byte(0)
-            .byte(written - 1)
+            .byte(magic_of(written) as u8)
             .u64(7)
             .u64(1001)
             .u64(1 << 20)
@@ -2039,7 +2061,7 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
     let as_read = |secret: u64, offset: u64, header: &[u8]| {
         Script::new()
             .byte(3)
-            .byte(written - 1)
+            .byte(magic_of(written) as u8)
             .u64(secret)
             .u64(offset)
             .raw(header)

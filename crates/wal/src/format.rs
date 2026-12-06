@@ -1,12 +1,14 @@
 //! The bytes of a segment: headers, batches and how to read them back.
 //!
-//! Segments are written in format 3, whose batches carry the view they were
+//! Segments are written in format 5, whose segment header carries a kind byte
+//! at byte 56 (`0` for a freshly zero-filled segment, whose batch layout matches
+//! format 3). Segments of format 3 (whose batches carry the view they were
 //! written in and the chain hash of the batch before them, and whose batch
 //! headers are sealed with the log's secret, so that no bytes a client had
-//! written are taken for one (DX11310). Segments of format 2, whose batch
-//! headers carry a plain checksum instead, and of format 1, which zero-rs
-//! 0.2 wrote and whose batches carry no chain either, are still read, each
-//! by the rules of its format (D293, DX11316).
+//! written are taken for one, DX11310), of format 2 (whose batch headers carry
+//! a plain checksum instead), and of format 1 (which zero-rs 0.2 wrote and
+//! whose batches carry no chain either) are still read, each by the rules of
+//! its format (D293, DX11316).
 //!
 //! Everything that tells one format from another is here: [`Format`] and
 //! what it answers, [`Seal`], and the encoders and decoders below, which ask
@@ -51,16 +53,45 @@ pub(crate) enum Format {
     /// format still ([`crate::batch`]).
     V2,
     /// Format 2 with the log's secret in the segment header, and batch
-    /// headers sealed with it in place of their CRC-32C (DX11310).
+    /// headers sealed with it in place of their CRC-32C (DX11310). Read,
+    /// no longer written.
     V3,
+    /// Format 3 with a segment kind byte at byte 56 of the segment header:
+    /// 0 for a zero-filled segment (format 3 batch layout), 1 for a segment
+    /// reused from the release pool. Format 4 is reserved for a replica's
+    /// log segments and is never read or written here.
+    V5,
+}
+
+/// How a format-5 segment was prepared, stored in byte 56 of its header.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SegKind {
+    /// Created and filled with zeros; uses format 3's batch layout and rules.
+    #[default]
+    Fresh,
+}
+
+impl SegKind {
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            SegKind::Fresh => 0,
+        }
+    }
+
+    pub(crate) fn from_byte(b: u8) -> Option<SegKind> {
+        match b {
+            0 => Some(SegKind::Fresh),
+            _ => None,
+        }
+    }
 }
 
 impl Format {
     /// The format a log writes.
-    pub(crate) const WRITTEN: Format = Format::V3;
+    pub(crate) const WRITTEN: Format = Format::V5;
 
     /// Every format, oldest first.
-    pub(crate) const ALL: [Format; 3] = [Format::V1, Format::V2, Format::V3];
+    pub(crate) const ALL: [Format; 4] = [Format::V1, Format::V2, Format::V3, Format::V5];
 
     /// The number the format goes by.
     pub(crate) fn number(self) -> u8 {
@@ -68,6 +99,7 @@ impl Format {
             Format::V1 => 1,
             Format::V2 => 2,
             Format::V3 => 3,
+            Format::V5 => 5,
         }
     }
 
@@ -76,6 +108,7 @@ impl Format {
             Format::V1 => *b"ZRWAL\0\0\x01",
             Format::V2 => *b"ZRWAL\0\0\x02",
             Format::V3 => *b"ZRWAL\0\0\x03",
+            Format::V5 => *b"ZRWAL\0\0\x05",
         }
     }
 
@@ -83,7 +116,7 @@ impl Format {
         match self {
             Format::V1 => *b"ZRB1",
             Format::V2 => *b"ZRB2",
-            Format::V3 => *b"ZRB3",
+            Format::V3 | Format::V5 => *b"ZRB3",
         }
     }
 
@@ -91,7 +124,7 @@ impl Format {
     pub(crate) fn frame_header(self) -> usize {
         match self {
             Format::V1 => 32,
-            Format::V2 | Format::V3 => FRAME_HEADER,
+            Format::V2 | Format::V3 | Format::V5 => FRAME_HEADER,
         }
     }
 
@@ -99,7 +132,7 @@ impl Format {
     fn body_len(self) -> std::ops::Range<usize> {
         match self {
             Format::V1 => 16..20,
-            Format::V2 | Format::V3 => 32..36,
+            Format::V2 | Format::V3 | Format::V5 => 32..36,
         }
     }
 
@@ -116,13 +149,14 @@ impl Format {
     }
 
     /// Where the bytes of a segment header that the format gives no meaning
-    /// start; they end where the header's checksum starts. Formats 2 and 3
+    /// start; they end where the header's checksum starts. Formats 2, 3 and 5
     /// refuse a header in which one of them is not zero.
     fn free_from(self) -> usize {
         match self {
             Format::V1 => 32,
             Format::V2 => 48,
             Format::V3 => 56,
+            Format::V5 => 57,
         }
     }
 }
@@ -269,7 +303,7 @@ pub(crate) fn unknown_format(b: &[u8]) -> Option<u8> {
 }
 
 /// The numbers of the formats this build reads, as a message gives them:
-/// "1, 2 and 3".
+/// "1, 2, 3 and 5".
 pub(crate) fn formats_read() -> String {
     let numbers: Vec<String> = Format::ALL.iter().map(|f| f.number().to_string()).collect();
     match numbers.split_last() {
@@ -296,12 +330,16 @@ pub(crate) struct SegHeader {
     /// The log's secret. Formats 1 and 2 have none: there it is
     /// [`LogSecret::PUBLIC`], and it is not written.
     pub secret: LogSecret,
+    /// How the segment was prepared, stored in byte 56 of format 5. Always
+    /// [`SegKind::Fresh`] in earlier formats.
+    pub kind: SegKind,
 }
 
 impl SegHeader {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         debug_assert!(self.format.chained() || (self.cluster_id == 0 && self.prev_chain_hash == 0));
         debug_assert!(self.format.keyed() || self.secret == LogSecret::PUBLIC);
+        debug_assert!(self.format == Format::V5 || self.kind == SegKind::Fresh);
         let start = out.len();
         out.extend_from_slice(&self.format.segment_magic());
         out.extend_from_slice(&self.seq.to_le_bytes());
@@ -311,6 +349,9 @@ impl SegHeader {
         out.extend_from_slice(&self.prev_chain_hash.to_le_bytes());
         if self.format.keyed() {
             out.extend_from_slice(&self.secret.0.to_le_bytes());
+        }
+        if self.format == Format::V5 {
+            out.push(self.kind.byte());
         }
         out.resize(start + SEG_HEADER - 4, 0);
         let crc = crc32c(&out[start..]);
@@ -338,6 +379,11 @@ impl SegHeader {
         {
             return None;
         }
+        let kind = if format == Format::V5 {
+            SegKind::from_byte(b[56])?
+        } else {
+            SegKind::Fresh
+        };
         let (cluster_id, prev_chain_hash) = if format.chained() {
             (u64_at(b, 32), u64_at(b, 40))
         } else {
@@ -356,6 +402,7 @@ impl SegHeader {
             cluster_id,
             prev_chain_hash,
             secret,
+            kind,
         })
     }
 }
@@ -620,7 +667,7 @@ pub(crate) fn peek_frame(h: &[u8], seal: Seal) -> Peek {
             body_crc: u32_at(h, 20),
             pad: 0,
         },
-        Format::V2 | Format::V3 => {
+        Format::V2 | Format::V3 | Format::V5 => {
             let flags = u32_at(h, 40);
             if flags & ((1 << PAD_SHIFT) - 1) != 0 {
                 return Peek::Wrong("batch header has flags this version does not know");
@@ -3091,6 +3138,7 @@ mod tests {
             cluster_id: 0x0c1a_57e4,
             prev_chain_hash: 0xfeed_f00d_dead_beef,
             secret: LogSecret::PUBLIC,
+            kind: SegKind::Fresh,
         };
         let mut bytes = Vec::new();
         h.encode(&mut bytes);
@@ -3117,6 +3165,7 @@ mod tests {
             cluster_id: 9,
             prev_chain_hash: 0x0102_0304_0506_0708,
             secret: LogSecret::PUBLIC,
+            kind: SegKind::Fresh,
         };
         let mut b = Vec::new();
         h.encode(&mut b);
@@ -3140,6 +3189,7 @@ mod tests {
             cluster_id: 0,
             prev_chain_hash: 0,
             secret: LogSecret::PUBLIC,
+            kind: SegKind::Fresh,
         };
         for at in 48..60 {
             let mut b = Vec::new();
@@ -3173,6 +3223,7 @@ mod tests {
                 cluster_id: 0,
                 prev_chain_hash: 0,
                 secret: LogSecret::PUBLIC,
+                kind: SegKind::Fresh,
             }
         );
         let mut again = Vec::new();
@@ -3488,6 +3539,7 @@ mod tests {
             cluster_id: 9,
             prev_chain_hash: 0x0102_0304_0506_0708,
             secret: SECRET,
+            kind: SegKind::Fresh,
         };
         let mut b = Vec::new();
         h.encode(&mut b);
@@ -3521,6 +3573,7 @@ mod tests {
             cluster_id: 0,
             prev_chain_hash: 0,
             secret: SECRET,
+            kind: SegKind::Fresh,
         };
         for at in 56..60 {
             let mut b = Vec::new();
@@ -3545,6 +3598,7 @@ mod tests {
             cluster_id: 0,
             prev_chain_hash: 0,
             secret: LogSecret::PUBLIC,
+            kind: SegKind::Fresh,
         };
         let mut b = Vec::new();
         h.encode(&mut b);
@@ -3765,6 +3819,7 @@ mod tests {
             cluster_id: 0,
             prev_chain_hash: 0,
             secret: SECRET,
+            kind: SegKind::Fresh,
         };
         let printed = format!("{h:?} {:?}", Seal::new(Format::V3, SECRET));
         for shown in [
@@ -3819,5 +3874,35 @@ mod tests {
             Rewrite::decode(&empty).map(|c| (c.seq, c.offset, c.header.len(), c.bytes.len())),
             Some((7, 8192, SEG_HEADER, 0))
         );
+    }
+
+    #[test]
+    fn a_segment_header_of_format_5_carries_its_kind_at_byte_56() {
+        assert_eq!(formats_read(), "1, 2, 3 and 5");
+        let h = SegHeader {
+            format: Format::V5,
+            seq: 3,
+            first: Lsn(1001),
+            size: 4096,
+            cluster_id: 9,
+            prev_chain_hash: 0x0102_0304_0506_0708,
+            secret: SECRET,
+            kind: SegKind::Fresh,
+        };
+        let mut b = Vec::new();
+        h.encode(&mut b);
+        assert_eq!(b.len(), SEG_HEADER);
+        assert_eq!(&b[0..8], b"ZRWAL\0\0\x05");
+        assert_eq!(b[56], 0);
+        assert_eq!(&b[57..60], &[0, 0, 0]);
+        assert_eq!(u32_at(&b, 60), crc32c(&b[..60]));
+        assert_eq!(SegHeader::decode(&b), Some(h));
+        for at in 56..60 {
+            let mut bad = b.clone();
+            bad[at] = 2;
+            let crc = crc32c(&bad[..60]);
+            bad[60..64].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(SegHeader::decode(&bad), None, "byte {at}");
+        }
     }
 }

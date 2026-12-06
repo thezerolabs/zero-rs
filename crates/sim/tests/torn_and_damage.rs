@@ -85,7 +85,7 @@ fn files(disk: &SimDisk) -> Files {
     for name in names {
         let bytes = disk.read_file(LOG_DIR, &name).unwrap_or_default();
         let headed = bytes.len() >= SEGMENT_HEADER
-            && bytes[..8] == *b"ZRWAL\0\0\x03"
+            && bytes[..8] == *b"ZRWAL\0\0\x05"
             && crc32c(&bytes[..60]) == u32_at(&bytes, 60);
         if !headed {
             // Prepared and never written, or its first write lost the

@@ -293,7 +293,7 @@ fn secrets(disk: &SimDisk) -> Vec<u64> {
         .iter()
         .filter(|n| n.ends_with(".seg"))
         .filter_map(|n| disk.read_file("wal", n))
-        .filter(|b| b.len() >= 64 && b[..8] == *b"ZRWAL\0\0\x03")
+        .filter(|b| b.len() >= 64 && b[..8] == *b"ZRWAL\0\0\x05")
         .map(|b| u64_at(&b, 48))
         .collect()
 }
@@ -349,7 +349,7 @@ fn a_log_of_format_2_is_read_as_it_is_and_goes_on_in_format_3() {
     assert_eq!(append_in(&mut wal, &clock, 6, &new).unwrap(), Lsn(17));
     model.extend(new.iter().cloned());
     let third = disk.read_file("wal", &name(3)).unwrap();
-    assert_eq!(&third[..8], b"ZRWAL\0\0\x03");
+    assert_eq!(&third[..8], b"ZRWAL\0\0\x05");
     assert_eq!(u64_at(&third, 8), 3, "the sequence number of segment 3");
     assert_eq!(u64_at(&third, 16), 16, "the first position of segment 3");
     assert_eq!(u64_at(&third, 24), SEGMENT);
@@ -430,7 +430,7 @@ fn a_last_segment_of_format_2_that_holds_only_its_header_is_followed_from_the_sa
     append(&mut wal, &clock, &[b"new".to_vec()]).unwrap();
     model.push(b"new".to_vec());
     let third = disk.read_file("wal", &name(3)).unwrap();
-    assert_eq!(&third[..8], b"ZRWAL\0\0\x03");
+    assert_eq!(&third[..8], b"ZRWAL\0\0\x05");
     assert_eq!(u64_at(&third, 16), 6);
     assert_eq!(u64_at(&old.segments[1], 16), 6);
     assert_eq!(u64_at(&third, 40), old.chain);
@@ -492,7 +492,7 @@ fn a_log_of_format_2_has_its_secret_on_disk_before_its_first_batch_of_format_3()
     wal.begin_append(&batch(&[b"new".to_vec()])).unwrap();
     let headed = |disk: &SimDisk| {
         disk.read_file("wal", &name(2))
-            .is_some_and(|b| b[..8] == *b"ZRWAL\0\0\x03")
+            .is_some_and(|b| b[..8] == *b"ZRWAL\0\0\x05")
     };
     while !headed(&disk) {
         assert!(
@@ -505,7 +505,7 @@ fn a_log_of_format_2_has_its_secret_on_disk_before_its_first_batch_of_format_3()
     drop(wal);
     // The header was synced on its own, and the batch was not.
     let second = disk.read_file("wal", &name(2)).unwrap();
-    assert_eq!(&second[..8], b"ZRWAL\0\0\x03");
+    assert_eq!(&second[..8], b"ZRWAL\0\0\x05");
     assert_eq!(u64_at(&second, 16), 6);
     assert_eq!(u64_at(&second, 40), old.chain);
     assert_eq!(u64_at(&second, 48), SECRET);
@@ -654,7 +654,7 @@ fn a_torn_last_batch_of_format_2_is_cut_off_by_the_rules_of_format_2() {
     );
     model.push(b"new".to_vec());
     let second = disk.read_file("wal", &name(2)).unwrap();
-    assert_eq!(&second[..8], b"ZRWAL\0\0\x03");
+    assert_eq!(&second[..8], b"ZRWAL\0\0\x05");
     assert_eq!(u64_at(&second, 16), 6);
     drop(wal);
     disk.crash();

@@ -123,7 +123,7 @@ fn segments(disk: &SimDisk) -> Vec<String> {
         .unwrap()
         .into_iter()
         .filter(|n| n.ends_with(".seg"))
-        .filter(|n| disk.read_file("wal", n).unwrap()[..8] == *b"ZRWAL\0\0\x03")
+        .filter(|n| disk.read_file("wal", n).unwrap()[..8] == *b"ZRWAL\0\0\x05")
         .collect();
     names.sort();
     names

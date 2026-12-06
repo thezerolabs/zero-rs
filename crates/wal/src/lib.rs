@@ -40,19 +40,20 @@
 //! synced before it is used, so that appending changes no file metadata. The
 //! next segment is prepared ahead of time, away from the writer.
 //!
-//! Segments are written in format 3. A segment starts with a 64-byte
+//! Segments are written in format 5. A segment starts with a 64-byte
 //! header, all integers little-endian:
 //!
 //! | bytes | content |
 //! |---|---|
-//! | 0..8 | magic `ZRWAL\0\0` and format version 3 |
+//! | 0..8 | magic `ZRWAL\0\0` and format version 5 |
 //! | 8..16 | sequence number |
 //! | 16..24 | position of the segment's first record |
 //! | 24..32 | size of the segment in bytes |
 //! | 32..40 | the cluster the log belongs to, 0 for a log on its own |
 //! | 40..48 | chain hash of the last batch of the segment before, or 0 |
 //! | 48..56 | the log's secret |
-//! | 56..60 | zero |
+//! | 56..57 | segment kind: 0 for a zero-filled segment, 1 for a reused segment |
+//! | 57..60 | reserved, zero |
 //! | 60..64 | CRC-32C of bytes 0..60 |
 //!
 //! The header is written together with the segment's first batch, in the same
@@ -136,6 +137,9 @@
 //!
 //! # Logs of earlier formats
 //!
+//! Format 3 is format 5 kind 0 with format version 3 and zeros in bytes 56..60
+//! of the segment header. It is still read and no longer written.
+//!
 //! Format 2 is format 3 without the secret: format version 2 and zeros in
 //! bytes 48..60 of the segment header, magic `ZRB2` and the CRC-32C of
 //! bytes 0..44 in bytes 44..48 of the batch header. Anyone can compute that
@@ -158,14 +162,15 @@
 //! | 24..28 | zero |
 //! | 28..32 | CRC-32C of bytes 0..28 |
 //!
-//! A log of either format opens and is read as it is, by the rules of its
+//! A log of an earlier format opens and is read as it is, by the rules of its
 //! format. The batches of format 1 carry no view and no chain, and the
 //! chain starts again from 0 after them (D293). No segment is ever written
 //! in two formats, and the formats of a log's segments never go back: the
 //! first append to a log whose last segment is of an earlier format starts
-//! a new segment, of format 3, whose header is written and synced on its
-//! own first, and the log gets its secret with it. From then on a version
-//! that does not know format 3 cannot open the log (D294, DX11316).
+//! a new segment, of format 5, whose header is written and synced on its
+//! own first if the log has no secret yet, and the log gets its secret with
+//! it. From then on a version that does not know format 5 cannot open the
+//! log (D294, DX11316).
 //!
 //! A close in order ([`zr_core::Log::close`]) leaves a file named `closed`,
 //! synced with its directory, that says where the log ended (D201):

@@ -94,7 +94,9 @@ fn a_segment_of_a_format_this_build_does_not_read_is_named_with_the_formats_it_r
         match open(&disk) {
             Err(LogError::Corrupt { detail, .. }) => assert_eq!(
                 detail,
-                format!("segment 2 is of format {number}, and this build reads formats 1, 2 and 3")
+                format!(
+                    "segment 2 is of format {number}, and this build reads formats 1, 2, 3 and 5"
+                )
             ),
             Err(e) => panic!("format {number}: {e:?}"),
             Ok(_) => panic!("format {number}: the log opened"),
@@ -129,7 +131,7 @@ fn a_header_of_a_newer_format_with_nothing_after_it_is_not_taken_for_a_first_wri
     match open(&disk) {
         Err(LogError::Corrupt { detail, .. }) => assert_eq!(
             detail,
-            "segment 2 is of format 4, and this build reads formats 1, 2 and 3"
+            "segment 2 is of format 4, and this build reads formats 1, 2, 3 and 5"
         ),
         Err(e) => panic!("{e:?}"),
         Ok(wal) => panic!(

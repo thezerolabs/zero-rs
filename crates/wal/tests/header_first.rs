@@ -97,7 +97,7 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 /// The header of a segment of format 3 of a log on its own.
 fn header(seq: u64, first: u64, size: u64, chain: u64, secret: u64) -> Vec<u8> {
     let mut b = vec![0u8; 64];
-    b[0..8].copy_from_slice(b"ZRWAL\0\0\x03");
+    b[0..8].copy_from_slice(b"ZRWAL\0\0\x05");
     b[8..16].copy_from_slice(&seq.to_le_bytes());
     b[16..24].copy_from_slice(&first.to_le_bytes());
     b[24..32].copy_from_slice(&size.to_le_bytes());
@@ -124,7 +124,7 @@ fn secrets(disk: &SimDisk) -> Vec<u64> {
         .iter()
         .filter(|n| n.ends_with(".seg"))
         .filter_map(|n| disk.read_file("wal", n))
-        .filter(|b| b.len() >= 64 && b[..8] == *b"ZRWAL\0\0\x03")
+        .filter(|b| b.len() >= 64 && b[..8] == *b"ZRWAL\0\0\x05")
         .map(|b| u64_at(&b, 48))
         .collect()
 }
@@ -256,7 +256,7 @@ fn a_header_that_was_written_and_never_synced_is_synced_by_the_open_that_finds_i
     leave_unsynced(&disk);
     assert_eq!(
         disk.read_file("wal", &name(1)).unwrap()[..8],
-        *b"ZRWAL\0\0\x03"
+        *b"ZRWAL\0\0\x05"
     );
     disk.crash();
     assert!(

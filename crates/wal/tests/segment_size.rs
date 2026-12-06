@@ -161,7 +161,7 @@ fn followed_from_the_same_position(
     model.push(big);
     assert_eq!(wal.segments() as u64, seq + 1);
     let next = disk.read_file("wal", &name(seq + 1)).unwrap();
-    assert_eq!(&next[..8], b"ZRWAL\0\0\x03");
+    assert_eq!(&next[..8], b"ZRWAL\0\0\x05");
     assert_eq!(u64_at(&next, 16), first, "where segment {} starts", seq + 1);
     assert_eq!(u64_at(&next, 24), LARGE);
     assert_eq!(next.len() as u64, LARGE);

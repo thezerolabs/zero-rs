@@ -218,7 +218,7 @@ fn a_prepared_segment_left_above_one_an_earlier_build_removed_is_refused_with_bo
     assert_eq!(append(&mut wal, &clock, &next), Lsn(2 * PER_SEGMENT + 1));
     model.push(next);
     let third = disk.read_file(DIR, &name(3)).unwrap();
-    assert_eq!(&third[..8], b"ZRWAL\0\0\x03");
+    assert_eq!(&third[..8], b"ZRWAL\0\0\x05");
     assert_eq!(u64_at(&third, 8), 3);
     assert_eq!(u64_at(&third, 16), 2 * PER_SEGMENT + 1);
     assert_eq!(read_all(&wal), model);

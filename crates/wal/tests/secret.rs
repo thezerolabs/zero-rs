@@ -121,7 +121,7 @@ fn headers_in(segment: &[u8]) -> Vec<usize> {
 fn assert_sealed(disk: &SimDisk, secret: u64, batches: usize, what: &str) {
     let mut seen = 0;
     for (name, segment) in segments(disk) {
-        assert_eq!(&segment[..8], b"ZRWAL\0\0\x03", "{what}: {name}");
+        assert_eq!(&segment[..8], b"ZRWAL\0\0\x05", "{what}: {name}");
         assert_eq!(u64_at(&segment, 48), secret, "{what}: {name}");
         assert_eq!(&segment[56..60], &[0u8; 4], "{what}: {name}");
         assert_eq!(
@@ -158,7 +158,7 @@ fn a_new_log_has_its_secret_on_disk_before_any_record_is_written() {
     // The first segment has its header, and nothing else.
     let first = disk.read_file("wal", &name(1)).unwrap();
     assert_eq!(first.len() as u64, SEGMENT);
-    assert_eq!(&first[..8], b"ZRWAL\0\0\x03");
+    assert_eq!(&first[..8], b"ZRWAL\0\0\x05");
     assert_eq!(u64_at(&first, 8), 1, "its sequence number");
     assert_eq!(u64_at(&first, 16), 1, "its first position");
     assert_eq!(u64_at(&first, 24), SEGMENT);

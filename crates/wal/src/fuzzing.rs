@@ -16,17 +16,17 @@ pub const SEGMENT_HEADER: usize = format::SEG_HEADER;
 pub const MAX_SEGMENT: u64 = crate::wal::MAX_SEGMENT;
 
 /// The number of the format a log writes.
-pub const WRITTEN: u8 = 3;
+pub const WRITTEN: u8 = 5;
 
-/// The format that goes by `number`: 1, 2 or 3.
+/// The format that goes by `number`: 1, 2, 3 or 5.
 fn format_of(number: u8) -> Format {
     Format::ALL
         .into_iter()
         .find(|f| f.number() == number)
-        .expect("a format the log knows: 1, 2 or 3")
+        .expect("a format the log knows: 1, 2, 3 or 5")
 }
 
-/// The size of a batch header: 48 bytes in formats 2 and 3, 32 in format 1.
+/// The size of a batch header: 48 bytes in formats 2, 3 and 5, 32 in format 1.
 pub fn frame_header_len(format: u8) -> usize {
     format_of(format).frame_header()
 }
@@ -48,6 +48,9 @@ pub struct SegmentHeader {
     pub prev_chain_hash: u64,
     /// The log's secret, as the bits it is made of: 0 before format 3.
     pub secret: u64,
+    /// The segment kind byte at offset 56 in format 5: 0 for zero-filled,
+    /// always 0 before format 5.
+    pub kind: u8,
 }
 
 /// What the log makes of `b` as a segment header, and that header's bytes
@@ -64,6 +67,7 @@ pub fn segment_header(b: &[u8]) -> Option<(SegmentHeader, Vec<u8>)> {
         cluster_id: h.cluster_id,
         prev_chain_hash: h.prev_chain_hash,
         secret: h.secret.bits(),
+        kind: h.kind.byte(),
     };
     Some((header, encoded))
 }

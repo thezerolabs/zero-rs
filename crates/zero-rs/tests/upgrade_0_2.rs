@@ -59,8 +59,8 @@ const SINK_FILE_BYTES: u64 = 8192;
 const WAIT: Duration = Duration::from_secs(30);
 /// The first bytes of a log segment of format 1, which 0.2.0 writes.
 const FORMAT_1: &[u8; 8] = b"ZRWAL\0\0\x01";
-/// The first bytes of a log segment of format 3, which this build writes.
-const FORMAT_3: &[u8; 8] = b"ZRWAL\0\0\x03";
+/// The first bytes of a log segment of format 5, which this build writes.
+const FORMAT_5: &[u8; 8] = b"ZRWAL\0\0\x05";
 
 /// The view of the fixtures: for each account, its last deposit or
 /// withdrawal and the position of its record. A withdrawal of nothing
@@ -912,8 +912,8 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
         }
         assert!(
             now.iter()
-                .any(|seq| segment_magic(&data, p, *seq) == *FORMAT_3),
-            "p{p}: no segment of format 3 in {now:?}"
+                .any(|seq| segment_magic(&data, p, *seq) == *FORMAT_5),
+            "p{p}: no segment of format 5 in {now:?}"
         );
         // Nothing went into a segment of 0.2.0, whose batches are not padded:
         // each is as 0.2.0 left it. Every batch of this build's segments is
@@ -930,7 +930,7 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
         let mut padded = 0;
         for seq in now
             .iter()
-            .filter(|seq| segment_magic(&data, p, **seq) == *FORMAT_3)
+            .filter(|seq| segment_magic(&data, p, **seq) == *FORMAT_5)
         {
             let segment = segment_bytes(&data, p, *seq);
             for (at, len) in batches_of_format_3(&segment) {

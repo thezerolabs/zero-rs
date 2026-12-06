@@ -268,7 +268,7 @@ fn a_log_that_zero_rs_0_2_wrote_is_read_as_it_is_and_goes_on_in_format_3() {
     assert_eq!(append(&mut wal, &clock, &new).unwrap(), Lsn(20));
     model.extend(new.iter().cloned());
     let third = disk.read_file("wal", &name(3)).unwrap();
-    assert_eq!(&third[..8], b"ZRWAL\0\0\x03");
+    assert_eq!(&third[..8], b"ZRWAL\0\0\x05");
     assert_eq!(u64_at(&third, 16), 19, "the first position of segment 3");
     assert_eq!(u64_at(&third, 40), 0, "the chain hash before segment 3");
     assert_eq!(&third[64..68], b"ZRB3");
@@ -342,7 +342,7 @@ fn a_last_segment_of_format_1_that_holds_only_its_header_is_followed_from_the_sa
     append(&mut wal, &clock, &[b"new".to_vec()]).unwrap();
     model.push(b"new".to_vec());
     let third = disk.read_file("wal", &name(3)).unwrap();
-    assert_eq!(&third[..8], b"ZRWAL\0\0\x03");
+    assert_eq!(&third[..8], b"ZRWAL\0\0\x05");
     assert_eq!(u64_at(&third, 16), 6);
     assert_eq!(u64_at(&old.segments[1], 16), 6);
     drop(wal);
@@ -413,7 +413,7 @@ fn a_log_of_format_1_closed_in_order_opens_from_its_closed_file() {
     assert!(!disk.dir("wal").exists("closed").unwrap());
     model.push(b"new".to_vec());
     let third = disk.read_file("wal", &name(3)).unwrap();
-    assert_eq!(&third[..8], b"ZRWAL\0\0\x03");
+    assert_eq!(&third[..8], b"ZRWAL\0\0\x05");
     assert_eq!(u64_at(&third, 16), 9);
     wal.close().unwrap();
     drop(wal);

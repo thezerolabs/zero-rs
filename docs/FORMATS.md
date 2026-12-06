@@ -12,8 +12,9 @@ the code named in its row; this page does not repeat it.
 |---|---|---|---|---|---|
 | Log segment | `NNNNNNNNNN.seg` | 1: `ZRWAL\0\0` and 1, batches `ZRB1` | writes, reads | reads, never writes | `crates/wal/src/format.rs`, layout in `crates/wal/src/lib.rs` |
 | Log segment | `NNNNNNNNNN.seg` | 2: batches `ZRB2` | refuses | reads, never writes | as above |
-| Log segment | `NNNNNNNNNN.seg` | 3: the log's secret in the header, batches `ZRB3`, sealed | refuses | writes, reads | as above |
+| Log segment | `NNNNNNNNNN.seg` | 3: the log's secret in the header, batches `ZRB3`, sealed | refuses | reads, never writes | as above |
 | A replica's log segment | `<seq>.rseg` | 4: `ZRWAL\0\0` and 4, marks `ZRM4` | none | writes, reads; nothing uses it yet | `crates/wal/src/format.rs` (`segments`), `crates/store/src/segments.rs` |
+| Log segment | `NNNNNNNNNN.seg` (`NNNNNNNNNN.pool` while pooled) | 5: format 3 header with kind byte at offset 56 (`0` fresh `ZRB3`, `1` reused keyed at offset 44..48) | refuses | writes, reads | `crates/wal/src/format.rs`, layout in `crates/wal/src/lib.rs` |
 | Close record | `closed` | 1: `ZRWALC\0` and 1 | writes, reads | writes, reads | `crates/wal/src/format.rs` |
 | Copy of the log's end | `settle`, `settle.new` | 1: `ZRWALS\0` and 1 | none | writes, reads | `crates/wal/src/format.rs` |
 | Superblock | `superblock`, `superblock.1`, `superblock.new` | 4: `ZRSUP\0\0` and 4, one copy in each file; 1, 2 and 3 are refused | none | writes and reads 4 | `crates/wal/src/superblock.rs`, layout in [The superblock, version 4](#the-superblock-version-4) |
@@ -66,7 +67,8 @@ and whose CRC-32C is in bytes 60 to 64 in every format so far.
 - **Format 2** was written by builds after 0.2 and before format 3, and
   never by a release. The batches a replica keeps, a file each, are of
   format 2 still.
-- **Format 3** is what this version writes. Each batch is padded with
+- **Format 3** was written by builds after format 2 and before format 5, and
+  never by a release. Each batch is padded with
   zeros to the write unit of the log's files, on every path, so that the
   next batch starts on a unit (D501, D502); the padding's length is in the
   batch header (D401). Padding that is not zero is damage, except in the last
@@ -74,32 +76,46 @@ and whose CRC-32C is in bytes 60 to 64 in every format so far.
   zeros (D512).
 - **Format 4** is the format of a replica's log in segments, in files
   named `.rseg`. The store that writes it is in this version; nothing
-  uses that store yet.
+  uses that store yet. It is never pooled for reuse.
+- **Format 5** is what this version writes. Its 64-byte segment header keeps
+  format 3's layout with format version 5 in byte 7, a segment kind byte at
+  byte 56 (`0` for a zero-filled segment, `1` for a segment renamed in from
+  the release pool), and reserved zero bytes in `57..60`. Kind 0 uses format
+  3's batch headers (`ZRB3` at `0..4`, seal under `secret || ZRB3seal` at
+  `44..48`) and zero-after-tail rules. Kind 1 puts the low 32 bits of the
+  SipHash-2-4 seal (under `secret || ZRB5seal`, covering segment sequence
+  number and bytes `4..48`) at `0..4` and the non-zero per-segment batch
+  magic (from `secret || ZRB5magc` over the segment sequence number) at
+  `44..48`; bytes after its last batch may belong to an earlier life of the
+  segment rather than zeros. Released format-5 segments kept for reuse are
+  renamed to `NNNNNNNNNN.pool`.
 
-Every batch header of formats 1 to 3 begins with `ZRB` and the digit of
-its format, as every segment header begins with `ZRWAL\0\0`. A later
-format keeps both stems: where a batch or a segment starts on the write
-unit, this version takes bytes that begin otherwise, and that do not pass
-their checksum with the magic put back, for noise that a crash left in the
+Every batch header of formats 1 to 3 (and format 5 kind 0) begins with `ZRB`
+and the digit of its format, as every segment header begins with `ZRWAL\0\0`.
+Where a batch or a segment starts on the write unit, in formats 1 to 3 and
+format 5 kind 0, this version takes bytes that begin otherwise, and that do not
+pass their checksum with the magic put back, for noise that a crash left in the
 batch being written, and cuts the log there (D510).
 
-This version reads segments of formats 1, 2 and 3, each by the rules of its
-format, and writes only format 3: the first append to a log whose last
-segment is of an earlier format starts a segment of format 3 (D293, D294).
+This version reads segments of formats 1, 2, 3 and 5, each by the rules of its
+format, and writes only format 5: the first append to a log whose last
+segment is of an earlier format starts a segment of format 5 (D293, D294).
+Earlier formats (1, 2 and 3) are never pooled for reuse.
 A `.seg` file of format 4, or of any other format it does not know, whose
 header's checksum holds, is reported with the format found and the formats
 this version reads, and left as it is.
 
-A segment of format 3 whose batches end off the unit, as those of builds
+A segment of format 3 or 5 whose batches end off the unit, as those of builds
 before every batch was padded do on paths without direct writes, takes no
 more batches: the next opens a new segment (D402). So no append goes into a
 unit that holds a batch written before it, in a log of any age.
 
-0.2 reads format 1 only. It refuses a segment of format 2 or 3 as one with
+0.2 reads format 1 only. It refuses a segment of format 2, 3 or 5 as one with
 a damaged header, so from the first such segment on it cannot open the log.
-A segment of either that holds nothing but its header it takes, one time in
-256, for a segment never written, as it would a header of format 1 cut
-short.
+A segment of any of them that holds nothing but its header followed by zeros
+it takes, one time in 256, for a segment never written, as it would a header
+of format 1 cut short; a reused kind-1 segment holds an earlier life after its
+header and is always refused by 0.2.
 
 A segment's header says how large the segment is, and the log fills each
 segment to that size. Every new segment is made at the size the log is
@@ -171,7 +187,7 @@ open refuses again until the files change.
   has another header. Restore segments together with the `settle` file of
   the same copy, or remove `settle` if the copy holds none; the log then
   opens as the copy has it.
-- **"segment N is of format F, and this build reads formats 1, 2 and 3".**
+- **"segment N is of format F, and this build reads formats 1, 2, 3 and 5".**
   A later build wrote the segment. Open the log with a build that reads that
   format.
 
@@ -347,7 +363,7 @@ version", which names neither version.
 A record is version 1 in 0.2. This version writes version 2 for a command
 with an idempotency key while `idem_scope` is on, and version 1 for every
 other, and reads both. 0.2 never meets a record of version 2 in a log: such
-records are only in segments of format 3, which it refuses first.
+records are only in segments of format 3 or 5, which it refuses first.
 
 A view's journal is version 1 in 0.2 and version 2 in this version, which
 starts each record on the write unit of the view's directory and holds the
@@ -419,7 +435,7 @@ of a directory this version wrote to:
 | Format | 0.2.0 on a directory this version wrote to |
 |---|---|
 | Partition count | reads it |
-| Log segment of format 3 | refuses the log: "segment N has a damaged header" |
+| Log segment of format 3 or 5 | refuses the log: "segment N has a damaged header" |
 | A partition's snapshot, 2 | reads it, and it agrees |
 | A partition's snapshot, 3 | refuses it: "not a snapshot of this version" |
 | View journal, view base of version 1 | reads them, and they agree |
@@ -436,5 +452,5 @@ began.
 
 Not exercised: a view base of version 2, and the close record, since the
 open of the log fails first. A record of version 2 cannot be reached: every
-record this version writes lies in a segment of format 3, which 0.2
+record this version writes lies in a segment of format 5, which 0.2
 refuses.

@@ -10,8 +10,9 @@ use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
     CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD, Rewrite,
-    SEG_HEADER, Scan, Seal, SegHeader, SegReader, Torn, batch_after, encode_frame, formats_read,
-    frame_len, noise, parse_segment_name, segment_name, segment_noise, unknown_format,
+    SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, Torn, batch_after, encode_frame,
+    formats_read, frame_len, noise, parse_segment_name, segment_name, segment_noise,
+    unknown_format,
 };
 use crate::reader::WalReader;
 
@@ -1726,6 +1727,7 @@ impl Wal {
                     cluster_id: 0,
                     prev_chain_hash: 0,
                     secret,
+                    kind: SegKind::Fresh,
                 }
                 .encode(&mut head);
                 file.write_at(0, &head)?;
@@ -2020,6 +2022,7 @@ impl Wal {
                 cluster_id: self.cluster_id,
                 prev_chain_hash: self.chain,
                 secret: self.secret,
+                kind: SegKind::Fresh,
             }
             .encode(&mut buf);
             // Padded as this segment's batches are: the next one is in the
@@ -2068,6 +2071,7 @@ impl Wal {
                 cluster_id: self.cluster_id,
                 prev_chain_hash: self.active.prev_chain_hash,
                 secret: self.secret,
+                kind: SegKind::Fresh,
             }
             .encode(&mut buf);
             0
