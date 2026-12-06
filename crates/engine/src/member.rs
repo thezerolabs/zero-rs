@@ -554,15 +554,17 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         after: impl Into<Mark>,
     ) {
         let mark = after.into();
-        let judgement = judge_group(replica, mark);
         match self.seat.as_mut() {
-            Some(seat) => seat.engine.subscribe_after_judged(
-                token,
-                key,
-                mark,
-                zr_core::Promise::Durable,
-                Some(judgement),
-            ),
+            Some(seat) => {
+                let judgement = judge_group(replica, seat.engine.current_run(), mark);
+                seat.engine.subscribe_after_judged(
+                    token,
+                    key,
+                    mark,
+                    zr_core::Promise::Durable,
+                    Some(judgement),
+                );
+            }
             None => self.refuse(token),
         }
     }
@@ -588,7 +590,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
 
 /// Judges a resume mark's run token against `replica`'s in-memory log without
 /// reading disk.
-fn judge_group(replica: &Replica, mark: Mark) -> crate::engine::Judgement {
+fn judge_group(
+    replica: &Replica,
+    current: Option<zr_core::Run>,
+    mark: Mark,
+) -> crate::engine::Judgement {
     use crate::engine::Judgement;
     let Some(tok) = mark.run else {
         return Judgement::Exact;
@@ -625,9 +631,17 @@ fn judge_group(replica: &Replica, mark: Mark) -> crate::engine::Judgement {
             Judgement::Changed
         };
     }
-    // Row 1: same view as the current primary engine.
+    // Row 1: same view as the current primary engine. Require the token's
+    // kind, floor, and chain hash to match so a restored single-replica group
+    // that re-enters view 1 at a different floor never skips replaced records.
     if tok.id == replica.view() {
-        return Judgement::Exact;
+        return match current {
+            Some(cur) if (tok.kind, tok.floor, tok.hash) == (cur.kind, cur.floor, cur.hash) => {
+                Judgement::Exact
+            }
+            Some(_) => Judgement::Changed,
+            None => Judgement::Exact,
+        };
     }
     // Row 2: at or before the token's verified floor.
     if p <= tok.floor {

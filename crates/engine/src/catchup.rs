@@ -475,6 +475,10 @@ pub struct CatchUpFollower<T> {
     turn: usize,
     used: u64,
     done: VecDeque<(u64, Lsn, CaughtUp)>,
+    /// Bounded FIFO cache of observed immutable floor chain hashes so distinct
+    /// bogus hashes at the same floor do not re-scan a full WAL segment.
+    floor_hashes: BTreeMap<Lsn, Option<u64>>,
+    floor_order: VecDeque<Lsn>,
     /// The position and the error of the last read that ended parts as
     /// damaged, until the driver takes them for health.
     damage: Option<(Lsn, String)>,
@@ -502,6 +506,8 @@ impl<T> CatchUpFollower<T> {
             turn: 0,
             used: 0,
             done: VecDeque::new(),
+            floor_hashes: BTreeMap::new(),
+            floor_order: VecDeque::new(),
             damage: None,
             body: Vec::new(),
             items: Vec::new(),
@@ -524,7 +530,7 @@ impl<T> CatchUpFollower<T> {
                 return;
             }
             Part::Log { after, mark, skip } => {
-                let first = after.next();
+                let first = Lsn(after.0.saturating_add(1));
                 (first, mark, skip.map(|fact| (first, fact)), VecDeque::new())
             }
             Part::Items { mark, items } => {
@@ -537,7 +543,7 @@ impl<T> CatchUpFollower<T> {
                         body: parked.body,
                     })
                     .collect();
-                (mark.next(), mark, None, pending)
+                (Lsn(mark.0.saturating_add(1)), mark, None, pending)
             }
         };
         self.jobs.push(Running {
@@ -632,6 +638,15 @@ impl<T> CatchUpFollower<T> {
         let Some(check) = self.checks.pop_front() else {
             return false;
         };
+        if let Some(&cached) = self.floor_hashes.get(&check.floor) {
+            let how = match cached {
+                Some(found) if found == check.hash => CaughtUp::Done,
+                Some(_) => CaughtUp::Differs,
+                None => CaughtUp::Done,
+            };
+            self.done.push_back((check.id, check.floor, how));
+            return true;
+        }
         let pick = self
             .readers
             .iter()
@@ -647,9 +662,22 @@ impl<T> CatchUpFollower<T> {
         let reader = &mut self.readers[r];
         reader.used = self.used;
         let how = match reader.reader.chain_hash_at(check.floor) {
-            Ok(Some(found)) if found == check.hash => CaughtUp::Done,
-            Ok(Some(_)) => CaughtUp::Differs,
-            Ok(None) => CaughtUp::Done,
+            Ok(observed) => {
+                const MAX_FLOOR_HASHES: usize = 256;
+                if self.floor_hashes.insert(check.floor, observed).is_none() {
+                    self.floor_order.push_back(check.floor);
+                    while self.floor_order.len() > MAX_FLOOR_HASHES {
+                        if let Some(oldest) = self.floor_order.pop_front() {
+                            self.floor_hashes.remove(&oldest);
+                        }
+                    }
+                }
+                match observed {
+                    Some(found) if found == check.hash => CaughtUp::Done,
+                    Some(_) => CaughtUp::Differs,
+                    None => CaughtUp::Done,
+                }
+            }
             Err(_) => CaughtUp::Released,
         };
         reader.at = Lsn::ZERO;

@@ -428,6 +428,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let scrub_shares = u64::from(cfg.partitions) + u64::from(blobs.is_some());
         let mut waiting = WaitingParts::<A>(Vec::new());
         let mut unspawned = Vec::new();
+        let mut opened_floors = Vec::with_capacity(cfg.partitions as usize);
+        let mut open_readers = Vec::with_capacity(cfg.partitions as usize);
         let mut followers = Vec::new();
         let mut lag_tables = Vec::new();
         let mut seen_sinks = BTreeSet::new();
@@ -492,7 +494,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                             let touch_note = touch_local(before, huge_pages);
                             Ok((engine, rx, meta, touch_note))
                         }));
-                        let (engine, rx) = match opened {
+                        let (mut engine, rx) = match opened {
                             Ok(Ok((engine, rx, meta, touch_note))) => {
                                 if opened_tx
                                     .send(Ok((moved_storage, Ok((meta, touch_note)))))
@@ -516,7 +518,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                                 PartInit::Reader(reply) => {
                                     let _ = reply.send(engine.reader());
                                 }
-                                PartInit::Run { shared, tables } => {
+                                PartInit::Run {
+                                    shared,
+                                    tables,
+                                    run,
+                                    history,
+                                } => {
+                                    engine.set_run(run, history);
                                     let part =
                                         Partition::new(partition, shared.clone(), engine, rx)
                                             .with_tables(tables.map(|t| *t));
@@ -575,6 +583,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 tx,
                 halt,
                 first,
+                open_floor,
                 scrub,
                 damage,
                 snapshots,
@@ -585,6 +594,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             } = meta;
             halts.push(halt);
             covered.push(damage);
+            opened_floors.push(open_floor);
             // What the followers use is made on the starting thread: they run
             // on the follower threads, off the partition's processor.
             let reader = || -> Result<Box<dyn LogReader>, RuntimeError> {
@@ -609,6 +619,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
 
             // Subscriptions that catch up share a few readers of their own,
             // so that they never wait on a snapshot or a view (D273).
+            open_readers.push(reader()?);
             let catch_up = (0..CATCH_UP_READERS)
                 .map(|_| reader())
                 .collect::<Result<Vec<_>, _>>()?;
@@ -729,17 +740,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // new book before any partition serves, and install each engine's line.
         let nonce =
             draw_run_nonce_from(&mut fill).map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
-        let mut open_readers = Vec::with_capacity(engines.len());
-        for (p, engine) in engines.iter().enumerate() {
-            let r = engine.reader().map_err(|e| RuntimeError::Log {
-                partition: p as PartitionId,
-                error: e,
-            })?;
-            open_readers.push(r);
-        }
-        let run_book = record_and_install_runs(
+        let (part_runs, run_book) = record_runs(
             &mut *storage,
-            &mut engines,
+            &opened_floors,
             &mut open_readers,
             nonce,
             cfg.engine.durability,
@@ -827,17 +830,25 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         note_refused(&runtime, &notes);
         let thread = RuntimeError::Thread;
         if !waiting.0.is_empty() {
-            for ((tx, handle), tables) in waiting.0.drain(..).zip(part_tables) {
+            for (((tx, handle), tables), (run, history)) in
+                waiting.0.drain(..).zip(part_tables).zip(part_runs)
+            {
                 let _ = tx.send(PartInit::Run {
                     shared: shared.clone(),
                     tables: tables.map(Box::new),
+                    run,
+                    history,
                 });
                 runtime.partitions.push(handle);
             }
         } else {
-            for (partition, ((engine, rx), tables)) in
-                unspawned.into_iter().zip(part_tables).enumerate()
+            for (partition, (((mut engine, rx), tables), (run, history))) in unspawned
+                .into_iter()
+                .zip(part_tables)
+                .zip(part_runs)
+                .enumerate()
             {
+                engine.set_run(run, history);
                 let core = shared.cfg.pin_from.map(|first| first + partition);
                 let part = Partition::new(partition as PartitionId, shared.clone(), engine, rx)
                     .with_tables(tables);
@@ -957,6 +968,7 @@ struct OpenedPartMeta<A: App> {
     tx: mpsc::Sender<Request<A>>,
     halt: Option<LogHalt>,
     first: Lsn,
+    open_floor: (Lsn, u64, bool, Lsn),
     scrub: Option<Box<dyn Scrub>>,
     damage: Option<ScrubDamage>,
     snapshots: Option<Box<dyn SnapshotStore>>,
@@ -982,6 +994,8 @@ enum PartInit<A: App> {
     Run {
         shared: Arc<Shared<A>>,
         tables: Option<Box<PartitionTables<A>>>,
+        run: Run,
+        history: RunHistory,
     },
 }
 
@@ -1069,10 +1083,12 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         pins.publish(partition, engine.assigned().next(), engine.now());
     }
     let (tx, rx) = mpsc::channel(request_queue);
+    let (floor, hash, has_chain) = engine.open_floor();
     let meta = OpenedPartMeta {
         tx,
         halt,
         first,
+        open_floor: (floor, hash, has_chain, engine.first_lsn()),
         scrub,
         damage,
         snapshots,
@@ -2520,21 +2536,14 @@ impl View {
 /// An error saving the new book fails the open; a damaged or missing book, or
 /// a log read error during the open-time check, is returned for
 /// [`Health::run_book`].
-fn record_and_install_runs<A: App, H: Hooks<A>>(
+fn record_runs(
     storage: &mut dyn Storage,
-    engines: &mut [Engine<A, Token<A>, H>],
+    opened: &[(Lsn, u64, bool, Lsn)],
     readers: &mut [Box<dyn LogReader>],
     nonce: u64,
     durability: Durability,
-) -> Result<Option<String>, RuntimeError> {
-    let partitions = engines.len();
-    let opened: Vec<(Lsn, u64, bool, Lsn)> = engines
-        .iter()
-        .map(|e| {
-            let (floor, hash, has_chain) = e.open_floor();
-            (floor, hash, has_chain, e.first_lsn())
-        })
-        .collect();
+) -> Result<(Vec<(Run, RunHistory)>, Option<String>), RuntimeError> {
+    let partitions = opened.len();
     let mut links: Vec<Option<usize>> = vec![None; partitions];
     let mut read_errors: Vec<String> = Vec::new();
     let book = storage
@@ -2603,8 +2612,8 @@ fn record_and_install_runs<A: App, H: Hooks<A>>(
     notes.extend(read_errors);
     let health_note = (!notes.is_empty()).then(|| notes.join("; "));
 
-    for (p, engine) in engines.iter_mut().enumerate() {
-        let (this_floor, this_hash, _, _) = opened[p];
+    let mut part_runs = Vec::with_capacity(partitions);
+    for (p, &(this_floor, this_hash, _, _)) in opened.iter().enumerate() {
         let run = Run {
             kind,
             id: nonce,
@@ -2615,9 +2624,9 @@ fn record_and_install_runs<A: App, H: Hooks<A>>(
             None => RunHistory::default(),
             Some(book) => build_partition_history(book, p, this_floor, links[p]),
         };
-        engine.set_run(run, history);
+        part_runs.push((run, history));
     }
-    Ok(health_note)
+    Ok((part_runs, health_note))
 }
 
 /// Tests partition `p`'s opened log against the newest run in `runs`; if that

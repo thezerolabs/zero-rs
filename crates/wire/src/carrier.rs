@@ -1064,7 +1064,7 @@ impl WireCarrier {
                 RefusalCode::Unsupported,
                 "subscribe marks require the marks capability",
             );
-            self.refuse_ending(request, refusal, gateway);
+            self.refuse_ending(request, refusal, started, gateway);
             return;
         }
         if self.promises
@@ -1956,10 +1956,10 @@ mod tests {
             request: 99,
             reply: Reply::Push {
                 topic: Bytes::from_static(b"acct"),
-                position: Position {
+                place: zr_core::Place::whole(Position {
                     partition: 0,
                     lsn: Lsn(1),
-                },
+                }),
                 body: Bytes::from_static(b"hi"),
             },
             promised: None,

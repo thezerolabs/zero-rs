@@ -2411,6 +2411,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 {
                     return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
                 }
+                if self.key_subscriptions(key) >= self.cfg.max_subscriptions_per_key {
+                    self.stats.key_subscription_refusals += 1;
+                    return self.refuse(token, self.key_sub_limit_refusal());
+                }
                 let skip = (!mark.fact().is_whole()).then_some(mark.fact());
                 let key_bytes = Bytes::copy_from_slice(key);
                 let mut job = Job::new(
@@ -2488,6 +2492,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         {
             if self.subscriptions() >= self.cfg.max_subscriptions {
                 return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
+            }
+            if self.key_subscriptions(key) >= self.cfg.max_subscriptions_per_key {
+                self.stats.key_subscription_refusals += 1;
+                return self.refuse(token, self.key_sub_limit_refusal());
             }
             let reply_mark = Mark::new(mark.place, self.run);
             self.hold_at(at, token.clone(), Outcome::Subscribed { mark: reply_mark });
@@ -3360,6 +3368,17 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 self.body.clear();
                 self.body.shrink_to(ty);
             }
+            if self.last_lsn < self.assigned {
+                self.last_lsn = Lsn::ZERO;
+                self.last_key.clear();
+                self.last_key.shrink_to(0);
+                self.last_items.clear();
+                self.last_items.shrink_to(0);
+            }
+        } else if self.last_lsn < self.assigned && !self.last_items.is_empty() {
+            self.last_lsn = Lsn::ZERO;
+            self.last_key.clear();
+            self.last_items.clear();
         }
     }
 
@@ -3456,11 +3475,6 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 continue;
             };
             let asked_lsn = asked_ref.lsn();
-            let first_needed = if job.skip.is_some() {
-                asked_lsn
-            } else {
-                asked_lsn.next()
-            };
             let job_mark = job.mark;
             let job_gate = job.gate;
             if asked_lsn > job_mark {
@@ -3470,6 +3484,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 let Some(job) = self.remove_job(job_id) else {
                     continue;
                 };
+                self.stats.refused += 1;
                 self.push_held(
                     at,
                     job_gate,
@@ -3477,7 +3492,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     job.token,
                     Outcome::Refused(Refusal::no_such_position()),
                 );
-            } else if first_needed < first {
+            } else if {
+                let first_needed = if job.skip.is_some() {
+                    asked_lsn
+                } else {
+                    Lsn(asked_lsn.0.saturating_add(1))
+                };
+                first_needed < first
+            } {
                 // Released while checking (or before): Subscribed with asked
                 // mark & run, then immediate Lagged at `first`.
                 let Some(job) = self.remove_job(job_id) else {
@@ -3968,6 +3990,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             && self.mem_subs.get(key).is_none()
             && !self.jobs.has_key(key)
         {
+            if self.last_lsn != Lsn::ZERO {
+                self.last_lsn = Lsn::ZERO;
+                self.last_key.clear();
+                self.last_items.clear();
+            }
             return;
         }
         self.last_lsn = position.lsn;

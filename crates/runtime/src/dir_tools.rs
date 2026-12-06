@@ -32,7 +32,7 @@ use zr_wal::{
     scan_copied_segment, verify_superblock, verify_wal,
 };
 
-use crate::storage::read_partitions_file;
+use crate::storage::{RUNS_FILE, RUNS_TMP, read_partitions_file, verify_runs_file};
 
 const COPY_BUF: usize = 64 * 1024;
 const MANIFEST_NAME: &str = "manifest";
@@ -478,6 +478,17 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
                 format!("corrupt or unsupported partitions metadata: {e}"),
             ));
         }
+    }
+
+    if ro_root.exists(RUNS_TMP)? {
+        report.findings.push(DirFinding::new(
+            RUNS_TMP,
+            0,
+            "leftover temporary runs metadata file",
+        ));
+    }
+    if let Some(why) = verify_runs_file(&*ro_root, report.partitions)? {
+        report.findings.push(DirFinding::new(RUNS_FILE, 0, why));
     }
 
     let mut discovered_parts = BTreeSet::new();
@@ -1436,6 +1447,9 @@ fn backup_into(
         PARTITIONS_NAME,
         &mut buf,
     )?);
+    if ro_src.exists(RUNS_FILE)? {
+        files.push(copy_file_hashed(src, RUNS_FILE, dst, RUNS_FILE, &mut buf)?);
+    }
 
     for id in 0..count {
         let pname = format!("p{id:04}");

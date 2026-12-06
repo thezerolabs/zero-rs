@@ -372,6 +372,13 @@ impl Storage for NoReplicaSnapshots {
         self.0.check_partitions(partitions)
     }
 
+    fn runs(
+        &mut self,
+        build: &mut dyn FnMut(&zero_rs_runtime::RunBook) -> zero_rs_runtime::RunEntry,
+    ) -> Result<Option<zero_rs_runtime::RunBook>, StoreError> {
+        self.0.runs(build)
+    }
+
     fn check_routing(
         &mut self,
         partitions: u32,

@@ -296,6 +296,13 @@ impl Storage for MemStorage {
         Ok(())
     }
 
+    fn runs(
+        &mut self,
+        _build: &mut dyn FnMut(&zero_rs_runtime::RunBook) -> zero_rs_runtime::RunEntry,
+    ) -> Result<Option<zero_rs_runtime::RunBook>, StoreError> {
+        Ok(None)
+    }
+
     fn log(&mut self, _partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
         let log = self.log.reopen();
         if self.unmeasured {
@@ -858,7 +865,7 @@ fn to_end(sub: &mut Subscription<Ledger>) -> (Vec<u64>, Outcome<Ledger>) {
     let mut items = Vec::new();
     loop {
         match sub.recv_timeout(LONG) {
-            Ok(Some(Outcome::Push { position, .. })) => items.push(position.lsn.0),
+            Ok(Some(Outcome::Push { place, .. })) => items.push(place.lsn().0),
             Ok(Some(end)) => return (items, end),
             other => panic!("unexpected subscription event: {other:?}"),
         }

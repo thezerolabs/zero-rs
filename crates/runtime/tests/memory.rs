@@ -367,6 +367,13 @@ mod linux {
             self.inner.check_partitions(partitions)
         }
 
+        fn runs(
+            &mut self,
+            build: &mut dyn FnMut(&zero_rs_runtime::RunBook) -> zero_rs_runtime::RunEntry,
+        ) -> Result<Option<zero_rs_runtime::RunBook>, zr_core::StoreError> {
+            self.inner.runs(build)
+        }
+
         fn check_routing(
             &mut self,
             partitions: u32,

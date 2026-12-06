@@ -1154,6 +1154,7 @@ impl Served {
                             if let Some(idx) = client.active_resume.take() {
                                 self.resumes[idx].read_state = true;
                             }
+                            client.follow = Follow::new();
                             client.last_body = None;
                             false
                         }

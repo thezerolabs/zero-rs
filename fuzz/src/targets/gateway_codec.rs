@@ -284,7 +284,6 @@ pub fn seeds() -> Vec<Vec<u8>> {
             hash: 0x1234,
         }),
     )));
-    let _ = &subscribe_mark;
     let replies = [
         Reply::Accepted {
             position,
@@ -344,7 +343,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         },
     ];
     let mut seeds = Vec::new();
-    for message in [&command, &query, &subscribe] {
+    for message in [&command, &query, &subscribe, &subscribe_mark] {
         let mut bytes = vec![0];
         encode_message(message, &mut bytes);
         seeds.push(bytes);

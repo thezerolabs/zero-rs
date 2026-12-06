@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zero_rs_engine::{Caller, CaughtUp, Engine, EngineConfig, Outcome};
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, IdemKey, Lsn, PartitionId, Promise, QueryCtx,
+    App, ApplyCtx, CodecError, DecideCtx, IdemKey, Lsn, PartitionId, Position, Promise, QueryCtx,
     RefusalCode, Timer, Timestamp,
 };
 use zr_testkit::MemLog;
@@ -192,7 +192,7 @@ fn per_key_subscription_cap_refuses_and_counts_across_modes() {
     // Durable + Replicated + catching-up share the per-key cap of 3.
     e.subscribe(1, b"k");
     e.subscribe_with(2, b"k", Promise::Replicated);
-    e.subscribe_after(3, b"k", Lsn(0));
+    e.subscribe_after(3, b"k", Position::default());
     let out = settle(&mut e);
     assert_eq!(out.len(), 3);
     assert!(
@@ -213,7 +213,7 @@ fn per_key_subscription_cap_refuses_and_counts_across_modes() {
     assert_eq!(e.stats().key_subscription_refusals, 1);
 
     // Fourth catching-up subscription on the same key is also refused and counted.
-    e.subscribe_after(5, b"k", Lsn(0));
+    e.subscribe_after(5, b"k", Position::default());
     let (tok, outcome) = e.next_outcome().expect("refusal comes out immediately");
     assert_eq!(tok, 5);
     let refusal = outcome.refusal().expect("refused at per-key cap");
@@ -337,8 +337,8 @@ fn pushed_item_is_encoded_once_and_bytes_are_shared_by_every_subscriber() {
     for t in 32..64u64 {
         e.subscribe_with(t, b"topic", Promise::Replicated);
     }
-    e.subscribe_after(64, b"topic", Lsn(0));
-    e.subscribe_after(65, b"topic", Lsn(0));
+    e.subscribe_after(64, b"topic", Position::default());
+    e.subscribe_after(65, b"topic", Position::default());
     settle_drop(&mut e);
 
     let c1 = e.take_catch_up().expect("first catch-up job");

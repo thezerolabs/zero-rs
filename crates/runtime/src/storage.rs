@@ -284,8 +284,8 @@ const PARTITIONS_MAX: usize = 128;
 /// The file whose lock a runtime holds while its threads run.
 const LOCK: &str = "lock";
 /// The file recording the last [`MAX_RUN_BOOK`] single-node runs.
-const RUNS_FILE: &str = "runs";
-const RUNS_TMP: &str = "runs.tmp";
+pub(crate) const RUNS_FILE: &str = "runs";
+pub(crate) const RUNS_TMP: &str = "runs.tmp";
 const RUNS_MAGIC: [u8; 4] = *b"ZRUN";
 const RUNS_VERSION: u8 = 1;
 const RUNS_HEADER_LEN: usize = 16;
@@ -546,9 +546,8 @@ fn decode_run_book(buf: &[u8], expected_partitions: Option<u32>) -> RunBook {
     if body.len() != want_len {
         return lost("runs file length does not match its header");
     }
-    // A different partition count starts a fresh book cleanly.
     if expected_partitions.is_some_and(|want| want != partitions) {
-        return RunBook::default();
+        return lost("runs file partition count does not match this directory");
     }
     let mut runs = Vec::with_capacity(count);
     let mut off = RUNS_HEADER_LEN;
@@ -570,18 +569,56 @@ fn decode_run_book(buf: &[u8], expected_partitions: Option<u32>) -> RunBook {
     RunBook { runs, lost: None }
 }
 
+/// Validates `<root>/runs` without modifying `root`. Returns `Ok(None)` when
+/// the file is absent or decodes cleanly (matching `expected_partitions` when
+/// given), or `Ok(Some(reason))` when it is oversized, corrupt, unsupported,
+/// or mismatches the directory's partition count.
+pub(crate) fn verify_runs_file(
+    root: &dyn Dir,
+    expected_partitions: Option<u32>,
+) -> std::io::Result<Option<String>> {
+    if !root.exists(RUNS_FILE)? {
+        return Ok(None);
+    }
+    let file = match root.open(RUNS_FILE) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Ok(Some(format!("could not open runs file: {e}"))),
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let off = buf.len() as u64;
+        match file.read_at(off, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() + n > RUNS_MAX_BYTES {
+                    return Ok(Some("runs file exceeds maximum size".to_string()));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) => return Ok(Some(format!("could not read runs file: {e}"))),
+        }
+    }
+    Ok(decode_run_book(&buf, expected_partitions).lost)
+}
+
 /// Draws one non-zero 64-bit run nonce from `fill`.
 pub fn draw_run_nonce_from(
     fill: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>,
 ) -> std::io::Result<u64> {
+    const MAX_ATTEMPTS: usize = 64;
     let mut bytes = [0u8; 8];
-    loop {
+    for _ in 0..MAX_ATTEMPTS {
         fill(&mut bytes)?;
         let n = u64::from_le_bytes(bytes);
         if n != 0 {
             return Ok(n);
         }
     }
+    Err(std::io::Error::other(
+        "randomness source returned zero for every run nonce attempt",
+    ))
 }
 
 /// Draws one non-zero 64-bit run nonce from the operating system's source of

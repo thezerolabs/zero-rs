@@ -246,12 +246,11 @@ impl Log {
         self.entries[self.index_holding(pos)?].hash
     }
 
-    /// The view of the batch holding `pos`, if the batch is held and its
-    /// header is known.
+    /// The view of the batch holding `pos`, if the batch is held, intact, and
+    /// its header is known.
     pub fn view_at(&self, pos: u64) -> Option<u64> {
-        self.entries[self.index_holding(pos)?]
-            .header
-            .map(|h| h.view)
+        let entry = &self.entries[self.index_holding(pos)?];
+        entry.intact.then_some(entry.header?.view)
     }
 
     /// The highest position in `(above, min(upto, head)]` belonging to a batch
