@@ -795,7 +795,6 @@ struct Tidy {
     first: u64,
     pieces: VecDeque<Piece>,
     after: Option<After>,
-    open_repair: bool,
     follow_append: Option<(u64, Bytes)>,
     drop_copy: bool,
 }
@@ -918,24 +917,29 @@ enum Then {
         parked: Vec<(u64, park::Parked)>,
         kept_from_segs: u64,
         remove_park: Vec<u64>,
-        append: Option<(u64, Bytes, AppendAs)>,
+        append: Option<(u64, Bytes, AppendAs, Option<u64>)>,
     },
-    /// Appends a frame once the cut before it is durable.
+    /// Appends a frame once the cut before it is durable, optionally dropping
+    /// a temporary parked copy of `first` without counting it as removed.
     FollowAppend {
         first: u64,
         frame: Bytes,
         kind: AppendAs,
+        drop_park: Option<u64>,
     },
     /// Drops `firsts` from the park index, empties them in order, and
-    /// unlinks them.
+    /// unlinks them. `count` records whether they count toward `stats.removed`.
     RemovePark {
         firsts: Vec<u64>,
+        count: bool,
     },
     /// Cuts the segments after `after` once parked entries above `after` are
-    /// durably removed.
+    /// durably removed, then removes any remaining `remove_park` entries (such
+    /// as a headed parked copy that hid a damaged segment tail).
     CutSegments {
         after: u64,
         hidden_dup: bool,
+        remove_park: Vec<u64>,
     },
 }
 
@@ -1240,14 +1244,6 @@ impl SegmentStore {
             return Err(unsound("the superblock is of another cluster"));
         }
         let base = if trusted { state.base.0 } else { 0 };
-        // A superblock that is recovering says only where the log starts.
-        let bodies_from = if !trusted {
-            0
-        } else if state.recovering {
-            base.saturating_add(1)
-        } else {
-            state.commit_lsn.0.max(base).saturating_add(1)
-        };
         let layout = shape.layout;
         let unit = shape.unit();
         let n = shape.segment_units;
@@ -1255,6 +1251,21 @@ impl SegmentStore {
         // Sync the log directory so the park directory, if just made, is
         // durable.
         log.sync()?;
+        let park_has_files = park::has_files(&*park)?;
+        if park_has_files {
+            park.sync()?;
+        }
+        // A superblock that is recovering says only where the log starts.
+        // While the park holds any file, verify segment bodies from `base + 1`
+        // so a torn un-park, gap-fill, or overwrite below `commit_lsn` cannot
+        // pass as intact and cause the parked copy to be removed.
+        let bodies_from = if !trusted {
+            0
+        } else if state.recovering || park_has_files {
+            base.saturating_add(1)
+        } else {
+            state.commit_lsn.0.max(base).saturating_add(1)
+        };
         let mut seqs: Vec<u64> = log
             .list()?
             .iter()
@@ -1314,7 +1325,39 @@ impl SegmentStore {
             commit: (trusted && !state.recovering)
                 .then_some((state.commit_lsn.0, state.commit_chain_hash)),
         };
-        let classed = class_log_with(layout, n, &scans, &anchor).map_err(unsound)?;
+        let mut classed = class_log_with(layout, n, &scans, &anchor).map_err(unsound)?;
+        // If `base` advanced past a headed parked batch that hid an open
+        // headerless segment tail, do not keep the relabelled phantom batch at
+        // `base + 1`: restore the raw start and close it so `release(base)`
+        // clears both the segment tail and the parked copy together.
+        if park_has_files
+            && base > 0
+            && classed.open
+            && let Some(last) = classed.batches.last_mut()
+            && last.header.is_none()
+            && last.first == base.saturating_add(1)
+        {
+            let raw = class_log_with(layout, n, &scans, &Anchor::default()).map_err(unsound)?;
+            if raw.open
+                && let Some(raw_last) = raw.batches.last()
+                && raw_last.header.is_none()
+                && raw_last.seg == last.seg
+                && raw_last.at == last.at
+                && raw_last.first <= base
+            {
+                let fixed = scans[last.seg].header.is_some()
+                    || last.seg > 0
+                    || scans[0].items.iter().any(|it| {
+                        it.at < last.at
+                            && matches!(it.kind, ItemKind::Mark(_) | ItemKind::Frame { .. })
+                    });
+                if fixed && let Some(end) = park::headed_end(&*park, raw_last.first)? {
+                    last.first = raw_last.first;
+                    classed.open = false;
+                    classed.last = Some(end.min(base));
+                }
+            }
+        }
         // Where the units do not show the last batch to be one batch, the
         // superblock is not reported, and the replica recovers. Left as it
         // is on disk, it would be trusted again by a start after the first
@@ -1548,6 +1591,13 @@ impl SegmentStore {
         store.disk.files.clear();
 
         // The park, beside what the segments hold now.
+        let tail_faulty = classed
+            .batches
+            .iter()
+            .rev()
+            .find(|kept| kept.first > store.base)
+            .filter(|kept| !kept.intact)
+            .map(|kept| kept.first);
         let ends = park::Ends {
             base: store.base,
             closed: match (store.last, store.open) {
@@ -1556,6 +1606,7 @@ impl SegmentStore {
                 (None, _) => 0,
             },
             open_at: store.last.filter(|_| store.open),
+            tail_faulty,
         };
         let park_policy = store.disk.park_policy;
         let walked = park::walk(&*store.disk.park, &ends, true, park_policy, |first| {
@@ -1962,7 +2013,7 @@ impl SegmentStore {
         let Some(header) = parked.header else {
             return false;
         };
-        if self.open {
+        if self.open || self.is_hidden_tail(first) {
             let Some((si, bi)) = self
                 .segs
                 .iter()
@@ -2009,26 +2060,23 @@ impl SegmentStore {
         }
         let shape = self.disk.shape;
         let mut pieces = VecDeque::new();
-        let (after, open_repair, follow_append) = if self.open {
-            if let Some((ios, after)) = self.plan_repair(first, frame, true)? {
-                push_pieces(shape, ios, &mut pieces);
-                (Some(after), true, None)
-            } else {
-                let cut_ios = self.plan_cut(first.saturating_sub(1));
-                self.stats.removed = self.stats.removed.saturating_sub(1);
-                push_pieces(shape, cut_ios, &mut pieces);
-                (None, false, Some((first, Bytes::copy_from_slice(frame))))
-            }
+        // Always cut an open or faulty hidden segment tail before appending the
+        // parked replacement: writing in place ahead of an existing open end
+        // mark would let a torn frame close the open end before finishing.
+        let (after, follow_append) = if self.open || self.is_hidden_tail(first) {
+            let cut_ios = self.plan_cut(first.saturating_sub(1));
+            self.stats.removed = self.stats.removed.saturating_sub(1);
+            push_pieces(shape, cut_ios, &mut pieces);
+            (None, Some((first, Bytes::copy_from_slice(frame))))
         } else {
             let (ios, after) = self.plan_append_seg(first, frame, AppendAs::Unpark)?;
             push_pieces(shape, ios, &mut pieces);
-            (Some(after), false, None)
+            (Some(after), None)
         };
         self.tidy = Some(Tidy {
             first,
             pieces,
             after,
-            open_repair,
             follow_append,
             drop_copy: true,
         });
@@ -2109,12 +2157,7 @@ impl SegmentStore {
         }
         if tidy.pieces.is_empty() {
             if let Some(after) = tidy.after.take() {
-                let prev_over = self.stats.overwritten;
                 self.finish(after);
-                if tidy.open_repair {
-                    self.stats.overwritten = prev_over;
-                    tidy.open_repair = false;
-                }
             }
             if let Some((first, frame)) = tidy.follow_append.take() {
                 let (ios, after) = self.plan_append_seg(first, &frame, AppendAs::Unpark)?;
@@ -2249,26 +2292,48 @@ impl SegmentStore {
                 self.publish_park();
                 let ios = self.plan_cut(after);
                 self.stats.removed = self.stats.removed.saturating_sub(kept_from_segs);
-                let next = if let Some((first, frame, kind)) = append {
-                    Then::FollowAppend { first, frame, kind }
+                let next = if let Some((first, frame, kind, drop_park)) = append {
+                    Then::FollowAppend {
+                        first,
+                        frame,
+                        kind,
+                        drop_park,
+                    }
                 } else if remove_park.is_empty() {
                     Then::None
                 } else {
                     Then::RemovePark {
                         firsts: remove_park,
+                        count: true,
                     }
                 };
                 Ok(Some((ios, After::Nothing, next)))
             }
-            Then::FollowAppend { first, frame, kind } => {
+            Then::FollowAppend {
+                first,
+                frame,
+                kind,
+                drop_park,
+            } => {
                 let (ios, after) = self.plan_append_seg(first, &frame, kind)?;
-                Ok(Some((ios, after, Then::None)))
+                let next = match drop_park {
+                    Some(park_first) => Then::RemovePark {
+                        firsts: vec![park_first],
+                        count: false,
+                    },
+                    None => Then::None,
+                };
+                Ok(Some((ios, after, next)))
             }
-            Then::RemovePark { firsts } => {
-                self.drop_park(&firsts);
+            Then::RemovePark { firsts, count } => {
+                self.drop_park(&firsts, count);
                 Ok(Some((park::remove_ios(firsts), After::Nothing, Then::None)))
             }
-            Then::CutSegments { after, hidden_dup } => {
+            Then::CutSegments {
+                after,
+                hidden_dup,
+                remove_park,
+            } => {
                 self.disk.park_highest = self
                     .disk
                     .park_highest
@@ -2278,9 +2343,39 @@ impl SegmentStore {
                 if hidden_dup {
                     self.stats.removed = self.stats.removed.saturating_sub(1);
                 }
-                Ok(Some((ios, After::Nothing, Then::None)))
+                let next = if remove_park.is_empty() {
+                    Then::None
+                } else {
+                    Then::RemovePark {
+                        firsts: remove_park,
+                        count: true,
+                    }
+                };
+                Ok(Some((ios, After::Nothing, next)))
             }
         }
+    }
+
+    /// The last unreleased batch stored in the segments, skipping any trailing
+    /// empty segment.
+    fn last_seg_batch(&self) -> Option<Batch> {
+        self.segs
+            .iter()
+            .rev()
+            .find_map(|seg| seg.batches.last().copied())
+            .filter(|b| b.first > self.base)
+    }
+
+    /// Whether `first` is the segments' last unreleased batch and is hidden by
+    /// a headed copy in the park (either an open headerless tail or a faulty
+    /// closed tail).
+    fn is_hidden_tail(&self, first: u64) -> bool {
+        self.last_seg_batch().is_some_and(|b| b.first == first)
+            && self
+                .park
+                .entries
+                .get(&first)
+                .is_some_and(|p| p.header.is_some())
     }
 
     /// Releases through `upto` across both the segments and the park: a
@@ -2289,12 +2384,9 @@ impl SegmentStore {
     /// names go.
     fn plan_release(&mut self, upto: u64) -> Vec<Io> {
         let new_base = self.base.max(upto);
-        let hidden_dup = self.open
-            && self
-                .segs
-                .last()
-                .and_then(|seg| seg.batches.last())
-                .is_some_and(|b| b.first <= new_base && self.park.entries.contains_key(&b.first));
+        let hidden_dup = self
+            .last_seg_batch()
+            .is_some_and(|b| b.first <= new_base && self.is_hidden_tail(b.first));
         let (mut ios, hidden, _) = self.release(upto);
         let base = self.base;
         if self.park.entries.is_empty() {
@@ -2345,13 +2437,15 @@ impl SegmentStore {
     }
 
     /// Removes `firsts` from the in-memory park index before their files are
-    /// emptied, and counts them as removed.
-    fn drop_park(&mut self, firsts: &[u64]) {
+    /// emptied, and optionally counts them as removed.
+    fn drop_park(&mut self, firsts: &[u64], count: bool) {
         for first in firsts {
             self.park.entries.remove(first);
         }
         self.publish_park();
-        self.stats.removed += firsts.len() as u64;
+        if count {
+            self.stats.removed += firsts.len() as u64;
+        }
     }
 
     /// The last unreleased batch in the segments strictly before `(si, bi)`.
@@ -2510,7 +2604,7 @@ impl SegmentStore {
             if park_e.is_empty() {
                 return Ok(Some((Vec::new(), After::Nothing, Then::None)));
             }
-            self.drop_park(&park_e);
+            self.drop_park(&park_e, true);
             return Ok(Some((park::remove_ios(park_e), After::Nothing, Then::None)));
         };
         let cut = self.segs[si].batches[bi];
@@ -2525,12 +2619,9 @@ impl SegmentStore {
         }
         if tail.is_empty() {
             self.held.push(Held::Between { first, last });
-            let hidden_dup = self.open
-                && self
-                    .segs
-                    .last()
-                    .and_then(|seg| seg.batches.last())
-                    .is_some_and(|b| park_e.contains(&b.first));
+            let hidden_dup = self
+                .last_seg_batch()
+                .is_some_and(|b| park_e.contains(&b.first) && self.is_hidden_tail(b.first));
             let ios = self.plan_cut(cut.first.saturating_sub(1));
             if hidden_dup {
                 self.stats.removed = self.stats.removed.saturating_sub(1);
@@ -2538,7 +2629,10 @@ impl SegmentStore {
             let then = if park_e.is_empty() {
                 Then::None
             } else {
-                Then::RemovePark { firsts: park_e }
+                Then::RemovePark {
+                    firsts: park_e,
+                    count: true,
+                }
             };
             return Ok(Some((ios, After::Nothing, then)));
         }
@@ -2620,7 +2714,7 @@ impl SegmentStore {
                     parked,
                     kept_from_segs: tail.len() as u64,
                     remove_park: Vec::new(),
-                    append: Some((first, frame, AppendAs::Append)),
+                    append: Some((first, frame, AppendAs::Append, None)),
                 };
                 return Ok((ios, After::Nothing, then));
             }
@@ -2630,7 +2724,7 @@ impl SegmentStore {
             return Ok((ios, after, Then::None));
         };
         let seg_end = self.last.unwrap_or(self.base);
-        if !self.open && seg_end.checked_add(1) == Some(first) {
+        if !self.open && !self.is_hidden_tail(park_first) && seg_end.checked_add(1) == Some(first) {
             if header.last().0 >= park_first {
                 return Err(refuse("an append that reaches into the park"));
             }
@@ -2691,7 +2785,9 @@ impl SegmentStore {
         let seg_found = self.find(first);
         let seg_headed =
             seg_found.is_some_and(|(si, bi)| self.segs[si].batches[bi].header.is_some());
-        if !seg_headed && let Some(&parked) = self.park.entries.get(&first) {
+        if let Some(&parked) = self.park.entries.get(&first)
+            && (!seg_headed || parked.intact)
+        {
             return self.plan_park_repair(first, frame, parked, over);
         }
         self.plan_repair(first, frame, over)
@@ -2785,13 +2881,7 @@ impl SegmentStore {
             return Ok(None);
         };
         let batch = self.segs[si].batches[bi];
-        if batch.header.is_some()
-            || self
-                .park
-                .entries
-                .get(&first)
-                .is_some_and(|p| p.header.is_some())
-        {
+        if batch.header.is_some() || self.park.entries.contains_key(&first) {
             return Ok(None);
         }
         let shape = self.disk.shape;
@@ -2820,7 +2910,17 @@ impl SegmentStore {
             .range((first + 1)..)
             .next()
             .map(|(&at, _)| at);
-        if end.is_some_and(|end| last > end) || park_next.is_some_and(|next| last >= next) {
+        // An overflowing overwrite cannot split leftover units in place, so
+        // it must span the exact headerless run without dropping tail entries.
+        if end.is_some_and(|end| last != end)
+            || park_next.is_some_and(|next| {
+                if end.is_some() {
+                    last >= next
+                } else {
+                    last.checked_add(1) != Some(next)
+                }
+            })
+        {
             return Ok(None);
         }
         if !frame_fits(1, units, n) {
@@ -2839,42 +2939,46 @@ impl SegmentStore {
                 tail.push((seg.seq, b));
             }
         }
-        if tail.is_empty() {
-            if closes {
-                self.held.push(Held::Above {
-                    after: first.saturating_sub(1),
-                });
-            } else {
-                self.held.push(Held::Between { first, last: first });
-            }
-            self.held.push(Held::Writing {
-                first,
-                hash: header.hash(),
-            });
-            let ios = self.plan_cut(first.saturating_sub(1));
-            self.stats.removed = self.stats.removed.saturating_sub(1);
-            return Ok(Some((
-                ios,
-                After::Nothing,
-                Then::FollowAppend {
-                    first,
-                    frame,
-                    kind: AppendAs::Overwrite,
-                },
-            )));
+        if closes {
+            self.held.push(Held::Above { after: last });
         }
-        self.held.push(Held::Between { first, last: first });
         self.held.push(Held::Writing {
             first,
             hash: header.hash(),
         });
-        let (ios, parked) = self.park_tail(&tail)?;
+        // Park the replacement via a temporary part alongside any later
+        // segment batches before cutting so no crash ever leaves a gap at
+        // `first`.
+        let intact = check_batch(&frame).is_ok_and(|h| h == header);
+        let sector = record_for(&frame);
+        let mut ios = vec![Io::ParkPart {
+            first,
+            sector,
+            frame: frame.clone(),
+            mark: false,
+        }];
+        let mut parked = vec![(
+            first,
+            park::Parked {
+                header: Some(header),
+                intact,
+                bytes: BATCH_AT + frame.len() as u64,
+                since: self.stats.appended,
+            },
+        )];
+        let (tail_ios, tail_parked) = self.park_tail(&tail)?;
+        if tail_ios.is_empty() {
+            ios.push(Io::ParkSync);
+        } else {
+            ios.extend(tail_ios);
+        }
+        parked.extend(tail_parked);
         let then = Then::CutAfterPark {
             after: first.saturating_sub(1),
             parked,
             kept_from_segs: tail.len() as u64 + 1,
             remove_park: Vec::new(),
-            append: Some((first, frame, AppendAs::Overwrite)),
+            append: Some((first, frame, AppendAs::Overwrite, Some(first))),
         };
         Ok(Some((ios, After::Nothing, then)))
     }
@@ -3138,10 +3242,11 @@ impl SegmentStore {
                 }),
                 _,
             ) => (Some(h.last().0), Some(h.hash()), false),
-            (Some(_), Some(next)) if next.first.0.saturating_sub(1) == after => {
+            (Some(_), Some(next)) if cut.first.saturating_sub(1) == after => {
                 (Some(after), Some(next.parent), false)
             }
-            (Some(_), _) if cut.first.saturating_sub(1) > after => {
+            (Some(_), Some(_)) => (Some(after), self.known_hash_at(after), false),
+            (Some(_), None) if cut.first.saturating_sub(1) > after => {
                 (Some(after), self.known_hash_at(after), false)
             }
             (Some(kept), None) => (Some(kept.first), None, true),
@@ -3333,7 +3438,14 @@ impl SegmentStore {
             .collect();
         for (k, &(si, bi)) in places.iter().enumerate() {
             let batch = self.segs[si].batches[bi];
-            if batch.header.is_some() || batch.first > upto {
+            if batch.header.is_some()
+                || batch.first > upto
+                || self
+                    .park
+                    .entries
+                    .get(&batch.first)
+                    .is_some_and(|p| p.header.is_some())
+            {
                 continue;
             }
             let last = k + 1 == places.len();
@@ -3895,29 +4007,49 @@ impl SegmentStore {
                         .map(|(&at, _)| at)
                         .collect()
                 };
+                // A headed parked copy hiding a damaged segment tail stays
+                // until after `plan_cut(after)` so a crash in between never
+                // exposes the damaged tail.
+                let hidden = self
+                    .last_seg_batch()
+                    .map(|b| b.first)
+                    .filter(|f| above.contains(f) && self.is_hidden_tail(*f));
+                if let Some(h) = hidden {
+                    above.retain(|&f| f != h);
+                }
+                let deferred: Vec<u64> = hidden.into_iter().collect();
                 if !above.is_empty() {
                     // Highest first, so every crash leaves a prefix.
                     above.reverse();
-                    let hidden_dup = self.open
-                        && self
-                            .segs
-                            .last()
-                            .and_then(|seg| seg.batches.last())
-                            .is_some_and(|b| above.contains(&b.first));
-                    self.drop_park(&above);
+                    self.drop_park(&above, true);
                     pending.job = self.steps_job(
                         park::remove_ios(above),
                         After::Nothing,
-                        Then::CutSegments { after, hidden_dup },
+                        Then::CutSegments {
+                            after,
+                            hidden_dup: hidden.is_some(),
+                            remove_park: deferred,
+                        },
                     )?;
                     return Ok(None);
                 }
                 let cut_ios = self.plan_cut(after);
-                if cut_ios.is_empty() {
+                if hidden.is_some() {
+                    self.stats.removed = self.stats.removed.saturating_sub(1);
+                }
+                let then = if deferred.is_empty() {
+                    Then::None
+                } else {
+                    Then::RemovePark {
+                        firsts: deferred,
+                        count: true,
+                    }
+                };
+                if cut_ios.is_empty() && matches!(then, Then::None) {
                     self.disk.parked.clear();
                     return Ok(Some(DiskDone::Done));
                 }
-                pending.job = self.steps_job(cut_ios, After::Nothing, Then::None)?;
+                pending.job = self.steps_job(cut_ios, After::Nothing, then)?;
                 Ok(None)
             }
             Job::Steps {
@@ -4117,10 +4249,14 @@ impl SegmentStore {
     fn read(&mut self, first: u64) -> io::Result<DiskDone> {
         self.stats.read += 1;
         let found = self.find(first);
-        // A parked batch stands in for one of the segments whose header is
-        // lost.
+        // A parked batch stands in for a headerless or faulty segment tail.
         let headed = found.is_some_and(|(si, bi)| self.segs[si].batches[bi].header.is_some());
-        if !headed && self.park.entries.contains_key(&first) {
+        if self
+            .park
+            .entries
+            .get(&first)
+            .is_some_and(|p| !headed || p.intact)
+        {
             match self.disk.park.open(&batch_file(first)) {
                 Ok(file) => {
                     let bytes = read_all(&*file)?;
@@ -4329,6 +4465,16 @@ impl SegmentReader {
                 Got::Nothing => {}
                 Got::Bad(..) if !matches!(got, Got::Nothing) => {}
                 there => got = there,
+            }
+            // Background un-park publishes the segment copy before dropping
+            // and emptying the park copy: if the park raced past our first
+            // segment probe, re-check the segments once.
+            if !matches!(got, Got::Hit(_)) {
+                self.resolve(lsn)?;
+                let retry = self.attempt(lsn)?;
+                if matches!(retry, Got::Hit(_)) {
+                    got = retry;
+                }
             }
         }
         match got {
@@ -11741,6 +11887,553 @@ mod tests {
             drop(store);
             let (_, found, _) = boot_n(&disk, 32);
             assert_eq!(report(&found), want(&[f1, f2, f3_new]));
+        }
+    }
+
+    #[test]
+    fn a_start_keeps_an_intact_parked_copy_over_a_torn_committed_segment_tail() {
+        let disk = formatted(1410);
+        let (mut store, _, _) = boot_n(&disk, 64);
+        let (f1, h1) = frame(1, 0, b"one");
+        // Multi-unit frame spanning > 1 unit so unit 0 holds a valid header
+        // while a later unit can be torn below `commit_lsn`.
+        let payload = vec![0x42u8; UNIT as usize * 3];
+        let (f2, h2) = frame(2, h1, &payload);
+        let (f3, h3) = frame(3, h2, b"three");
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 1,
+                frame: f1.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 2,
+                frame: f2.clone(),
+            }),
+            DiskDone::Done
+        );
+        let sb = SuperblockState {
+            cluster_id: 9,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: Lsn(3),
+            commit_chain_hash: h3,
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
+        let (seq, a2, u2) = place(&store, 2);
+        assert!(u2 >= 3);
+        drop(store);
+
+        // Park an intact copy of 2, then corrupt a body unit of 2 in the
+        // segment (leaving unit 0's header intact below `commit_lsn = 3`).
+        park_at(&disk, 2, Some(&f2));
+        assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(a2 + 2) * UNIT + 32, 0xff));
+        disk.crash();
+
+        let (mut store, found, _) = boot_n(&disk, 64);
+        assert_eq!(report(&found), want(&[f1.clone(), f2.clone()]));
+        assert_eq!(
+            store.run(DiskOp::Read { first: 2 }),
+            DiskDone::Read(Some(f2.clone()))
+        );
+        assert!(parked_bytes(&disk, 2).is_some());
+        let mut reader = store.reader();
+        assert_eq!(reader.batch(2).unwrap().unwrap().first.0, 2);
+        assert_eq!(&reader.frame[..], &f2[..]);
+
+        // Appending 3 while 2 is a hidden faulty tail routes to the park cleanly.
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 3,
+                frame: f3.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert!(drain_tidy(&mut store) > 0);
+        assert_eq!(parked_bytes(&disk, 2), None);
+        assert_eq!(parked_bytes(&disk, 3), None);
+        drop(store);
+        let (_, found, _) = boot_n(&disk, 64);
+        assert_eq!(report(&found), want(&[f1, f2, f3]));
+    }
+
+    #[test]
+    fn a_crash_during_hidden_open_tail_unpark_never_drops_the_parked_copy() {
+        // Use a payload exceeding TIDY_CHUNK (64 KiB) so un-parking writes
+        // unit 0 in an earlier piece than the final unit.
+        let big = vec![0x77u8; TIDY_CHUNK + UNIT as usize * 2];
+        let setup = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 64);
+            let (f1, h1) = frame(1, 0, b"one");
+            let (f2, h2) = frame(2, h1, &big);
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 1,
+                    frame: f1.clone(),
+                }),
+                DiskDone::Done
+            );
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 2,
+                    frame: f2.clone(),
+                }),
+                DiskDone::Done
+            );
+            let (seq, a2, u2) = place(&store, 2);
+            drop(store);
+            // Corrupt 2's header and covering mark so segments end with an
+            // open headerless tail at 2, while the park holds intact 2.
+            assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(a2) * UNIT + 8, 0x01));
+            assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(a2 + u2) * UNIT + 8, 0x01));
+            park_at(&disk, 2, Some(&f2));
+            let sb = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(2),
+                commit_chain_hash: h2,
+                ..SuperblockState::default()
+            };
+            let mut s = Superblock::open(disk.dir(META)).unwrap();
+            s.write(&sb).unwrap();
+            drop(s);
+            disk.crash();
+            (disk, f1, f2)
+        };
+
+        for stop in 0.. {
+            let (disk, f1, f2) = setup(1420);
+            let (mut store, found, _) = boot_n(&disk, 64);
+            assert_eq!(
+                report(&found),
+                want(&[f1.clone(), f2.clone()]),
+                "stop {stop}"
+            );
+            let mut ran = 0usize;
+            let mut drained = false;
+            while ran < stop {
+                let Some(mut pending) = store.begin_tidy() else {
+                    drained = true;
+                    break;
+                };
+                loop {
+                    if let Some(done) = store.step(&mut pending) {
+                        assert_eq!(done, DiskDone::Done, "stop {stop} piece {ran}");
+                        break;
+                    }
+                    if pending.waiting() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                ran += 1;
+            }
+            if ran == stop && store.begin_tidy().is_none() {
+                drained = true;
+            }
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot_n(&disk, 64);
+            assert_eq!(report(&found), want(&[f1, f2]), "stop {stop}");
+            if drained {
+                assert_eq!(parked_bytes(&disk, 2), None, "stop {stop}");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_torn_unrecorded_gap_append_in_the_park_is_dropped() {
+        let disk = formatted(1430);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 2, b"seg");
+        let h2 = check_batch(&frames[1]).unwrap().hash();
+        let (f4, _) = frame(4, h2, b"gap-torn");
+        let (f6, _) = frame(6, 0x66, b"later-intact");
+        drop(store);
+        park_raw(&disk, 4, &[&[0; 512][..], &f4[..f4.len() - 1]].concat());
+        park_at(&disk, 6, Some(&f6));
+        disk.crash();
+
+        let (_, found, stats) = boot(&disk);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, true, true), (6, true, true)]
+        );
+        assert_eq!(stats.dropped, 1);
+        assert_eq!(stats.faulty, 0);
+        assert_eq!(parked_bytes(&disk, 4), None);
+        assert!(parked_bytes(&disk, 6).is_some());
+    }
+
+    #[test]
+    fn releasing_across_a_headed_parked_batch_hiding_an_open_tail_leaves_no_phantom_batch() {
+        let setup = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 16);
+            let (f1, h1) = frame(1, 0, b"one");
+            let (f2, h2) = batch(2, h1, &[&b"two"[..], &b"three"[..]]);
+            let (f4, _) = frame(4, h2, b"four");
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 1,
+                    frame: f1.clone(),
+                }),
+                DiskDone::Done
+            );
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 2,
+                    frame: f2.clone(),
+                }),
+                DiskDone::Done
+            );
+            let (seq, a2, u2) = place(&store, 2);
+            drop(store);
+            assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(a2) * UNIT + 8, 0x01));
+            assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(a2 + u2) * UNIT + 8, 0x01));
+            park_at(&disk, 2, Some(&f2));
+            park_at(&disk, 4, Some(&f4));
+            disk.crash();
+            (disk, h2, f4)
+        };
+
+        // In-memory release across hidden open tail at 2 (2..=3), also with a
+        // trailing empty segment entry present.
+        {
+            let (disk, h2, f4) = setup(1440);
+            let (mut store, found, _) = boot_n(&disk, 16);
+            assert_eq!(
+                found_as(&found),
+                vec![(1, true, true), (2, true, true), (4, true, true)]
+            );
+            assert_eq!(store.run(DiskOp::Superblock(based(3, h2))), DiskDone::Done);
+            assert_eq!(store.run(DiskOp::Release { upto: 3 }), DiskDone::Done);
+            assert_eq!(store.stats().released, 2);
+            assert!(!store.open);
+            assert_eq!(store.last, None);
+            assert_eq!(parked_bytes(&disk, 2), None);
+            assert!(parked_bytes(&disk, 4).is_some());
+            assert!(drain_tidy(&mut store) > 0);
+            drop(store);
+            let (_, found, _) = boot_n(&disk, 16);
+            assert_eq!(report(&found), want(&[f4]));
+        }
+
+        // Crash after advancing superblock base to 3 before Release ran.
+        {
+            let (disk, h2, f4) = setup(1441);
+            let (mut store, _, _) = boot_n(&disk, 16);
+            assert_eq!(store.run(DiskOp::Superblock(based(3, h2))), DiskDone::Done);
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot_n(&disk, 16);
+            assert_eq!(report(&found), want(&[f4]));
+            assert_eq!(parked_bytes(&disk, 2), None);
+        }
+
+        // Empty trailing segment still counts a hidden tail only once on release.
+        {
+            let (disk, h2, f4) = setup(1442);
+            let (mut store, _, _) = boot_n(&disk, 16);
+            let next_seq = store.fresh_from;
+            store.fresh_from += 1;
+            let _ = disk.dir(LOG).create(&segment_file(next_seq)).unwrap();
+            disk.dir(LOG).sync().unwrap();
+            store.segs.push(Seg {
+                seq: next_seq,
+                first: 4,
+                batches: Vec::new(),
+                index: SegIndex::of(next_seq, 4, &[], 16),
+            });
+            assert_eq!(store.run(DiskOp::Superblock(based(3, h2))), DiskDone::Done);
+            assert_eq!(store.run(DiskOp::Release { upto: 3 }), DiskDone::Done);
+            assert_eq!(store.stats().released, 2);
+            assert_eq!(parked_bytes(&disk, 2), None);
+            drop(store);
+            let (_, found, _) = boot_n(&disk, 16);
+            assert_eq!(report(&found), want(&[f4]));
+        }
+    }
+
+    #[test]
+    fn a_reader_retries_segments_when_unpark_removes_a_parked_copy_mid_lookup() {
+        let disk = formatted(1450);
+        let (mut store, _, _) = boot_n(&disk, 16);
+        let frames = append(&mut store, 4, b"read");
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 2, last: 2 }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 2,
+                frame: frames[1].clone(),
+            }),
+            DiskDone::Done
+        );
+        let check_lsn = |r: &mut SegmentReader, lsn: u64| {
+            let mut got = Vec::new();
+            let next = r
+                .read(Lsn(lsn), 1, &mut |at, bytes| {
+                    assert_eq!(at, Lsn(lsn));
+                    got.push(bytes.to_vec());
+                    Ok(())
+                })
+                .expect("reader saw error during tidy");
+            assert_eq!(next, Lsn(lsn + 1), "reader missed batch {lsn}");
+            assert_eq!(got, vec![b"read".to_vec()], "lsn {lsn}");
+        };
+        let mut reader = store.reader();
+        while let Some(mut pending) = store.begin_tidy() {
+            loop {
+                for lsn in 1..=4u64 {
+                    check_lsn(&mut reader, lsn);
+                }
+                if let Some(done) = store.step(&mut pending) {
+                    assert_eq!(done, DiskDone::Done);
+                    break;
+                }
+                if pending.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        // A reader whose cached segment stopped before batch 3 still reads 3
+        // once un-park publishes it into the segments.
+        let mut stale = store.reader();
+        check_lsn(&mut stale, 1);
+        check_lsn(&mut stale, 3);
+        // Concurrent readers during un-park see zero misses or corrupt errors.
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 2, last: 2 }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 2,
+                frame: frames[1].clone(),
+            }),
+            DiskDone::Done
+        );
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = done.clone();
+        let mut bg = store.reader();
+        let handle = std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                for lsn in 1..=4u64 {
+                    check_lsn(&mut bg, lsn);
+                }
+            }
+        });
+        assert!(drain_tidy(&mut store) > 0);
+        done.store(true, std::sync::atomic::Ordering::Release);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn an_overflowing_overwrite_rejects_short_runs_and_keeps_the_batch_across_every_crash() {
+        // Case 1: short overflowing overwrite of a multi-position headerless
+        // run (2..=4) is refused without dropping 3..=4.
+        {
+            let disk = formatted(1460);
+            let (mut store, _, _) = boot_n(&disk, 32);
+            let (f1, h1) = frame(1, 0, b"one");
+            let (f2, h2) = frame(2, h1, b"two");
+            let (f3, h3) = frame(3, h2, b"three");
+            let (f4, h4) = frame(4, h3, b"four");
+            let (f5, _) = frame(5, h4, b"five");
+            for (first, f) in [(1, &f1), (2, &f2), (3, &f3), (4, &f4), (5, &f5)] {
+                assert_eq!(
+                    store.run(DiskOp::Append {
+                        first,
+                        frame: f.clone(),
+                    }),
+                    DiskDone::Done
+                );
+            }
+            let (seq, a2, _) = place(&store, 2);
+            let (_, a5, _) = place(&store, 5);
+            drop(store);
+            for unit in a2..a5 {
+                assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(unit) * UNIT + 8, 0x01));
+            }
+            let (mut store, found, _) = boot_n(&disk, 32);
+            assert_eq!(
+                found_as(&found),
+                vec![(1, true, true), (2, false, false), (5, true, true)]
+            );
+            let big_short = vec![0x99u8; UNIT as usize * 8];
+            let (over2, _) = frame(2, h1, &big_short);
+            assert_eq!(
+                store.run(DiskOp::Overwrite {
+                    first: 2,
+                    frame: over2,
+                }),
+                DiskDone::Refused
+            );
+            drop(store);
+            let (_, found, _) = boot_n(&disk, 32);
+            assert_eq!(
+                found_as(&found),
+                vec![(1, true, true), (2, false, false), (5, true, true)]
+            );
+        }
+
+        // Case 2: full overflowing overwrite in the middle and at the open tail
+        // never leaves a gap at `first` across any crash point.
+        for with_tail in [false, true] {
+            let big = vec![0x55u8; UNIT as usize * 4];
+            let setup = || {
+                let disk = formatted(if with_tail { 1462 } else { 1461 });
+                let (mut store, _, _) = boot_n(&disk, 32);
+                let (f1, h1) = frame(1, 0, b"one");
+                let (f2, h2) = frame(2, h1, b"two");
+                let (f3, _) = frame(3, h2, b"three");
+                assert_eq!(
+                    store.run(DiskOp::Append {
+                        first: 1,
+                        frame: f1.clone(),
+                    }),
+                    DiskDone::Done
+                );
+                assert_eq!(
+                    store.run(DiskOp::Append {
+                        first: 2,
+                        frame: f2.clone(),
+                    }),
+                    DiskDone::Done
+                );
+                if with_tail {
+                    assert_eq!(
+                        store.run(DiskOp::Append {
+                            first: 3,
+                            frame: f3.clone(),
+                        }),
+                        DiskDone::Done
+                    );
+                }
+                let (seq, a2, u2) = place(&store, 2);
+                drop(store);
+                assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(a2) * UNIT + 8, 0x01));
+                assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(a2 + u2) * UNIT + 8, 0x01));
+                disk.crash();
+                let (over2, _) = frame(2, h1, &big);
+                (disk, f1, over2, f3)
+            };
+            for stop in 0.. {
+                let (disk, f1, over2, f3) = setup();
+                let (mut store, _, _) = boot_n(&disk, 32);
+                let mut pending = store.begin(DiskOp::Overwrite {
+                    first: 2,
+                    frame: over2.clone(),
+                });
+                let mut done = false;
+                for _ in 0..stop {
+                    if let Some(res) = store.step(&mut pending) {
+                        assert_eq!(res, DiskDone::Done);
+                        done = true;
+                        break;
+                    }
+                    if pending.waiting() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                drop(store);
+                disk.crash();
+                let (_, found, _) = boot_n(&disk, 32);
+                assert!(
+                    found.batches.iter().any(|b| b.first == 2),
+                    "with_tail={with_tail} stop={stop}: batch 2 disappeared: {:?}",
+                    found_as(&found)
+                );
+                if with_tail {
+                    assert!(
+                        found.batches.iter().any(|b| b.first == 3 && b.intact),
+                        "with_tail={with_tail} stop={stop}: batch 3 lost"
+                    );
+                }
+                if done {
+                    let expected = if with_tail {
+                        vec![f1, over2, f3]
+                    } else {
+                        vec![f1, over2]
+                    };
+                    assert_eq!(report(&found), want(&expected));
+                    assert_eq!(parked_bytes(&disk, 2), None);
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncating_a_hidden_open_tail_cuts_the_segment_before_emptying_the_parked_copy() {
+        let setup = || {
+            let disk = formatted(1470);
+            let (mut store, _, _) = boot_n(&disk, 16);
+            let (f1, h1) = frame(1, 0, b"one");
+            let (f2, h2) = frame(2, h1, b"two");
+            let (f3, _) = frame(3, h2, b"three");
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 1,
+                    frame: f1.clone(),
+                }),
+                DiskDone::Done
+            );
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 2,
+                    frame: f2.clone(),
+                }),
+                DiskDone::Done
+            );
+            let (seq, a2, u2) = place(&store, 2);
+            drop(store);
+            assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(a2) * UNIT + 8, 0x01));
+            assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(a2 + u2) * UNIT + 8, 0x01));
+            park_at(&disk, 2, Some(&f2));
+            park_at(&disk, 3, Some(&f3));
+            disk.crash();
+            disk
+        };
+
+        for stop in 0.. {
+            let disk = setup();
+            let (mut store, _, _) = boot_n(&disk, 16);
+            let mut pending = store.begin(DiskOp::Truncate { after: 1 });
+            let mut done = false;
+            for _ in 0..stop {
+                if let Some(res) = store.step(&mut pending) {
+                    assert_eq!(res, DiskDone::Done);
+                    done = true;
+                    break;
+                }
+                if pending.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot_n(&disk, 16);
+            let got = found_as(&found);
+            assert!(
+                got == vec![(1, true, true)]
+                    || got == vec![(1, true, true), (2, true, true)]
+                    || got == vec![(1, true, true), (2, true, true), (3, true, true)],
+                "stop {stop}: damaged open tail exposed: {got:?}"
+            );
+            if done {
+                assert_eq!(got, vec![(1, true, true)]);
+                assert_eq!(parked_bytes(&disk, 2), None);
+                assert_eq!(parked_bytes(&disk, 3), None);
+                break;
+            }
         }
     }
 }

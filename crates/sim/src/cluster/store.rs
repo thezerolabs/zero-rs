@@ -153,6 +153,8 @@ pub struct ReplicaStore {
     appending: bool,
     /// Whether one un-park piece is granted next after a reported append.
     grant_tidy: bool,
+    /// Whether `DiskDone::Failed` has already been reported to the replica.
+    failed_told: bool,
 }
 
 /// What a store began, or answered, that the check of cuts follows
@@ -254,6 +256,7 @@ impl ReplicaStore {
             tidying: false,
             appending: false,
             grant_tidy: false,
+            failed_told: false,
         };
         Ok((store, boot, stats))
     }
@@ -261,7 +264,7 @@ impl ReplicaStore {
     /// Takes an operation at time `now`. It starts at once if nothing else
     /// is under way.
     pub fn give(&mut self, op: DiskOp, now: Nanos) {
-        if self.stopped() {
+        if self.failed_told {
             return;
         }
         self.queue.push_back(op);
@@ -396,6 +399,9 @@ impl ReplicaStore {
         }
         self.due = None;
         if std::mem::take(&mut self.tidying) {
+            if done == DiskDone::Failed {
+                self.grant_tidy = false;
+            }
             self.start_next(now);
             return None;
         }
@@ -417,6 +423,7 @@ impl ReplicaStore {
             }
         }
         if done == DiskDone::Failed {
+            self.failed_told = true;
             self.queue.clear();
         } else {
             self.start_next(now);
@@ -466,18 +473,20 @@ impl ReplicaStore {
             }
             _ => None,
         };
-        match &op {
-            DiskOp::Append { first, frame }
-            | DiskOp::Replace { first, frame }
-            | DiskOp::Overwrite { first, frame } => {
-                let last = decode_batch_header(frame).map_or(u64::MAX, |h| h.last().0);
-                self.steps.push(Step::Writes {
-                    first: *first,
-                    last,
-                });
+        if !self.stopped() {
+            match &op {
+                DiskOp::Append { first, frame }
+                | DiskOp::Replace { first, frame }
+                | DiskOp::Overwrite { first, frame } => {
+                    let last = decode_batch_header(frame).map_or(u64::MAX, |h| h.last().0);
+                    self.steps.push(Step::Writes {
+                        first: *first,
+                        last,
+                    });
+                }
+                DiskOp::Truncate { after } => self.cutting = Some(*after),
+                _ => {}
             }
-            DiskOp::Truncate { after } => self.cutting = Some(*after),
-            _ => {}
         }
         let ((), stalled) = self.on_disk(now, |inner| match inner {
             Inner::Batches { store, pending, .. } => *pending = Some(store.begin(op)),
@@ -1076,5 +1085,102 @@ mod tests {
         assert_eq!(place_of(&disk, store, 4, 200), None);
         assert_eq!(place_of(&disk, store, 4, BATCH_AT + 4096), None);
         assert_eq!(place_of(&disk, store, 9, BATCH_AT), None);
+    }
+
+    #[test]
+    fn a_failed_background_tidy_piece_surfaces_failure_to_the_replica() {
+        let setup = |seed: u64| {
+            let shape = Shape::new(4096, 16, LogSecret::new(77), SIM_CLUSTER).unwrap();
+            let kind = LogStore::Segments(shape);
+            let disk = SimDisk::new(seed, SimClock::new(0));
+            ReplicaStore::format(&disk, kind, SIM_CLUSTER, 0).unwrap();
+            let (mut s, _, _) = ReplicaStore::boot(&disk, kind, 1, (10, 10)).unwrap();
+            let (f1, h1) = frame(1, 0, &[b"one"]);
+            let (f2, h2) = frame(2, h1, &[b"two"]);
+            let (f3, h3) = frame(3, h2, &[b"three"]);
+            let (f4, _) = frame(4, h3, &[b"four"]);
+            s.give(
+                DiskOp::Append {
+                    first: 1,
+                    frame: f1,
+                },
+                0,
+            );
+            s.give(
+                DiskOp::Append {
+                    first: 2,
+                    frame: f2.clone(),
+                },
+                0,
+            );
+            s.give(
+                DiskOp::Append {
+                    first: 3,
+                    frame: f3,
+                },
+                0,
+            );
+            assert_eq!(finish(&mut s), vec![DiskDone::Done; 3]);
+            // Remove 2 (parks 3), then re-append 2 so background tidy has work.
+            s.give(DiskOp::Remove { first: 2, last: 2 }, 100);
+            assert_eq!(finish(&mut s), vec![DiskDone::Done]);
+            s.give(
+                DiskOp::Append {
+                    first: 2,
+                    frame: f2,
+                },
+                200,
+            );
+            // Step until the append of 2 completes and the tidy piece begins.
+            let mut now = 200;
+            loop {
+                now = s.due().unwrap();
+                if let Some(done) = s.advance(now) {
+                    assert_eq!(done, DiskDone::Done);
+                    break;
+                }
+            }
+            assert!(s.tidying, "expected background tidy piece to be scheduled");
+            (disk, s, now, f4)
+        };
+
+        // Case 1: queue empty during tidy failure; the next submitted op gets Failed.
+        {
+            let (disk, mut s, now, f4) = setup(81);
+            disk.fail_next_writes_in(CLUSTER_LOG_DIR, 1);
+            disk.fail_next_syncs_in(CLUSTER_LOG_DIR, 1);
+            let due = s.due().unwrap();
+            assert_eq!(s.advance(due), None);
+            assert!(s.stopped());
+            s.give(
+                DiskOp::Append {
+                    first: 4,
+                    frame: f4.clone(),
+                },
+                due.max(now),
+            );
+            s.give(DiskOp::Read { first: 1 }, due.max(now));
+            assert_eq!(finish(&mut s), vec![DiskDone::Failed]);
+            // Once Failed was reported, further ops are ignored.
+            s.give(DiskOp::Read { first: 1 }, due + 100);
+            assert!(s.due().is_none());
+        }
+
+        // Case 2: ops already queued when tidy fails receive one Failed and drain the queue.
+        {
+            let (disk, mut s, now, f4) = setup(82);
+            s.give(
+                DiskOp::Append {
+                    first: 4,
+                    frame: f4,
+                },
+                now,
+            );
+            s.give(DiskOp::Read { first: 1 }, now);
+            disk.fail_next_writes_in(CLUSTER_LOG_DIR, 1);
+            disk.fail_next_syncs_in(CLUSTER_LOG_DIR, 1);
+            assert_eq!(finish(&mut s), vec![DiskDone::Failed]);
+            assert!(s.stopped());
+        }
     }
 }

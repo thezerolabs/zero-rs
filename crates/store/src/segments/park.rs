@@ -130,6 +130,31 @@ pub(super) struct Ends {
     /// The first position of the segments' last batch, where nothing says
     /// where it ends.
     pub(super) open_at: Option<u64>,
+    /// The first position of the segments' last unreleased batch when that
+    /// batch failed its checks (so an intact parked copy at the same position
+    /// must stay rather than be removed as a copy).
+    pub(super) tail_faulty: Option<u64>,
+}
+
+/// Whether `dir` holds any batch file, including empty files left by a crash.
+pub(super) fn has_files(dir: &dyn Dir) -> io::Result<bool> {
+    Ok(dir.list()?.iter().any(|name| batch_of(name).is_some()))
+}
+
+/// If `dir` holds a batch file named `first` with an intact header (from a
+/// whole frame or persist record), returns the last position that header names.
+pub(super) fn headed_end(dir: &dyn Dir, first: u64) -> io::Result<Option<u64>> {
+    let file = match dir.open(&batch_file(first)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bytes = read_all(&*file)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let (header, _) = classify_frame(first, &bytes);
+    Ok(header.map(|h| h.last().0))
 }
 
 /// What a start does about the park, and what the park holds after.
@@ -291,6 +316,9 @@ pub(super) fn walk(
                 walked.hidden = Some(first);
             }
             entry.header.is_none()
+        } else if ends.tail_faulty == Some(first) && entry.intact {
+            walked.hidden = Some(first);
+            false
         } else if end.is_some_and(|end| end <= held) {
             true
         } else if first <= held {
