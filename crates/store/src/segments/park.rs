@@ -14,11 +14,11 @@ use super::{Io, unsound};
 #[cfg(test)]
 use crate::batches::files::record_for;
 use crate::batches::files::{classify_frame, copy_into_part, sector_of};
-use crate::batches::mark::{MARK, MarkPolicy, MarkRead, read_mark};
+use crate::batches::mark::{DoubtMark, MARK, MarkPolicy, MarkRead, read_mark};
 use crate::batches::{
     BATCH_AT, SECTOR, SPARE_MARK, batch_file, batch_of, part_file, part_of, read_all,
 };
-use crate::util::no_room;
+use crate::util::{no_room, remove_if_present};
 
 /// The name of the park's directory inside the log's directory.
 pub(super) const PARK: &str = "park";
@@ -265,7 +265,7 @@ pub(super) fn walk(
             non_empty.push(first);
         }
     }
-    let mark_read = read_mark(dir)?;
+    let mut mark_read = read_mark(dir)?;
     if mark_read.unread {
         walked.marks_unread += 1;
     }
@@ -298,49 +298,12 @@ pub(super) fn walk(
         .collect();
     let base = ends.base;
     let after = base.saturating_add(1);
-    let mut relabelled_from: Option<u64> = None;
-    let mut relabelled_copied_from: Option<u64> = None;
-    let mut relabelled_uncopied = false;
-    if let Some(i) = entries.iter().rposition(|e| e.first <= base)
-        && entries[i].header.is_none()
-        && ends_of[i].is_none_or(|end| end > base)
-    {
-        let from = entries[i].first;
-        let mark = match policy {
-            MarkPolicy::Every => true,
-            MarkPolicy::BelowHighest => highest.is_some_and(|hi| after <= hi),
-            MarkPolicy::None => false,
-        };
-        if mark_read.set.contains(&from) {
-            let bytes = read_all(&*dir.open(&batch_file(from))?)?;
-            match copy_into_part(dir, after, None, &bytes) {
-                Ok(copied_len) => {
-                    dir.rename(&part_file(after), &batch_file(after))?;
-                    walked.ios.push(Io::ParkSync);
-                    entries[i].bytes = copied_len;
-                    relabelled_copied_from = Some(from);
-                    walked.in_doubt += 1;
-                }
-                Err(e) if no_room(&e) => {
-                    walked.ios.push(Io::ParkRename {
-                        from,
-                        to: after,
-                        mark,
-                    });
-                    entries[i].intact = false;
-                    relabelled_uncopied = true;
-                    walked.uncopied += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
-            walked.ios.push(Io::ParkRename {
-                from,
-                to: after,
-                mark,
-            });
-        }
-        relabelled_from = Some(from);
+    let relabel_idx = (base < u64::MAX)
+        .then(|| entries.iter().rposition(|e| e.first <= base))
+        .flatten()
+        .filter(|&i| entries[i].header.is_none() && ends_of[i].is_none_or(|end| end > base));
+    let relabelled_from = relabel_idx.map(|i| entries[i].first);
+    if let Some(i) = relabel_idx {
         entries[i].first = after;
         entries[i].relabelled = true;
     }
@@ -373,13 +336,78 @@ pub(super) fn walk(
             false
         };
         if copy {
-            gone.push(first);
+            let disk_first = if entry.relabelled {
+                relabelled_from.unwrap_or(first)
+            } else {
+                first
+            };
+            gone.push(disk_first);
         } else {
             kept.push(entry);
         }
     }
+    let mut relabelled_copied_from: Option<u64> = None;
+    let mut relabelled_uncopied = false;
+    let mut relabel_kept = false;
+    if let Some(from) = relabelled_from
+        && let Some(entry) = kept.iter_mut().find(|e| e.relabelled)
+    {
+        relabel_kept = true;
+        if mark_read.set.contains(&from) {
+            let bytes = read_all(&*dir.open(&batch_file(from))?)?;
+            match copy_into_part(dir, after, None, &bytes) {
+                Ok(copied_len) => {
+                    let mut dm = DoubtMark::default();
+                    dm.seed(&mark_read);
+                    let had_from = dm.contains(from);
+                    if let Err(e) = dm.add_replacing(dir, from, after) {
+                        let _ = remove_if_present(dir, &part_file(after));
+                        return Err(e);
+                    }
+                    if let Err(e) = dir.rename(&part_file(after), &batch_file(after)) {
+                        if had_from && !dm.contains(from) {
+                            let _ = dm.add_replacing(dir, after, from);
+                        }
+                        let _ = remove_if_present(dir, &part_file(after));
+                        return Err(e);
+                    }
+                    mark_read.set = dm.set().clone();
+                    mark_read.existed = true;
+                    mark_read.needs_rewrite = true;
+                    walked.ios.push(Io::ParkSync);
+                    entry.bytes = copied_len;
+                    relabelled_copied_from = Some(from);
+                    walked.in_doubt += 1;
+                }
+                Err(e) if no_room(&e) => {
+                    walked.ios.push(Io::ParkRename {
+                        from,
+                        to: after,
+                        mark: true,
+                        keep_mark: true,
+                    });
+                    entry.intact = false;
+                    relabelled_uncopied = true;
+                    walked.uncopied += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            let mark = match policy {
+                MarkPolicy::Every => true,
+                MarkPolicy::BelowHighest => highest.is_some_and(|hi| after <= hi),
+                MarkPolicy::None => false,
+            };
+            walked.ios.push(Io::ParkRename {
+                from,
+                to: after,
+                mark,
+                keep_mark: false,
+            });
+        }
+    }
     let kept_firsts: BTreeSet<u64> = kept.iter().map(|e| e.first).collect();
-    let relabel_settled = relabelled_from.is_some() && !relabelled_uncopied;
+    let relabel_settled = relabel_kept && !relabelled_uncopied;
     let mut remaining: BTreeSet<u64> = mark_read
         .set
         .iter()

@@ -211,6 +211,11 @@ impl DoubtMark {
         self.existed
     }
 
+    /// Entries currently recorded in the in-memory mark set.
+    pub(crate) fn set(&self) -> &BTreeSet<u64> {
+        &self.set
+    }
+
     /// Clears in-memory state after the file was removed from an empty park.
     pub(crate) fn cleared(&mut self) {
         self.set.clear();
@@ -230,6 +235,32 @@ impl DoubtMark {
     pub(crate) fn add(&mut self, dir: &dyn Dir, first: u64) -> io::Result<()> {
         let mut next = self.set.clone();
         next.insert(first);
+        if next.len() > MARK_CAP {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "the doubt mark is full",
+            ));
+        }
+        write_mark(dir, &next)?;
+        self.set = next;
+        self.existed = true;
+        Ok(())
+    }
+
+    /// Adds `first` to `doubt.mark` without syncing, releasing `drop_if_full`
+    /// only when the set is already at [`MARK_CAP`] so a relabel of a marked
+    /// entry fits within the fixed-size mark sector.
+    pub(crate) fn add_replacing(
+        &mut self,
+        dir: &dyn Dir,
+        drop_if_full: u64,
+        first: u64,
+    ) -> io::Result<()> {
+        let mut next = self.set.clone();
+        next.insert(first);
+        if next.len() > MARK_CAP && drop_if_full != first {
+            next.remove(&drop_if_full);
+        }
         if next.len() > MARK_CAP {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
