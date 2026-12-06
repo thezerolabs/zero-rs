@@ -1439,9 +1439,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         .unwrap_or(Versions::RELEASED.highest());
                     let mut bytes = Vec::new();
                     // A message the links drop is lost as on a network: the
-                    // protocol sends again what matters. So is one for a
-                    // version this build cannot encode, which links that
-                    // agree versions never give.
+                    // protocol sends again what matters. So is one with no
+                    // form at the link's version (such as a DoViewChange
+                    // that is not whole at version 1) or for a version this
+                    // build cannot encode, which links that agree versions
+                    // never give.
                     if message.encode_at(version, &mut bytes).is_ok()
                         && self.links.send(to, version, Bytes::from(bytes))
                     {

@@ -257,22 +257,37 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// A version of the peer protocol this build does not know, asked of
-/// [`Message::encode_at`].
+/// Why [`Message::encode_at`] refused to encode a message.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct UnknownVersion(pub u16);
+#[non_exhaustive]
+pub enum EncodeError {
+    /// A version of the peer protocol this build does not know.
+    UnknownVersion(u16),
+    /// The version has no wire form for this message, so nothing is written
+    /// and the caller must not send it.
+    NoForm {
+        /// The version asked for.
+        version: u16,
+        /// What could not be expressed at that version.
+        what: &'static str,
+    },
+}
 
-impl fmt::Display for UnknownVersion {
+impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "version {} of the peer protocol, which this build does not know",
-            self.0
-        )
+        match self {
+            EncodeError::UnknownVersion(version) => write!(
+                f,
+                "version {version} of the peer protocol, which this build does not know"
+            ),
+            EncodeError::NoForm { version, what } => {
+                write!(f, "version {version} has no form for {what}")
+            }
+        }
     }
 }
 
-impl std::error::Error for UnknownVersion {}
+impl std::error::Error for EncodeError {}
 
 /// The first version of the peer protocol: the messages as they were before
 /// the protocol had versions.
@@ -280,7 +295,7 @@ const FIRST: u16 = 1;
 
 /// The newest version of the peer protocol, the one a release built from
 /// this source speaks.
-const NEWEST: u16 = 1;
+const NEWEST: u16 = 2;
 
 /// A version made up for the tests of groups whose nodes speak different
 /// versions, one past the newest, so that it is never a version a release
@@ -496,10 +511,19 @@ impl Message {
     /// version by default: a message means what its version says. A
     /// version this process does not know, one outside
     /// [`Versions::KNOWN`] unless it is the version of the tests of
-    /// upgrades, is refused, and nothing is appended.
-    pub fn encode_at(&self, version: u16, out: &mut Vec<u8>) -> Result<(), UnknownVersion> {
+    /// upgrades, is refused with [`EncodeError::UnknownVersion`]; a message
+    /// whose meaning `version` cannot express (such as a
+    /// [`Body::DoViewChange`] with `whole: false` at version 1) is refused
+    /// with [`EncodeError::NoForm`]. On any error nothing is appended.
+    pub fn encode_at(&self, version: u16, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         if !knows(version) {
-            return Err(UnknownVersion(version));
+            return Err(EncodeError::UnknownVersion(version));
+        }
+        if version < 2 && matches!(self.body, Body::DoViewChange { whole: false, .. }) {
+            return Err(EncodeError::NoForm {
+                version,
+                what: "a DoViewChange that is not whole",
+            });
         }
         self.write(version, out);
         Ok(())
@@ -569,7 +593,9 @@ impl Message {
                 put_u64(out, *commit);
                 put_u64(out, *head);
                 put_u64(out, *head_hash);
-                out.push(u8::from(*whole));
+                if version >= 2 {
+                    out.push(u8::from(*whole));
+                }
             }
             Body::StartView { commit, head } => {
                 put_u64(out, *commit);
@@ -728,10 +754,14 @@ impl Message {
                 commit: r.u64()?,
                 head: r.u64()?,
                 head_hash: r.u64()?,
-                whole: match r.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
+                whole: if version >= 2 {
+                    match r.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
+                    }
+                } else {
+                    true
                 },
             },
             START_VIEW => Body::StartView {
@@ -1065,7 +1095,19 @@ mod tests {
                     body,
                 };
                 let mut out = Vec::new();
-                m.encode_at(version, &mut out).unwrap();
+                let res = m.encode_at(version, &mut out);
+                if version == 1 && matches!(m.body, Body::DoViewChange { whole: false, .. }) {
+                    assert_eq!(
+                        res,
+                        Err(EncodeError::NoForm {
+                            version: 1,
+                            what: "a DoViewChange that is not whole",
+                        })
+                    );
+                    assert!(out.is_empty());
+                    continue;
+                }
+                res.unwrap();
                 let bytes = Bytes::from(out);
                 assert_eq!(
                     Message::decode_at(version, &bytes).unwrap(),
@@ -1088,7 +1130,19 @@ mod tests {
                     body,
                 };
                 let mut out = Vec::new();
-                m.encode_at(version, &mut out).unwrap();
+                let res = m.encode_at(version, &mut out);
+                if version == 1 && matches!(m.body, Body::DoViewChange { whole: false, .. }) {
+                    assert_eq!(
+                        res,
+                        Err(EncodeError::NoForm {
+                            version: 1,
+                            what: "a DoViewChange that is not whole",
+                        })
+                    );
+                    assert!(out.is_empty());
+                    continue;
+                }
+                res.unwrap();
                 for cut in 0..out.len() {
                     let bytes = Bytes::copy_from_slice(&out[..cut]);
                     assert!(
@@ -1489,11 +1543,47 @@ mod tests {
     }
 
     #[test]
+    fn a_version_two_do_view_change_carries_its_whole_flag() {
+        let base = "0507000000000000000300000002000900000000000000\
+                    0100000000000000020000000000000006000000000000000500000000000000";
+        for (whole, suffix) in [(true, "01"), (false, "00")] {
+            let m = Message::new(
+                7,
+                3,
+                2,
+                9,
+                Body::DoViewChange {
+                    log_view: 1,
+                    commit: 2,
+                    head: 6,
+                    head_hash: 5,
+                    whole,
+                },
+            );
+            let mut out = Vec::new();
+            m.encode_at(2, &mut out).unwrap();
+            assert_eq!(hex(&out), format!("{base}{suffix}"));
+            assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
+        }
+        let err = EncodeError::NoForm {
+            version: 1,
+            what: "a DoViewChange that is not whole",
+        };
+        assert_eq!(
+            err.to_string(),
+            "version 1 has no form for a DoViewChange that is not whole"
+        );
+    }
+
+    #[test]
     fn a_version_this_build_does_not_know_is_refused_both_ways() {
         let m = Message::new(7, 3, 2, 9, Body::StartViewChange);
         for version in [0, Versions::KNOWN.highest() + 1, u16::MAX] {
             let mut out = Vec::new();
-            assert_eq!(m.encode_at(version, &mut out), Err(UnknownVersion(version)));
+            assert_eq!(
+                m.encode_at(version, &mut out),
+                Err(EncodeError::UnknownVersion(version))
+            );
             assert!(out.is_empty());
             let mut good = Vec::new();
             m.encode_at(NEWEST, &mut good).unwrap();
@@ -1547,7 +1637,7 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(
             m.encode_at(REHEARSED, &mut out),
-            Err(UnknownVersion(REHEARSED))
+            Err(EncodeError::UnknownVersion(REHEARSED))
         );
         assert!(out.is_empty());
         assert_eq!(

@@ -40,7 +40,8 @@ use bytes::Bytes;
 use zr_base::Rng;
 use zr_base::crc::{crc32c, crc32c_append};
 use zr_cluster::{
-    Body, Boot, Config, Counters, DiskDone, DiskOp, Message, Output, Replica, Role, Versions,
+    Body, Boot, Config, Counters, DiskDone, DiskOp, EncodeError, Message, Output, Replica, Role,
+    Versions,
 };
 use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode};
 use zr_io::{Faults, SimClock, SimDisk};
@@ -498,6 +499,9 @@ pub struct ClusterReport {
     /// that has since started again with versions that do not hold their
     /// connection's.
     pub stale_versions: u64,
+    /// Messages withheld because the version their link speaks has no wire
+    /// form for them, such as a `DoViewChange` that is not whole at version 1.
+    pub withheld: u64,
     /// Messages sent, by the version of the peer protocol they were written
     /// at.
     pub sent_at: BTreeMap<u16, u64>,
@@ -1308,12 +1312,19 @@ impl ClusterWorld {
                     // connection, set up first if there is none.
                     let written = link.spoken;
                     self.encoded.clear();
-                    if let Err(e) = message.encode_at(written, &mut self.encoded) {
-                        self.history.broke(
-                            ClusterRule::Anomaly,
-                            format!("replica {i} could not write a message to {to}: {e}"),
-                        );
-                        continue;
+                    match message.encode_at(written, &mut self.encoded) {
+                        Ok(()) => {}
+                        Err(EncodeError::NoForm { .. }) => {
+                            self.report.withheld += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            self.history.broke(
+                                ClusterRule::Anomaly,
+                                format!("replica {i} could not write a message to {to}: {e}"),
+                            );
+                            continue;
+                        }
                     }
                     let Some(version) = self.connect(i, usize::from(to)) else {
                         continue;
