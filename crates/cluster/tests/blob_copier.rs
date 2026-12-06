@@ -1807,7 +1807,15 @@ fn lost_disk_replica_syncs_paginated_lists_from_both_other_whole_peers_and_survi
         assert_eq!(sim.node(0).store.get_bytes(*b), Some(&bytes[..]));
         assert!(sim.node(0).store.holds_covering(*b, *exp));
     }
-    assert!(sim.node(0).peak_sync <= 4, "sync budget bound respected");
+    let n0 = sim.node(0);
+    assert!(
+        n0.peak_sync > 0 && n0.peak_sync <= 4,
+        "sync budget bound respected"
+    );
+    assert!(n0.peak_active > 0 && n0.peak_active <= 2);
+    assert!(n0.peak_in_flight_chunks > 0 && n0.peak_in_flight_chunks <= 4);
+    assert!(n0.peak_taking <= 4);
+    assert!(sim.node(1).peak_serving <= sim.node(1).copier.config().serving);
 
     // Now wipe peer 1's disk: every blob still loads from node 0!
     sim.crash_and_restart(
@@ -1993,13 +2001,11 @@ fn bounds_enforcement_offers_incoming_window_wanted_loads_taking_serving() {
     let mut big =
         BlobCopier::new(c_big, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
     out.clear();
-    let mut want_blobs = Vec::new();
     for i in 0..6u8 {
         let b = BlobRef {
             hash: [i + 1; 32],
             len: 10 << 20, // 10 chunks each
         };
-        want_blobs.push(b);
         big.want(0, b, &mut out).unwrap();
     }
     let stats: Vec<BlobOpId> = out
@@ -2469,7 +2475,7 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
         .unwrap();
 
     // Feed directly-constructed malformed and adversarial messages.
-    let bad_msgs = vec![
+    let bad_msgs = [
         // Wrong cluster
         BlobMessage {
             cluster_id: 999,
@@ -2820,25 +2826,42 @@ fn run_chaos_seed(seed: u64) -> Vec<Event> {
 
         sim.run_for(120_000_000);
 
-        // Immediately verify R1 on every newly emitted Held event!
+        // Immediately verify upload quorum on every newly emitted Held event,
+        // and issue an immediate post-Held `want` on another replica (even
+        // during partitions) to stress stale absence-vote safety.
+        let mut newly_held = Vec::new();
         for ev in &sim.events[checked_events..] {
-            if let Event::Held { node, id, blob, .. } = *ev {
-                let (exp_blob, data, req_exp) = offered_meta
-                    .get(&(node, id))
-                    .expect("Held matches known offer");
-                assert_eq!(*exp_blob, blob);
-                assert!(
-                    members.has_quorum(|r| sim.node(r).store.holds_covering(blob, *req_exp)),
-                    "seed {seed}: Held emitted without durable quorum for {blob}"
-                );
-                let k = Key::from(blob);
-                held_blobs
-                    .entry(k)
-                    .and_modify(|(_, _, e)| *e = merge_expiry(*e, *req_exp))
-                    .or_insert((blob, data.clone(), *req_exp));
+            match *ev {
+                Event::Held { node, id, blob, .. } => {
+                    let (exp_blob, data, req_exp) = offered_meta
+                        .get(&(node, id))
+                        .expect("Held matches known offer");
+                    assert_eq!(*exp_blob, blob);
+                    assert!(
+                        members.has_quorum(|r| sim.node(r).store.holds_covering(blob, *req_exp)),
+                        "seed {seed}: Held emitted without durable quorum for {blob}"
+                    );
+                    let k = Key::from(blob);
+                    held_blobs
+                        .entry(k)
+                        .and_modify(|(_, _, e)| *e = merge_expiry(*e, *req_exp))
+                        .or_insert((blob, data.clone(), *req_exp));
+                    newly_held.push((node, blob));
+                }
+                Event::Absent { node, blob } => {
+                    assert!(
+                        !held_blobs.contains_key(&Key::from(blob)),
+                        "seed {seed}: node {node} declared already-Held blob {blob} Absent mid-chaos"
+                    );
+                }
+                _ => {}
             }
         }
         checked_events = sim.events.len();
+        for (uploader, blob) in newly_held {
+            let watcher = (uploader + 1) % n_nodes;
+            let _ = sim.want(watcher, blob);
+        }
     }
 
     // Heal network, wipe 1 replica (within fault model f >= 1) and run R3 name-list sync.
@@ -2904,6 +2927,15 @@ fn run_chaos_seed(seed: u64) -> Vec<Event> {
             assert!(sim.node(r).store.in_progress.is_empty());
         }
     }
+    for r in 0..n_nodes {
+        let n = sim.node(r);
+        let cfg = n.copier.config();
+        assert!(n.peak_active <= cfg.incoming);
+        assert!(n.peak_in_flight_chunks <= cfg.incoming * cfg.window);
+        assert!(n.peak_taking <= cfg.taking);
+        assert!(n.peak_serving <= cfg.serving);
+        assert!(n.peak_sync <= cfg.taking);
+    }
     sim.events
 }
 
@@ -2919,4 +2951,1477 @@ fn seeded_chaos_64_seeds_preserves_durability_bounds_and_determinism() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for safety, async store races, slowloris, and edge bugs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stale_none_vote_never_falsely_marks_newly_held_blob_absent() {
+    // Scenario: whole node 0 sends Want(X) for load 1 BEFORE X is uploaded.
+    // X is then uploaded to {1, 2} (quorum Held). Node 0 receives `want(X)` and
+    // `load(2, X)`. Then peer 1's delayed `None` from load 1's older `Want`
+    // arrives: load 1 may conclude NotFound, while `want(X)` and `load(2, X)`
+    // MUST NOT conclude Absent/NotFound and MUST fetch X from peer 1!
+    let mut cfg = BlobConfig::new(1, 0, 77);
+    cfg.chunk = 128;
+    cfg.retry = 50_000_000;
+    cfg.pause = 200_000_000;
+    let mut copier =
+        BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    let payload = pattern_bytes(301, 100);
+    let (blob, sha) = make_blob(&payload);
+    let mut out = Vec::new();
+
+    // Load 1 issued before upload.
+    copier.load(0, 1, blob, &mut out).unwrap();
+    let BlobOutput::Store { id: stat1, .. } = out.remove(0) else {
+        panic!("expected Stat");
+    };
+    copier.store_done(1, stat1, BlobDone::Stat(None), &mut out);
+    let (peer1, old_ask) = out
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Send { to, message } => Some((*to, message.ask)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(peer1, 1);
+
+    // Now suppose X reached quorum on {1, 2}, and caller calls want(X) + load(2, X).
+    out.clear();
+    copier.want(10, blob, &mut out).unwrap();
+    let BlobOutput::Store { id: stat2, .. } = out.remove(0) else {
+        panic!("expected fresh Stat for want");
+    };
+    copier.load(11, 2, blob, &mut out).unwrap();
+    // Fresh Stat completes while load 2 triggered needs_restat.
+    copier.store_done(12, stat2, BlobDone::Stat(None), &mut out);
+    if let Some(stat3) = out.iter().find_map(|o| match o {
+        BlobOutput::Store {
+            id,
+            op: BlobOp::Stat { .. },
+        } => Some(*id),
+        _ => None,
+    }) {
+        out.clear();
+        copier.store_done(13, stat3, BlobDone::Stat(None), &mut out);
+    }
+
+    // Delayed `BlobBody::None` replying to `old_ask` (issued BEFORE want & load 2) arrives!
+    out.clear();
+    copier.receive(
+        15,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: old_ask,
+            body: BlobBody::None { blob },
+        },
+        &mut out,
+    );
+    // Load 1 (started before old_ask) completes NotFound.
+    assert!(out.iter().any(|o| matches!(
+        o,
+        BlobOutput::LoadFailed { id: 1, refusal, .. } if refusal.code == RefusalCode::NotFound
+    )));
+    // Neither `want` nor `load 2` may be marked Absent/NotFound!
+    assert!(!out.iter().any(|o| matches!(o, BlobOutput::Absent { .. })));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, BlobOutput::LoadFailed { id: 2, .. }))
+    );
+    assert_eq!(copier.open_wants(), 1);
+    assert_eq!(copier.open_loads(), 1);
+
+    // Even if peer 2 is cut and replies nothing, peer 1 is NOT skipped because its
+    // `None` vote predates want & load 2; after peer 2 times out, node 0 re-asks peer 1.
+    let mut fresh_ask_to_1 = out.iter().find_map(|o| match o {
+        BlobOutput::Send {
+            to: 1,
+            message:
+                BlobMessage {
+                    ask,
+                    body: BlobBody::Want { .. },
+                    ..
+                },
+        } => Some(*ask),
+        _ => None,
+    });
+    if fresh_ask_to_1.is_none() {
+        out.clear();
+        copier.tick(100_000_000, &mut out);
+        fresh_ask_to_1 = out.iter().find_map(|o| match o {
+            BlobOutput::Send {
+                to: 1,
+                message:
+                    BlobMessage {
+                        ask,
+                        body: BlobBody::Want { .. },
+                        ..
+                    },
+            } => Some(*ask),
+            _ => None,
+        });
+    }
+    let ask_new = fresh_ask_to_1.expect("peer 1 must be re-asked for newer waiters");
+    assert_ne!(ask_new, old_ask);
+
+    // Peer 1 delivers the newly uploaded body -> both want and load 2 succeed!
+    let mut store = SimBlobStore::new_shared();
+    out.clear();
+    copier.receive(
+        101_000_000,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: ask_new,
+            body: BlobBody::Chunk {
+                blob,
+                sha256: sha,
+                expires: 0,
+                offset: 0,
+                crc: crc32c(&payload),
+                chunk: Bytes::from(payload.clone()),
+            },
+        },
+        &mut out,
+    );
+    let mut fetched = false;
+    let mut load2_ready = false;
+    let mut q = VecDeque::from(out);
+    while let Some(o) = q.pop_front() {
+        match o {
+            BlobOutput::Store { id, op } => {
+                let d = store.exec(op);
+                let mut next = Vec::new();
+                copier.store_done(102_000_000, id, d, &mut next);
+                q.extend(next);
+            }
+            BlobOutput::Fetched { blob: b, .. } if b == blob => fetched = true,
+            BlobOutput::LoadReady { id: 2, blob: b, .. } if b == blob => load2_ready = true,
+            _ => {}
+        }
+    }
+    assert!(fetched && load2_ready);
+    assert_eq!(store.get_bytes(blob), Some(&payload[..]));
+}
+
+#[test]
+fn whole_gen_prevents_stale_async_none_names_and_local_stat_across_aba() {
+    let cfg = BlobConfig::new(1, 0, 19);
+    let mut copier =
+        BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    let (blob, _) = make_blob(b"aba body");
+    let mut out = Vec::new();
+
+    // While Whole (gen 1), issue ServeChunk, ServeEnd, ServeNames, and TaskStat.
+    copier.receive(
+        0,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: 10,
+            body: BlobBody::Want { blob, offset: 0 },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store { id: chunk_op, .. } = out.remove(0) else {
+        panic!("expected ReadRaw");
+    };
+    copier.receive(
+        0,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: 11,
+            body: BlobBody::Want {
+                blob,
+                offset: blob.len,
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store { id: end_op, .. } = out.remove(0) else {
+        panic!("expected Stat");
+    };
+    copier.receive(
+        0,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: 12,
+            body: BlobBody::List {
+                after: None,
+                max: 8,
+                pins: vec![],
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store { id: names_op, .. } = out.remove(0) else {
+        panic!("expected Names");
+    };
+    copier.want(0, blob, &mut out).unwrap();
+    let BlobOutput::Store { id: want_stat, .. } = out.remove(0) else {
+        panic!("expected TaskStat");
+    };
+
+    // Transition Whole (1) -> NotWhole (2) -> Whole (3) before any op returns!
+    copier.enter_not_whole(1, vec![], &mut out).unwrap();
+    let list_asks: Vec<(u16, u64)> = out
+        .drain(..)
+        .filter_map(|o| match o {
+            BlobOutput::Send {
+                to,
+                message:
+                    BlobMessage {
+                        ask,
+                        body: BlobBody::List { .. },
+                        ..
+                    },
+            } => Some((to, ask)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(list_asks.len(), 2);
+    for (peer, ask) in list_asks {
+        copier.receive(
+            2,
+            BlobMessage {
+                cluster_id: 1,
+                partition: 0,
+                from: peer,
+                ask,
+                body: BlobBody::Names {
+                    covers: true,
+                    end: true,
+                    entries: vec![],
+                },
+            },
+            &mut out,
+        );
+    }
+    assert!(copier.is_whole());
+    out.clear();
+
+    // Complete stale gen-1 ServeChunk(None) and ServeEnd(None): must NOT emit BlobNone!
+    copier.store_done(3, chunk_op, BlobDone::ReadRaw(None), &mut out);
+    copier.store_done(3, end_op, BlobDone::Stat(None), &mut out);
+    assert!(
+        out.is_empty(),
+        "stale ServeChunk/ServeEnd must not send BlobNone"
+    );
+
+    // Complete stale gen-1 ServeNames: must reply covers = false!
+    copier.store_done(
+        3,
+        names_op,
+        BlobDone::Names {
+            entries: vec![],
+            end: true,
+        },
+        &mut out,
+    );
+    assert!(matches!(
+        out.as_slice(),
+        [BlobOutput::Send {
+            to: 1,
+            message: BlobMessage {
+                ask: 12,
+                body: BlobBody::Names { covers: false, .. },
+                ..
+            }
+        }]
+    ));
+
+    // Complete stale gen-1 TaskStat(None): triggers a fresh re-stat in gen 3 rather
+    // than trusting the gen-1 absence vote.
+    out.clear();
+    copier.store_done(4, want_stat, BlobDone::Stat(None), &mut out);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            BlobOutput::Store { op: BlobOp::Stat { blob: b }, .. } if *b == blob
+        )),
+        "stale TaskStat across whole_gen change must re-stat"
+    );
+}
+
+#[test]
+fn stale_offer_stat_and_task_stat_ignored_and_offer_stat_completes_waiters() {
+    let mut cfg = BlobConfig::new(1, 0, 29);
+    cfg.retry = 50_000_000;
+    cfg.pause = 100_000_000;
+    cfg.offer_timeout = 200_000_000;
+    cfg.load_timeout = 200_000_000;
+    let mut copier =
+        BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    let (blob, sha) = make_blob(b"versioned stat");
+    let mut out = Vec::new();
+
+    // Start offer id=1, let it time out while its OfferStat is still in flight, then reuse id=1.
+    copier.offer(0, 1, blob, sha, 0, &mut out).unwrap();
+    let BlobOutput::Store {
+        id: old_offer_op, ..
+    } = out.remove(0)
+    else {
+        panic!("expected Stat");
+    };
+    copier.tick(250_000_000, &mut out);
+    assert!(matches!(
+        out.as_slice(),
+        [BlobOutput::TimedOut { id: 1, .. }]
+    ));
+    out.clear();
+    copier
+        .offer(260_000_000, 1, blob, sha, 0, &mut out)
+        .unwrap();
+    let BlobOutput::Store {
+        id: new_offer_op, ..
+    } = out.remove(0)
+    else {
+        panic!("expected Stat");
+    };
+    assert_ne!(old_offer_op, new_offer_op);
+
+    // Late failure-free Stat(None) for the OLD offer must NOT cancel the NEW offer id=1.
+    copier.store_done(261_000_000, old_offer_op, BlobDone::Stat(None), &mut out);
+    assert!(out.is_empty());
+    assert_eq!(copier.open_offers(), 1);
+
+    // Start a concurrent load on `blob`; confirming `new_offer_op` completes the load immediately!
+    copier.load(262_000_000, 7, blob, &mut out).unwrap();
+    let BlobOutput::Store {
+        id: old_load_op, ..
+    } = out.remove(0)
+    else {
+        panic!("expected TaskStat");
+    };
+    copier.store_done(
+        263_000_000,
+        new_offer_op,
+        BlobDone::Stat(Some(BlobStat {
+            sha256: sha,
+            expires: 0,
+        })),
+        &mut out,
+    );
+    assert!(out.iter().any(|o| matches!(
+        o,
+        BlobOutput::LoadReady { id: 7, blob: b, expires: 0 } if *b == blob
+    )));
+    assert_eq!(copier.open_loads(), 0);
+
+    // Now register a brand-new load 8 for the same `blob`; completing the stale `old_load_op`
+    // must NOT affect load 8 or bump anomalies!
+    out.clear();
+    copier.load(270_000_000, 8, blob, &mut out).unwrap();
+    let BlobOutput::Store {
+        id: new_load_op, ..
+    } = out.remove(0)
+    else {
+        panic!("expected TaskStat");
+    };
+    assert_ne!(old_load_op, new_load_op);
+    copier.store_done(
+        271_000_000,
+        old_load_op,
+        BlobDone::Stat(Some(BlobStat {
+            sha256: sha,
+            expires: 0,
+        })),
+        &mut out,
+    );
+    assert!(out.is_empty());
+    assert_eq!(copier.open_loads(), 1);
+    assert_eq!(copier.counters().anomalies, 0);
+}
+
+#[test]
+fn slowloris_one_byte_want_and_chunk_do_not_stretch_deadlines() {
+    // 1) Sender side: 1-byte Want offsets (0, 1, 2, 3, ...) within one chunk do NOT stretch
+    //    `offer_timeout` past `offer_timeout` from offset 0.
+    let mut cfg = BlobConfig::new(1, 0, 5);
+    cfg.chunk = 256;
+    cfg.retry = 50_000_000;
+    cfg.pause = 100_000_000;
+    cfg.offer_timeout = 200_000_000;
+    cfg.load_timeout = 200_000_000;
+    let mut copier = BlobCopier::new(
+        cfg.clone(),
+        0,
+        BlobMembers::group(3).unwrap(),
+        BlobStart::Whole,
+    )
+    .unwrap();
+    let mut store = SimBlobStore::new_shared();
+    let data = pattern_bytes(401, 512);
+    let (blob, sha) = store.put(&data, 0);
+    let mut out = Vec::new();
+    copier.offer(0, 1, blob, sha, 0, &mut out).unwrap();
+    let BlobOutput::Store { id, op } = out.remove(0) else {
+        panic!("expected Stat");
+    };
+    let done = store.exec(op);
+    copier.store_done(0, id, done, &mut out);
+
+    let mut timed_out = false;
+    for step in 0..8u64 {
+        let now = step * 50_000_000;
+        out.clear();
+        copier.receive(
+            now,
+            BlobMessage {
+                cluster_id: 1,
+                partition: 0,
+                from: 1,
+                ask: step + 1,
+                body: BlobBody::Want { blob, offset: step },
+            },
+            &mut out,
+        );
+        for item in std::mem::take(&mut out) {
+            if let BlobOutput::Store { id, op } = item {
+                let d = store.exec(op);
+                copier.store_done(now, id, d, &mut out);
+            }
+        }
+        out.clear();
+        copier.tick(now, &mut out);
+        if out
+            .iter()
+            .any(|o| matches!(o, BlobOutput::TimedOut { id: 1, .. }))
+        {
+            timed_out = true;
+            assert_eq!(
+                now, 200_000_000,
+                "sub-chunk offsets must not extend deadline"
+            );
+            break;
+        }
+    }
+    assert!(timed_out);
+
+    // Repeated EOF probes (offset == blob.len) extend at most once.
+    out.clear();
+    copier
+        .offer(1_000_000_000, 2, blob, sha, 0, &mut out)
+        .unwrap();
+    let BlobOutput::Store { id, op } = out.remove(0) else {
+        panic!("expected Stat");
+    };
+    let done = store.exec(op);
+    copier.store_done(1_000_000_000, id, done, &mut out);
+    let mut probe_timed_out = false;
+    for step in 1..=10u64 {
+        let now = 1_000_000_000 + step * 50_000_000;
+        out.clear();
+        copier.receive(
+            now,
+            BlobMessage {
+                cluster_id: 1,
+                partition: 0,
+                from: 1,
+                ask: 100 + step,
+                body: BlobBody::Want {
+                    blob,
+                    offset: blob.len,
+                },
+            },
+            &mut out,
+        );
+        for item in std::mem::take(&mut out) {
+            if let BlobOutput::Store { id, op } = item {
+                let d = store.exec(op);
+                copier.store_done(now, id, d, &mut out);
+            }
+        }
+        out.clear();
+        copier.tick(now, &mut out);
+        if out
+            .iter()
+            .any(|o| matches!(o, BlobOutput::TimedOut { id: 2, .. }))
+        {
+            probe_timed_out = true;
+            break;
+        }
+    }
+    assert!(probe_timed_out);
+
+    // 2) Receiver side: 1-byte valid-CRC non-EOF Chunk is rejected (`bad_chunks`),
+    //    does NOT extend `load_timeout`, and production floor is 4096 bytes.
+    assert_eq!(
+        BlobCopier::new(
+            BlobConfig::new(1, 0, 1),
+            0,
+            BlobMembers::group(3).unwrap(),
+            BlobStart::Whole
+        )
+        .unwrap()
+        .min_non_eof_chunk(),
+        BlobCopier::MIN_NON_EOF_CHUNK
+    );
+    let mut rx = BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    assert_eq!(rx.min_non_eof_chunk(), 64);
+    out.clear();
+    rx.load(0, 1, blob, &mut out).unwrap();
+    let BlobOutput::Store { id, .. } = out.remove(0) else {
+        panic!("expected Stat");
+    };
+    rx.store_done(0, id, BlobDone::Stat(None), &mut out);
+    let (peer, ask) = out
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Send {
+                to,
+                message:
+                    BlobMessage {
+                        ask,
+                        body: BlobBody::Want { offset: 0, .. },
+                        ..
+                    },
+            } => Some((*to, *ask)),
+            _ => None,
+        })
+        .unwrap();
+    let tiny = Bytes::copy_from_slice(&data[..1]);
+    out.clear();
+    rx.receive(
+        150_000_000,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: peer,
+            ask,
+            body: BlobBody::Chunk {
+                blob,
+                sha256: sha,
+                expires: 0,
+                offset: 0,
+                crc: crc32c(&tiny),
+                chunk: tiny,
+            },
+        },
+        &mut out,
+    );
+    assert_eq!(rx.counters().bad_chunks, 1);
+    // Load still expires at t = 200ms (was NOT extended by the 1-byte chunk at t = 150ms!).
+    out.clear();
+    rx.tick(200_000_000, &mut out);
+    assert!(out.iter().any(|o| matches!(
+        o,
+        BlobOutput::LoadFailed { id: 1, refusal, .. } if refusal.code == RefusalCode::Overloaded
+    )));
+}
+
+#[test]
+fn poisoned_have_sha256_recomputed_on_expiry_and_rotated_on_conflict() {
+    let mut cfg = BlobConfig::new(1, 0, 15);
+    cfg.chunk = 128;
+    cfg.retry = 50_000_000;
+    cfg.pause = 100_000_000;
+    cfg.offer_timeout = 200_000_000;
+    let mut copier =
+        BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    let mut store = SimBlobStore::new_shared();
+    let data = pattern_bytes(501, 200);
+    let (blob, real_sha) = make_blob(&data);
+    let mut bad_sha = real_sha;
+    bad_sha[0] ^= 0xff;
+    let mut out = Vec::new();
+
+    // Peer 1 sends poisoned Have at t = 0 (expires 200ms); peer 2 sends honest Have at t = 150ms (expires 350ms).
+    copier.receive(
+        0,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: 1,
+            body: BlobBody::Have {
+                scope: 0,
+                blob,
+                sha256: bad_sha,
+                expires: 0,
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store { id, .. } = out.remove(0) else {
+        panic!("expected HaveStat");
+    };
+    copier.store_done(0, id, BlobDone::Stat(None), &mut out);
+    out.clear();
+    copier.receive(
+        150_000_000,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 2,
+            ask: 2,
+            body: BlobBody::Have {
+                scope: 0,
+                blob,
+                sha256: real_sha,
+                expires: 0,
+            },
+        },
+        &mut out,
+    );
+
+    // At t = 210ms, peer 1's poisoned OfferReply expires; peer 2's honest OfferReply stays.
+    // Peer 2's honest chunks trigger conflict reset and complete using rotated `real_sha`.
+    let mut sim_peer2 = SimBlobStore::new_shared();
+    sim_peer2.put(&data, 0);
+    let mut held_to_2 = false;
+    for step in 0..10u64 {
+        let now = 210_000_000 + step * 20_000_000;
+        let mut step_out = Vec::new();
+        copier.tick(now, &mut step_out);
+        let mut q = VecDeque::from(step_out);
+        while let Some(o) = q.pop_front() {
+            match o {
+                BlobOutput::Store { id, op } => {
+                    let d = store.exec(op);
+                    let mut next = Vec::new();
+                    copier.store_done(now, id, d, &mut next);
+                    q.extend(next);
+                }
+                BlobOutput::Send {
+                    to: 2,
+                    message:
+                        BlobMessage {
+                            ask,
+                            body: BlobBody::Want { blob: b, offset },
+                            ..
+                        },
+                } => {
+                    let len = (b.len - offset).min(128) as usize;
+                    if let BlobDone::ReadRaw(Some(read)) = sim_peer2.exec(BlobOp::ReadRaw {
+                        blob: b,
+                        offset,
+                        len,
+                    }) {
+                        let mut next = Vec::new();
+                        copier.receive(
+                            now,
+                            BlobMessage {
+                                cluster_id: 1,
+                                partition: 0,
+                                from: 2,
+                                ask,
+                                body: BlobBody::Chunk {
+                                    blob: b,
+                                    sha256: read.stat.sha256,
+                                    expires: read.stat.expires,
+                                    offset,
+                                    crc: crc32c(&read.data),
+                                    chunk: read.data,
+                                },
+                            },
+                            &mut next,
+                        );
+                        q.extend(next);
+                    }
+                }
+                BlobOutput::Send {
+                    to: 2,
+                    message:
+                        BlobMessage {
+                            ask: 2,
+                            body: BlobBody::Held { blob: b, .. },
+                            ..
+                        },
+                } if b == blob => {
+                    held_to_2 = true;
+                }
+                _ => {}
+            }
+        }
+        if held_to_2 {
+            break;
+        }
+    }
+    assert!(
+        held_to_2,
+        "honest peer 2 offer must complete after poisoned peer 1 expires"
+    );
+    assert_eq!(store.get_bytes(blob), Some(&data[..]));
+}
+
+#[test]
+fn seven_node_default_config_sync_releases_stalled_list_reservations() {
+    // 7-node group with default `taking = 512`, `names_page = 256` (quorum = 4 others).
+    // Initially peers 3..=6 are behind on pins (reply covers = false -> pause cooldown),
+    // while dead peers 1 and 2 get `max = 256` each (`sync.reserved == 512 == taking`)!
+    // Once peers 3..=6 catch up, dead peers 1 and 2 MUST release their stalled
+    // reservations at `pause` backoff so node 0 finishes syncing from peers 3..=6.
+    let members = BlobMembers::group(7).unwrap();
+    let configs: Vec<BlobConfig> = (0..7)
+        .map(|r| BlobConfig::new(77, r, u64::from(r) + 1))
+        .collect();
+    assert_eq!(configs[0].taking, 512);
+    assert_eq!(configs[0].names_page, 256);
+    let mut starts = BTreeMap::new();
+    starts.insert(
+        0,
+        BlobStart::NotWhole {
+            pins: vec![(0, 10)],
+        },
+    );
+    let mut sim = SimCluster::new_with_configs(0, &members, configs, starts, 707);
+
+    let data = pattern_bytes(707, 100);
+    let (blob, _) = make_blob(&data);
+    for r in 3..7u16 {
+        sim.node_mut(r).store.put(&data, 0);
+        // Peers 3..=6 initially behind on pins so they reply covers = false.
+        sim.node_mut(r).copier.set_pin(0, 1).unwrap();
+    }
+    // Peers 1 and 2 are dead (cut off silently).
+    sim.cut_both_ways(0, 1);
+    sim.cut_both_ways(0, 2);
+    // First wave polls all 6 peers; peers 3..=6 reply covers = false (pause 1s).
+    sim.run_for(50_000_000);
+    // Now force peers 1 and 2 to hold the full 512 reservation by advancing node 0's
+    // next scenario: restart node 0 while peers 3..=6 remain behind for wave 1, wait,
+    // verify the tight `taking = 512` saturation directly with `names_page = 256`:
+    sim.crash_and_restart(
+        0,
+        true,
+        BlobStart::NotWhole {
+            pins: vec![(0, 10)],
+        },
+        808,
+    );
+    // Cut 3..=6 momentarily? No, with 3..=6 behind they immediately release their reservations,
+    // wait: restart with peers 1..=2 alive-for-a-tick then dead -> simply run 1 step where
+    // 3..=6 reply covers = false, then let 1 and 2 get polled alone via direct unit step!
+    let mut c0 = BlobCopier::new(
+        BlobConfig::new(77, 0, 909),
+        0,
+        BlobMembers::group(7).unwrap(),
+        BlobStart::NotWhole {
+            pins: vec![(0, 10)],
+        },
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    // Temporarily start with only [0, 1, 2] so peers 1 and 2 grab 256 + 256 = 512!
+    c0.set_members(0, BlobMembers::group(3).unwrap(), &mut out)
+        .unwrap();
+    let reserved_sum: u32 = out
+        .iter()
+        .filter_map(|o| match o {
+            BlobOutput::Send {
+                message:
+                    BlobMessage {
+                        body: BlobBody::List { max, .. },
+                        ..
+                    },
+                ..
+            } => Some(*max),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        reserved_sum, 512,
+        "peers 1 and 2 hold full taking=512 reservation"
+    );
+
+    // Expand to all 7 nodes; peers 3..=6 cannot be polled yet because reserved == 512.
+    out.clear();
+    c0.set_members(1, BlobMembers::group(7).unwrap(), &mut out)
+        .unwrap();
+    assert!(out.is_empty(), "avail is 0 while peers 1 and 2 hold 512");
+
+    // Drive ticks past exponential backoff to `pause` (1s): peers 1 and 2 stay silent,
+    // release their reservations, and peers 3..=6 receive List and complete sync!
+    let mut now = 0u64;
+    for _ in 0..40 {
+        now += 100_000_000;
+        out.clear();
+        c0.tick(now, &mut out);
+        let list_msgs: Vec<(u16, u64)> = out
+            .iter()
+            .filter_map(|o| match o {
+                BlobOutput::Send {
+                    to,
+                    message:
+                        BlobMessage {
+                            ask,
+                            body: BlobBody::List { .. },
+                            ..
+                        },
+                } if *to >= 3 => Some((*to, *ask)),
+                _ => None,
+            })
+            .collect();
+        for (peer, ask) in list_msgs {
+            let mut reply_out = Vec::new();
+            c0.receive(
+                now,
+                BlobMessage {
+                    cluster_id: 77,
+                    partition: 0,
+                    from: peer,
+                    ask,
+                    body: BlobBody::Names {
+                        covers: true,
+                        end: true,
+                        entries: vec![],
+                    },
+                },
+                &mut reply_out,
+            );
+        }
+        if c0.is_whole() {
+            break;
+        }
+    }
+    assert!(
+        c0.is_whole(),
+        "stalled reservations must be released to healthy peers"
+    );
+
+    // Also finish the 7-node simulated cluster once peers 3..=6 catch up on pins.
+    for r in 3..7u16 {
+        sim.node_mut(r).copier.set_pin(0, 10).unwrap();
+    }
+    sim.run_for(5_000_000_000);
+    assert!(sim.node(0).copier.is_whole());
+    assert_eq!(sim.node(0).store.get_bytes(blob), Some(&data[..]));
+}
+
+#[test]
+fn not_whole_to_whole_re_stats_active_transfer_past_idle_without_hang() {
+    let mut cfg = BlobConfig::new(1, 0, 51);
+    cfg.chunk = 64;
+    let mut copier = BlobCopier::new(
+        cfg,
+        0,
+        BlobMembers::group(3).unwrap(),
+        BlobStart::NotWhole { pins: vec![] },
+    )
+    .unwrap();
+    let data = pattern_bytes(601, 256);
+    let (blob, sha) = make_blob(&data);
+    let mut out = Vec::new();
+
+    // Start want while not-whole, complete initial Stat(None).
+    copier.want(0, blob, &mut out).unwrap();
+    let BlobOutput::Store { id: st0, .. } = out.remove(0) else {
+        panic!("expected Stat");
+    };
+    copier.store_done(1, st0, BlobDone::Stat(None), &mut out);
+    let (first_peer, ask0) = out
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Send {
+                to,
+                message:
+                    BlobMessage {
+                        ask,
+                        body: BlobBody::Want { offset: 0, .. },
+                        ..
+                    },
+            } => Some((*to, *ask)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(first_peer, 1);
+
+    // Peer 1 delivers chunk 0 -> transfer advances PAST Idle into WriteState::Ready!
+    let c0 = Bytes::copy_from_slice(&data[..64]);
+    out.clear();
+    copier.receive(
+        2,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: ask0,
+            body: BlobBody::Chunk {
+                blob,
+                sha256: sha,
+                expires: 0,
+                offset: 0,
+                crc: crc32c(&c0),
+                chunk: c0,
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store {
+        id: begin_op,
+        op: BlobOp::Begin,
+    } = out.remove(0)
+    else {
+        panic!("expected Begin");
+    };
+    copier.store_done(3, begin_op, BlobDone::Begun(BlobWriteId(1)), &mut out);
+    let BlobOutput::Store {
+        id: write_op,
+        op: BlobOp::Write { .. },
+    } = out.remove(0)
+    else {
+        panic!("expected Write");
+    };
+    copier.store_done(4, write_op, BlobDone::Done, &mut out);
+
+    // Peer 1 now stalls; after retry, offset 64 switches to peer 2 which answers BlobNone.
+    out.clear();
+    copier.tick(200_000_000, &mut out);
+    let ask_to_2 = out
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Send {
+                to: 2,
+                message:
+                    BlobMessage {
+                        ask,
+                        body: BlobBody::Want { .. },
+                        ..
+                    },
+            } => Some(*ask),
+            _ => None,
+        })
+        .unwrap();
+    let list_asks: Vec<(u16, u64)> = out
+        .iter()
+        .filter_map(|o| match o {
+            BlobOutput::Send {
+                to,
+                message:
+                    BlobMessage {
+                        ask,
+                        body: BlobBody::List { .. },
+                        ..
+                    },
+            } => Some((*to, *ask)),
+            _ => None,
+        })
+        .collect();
+    out.clear();
+    copier.receive(
+        201_000_000,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 2,
+            ask: ask_to_2,
+            body: BlobBody::None { blob },
+        },
+        &mut out,
+    );
+    assert_eq!(copier.open_wants(), 1, "still not whole, only 1 vote");
+
+    // Finish R3 sync -> transitions to Whole while transfer is STILL past Idle!
+    out.clear();
+    for (peer, ask) in list_asks {
+        copier.receive(
+            202_000_000,
+            BlobMessage {
+                cluster_id: 1,
+                partition: 0,
+                from: peer,
+                ask,
+                body: BlobBody::Names {
+                    covers: true,
+                    end: true,
+                    entries: vec![],
+                },
+            },
+            &mut out,
+        );
+    }
+    assert!(copier.is_whole());
+    let restat_op = out
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Store {
+                id,
+                op: BlobOp::Stat { blob: b },
+            } if *b == blob => Some(*id),
+            _ => None,
+        })
+        .expect("active transfer past Idle MUST still be re-stated on NotWhole -> Whole");
+
+    // Complete fresh whole Stat(None): {0, 2} = 2 whole -> Absent + Abort of open write!
+    out.clear();
+    copier.store_done(203_000_000, restat_op, BlobDone::Stat(None), &mut out);
+    assert!(out.contains(&BlobOutput::Absent { blob }));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        BlobOutput::Store {
+            op: BlobOp::Abort { id: BlobWriteId(1) },
+            ..
+        }
+    )));
+    assert_eq!(copier.open_wants(), 0);
+}
+
+#[test]
+fn present_needs_upgrade_never_short_circuits_after_local_sweep() {
+    let mut cfg = BlobConfig::new(1, 0, 63);
+    cfg.chunk = 128;
+    let mut copier = BlobCopier::new(
+        cfg,
+        0,
+        BlobMembers::group(3).unwrap(),
+        BlobStart::NotWhole { pins: vec![] },
+    )
+    .unwrap();
+    let data = pattern_bytes(602, 100);
+    let (blob, sha) = make_blob(&data);
+    let mut out = Vec::new();
+
+    // Peer 1 offers Have(expires = 1000); local store holds staged expires = 500 -> PresentNeedsUpgrade.
+    copier.receive(
+        0,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: 1,
+            body: BlobBody::Have {
+                scope: 0,
+                blob,
+                sha256: sha,
+                expires: 1_000,
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store { id: hstat, .. } = out.remove(0) else {
+        panic!("expected HaveStat");
+    };
+    copier.store_done(
+        1,
+        hstat,
+        BlobDone::Stat(Some(BlobStat {
+            sha256: sha,
+            expires: 500,
+        })),
+        &mut out,
+    );
+
+    // Local staged copy is now swept! Subsequent `want` and `load` MUST emit fresh Stat
+    // and MUST NOT immediately emit Fetched/LoadReady.
+    out.clear();
+    copier.want(10, blob, &mut out).unwrap();
+    assert!(!out.iter().any(|o| matches!(o, BlobOutput::Fetched { .. })));
+    let BlobOutput::Store {
+        id: wstat,
+        op: BlobOp::Stat { .. },
+    } = out.remove(0)
+    else {
+        panic!("want must re-stat PresentNeedsUpgrade");
+    };
+    copier.load(11, 1, blob, &mut out).unwrap();
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, BlobOutput::LoadReady { .. }))
+    );
+
+    // Also confirm `on_names` does NOT skip the blob despite prior PresentNeedsUpgrade.
+    out.clear();
+    copier.tick(20, &mut out);
+    let list_ask_1 = out
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Send {
+                to: 1,
+                message:
+                    BlobMessage {
+                        ask,
+                        body: BlobBody::List { .. },
+                        ..
+                    },
+            } => Some(*ask),
+            _ => None,
+        })
+        .unwrap();
+    out.clear();
+    copier.receive(
+        21,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: list_ask_1,
+            body: BlobBody::Names {
+                covers: true,
+                end: true,
+                entries: vec![BlobName { blob, expires: 200 }],
+            },
+        },
+        &mut out,
+    );
+    assert_eq!(
+        copier.sync_pending(),
+        1,
+        "on_names must NOT skip PresentNeedsUpgrade"
+    );
+
+    // Completing Stat(None) transitions cleanly without false completion.
+    copier.store_done(22, wstat, BlobDone::Stat(None), &mut out);
+    assert_eq!(copier.open_wants(), 1);
+    assert_eq!(copier.open_loads(), 1);
+}
+
+#[test]
+fn async_reordered_abort_keeps_write_concurrency_bounded_without_anomalies() {
+    let mut cfg = BlobConfig::new(1, 0, 73);
+    cfg.incoming = 2;
+    cfg.window = 1;
+    cfg.chunk = 64;
+    cfg.retry = 50_000_000;
+    cfg.pause = 100_000_000;
+    cfg.load_timeout = 100_000_000;
+    let mut copier =
+        BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    let mut store = SimBlobStore::new_shared();
+    let mut held_aborts: Vec<(BlobOpId, BlobOp)> = Vec::new();
+
+    // Perform 20 write-open + timeout-abort cycles holding Aborts until slots fill,
+    // completing Aborts in reverse order!
+    let mut now = 0u64;
+    for round in 0..20u64 {
+        let data = pattern_bytes(800 + round, 128);
+        let (blob, sha) = make_blob(&data);
+        let mut out = Vec::new();
+        copier.load(now, round + 1, blob, &mut out).unwrap();
+        let BlobOutput::Store { id: st, op } = out.remove(0) else {
+            panic!("expected Stat");
+        };
+        let d = store.exec(op);
+        copier.store_done(now, st, d, &mut out);
+        if let Some((peer, ask)) = out.iter().find_map(|o| match o {
+            BlobOutput::Send { to, message } => Some((*to, message.ask)),
+            _ => None,
+        }) {
+            let c0 = Bytes::copy_from_slice(&data[..64]);
+            out.clear();
+            copier.receive(
+                now + 1,
+                BlobMessage {
+                    cluster_id: 1,
+                    partition: 0,
+                    from: peer,
+                    ask,
+                    body: BlobBody::Chunk {
+                        blob,
+                        sha256: sha,
+                        expires: 0,
+                        offset: 0,
+                        crc: crc32c(&c0),
+                        chunk: c0,
+                    },
+                },
+                &mut out,
+            );
+            let BlobOutput::Store { id: bid, op: bop } = out.remove(0) else {
+                panic!("expected Begin");
+            };
+            let bd = store.exec(bop);
+            copier.store_done(now + 2, bid, bd, &mut out);
+            let BlobOutput::Store { id: wid, op: wop } = out.remove(0) else {
+                panic!("expected Write");
+            };
+            let wd = store.exec(wop);
+            copier.store_done(now + 3, wid, wd, &mut out);
+        }
+        // Expire the load -> emits Abort, which we HOLD back asynchronously!
+        now += 150_000_000;
+        out.clear();
+        copier.tick(now, &mut out);
+        for o in out {
+            if let BlobOutput::Store {
+                id,
+                op: op @ BlobOp::Abort { .. },
+            } = o
+            {
+                held_aborts.push((id, op));
+            }
+        }
+        assert!(
+            store.peak_open_writes <= 2,
+            "open writes must never exceed incoming=2 while Aborts are pending"
+        );
+        // Once 2 aborts are pending, verify a 3rd load CANNOT start a transfer yet!
+        if held_aborts.len() == 2 {
+            let probe = BlobRef {
+                hash: [0xee; 32],
+                len: 128,
+            };
+            let mut pout = Vec::new();
+            copier.load(now, 10_000 + round, probe, &mut pout).unwrap();
+            let BlobOutput::Store { id: pst, .. } = pout.remove(0) else {
+                panic!("expected Stat");
+            };
+            copier.store_done(now, pst, BlobDone::Stat(None), &mut pout);
+            assert_eq!(
+                copier.active_transfers(),
+                0,
+                "closing_writes held by pending Aborts must block new transfers"
+            );
+            // Complete held Aborts in reverse (reordered) order!
+            while let Some((aid, aop)) = held_aborts.pop() {
+                let ad = store.exec(aop);
+                let mut aout = Vec::new();
+                copier.store_done(now, aid, ad, &mut aout);
+            }
+            assert_eq!(copier.active_transfers(), 1);
+            // Expire the probe load cleanly before next iteration.
+            now += 150_000_000;
+            let mut eout = Vec::new();
+            copier.tick(now, &mut eout);
+        }
+    }
+    while let Some((aid, aop)) = held_aborts.pop() {
+        let ad = store.exec(aop);
+        let mut aout = Vec::new();
+        copier.store_done(now, aid, ad, &mut aout);
+    }
+    assert!(store.in_progress.is_empty());
+    assert_eq!(copier.pending_ops(), 0);
+    assert_eq!(copier.counters().anomalies, 0);
+}
+
+#[test]
+fn have_stat_preserves_newer_reply_and_invalid_store_responses_stop_copier() {
+    // 1) Delayed HaveStat preserves a newer OfferReply installed while HaveStat was in flight.
+    let mut cfg = BlobConfig::new(1, 0, 85);
+    cfg.chunk = 128;
+    let mut copier = BlobCopier::new(
+        cfg.clone(),
+        0,
+        BlobMembers::group(3).unwrap(),
+        BlobStart::Whole,
+    )
+    .unwrap();
+    let data = b"newer reply wins";
+    let (blob, sha) = make_blob(data);
+    let mut out = Vec::new();
+    // Peer 1 sends Have(ask=10, expires=500) -> queues HaveStat.
+    copier.receive(
+        0,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: 10,
+            body: BlobBody::Have {
+                scope: 0,
+                blob,
+                sha256: sha,
+                expires: 500,
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store { id: hstat, .. } = out.remove(0) else {
+        panic!("expected HaveStat");
+    };
+    // While HaveStat is in flight, want creates the task and peer 1 sends newer Have(ask=20, exp=200).
+    copier.want(1, blob, &mut out).unwrap();
+    let BlobOutput::Store { id: wstat, .. } = out.remove(0) else {
+        panic!("expected TaskStat");
+    };
+    copier.receive(
+        2,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: 20,
+            body: BlobBody::Have {
+                scope: 0,
+                blob,
+                sha256: sha,
+                expires: 200,
+            },
+        },
+        &mut out,
+    );
+    // Old HaveStat(None) returns: must keep ask=20 AND merged expires=500!
+    copier.store_done(3, hstat, BlobDone::Stat(None), &mut out);
+    copier.store_done(
+        4,
+        wstat,
+        BlobDone::Stat(Some(BlobStat {
+            sha256: sha,
+            expires: 500,
+        })),
+        &mut out,
+    );
+    assert!(out.iter().any(|o| matches!(
+        o,
+        BlobOutput::Send {
+            to: 1,
+            message: BlobMessage {
+                ask: 20,
+                body: BlobBody::Held { expires: 500, .. },
+                ..
+            }
+        }
+    )));
+
+    // 2) Serving Names stops copier if the store returns an empty non-final page.
+    let mut c_names = BlobCopier::new(
+        cfg.clone(),
+        0,
+        BlobMembers::group(3).unwrap(),
+        BlobStart::Whole,
+    )
+    .unwrap();
+    out.clear();
+    c_names.receive(
+        0,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: 1,
+            body: BlobBody::List {
+                after: None,
+                max: 8,
+                pins: vec![],
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store { id: nop, .. } = out.remove(0) else {
+        panic!("expected Names");
+    };
+    c_names.store_done(
+        1,
+        nop,
+        BlobDone::Names {
+            entries: vec![],
+            end: false,
+        },
+        &mut out,
+    );
+    assert!(c_names.is_stopped());
+    assert_eq!(out, vec![BlobOutput::Stopped]);
+    // enter_not_whole still validates duplicate pins even when stopped.
+    assert!(
+        c_names
+            .enter_not_whole(2, vec![(0, 1), (0, 2)], &mut out)
+            .is_err()
+    );
+
+    // 3) FinishCopy stops copier if the store reports a shorter expiry than requested.
+    let mut c_fin = BlobCopier::new(
+        cfg.clone(),
+        0,
+        BlobMembers::group(3).unwrap(),
+        BlobStart::Whole,
+    )
+    .unwrap();
+    let (empty, empty_sha) = make_blob(b"");
+    out.clear();
+    c_fin.receive(
+        0,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: 1,
+            body: BlobBody::Have {
+                scope: 0,
+                blob: empty,
+                sha256: empty_sha,
+                expires: 1_000,
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store { id: hs, .. } = out.remove(0) else {
+        panic!("expected Stat");
+    };
+    c_fin.store_done(1, hs, BlobDone::Stat(None), &mut out);
+    let BlobOutput::Store { id: bg, .. } = out.remove(0) else {
+        panic!("expected Begin");
+    };
+    c_fin.store_done(2, bg, BlobDone::Begun(BlobWriteId(1)), &mut out);
+    let BlobOutput::Store { id: fin, .. } = out.remove(0) else {
+        panic!("expected FinishCopy");
+    };
+    c_fin.store_done(3, fin, BlobDone::Finished { expires: 999 }, &mut out);
+    assert!(c_fin.is_stopped());
+    assert_eq!(out, vec![BlobOutput::Stopped]);
+
+    // 4) Departed contributor on FinishCopy::Mismatch does not block or taint re-fetch.
+    let mut c_dep =
+        BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    let body = b"small body";
+    let (bdep, sdep) = make_blob(body);
+    out.clear();
+    c_dep.want(0, bdep, &mut out).unwrap();
+    let BlobOutput::Store { id: st, .. } = out.remove(0) else {
+        panic!("expected Stat");
+    };
+    c_dep.store_done(1, st, BlobDone::Stat(None), &mut out);
+    let (p1, ask1) = out
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Send { to, message } => Some((*to, message.ask)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(p1, 1);
+    let bytes = Bytes::from_static(body);
+    out.clear();
+    c_dep.receive(
+        2,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: ask1,
+            body: BlobBody::Chunk {
+                blob: bdep,
+                sha256: sdep,
+                expires: 0,
+                offset: 0,
+                crc: crc32c(&bytes),
+                chunk: bytes,
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store { id: b_op, .. } = out.remove(0) else {
+        panic!("expected Begin");
+    };
+    c_dep.store_done(3, b_op, BlobDone::Begun(BlobWriteId(1)), &mut out);
+    let BlobOutput::Store { id: w_op, .. } = out.remove(0) else {
+        panic!("expected Write");
+    };
+    c_dep.store_done(4, w_op, BlobDone::Done, &mut out);
+    let BlobOutput::Store { id: f_op, .. } = out.remove(0) else {
+        panic!("expected FinishCopy");
+    };
+    // Remove peer 1 from membership while FinishCopy is in flight, then fail with Mismatch.
+    c_dep
+        .set_members(5, BlobMembers::single([0, 2, 3]).unwrap(), &mut out)
+        .unwrap();
+    out.clear();
+    c_dep.store_done(6, f_op, BlobDone::Mismatch, &mut out);
+    assert_eq!(c_dep.counters().bad_bodies, 1);
+    assert!(!c_dep.is_stopped());
+    assert!(out.iter().any(|o| matches!(
+        o,
+        BlobOutput::Send { to, message: BlobMessage { body: BlobBody::Want { offset: 0, .. }, .. } }
+            if *to == 2 || *to == 3
+    )));
 }
