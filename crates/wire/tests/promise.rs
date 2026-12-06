@@ -264,7 +264,7 @@ fn every_reply(rig: &mut Rig, promised: Option<Promised>) -> Vec<(Outbound, Outb
         rig,
         sub,
         Reply::Subscribed {
-            position: position(39),
+            mark: zr_core::Mark::whole(position(39)),
         },
     );
     answer(
@@ -272,7 +272,7 @@ fn every_reply(rig: &mut Rig, promised: Option<Promised>) -> Vec<(Outbound, Outb
         sub,
         Reply::Push {
             topic: topic.clone(),
-            position: position(42),
+            place: zr_core::Place::whole(position(42)),
             body: body.clone(),
         },
     );
@@ -283,7 +283,7 @@ fn every_reply(rig: &mut Rig, promised: Option<Promised>) -> Vec<(Outbound, Outb
         rig,
         sub,
         Reply::Subscribed {
-            position: position(43),
+            mark: zr_core::Mark::whole(position(43)),
         },
     );
     answer(
@@ -352,7 +352,13 @@ fn with_the_capability_every_positioned_reply_is_wrapped_and_without_it_tags_one
                 None => {
                     assert_eq!(raw, plain, "{sent:?}");
                     assert!((1..=11).contains(&raw[0]), "{sent:?}");
-                    assert_eq!(got, Outbound::new(sent.request, sent.reply.clone()));
+                    let mut expected = sent.reply.clone();
+                    if !rig.codec.reads_marks()
+                        && let Reply::Push { place, .. } = &mut expected
+                    {
+                        *place = zr_core::Place::untold(place.position());
+                    }
+                    assert_eq!(got, Outbound::new(sent.request, expected));
                     assert_eq!(got.promise(), None);
                 }
             }
@@ -372,7 +378,13 @@ fn with_the_capability_every_positioned_reply_is_wrapped_and_without_it_tags_one
             codec::encode_outbound(&sent, &mut plain);
             assert_eq!(raw, plain, "{opening:?}: {sent:?}");
             assert!((1..=11).contains(&raw[0]), "{opening:?}: {sent:?}");
-            assert_eq!(got, Outbound::new(sent.request, sent.reply.clone()));
+            let mut expected = sent.reply.clone();
+            if !rig.codec.reads_marks()
+                && let Reply::Push { place, .. } = &mut expected
+            {
+                *place = zr_core::Place::untold(place.position());
+            }
+            assert_eq!(got, Outbound::new(sent.request, expected));
             if sent.reply.position().is_some() {
                 assert_eq!(got.promise(), Some(Promise::Durable), "{opening:?}");
             }

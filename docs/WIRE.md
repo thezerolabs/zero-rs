@@ -218,7 +218,7 @@ name it. Bits a side does not know are ignored.
 | 1 (value 2) | `CAP_NOT_LEADER` | The client reads the refusal code 13, `NotLeader`, and its hint (section 6.2). |
 | 2 (value 4) | | Reserved for the partition-affine connections. |
 | 3 (value 8) | `CAP_PROMISE` | The client reads which promise an answer reached: it may send message flag bits 4 and 5 and the kinds 6 and 7 (section 5), and it is sent reply tags 14 to 16 (section 6) and refusal codes 14 and 15 (section 6.2). Reserved: no server of this version names it. |
-| 4 (value 16) | | Reserved for the numbered pushes. |
+| 4 (value 16) | `CAP_MARKS` | The client reads pushes with the index of their fact (tag 12) and subscriptions with their mark (tag 13), and may send a subscribe with a mark (flag bit 2). |
 | 5 (value 32) | `CAP_WITHHELD` | The client reads reply tag 17, `Withheld` (section 6), which the server sends in place of the reply to a command it carried out when that reply is longer than the client takes (section 8.2). |
 
 A reserved number is held for an addition to this version that is not in
@@ -258,6 +258,7 @@ The body of a `MESSAGE`, and each entry of a `MESSAGE_BATCH`:
   var       request id
   u128      idempotency key          if flag bit 0
   position  "after"                  if flag bit 1
+  mark tail "after" mark tail        if flag bit 2 (section 7.4)
   bytes     name, which is UTF-8
   bytes     key
   bytes     credential
@@ -288,7 +289,7 @@ The flags:
 |---|---|
 | 0 | An idempotency key follows (section 7.4). |
 | 1 | An "after" position follows: a subscribe receives what was published for its key after that position (section 7.3). |
-| 2 | Reserved for the numbered pushes. It must be understood. |
+| 2 | The "after" position is followed by the rest of a mark (section 7.4). Valid only on a subscribe and only with bit 1; otherwise `BadMessage`. Where `CAP_MARKS` is not in use, refused `Unsupported`. It must be understood. |
 | 3 | Not defined. It must be understood. |
 | 4 | The memory point, where `CAP_PROMISE` is in use. On a command: an answer once the command is held in the memory of the partition's replicas is enough (section 6, tag 14). On a query or a subscribe: read at the memory point. It brings no bytes. |
 | 5 | The incarnation of "after", where `CAP_PROMISE` is in use: a `var` of at most 32 bits follows the payload. Set only with bit 1. |
@@ -338,8 +339,8 @@ The body of an `OUTBOUND`, and each entry of an `OUTBOUND_BATCH`:
 | 9 | `Refused` | `u8` code, `u32` milliseconds to wait before trying again (0 for no hint), `bytes` detail (UTF-8 text for a person), then fields of the code | any request |
 | 10 | `BlobStored` | 32 bytes hash, `u64` length | a blob to store |
 | 11 | `Blob` | 32 bytes hash, `u64` length, `bytes` content | a blob to load |
-| 12 | | reserved for the numbered pushes | |
-| 13 | | reserved for the numbered pushes | |
+| 12 | `Push` with its fact | `bytes` topic, `position`, `var` fact, `bytes` body | nothing: a push of a record's item, with the 0-based index of its fact, where `CAP_MARKS` is in use (a signal's push is tag 7) |
+| 13 | `Subscribed` with its mark | `position`, mark tail (section 7.4) | a subscribe, with its mark and run token, where `CAP_MARKS` is in use |
 | 14 | `Promised` | `var` incarnation, `var` durable_through, `u8` inner tag, then the inner tag's fields after its request id | what the inner tag answers, with the server's incarnation and its durable point when it was sent. Reserved, with `CAP_PROMISE` |
 | 15 | `Durable` | `var` incarnation, `position` | a wait durable: the position is durable in that incarnation. Reserved, with `CAP_PROMISE` |
 | 16 | `Boundaries` | `var` count, then for each: `var` incarnation, `u64` boundary | a boundaries request: each incarnation after the one asked for, with the last sequence number it kept. Reserved, with `CAP_PROMISE` |
@@ -350,13 +351,12 @@ does not know (section 6.2).
 
 A reply of a tag the client does not know, whose request id can be read, is
 taken as a refusal with the code `Unknown` for that request: the server did
-something with the request, and the client cannot tell what. A server sends
-a tag above 11 only to a client that has said it reads it: tags 14 to 16
-only where `CAP_PROMISE` is in use, and tag 17 only where `CAP_WITHHELD`
-is.
+something with the request, and the client cannot tell what. A server sends a tag above 11 only to a client that has said it reads it:
+tags 12 and 13 only where `CAP_MARKS` is in use, tags 14 to 16 only where
+`CAP_PROMISE` is in use, and tag 17 only where `CAP_WITHHELD` is.
 
 Where `CAP_PROMISE` is in use, every reply that names a position (tags 1,
-3, 5, 7, 8 and 17, and the tags the numbered pushes add) comes as `Promised`,
+3, 5, 7, 8, 12, 13 and 17) comes as `Promised`,
 and in no other form. The request id is the wrapper's, and the inner reply
 carries none of its own. The answer reached the stronger promise, durable,
 if its position's sequence number is at or below durable_through, and the

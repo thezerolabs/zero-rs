@@ -121,11 +121,21 @@ impl Fixture {
             .subscribe(query, &[])
             .map(|subscribe| subscribe.request);
         assert!(
-            self.reply(a1, Reply::Subscribed { position: at(1) })
-                .is_empty(),
+            self.reply(
+                a1,
+                Reply::Subscribed {
+                    mark: zr_core::Mark::whole(at(1))
+                }
+            )
+            .is_empty(),
             "the response waits for every subscription"
         );
-        let out = self.reply(a2, Reply::Subscribed { position: at(1) });
+        let out = self.reply(
+            a2,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1)),
+            },
+        );
         match out.as_slice() {
             [
                 HttpOut::Head {
@@ -152,7 +162,7 @@ impl Fixture {
     fn publish(&mut self, request: u64, lsn: u64, body: &str) -> Vec<HttpOut> {
         let push = Reply::Push {
             topic: Bytes::new(),
-            position: at(lsn),
+            place: zr_core::Place::whole(at(lsn)),
             body: Bytes::copy_from_slice(body.as_bytes()),
         };
         self.reply(request, push)
@@ -237,7 +247,11 @@ fn resumes(config: JmapConfig, id: &str) -> Vec<Option<Position>> {
         &[("last-event-id", id)],
     );
     assert!(out.is_empty(), "{out:?}");
-    f.gateway.take().iter().map(|m| m.after).collect()
+    f.gateway
+        .take()
+        .iter()
+        .map(|m| m.after_position())
+        .collect()
 }
 
 /// As [`resumes`], for a server that asks the application for each
@@ -252,7 +266,11 @@ fn resumes_per_caller(id: &str, accounts: &[&str]) -> Vec<Option<Position>> {
     assert!(out.is_empty(), "{out:?}");
     let ask = f.gateway.take().remove(0);
     assert!(f.reply(ask.request, accounts_answer(accounts)).is_empty());
-    f.gateway.take().iter().map(|m| m.after).collect()
+    f.gateway
+        .take()
+        .iter()
+        .map(|m| m.after_position())
+        .collect()
 }
 
 /// The id of an event of a stream of [`ACCOUNTS`] that has got to `a1` for
@@ -263,13 +281,18 @@ fn id_at(a1: Position, a2: Option<Position>) -> String {
     let [first, second] = f.subscribe("types=*&closeafter=no&ping=0", &[]);
     if let Some(a2) = a2 {
         assert!(
-            f.reply(second.request, Reply::Subscribed { position: a2 })
-                .is_empty()
+            f.reply(
+                second.request,
+                Reply::Subscribed {
+                    mark: zr_core::Mark::whole(a2)
+                }
+            )
+            .is_empty()
         );
     }
     let push = Reply::Push {
         topic: Bytes::new(),
-        position: a1,
+        place: zr_core::Place::whole(a1),
         body: Bytes::from_static(CHANGE.as_bytes()),
     };
     let out = f.reply(first.request, push);
@@ -281,7 +304,12 @@ fn id_at(a1: Position, a2: Option<Position>) -> String {
             partition: 7,
             lsn: Lsn(7),
         };
-        f.reply(second.request, Reply::Subscribed { position })
+        f.reply(
+            second.request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(position),
+            },
+        )
     };
     let text: String = out
         .iter()
@@ -400,7 +428,11 @@ fn a_reconnecting_client_resumes_after_the_last_event_it_had() {
         let mut f = Fixture::new();
         let [first, second] =
             f.subscribe("types=*&closeafter=no&ping=0", &[("last-event-id", &id)]);
-        assert_eq!((first.after, second.after), (Some(a1), a2), "{id}");
+        assert_eq!(
+            (first.after_position(), second.after_position()),
+            (Some(a1), a2),
+            "{id}"
+        );
     }
 }
 
@@ -430,16 +462,25 @@ fn an_event_id_it_cannot_read_is_taken_as_no_id() {
         let mut f = Fixture::new();
         let [first, second] =
             f.subscribe("types=*&closeafter=no&ping=0", &[("last-event-id", bad)]);
-        assert_eq!((first.after, second.after), (None, None), "{bad:?}");
+        assert_eq!(
+            (first.after_position(), second.after_position()),
+            (None, None),
+            "{bad:?}"
+        );
         assert!(
-            f.reply(first.request, Reply::Subscribed { position: at(20) })
-                .is_empty()
+            f.reply(
+                first.request,
+                Reply::Subscribed {
+                    mark: zr_core::Mark::whole(at(20))
+                }
+            )
+            .is_empty()
         );
         assert!(
             !f.reply(
                 second.request,
                 Reply::Subscribed {
-                    position: on(1, 20)
+                    mark: zr_core::Mark::whole(on(1, 20))
                 }
             )
             .is_empty()
@@ -597,12 +638,22 @@ fn an_event_id_reads_back_whatever_the_account_ids_hold() {
     let topics = [config.account_topic("a:b"), config.account_topic("c,d")];
     assert_eq!(keys, [topics[0].as_bytes(), topics[1].as_bytes()]);
     assert!(
-        f.reply(subscribes[0].request, Reply::Subscribed { position: at(3) })
-            .is_empty()
+        f.reply(
+            subscribes[0].request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(3))
+            }
+        )
+        .is_empty()
     );
     assert!(
-        !f.reply(subscribes[1].request, Reply::Subscribed { position: at(4) })
-            .is_empty()
+        !f.reply(
+            subscribes[1].request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(4))
+            }
+        )
+        .is_empty()
     );
     let change = r#"{"@type":"StateChange","changed":{"a:b":{"Email":"e1"}}}"#;
     let (sent, _) = events(&f.publish(subscribes[0].request, 9, change));
@@ -640,12 +691,22 @@ fn an_account_that_cannot_resume_where_the_client_was_starts_from_now() {
         &[("last-event-id", &id_at(at(6), Some(at(2))))],
     );
     assert!(
-        f.reply(a1.request, Reply::Subscribed { position: at(6) })
-            .is_empty()
+        f.reply(
+            a1.request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(6))
+            }
+        )
+        .is_empty()
     );
     assert!(
-        !f.reply(a2.request, Reply::Subscribed { position: at(2) })
-            .is_empty()
+        !f.reply(
+            a2.request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(2))
+            }
+        )
+        .is_empty()
     );
     let lagged = Reply::Lagged {
         topic: Bytes::new(),
@@ -657,10 +718,15 @@ fn an_account_that_cannot_resume_where_the_client_was_starts_from_now() {
     assert_eq!(again[0].kind, Kind::Subscribe);
     assert_eq!(&again[0].key[..], topic("A1").as_bytes());
     assert_eq!(&again[0].credential[..], b"t0ken");
-    assert_eq!(again[0].after, None);
+    assert_eq!(again[0].after_position(), None);
     assert!(
-        f.reply(again[0].request, Reply::Subscribed { position: at(50) })
-            .is_empty()
+        f.reply(
+            again[0].request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(50))
+            }
+        )
+        .is_empty()
     );
     let (sent, ended) = events(&f.publish(a2.request, 3, CHANGE));
     assert!(!ended);
@@ -678,7 +744,7 @@ fn an_account_that_cannot_resume_where_the_client_was_starts_from_now() {
     let again = f.gateway.take();
     assert_eq!(again.len(), 1, "{again:?}");
     assert_eq!(&again[0].key[..], topic("A1").as_bytes());
-    assert_eq!(again[0].after, None);
+    assert_eq!(again[0].after_position(), None);
 }
 
 /// An answer to the session query that gives the caller these accounts.
@@ -724,12 +790,22 @@ fn a_caller_is_subscribed_to_the_accounts_the_application_gives_it_alone() {
         assert_eq!(&subscribe.credential[..], b"t0ken");
     }
     assert!(
-        f.reply(subscribes[0].request, Reply::Subscribed { position: at(1) })
-            .is_empty()
+        f.reply(
+            subscribes[0].request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1))
+            }
+        )
+        .is_empty()
     );
     assert!(
-        !f.reply(subscribes[1].request, Reply::Subscribed { position: at(1) })
-            .is_empty()
+        !f.reply(
+            subscribes[1].request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1))
+            }
+        )
+        .is_empty()
     );
     // The accounts of the settings are not the caller's.
     let mixed = r#"{"@type":"StateChange","changed":{"A1":{"Email":"x"},"B2":{"Email":"e2"}}}"#;
@@ -892,7 +968,12 @@ fn written_id(n: usize, written: impl Fn(usize) -> Position) -> (String, Vec<Pos
     assert_eq!(asked.len(), n);
     let mut at: Vec<Position> = (0..n).map(&written).collect();
     for (i, subscribe) in asked.iter().enumerate().skip(1) {
-        let out = f.reply(subscribe.request, Reply::Subscribed { position: at[i] });
+        let out = f.reply(
+            subscribe.request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at[i]),
+            },
+        );
         assert!(out.is_empty());
     }
     let first = at[0];
@@ -901,7 +982,7 @@ fn written_id(n: usize, written: impl Fn(usize) -> Position) -> (String, Vec<Pos
         r#"{"@type":"StateChange","changed":{"an-account-with-a-long-id-0000":{"Email":"e"}}}"#;
     let push = Reply::Push {
         topic: Bytes::new(),
-        position: first,
+        place: zr_core::Place::whole(first),
         body: Bytes::from_static(change.as_bytes()),
     };
     let out = f.reply(asked[0].request, push);
@@ -925,7 +1006,7 @@ fn resumed_from(id: &str, written: &[Position]) -> Vec<Position> {
     assert_eq!(asked.len(), written.len());
     let mut resumed = Vec::new();
     for (subscribe, written) in asked.iter().zip(written) {
-        if let Some(after) = subscribe.after {
+        if let Some(after) = subscribe.after_position() {
             resumed.push(after);
             continue;
         }
@@ -934,7 +1015,12 @@ fn resumed_from(id: &str, written: &[Position]) -> Vec<Position> {
             partition: written.partition,
             lsn: Lsn(written.lsn.0 + 100),
         };
-        f.reply(subscribe.request, Reply::Subscribed { position: now });
+        f.reply(
+            subscribe.request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(now),
+            },
+        );
         let ended = f.gateway.take();
         assert_eq!(ended.len(), 1, "{ended:?}");
         assert_eq!(ended[0].kind, Kind::Unsubscribe);
@@ -944,7 +1030,7 @@ fn resumed_from(id: &str, written: &[Position]) -> Vec<Position> {
         assert_eq!(again.len(), 1, "{again:?}");
         assert_eq!(again[0].kind, Kind::Subscribe);
         assert_eq!(again[0].key, subscribe.key);
-        resumed.push(again[0].after.expect("a floor"));
+        resumed.push(again[0].after_position().expect("a floor"));
     }
     resumed
 }
@@ -1008,12 +1094,22 @@ fn a_stream_ends_when_who_may_see_one_of_its_accounts_changes() {
     let asked = f.gateway.take();
     let (b1, b2) = (asked[0].request, asked[1].request);
     assert!(
-        f.reply(b1, Reply::Subscribed { position: at(1) })
-            .is_empty()
+        f.reply(
+            b1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1))
+            }
+        )
+        .is_empty()
     );
     assert!(
-        !f.reply(b2, Reply::Subscribed { position: at(2) })
-            .is_empty()
+        !f.reply(
+            b2,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(2))
+            }
+        )
+        .is_empty()
     );
     let change = r#"{"@type":"StateChange","changed":{"B1":{"Email":"e5"}}}"#;
     let (sent, _) = events(&f.publish(b1, 5, change));
@@ -1058,8 +1154,13 @@ fn a_stream_ends_when_who_may_see_one_of_its_accounts_changes() {
     let asked = f.gateway.take();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(&asked[0].key[..], topic("B2").as_bytes());
-    assert_eq!(asked[0].after, None);
-    let out = f.reply(asked[0].request, Reply::Subscribed { position: at(9) });
+    assert_eq!(asked[0].after_position(), None);
+    let out = f.reply(
+        asked[0].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(9)),
+        },
+    );
     assert!(matches!(out.as_slice(), [HttpOut::Head { .. }]), "{out:?}");
     let ended = f.gateway.take();
     assert_eq!(ended.len(), 1, "{ended:?}");
@@ -1068,10 +1169,15 @@ fn a_stream_ends_when_who_may_see_one_of_its_accounts_changes() {
     let again = f.gateway.take();
     assert_eq!(again.len(), 1, "{again:?}");
     assert_eq!(&again[0].key[..], topic("B2").as_bytes());
-    assert_eq!(again[0].after, Some(at(2)));
+    assert_eq!(again[0].after_position(), Some(at(2)));
     assert!(
-        f.reply(again[0].request, Reply::Subscribed { position: at(2) })
-            .is_empty()
+        f.reply(
+            again[0].request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(2))
+            }
+        )
+        .is_empty()
     );
     let b2_change = r#"{"@type":"StateChange","changed":{"B2":{"Email":"e8"}}}"#;
     let (sent, ended) = events(&f.publish(again[0].request, 8, b2_change));

@@ -1760,11 +1760,13 @@ mod tests {
                         that answers no method call\"}";
         let replies = [
             Reply::Signalled,
-            Reply::Subscribed { position: at() },
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at()),
+            },
             Reply::Unsubscribed,
             Reply::Push {
                 topic: Bytes::from_static(b"t"),
-                position: at(),
+                place: zr_core::Place::whole(at()),
                 body: Bytes::from_static(b"{}"),
             },
             Reply::Lagged {

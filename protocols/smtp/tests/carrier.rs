@@ -1470,10 +1470,15 @@ fn replies_that_were_not_asked_for_are_ignored() {
     let blob = blob_of(&content);
     // Another request, and replies that end nothing.
     h.deliver(request + 1, Reply::BlobStored { blob });
-    h.deliver(request, Reply::Subscribed { position });
+    h.deliver(
+        request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(position),
+        },
+    );
     let push = Reply::Push {
         topic: Bytes::from_static(b"t"),
-        position,
+        place: zr_core::Place::whole(position),
         body: Bytes::new(),
     };
     h.deliver(request, push);

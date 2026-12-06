@@ -271,10 +271,10 @@ fn answer(gateway: &mut Gateway<Fake>, state: &mut ConnState, request: RequestId
     let mut out = Outbound {
         request,
         reply: Reply::Subscribed {
-            position: Position {
+            mark: zr_core::Mark::whole(Position {
                 partition: 0,
                 lsn: Lsn(1),
-            },
+            }),
         },
         promised: None,
     };
@@ -760,10 +760,10 @@ fn no_push_reaches_the_client_once_the_credential_has_run_out_while_an_unsubscri
         request: 1,
         reply: Reply::Push {
             topic: Bytes::from_static(b"k"),
-            position: Position {
+            place: zr_core::Place::whole(Position {
                 partition: 0,
                 lsn: Lsn(5),
-            },
+            }),
             body: Bytes::from_static(b"x"),
         },
         promised: None,

@@ -76,7 +76,7 @@ fn feeds() -> Fixture {
 fn push(key: &'static str, position: Position, body: &'static [u8]) -> Reply {
     Reply::Push {
         topic: Bytes::from_static(key.as_bytes()),
-        position,
+        place: zr_core::Place::whole(position),
         body: Bytes::from_static(body),
     }
 }
@@ -119,10 +119,23 @@ fn streaming(f: &mut Fixture, query: &str) {
         vec![Message::subscribe(1, "a"), Message::subscribe(2, "b")]
     );
     assert!(
-        f.reply(1, Reply::Subscribed { position: at(0, 4) })
-            .is_empty()
+        f.reply(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(0, 4))
+            }
+        )
+        .is_empty()
     );
-    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 9) }), 1);
+    let response = head(
+        f.reply(
+            2,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1, 9)),
+            },
+        ),
+        1,
+    );
     assert_eq!(response.status, 200);
     assert_eq!(field(&response, "content-type"), Some("text/event-stream"));
     assert!(response.body.is_empty());
@@ -166,14 +179,27 @@ fn what_is_pushed_before_every_subscribe_is_answered_waits_for_the_response() {
     f.gateway.take();
     // A push answers its subscribe, but the other is still unanswered.
     assert!(f.reply(1, push("a", at(0, 5), b"early")).is_empty());
-    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 9) }), 1);
+    let response = head(
+        f.reply(
+            2,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1, 9)),
+            },
+        ),
+        1,
+    );
     assert_eq!(response.status, 200);
     assert_eq!(text(&response), "id: 0:5,\nevent: push\ndata: early\n\n");
     // The confirmation that follows the push adds nothing, and does not
     // take the subscription back to where it was confirmed.
     assert!(
-        f.reply(1, Reply::Subscribed { position: at(0, 4) })
-            .is_empty()
+        f.reply(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(0, 4))
+            }
+        )
+        .is_empty()
     );
     assert_eq!(
         events(f.reply(2, push("b", at(1, 10), b"z")), 1).0,
@@ -195,7 +221,15 @@ fn a_stream_that_resumes_names_where_each_subscription_was_until_it_moves() {
     // What `a` missed comes before `b` is answered: the id still says where
     // `b` resumes from.
     assert!(f.reply(1, push("a", at(0, 8), b"missed")).is_empty());
-    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 3) }), 1);
+    let response = head(
+        f.reply(
+            2,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1, 3)),
+            },
+        ),
+        1,
+    );
     assert_eq!(
         text(&response),
         "id: 0:8,1:3\nevent: push\ndata: missed\n\n"
@@ -208,8 +242,13 @@ fn a_refusal_of_any_subscription_before_the_response_is_the_answer() {
     assert!(f.request(1, get("/feeds/a,b")).is_empty());
     f.gateway.take();
     assert!(
-        f.reply(1, Reply::Subscribed { position: at(0, 4) })
-            .is_empty()
+        f.reply(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(0, 4))
+            }
+        )
+        .is_empty()
     );
     let refusal = Refusal::new(RefusalCode::Forbidden, "not yours");
     let response = only_response(f.reply(2, Reply::Refused(refusal)), 1);
@@ -297,10 +336,23 @@ fn a_subscription_that_falls_behind_as_it_resumes_is_subscribed_again_from_now()
     assert!(f.request(1, get("/feeds/a@0:7,b@1:3?resume")).is_empty());
     f.gateway.take();
     assert!(
-        f.reply(1, Reply::Subscribed { position: at(0, 7) })
-            .is_empty()
+        f.reply(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(0, 7))
+            }
+        )
+        .is_empty()
     );
-    head(f.reply(2, Reply::Subscribed { position: at(1, 3) }), 1);
+    head(
+        f.reply(
+            2,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1, 3)),
+            },
+        ),
+        1,
+    );
 
     // The log no longer holds what came after 1:3: `b` starts again from
     // now, with no event, and the stream goes on.
@@ -310,7 +362,7 @@ fn a_subscription_that_falls_behind_as_it_resumes_is_subscribed_again_from_now()
         f.reply(
             3,
             Reply::Subscribed {
-                position: at(1, 60)
+                mark: zr_core::Mark::whole(at(1, 60))
             }
         )
         .is_empty()
@@ -347,7 +399,7 @@ fn a_position_the_gateway_cannot_resume_after_is_subscribed_again_from_now() {
         f.reply(
             2,
             Reply::Subscribed {
-                position: at(0, 20),
+                mark: zr_core::Mark::whole(at(0, 20)),
             },
         ),
         1,
@@ -384,7 +436,7 @@ fn a_position_the_gateway_cannot_resume_after_is_subscribed_again_from_now() {
 fn fact(fact: char, lsn: u64) -> Reply {
     Reply::Push {
         topic: Bytes::from_static(b"a"),
-        position: at(0, lsn),
+        place: zr_core::Place::whole(at(0, lsn)),
         body: Bytes::from(format!("{fact}-{lsn}")),
     }
 }
@@ -447,7 +499,15 @@ fn what_waits_for_the_response_is_bounded_and_charged_and_the_rest_waits_in_the_
 
     // Once `b` is answered the response begins with what waited, and `a`
     // is subscribed again after the last record that went out whole.
-    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 9) }), 1);
+    let response = head(
+        f.reply(
+            2,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1, 9)),
+            },
+        ),
+        1,
+    );
     let waited: String = [11, 12, 13].map(|lsn| early_event('c', lsn)).concat();
     assert_eq!(text(&response), waited);
     assert_eq!(f.gateway.budget.used(), 0, "nothing held once it is sent");
@@ -462,7 +522,7 @@ fn what_waits_for_the_response_is_bounded_and_charged_and_the_rest_waits_in_the_
         f.reply(
             3,
             Reply::Subscribed {
-                position: at(0, 12)
+                mark: zr_core::Mark::whole(at(0, 12))
             }
         )
         .is_empty()
@@ -526,7 +586,15 @@ fn a_subscription_whose_unsubscribe_is_refused_is_let_go_and_subscribed_again_at
     assert!(f.gateway.take().is_empty(), "the unsubscribe was refused");
     // Nothing more comes under the old request.
     assert!(f.reply(1, fact('c', 13)).is_empty());
-    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 9) }), 1);
+    let response = head(
+        f.reply(
+            2,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1, 9)),
+            },
+        ),
+        1,
+    );
     assert_eq!(text(&response), early_event('c', 11));
     assert_eq!(
         f.gateway.take(),
@@ -550,7 +618,12 @@ fn a_stream_whose_subscription_cannot_be_made_again_ends_for_the_client_to_resum
     f.gateway
         .refuse
         .push_back(Refusal::new(RefusalCode::Overloaded, "full"));
-    let out = f.reply(2, Reply::Subscribed { position: at(1, 9) });
+    let out = f.reply(
+        2,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(1, 9)),
+        },
+    );
     assert_eq!(out.len(), 2, "{out:?}");
     assert!(
         matches!(&out[0], HttpOut::Head { stream: 1, response } if text(response) == early_event('c', 11))
@@ -579,7 +652,7 @@ fn a_subscription_rewound_to_a_floor_the_log_no_longer_holds_goes_on_from_now_on
         f.reply(
             1,
             Reply::Subscribed {
-                position: at(0, 20)
+                mark: zr_core::Mark::whole(at(0, 20))
             }
         )
         .is_empty()
@@ -593,7 +666,7 @@ fn a_subscription_rewound_to_a_floor_the_log_no_longer_holds_goes_on_from_now_on
         f.reply(
             2,
             Reply::Subscribed {
-                position: at(1, 40),
+                mark: zr_core::Mark::whole(at(1, 40)),
             },
         ),
         1,
@@ -617,7 +690,7 @@ fn a_subscription_rewound_to_a_floor_the_log_no_longer_holds_goes_on_from_now_on
         f.reply(
             4,
             Reply::Subscribed {
-                position: at(0, 30)
+                mark: zr_core::Mark::whole(at(0, 30))
             }
         )
         .is_empty()
@@ -680,7 +753,15 @@ fn a_push_refused_by_the_memory_budget_before_the_response_waits_in_the_log() {
     assert_eq!(f.gateway.take(), vec![Message::unsubscribe(1, "a")]);
     assert!(f.reply(1, Reply::Unsubscribed).is_empty());
 
-    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 9) }), 1);
+    let response = head(
+        f.reply(
+            2,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1, 9)),
+            },
+        ),
+        1,
+    );
     assert_eq!(
         text(&response),
         format!("{}{}", early_event('c', 11), early_event('c', 12))

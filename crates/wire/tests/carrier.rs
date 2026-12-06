@@ -107,6 +107,17 @@ impl Rig {
         (events, bytes.len())
     }
 
+    fn read_raw(&mut self) -> Vec<Frame> {
+        let (bytes, end) = self.client.read_available(S).expect("read failed");
+        self.ended |= end;
+        let mut input = &bytes[..];
+        let mut frames = Vec::new();
+        while let Some(got) = self.decoder.decode(&mut input).expect("a bad frame") {
+            frames.push(got);
+        }
+        frames
+    }
+
     /// Reads and decodes what the server has sent so far.
     fn read(&mut self) -> Vec<ClientEvent> {
         self.read_counted().0
@@ -210,7 +221,7 @@ fn answer(len: usize) -> Reply {
 fn push(len: usize) -> Reply {
     Reply::Push {
         topic: Bytes::from_static(b"topic"),
-        position: position(2),
+        place: zr_core::Place::whole(position(2)),
         body: Bytes::from(vec![b'p'; len]),
     }
 }
@@ -249,7 +260,12 @@ fn header(len: u32, kind: u8) -> Vec<u8> {
     out
 }
 
-fn reply_event(request: RequestId, reply: Reply) -> ClientEvent {
+fn reply_event(request: RequestId, mut reply: Reply) -> ClientEvent {
+    if let Reply::Push { place, .. } = &mut reply
+        && place.fact().is_whole()
+    {
+        *place = zr_core::Place::untold(place.position());
+    }
     ClientEvent::Outbound(Outbound::new(request, reply))
 }
 
@@ -312,7 +328,7 @@ fn every_frame_type_travels_both_ways() {
         .with_idem(IdemKey(7))
         .with_credential("token");
     let mut balance = Message::query(2, "balance", "acct-1", "");
-    balance.after = Some(position(4));
+    balance.after = Some(zr_gateway::After::Position(position(4)));
     let typing = Message::signal(3, "typing", "room-9", "x");
     let subscribe = Message::subscribe(4, "room-9");
     let blob = BlobRef {
@@ -357,14 +373,14 @@ fn every_frame_type_travels_both_ways() {
         (
             4,
             Reply::Subscribed {
-                position: position(10),
+                mark: zr_core::Mark::whole(position(10)),
             },
         ),
         (
             4,
             Reply::Push {
                 topic: "room-9".into(),
-                position: position(11),
+                place: zr_core::Place::whole(position(11)),
                 body: "hi".into(),
             },
         ),
@@ -408,7 +424,7 @@ fn every_frame_type_travels_both_ways() {
         (
             8,
             Reply::Subscribed {
-                position: position(12),
+                mark: zr_core::Mark::whole(position(12)),
             },
         ),
         (
@@ -819,7 +835,7 @@ fn a_client_too_slow_for_its_pushes_is_closed() {
     rig.send(&message_frame(&Message::subscribe(1, "topic")));
     rig.client.set_window(100);
     let subscribed = Reply::Subscribed {
-        position: position(1),
+        mark: zr_core::Mark::whole(position(1)),
     };
     rig.deliver(1, subscribed.clone());
     let mut written = outbound_frame(1, &subscribed).len();
@@ -903,7 +919,7 @@ fn a_push_on_top_of_waiting_replies_closes_the_connection() {
     rig.deliver(
         1,
         Reply::Subscribed {
-            position: position(1),
+            mark: zr_core::Mark::whole(position(1)),
         },
     );
     assert_eq!(rig.read().len(), 1);
@@ -929,7 +945,7 @@ fn a_large_push_to_a_client_that_reads_is_no_reason_to_close() {
     rig.deliver(
         1,
         Reply::Subscribed {
-            position: position(1),
+            mark: zr_core::Mark::whole(position(1)),
         },
     );
     // The push alone is larger than what may wait, but the connection takes
@@ -1164,7 +1180,7 @@ fn a_subscriber_still_has_to_show_it_is_there() {
     rig.deliver(
         1,
         Reply::Subscribed {
-            position: position(1),
+            mark: zr_core::Mark::whole(position(1)),
         },
     );
     let deadline = rig.now + 60 * SECOND;
@@ -1448,7 +1464,7 @@ fn every_truncation_of_a_message_body_gets_a_goaway() {
     let mut whole = Message::command(77, "transfer", "acct-9", "amount=5")
         .with_idem(IdemKey(0xfeed))
         .with_credential("bearer");
-    whole.after = Some(position(8));
+    whole.after = Some(zr_gateway::After::Position(position(8)));
     let frame = message_frame(&whole);
     let body = &frame[HEADER_LEN..];
     for cut in 0..body.len() {
@@ -1598,7 +1614,7 @@ fn a_subscription_is_counted_apart_from_requests_in_flight() {
     rig.deliver(
         1,
         Reply::Subscribed {
-            position: position(1),
+            mark: zr_core::Mark::whole(position(1)),
         },
     );
     assert_eq!(rig.carrier.in_flight(), 0);
@@ -1628,7 +1644,7 @@ fn a_subscription_is_counted_apart_from_requests_in_flight() {
 fn the_ways_a_subscription_ends_are_all_accounted_for() {
     let mut rig = Rig::open(WireConfig::default());
     let subscribed = Reply::Subscribed {
-        position: position(1),
+        mark: zr_core::Mark::whole(position(1)),
     };
     let lagged = Reply::Lagged {
         topic: "t".into(),
@@ -1690,7 +1706,7 @@ fn the_ways_a_subscription_ends_are_all_accounted_for() {
 fn a_request_id_used_twice_does_not_lose_a_slot() {
     let mut rig = Rig::open(WireConfig::default());
     let subscribed = Reply::Subscribed {
-        position: position(1),
+        mark: zr_core::Mark::whole(position(1)),
     };
     // The same id is subscribed twice before either is answered. The
     // second is refused at once and takes no slot. The refusal is under the
@@ -1767,7 +1783,7 @@ fn the_subscription_limit_refuses_at_once() {
         rig.deliver(
             request,
             Reply::Subscribed {
-                position: position(1),
+                mark: zr_core::Mark::whole(position(1)),
             },
         );
     }
@@ -1845,7 +1861,7 @@ fn a_push_too_large_for_a_frame_ends_the_connection() {
     let mut rig = Rig::open(config);
     rig.send(&message_frame(&Message::subscribe(1, "topic")));
     let subscribed = Reply::Subscribed {
-        position: position(1),
+        mark: zr_core::Mark::whole(position(1)),
     };
     rig.deliver(1, subscribed.clone());
     rig.deliver(1, push(100));
@@ -1912,7 +1928,7 @@ fn a_client_that_ends_its_side_with_nothing_open_is_let_go_at_once() {
     rig.deliver(
         1,
         Reply::Subscribed {
-            position: position(1),
+            mark: zr_core::Mark::whole(position(1)),
         },
     );
     rig.client.finish(S).unwrap();
@@ -2295,7 +2311,7 @@ fn the_client_side_and_the_server_side_understand_each_other() {
         (
             watch,
             Reply::Subscribed {
-                position: position(10),
+                mark: zr_core::Mark::whole(position(10)),
             },
         ),
         (typing, Reply::Signalled),
@@ -2303,7 +2319,7 @@ fn the_client_side_and_the_server_side_understand_each_other() {
             watch,
             Reply::Push {
                 topic: "room-9".into(),
-                position: position(11),
+                place: zr_core::Place::whole(position(11)),
                 body: "hi".into(),
             },
         ),
@@ -2498,7 +2514,7 @@ fn a_client_that_sends_no_batch_is_sent_none() {
     rig.deliver(
         4,
         Reply::Subscribed {
-            position: position(1),
+            mark: zr_core::Mark::whole(position(1)),
         },
     );
     for request in 2..=3 {
@@ -2832,7 +2848,7 @@ fn pushes_are_gathered_too_and_a_client_too_slow_for_them_is_still_closed() {
     let mut rig = Rig::open(config);
     rig.send(&batch_frame(b"", &[Message::subscribe(1, "topic")]));
     let subscribed = Reply::Subscribed {
-        position: position(1),
+        mark: zr_core::Mark::whole(position(1)),
     };
     rig.deliver(1, subscribed.clone());
     rig.deliver(1, push(10));
@@ -2957,7 +2973,7 @@ fn a_batch_that_breaks_the_rules_gets_a_goaway_and_none_of_it_is_taken() {
 #[test]
 fn every_truncation_of_a_batch_gets_a_goaway_and_none_of_it_is_taken() {
     let mut first = command(1).with_idem(IdemKey(3)).with_credential("own");
-    first.after = Some(position(8));
+    first.after = Some(zr_gateway::After::Position(position(8)));
     let messages = vec![first, query(2), Message::subscribe(3, "topic")];
     let whole = batch_frame(b"shared", &messages);
     let body = &whole[HEADER_LEN..];
@@ -3034,7 +3050,7 @@ fn a_client_codec_that_sends_batches_and_the_server_side_understand_each_other()
         (
             ids[2],
             Reply::Subscribed {
-                position: position(10),
+                mark: zr_core::Mark::whole(position(10)),
             },
         ),
         (ids[3], Reply::Signalled),
@@ -3042,7 +3058,7 @@ fn a_client_codec_that_sends_batches_and_the_server_side_understand_each_other()
             ids[2],
             Reply::Push {
                 topic: "room-9".into(),
-                position: position(11),
+                place: zr_core::Place::whole(position(11)),
                 body: "hi".into(),
             },
         ),
@@ -3405,7 +3421,7 @@ impl Seam {
 
 fn subscribed() -> Reply {
     Reply::Subscribed {
-        position: position(1),
+        mark: zr_core::Mark::whole(position(1)),
     }
 }
 
@@ -3867,8 +3883,8 @@ fn a_message_the_server_cannot_read_under_the_id_of_a_subscription_ends_it_on_bo
     // and in a batch: the server cannot read it, nor tell it from the
     // unsubscribe it may be. Then a message of a kind it does not know.
     let unsubscribe = Kind::Unsubscribe as u8;
-    let mut bytes = raw_frame(frame::MESSAGE, &[unsubscribe, 0x04, 1, 1, b't']);
-    let entry = [unsubscribe, 0x04, 2, 1, b't'];
+    let mut bytes = raw_frame(frame::MESSAGE, &[unsubscribe, 0x08, 1, 1, b't']);
+    let entry = [unsubscribe, 0x08, 2, 1, b't'];
     let mut body = vec![1, 0, 0, 0, entry.len() as u8];
     body.extend_from_slice(&entry);
     bytes.extend_from_slice(&raw_frame(frame::MESSAGE_BATCH, &body));
@@ -4506,7 +4522,7 @@ fn a_message_of_a_kind_the_server_does_not_know_is_refused_alone() {
     // Kind 9, no flags, request 7, then whatever that kind would carry.
     bytes.extend_from_slice(&raw_frame(frame::MESSAGE, &[9, 0, 7, 1, 2, 3]));
     // A command with a flag that must be understood and is not.
-    bytes.extend_from_slice(&raw_frame(frame::MESSAGE, &[1, 0x04, 8, 0, 0, 0, 0]));
+    bytes.extend_from_slice(&raw_frame(frame::MESSAGE, &[1, 0x08, 8, 0, 0, 0, 0]));
     bytes.extend_from_slice(&message_frame(&command(9)));
     rig.send(&bytes);
     let events = rig.read();
@@ -4656,7 +4672,7 @@ fn the_largest_requests_the_default_gateway_limits_allow_fit_the_default_frames(
     )
     .with_idem(IdemKey(u128::MAX))
     .with_credential(vec![b'c'; gateway.max_credential]);
-    message.after = Some(position(u64::MAX));
+    message.after = Some(zr_gateway::After::Position(position(u64::MAX)));
     let config = WireConfig::default();
     assert!(
         message_frame(&message).len() - 4 <= config.max_frame,
@@ -4736,7 +4752,10 @@ fn the_server_speaks_the_lower_of_its_version_and_the_clients_and_says_its_limit
             server_hello(&mut rig),
             ServerHello {
                 version: VERSION,
-                capabilities: frame::CAP_BATCHES | frame::CAP_NOT_LEADER | frame::CAP_WITHHELD,
+                capabilities: frame::CAP_BATCHES
+                    | frame::CAP_NOT_LEADER
+                    | frame::CAP_MARKS
+                    | frame::CAP_WITHHELD,
                 max_frame: n(limits.max_frame),
                 max_blob_frame: n(limits.max_blob_frame),
                 max_batch_frame: n(limits.max_batch_frame),
@@ -5309,4 +5328,150 @@ fn a_frame_type_the_server_or_the_client_does_not_know_is_skipped_or_ends_the_co
             }
         }
     }
+}
+
+#[test]
+fn a_client_naming_not_leader_without_marks_gets_tags_5_and_7_and_mark_refused_unsupported() {
+    let mut rig = Rig::open(WireConfig::default());
+    let hello = frame::ClientHello {
+        version: zero_rs_wire::VERSION,
+        capabilities: frame::CAP_NOT_LEADER,
+        max_frame: 1 << 20,
+    }
+    .encode();
+    let mut ping = Vec::new();
+    frame::put_ping(&mut ping, &hello).unwrap();
+    rig.send(&ping);
+    let _ = rig.read_raw();
+
+    // Sending HAS_MARK without CAP_MARKS is refused Unsupported.
+    let marked = Message::subscribe(1, "room").with_after(zr_core::Mark::index(position(5), 1));
+    rig.send(&message_frame(&marked));
+    let events = rig.read();
+    assert_eq!(refusal_code(&events, 1), Some(RefusalCode::Unsupported));
+
+    // A normal subscribe gets tag 5 (stripped) and an indexed push gets tag 7 (stripped).
+    rig.send(&message_frame(&Message::subscribe(2, "room")));
+    let _ = rig.read();
+    let run = zr_core::Run {
+        kind: zr_core::RunKind::Relaxed,
+        id: 7,
+        floor: Lsn(1),
+        hash: 99,
+    };
+    rig.deliver(
+        2,
+        Reply::Subscribed {
+            mark: zr_core::Mark::index(position(1), 0).with_run(run),
+        },
+    );
+    let sub_frames = rig.read_raw();
+    assert_eq!(sub_frames.len(), 1);
+    assert_eq!(sub_frames[0].body[0], 5, "expected stripped tag 5");
+
+    rig.deliver(
+        2,
+        Reply::Push {
+            topic: Bytes::from_static(b"room"),
+            place: zr_core::Place::index(position(2), 3),
+            body: Bytes::from_static(b"item"),
+        },
+    );
+    let push_frames = rig.read_raw();
+    assert_eq!(push_frames.len(), 1);
+    assert_eq!(push_frames[0].body[0], 7, "expected stripped tag 7");
+}
+
+#[test]
+fn a_push_of_the_largest_item_with_the_highest_fact_fits_and_one_byte_more_ends_the_connection() {
+    let max_frame = 4096usize;
+    let mut cfg = WireConfig::default();
+    cfg.max_frame = max_frame;
+    cfg.max_blob_frame = max_frame;
+    cfg.max_batch_frame = max_frame.max(cfg.max_batch_frame);
+    let open_with_marks = || {
+        let mut rig = Rig::open(cfg.clone());
+        let hello = frame::ClientHello {
+            version: zero_rs_wire::VERSION,
+            capabilities: frame::CAP_MARKS,
+            max_frame: max_frame as u32,
+        }
+        .encode();
+        let mut ping = Vec::new();
+        frame::put_ping(&mut ping, &hello).unwrap();
+        rig.send(&ping);
+        let _ = rig.read_raw();
+        rig.send(&message_frame(&Message::subscribe(1, "k")));
+        rig.deliver(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(position(0)),
+            },
+        );
+        let _ = rig.read_raw();
+        rig
+    };
+    // Measure overhead of tag 12 push with empty body and highest fact index.
+    let probe = Outbound::new(
+        1,
+        Reply::Push {
+            topic: Bytes::from_static(b"k"),
+            place: zr_core::Place::index(position(1), zr_core::Fact::MAX_INDEX),
+            body: Bytes::new(),
+        },
+    );
+    let mut probe_buf = Vec::new();
+    zr_gateway::codec::encode_outbound(&probe, &mut probe_buf);
+    // Max body len where frame body + 1 (type byte) == max_frame.
+    // Subtract 1 extra byte for the 2-byte varint length of the body (~4060).
+    let mut fit_len = max_frame - 1 - probe_buf.len();
+    loop {
+        let test = Outbound::new(
+            1,
+            Reply::Push {
+                topic: Bytes::from_static(b"k"),
+                place: zr_core::Place::index(position(1), zr_core::Fact::MAX_INDEX),
+                body: Bytes::from(vec![b'x'; fit_len]),
+            },
+        );
+        let mut enc = Vec::new();
+        zr_gateway::codec::encode_outbound(&test, &mut enc);
+        if enc.len() + 1 == max_frame {
+            break;
+        }
+        fit_len -= 1;
+    }
+
+    let mut rig = open_with_marks();
+    rig.deliver(
+        1,
+        Reply::Push {
+            topic: Bytes::from_static(b"k"),
+            place: zr_core::Place::index(position(1), zr_core::Fact::MAX_INDEX),
+            body: Bytes::from(vec![b'x'; fit_len]),
+        },
+    );
+    let frames = rig.read_raw();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, frame::OUTBOUND);
+    assert_eq!(frames[0].body[0], 12);
+    assert_eq!(frames[0].body.len() + 1, max_frame);
+
+    // One byte more ends the connection with GOAWAY TooLarge.
+    rig.deliver(
+        1,
+        Reply::Push {
+            topic: Bytes::from_static(b"k"),
+            place: zr_core::Place::index(position(1), zr_core::Fact::MAX_INDEX),
+            body: Bytes::from(vec![b'x'; fit_len + 1]),
+        },
+    );
+    let events = rig.read();
+    assert!(matches!(
+        events.last(),
+        Some(ClientEvent::GoAway {
+            code: RefusalCode::TooLarge,
+            ..
+        })
+    ));
 }

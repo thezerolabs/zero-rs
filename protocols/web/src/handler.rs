@@ -1079,7 +1079,7 @@ impl GatewayHandler {
             let asked = self.reserve(stream).and_then(|request| {
                 message.request = request;
                 message.early |= origin.early;
-                let after = message.after;
+                let after = message.after_position();
                 let subscription = Subscription::of(&message);
                 match gateway.submit(message) {
                     Ok(()) => Ok((
@@ -1196,7 +1196,7 @@ impl GatewayHandler {
         let request = self.reserve(stream)?;
         let mut message = Message::subscribe(request, feed.subscription.key.clone())
             .with_credential(feed.subscription.credential.clone());
-        message.after = after;
+        message.after = after.map(zr_gateway::After::Position);
         if let Err(refusal) = gateway.submit(message) {
             self.requests.remove(&request);
             return Err(refusal);
@@ -1407,7 +1407,8 @@ impl GatewayHandler {
         let mut over = false;
         let mut failure = None;
         match reply {
-            Reply::Subscribed { position } => {
+            Reply::Subscribed { mark } => {
+                let position = mark.position();
                 events.answered(index);
                 match self.rewind(&mut events, index, position, gateway) {
                     // A subscription that resumes, or was pushed to
@@ -1419,7 +1420,8 @@ impl GatewayHandler {
                     Err(_) => over = true,
                 }
             }
-            Reply::Push { position, body, .. } => {
+            Reply::Push { place, body, .. } => {
+                let position = place.position();
                 // A push can come before the subscribe's answer, and
                 // answers it as well. One past the floor a subscription is
                 // rewound to comes again from there.

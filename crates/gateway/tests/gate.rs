@@ -131,10 +131,10 @@ fn push(request: RequestId, n: u64) -> Outbound {
         request,
         reply: Reply::Push {
             topic: Bytes::from_static(b"k"),
-            position: Position {
+            place: zr_core::Place::whole(Position {
                 partition: 0,
                 lsn: Lsn(n),
-            },
+            }),
             body: Bytes::new(),
         },
         promised: None,
@@ -153,10 +153,10 @@ fn subscribed(request: RequestId) -> Outbound {
     Outbound {
         request,
         reply: Reply::Subscribed {
-            position: Position {
+            mark: zr_core::Mark::whole(Position {
                 partition: 0,
                 lsn: Lsn(1),
-            },
+            }),
         },
         promised: None,
     }
@@ -413,10 +413,10 @@ fn a_position_must_come_from_the_partition_that_owns_the_key() {
     let mut c = ConnState::new(ConnInfo::memory(1));
     let mut d = g.conn(&mut c);
     let mut q = Message::query(1, "n", "alice", "");
-    q.after = Some(Position {
+    q.after = Some(zero_rs_gateway::After::Position(Position {
         partition: 1,
         lsn: Lsn(4),
-    });
+    }));
     assert_eq!(code(d.submit(q.clone())), RefusalCode::BadMessage);
     q.key = Bytes::from_static(b"bob");
     d.submit(q).unwrap();
@@ -444,7 +444,7 @@ fn a_subscription_from_a_position_must_name_the_partition_that_owns_the_key() {
     assert_eq!(c.subscriptions(), 1);
     let routed = &g.backend().routed;
     assert_eq!(routed.len(), 1);
-    assert_eq!(routed[0].1.after, Some(at));
+    assert_eq!(routed[0].1.after_position(), Some(at));
 }
 
 #[test]
@@ -461,10 +461,10 @@ fn a_subscription_is_tracked_until_something_ends_it() {
     let mut subscribed = Outbound {
         request: 10,
         reply: Reply::Subscribed {
-            position: Position {
+            mark: zr_core::Mark::whole(Position {
                 partition: 0,
                 lsn: Lsn(1),
-            },
+            }),
         },
         promised: None,
     };
@@ -797,10 +797,10 @@ fn a_subscription_whose_key_a_check_rewrote_is_ended_and_pushed_under_the_key_th
         request: 1,
         reply: Reply::Push {
             topic: Bytes::from_static(b"t/room"),
-            position: Position {
+            place: zr_core::Place::whole(Position {
                 partition: 0,
                 lsn: Lsn(2),
-            },
+            }),
             body: Bytes::from_static(b"hi"),
         },
         promised: None,
@@ -1443,7 +1443,9 @@ fn only_a_reply_that_ends_a_subscription_removes_it() {
             blob,
             body: Bytes::new(),
         },
-        Reply::Subscribed { position },
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(position),
+        },
         Reply::Unsubscribed,
     ] {
         let mut out = Outbound::new(1, reply);
@@ -1669,10 +1671,10 @@ fn a_subscription_keeps_its_keys_in_buffers_of_their_own_and_is_charged_for_both
         request: 1,
         reply: Reply::Push {
             topic: Bytes::from_static(b"t/room"),
-            position: Position {
+            place: zr_core::Place::whole(Position {
                 partition: 0,
                 lsn: Lsn(2),
-            },
+            }),
             body: Bytes::new(),
         },
         promised: None,

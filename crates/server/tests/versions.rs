@@ -241,3 +241,115 @@ fn a_client_of_the_version_before_the_hello_completes_every_call_it_has() {
     ));
     runtime.shutdown();
 }
+
+#[test]
+fn a_v2_client_without_marks_gets_no_tag_12_or_13_under_either_durability() {
+    for durability in [
+        zr_runtime::Durability::Strict,
+        zr_runtime::Durability::Relaxed,
+    ] {
+        let runtime = Runtime::builder(Ledger)
+            .memory()
+            .configure(|cfg| cfg.engine.durability = durability)
+            .start()
+            .unwrap();
+        let server = Server::builder(&runtime)
+            .listen(Protocol::Native, local())
+            .start()
+            .unwrap();
+        let addr = server.addr(Protocol::Native).unwrap();
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.write_all(&PREFACE).unwrap();
+        let hello = frame::ClientHello {
+            version: zr_wire::VERSION,
+            capabilities: frame::CAP_NOT_LEADER,
+            max_frame: 1 << 20,
+        }
+        .encode();
+        let mut ping = Vec::new();
+        frame::put_ping(&mut ping, &hello).unwrap();
+        stream.write_all(&ping).unwrap();
+
+        let mut decoder = FrameDecoder::new(Direction::ToClient, FrameLimits::default());
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut at = 0;
+        let mut len = 0;
+        let mut next_frame = |stream: &mut TcpStream| loop {
+            let mut input = &buf[at..len];
+            if let Some(frame) = decoder.decode(&mut input).unwrap() {
+                at = len - input.len();
+                return frame;
+            }
+            if at > 0 {
+                buf.copy_within(at..len, 0);
+                len -= at;
+                at = 0;
+            }
+            let n = stream.read(&mut buf[len..]).unwrap();
+            assert!(n > 0, "unexpected EOF");
+            len += n;
+        };
+        assert_eq!(next_frame(&mut stream).kind, frame::HELLO);
+
+        let send_msg = |stream: &mut TcpStream, msg: &Message| {
+            let mut out = Vec::new();
+            frame::put_message(&mut out, msg, usize::MAX).unwrap();
+            stream.write_all(&out).unwrap();
+        };
+        // Sending a subscribe with HAS_MARK when CAP_MARKS was not negotiated
+        // is refused Unsupported.
+        let bad = Message::subscribe(1, "acct-1").with_after(zr_core::Mark::index(
+            zr_core::Position {
+                partition: 0,
+                lsn: zr_core::Lsn(1),
+            },
+            0,
+        ));
+        send_msg(&mut stream, &bad);
+        let refused_frame = next_frame(&mut stream);
+        assert_eq!(refused_frame.kind, frame::OUTBOUND);
+        let ClientEvent::Outbound(out) = ClientEvent::parse(refused_frame).unwrap() else {
+            panic!("expected outbound");
+        };
+        assert!(matches!(
+            out.reply,
+            Reply::Refused(r) if r.code == RefusalCode::Unsupported
+        ));
+
+        // Normal subscribe + command + push must use only tags 1..=11 (no 12 or 13).
+        send_msg(&mut stream, &Message::subscribe(2, "acct-1"));
+        send_msg(&mut stream, &Message::command(3, "deposit", "acct-1", "15"));
+        let mut saw_sub = false;
+        let mut saw_push = false;
+        while !(saw_sub && saw_push) {
+            let frame = next_frame(&mut stream);
+            let check_entry = |entry: &[u8], saw_sub: &mut bool, saw_push: &mut bool| {
+                let tag = entry[0];
+                assert!(
+                    tag != 12 && tag != 13,
+                    "unexpected tag {tag} for older client"
+                );
+                if tag == 5 {
+                    *saw_sub = true;
+                } else if tag == 7 {
+                    *saw_push = true;
+                }
+            };
+            if frame.kind == frame::OUTBOUND {
+                check_entry(&frame.body, &mut saw_sub, &mut saw_push);
+            } else if frame.kind == frame::OUTBOUND_BATCH {
+                let batch = frame::OutboundBatch::parse(frame, &FrameLimits::default()).unwrap();
+                for entry in batch {
+                    let ob = entry.unwrap();
+                    let mut enc = Vec::new();
+                    zr_gateway::codec::encode_outbound(&ob, &mut enc);
+                    check_entry(&enc, &mut saw_sub, &mut saw_push);
+                }
+            }
+        }
+        server.shutdown();
+        runtime.shutdown();
+    }
+}

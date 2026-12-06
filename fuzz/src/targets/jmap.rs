@@ -918,9 +918,12 @@ fn exchange(
                         .headers
                         .set("last-event-id", Bytes::copy_from_slice(&id));
                     let resumed = match binding.start(again, &conn) {
-                        Step::Events { messages, .. } => {
-                            Some(messages.iter().map(|message| message.after).collect())
-                        }
+                        Step::Events { messages, .. } => Some(
+                            messages
+                                .iter()
+                                .map(|message| message.after_position())
+                                .collect(),
+                        ),
                         _ => None,
                     };
                     outcome.trip = Some(Trip { at, id, resumed });

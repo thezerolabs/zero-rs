@@ -116,7 +116,7 @@ fn shutdown_while_idle_or_subscribed_only_sends_goaway_at_once() {
     rig.deliver(
         1,
         Reply::Subscribed {
-            position: Position::default(),
+            mark: zr_core::Mark::whole(Position::default()),
         },
     );
     let _ = rig.read();

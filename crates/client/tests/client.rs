@@ -253,7 +253,7 @@ fn at(lsn: u64) -> Position {
 fn push(topic: &'static str, lsn: u64, body: impl Into<Bytes>) -> Reply {
     Reply::Push {
         topic: Bytes::from_static(topic.as_bytes()),
-        position: at(lsn),
+        place: zr_core::Place::whole(at(lsn)),
         body: body.into(),
     }
 }
@@ -399,7 +399,12 @@ fn every_kind_of_request_reaches_the_server_and_gets_its_reply() {
         peer.reply(4, Reply::Signalled);
 
         assert_eq!(peer.message(), Message::subscribe(5, "room-1"));
-        peer.reply(5, Reply::Subscribed { position: at(4) });
+        peer.reply(
+            5,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(4)),
+            },
+        );
 
         assert_eq!(peer.message(), Message::unsubscribe(5, "room-1"));
         peer.reply(5, Reply::Unsubscribed);
@@ -440,7 +445,7 @@ fn every_kind_of_request_reaches_the_server_and_gets_its_reply() {
         let message = peer.message();
         assert_eq!(message.kind, Kind::Query);
         assert_eq!(message.request, 8);
-        assert_eq!(message.after, Some(at(4)));
+        assert_eq!(message.after_position(), Some(at(4)));
         peer.reply(
             8,
             Reply::Answer {
@@ -479,7 +484,12 @@ fn every_kind_of_request_reaches_the_server_and_gets_its_reply() {
     );
     let (subscription, reply) = client.subscribe("room-1").unwrap();
     assert_eq!(subscription, 5);
-    assert_eq!(reply, Reply::Subscribed { position: at(4) });
+    assert_eq!(
+        reply,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(4))
+        }
+    );
     assert_eq!(
         client.unsubscribe(subscription, "room-1").unwrap(),
         Reply::Unsubscribed
@@ -500,7 +510,7 @@ fn every_kind_of_request_reaches_the_server_and_gets_its_reply() {
     assert!(client.ping().unwrap() < PATIENCE);
 
     let mut message = Message::query(0, "balance", "account-7", "");
-    message.after = Some(at(4));
+    message.after = Some(zr_gateway::After::Position(at(4)));
     assert_eq!(
         client.call(message).unwrap(),
         Reply::Answer {
@@ -544,7 +554,12 @@ fn the_credential_goes_on_every_message_that_brings_none() {
         let message = peer.message();
         assert_eq!(message.kind, Kind::Subscribe);
         assert_eq!(message.credential, "token-2");
-        peer.reply(5, Reply::Subscribed { position: at(1) });
+        peer.reply(
+            5,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1)),
+            },
+        );
         let message = peer.message();
         assert_eq!(message.credential, "");
         peer.reply(6, Reply::Signalled);
@@ -830,7 +845,12 @@ fn a_pipeline_waits_for_an_answer_before_it_goes_past_its_limit() {
 fn in_a_pipeline_a_subscribe_is_answered_by_its_first_reply_and_pushes_do_not_count() {
     let (mut client, server) = connect(|mut peer| {
         assert_eq!(peer.message(), Message::subscribe(1, "room"));
-        peer.reply(1, Reply::Subscribed { position: at(1) });
+        peer.reply(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1)),
+            },
+        );
         peer.reply(1, push("room", 2, "hi"));
         assert_eq!(peer.message().request, 2);
         peer.reply(1, push("room", 3, "again"));
@@ -854,7 +874,9 @@ fn in_a_pipeline_a_subscribe_is_answered_by_its_first_reply_and_pushes_do_not_co
         [
             Outbound {
                 request: 1,
-                reply: Reply::Subscribed { position: at(1) },
+                reply: Reply::Subscribed {
+                    mark: zr_core::Mark::whole(at(1))
+                },
                 promised: None,
             },
             Outbound {
@@ -889,7 +911,12 @@ fn a_subscribe_after_a_position_carries_it_and_waits_only_for_the_first_reply() 
             peer.message(),
             Message::subscribe(1, "room").with_after(at(4))
         );
-        peer.reply(1, Reply::Subscribed { position: at(4) });
+        peer.reply(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(4)),
+            },
+        );
         peer.reply(1, push("room", 5, "missed"));
         peer.reply(1, push("room", 9, "live"));
         assert_eq!(peer.message(), Message::unsubscribe(1, "room"));
@@ -900,7 +927,12 @@ fn a_subscribe_after_a_position_carries_it_and_waits_only_for_the_first_reply() 
             peer.message(),
             Message::subscribe(2, "room").with_after(at(1))
         );
-        peer.reply(2, Reply::Subscribed { position: at(1) });
+        peer.reply(
+            2,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(1)),
+            },
+        );
         let lagged = Reply::Lagged {
             topic: Bytes::from_static(b"room"),
             position: at(3),
@@ -911,7 +943,12 @@ fn a_subscribe_after_a_position_carries_it_and_waits_only_for_the_first_reply() 
 
     let (subscription, reply) = client.subscribe_after("room", at(4)).unwrap();
     assert_eq!(subscription, 1);
-    assert_eq!(reply, Reply::Subscribed { position: at(4) });
+    assert_eq!(
+        reply,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(4))
+        }
+    );
     let pushed = |lsn: u64, body: &'static str| Outbound {
         request: 1,
         reply: push("room", lsn, body),
@@ -926,7 +963,12 @@ fn a_subscribe_after_a_position_carries_it_and_waits_only_for_the_first_reply() 
 
     let (subscription, reply) = client.subscribe_after("room", at(1)).unwrap();
     assert_eq!(subscription, 2);
-    assert_eq!(reply, Reply::Subscribed { position: at(1) });
+    assert_eq!(
+        reply,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(1))
+        }
+    );
     assert_eq!(
         client.recv().unwrap(),
         Outbound {
@@ -1031,7 +1073,12 @@ fn a_call_sends_what_was_gathered_and_keeps_what_arrives_for_others() {
 fn pushes_come_through_between_the_replies() {
     let (mut client, server) = connect(|mut peer| {
         assert_eq!(peer.message(), Message::subscribe(1, "room-1"));
-        peer.reply(1, Reply::Subscribed { position: at(10) });
+        peer.reply(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(10)),
+            },
+        );
         peer.reply(1, push("room-1", 11, "one"));
 
         assert_eq!(peer.message().kind, Kind::Command);
@@ -1060,7 +1107,12 @@ fn pushes_come_through_between_the_replies() {
 
     let (subscription, reply) = client.subscribe("room-1").unwrap();
     assert_eq!(subscription, 1);
-    assert_eq!(reply, Reply::Subscribed { position: at(10) });
+    assert_eq!(
+        reply,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(10))
+        }
+    );
 
     // The command's reply is behind two pushes, which are kept.
     assert_eq!(

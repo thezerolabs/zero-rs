@@ -99,7 +99,7 @@ fn join_at(
 fn pushed(key: &str, lsn: u64, body: &str) -> Reply {
     Reply::Push {
         topic: text(key),
-        position: at(lsn),
+        place: zr_core::Place::whole(at(lsn)),
         body: text(body),
     }
 }
@@ -124,7 +124,12 @@ fn subscribed_at(config: &MqttConfig, id: &str, key: &str, lsn: u64) -> (Harness
         [Message::subscribe(messages[0].request, text(key))]
     );
     let request = messages[0].request;
-    h.deliver(request, Reply::Subscribed { position: at(lsn) });
+    h.deliver(
+        request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(lsn)),
+        },
+    );
     assert_eq!(h.packets(), [suback(1, &[1])]);
     (h, request)
 }
@@ -364,7 +369,12 @@ fn a_session_resumes_after_the_last_push_acknowledged() {
         resumed,
         [Message::subscribe(resumed[0].request, "room").with_after(at(12))]
     );
-    h.deliver(resumed[0].request, Reply::Subscribed { position: at(20) });
+    h.deliver(
+        resumed[0].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(20)),
+        },
+    );
     assert_eq!(h.read(), []);
     h.deliver(resumed[0].request, pushed("room", 13, "c"));
     h.deliver(resumed[0].request, pushed("room", 21, "d"));
@@ -387,7 +397,12 @@ fn a_session_resumes_after_the_last_push_acknowledged() {
     h.send(&subscribe(4, &[("t/room", 1)]));
     assert!(h.gateway.messages.is_empty());
     assert_eq!(h.read(), []);
-    h.deliver(resumed[0].request, Reply::Subscribed { position: at(21) });
+    h.deliver(
+        resumed[0].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(21)),
+        },
+    );
     assert_eq!(h.packets(), [suback(4, &[1])]);
 }
 
@@ -397,7 +412,12 @@ fn a_session_keeps_its_subscriptions_at_qos0_without_catching_up() {
     let (mut h, _) = join(&config, keeping("e"));
     h.send(&subscribe(1, &[("t/room", 0)]));
     let sub = h.gateway.take();
-    h.deliver(sub[0].request, Reply::Subscribed { position: at(10) });
+    h.deliver(
+        sub[0].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(10)),
+        },
+    );
     h.deliver(sub[0].request, pushed("room", 11, "a"));
     assert_eq!(h.packets(), [suback(1, &[0]), publish("t/room", "a")]);
     cut_off(&mut h);
@@ -405,7 +425,12 @@ fn a_session_keeps_its_subscriptions_at_qos0_without_catching_up() {
     assert_eq!(answer, connack(true));
     let resumed = h.gateway.take();
     assert_eq!(resumed, [Message::subscribe(resumed[0].request, "room")]);
-    h.deliver(resumed[0].request, Reply::Subscribed { position: at(30) });
+    h.deliver(
+        resumed[0].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(30)),
+        },
+    );
     h.deliver(resumed[0].request, pushed("room", 31, "b"));
     assert_eq!(h.packets(), [publish("t/room", "b")]);
 }
@@ -417,7 +442,12 @@ fn unsubscribing_takes_the_filter_out_of_the_session() {
     h.send(&subscribe(1, &[("t/room", 1), ("t/hall", 1)]));
     let subs = h.gateway.take();
     for sub in &subs {
-        h.deliver(sub.request, Reply::Subscribed { position: at(10) });
+        h.deliver(
+            sub.request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(10)),
+            },
+        );
     }
     assert_eq!(h.packets(), [suback(1, &[1, 1])]);
     h.send(&unsubscribe(2, &["t/room"]));
@@ -439,7 +469,12 @@ fn a_filter_the_gateway_refuses_is_not_kept() {
     h.send(&subscribe(1, &[("t/room", 1), ("t/hall", 1)]));
     let subs = h.gateway.take();
     h.deliver(subs[0].request, refused(RefusalCode::Forbidden));
-    h.deliver(subs[1].request, Reply::Subscribed { position: at(10) });
+    h.deliver(
+        subs[1].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(10)),
+        },
+    );
     assert_eq!(h.packets(), [suback(1, &[0x80, 1])]);
     // One the connection ends before it is in place is not kept either.
     h.send(&subscribe(2, &[("t/yard", 1)]));
@@ -467,7 +502,7 @@ fn a_session_that_cannot_catch_up_is_ended() {
     let (mut h, answer) = join(&config, keeping("h"));
     assert_eq!(answer, connack(true));
     let resumed = h.gateway.take();
-    assert_eq!(resumed[0].after, Some(at(11)));
+    assert_eq!(resumed[0].after_position(), Some(at(11)));
     h.deliver(
         resumed[0].request,
         Reply::Lagged {
@@ -498,8 +533,13 @@ fn a_session_that_cannot_catch_up_is_ended_though_its_subscription_was_made() {
     let (mut h, answer) = join(&config, keeping("n"));
     assert_eq!(answer, connack(true));
     let resumed = h.gateway.take();
-    assert_eq!(resumed[0].after, Some(at(11)));
-    h.deliver(resumed[0].request, Reply::Subscribed { position: at(11) });
+    assert_eq!(resumed[0].after_position(), Some(at(11)));
+    h.deliver(
+        resumed[0].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(11)),
+        },
+    );
     h.deliver(
         resumed[0].request,
         Reply::Lagged {
@@ -521,7 +561,12 @@ fn a_session_that_cannot_catch_up_is_ended_though_its_subscription_was_made() {
     cut_off(&mut h);
     let (mut h, _) = join(&config, keeping("p"));
     let resumed = h.gateway.take();
-    h.deliver(resumed[0].request, Reply::Subscribed { position: at(12) });
+    h.deliver(
+        resumed[0].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(12)),
+        },
+    );
     h.deliver(resumed[0].request, pushed("room", 12, "b"));
     assert_eq!(h.packets(), [publish1("t/room", 1, "b")]);
     h.deliver(
@@ -534,7 +579,7 @@ fn a_session_that_cannot_catch_up_is_ended_though_its_subscription_was_made() {
     h.assert_closed("subscription lagged");
     let (mut h, answer) = join(&config, keeping("p"));
     assert_eq!(answer, connack(true));
-    assert_eq!(h.gateway.take()[0].after, Some(at(11)));
+    assert_eq!(h.gateway.take()[0].after_position(), Some(at(11)));
 }
 
 #[test]
@@ -586,14 +631,24 @@ fn a_session_subscription_at_qos0_that_lags_keeps_the_session() {
     let (mut h, _) = join(&config, keeping("t"));
     h.send(&subscribe(1, &[("t/room", 0)]));
     let sub = h.gateway.take();
-    h.deliver(sub[0].request, Reply::Subscribed { position: at(10) });
+    h.deliver(
+        sub[0].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(10)),
+        },
+    );
     assert_eq!(h.packets(), [suback(1, &[0])]);
     cut_off(&mut h);
     let (mut h, answer) = join(&config, keeping("t"));
     assert_eq!(answer, connack(true));
     let resumed = h.gateway.take();
-    assert_eq!(resumed[0].after, None);
-    h.deliver(resumed[0].request, Reply::Subscribed { position: at(30) });
+    assert_eq!(resumed[0].after_position(), None);
+    h.deliver(
+        resumed[0].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(30)),
+        },
+    );
     h.deliver(
         resumed[0].request,
         Reply::Lagged {
@@ -658,7 +713,7 @@ fn a_session_resumes_before_a_record_whose_items_it_may_not_all_have() {
     h.send(&Packet::Puback { packet_id: 1 });
     cut_off(&mut h);
     let (mut h, _) = join(&config, keeping("r"));
-    assert_eq!(h.gateway.take()[0].after, Some(at(10)));
+    assert_eq!(h.gateway.take()[0].after_position(), Some(at(10)));
     cut_off(&mut h);
 
     // Every item sent has its PUBACK, but more of the record may not have
@@ -672,8 +727,13 @@ fn a_session_resumes_before_a_record_whose_items_it_may_not_all_have() {
     cut_off(&mut h);
     let (mut h, _) = join(&config, keeping("s"));
     let resumed = h.gateway.take();
-    assert_eq!(resumed[0].after, Some(at(10)));
-    h.deliver(resumed[0].request, Reply::Subscribed { position: at(20) });
+    assert_eq!(resumed[0].after_position(), Some(at(10)));
+    h.deliver(
+        resumed[0].request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(20)),
+        },
+    );
     for (lsn, body) in [(11, "a1"), (11, "a2"), (12, "b")] {
         h.deliver(resumed[0].request, pushed("room", lsn, body));
     }
@@ -682,7 +742,7 @@ fn a_session_resumes_before_a_record_whose_items_it_may_not_all_have() {
     h.send(&Packet::Puback { packet_id: 2 });
     cut_off(&mut h);
     let (mut h, _) = join(&config, keeping("s"));
-    assert_eq!(h.gateway.take()[0].after, Some(at(11)));
+    assert_eq!(h.gateway.take()[0].after_position(), Some(at(11)));
 }
 
 #[test]
@@ -715,7 +775,7 @@ fn a_session_whose_subscription_could_not_be_made_again_for_now_is_kept() {
     let (mut h, answer) = join(&config, keeping("i"));
     assert_eq!(answer, connack(true));
     let resumed = h.gateway.take();
-    assert_eq!(resumed[0].after, Some(at(10)));
+    assert_eq!(resumed[0].after_position(), Some(at(10)));
 }
 
 #[test]
@@ -737,7 +797,7 @@ fn a_subscription_that_lags_ends_the_connection_and_the_session_resumes() {
     let (mut h, answer) = join(&config, keeping("j"));
     assert_eq!(answer, connack(true));
     let resumed = h.gateway.take();
-    assert_eq!(resumed[0].after, Some(at(11)));
+    assert_eq!(resumed[0].after_position(), Some(at(11)));
 }
 
 // Taking over.
@@ -752,7 +812,7 @@ fn a_newer_connection_with_the_same_client_identifier_takes_over() {
     let (mut new, answer) = join(&config, keeping("k"));
     assert_eq!(answer, connack(true));
     let resumed = new.gateway.take();
-    assert_eq!(resumed[0].after, Some(at(10)));
+    assert_eq!(resumed[0].after_position(), Some(at(10)));
 
     // The old connection is closed as soon as anything happens on it, and
     // what it was sent then changes nothing.
@@ -762,7 +822,7 @@ fn a_newer_connection_with_the_same_client_identifier_takes_over() {
     cut_off(&mut new);
     let (mut third, answer) = join(&config, keeping("k"));
     assert_eq!(answer, connack(true));
-    assert_eq!(third.gateway.take()[0].after, Some(at(10)));
+    assert_eq!(third.gateway.take()[0].after_position(), Some(at(10)));
 
     // A reply that reaches a connection taken over closes it too.
     let (mut fourth, _) = join(&config, keeping("k"));
@@ -804,7 +864,7 @@ fn a_client_that_leaves_too_many_pushes_unacknowledged_is_disconnected() {
     assert_eq!(h.packets(), []);
     let (mut h, answer) = join(&config, keeping("k"));
     assert_eq!(answer, connack(true));
-    assert_eq!(h.gateway.take()[0].after, Some(at(10)));
+    assert_eq!(h.gateway.take()[0].after_position(), Some(at(10)));
 
     let (mut h, request) = subscribed_at(&config, "j", "room", 10);
     for lsn in 11..=13 {
@@ -831,7 +891,12 @@ fn a_client_that_leaves_too_many_pushes_unacknowledged_is_disconnected() {
     h.send(&subscribe(1, &[("t/room", 0), ("t/hall", 1)]));
     let messages = h.gateway.take();
     for message in &messages {
-        h.deliver(message.request, Reply::Subscribed { position: at(10) });
+        h.deliver(
+            message.request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(10)),
+            },
+        );
     }
     assert_eq!(h.packets(), [suback(1, &[0, 1])]);
     for lsn in 11..=20 {
@@ -853,7 +918,12 @@ fn packet_identifiers_of_pushes_pass_over_zero_and_those_in_use() {
     let (mut h, room) = subscribed_at(&config, "k", "room", 0);
     h.send(&subscribe(2, &[("t/hall", 1)]));
     let hall = h.gateway.take()[0].request;
-    h.deliver(hall, Reply::Subscribed { position: at(0) });
+    h.deliver(
+        hall,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(0)),
+        },
+    );
     assert_eq!(h.packets(), [suback(2, &[1])]);
     // A push for one subscription that is never acknowledged.
     h.deliver(room, pushed("room", 1, "first"));
@@ -875,7 +945,7 @@ fn packet_identifiers_of_pushes_pass_over_zero_and_those_in_use() {
     let resumed = h.gateway.take();
     let after: Vec<_> = resumed
         .iter()
-        .map(|message| (message.key.clone(), message.after))
+        .map(|message| (message.key.clone(), message.after_position()))
         .collect();
     assert_eq!(
         after,
@@ -949,7 +1019,12 @@ fn a_subscription_the_session_has_no_room_for_fails() {
     assert!(rest.hold(&budget, budget.room() - 32));
     h.send(&subscribe(1, &[("t/room", 1)]));
     let request = h.gateway.take()[0].request;
-    h.deliver(request, Reply::Subscribed { position: at(10) });
+    h.deliver(
+        request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(10)),
+        },
+    );
     assert_eq!(h.packets(), [suback(1, &[0x80])]);
     // The subscription made is ended, and nothing is pushed for it.
     assert_eq!(h.gateway.take(), [Message::unsubscribe(request, "room")]);
@@ -962,13 +1037,18 @@ fn a_subscription_the_session_has_no_room_for_fails() {
     drop(rest);
     h.send(&subscribe(2, &[("t/room", 1)]));
     let again = h.gateway.take()[0].request;
-    h.deliver(again, Reply::Subscribed { position: at(12) });
+    h.deliver(
+        again,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(12)),
+        },
+    );
     assert_eq!(h.packets(), [suback(2, &[1])]);
     assert!(budget.used() > before);
     cut_off(&mut h);
     let (mut h, answer) = join(&config, keeping("k"));
     assert_eq!(answer, connack(true));
-    assert_eq!(h.gateway.take()[0].after, Some(at(12)));
+    assert_eq!(h.gateway.take()[0].after_position(), Some(at(12)));
 }
 
 // What a kept session holds, and whose it is.
@@ -1012,7 +1092,12 @@ fn the_table_tells_what_its_kept_sessions_are_charged() {
     assert!(kept > 0);
     h.send(&subscribe(1, &[("t/room", 1)]));
     let request = h.gateway.take()[0].request;
-    h.deliver(request, Reply::Subscribed { position: at(10) });
+    h.deliver(
+        request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(10)),
+        },
+    );
     assert_eq!(h.packets(), [suback(1, &[1])]);
     cut_off(&mut h);
     drop(h);
@@ -1057,7 +1142,12 @@ fn a_flood_of_kept_sessions_from_one_client_ends_no_session_of_another() {
     let (mut v, _) = join(&config, victim.clone());
     v.send(&subscribe(1, &[("t/room", 1)]));
     let request = v.gateway.take()[0].request;
-    v.deliver(request, Reply::Subscribed { position: at(10) });
+    v.deliver(
+        request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(10)),
+        },
+    );
     assert_eq!(v.packets(), [suback(1, &[1])]);
     v.deliver(request, pushed("room", 11, "x"));
     assert_eq!(v.packets(), [publish1("t/room", 1, "x")]);
@@ -1079,7 +1169,7 @@ fn a_flood_of_kept_sessions_from_one_client_ends_no_session_of_another() {
     // acknowledge is pushed again.
     let (mut v, answer) = join(&config, victim);
     assert_eq!(answer, connack(true));
-    assert_eq!(v.gateway.take()[0].after, Some(at(10)));
+    assert_eq!(v.gateway.take()[0].after_position(), Some(at(10)));
 }
 
 #[test]
@@ -1102,7 +1192,7 @@ fn without_credentials_a_flood_of_kept_sessions_ends_no_session() {
     assert_eq!(config.sessions.kept(), 1_024);
     let (mut v, answer) = join(&config, keeping("v"));
     assert_eq!(answer, connack(true));
-    assert_eq!(v.gateway.take()[0].after, Some(at(10)));
+    assert_eq!(v.gateway.take()[0].after_position(), Some(at(10)));
 }
 
 #[test]
@@ -1150,7 +1240,7 @@ fn a_client_the_gateway_refuses_keeps_no_session_and_ends_none() {
     assert_eq!(h.packets(), [refused_connack()]);
     let (mut h, answer) = join(&config, keeping("k"));
     assert_eq!(answer, connack(true));
-    assert_eq!(h.gateway.take()[0].after, Some(at(11)));
+    assert_eq!(h.gateway.take()[0].after_position(), Some(at(11)));
     assert_eq!(h.gateway.judged.len(), 1);
     assert_eq!(h.gateway.judged[0].name, CONNECT_NAME.as_bytes());
 }
@@ -1163,7 +1253,12 @@ fn two_callers_with_one_client_identifier_have_sessions_of_their_own() {
     let (mut x, _) = join(&config, as_x(keeping("k")));
     x.send(&subscribe(1, &[("t/room", 1)]));
     let request = x.gateway.take()[0].request;
-    x.deliver(request, Reply::Subscribed { position: at(10) });
+    x.deliver(
+        request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(10)),
+        },
+    );
     assert_eq!(x.packets(), [suback(1, &[1])]);
     // Another caller with the same identifier finds no session, and takes
     // nothing over.
@@ -1190,7 +1285,7 @@ fn two_callers_with_one_client_identifier_have_sessions_of_their_own() {
     assert!(y.gateway.take().is_empty());
     let (mut x, answer) = join(&config, as_x(keeping("k")));
     assert_eq!(answer, connack(true));
-    assert_eq!(x.gateway.take()[0].after, Some(at(11)));
+    assert_eq!(x.gateway.take()[0].after_position(), Some(at(11)));
 }
 
 /// As [`join`], for a client the gateway's checks take for `caller`.
@@ -1232,13 +1327,18 @@ fn two_passwords_of_one_principal_reach_one_session_and_share_one_callers_share(
     assert_eq!(answer, connack(false));
     first.send(&subscribe(1, &[("t/room", 1)]));
     let request = first.gateway.take()[0].request;
-    first.deliver(request, Reply::Subscribed { position: at(10) });
+    first.deliver(
+        request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(10)),
+        },
+    );
     assert_eq!(first.packets(), [suback(1, &[1])]);
     cut_off(&mut first);
     // The same principal under another password finds the session.
     let (mut second, answer) = join_as(&config, with_password(keeping("k"), "second"), ann());
     assert_eq!(answer, connack(true));
-    assert_eq!(second.gateway.take()[0].after, Some(at(10)));
+    assert_eq!(second.gateway.take()[0].after_position(), Some(at(10)));
     // Its sessions count against one share, whatever the password.
     let (_third, answer) = join_as(&config, with_password(keeping("l"), "third"), ann());
     assert_eq!(answer, connack(false));
@@ -1346,7 +1446,12 @@ fn anonymous_clients_of_two_tenants_are_two_callers_whatever_their_password() {
         assert_eq!(answer, connack(false), "{password:?}");
         a.send(&subscribe(1, &[("t/room", 1)]));
         let request = a.gateway.take()[0].request;
-        a.deliver(request, Reply::Subscribed { position: at(10) });
+        a.deliver(
+            request,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(10)),
+            },
+        );
         assert_eq!(a.packets(), [suback(1, &[1])]);
         // The same client identifier in another tenant finds no session,
         // and takes nothing over.
@@ -1367,7 +1472,7 @@ fn anonymous_clients_of_two_tenants_are_two_callers_whatever_their_password() {
         cut_off(&mut a);
         let (mut a, answer) = join_as(&config, connect("k"), anonymous("acme"));
         assert_eq!(answer, connack(true), "{password:?}");
-        assert_eq!(a.gateway.take()[0].after, Some(at(10)));
+        assert_eq!(a.gateway.take()[0].after_position(), Some(at(10)));
         assert!(still_open(&mut b), "{password:?}");
     }
 }
@@ -1433,7 +1538,12 @@ fn an_idle_session_is_ended_at_the_next_drive_of_any_connection_after_it_falls_d
     assert_eq!(answer, connack(false));
     h.send(&subscribe(1, &[("t/room", 1)]));
     let request = h.gateway.take()[0].request;
-    h.deliver(request, Reply::Subscribed { position: at(10) });
+    h.deliver(
+        request,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(10)),
+        },
+    );
     assert_eq!(h.packets(), [suback(1, &[1])]);
     cut_off(&mut h);
     drop(h);
@@ -1484,16 +1594,28 @@ fn a_subscriber_that_keeps_its_session_misses_nothing_however_often_it_is_cut_of
         let request = if round == 0 {
             h.send(&subscribe(1, &[("t/feed", 1)]));
             let sub = h.gateway.take();
-            assert_eq!(sub[0].after, None);
-            h.deliver(sub[0].request, Reply::Subscribed { position: at(head) });
+            assert_eq!(sub[0].after_position(), None);
+            h.deliver(
+                sub[0].request,
+                Reply::Subscribed {
+                    mark: zr_core::Mark::whole(at(head)),
+                },
+            );
             assert_eq!(h.packets(), [suback(1, &[1])]);
             sub[0].request
         } else {
             let sub = h.gateway.take();
             assert_eq!(sub.len(), 1, "round {round}");
             assert_eq!(sub[0].kind, Kind::Subscribe);
-            let after = sub[0].after.expect("a session resumes after a position");
-            h.deliver(sub[0].request, Reply::Subscribed { position: at(head) });
+            let after = sub[0]
+                .after_position()
+                .expect("a session resumes after a position");
+            h.deliver(
+                sub[0].request,
+                Reply::Subscribed {
+                    mark: zr_core::Mark::whole(at(head)),
+                },
+            );
             // What the log holds after that position comes first.
             for (lsn, body) in log.iter().filter(|(lsn, _)| *lsn > after.lsn.0) {
                 h.deliver(sub[0].request, pushed("feed", *lsn, body));

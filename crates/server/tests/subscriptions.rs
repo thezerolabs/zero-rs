@@ -77,12 +77,17 @@ impl Backend for Port {
                     principal: principal.into(),
                     tenant: tenant.into(),
                 };
-                self.0
-                    .query(conn, request, origin, after.map(|at| at.lsn), query)
+                self.0.query(
+                    conn,
+                    request,
+                    origin,
+                    after.map(|at| at.position().lsn),
+                    query,
+                )
             }
             Kind::Signal => self.0.signal(conn, request, key, payload),
             Kind::Subscribe => match after {
-                Some(at) => self.0.subscribe_after(conn, request, key, at),
+                Some(at) => self.0.subscribe_after(conn, request, key, at.mark()),
                 None => self.0.subscribe(conn, request, key),
             },
             Kind::Unsubscribe => self.0.unsubscribe(conn, request, key),
@@ -148,13 +153,11 @@ fn delivery(event: EdgeEvent<Ledger>) -> Delivery {
                 body: encoded(|out| Ledger.encode_answer(&answer, out)),
             },
             Outcome::Signalled => Reply::Signalled,
-            Outcome::Subscribed { mark } => Reply::Subscribed {
-                position: mark.position(),
-            },
+            Outcome::Subscribed { mark } => Reply::Subscribed { mark },
             Outcome::Unsubscribed => Reply::Unsubscribed,
             Outcome::Push { key, place, body } => Reply::Push {
                 topic: key,
-                position: place.position(),
+                place,
                 body,
             },
             Outcome::Lagged { key, position } => Reply::Lagged {

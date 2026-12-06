@@ -103,10 +103,10 @@ fn subscribes_with_large_payloads_leave_their_keys_charged_and_their_frames_free
         let mut out = Outbound {
             request,
             reply: Reply::Subscribed {
-                position: Position {
+                mark: zr_core::Mark::whole(Position {
                     partition: 0,
                     lsn: Lsn(1),
-                },
+                }),
             },
             promised: None,
         };

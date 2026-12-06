@@ -12,13 +12,15 @@ use zr_http::{HttpHandler, HttpOut, HttpResponse};
 fn push(lsn: u64, body: &'static [u8]) -> Reply {
     Reply::Push {
         topic: Bytes::from_static(b"room"),
-        position: at(0, lsn),
+        place: zr_core::Place::whole(at(0, lsn)),
         body: Bytes::from_static(body),
     }
 }
 
 fn subscribed() -> Reply {
-    Reply::Subscribed { position: at(0, 4) }
+    Reply::Subscribed {
+        mark: zr_core::Mark::whole(at(0, 4)),
+    }
 }
 
 /// The start of a streamed response, which must be the only thing in `out`.
@@ -102,7 +104,15 @@ fn a_client_that_reconnects_resumes_after_the_last_event_it_got() {
         f.gateway.take(),
         vec![Message::subscribe(1, "room").with_after(at(0, 7))]
     );
-    let response = head(f.reply(1, Reply::Subscribed { position: at(0, 7) }), 1);
+    let response = head(
+        f.reply(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(0, 7)),
+            },
+        ),
+        1,
+    );
     assert_eq!(response.status, 200);
     // What it missed comes first, then what is published from now on, each
     // with its own id for the next time it reconnects.
@@ -123,7 +133,15 @@ fn a_client_that_reconnects_resumes_after_the_last_event_it_got() {
         f.gateway.take(),
         vec![Message::subscribe(1, "room").with_after(at(0, 1))]
     );
-    head(f.reply(1, Reply::Subscribed { position: at(0, 1) }), 2);
+    head(
+        f.reply(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(0, 1)),
+            },
+        ),
+        2,
+    );
     let lagged = Reply::Lagged {
         topic: Bytes::from_static(b"room"),
         position: at(0, 40),

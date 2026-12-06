@@ -53,11 +53,11 @@ fn positioned() -> Vec<Reply> {
             body: Bytes::new(),
         },
         Reply::Subscribed {
-            position: pos(7, u64::MAX),
+            mark: zr_core::Mark::whole(pos(7, u64::MAX)),
         },
         Reply::Push {
             topic: "room-9".into(),
-            position: pos(2, 5),
+            place: zr_core::Place::untold(pos(2, 5)),
             body: "hi".into(),
         },
         Reply::Lagged {
@@ -121,15 +121,15 @@ fn only_whole(buf: &[u8]) {
 /// and the incarnation on the others.
 fn new_requests() -> Vec<Message> {
     let mut wait = Message::new(Kind::WaitDurable, 21);
-    wait.after = Some(pos(3, 77));
+    wait.after = Some(zero_rs_gateway::After::Position(pos(3, 77)));
     wait.after_incarnation = Some(2);
     wait.promise = None;
     let mut boundaries = Message::new(Kind::Boundaries, 22);
-    boundaries.after = Some(pos(3, 0));
+    boundaries.after = Some(zero_rs_gateway::After::Position(pos(3, 0)));
     boundaries.after_incarnation = Some(u32::MAX);
     boundaries.promise = None;
     let mut all = Message::new(Kind::Boundaries, 23);
-    all.after = Some(pos(3, 0));
+    all.after = Some(zero_rs_gateway::After::Position(pos(3, 0)));
     all.promise = None;
     let mut command = Message::command(24, "deposit", "acct-1", "5").with_idem(IdemKey(7));
     command.promise = Some(Promise::Replicated);
@@ -281,9 +281,9 @@ fn a_promised_reply_and_each_new_request_round_trip_and_each_reply_decodes_from_
     // A wrapper around a tag this version does not know is a reply of that
     // tag; around one that names no position, or around a wrapper, it is a
     // body that cannot be read.
-    let unknown = [14u8, 0x81, 1, 2, 8, 12, 1, 2, 3];
+    let unknown = [14u8, 0x81, 1, 2, 8, 18, 1, 2, 3];
     assert!(decode_outbound(&Bytes::copy_from_slice(&unknown)).is_err());
-    assert_eq!(unknown_outbound(&unknown), Some((12, 129)));
+    assert_eq!(unknown_outbound(&unknown), Some((18, 129)));
     for inner in [2u8, 4, 6, 9, 10, 11, 14, 15, 16] {
         let mut buf = vec![14u8, 3, 2, 8, inner];
         buf.extend_from_slice(&encoded(&Outbound::new(3, Reply::Signalled), false)[2..]);
@@ -352,7 +352,7 @@ fn a_promised_reply_and_each_new_request_round_trip_and_each_reply_decodes_from_
     assert!(decode_message_promised(&Bytes::from(unknown.clone())).is_err());
     assert_eq!(refusable_request_promised(&unknown), Some(8));
     unknown[0] = 1;
-    unknown[1] |= 0x04;
+    unknown[1] |= 0x08;
     assert_eq!(refusable_request_promised(&unknown), Some(8));
 
     // What each kind needs is checked apart from the bytes: a message that
@@ -361,11 +361,11 @@ fn a_promised_reply_and_each_new_request_round_trip_and_each_reply_decodes_from_
         assert_eq!(check_promised(&m), Ok(()), "{m:?}");
     }
     let mut no_incarnation = Message::new(Kind::WaitDurable, 1);
-    no_incarnation.after = Some(pos(3, 77));
+    no_incarnation.after = Some(zero_rs_gateway::After::Position(pos(3, 77)));
     let mut no_position = Message::new(Kind::WaitDurable, 2);
     no_position.after_incarnation = Some(2);
     let mut past_zero = Message::new(Kind::Boundaries, 3);
-    past_zero.after = Some(pos(3, 7));
+    past_zero.after = Some(zero_rs_gateway::After::Position(pos(3, 7)));
     let no_partition = Message::new(Kind::Boundaries, 4);
     let mut stray = Message::query(5, "balance", "acct-1", "");
     stray.after_incarnation = Some(1);

@@ -7,10 +7,13 @@
 //! ```text
 //! message:
 //!   u8   kind
-//!   u8   flags: bit 0 idempotency key, bit 1 "after" position
+//!   u8   flags: bit 0 idempotency key, bit 1 "after" position,
+//!               bit 2 mark tail after the "after" position (subscribe only)
 //!   var  request
 //!   u128 idempotency key                 (if flag bit 0)
 //!   u32  partition, u64 position         (if flag bit 1)
+//!   var  fact + 1, u8 run kind,          (if flag bit 2; 0 = whole / none)
+//!        [var floor, u64 id, u64 hash]   (if run kind != 0)
 //!   var+bytes  name, key, credential, payload
 //!   what flag bits 4 to 7 bring          (to the end)
 //!
@@ -36,6 +39,10 @@
 //!                  is skipped
 //!   10 blob stored 32 bytes hash, u64 length
 //!   11 blob        32 bytes hash, u64 length, var+bytes body
+//!   12 push+fact   var+bytes topic, u32 partition, u64 position, var fact,
+//!                  var+bytes body
+//!   13 sub+mark    u32 partition, u64 position, mark tail (var fact + 1,
+//!                  u8 run kind, and if non-zero: var floor, u64 id, u64 hash)
 //!   14 promised    var incarnation, var durable_through, u8 inner tag, then
 //!                  the inner tag's fields, without a request id
 //!   15 durable     var incarnation, u32 partition, u64 position
@@ -76,13 +83,18 @@
 //! reads every form: a client is sent the wrapped one only if it asked.
 
 use bytes::Bytes;
+use zr_core::mark::{MAX_MARK_TAIL_LEN, encode_mark_tail};
 use zr_core::record::{VarRefusal, get_var, put_var, read_var};
-use zr_core::{BlobRef, CodecError, IdemKey, Lsn, Position, Promise, Refusal, RefusalCode};
+use zr_core::{
+    BlobRef, CodecError, Fact, IdemKey, Lsn, Mark, Place, Position, Promise, Refusal, RefusalCode,
+    Run, RunKind,
+};
 
-use crate::message::{Kind, Message, Outbound, Promised, Reply};
+use crate::message::{After, Kind, Message, Outbound, Promised, Reply};
 
 const HAS_IDEM: u8 = 1;
 const HAS_AFTER: u8 = 2;
+const HAS_MARK: u8 = 4;
 
 /// Flag bit 4, where promises are read: the memory point.
 const MEMORY_POINT: u8 = 0x10;
@@ -96,6 +108,12 @@ const CRITICAL_FLAGS: u8 = 0x0f;
 
 /// The flag bits that may be skipped, with what they bring.
 const SKIPPABLE_FLAGS: u8 = 0xf0;
+
+/// The tag of a push carrying the 0-based index of its fact in the record.
+const PUSH_MARK: u8 = 12;
+
+/// The tag of a `Subscribed` carrying a mark tail (fact index and/or run).
+const SUBSCRIBED_MARK: u8 = 13;
 
 /// The tag of a reply wrapped with where the partition stood.
 const PROMISED: u8 = 14;
@@ -112,13 +130,16 @@ const WITHHELD: u8 = 17;
 
 /// Whether this version reads an outbound of tag `tag`.
 fn known_tag(tag: u8) -> bool {
-    matches!(tag, 1..=11 | PROMISED..=WITHHELD)
+    matches!(tag, 1..=SUBSCRIBED_MARK | PROMISED..=WITHHELD)
 }
 
 /// Whether a reply of tag `tag` names a position, so that it comes wrapped
 /// where promises are read.
 fn names_position(tag: u8) -> bool {
-    matches!(tag, 1 | 3 | 5 | 7 | 8 | WITHHELD)
+    matches!(
+        tag,
+        1 | 3 | 5 | 7 | 8 | PUSH_MARK | SUBSCRIBED_MARK | WITHHELD
+    )
 }
 
 /// Whether a kind is sent only where promises are read.
@@ -142,9 +163,9 @@ pub fn max_message_len(name: usize, key: usize, credential: usize, payload: usiz
         .into_iter()
         .map(|n| var_len(n).saturating_add(n))
         .fold(0usize, usize::saturating_add);
-    // Kind and flags, a request id of ten bytes, a key, a position, and an
-    // incarnation of five.
-    (2 + 10 + 16 + 12 + 5usize).saturating_add(fields)
+    // Kind and flags, a request id of ten bytes, a key, a position, the
+    // longest mark tail (32 bytes), and an incarnation of five.
+    (2 + 10 + 16 + 12 + MAX_MARK_TAIL_LEN + 5usize).saturating_add(fields)
 }
 
 /// The request id of a message that is not decoded because its kind, or a
@@ -172,7 +193,7 @@ fn refusable(src: &[u8], promised: bool) -> Option<u64> {
     let [kind, flags, rest @ ..] = src else {
         return None;
     };
-    let known_flags = flags & CRITICAL_FLAGS & !(HAS_IDEM | HAS_AFTER) == 0;
+    let known_flags = flags & CRITICAL_FLAGS & !(HAS_IDEM | HAS_AFTER | HAS_MARK) == 0;
     let known_kind = Kind::from_u8(*kind).is_some_and(|kind| promised || !needs_promises(kind));
     if known_kind && known_flags {
         return None;
@@ -229,8 +250,11 @@ fn put_message(m: &Message, promised: bool, out: &mut Vec<u8>) {
     if m.idem.is_some() {
         flags |= HAS_IDEM;
     }
-    if m.after.is_some() {
+    if let Some(after) = &m.after {
         flags |= HAS_AFTER;
+        if after.is_mark() {
+            flags |= HAS_MARK;
+        }
     }
     let incarnation = m.after_incarnation.filter(|_| promised);
     if promised && m.promise == Some(Promise::Replicated) {
@@ -245,8 +269,14 @@ fn put_message(m: &Message, promised: bool, out: &mut Vec<u8>) {
     if let Some(k) = m.idem {
         out.extend_from_slice(&k.0.to_le_bytes());
     }
-    if let Some(p) = m.after {
-        put_position(out, p);
+    if let Some(after) = &m.after {
+        match after {
+            After::Position(p) => put_position(out, *p),
+            After::Mark(mark) => {
+                put_position(out, mark.position());
+                encode_mark_tail(mark.fact(), mark.run, out);
+            }
+        }
     }
     put_bytes(out, &m.name);
     put_bytes(out, &m.key);
@@ -294,6 +324,30 @@ pub fn for_older_client(outbound: &Outbound) -> Option<Outbound> {
     ))
 }
 
+/// Strips fact index and run token from `Subscribed` and `Push` for a peer
+/// that did not negotiate marks, so they encode as tags 5 and 7. Returns
+/// `None` when `outbound` already carries no mark tail or fact index.
+pub fn without_marks(outbound: &Outbound) -> Option<Outbound> {
+    let reply = match &outbound.reply {
+        Reply::Subscribed { mark } if !mark.fact().is_whole() || mark.run.is_some() => {
+            Reply::Subscribed {
+                mark: Mark::whole(mark.position()),
+            }
+        }
+        Reply::Push { topic, place, body } if place.fact().as_index().is_some() => Reply::Push {
+            topic: topic.clone(),
+            place: Place::whole(place.position()),
+            body: body.clone(),
+        },
+        _ => return None,
+    };
+    Some(Outbound {
+        request: outbound.request,
+        reply,
+        promised: outbound.promised,
+    })
+}
+
 /// The tag of a reply.
 fn tag_of(reply: &Reply) -> u8 {
     match reply {
@@ -301,9 +355,21 @@ fn tag_of(reply: &Reply) -> u8 {
         Reply::Rejected { .. } => 2,
         Reply::Answer { .. } => 3,
         Reply::Signalled => 4,
-        Reply::Subscribed { .. } => 5,
+        Reply::Subscribed { mark } => {
+            if mark.fact().is_whole() && mark.run.is_none() {
+                5
+            } else {
+                SUBSCRIBED_MARK
+            }
+        }
         Reply::Unsubscribed => 6,
-        Reply::Push { .. } => 7,
+        Reply::Push { place, .. } => {
+            if place.fact().as_index().is_some() {
+                PUSH_MARK
+            } else {
+                7
+            }
+        }
         Reply::Lagged { .. } => 8,
         Reply::Refused(_) => 9,
         Reply::BlobStored { .. } => 10,
@@ -352,14 +418,18 @@ fn put_reply(reply: &Reply, out: &mut Vec<u8>) {
         }
         Reply::Rejected { body } => put_bytes(out, body),
         Reply::Signalled | Reply::Unsubscribed => {}
-        Reply::Subscribed { position } => put_position(out, *position),
-        Reply::Push {
-            topic,
-            position,
-            body,
-        } => {
+        Reply::Subscribed { mark } => {
+            put_position(out, mark.position());
+            if !mark.fact().is_whole() || mark.run.is_some() {
+                encode_mark_tail(mark.fact(), mark.run, out);
+            }
+        }
+        Reply::Push { topic, place, body } => {
             put_bytes(out, topic);
-            put_position(out, *position);
+            put_position(out, place.position());
+            if let Some(fact) = place.fact().as_index() {
+                put_var(out, u64::from(fact));
+            }
             put_bytes(out, body);
         }
         Reply::Lagged { topic, position } => {
@@ -490,6 +560,34 @@ impl<'a> Reader<'a> {
         Ok(Position { partition, lsn })
     }
 
+    fn mark_tail(&mut self) -> Result<(Fact, Option<Run>), CodecError> {
+        let wire_fact = self.var()?;
+        let fact = if wire_fact == 0 {
+            Fact::WHOLE
+        } else if wire_fact < u64::from(u32::MAX) {
+            Fact::index((wire_fact - 1) as u32)
+        } else {
+            return Err(CodecError::new("mark fact index out of range"));
+        };
+        let kind_byte = self.u8()?;
+        let run = if kind_byte == 0 {
+            None
+        } else {
+            let kind = RunKind::from_u8(kind_byte)
+                .ok_or_else(|| CodecError::new(format!("unknown run kind {kind_byte}")))?;
+            let floor = Lsn(self.var()?);
+            let id = self.u64()?;
+            let hash = self.u64()?;
+            Some(Run {
+                kind,
+                id,
+                floor,
+                hash,
+            })
+        };
+        Ok((fact, run))
+    }
+
     fn blob(&mut self) -> Result<BlobRef, CodecError> {
         let hash: [u8; 32] = self.take(32)?.try_into().unwrap();
         let len = self.u64()?;
@@ -542,9 +640,15 @@ pub fn check_promised(m: &Message) -> Result<(), CodecError> {
         Kind::WaitDurable if m.after.is_none() || m.after_incarnation.is_none() => Err(
             CodecError::new("a wait durable names no position or no incarnation"),
         ),
-        Kind::Boundaries if m.after.is_none_or(|after| after.lsn != Lsn::ZERO) => Err(
-            CodecError::new("a boundaries request names its partition at position 0"),
-        ),
+        Kind::Boundaries
+            if m.after
+                .as_ref()
+                .is_none_or(|after| after.position().lsn != Lsn::ZERO) =>
+        {
+            Err(CodecError::new(
+                "a boundaries request names its partition at position 0",
+            ))
+        }
         _ => Ok(()),
     }
 }
@@ -555,8 +659,13 @@ fn decode(src: &Bytes, promised: bool) -> Result<Message, CodecError> {
         .filter(|kind| promised || !needs_promises(*kind))
         .ok_or_else(|| CodecError::new("unknown message kind"))?;
     let flags = r.u8()?;
-    if flags & CRITICAL_FLAGS & !(HAS_IDEM | HAS_AFTER) != 0 {
+    if flags & CRITICAL_FLAGS & !(HAS_IDEM | HAS_AFTER | HAS_MARK) != 0 {
         return Err(CodecError::new("unknown message flags"));
+    }
+    if flags & HAS_MARK != 0 && (flags & HAS_AFTER == 0 || kind != Kind::Subscribe) {
+        return Err(CodecError::new(
+            "mark flag is valid only on a subscribe with an after position",
+        ));
     }
     let request = r.var()?;
     let idem = if flags & HAS_IDEM != 0 {
@@ -565,7 +674,16 @@ fn decode(src: &Bytes, promised: bool) -> Result<Message, CodecError> {
         None
     };
     let after = if flags & HAS_AFTER != 0 {
-        Some(r.position()?)
+        let position = r.position()?;
+        if flags & HAS_MARK != 0 {
+            let (fact, run) = r.mark_tail()?;
+            Some(After::Mark(Box::new(Mark::new(
+                Place::new(position, fact),
+                run,
+            ))))
+        } else {
+            Some(After::Position(position))
+        }
     } else {
         None
     };
@@ -652,7 +770,7 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
         }
         4 => Reply::Signalled,
         5 => Reply::Subscribed {
-            position: r.position()?,
+            mark: Mark::whole(r.position()?),
         },
         6 => Reply::Unsubscribed,
         7 => {
@@ -660,7 +778,7 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
             let position = r.position()?;
             Reply::Push {
                 topic,
-                position,
+                place: Place::untold(position),
                 body: r.bytes()?,
             }
         }
@@ -715,6 +833,27 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
             Reply::Blob {
                 blob,
                 body: r.bytes()?,
+            }
+        }
+        PUSH_MARK => {
+            let topic = r.bytes()?;
+            let position = r.position()?;
+            let raw = r.var()?;
+            let fact = u32::try_from(raw)
+                .ok()
+                .and_then(Fact::try_index)
+                .ok_or_else(|| CodecError::new("push fact index out of range"))?;
+            Reply::Push {
+                topic,
+                place: Place::new(position, fact),
+                body: r.bytes()?,
+            }
+        }
+        SUBSCRIBED_MARK => {
+            let position = r.position()?;
+            let (fact, run) = r.mark_tail()?;
+            Reply::Subscribed {
+                mark: Mark::new(Place::new(position, fact), run),
             }
         }
         DURABLE => {
@@ -774,9 +913,15 @@ mod tests {
                 .with_idem(IdemKey(u128::MAX - 5))
                 .with_credential("token"),
             Message {
-                after: Some(pos(3, 99)),
+                after: Some(After::Position(pos(3, 99))),
                 ..Message::query(1 << 40, "balance", "acct-1", "")
             },
+            Message::subscribe(13, "room-9").with_after(Mark::index(pos(2, 11), 3).with_run(Run {
+                kind: RunKind::Relaxed,
+                id: 0x0123_4567_89ab_cdef,
+                floor: Lsn(9),
+                hash: 0xfedc_ba98_7654_3210,
+            })),
             Message::signal(0, "typing", "room-9", "x"),
             Message::subscribe(12, "room-9"),
             Message::unsubscribe(12, "room-9"),
@@ -803,13 +948,26 @@ mod tests {
             },
             Reply::Signalled,
             Reply::Subscribed {
-                position: pos(7, u64::MAX),
+                mark: Mark::whole(pos(7, u64::MAX)),
+            },
+            Reply::Subscribed {
+                mark: Mark::index(pos(7, 42), 5).with_run(Run {
+                    kind: RunKind::ViewStrict,
+                    id: 11,
+                    floor: Lsn(40),
+                    hash: 99,
+                }),
             },
             Reply::Unsubscribed,
             Reply::Push {
                 topic: "room-9".into(),
-                position: pos(2, 5),
+                place: Place::untold(pos(2, 5)),
                 body: "hi".into(),
+            },
+            Reply::Push {
+                topic: "room-9".into(),
+                place: Place::index(pos(2, 5), 2),
+                body: "indexed".into(),
             },
             Reply::Lagged {
                 topic: "room-9".into(),
@@ -1105,7 +1263,7 @@ mod tests {
             let mut buf = Vec::new();
             encode_message(&message, &mut buf);
             assert_eq!(refusable_request(&buf), None, "{message:?}");
-            for flag in [0x04u8, 0x08, 0x0c] {
+            for flag in [0x08u8] {
                 let mut critical = buf.clone();
                 critical[1] |= flag;
                 assert!(decode_message(&Bytes::from(critical.clone())).is_err());
@@ -1137,10 +1295,10 @@ mod tests {
             assert_eq!(unknown_outbound(&buf), None, "{out:?}");
         }
         assert_eq!(unknown_outbound(&[0, 7]), Some((0, 7)));
-        assert_eq!(unknown_outbound(&[12, 0x81, 1, 9, 9]), Some((12, 129)));
+        assert_eq!(unknown_outbound(&[18, 0x81, 1, 9, 9]), Some((18, 129)));
         assert_eq!(unknown_outbound(&[255, 3]), Some((255, 3)));
-        assert_eq!(unknown_outbound(&[12]), None);
-        assert_eq!(unknown_outbound(&[12, 0x80]), None);
+        assert_eq!(unknown_outbound(&[18]), None);
+        assert_eq!(unknown_outbound(&[18, 0x80]), None);
         assert_eq!(unknown_outbound(&[]), None);
     }
 
@@ -1160,7 +1318,14 @@ mod tests {
             )
             .with_idem(IdemKey(u128::MAX))
             .with_credential(vec![b'c'; credential]);
-            message.after = Some(pos(u32::MAX, u64::MAX));
+            message.after = Some(After::Mark(Box::new(
+                Mark::index(pos(u32::MAX, u64::MAX), Fact::MAX_INDEX).with_run(Run {
+                    kind: RunKind::ViewRelaxed,
+                    id: u64::MAX,
+                    floor: Lsn(u64::MAX),
+                    hash: u64::MAX,
+                }),
+            )));
             message.after_incarnation = Some(u32::MAX);
             message.promise = Some(Promise::Replicated);
             let mut buf = Vec::new();
@@ -1210,5 +1375,95 @@ mod tests {
             for_older_client(&Outbound::new(4, Reply::Refused(Refusal::overloaded(5)))),
             None
         );
+    }
+
+    #[test]
+    fn mark_flag_and_tags_validate_and_strip_cleanly() {
+        // HAS_MARK without HAS_AFTER is rejected.
+        assert!(
+            decode_message(&Bytes::from_static(&[Kind::Subscribe as u8, HAS_MARK, 1])).is_err()
+        );
+        // HAS_MARK on a non-subscribe is rejected.
+        let mut bad_kind = Message::command(2, "n", "k", "p");
+        bad_kind.after = Some(After::Mark(Box::new(Mark::index(pos(0, 1), 0))));
+        let mut bytes = Vec::new();
+        encode_message(&bad_kind, &mut bytes);
+        assert!(decode_message(&Bytes::from(bytes.clone())).is_err());
+        // Unknown run kind (5) is rejected.
+        let sub = Message::subscribe(3, "k").with_after(Mark::index(pos(0, 1), 0));
+        bytes.clear();
+        encode_message(&sub, &mut bytes);
+        // After kind(1) + flags(1) + req(1) + pos(12) + wire_fact(1) sits run kind.
+        bytes[1 + 1 + 1 + 12 + 1] = 5;
+        assert!(decode_message(&Bytes::from(bytes)).is_err());
+
+        // Signal push encodes as tag 7 and decodes as UNTOLD (context-free).
+        let signal = Outbound::new(
+            7,
+            Reply::Push {
+                topic: Bytes::from_static(b"k"),
+                place: Place::whole(pos(0, 3)),
+                body: Bytes::from_static(b"s"),
+            },
+        );
+        let mut out = Vec::new();
+        encode_outbound(&signal, &mut out);
+        assert_eq!(out[0], 7);
+        let decoded = decode_outbound(&Bytes::from(out)).unwrap();
+        assert_eq!(
+            decoded.reply,
+            Reply::Push {
+                topic: Bytes::from_static(b"k"),
+                place: Place::untold(pos(0, 3)),
+                body: Bytes::from_static(b"s"),
+            }
+        );
+
+        // Indexed push encodes as tag 12; without_marks drops it to tag 7.
+        let indexed = Outbound {
+            request: 8,
+            reply: Reply::Push {
+                topic: Bytes::from_static(b"k"),
+                place: Place::index(pos(1, 5), 2),
+                body: Bytes::from_static(b"b"),
+            },
+            promised: Some(Promised {
+                incarnation: 2,
+                durable_through: Lsn(5),
+            }),
+        };
+        let mut wrapped = Vec::new();
+        encode_promised(&indexed, &mut wrapped);
+        assert_eq!(decode_outbound(&Bytes::from(wrapped)).unwrap(), indexed);
+        let stripped = without_marks(&indexed).unwrap();
+        assert_eq!(stripped.promised, indexed.promised);
+        let mut sbytes = Vec::new();
+        encode_outbound(&stripped, &mut sbytes);
+        assert_eq!(sbytes[0], 7);
+
+        // Subscribed with mark encodes as tag 13 and wraps under promises;
+        // without_marks drops it to tag 5.
+        let sub_out = Outbound {
+            request: 9,
+            reply: Reply::Subscribed {
+                mark: Mark::index(pos(1, 5), 2).with_run(Run {
+                    kind: RunKind::Strict,
+                    id: 77,
+                    floor: Lsn(4),
+                    hash: 88,
+                }),
+            },
+            promised: Some(Promised {
+                incarnation: 1,
+                durable_through: Lsn(4),
+            }),
+        };
+        let mut sub_wrapped = Vec::new();
+        encode_promised(&sub_out, &mut sub_wrapped);
+        assert_eq!(decode_outbound(&Bytes::from(sub_wrapped)).unwrap(), sub_out);
+        let sub_stripped = without_marks(&sub_out).unwrap();
+        let mut ssbytes = Vec::new();
+        encode_outbound(&sub_stripped, &mut ssbytes);
+        assert_eq!(ssbytes[0], 5);
     }
 }

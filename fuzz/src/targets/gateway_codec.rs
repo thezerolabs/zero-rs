@@ -271,9 +271,20 @@ pub fn seeds() -> Vec<Vec<u8>> {
     let mut query = Message::new(Kind::Query, 8);
     query.name = Bytes::from_static(b"balance");
     query.key = Bytes::from_static(b"acct-1");
-    query.after = Some(position);
+    query.after = Some(zr_gateway::After::Position(position));
     let mut subscribe = Message::new(Kind::Subscribe, 9);
     subscribe.key = Bytes::from_static(b"room");
+    let mut subscribe_mark = Message::new(Kind::Subscribe, 10);
+    subscribe_mark.key = Bytes::from_static(b"room");
+    subscribe_mark.after = Some(zr_gateway::After::Mark(Box::new(
+        zr_core::Mark::index(position, 1).with_run(zr_core::Run {
+            kind: zr_core::RunKind::Strict,
+            id: 42,
+            floor: Lsn(1),
+            hash: 0x1234,
+        }),
+    )));
+    let _ = &subscribe_mark;
     let replies = [
         Reply::Accepted {
             position,
@@ -287,12 +298,27 @@ pub fn seeds() -> Vec<Vec<u8>> {
             body: Bytes::from_static(b"42"),
         },
         Reply::Signalled,
-        Reply::Subscribed { position },
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(position),
+        },
+        Reply::Subscribed {
+            mark: zr_core::Mark::index(position, 2).with_run(zr_core::Run {
+                kind: zr_core::RunKind::ViewRelaxed,
+                id: 7,
+                floor: Lsn(1),
+                hash: 99,
+            }),
+        },
         Reply::Unsubscribed,
         Reply::Push {
             topic: Bytes::from_static(b"room"),
-            position,
+            place: zr_core::Place::untold(position),
             body: Bytes::from_static(b"hello"),
+        },
+        Reply::Push {
+            topic: Bytes::from_static(b"room"),
+            place: zr_core::Place::index(position, 3),
+            body: Bytes::from_static(b"hello-indexed"),
         },
         Reply::Lagged {
             topic: Bytes::from_static(b"room"),

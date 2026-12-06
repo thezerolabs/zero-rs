@@ -441,7 +441,8 @@ impl Again {
         self.since = None;
         let request = outbound.request;
         match &outbound.reply {
-            Reply::Subscribed { position } => {
+            Reply::Subscribed { mark } => {
+                let position = &mark.position();
                 if self.resuming.remove(&request) {
                     return false;
                 }
@@ -453,7 +454,8 @@ impl Again {
                     }
                 }
             }
-            Reply::Push { position, .. } => {
+            Reply::Push { place, .. } => {
+                let position = &place.position();
                 if let Some(sub) = self.subs.get_mut(&request) {
                     sub.after = *position;
                 }

@@ -1335,11 +1335,11 @@ fn a_reply_that_answers_no_call_is_a_failure_of_the_server() {
         Reply::Signalled,
         Reply::Unsubscribed,
         Reply::Subscribed {
-            position: position(),
+            mark: zr_core::Mark::whole(position()),
         },
         Reply::Push {
             topic: Bytes::from_static(b"topic"),
-            position: position(),
+            place: zr_core::Place::whole(position()),
             body: Bytes::from_static(b"{}"),
         },
         Reply::Lagged {

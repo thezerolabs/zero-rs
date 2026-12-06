@@ -387,7 +387,7 @@ pub fn rejected() -> Reply {
 /// The reply to a subscribe that worked.
 pub fn subscribed() -> Reply {
     Reply::Subscribed {
-        position: position(),
+        mark: zr_core::Mark::whole(position()),
     }
 }
 
@@ -395,7 +395,7 @@ pub fn subscribed() -> Reply {
 pub fn push(key: &str, body: &str) -> Reply {
     Reply::Push {
         topic: text(key),
-        position: position(),
+        place: zr_core::Place::whole(position()),
         body: text(body),
     }
 }

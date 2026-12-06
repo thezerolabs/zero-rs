@@ -234,7 +234,7 @@ fn any_reply(rng: &mut Rng) -> Reply {
             0 => Reply::Signalled,
             1 => Reply::Unsubscribed,
             2 => Reply::Subscribed {
-                position: position(),
+                mark: zr_core::Mark::whole(position()),
             },
             _ => Reply::Lagged {
                 topic: body,

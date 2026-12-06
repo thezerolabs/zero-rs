@@ -200,7 +200,7 @@ pub(crate) fn open(
         .map(|(account, after)| {
             let mut message = Message::subscribe(0, topic_of(state_topic, account))
                 .with_credential(credential.clone());
-            message.after = after;
+            message.after = after.map(zr_gateway::After::Position);
             message
         })
         .collect();

@@ -19,10 +19,10 @@ fn answer(body: &'static str) -> Reply {
 fn push(body: &'static str) -> Reply {
     Reply::Push {
         topic: Bytes::new(),
-        position: Position {
+        place: zr_core::Place::whole(Position {
             partition: 0,
             lsn: Lsn(1),
-        },
+        }),
         body: Bytes::from_static(body.as_bytes()),
     }
 }

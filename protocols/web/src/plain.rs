@@ -389,7 +389,7 @@ impl HttpBinding for PlainBinding {
                             let Some(position) = parse_position(&after) else {
                                 return Err(bad_request("after must be <partition>:<lsn>"));
                             };
-                            message.after = Some(position);
+                            message.after = Some(zr_gateway::After::Position(position));
                         }
                         Ok(submit(message))
                     })
@@ -500,7 +500,7 @@ fn subscribe(request: &HttpRequest) -> Result<Message, HttpResponse> {
         return Err(bad_request("a subscription needs a key"));
     };
     let mut message = Message::subscribe(0, key).with_credential(bearer_token(&request.headers));
-    message.after = resume_after(request)?;
+    message.after = resume_after(request)?.map(zr_gateway::After::Position);
     Ok(message)
 }
 
@@ -923,7 +923,7 @@ mod tests {
         assert_eq!(&message.key[..], b"acct-1");
         assert_eq!(&message.payload[..], b"{\"a\":1}");
         assert_eq!(
-            message.after,
+            message.after_position(),
             Some(Position {
                 partition: 3,
                 lsn: Lsn(42)
@@ -952,7 +952,7 @@ mod tests {
         assert_eq!(message.kind, Kind::Query);
         assert_eq!(&message.payload[..], b"the body");
         assert_eq!(
-            message.after,
+            message.after_position(),
             Some(Position {
                 partition: 0,
                 lsn: Lsn(7)
@@ -988,7 +988,7 @@ mod tests {
         }
         let edge = submitted(request("GET", "/q/x?after=4294967295:18446744073709551615"));
         assert_eq!(
-            edge.after,
+            edge.after_position(),
             Some(Position {
                 partition: u32::MAX,
                 lsn: Lsn(u64::MAX)
@@ -1074,12 +1074,12 @@ mod tests {
             request("GET", "/sub?key=room-9&after=3:42"),
             &[("last-event-id", "3:57")],
         );
-        assert_eq!(events(reconnect).after, Some(at(3, 57)));
+        assert_eq!(events(reconnect).after_position(), Some(at(3, 57)));
         let reconnect = with(
             request("GET", "/sub?key=room-9"),
             &[("last-event-id", " 0:7 ")],
         );
-        assert_eq!(events(reconnect).after, Some(at(0, 7)));
+        assert_eq!(events(reconnect).after_position(), Some(at(0, 7)));
         assert_eq!(events(request("GET", "/sub?key=room-9")).after, None);
 
         for id in ["", "7", "x:1", "1:2:3", "1:-2"] {
@@ -1471,11 +1471,13 @@ mod tests {
         );
 
         for reply in [
-            Reply::Subscribed { position: at },
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at),
+            },
             Reply::Unsubscribed,
             Reply::Push {
                 topic: Bytes::new(),
-                position: at,
+                place: zr_core::Place::whole(at),
                 body: Bytes::new(),
             },
             Reply::Lagged {

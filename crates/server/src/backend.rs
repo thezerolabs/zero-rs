@@ -67,12 +67,17 @@ impl<A: App> Backend for EdgeBackend<A> {
                     principal: principal.into(),
                     tenant: tenant.into(),
                 };
-                self.port
-                    .query(conn, request, origin, after.map(|at| at.lsn), query)
+                self.port.query(
+                    conn,
+                    request,
+                    origin,
+                    after.map(|at| at.position().lsn),
+                    query,
+                )
             }
             Kind::Signal => self.port.signal_for(conn, request, tenant, key, payload),
             Kind::Subscribe => {
-                let after = after.map(zr_core::Mark::from);
+                let after = after.map(|at| at.mark());
                 self.port.subscribe_for(conn, request, tenant, key, after)
             }
             Kind::Unsubscribe => self.port.unsubscribe_for(conn, request, tenant, key),
@@ -141,13 +146,11 @@ pub(crate) fn delivery<A: App>(app: &A, event: EdgeEvent<A>, buf: &mut Vec<u8>) 
                 body: encoded(buf, |out| app.encode_answer(&answer, out)),
             },
             Outcome::Signalled => Reply::Signalled,
-            Outcome::Subscribed { mark } => Reply::Subscribed {
-                position: mark.position(),
-            },
+            Outcome::Subscribed { mark } => Reply::Subscribed { mark },
             Outcome::Unsubscribed => Reply::Unsubscribed,
             Outcome::Push { key, place, body } => Reply::Push {
                 topic: key,
-                position: place.position(),
+                place,
                 body,
             },
             Outcome::Lagged { key, position } => Reply::Lagged {

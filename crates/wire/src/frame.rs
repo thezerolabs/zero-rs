@@ -131,6 +131,12 @@ pub const CAP_NOT_LEADER: u32 = 2;
 /// not among [`CAPABILITIES`]: a server of this version does not name it.
 pub const CAP_PROMISE: u32 = 8;
 
+/// A capability: a client that names it reads pushes with their fact index
+/// (tag 12) and subscriptions with their mark (tag 13), and may send a
+/// subscribe with a mark tail (message flag bit 2). To any other client the
+/// server sends tags 7 and 5, and refuses a subscribe mark as `Unsupported`.
+pub const CAP_MARKS: u32 = 16;
+
 /// A capability: a client that names it reads the reply `Withheld` (tag 17),
 /// which a server sends in place of the reply to a command it carried out
 /// when that reply does not fit a frame the client takes. To any other
@@ -138,7 +144,7 @@ pub const CAP_PROMISE: u32 = 8;
 pub const CAP_WITHHELD: u32 = 32;
 
 /// The capabilities this crate has.
-pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER | CAP_WITHHELD;
+pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER | CAP_MARKS | CAP_WITHHELD;
 
 /// Every capability this crate knows: [`CAPABILITIES`] and
 /// [`CAP_PROMISE`].

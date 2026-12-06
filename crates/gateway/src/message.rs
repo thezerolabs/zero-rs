@@ -1,7 +1,9 @@
 //! The gateway message: the one shape every protocol is turned into.
 
 use bytes::Bytes;
-use zr_core::{BlobRef, IdemDomain, IdemKey, Lsn, Position, Promise, Refusal};
+use zr_core::{
+    BlobRef, Follow, IdemDomain, IdemKey, Lsn, Mark, Next, Place, Position, Promise, Refusal,
+};
 
 /// Identifies a request within one connection.
 ///
@@ -87,6 +89,64 @@ pub struct IdemInput {
     pub input: Bytes,
 }
 
+/// Where a query waits or a subscription resumes after.
+///
+/// Queries keep an inline [`Position`]; a subscription resuming after a mark
+/// carries a boxed [`Mark`] so that [`Message`] stays the same size on every
+/// command.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum After {
+    /// A whole-record position, inline.
+    Position(Position),
+    /// A subscription mark: record position, fact index (or whole record), and
+    /// optional run token.
+    Mark(Box<Mark>),
+}
+
+const _: () = assert!(std::mem::size_of::<Option<After>>() == 24);
+
+impl After {
+    /// The position named by this target.
+    #[inline]
+    pub fn position(&self) -> Position {
+        match self {
+            After::Position(p) => *p,
+            After::Mark(m) => m.position(),
+        }
+    }
+
+    /// This target as a [`Mark`]. A bare [`Position`] becomes a whole-record
+    /// mark with no run.
+    #[inline]
+    pub fn mark(&self) -> Mark {
+        match self {
+            After::Position(p) => Mark::whole(*p),
+            After::Mark(m) => **m,
+        }
+    }
+
+    /// Whether this carries an explicit [`Mark`] (encoded with `HAS_MARK` on
+    /// the wire).
+    #[inline]
+    pub fn is_mark(&self) -> bool {
+        matches!(self, After::Mark(_))
+    }
+}
+
+impl From<Position> for After {
+    #[inline]
+    fn from(position: Position) -> After {
+        After::Position(position)
+    }
+}
+
+impl From<Mark> for After {
+    #[inline]
+    fn from(mark: Mark) -> After {
+        After::Mark(Box::new(mark))
+    }
+}
+
 /// A message on its way in. The embedded handle takes the same thing, typed
 /// and without the connection details.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,10 +169,11 @@ pub struct Message {
     pub idem_input: Option<IdemInput>,
     /// For a query: do not answer before this position has been applied.
     /// For a subscription: push first everything published for the key
-    /// after this position, read from the log, then what is published from
-    /// then on. A subscription that cannot catch up from it, because the log
-    /// no longer holds what came after it, ends at once with `Lagged`.
-    pub after: Option<Position>,
+    /// after this position or mark, read from the log, then what is published
+    /// from then on. A subscription that cannot catch up from it, because the
+    /// log no longer holds what came after it or its run no longer holds, ends
+    /// at once with `Lagged`.
+    pub after: Option<After>,
     /// The incarnation of the partition's log that `after` belongs to, where
     /// the client named one. Without it, `after` is read in the current
     /// incarnation.
@@ -269,11 +330,25 @@ impl Message {
         }
     }
 
-    /// Sets the position to wait for, for a query, or to catch up from,
-    /// for a subscription.
-    pub fn with_after(mut self, after: Position) -> Message {
-        self.after = Some(after);
+    /// Sets the position to wait for, for a query, or the position or mark to
+    /// catch up from, for a subscription.
+    pub fn with_after(mut self, after: impl Into<After>) -> Message {
+        self.after = Some(after.into());
         self
+    }
+
+    /// The position of [`Message::after`], whether stored as a bare position
+    /// or inside a mark.
+    #[inline]
+    pub fn after_position(&self) -> Option<Position> {
+        self.after.as_ref().map(After::position)
+    }
+
+    /// [`Message::after`] as a [`Mark`], promoting a bare position to a
+    /// whole-record mark with no run.
+    #[inline]
+    pub fn after_mark(&self) -> Option<Mark> {
+        self.after.as_ref().map(After::mark)
     }
 
     /// Sets the credential.
@@ -378,8 +453,8 @@ pub enum Reply {
     /// The subscription is in place. Pushes follow, carrying the same
     /// request.
     Subscribed {
-        /// Everything published after this position will be pushed.
-        position: Position,
+        /// Everything published after this mark will be pushed.
+        mark: Mark,
     },
     /// The subscription has ended at the client's request.
     Unsubscribed,
@@ -387,9 +462,11 @@ pub enum Reply {
     Push {
         /// The key it was published for.
         topic: Bytes,
-        /// The position of the record behind it, or the position current when
-        /// a signal was passed on.
-        position: Position,
+        /// The record position and fact index of the item,
+        /// [`Fact::WHOLE`](zr_core::Fact::WHOLE) for a signal, or
+        /// [`Fact::UNTOLD`](zr_core::Fact::UNTOLD) when the connection did not
+        /// carry an index.
+        place: Place,
         /// The item, encoded by the application.
         body: Bytes,
     },
@@ -461,10 +538,10 @@ impl Reply {
         match self {
             Reply::Accepted { position, .. }
             | Reply::Answer { position, .. }
-            | Reply::Subscribed { position }
-            | Reply::Push { position, .. }
             | Reply::Lagged { position, .. }
             | Reply::Withheld { position, .. } => Some(*position),
+            Reply::Subscribed { mark } => Some(mark.position()),
+            Reply::Push { place, .. } => Some(place.position()),
             Reply::Rejected { .. }
             | Reply::Signalled
             | Reply::Unsubscribed
@@ -474,5 +551,80 @@ impl Reply {
             | Reply::Durable { .. }
             | Reply::Boundaries { .. } => None,
         }
+    }
+
+    /// Folds this reply into `follow`. For [`Reply::Lagged`], returns
+    /// [`Next::ResumeAfter`] if at least one push came since the last
+    /// `Subscribed`, and [`Next::ReadState`] otherwise.
+    pub fn follow(&self, follow: &mut Follow) -> Option<Next> {
+        match self {
+            Reply::Subscribed { mark } => {
+                follow.subscribed(*mark);
+                None
+            }
+            Reply::Push { place, .. } => {
+                follow.push(*place);
+                None
+            }
+            Reply::Lagged { position, .. } => Some(follow.lagged(*position)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pos(lsn: u64) -> Position {
+        Position {
+            partition: 0,
+            lsn: Lsn(lsn),
+        }
+    }
+
+    #[test]
+    fn gateway_structs_keep_their_size_at_base() {
+        assert_eq!(std::mem::size_of::<Option<After>>(), 24);
+        assert_eq!(std::mem::size_of::<Reply>(), 88);
+        assert_eq!(std::mem::size_of::<Outbound>(), 120);
+        assert_eq!(std::mem::size_of::<Message>(), 320);
+    }
+
+    #[test]
+    fn follow_says_read_the_state_for_a_lagged_with_no_push_since_subscribed() {
+        let mut follow = Follow::new();
+        let sub = Reply::Subscribed {
+            mark: Mark::index(pos(4), 1),
+        };
+        assert_eq!(sub.follow(&mut follow), None);
+        let lag = Reply::Lagged {
+            topic: Bytes::from_static(b"k"),
+            position: pos(9),
+        };
+        assert_eq!(lag.follow(&mut follow), Some(Next::ReadState(pos(9))));
+    }
+
+    #[test]
+    fn follow_says_resume_after_the_mark_for_a_lagged_after_a_push() {
+        let mut follow = Follow::new();
+        let sub = Reply::Subscribed {
+            mark: Mark::whole(pos(0)),
+        };
+        assert_eq!(sub.follow(&mut follow), None);
+        let push = Reply::Push {
+            topic: Bytes::from_static(b"k"),
+            place: Place::index(pos(4), 2),
+            body: Bytes::from_static(b"item"),
+        };
+        assert_eq!(push.follow(&mut follow), None);
+        let lag = Reply::Lagged {
+            topic: Bytes::from_static(b"k"),
+            position: pos(5),
+        };
+        assert_eq!(
+            lag.follow(&mut follow),
+            Some(Next::ResumeAfter(Mark::index(pos(4), 2)))
+        );
     }
 }

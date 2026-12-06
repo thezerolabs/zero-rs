@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
-use zr_core::{Nanos, Refusal, RefusalCode, RoutingHash};
+use zr_core::{Nanos, Place, Refusal, RefusalCode, RoutingHash};
 use zr_gateway::{
-    Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Pace, Read, Reply,
-    RequestId, SharedCredential, StreamError, StreamId, StreamKind, codec,
+    After, Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Pace, Read,
+    Reply, RequestId, SharedCredential, StreamError, StreamId, StreamKind, codec,
 };
 
 use crate::PREFACE;
@@ -196,6 +196,10 @@ pub struct WireCarrier {
     batching: bool,
     /// The client reads the refusal code `NotLeader` (D360).
     reads_not_leader: bool,
+    /// Both sides named [`CAP_MARKS`](frame::CAP_MARKS): pushes carry their
+    /// fact index (tag 12), subscriptions carry their mark (tag 13), and
+    /// subscribes may send a mark (flag bit 2).
+    reads_marks: bool,
     /// Both sides named [`CAP_WITHHELD`](frame::CAP_WITHHELD): the reply
     /// to a command carried out that does not fit a frame the client
     /// takes is sent as the reply `Withheld`.
@@ -291,6 +295,7 @@ impl WireCarrier {
             batch_entries: BATCH_ENTRIES.min(limits.max_batch),
             batching: false,
             reads_not_leader: false,
+            reads_marks: false,
             reads_withheld: false,
             promises: false,
             withheld: 0,
@@ -928,6 +933,7 @@ impl WireCarrier {
         self.version = hello.version.min(crate::VERSION);
         self.batching = both & frame::CAP_BATCHES != 0;
         self.reads_not_leader = both & frame::CAP_NOT_LEADER != 0;
+        self.reads_marks = both & frame::CAP_MARKS != 0;
         self.reads_withheld = both & frame::CAP_WITHHELD != 0;
         self.promises = both & frame::CAP_PROMISE != 0;
         // The client takes no longer frame than it said, and every frame
@@ -1051,6 +1057,14 @@ impl WireCarrier {
             return;
         }
         if kind != Kind::Unsubscribe && self.refuse_id_in_use(request, started, gateway) {
+            return;
+        }
+        if !self.reads_marks && message.after.as_ref().is_some_and(After::is_mark) {
+            let refusal = Refusal::new(
+                RefusalCode::Unsupported,
+                "subscribe marks require the marks capability",
+            );
+            self.refuse_ending(request, refusal, gateway);
             return;
         }
         if self.promises
@@ -1202,6 +1216,11 @@ impl WireCarrier {
             false => codec::for_older_client(outbound),
         };
         let outbound = older.as_ref().unwrap_or(outbound);
+        let stripped = match self.reads_marks {
+            true => None,
+            false => codec::without_marks(outbound),
+        };
+        let outbound = stripped.as_ref().unwrap_or(outbound);
         let max = self.max_out;
         let at = self.out.len();
         if let Err(error) = frame::put_outbound_as(&mut self.out, outbound, max, self.promises) {
@@ -1700,7 +1719,7 @@ impl Carrier for WireCarrier {
         &mut self,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
-        out: Outbound,
+        mut out: Outbound,
         now: Nanos,
     ) {
         // Before the preface there is no request to answer, and nothing
@@ -1712,6 +1731,12 @@ impl Carrier for WireCarrier {
         let started = answered.then(|| self.take_in_flight(out.request)).flatten();
         let push = matches!(out.reply, Reply::Push { .. });
         if push {
+            if !self.reads_marks
+                && let Reply::Push { place, .. } = &mut out.reply
+                && place.fact().as_index().is_some()
+            {
+                *place = Place::whole(place.position());
+            }
             let max = self.max_out;
             let at = self.out.len();
             match frame::put_outbound_as(&mut self.out, &out, max, self.promises) {

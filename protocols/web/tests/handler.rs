@@ -236,7 +236,7 @@ fn a_query_by_get_and_by_post() {
             .is_empty()
     );
     let mut expected = Message::query(1, "balance", "acct-1", "{}");
-    expected.after = Some(at(3, 42));
+    expected.after = Some(zr_gateway::After::Position(at(3, 42)));
     assert_eq!(f.gateway.take(), vec![expected]);
     let reply = Reply::Answer {
         position: at(3, 50),
@@ -1060,7 +1060,7 @@ fn the_request_table_is_bounded() {
 fn a_subscription_opened_by_an_ordinary_step_is_ended_again() {
     let push = || Reply::Push {
         topic: Bytes::from_static(b"k"),
-        position: at(0, 2),
+        place: zr_core::Place::whole(at(0, 2)),
         body: Bytes::new(),
     };
 
@@ -1070,7 +1070,15 @@ fn a_subscription_opened_by_an_ordinary_step_is_ended_again() {
         f.gateway.take(),
         vec![Message::subscribe(1, "k").with_credential("t")]
     );
-    let response = only_response(f.reply(1, Reply::Subscribed { position: at(0, 1) }), 1);
+    let response = only_response(
+        f.reply(
+            1,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(at(0, 1)),
+            },
+        ),
+        1,
+    );
     assert_eq!(text(&response), "subscribed");
     assert_eq!(
         f.gateway.take(),
@@ -1118,7 +1126,12 @@ fn a_later_step_can_open_an_event_stream() {
     );
     assert_eq!(f.gateway.take()[1], Message::subscribe(2, "k"));
     assert_eq!(f.handler.next_timeout(), Some(0));
-    let out = f.reply(2, Reply::Subscribed { position: at(0, 0) });
+    let out = f.reply(
+        2,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(0, 0)),
+        },
+    );
     assert!(
         matches!(&out[..], [zr_http::HttpOut::Head { stream: 1, response }] if response.status == 200)
     );

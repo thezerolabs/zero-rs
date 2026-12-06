@@ -1040,7 +1040,7 @@ impl<B: Backend> Gateway<B> {
         // longer than the documented bound.
         self.refuse_checked_size(&message)?;
 
-        if let Some(after) = message.after {
+        if let Some(after) = message.after_position() {
             // Refused as the partition refuses a position it has not
             // reached, naming neither partition: the key may have been
             // rewritten for a tenant, and its partition is no business of

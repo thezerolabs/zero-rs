@@ -274,7 +274,7 @@ impl Waiting {
                                 self.subs.push((request, key.clone()));
                             }
                             Reply::Subscribed {
-                                position: position(input),
+                                mark: zr_core::Mark::whole(position(input)),
                             }
                         }
                         Kind::Unsubscribe => Reply::Unsubscribed,
@@ -333,7 +333,7 @@ impl Waiting {
         } else {
             Reply::Push {
                 topic,
-                position: position(input),
+                place: zr_core::Place::index(position(input), 0),
                 body: body(input),
             }
         };

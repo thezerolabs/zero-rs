@@ -147,10 +147,12 @@ fn any_reply(rng: &mut Rng, content: Option<&Bytes>) -> Reply {
         }
         4 => Reply::Signalled,
         5 => Reply::Answer { position, body },
-        6 => Reply::Subscribed { position },
+        6 => Reply::Subscribed {
+            mark: zr_core::Mark::whole(position),
+        },
         7 => Reply::Push {
             topic: Bytes::from_static(b"t"),
-            position,
+            place: zr_core::Place::whole(position),
             body,
         },
         _ => Reply::BlobStored {

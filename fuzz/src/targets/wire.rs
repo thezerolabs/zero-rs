@@ -452,10 +452,12 @@ fn sample_replies() -> Vec<u8> {
             position,
             body: Bytes::new(),
         },
-        Reply::Subscribed { position },
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(position),
+        },
         Reply::Push {
             topic: Bytes::from_static(b"topic"),
-            position,
+            place: zr_core::Place::index(position, 0),
             body: Bytes::from_static(b"pppp"),
         },
         Reply::Refused(zr_core::Refusal::overloaded(5)),

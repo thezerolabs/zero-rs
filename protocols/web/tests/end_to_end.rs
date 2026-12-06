@@ -215,7 +215,7 @@ fn a_query() {
     let mut s = Server::new();
     s.send("GET /q/balance?key=acct-1&p=%7B%7D&after=2:9 HTTP/1.1\r\nHost: example.org\r\n\r\n");
     let mut expected = Message::query(1, "balance", "acct-1", "{}");
-    expected.after = Some(at(2, 9));
+    expected.after = Some(zr_gateway::After::Position(at(2, 9)));
     assert_eq!(s.gateway.take(), vec![expected]);
     s.reply(
         1,
@@ -391,7 +391,12 @@ fn a_subscription_with_two_pushes() {
     );
     assert_eq!(s.text(), "");
 
-    s.reply(1, Reply::Subscribed { position: at(0, 4) });
+    s.reply(
+        1,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(0, 4)),
+        },
+    );
     assert_eq!(
         s.text(),
         format!(
@@ -402,7 +407,7 @@ fn a_subscription_with_two_pushes() {
 
     let push = |lsn, body: &'static [u8]| Reply::Push {
         topic: Bytes::from_static(b"room"),
-        position: at(0, lsn),
+        place: zr_core::Place::whole(at(0, lsn)),
         body: Bytes::from_static(body),
     };
     // Each event is one chunk.
@@ -446,7 +451,12 @@ fn a_subscription_with_two_pushes() {
 fn a_client_that_leaves_an_event_stream_ends_its_subscription() {
     let mut s = Server::new();
     s.send("GET /sub?key=room HTTP/1.1\r\nHost: example.org\r\nAccept: text/event-stream\r\n\r\n");
-    s.reply(1, Reply::Subscribed { position: at(0, 4) });
+    s.reply(
+        1,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(0, 4)),
+        },
+    );
     assert!(s.text().starts_with("HTTP/1.1 200 OK\r\n"));
     s.gateway.take();
 
@@ -463,7 +473,7 @@ fn a_client_that_leaves_an_event_stream_ends_its_subscription() {
     // A push that was on its way is dropped without a word.
     let late = Reply::Push {
         topic: Bytes::from_static(b"room"),
-        position: at(0, 5),
+        place: zr_core::Place::whole(at(0, 5)),
         body: Bytes::from_static(b"late"),
     };
     s.reply(1, late);
@@ -532,7 +542,7 @@ fn a_websocket_with_a_command_and_its_reply() {
     );
     let push = Reply::Push {
         topic: Bytes::from_static(b"room"),
-        position: at(0, 5),
+        place: zr_core::Place::whole(at(0, 5)),
         body: Bytes::from_static(b"hello"),
     };
     s.reply(2, push.clone());
@@ -874,7 +884,12 @@ fn a_slow_reader_of_events_is_dropped_and_its_subscription_ended() {
     };
     let mut s = Server::with(WebLimits::default(), config);
     s.send("GET /sub?key=room HTTP/1.1\r\nHost: example.org\r\nAccept: text/event-stream\r\n\r\n");
-    s.reply(1, Reply::Subscribed { position: at(0, 0) });
+    s.reply(
+        1,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(0, 0)),
+        },
+    );
     assert!(s.text().starts_with("HTTP/1.1 200 OK\r\n"));
     s.gateway.take();
 
@@ -887,7 +902,7 @@ fn a_slow_reader_of_events_is_dropped_and_its_subscription_ended() {
         assert!(pushes < 100, "the carrier never gave up on the reader");
         let push = Reply::Push {
             topic: Bytes::new(),
-            position: at(0, pushes),
+            place: zr_core::Place::whole(at(0, pushes)),
             body: body.clone(),
         };
         s.reply(1, push);
@@ -921,7 +936,7 @@ fn a_slow_reader_of_a_websocket_is_dropped_and_its_subscriptions_ended() {
         assert!(pushes < 100, "the carrier never gave up on the reader");
         let push = Reply::Push {
             topic: Bytes::new(),
-            position: at(0, pushes),
+            place: zr_core::Place::whole(at(0, pushes)),
             body: body.clone(),
         };
         s.reply(1, push);
@@ -1022,12 +1037,18 @@ fn a_whole_session_on_one_connection() {
 
     assert_eq!(s.gateway.take(), vec![Message::subscribe(5, "room")]);
     assert_eq!(
-        answer(&mut s, 5, Reply::Subscribed { position }),
+        answer(
+            &mut s,
+            5,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(position)
+            }
+        ),
         Tail::Open
     );
     let push = Reply::Push {
         topic: Bytes::new(),
-        position,
+        place: zr_core::Place::whole(position),
         body: Bytes::from_static(b"four"),
     };
     assert_eq!(answer(&mut s, 5, push), Tail::Open);
@@ -1109,7 +1130,12 @@ fn serve(s: &mut Server) -> (Vec<u8>, Tail) {
                 // A subscription is confirmed and then lost, so that the
                 // client's next request gets its turn.
                 Kind::Subscribe => {
-                    s.reply(request, Reply::Subscribed { position });
+                    s.reply(
+                        request,
+                        Reply::Subscribed {
+                            mark: zr_core::Mark::whole(position),
+                        },
+                    );
                     let topic = Bytes::new();
                     s.reply(request, Reply::Lagged { topic, position });
                 }
@@ -1200,10 +1226,12 @@ fn damaged_sessions_never_panic_and_leave_nothing_behind() {
             position: at(0, n),
             body: Bytes::from_static(b"answer"),
         },
-        2 => Reply::Subscribed { position: at(0, n) },
+        2 => Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(0, n)),
+        },
         3 => Reply::Push {
             topic: Bytes::new(),
-            position: at(0, n),
+            place: zr_core::Place::whole(at(0, n)),
             body: Bytes::from_static(b"p"),
         },
         4 => Reply::Lagged {

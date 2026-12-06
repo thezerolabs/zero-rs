@@ -110,7 +110,9 @@ fn per_push(types: &str) -> f64 {
         lsn: Lsn(lsn),
     };
     for subscribe in &subscribes {
-        let reply = Reply::Subscribed { position: at(1) };
+        let reply = Reply::Subscribed {
+            mark: zr_core::Mark::whole(at(1)),
+        };
         let outbound = Outbound::new(subscribe.request, reply);
         handler.outbound(outbound, &mut gateway, &mut out);
     }
@@ -125,7 +127,7 @@ fn per_push(types: &str) -> f64 {
                 first,
                 Reply::Push {
                     topic: Bytes::new(),
-                    position: at(2 + i as u64),
+                    place: zr_core::Place::whole(at(2 + i as u64)),
                     body: Bytes::from_static(CHANGE.as_bytes()),
                 },
             )

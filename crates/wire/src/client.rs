@@ -9,8 +9,8 @@
 use std::fmt;
 
 use bytes::Bytes;
-use zr_core::{BlobRef, RefusalCode};
-use zr_gateway::{Kind, Message, Outbound, RequestId};
+use zr_core::{BlobRef, Place, RefusalCode};
+use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};
 
 use crate::PREFACE;
 use crate::frame::{
@@ -421,9 +421,27 @@ impl ClientCodec {
         let batches = limits.max_batch_frame >= frame::CAP_BATCHES_BYTES
             && limits.max_batch.min(frame::MAX_BATCH) >= frame::CAP_BATCHES_ENTRIES;
         frame::CAP_NOT_LEADER
+            | frame::CAP_MARKS
             | frame::CAP_WITHHELD
             | self.asked
             | if batches { frame::CAP_BATCHES } else { 0 }
+    }
+
+    /// Whether [`CAP_MARKS`](frame::CAP_MARKS) is in use on this connection:
+    /// true only after a hello was answered naming it.
+    pub fn reads_marks(&self) -> bool {
+        self.capabilities & frame::CAP_MARKS != 0
+    }
+
+    /// Rewrites an explicit subscribe [`Mark`](zr_core::Mark) to its
+    /// compatible whole-record position (`P - 1` for an index, `P` for whole,
+    /// no run) when [`CAP_MARKS`](frame::CAP_MARKS) is not in use.
+    fn fit_marks(&self, message: &mut Message) {
+        if !self.reads_marks()
+            && let Some(After::Mark(mark)) = &message.after
+        {
+            message.after = Some(After::Position(mark.compatible_position()));
+        }
     }
 
     /// Whether [`CAP_PROMISE`](frame::CAP_PROMISE) is in use, so that a
@@ -476,6 +494,7 @@ impl ClientCodec {
         if message.credential.is_empty() {
             message.credential = self.credential.clone();
         }
+        self.fit_marks(&mut message);
         let promises = self.promises();
         frame::put_message_as(&mut self.out, &message, self.limits.max_frame, promises)
             .map_err(ClientError::Request)?;
@@ -499,6 +518,7 @@ impl ClientCodec {
         if message.credential.is_empty() {
             message.credential = self.credential.clone();
         }
+        self.fit_marks(&mut message);
         let promises = self.promises();
         frame::put_message_as(&mut self.out, &message, self.limits.max_frame, promises)
             .map_err(ClientError::Request)?;
@@ -550,20 +570,38 @@ impl ClientCodec {
             }
         }
         let promises = self.promises();
+        let downgrade = !self.reads_marks()
+            && messages
+                .iter()
+                .any(|m| m.after.as_ref().is_some_and(After::is_mark));
+        let fitted: Vec<Message>;
+        let to_send: &[Message] = if downgrade {
+            fitted = messages
+                .iter()
+                .map(|m| {
+                    let mut copy = m.clone();
+                    self.fit_marks(&mut copy);
+                    copy
+                })
+                .collect();
+            &fitted
+        } else {
+            messages
+        };
         if self.sends_batches() {
             frame::put_message_batch_as(
                 &mut self.out,
                 &self.credential,
-                messages,
+                to_send,
                 &self.limits,
                 promises,
             )
             .map_err(ClientError::Request)?;
         } else {
-            frame::batch_count("MESSAGE_BATCH", messages.len(), &self.limits)
+            frame::batch_count("MESSAGE_BATCH", to_send.len(), &self.limits)
                 .map_err(ClientError::Request)?;
             let start = self.out.len();
-            for message in messages.iter() {
+            for message in to_send.iter() {
                 let stamped;
                 let message = if message.credential.is_empty() && !self.credential.is_empty() {
                     stamped = message.clone().with_credential(self.credential.clone());
@@ -756,7 +794,16 @@ impl ClientCodec {
             }
         };
         match event {
-            Ok(event) => {
+            Ok(mut event) => {
+                if self.reads_marks()
+                    && let ClientEvent::Outbound(Outbound {
+                        reply: Reply::Push { place, .. },
+                        ..
+                    }) = &mut event
+                    && place.fact().is_untold()
+                {
+                    *place = Place::whole(place.position());
+                }
                 if let ClientEvent::GoAway { code, detail } = &event {
                     self.over = Some(ClientError::GoneAway {
                         code: *code,
@@ -1308,10 +1355,13 @@ mod tests {
             9,
             Reply::Push {
                 topic: Bytes::from_static(b"topic"),
-                position: Position {
-                    partition: 3,
-                    lsn: Lsn(4),
-                },
+                place: Place::index(
+                    Position {
+                        partition: 3,
+                        lsn: Lsn(4),
+                    },
+                    1,
+                ),
                 body: Bytes::from_static(b"item"),
             },
         );
@@ -1624,5 +1674,94 @@ mod tests {
                 assert_eq!(codec.end_of_stream(), error);
             }
         }
+    }
+
+    #[test]
+    fn a_hello_less_codec_resumes_a_record_cut_in_two_from_its_start() {
+        let mut codec = ClientCodec::new(ClientConfig::default());
+        assert!(!codec.reads_marks());
+        let pos5 = Position {
+            partition: 0,
+            lsn: Lsn(5),
+        };
+        let mut incoming = Vec::new();
+        frame::put_outbound(
+            &mut incoming,
+            &outbound(
+                1,
+                Reply::Push {
+                    topic: Bytes::from_static(b"k"),
+                    place: Place::whole(pos5),
+                    body: Bytes::from_static(b"first"),
+                },
+            ),
+            4096,
+        )
+        .unwrap();
+        let mut input = &incoming[..];
+        let ClientEvent::Outbound(ev) = codec.receive(&mut input).unwrap().unwrap() else {
+            panic!("expected outbound");
+        };
+        let Reply::Push { place, .. } = ev.reply else {
+            panic!("expected push");
+        };
+        assert_eq!(place.fact(), zr_core::Fact::UNTOLD);
+
+        let mut follow = zr_core::Follow::new();
+        follow.subscribed(zr_core::Mark::whole(Position {
+            partition: 0,
+            lsn: Lsn(0),
+        }));
+        follow.push(place);
+        assert_eq!(
+            follow.mark(),
+            Some(zr_core::Mark::whole(Position {
+                partition: 0,
+                lsn: Lsn(4),
+            }))
+        );
+
+        // Sending an explicit Mark without CAP_MARKS writes HAS_AFTER at P - 1
+        // and no HAS_MARK flag.
+        codec.advance(codec.output().len());
+        let mark = zr_core::Mark::index(pos5, 1).with_run(zr_core::Run {
+            kind: zr_core::RunKind::Strict,
+            id: 9,
+            floor: Lsn(2),
+            hash: 11,
+        });
+        codec
+            .request(Message::subscribe(0, "k").with_after(mark))
+            .unwrap();
+        let mut dec = FrameDecoder::new(Direction::ToServer, FrameLimits::default());
+        let mut raw = codec.output();
+        let frame = dec.decode(&mut raw).unwrap().unwrap();
+        assert_eq!(frame.kind, frame::MESSAGE);
+        assert_eq!(frame.body[1] & 0x04, 0, "HAS_MARK must not be set");
+        let decoded = codec::decode_message(&frame.body).unwrap();
+        assert_eq!(
+            decoded.after,
+            Some(After::Position(Position {
+                partition: 0,
+                lsn: Lsn(4),
+            }))
+        );
+
+        // With CAP_MARKS negotiated, tag 7 becomes Fact::WHOLE (a signal).
+        let mut marks = ClientCodec::new(ClientConfig::default());
+        marks.hello().unwrap();
+        let mut sh = Vec::new();
+        frame::put_server_hello(&mut sh, &ServerHello::default()).unwrap();
+        let mut s_in = &sh[..];
+        assert!(marks.receive(&mut s_in).unwrap().is_none());
+        assert!(marks.reads_marks());
+        let mut sig_in = &incoming[..];
+        let ClientEvent::Outbound(sig_ev) = marks.receive(&mut sig_in).unwrap().unwrap() else {
+            panic!("expected outbound");
+        };
+        let Reply::Push { place, .. } = sig_ev.reply else {
+            panic!("expected push");
+        };
+        assert_eq!(place.fact(), zr_core::Fact::WHOLE);
     }
 }

@@ -55,15 +55,19 @@ fn a_native_client_resumes_after_the_last_position_it_saw() {
         .unwrap();
     let from = positions[9];
     let (sub, reply) = client.subscribe_after(key.clone(), from).unwrap();
-    assert_eq!(reply, Reply::Subscribed { position: from });
+    assert_eq!(
+        reply,
+        Reply::Subscribed {
+            mark: zr_core::Mark::whole(from)
+        }
+    );
     let live = deposit(&handle, &key, 51);
     for (n, position) in (11..=51).zip(positions[10..].iter().chain([&live])) {
         let pushed = client.recv().unwrap();
         assert_eq!(pushed.request, sub);
         match pushed.reply {
-            Reply::Push {
-                position: at, body, ..
-            } => {
+            Reply::Push { place, body, .. } => {
+                let at = place.position();
                 assert_eq!(at, *position);
                 assert_eq!(body, format!("deposited {n}").into_bytes());
             }

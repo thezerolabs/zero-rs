@@ -1395,10 +1395,10 @@ fn a_reply_that_comes_in_pieces_under_tls_keeps_to_the_read_timeout_and_arrives_
         let body = Bytes::from(vec![7u8; 100 * 1024]);
         let push = Reply::Push {
             topic: Bytes::from_static(b"k"),
-            position: zero_rs_client::Position {
+            place: zr_core::Place::whole(zero_rs_client::Position {
                 partition: 0,
                 lsn: zero_rs_client::Lsn(1),
-            },
+            }),
             body,
         };
         let records = peer.records(&outbound_bytes(1, push));

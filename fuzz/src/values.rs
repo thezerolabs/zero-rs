@@ -2,8 +2,10 @@
 //! that carry them.
 
 use bytes::Bytes;
-use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal, RefusalCode};
-use zr_gateway::{Kind, Message, Reply, RequestId};
+use zr_core::{
+    BlobRef, Fact, IdemKey, Lsn, Mark, Place, Position, Refusal, RefusalCode, Run, RunKind,
+};
+use zr_gateway::{After, Kind, Message, Reply, RequestId};
 
 use crate::input::{Input, Script};
 
@@ -24,6 +26,37 @@ pub fn position(input: &mut Input<'_>) -> Position {
         partition: input.u32(),
         lsn: Lsn(input.u64()),
     }
+}
+
+/// An optional run token across all four run kinds.
+pub fn run(input: &mut Input<'_>) -> Option<Run> {
+    let kind = match input.byte() % 5 {
+        0 => return None,
+        1 => RunKind::Strict,
+        2 => RunKind::Relaxed,
+        3 => RunKind::ViewStrict,
+        _ => RunKind::ViewRelaxed,
+    };
+    Some(Run {
+        kind,
+        id: input.u64(),
+        floor: Lsn(input.u64()),
+        hash: input.u64(),
+    })
+}
+
+/// A valid mark fact (whole record or 0-based index).
+pub fn mark_fact(input: &mut Input<'_>) -> Fact {
+    if input.byte() & 1 == 0 {
+        Fact::WHOLE
+    } else {
+        Fact::index(input.u32().min(Fact::MAX_INDEX))
+    }
+}
+
+/// A subscription mark with position, fact and optional run.
+pub fn mark(input: &mut Input<'_>) -> Mark {
+    Mark::new(Place::new(position(input), mark_fact(input)), run(input))
 }
 
 /// Bytes, as a piece of the input.
@@ -47,14 +80,21 @@ pub fn message(input: &mut Input<'_>) -> Message {
         ));
     }
     if flags & 2 != 0 {
-        message.after = Some(position(input));
+        if message.kind == Kind::Subscribe && flags & 4 != 0 {
+            message.after = Some(After::Mark(Box::new(mark(input))));
+        } else {
+            message.after = Some(After::Position(position(input)));
+        }
     }
     message
 }
 
 /// Writes `message` as [`message`] reads it. Every field must fit a piece.
 pub fn write_message(script: &mut Script, message: &Message) {
-    let flags = u8::from(message.idem.is_some()) | u8::from(message.after.is_some()) << 1;
+    let is_mark = message.after.as_ref().is_some_and(After::is_mark);
+    let flags = u8::from(message.idem.is_some())
+        | u8::from(message.after.is_some()) << 1
+        | u8::from(is_mark) << 2;
     script
         .byte(flags)
         .byte(match message.kind {
@@ -73,8 +113,36 @@ pub fn write_message(script: &mut Script, message: &Message) {
     if let Some(idem) = message.idem {
         script.u64((idem.0 >> 64) as u64).u64(idem.0 as u64);
     }
-    if let Some(after) = message.after {
-        script.u32(after.partition).u64(after.lsn.0);
+    if let Some(after) = &message.after {
+        match after {
+            After::Position(p) => {
+                script.u32(p.partition).u64(p.lsn.0);
+            }
+            After::Mark(m) => {
+                let p = m.position();
+                script.u32(p.partition).u64(p.lsn.0);
+                match m.fact().as_index() {
+                    None => {
+                        script.byte(0);
+                    }
+                    Some(f) => {
+                        script.byte(1).u32(f);
+                    }
+                }
+                match m.run {
+                    None => {
+                        script.byte(0);
+                    }
+                    Some(r) => {
+                        script
+                            .byte(r.kind as u8)
+                            .u64(r.id)
+                            .u64(r.floor.0)
+                            .u64(r.hash);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -233,15 +301,22 @@ pub fn reply(input: &mut Input<'_>) -> Reply {
             body: bytes(input),
         },
         3 => Reply::Signalled,
-        4 => Reply::Subscribed {
-            position: position(input),
-        },
+        4 => Reply::Subscribed { mark: mark(input) },
         5 => Reply::Unsubscribed,
-        6 => Reply::Push {
-            topic: bytes(input),
-            position: position(input),
-            body: bytes(input),
-        },
+        6 => {
+            let topic = bytes(input);
+            let pos = position(input);
+            let place = if input.byte() & 1 == 0 {
+                Place::untold(pos)
+            } else {
+                Place::index(pos, input.u32().min(Fact::MAX_INDEX))
+            };
+            Reply::Push {
+                topic,
+                place,
+                body: bytes(input),
+            }
+        }
         7 => Reply::Lagged {
             topic: bytes(input),
             position: position(input),

@@ -93,7 +93,7 @@ fn answer(body: &'static str) -> Reply {
 fn push(body: &'static str) -> Reply {
     Reply::Push {
         topic: Bytes::from_static(b"room"),
-        position: at(0, 2),
+        place: zr_core::Place::whole(at(0, 2)),
         body: Bytes::from_static(body.as_bytes()),
     }
 }
@@ -582,7 +582,9 @@ fn a_subscription_over_the_websocket() {
         vec![Message::subscribe(1, "room").with_credential("t")]
     );
 
-    let subscribed = Reply::Subscribed { position: at(0, 1) };
+    let subscribed = Reply::Subscribed {
+        mark: zr_core::Mark::whole(at(0, 1)),
+    };
     assert_eq!(
         heard(&f.reply(1, subscribed.clone()), 1),
         vec![Outbound {

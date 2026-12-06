@@ -1134,7 +1134,8 @@ impl MqttCarrier {
             return;
         };
         match reply {
-            Reply::Subscribed { position } => {
+            Reply::Subscribed { mark } => {
+                let position = mark.position();
                 let SubState::Pending { waiters, cancelled } = &mut subscription.state else {
                     return;
                 };
@@ -1176,7 +1177,8 @@ impl MqttCarrier {
                 }
                 self.resolve(waiters, made, conn, gateway, now);
             }
-            Reply::Push { position, body, .. } => {
+            Reply::Push { place, body, .. } => {
+                let position = place.position();
                 if matches!(subscription.state, SubState::Active) {
                     self.push(request, position, &body, conn, gateway, now);
                 }
