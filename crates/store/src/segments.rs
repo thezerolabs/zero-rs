@@ -1225,7 +1225,8 @@ impl SegmentStore {
             ));
         }
         match log.open_subdir(PARK) {
-            Ok(existing) => refuse_legacy(&*existing)?,
+            Ok(Some(existing)) => refuse_legacy(&*existing)?,
+            Ok(None) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -10860,6 +10861,10 @@ mod tests {
 
         fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
             self.inner.subdir(name)
+        }
+
+        fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+            self.inner.open_subdir(name)
         }
 
         fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
