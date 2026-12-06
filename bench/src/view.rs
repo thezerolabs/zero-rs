@@ -904,6 +904,22 @@ impl ViewStore for Timed {
     fn commit_count(&self) -> Option<u64> {
         self.inner.commit_count()
     }
+
+    fn commit_if_count(
+        &mut self,
+        batch: &ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<bool, StoreError> {
+        let start = Instant::now();
+        let done = self.inner.commit_if_count(batch, checkpoint, count);
+        let took = nanos(start.elapsed());
+        self.commits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(took);
+        done
+    }
 }
 
 /// Opens the view store named `kind`, in `dir` where it keeps files.

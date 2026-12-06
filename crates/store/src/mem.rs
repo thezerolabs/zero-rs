@@ -141,6 +141,27 @@ struct Page {
 }
 
 impl View {
+    /// Applies the puts of `batch`, then its deletes, then moves the
+    /// checkpoint, and counts the commit; a checkpoint below the current one
+    /// is refused, and changes nothing.
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        if checkpoint.0 < self.checkpoint {
+            return Err(StoreError::Invalid(format!(
+                "a commit at checkpoint {checkpoint} is behind the current checkpoint {}",
+                self.checkpoint
+            )));
+        }
+        for (key, value) in &batch.puts {
+            self.entries.insert(key.clone(), value.clone());
+        }
+        for key in &batch.deletes {
+            self.entries.remove(key);
+        }
+        self.checkpoint = checkpoint.0;
+        self.commits += 1;
+        Ok(())
+    }
+
     /// Replaces the content of `page` with the next entries whose keys
     /// start with `prefix`, in key order: from the first of them, or from
     /// the one after `after`, a key with that prefix. Entries are taken
@@ -224,22 +245,24 @@ impl ViewStore for MemViewStore {
     }
 
     fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        self.lock().commit(batch, checkpoint)
+    }
+
+    /// The count is that of every clone, and it is compared under the lock
+    /// the commit takes, so no commit through a clone comes between the
+    /// two.
+    fn commit_if_count(
+        &mut self,
+        batch: &ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<bool, StoreError> {
         let mut state = self.lock();
-        if checkpoint.0 < state.checkpoint {
-            return Err(StoreError::Invalid(format!(
-                "a commit at checkpoint {checkpoint} is behind the current checkpoint {}",
-                state.checkpoint
-            )));
+        if state.commits != count {
+            return Ok(false);
         }
-        for (key, value) in &batch.puts {
-            state.entries.insert(key.clone(), value.clone());
-        }
-        for key in &batch.deletes {
-            state.entries.remove(key);
-        }
-        state.checkpoint = checkpoint.0;
-        state.commits += 1;
-        Ok(())
+        state.commit(batch, checkpoint)?;
+        Ok(true)
     }
 
     /// The commits taken through this store and every clone of it, as

@@ -218,7 +218,10 @@ pub trait ViewReader: Send + Sync + 'static {
 /// the next batch, to keep a batch within its bound in bytes, has its facts
 /// given again there if anything else committed to the view in between, or
 /// if the store does not count its commits ([`ViewStore::commit_count`]).
-/// Changes that were not committed are dropped, so the view holds a
+/// And a batch is not committed, and its facts are given again from the
+/// view's checkpoint, if something else committed to the view while the
+/// batch was being made ([`ViewStore::commit_if_count`]). Changes that were
+/// not committed are dropped, so the view holds a
 /// fact's changes once however often the fact was projected, as long as
 /// the projection asks for the same changes each time.
 ///

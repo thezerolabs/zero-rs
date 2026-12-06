@@ -353,15 +353,18 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// covers, so after a crash the follower resumes exactly where the view
 /// left off: no fact's changes are committed twice, and none is skipped.
 ///
-/// Each fact is projected once, unless something fails or the view is
-/// changed by something else. A step that fails, by a read of the log or
-/// of the view, an error of the projection or a commit, or that panics,
-/// keeps none of its changes, and the next step projects again the
-/// records it was given; a follower made anew, after a restart, projects
-/// every fact after the view's checkpoint. And a record the bound of a
-/// step leaves out (below) is projected again unless the store's count of
-/// commits ([`ViewStore::commit_count`]) shows that nothing else committed
-/// to the view between the two steps.
+/// Each fact is projected once, unless something fails, something else
+/// commits to the view, or the store does not count its commits. A step
+/// that fails, by a read of the log or of the view, an error of the
+/// projection or a commit, or that panics, keeps none of its changes, and
+/// the next step projects again the records it was given; a follower made
+/// anew, after a restart, projects every fact after the view's checkpoint.
+/// What else commits to the view, the follower sees through the store's
+/// count of commits ([`ViewStore::commit_count`]), as set out below. A
+/// store that gives no count shows none of it, so it needs this follower
+/// as its only writer; and over such a store a record the bound of a step
+/// leaves out is projected again in the next step, since nothing shows
+/// that the view is still as the step left it.
 ///
 /// The changes of many facts go to the store in one batch. They count in
 /// the order of the facts: a key that one fact removes and a later fact
@@ -375,18 +378,27 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// projection passed the error on: the step's changes are dropped, the
 /// follower keeps its place, and the next step is given the same records.
 ///
+/// A step reads the store's count of commits as it begins, and commits only
+/// if the count is still that one ([`ViewStore::commit_if_count`]), which
+/// the store compares under its commit's own lock. If something else
+/// committed to the view in between, the step's changes may rest on what
+/// the view no longer holds: the step writes nothing, drops the record it
+/// left out at the bound, if any, and returns, and the next step begins
+/// again from the store's checkpoint, over the view as it then is. What
+/// else commits between two steps, the next step reads.
+///
 /// A step takes at most 1,024 records, whose changes come to at most
 /// 4 MiB, and a record whose changes alone pass that goes in a step of its
 /// own. A record that would take a step past 4 MiB is left to the next
 /// step. That step takes the changes the record was projected to as they
 /// are, since they were made against the view the step before committed,
-/// if the store's count of commits is still the one the follower read
-/// when it last committed, or when it was made if it has not committed
-/// since. If the count moved, something else committed to the view in
-/// between, whatever its checkpoint says; and if the store gives no
-/// count, nothing shows that nothing did. Either way the next step
-/// projects the record again, against the view as it then is. A step's
-/// checkpoint is the last record it took.
+/// if the count it begins with is the one the follower's last commit left:
+/// the count that commit was made at, and one more for the commit itself.
+/// If the count moved, something else committed to the view in between,
+/// whatever its checkpoint says; and if the store gives no count, nothing
+/// shows that nothing did. Either way the step projects the record again,
+/// against the view as it then is. A step's checkpoint is the last record
+/// it took.
 pub struct ViewFollower<A: App> {
     app: Arc<A>,
     name: String,
@@ -397,9 +409,11 @@ pub struct ViewFollower<A: App> {
     at: Lsn,
     /// The checkpoint in the store.
     stored: Lsn,
-    /// The store's count of commits, as it was right after this follower's
-    /// last commit, or when the follower was made if it has not committed
-    /// since: none if the store does not count them.
+    /// The store's count of commits as this follower's last commit left it,
+    /// one more than the count that commit was made at, or as it was when
+    /// the follower was made if it has not committed since: none if the
+    /// store does not count them. After a step whose commit was not made it
+    /// is left as it was, and no record is held.
     commits: Option<u64>,
     /// The changes of one fact.
     fact: ViewBatch,
@@ -411,7 +425,7 @@ pub struct ViewFollower<A: App> {
     /// The record the last step left out at the bound, and the bytes of its
     /// changes, which wait in `record`: the next step takes them as they
     /// are, without projecting the record again, if the store's count of
-    /// commits is still `commits`.
+    /// commits is still `commits` as that step begins.
     held: Option<(Lsn, usize)>,
     /// The last change to each key in the records taken so far: a value to
     /// put, or none to remove the key.
@@ -490,6 +504,10 @@ impl<A: App> Follower for ViewFollower<A> {
         let mut gathered = 0usize;
         let mut taken = 0usize;
         let mut last_taken = self.at;
+        // The store's count of commits as the step begins, before anything
+        // is projected: the step's commit is made only if the count is still
+        // this one, so the step never writes over a commit it did not see.
+        let begun = lock(&self.store).commit_count();
         if let Some((lsn, asked)) = self.held.take() {
             // The record the last step left out was projected against the
             // view as that step left it: the store as committed, under the
@@ -499,14 +517,12 @@ impl<A: App> Follower for ViewFollower<A> {
             // through its `SharedView`, but whoever holds the store itself,
             // or another handle on what it keeps, can commit to it too, at
             // any checkpoint, this follower's own included. Every commit
-            // raises the store's count of commits, so if the count is the
-            // one this follower read after its own last commit, nothing
-            // else has committed. If it moved, or the store does not count
-            // its commits, the record is projected again against the view
-            // as it now is.
-            let unchanged =
-                self.commits.is_some() && lock(&self.store).commit_count() == self.commits;
-            if lsn == self.at.next() && unchanged {
+            // raises the store's count of commits by one, so if the count
+            // is the one this follower's last commit left, nothing else
+            // has committed. If it moved, or the store does not count its
+            // commits, the record is projected again against the view as
+            // it now is.
+            if lsn == self.at.next() && begun.is_some() && begun == self.commits {
                 for (key, change) in self.record.drain(..) {
                     self.changes.insert(key, change);
                 }
@@ -614,12 +630,35 @@ impl<A: App> Follower for ViewFollower<A> {
                     None => self.batch.deletes.push(key),
                 }
             }
-            // The count is read under the same lock as the commit, so that
-            // no other commit can come between them unseen.
             let mut store = lock(&self.store);
-            store.commit(&self.batch, last)?;
-            self.commits = store.commit_count();
+            let made = match begun {
+                Some(count) => store.commit_if_count(&self.batch, last, count)?,
+                None => {
+                    store.commit(&self.batch, last)?;
+                    true
+                }
+            };
+            if !made {
+                // Something else committed to the view while the step
+                // worked, so its changes, and those of the record it left
+                // out, may rest on what the view no longer holds. Nothing
+                // was written. The next step does the work again from the
+                // store's checkpoint, over the view as it then is; this one
+                // returns, as a step does a bounded amount of work.
+                let at = store.checkpoint();
+                drop(store);
+                self.batch.clear();
+                self.record.clear();
+                self.at = at;
+                self.stored = at;
+                return Ok(true);
+            }
             drop(store);
+            // The commit was made at the count the step began with, and
+            // raised it by one. The count is not read again: a read now
+            // could take in a commit made by something else since, and the
+            // next step would take it for this one.
+            self.commits = begun.and_then(|count| count.checked_add(1));
             self.stored = last;
             self.batch.clear();
         }
