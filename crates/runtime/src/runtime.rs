@@ -1,22 +1,24 @@
 //! Building, running and stopping a runtime.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use zr_base::{Histogram, Latency, SmallBytes, mpsc};
+use zr_base::{CachePadded, Histogram, Latency, SmallBytes, mpsc};
 use zr_core::{
-    App, BlobRef, BlobStore, Hooks, IdemDeriver, IdemKey, Lsn, PartitionId, Partitioner, Position,
-    Projection, Refusal, RefusalCode, RoutingHash, ScrubDamage, Sink, StoreError, Timestamp,
-    ViewStore,
+    App, BlobRef, BlobStore, Hooks, IdemDeriver, IdemKey, LogError, LogHalt, LogReader, Lsn,
+    PartitionId, Partitioner, Position, Projection, Refusal, RefusalCode, RoutingHash, Scrub,
+    ScrubDamage, Sink, SnapshotStore, StateVersion, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Engine, EngineConfig, EngineStats,
-    MissingBlob, Outcome, Replica, SharedBlobStore, SharedView, SinkFollower, ViewFollower,
-    view_checkpoint, view_get, view_scan,
+    MissingBlob, Outcome, Replica, Residency, SharedBlobStore, SharedView, SinkFollower,
+    ViewFollower, view_checkpoint, view_get, view_scan,
 };
 use zr_io::{Clock, StdOptions, SystemClock};
 
@@ -28,7 +30,7 @@ use crate::follow::{self, PartFollowers};
 use crate::group::GroupConfig;
 use crate::held::{Lease, Thread};
 use crate::links::{KeyPlacement, PeerLinks};
-use crate::load::{self, TablesConfig};
+use crate::load::{self, PartitionTables, TablesConfig};
 use crate::partition::Partition;
 use crate::request::{Request, Stamped, Token};
 use crate::shared::{
@@ -407,16 +409,17 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // The scrub's rate is shared evenly by the partitions' logs and the
         // blob store.
         let scrub_shares = u64::from(cfg.partitions) + u64::from(blobs.is_some());
-        let mut engines = Vec::new();
+        let mut waiting = WaitingParts::<A>(Vec::new());
+        let mut unspawned = Vec::new();
         let mut followers = Vec::new();
         let mut lag_tables = Vec::new();
         let mut seen_sinks = BTreeSet::new();
         let mut senders = Vec::new();
+        let mut stamps = Vec::new();
         let mut halts = Vec::new();
         // The damage each partition's log kept at its open, which the
         // partition's snapshot covers: reported once the partitions are made.
         let mut covered = Vec::new();
-        let mut queues = Vec::new();
         // For an application with tables, what each partition's threads
         // share and the ends each is given.
         let link_cfg = TablesConfig::new(&cfg, &*app, &clock);
@@ -427,81 +430,165 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             views.iter().map(|_| (String::new(), Vec::new())).collect();
         for partition in 0..cfg.partitions {
             let failed = |error| RuntimeError::Partition { partition, error };
-            // Where the starting thread visits the partition's processor,
-            // the application's hooks are made before it moves, and its
-            // views and sinks after it is back: a thread they start with
-            // std's spawn takes the processors of the thread that starts
-            // it, and would be left on the partition's alone (DX12204).
-            // Elsewhere the hooks are made once the log, the snapshots and
-            // the latest snapshot are open, so that a partition that does
-            // not open makes none (DX12210).
-            let early_hooks = Placing::visits(&cfg).then(|| hooks(partition));
-            // With `local_memory`, on the partition's processor while its
-            // log, its engine and its queue are made.
-            let placing = Placing::start(&cfg, partition, &mut notes);
-            let log = storage.log(partition)?;
-            // Taken before the engine has the log: a shutdown that leaves
-            // the partition's thread running halts it.
-            halts.push(log.halt_handle());
-            // Views and sinks have to start from where the log still
-            // reaches back to.
-            let first = log.first();
-            // Made before the engine takes the log; run on the follower
-            // thread.
-            let scrub = log.scrubber();
-            // Damage the log's open kept rather than refuse to open. A start
-            // from a snapshot that covers it goes on, and reports it; any
-            // other start is refused with the error of an open that keeps
-            // nothing, as it was before the open kept any, also where the
-            // snapshots cannot be read.
-            let kept = log.damage_at_open();
-            let refused = |error: RuntimeError| match &kept {
-                Some(damage) => RuntimeError::Log {
-                    partition,
-                    error: damage.error(),
-                },
-                None => error,
-            };
-            let mut snapshots = storage.snapshots(partition).map_err(refused)?;
-            // A start that lacks records because the disk damaged the
-            // snapshots that held them is told so here, as damage.
-            let snapshot = match &mut snapshots {
-                Some(store) => store.latest_for(first).map_err(|e| refused(e.into()))?,
-                None => None,
-            };
-            if let Some(damage) = &kept {
-                let from = snapshot.as_ref().map_or(Lsn::ZERO, |(lsn, _)| *lsn);
-                if !damage.covered(from) {
-                    return Err(RuntimeError::Log {
-                        partition,
-                        error: damage.error(),
-                    });
-                }
-            }
-            covered.push(kept.map(|damage| damage.damage().clone()));
-            let partition_hooks = early_hooks.unwrap_or_else(|| hooks(partition));
             let engine_cfg = EngineConfig {
                 partition,
                 ..cfg.engine.clone()
             };
-            let mut engine: Engine<A, Stamped<A>, H> = Engine::open(
-                app.clone(),
-                partition_hooks,
-                log,
-                snapshot.as_ref().map(|(lsn, bytes)| (*lsn, &bytes[..])),
-                engine_cfg,
-            )
-            .map_err(failed)?;
-            engine.set_time(swept);
-            if let Some(pins) = &pins {
-                pins.publish(partition, engine.assigned().next(), engine.now());
-            }
-            let (tx, rx) = mpsc::channel(cfg.request_queue);
-            placing.finish(&cfg, &mut notes);
-            // What the followers use is made where the starting thread
-            // runs: they run on the follower threads, off the partition's
-            // processor.
-            let reader = || engine.reader().map_err(|e| failed(e.into()));
+            let (meta, local_tx) = if let (true, Some(first)) = (cfg.local_memory, cfg.pin_from) {
+                // Make the application's hooks on the starting thread so any
+                // thread they spawn keeps the starting thread's affinity, not
+                // the partition's single-core pin.
+                let partition_hooks = hooks(partition);
+                let core = first + partition as usize;
+                let before = zr_io::mem::private_regions();
+                let (opened_tx, opened_rx) = std_mpsc::sync_channel::<LocalOpenResult<A>>(1);
+                let (init_tx, init_rx) = std_mpsc::sync_channel::<PartInit<A>>(1);
+                let app_for_part = app.clone();
+                let pins_for_part = pins.clone();
+                let request_queue = cfg.request_queue;
+                let profile = cfg.profile;
+                let bell = cfg.bell;
+                let huge_pages = cfg.huge_pages;
+                let mut moved_storage = storage;
+                let handle = lease
+                    .spawn(&format!("zr-part-{partition}"), Some(core), move || {
+                        // Install ring-worker affinity and doorbell before the
+                        // log opens, in case opening creates a ring on this
+                        // thread.
+                        if profile == Profile::Latency {
+                            zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
+                        }
+                        if bell {
+                            let _ = zr_io::Doorbell::install();
+                        }
+                        let opened = catch_unwind(AssertUnwindSafe(|| {
+                            let (engine, rx, meta) = open_partition_state(
+                                &mut *moved_storage,
+                                partition,
+                                app_for_part,
+                                || partition_hooks,
+                                engine_cfg,
+                                swept,
+                                pins_for_part.as_deref(),
+                                request_queue,
+                            )?;
+                            let touch_note = touch_local(before, huge_pages);
+                            Ok((engine, rx, meta, touch_note))
+                        }));
+                        let (engine, rx) = match opened {
+                            Ok(Ok((engine, rx, meta, touch_note))) => {
+                                if opened_tx
+                                    .send(Ok((moved_storage, Ok((meta, touch_note)))))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                (engine, rx)
+                            }
+                            Ok(Err(err)) => {
+                                let _ = opened_tx.send(Ok((moved_storage, Err(err))));
+                                return;
+                            }
+                            Err(payload) => {
+                                let _ = opened_tx.send(Err(payload));
+                                return;
+                            }
+                        };
+                        while let Ok(msg) = init_rx.recv() {
+                            match msg {
+                                PartInit::Reader(reply) => {
+                                    let _ = reply.send(engine.reader());
+                                }
+                                PartInit::Run { shared, tables } => {
+                                    let part =
+                                        Partition::new(partition, shared.clone(), engine, rx)
+                                            .with_tables(tables);
+                                    part.run();
+                                    // The log is dropped with the partition: no write
+                                    // of it is outstanding any more, whatever the
+                                    // partition last noted.
+                                    shared.parts[partition as usize].stall.end();
+                                    return;
+                                }
+                            }
+                        }
+                    })
+                    .map_err(|e| RuntimeError::starting(partition, e))?;
+                match opened_rx.recv() {
+                    Ok(Ok((returned, Ok((meta, touch_note))))) => {
+                        storage = returned;
+                        let reader_tx = init_tx.clone();
+                        waiting.0.push((init_tx, handle));
+                        if let Some(why) = touch_note {
+                            note(&mut notes, "local_memory", why);
+                        }
+                        (meta, Some(reader_tx))
+                    }
+                    Ok(Ok((_returned, Err(err)))) => {
+                        handle.join();
+                        return Err(err);
+                    }
+                    Ok(Err(payload)) => {
+                        handle.join();
+                        drop(waiting);
+                        resume_unwind(payload);
+                    }
+                    Err(_) => {
+                        handle.join();
+                        return Err(RuntimeError::Thread(std::io::Error::other(format!(
+                            "partition {partition} thread ended while opening"
+                        ))));
+                    }
+                }
+            } else {
+                let (engine, rx, meta) = open_partition_state(
+                    &mut *storage,
+                    partition,
+                    app.clone(),
+                    || hooks(partition),
+                    engine_cfg,
+                    swept,
+                    pins.as_deref(),
+                    cfg.request_queue,
+                )?;
+                unspawned.push((engine, rx));
+                (meta, None)
+            };
+            let OpenedPartMeta {
+                tx,
+                halt,
+                first,
+                scrub,
+                damage,
+                snapshots,
+                snapshot,
+                stamp,
+                residency,
+                tables_version,
+            } = meta;
+            halts.push(halt);
+            covered.push(damage);
+            // What the followers use is made on the starting thread: they run
+            // on the follower threads, off the partition's processor.
+            let reader = || -> Result<Box<dyn LogReader>, RuntimeError> {
+                if let Some(init_tx) = &local_tx {
+                    let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+                    init_tx
+                        .send(PartInit::Reader(reply_tx))
+                        .map_err(|_| failed(LogError::Stopped.into()))?;
+                    reply_rx
+                        .recv()
+                        .map_err(|_| failed(LogError::Stopped.into()))?
+                        .map_err(|e| failed(e.into()))
+                } else {
+                    unspawned
+                        .last()
+                        .expect("partition engine opened on starting thread")
+                        .0
+                        .reader()
+                        .map_err(|e| failed(e.into()))
+                }
+            };
 
             // Subscriptions that catch up share a few readers of their own,
             // so that they never wait on a snapshot or a view (D273).
@@ -536,7 +623,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 part.replica = Some(Replica::new(core, reader()?, store, cfg.snapshot_every));
             }
             drop(snapshot);
-            match load::link(&engine, partition, &link_cfg) {
+            match load::link(residency, tables_version, partition, &link_cfg) {
                 Some(Err(why)) => return bad(why),
                 Some(Ok(link)) => {
                     // The standby writes the store and publishes its
@@ -614,11 +701,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                      reports held bytes"
                 )));
             }
-            engines.push(engine);
             followers.push(part);
             lag_tables.push(lag);
             senders.push(tx);
-            queues.push(rx);
+            stamps.push(stamp);
         }
         check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
 
@@ -626,8 +712,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // which the engine clears as each write ends.
         let parts: Vec<PartShared<A>> = senders
             .into_iter()
-            .zip(&engines)
-            .map(|(tx, engine)| PartShared::new(tx, Stall::over(engine.append_stamp())))
+            .zip(stamps)
+            .map(|(tx, stamp)| PartShared::new(tx, Stall::over(stamp)))
             .collect();
         for (part, damage) in parts.iter().zip(covered) {
             if let Some(damage) = damage {
@@ -700,24 +786,34 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         };
         note_refused(&runtime, &notes);
         let thread = RuntimeError::Thread;
-        for (partition, ((engine, rx), tables)) in
-            engines.into_iter().zip(queues).zip(part_tables).enumerate()
-        {
-            let core = shared.cfg.pin_from.map(|first| first + partition);
-            let part = Partition::new(partition as PartitionId, shared.clone(), engine, rx)
-                .with_tables(tables);
-            let after = shared.clone();
-            let handle = runtime
-                .lease
-                .spawn(&format!("zr-part-{partition}"), core, move || {
-                    part.run();
-                    // The log is dropped with the partition: no write of it
-                    // is outstanding any more, whatever the partition last
-                    // noted.
-                    after.parts[partition].stall.end();
-                })
-                .map_err(|e| RuntimeError::starting(partition as PartitionId, e))?;
-            runtime.partitions.push(handle);
+        if !waiting.0.is_empty() {
+            for ((tx, handle), tables) in waiting.0.drain(..).zip(part_tables) {
+                let _ = tx.send(PartInit::Run {
+                    shared: shared.clone(),
+                    tables,
+                });
+                runtime.partitions.push(handle);
+            }
+        } else {
+            for (partition, ((engine, rx), tables)) in
+                unspawned.into_iter().zip(part_tables).enumerate()
+            {
+                let core = shared.cfg.pin_from.map(|first| first + partition);
+                let part = Partition::new(partition as PartitionId, shared.clone(), engine, rx)
+                    .with_tables(tables);
+                let after = shared.clone();
+                let handle = runtime
+                    .lease
+                    .spawn(&format!("zr-part-{partition}"), core, move || {
+                        part.run();
+                        // The log is dropped with the partition: no write of it
+                        // is outstanding any more, whatever the partition last
+                        // noted.
+                        after.parts[partition].stall.end();
+                    })
+                    .map_err(|e| RuntimeError::starting(partition as PartitionId, e))?;
+                runtime.partitions.push(handle);
+            }
         }
         // Every partition has a follower thread, if only to catch
         // subscriptions up. One with nothing else to do sleeps until it is
@@ -762,10 +858,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
 }
 
 /// Settings that were refused at a start, each named, with why.
-type Notes = Vec<(&'static str, String)>;
+pub(crate) type Notes = Vec<(&'static str, String)>;
 
 /// Notes that `setting` was refused, unless it was already.
-fn note(notes: &mut Notes, setting: &'static str, why: String) {
+pub(crate) fn note(notes: &mut Notes, setting: &'static str, why: String) {
     if !notes.iter().any(|(named, _)| *named == setting) {
         notes.push((setting, why));
     }
@@ -815,80 +911,169 @@ fn settle_memory(cfg: &RuntimeConfig) -> Notes {
     notes
 }
 
-/// A partition being opened with `local_memory`: the starting thread on the
-/// partition's processor, and the process's memory before it was opened.
-struct Placing {
-    /// Moves the thread back when dropped.
-    _visit: Option<zr_io::thread::Visit>,
-    before: Option<std::io::Result<Vec<zr_io::mem::Region>>>,
+/// Metadata returned by opening a single-node partition before followers and
+/// `Shared` are constructed.
+struct OpenedPartMeta<A: App> {
+    tx: mpsc::Sender<Request<A>>,
+    halt: Option<LogHalt>,
+    first: Lsn,
+    scrub: Option<Box<dyn Scrub>>,
+    damage: Option<ScrubDamage>,
+    snapshots: Option<Box<dyn SnapshotStore>>,
+    snapshot: Option<(Lsn, Vec<u8>)>,
+    stamp: Arc<CachePadded<AtomicU64>>,
+    residency: Option<Arc<Residency>>,
+    tables_version: Option<Arc<dyn StateVersion>>,
 }
 
-impl Placing {
-    /// Whether the settings ask the starting thread to visit each
-    /// partition's processor while that partition is opened.
-    fn visits(cfg: &RuntimeConfig) -> bool {
-        cfg.local_memory && cfg.pin_from.is_some()
-    }
+/// Result returned by a pinned partition thread after opening its partition.
+type LocalOpenResult<A> = Result<
+    (
+        Box<dyn Storage>,
+        Result<(OpenedPartMeta<A>, Option<String>), RuntimeError>,
+    ),
+    Box<dyn Any + Send>,
+>;
 
-    /// Moves the starting thread to partition `partition`'s processor, if
-    /// the settings ask for it and it can be done.
-    fn start(cfg: &RuntimeConfig, partition: PartitionId, notes: &mut Notes) -> Placing {
-        let (true, Some(first)) = (cfg.local_memory, cfg.pin_from) else {
-            return Placing {
-                _visit: None,
-                before: None,
-            };
-        };
-        let before = zr_io::mem::private_regions();
-        match zr_io::thread::visit(first + partition as usize) {
-            Ok(visit) => Placing {
-                _visit: Some(visit),
-                before: Some(before),
-            },
-            Err(e) => {
-                note(
-                    notes,
-                    "local_memory",
-                    format!("the partitions were opened where the starting thread runs: {e}"),
-                );
-                Placing {
-                    _visit: None,
-                    before: None,
-                }
-            }
-        }
-    }
+/// Messages sent from the starting thread to a pinned partition thread before
+/// its run loop begins.
+enum PartInit<A: App> {
+    Reader(std_mpsc::SyncSender<Result<Box<dyn LogReader>, LogError>>),
+    Run {
+        shared: Arc<Shared<A>>,
+        tables: Option<PartitionTables<A>>,
+    },
+}
 
-    /// Touches, while still on the partition's processor, the memory the
-    /// partition took; then the starting thread moves back.
-    fn finish(self, cfg: &RuntimeConfig, notes: &mut Notes) {
-        let Some(before) = &self.before else {
-            return;
-        };
-        let touched = before.as_ref().map_err(clone_error).and_then(|before| {
-            let after = zr_io::mem::private_regions()?;
-            let new = zr_io::mem::added(before, &after);
-            if cfg.huge_pages {
-                // Refused here, it is named at the end of the start.
-                let _ = zr_io::mem::offer_huge_pages(&new);
-            }
-            zr_io::mem::populate(&new)
-        });
-        if let Err(e) = touched {
-            note(
-                notes,
-                "local_memory",
-                format!(
-                    "each partition was opened on its processor, but the memory it took was \
-                     not all touched there: {e}"
-                ),
-            );
+/// Pinned partition threads waiting for `Shared`. Dropping the guard on any
+/// early error closes every channel and joins every thread so the storage lock
+/// is released before `Builder::start` returns.
+struct WaitingParts<A: App>(Vec<(std_mpsc::SyncSender<PartInit<A>>, Thread)>);
+
+impl<A: App> Drop for WaitingParts<A> {
+    fn drop(&mut self) {
+        for (tx, thread) in self.0.drain(..) {
+            drop(tx);
+            thread.join();
         }
     }
 }
 
-fn clone_error(error: &std::io::Error) -> std::io::Error {
-    std::io::Error::new(error.kind(), error.to_string())
+#[allow(clippy::too_many_arguments)]
+fn open_partition_state<A: App, H: Hooks<A>>(
+    storage: &mut dyn Storage,
+    partition: PartitionId,
+    app: Arc<A>,
+    make_hooks: impl FnOnce() -> H,
+    engine_cfg: EngineConfig,
+    swept: Timestamp,
+    pins: Option<&BlobPins>,
+    request_queue: usize,
+) -> Result<
+    (
+        Engine<A, Stamped<A>, H>,
+        mpsc::Receiver<Request<A>>,
+        OpenedPartMeta<A>,
+    ),
+    RuntimeError,
+> {
+    let failed = |error| RuntimeError::Partition { partition, error };
+    let log = storage.log(partition)?;
+    // Taken before the engine has the log: a shutdown that leaves the
+    // partition's thread running halts it.
+    let halt = log.halt_handle();
+    // Views and sinks have to start from where the log still reaches back to.
+    let first = log.first();
+    // Made before the engine takes the log; run on the follower thread.
+    let scrub = log.scrubber();
+    // Damage the log's open kept rather than refuse to open. A start from a
+    // snapshot that covers it goes on, and reports it; any other start is
+    // refused with the error of an open that keeps nothing, also where the
+    // snapshots cannot be read.
+    let kept = log.damage_at_open();
+    let refused = |error: RuntimeError| match &kept {
+        Some(damage) => RuntimeError::Log {
+            partition,
+            error: damage.error(),
+        },
+        None => error,
+    };
+    let mut snapshots = storage.snapshots(partition).map_err(refused)?;
+    // A start that lacks records because the disk damaged the snapshots that
+    // held them is told so here, as damage.
+    let snapshot = match &mut snapshots {
+        Some(store) => store.latest_for(first).map_err(|e| refused(e.into()))?,
+        None => None,
+    };
+    if let Some(damage) = &kept {
+        let from = snapshot.as_ref().map_or(Lsn::ZERO, |(lsn, _)| *lsn);
+        if !damage.covered(from) {
+            return Err(RuntimeError::Log {
+                partition,
+                error: damage.error(),
+            });
+        }
+    }
+    let damage = kept.map(|damage| damage.damage().clone());
+    let partition_hooks = make_hooks();
+    let mut engine: Engine<A, Stamped<A>, H> = Engine::open(
+        app,
+        partition_hooks,
+        log,
+        snapshot.as_ref().map(|(lsn, bytes)| (*lsn, &bytes[..])),
+        engine_cfg,
+    )
+    .map_err(failed)?;
+    engine.set_time(swept);
+    if let Some(pins) = pins {
+        pins.publish(partition, engine.assigned().next(), engine.now());
+    }
+    let (tx, rx) = mpsc::channel(request_queue);
+    let meta = OpenedPartMeta {
+        tx,
+        halt,
+        first,
+        scrub,
+        damage,
+        snapshots,
+        snapshot,
+        stamp: engine.append_stamp(),
+        residency: engine.residency(),
+        tables_version: engine.tables_version(),
+    };
+    Ok((engine, rx, meta))
+}
+
+/// Offers huge pages (where `huge_pages` is set) and touches, on the calling
+/// pinned partition thread, the private writable regions added since `before`
+/// together with this thread's own stack region. Returns a note for health if
+/// the memory could not be touched.
+pub(crate) fn touch_local(
+    before: std::io::Result<Vec<zr_io::mem::Region>>,
+    huge_pages: bool,
+) -> Option<String> {
+    let touched = before.and_then(|before| {
+        let after = zr_io::mem::private_regions()?;
+        let mut regions = zr_io::mem::added(&before, &after);
+        let here = 0u8;
+        let stack = std::hint::black_box(&here) as *const u8 as usize;
+        if let Some(region) = after.iter().find(|region| region.contains(stack))
+            && !regions.iter().any(|r| r.contains(stack))
+        {
+            regions.push(*region);
+        }
+        if huge_pages {
+            // Refused here, it is named at the end of the start.
+            let _ = zr_io::mem::offer_huge_pages(&regions);
+        }
+        zr_io::mem::populate(&regions)
+    });
+    touched.err().map(|e| {
+        format!(
+            "each partition was opened on its thread, but the memory it took was not all touched \
+             there: {e}"
+        )
+    })
 }
 
 /// A running engine: its partitions, their followers and its workers.

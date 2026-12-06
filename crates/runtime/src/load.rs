@@ -1104,13 +1104,14 @@ impl TablesConfig {
 /// Links an engine's tables to the other threads, its loader's slot seeded
 /// with the version the engine was built with. `None` for an application
 /// with no tables; an error if the engine was built with no version.
-pub(crate) fn link<A: App, T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
-    engine: &Engine<A, T, H>,
+pub(crate) fn link<A: App>(
+    residency: Option<Arc<zr_engine::Residency>>,
+    head: Option<Arc<dyn StateVersion>>,
     partition: PartitionId,
     cfg: &TablesConfig,
 ) -> Option<Result<Link<A>, &'static str>> {
-    let residency = engine.residency()?;
-    let Some(head) = engine.tables_version() else {
+    let residency = residency?;
+    let Some(head) = head else {
         return Some(Err(
             "the engine of an application with tables was built with no version of its store",
         ));
