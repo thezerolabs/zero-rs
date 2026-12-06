@@ -601,3 +601,219 @@ fn a_tail_append_whose_directory_sync_and_doubt_mark_both_fail_is_not_reported_o
         wrong.join("\n  ")
     );
 }
+
+#[derive(Clone)]
+struct Lies {
+    disk: SimDisk,
+    lost: (u64, u64),
+    astray: (u64, u64),
+    k: u64,
+    syncs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Lies {
+    fn sync(&self, file: &mut dyn zr_io::File) -> std::io::Result<()> {
+        if self
+            .syncs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            != self.k
+        {
+            return file.sync();
+        }
+        let kept = self.disk.faults();
+        self.disk.set_faults(Faults {
+            lost_write: self.lost,
+            misdirected_write: self.astray,
+            crash_scramble: (1, 2),
+            ..kept.clone()
+        });
+        let out = file.sync();
+        self.disk.set_faults(kept);
+        out
+    }
+}
+
+struct LiesOnce {
+    dir: std::sync::Arc<dyn zr_io::Dir>,
+    lies: Lies,
+}
+
+struct LyingFile {
+    file: Box<dyn zr_io::File>,
+    lies: Lies,
+}
+
+impl LiesOnce {
+    fn wrap(&self, file: Box<dyn zr_io::File>) -> Box<dyn zr_io::File> {
+        Box::new(LyingFile {
+            file,
+            lies: self.lies.clone(),
+        })
+    }
+}
+
+impl zr_io::Dir for LiesOnce {
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.dir.list()
+    }
+    fn write_unit(&self) -> usize {
+        self.dir.write_unit()
+    }
+    fn exists(&self, name: &str) -> std::io::Result<bool> {
+        self.dir.exists(name)
+    }
+    fn open(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+        Ok(self.wrap(self.dir.open(name)?))
+    }
+    fn create(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+        Ok(self.wrap(self.dir.create(name)?))
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.dir.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.dir.rename(from, to)
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.dir.sync()
+    }
+    fn subdir(&self, name: &str) -> std::io::Result<std::sync::Arc<dyn zr_io::Dir>> {
+        self.dir.subdir(name)
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+        self.dir.begin_prepare(name, len)
+    }
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.dir.lock(name)
+    }
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.dir.lock_anywhere(name)
+    }
+}
+
+impl zr_io::File for LyingFile {
+    fn len(&self) -> std::io::Result<u64> {
+        self.file.len()
+    }
+    fn write_unit(&self) -> usize {
+        self.file.write_unit()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read_at(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.file.write_at(offset, data)
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.lies.sync(&mut *self.file)
+    }
+    fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        self.file.set_len(len)
+    }
+    fn begin_write_sync(&mut self, offset: u64, buf: zr_io::IoBuf) -> std::io::Result<()> {
+        self.file.begin_write_sync(offset, buf)
+    }
+    fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, std::io::Result<()>)> {
+        self.file.poll_write_sync()
+    }
+}
+
+#[test]
+fn a_lying_sync_while_copying_a_headerless_last_batch_never_revives_a_stale_spare() {
+    let all = frames(2, 900);
+    let parent = check_batch(&all[0]).unwrap().hash();
+    let mut alt_records = Records::new();
+    alt_records.push(&[0xabu8; 900]);
+    let mut alt_out = Vec::new();
+    encode_batch(&mut alt_out, Lsn(2), 2, parent, &alt_records);
+    assert_eq!(
+        alt_out.len(),
+        all[1].len(),
+        "stale spare has same frame length"
+    );
+
+    let lies = [("lost", ((1, 1), (0, 1))), ("astray", ((0, 1), (1, 1)))];
+    let build = |seed: u64| {
+        let disk = SimDisk::new(seed, SimClock::new(0));
+        BatchStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap();
+        let (mut store, _, _) = start(&disk).unwrap();
+        for (idx, f) in all.iter().enumerate() {
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: (idx + 1) as u64,
+                    frame: f.clone(),
+                }),
+                DiskDone::Done
+            );
+        }
+        drop(store);
+        // Destroy both header copies of batch 2 (the last batch) so no header
+        // is known.
+        assert!(disk.corrupt(LOG, &batch_file(2), 10, 0x01));
+        assert!(disk.corrupt(LOG, &batch_file(2), BATCH_AT + 10, 0x01));
+        // Plant a whole, synced copy of another version of batch 2 in
+        // spare.part with the exact same length.
+        let log = disk.dir(LOG);
+        let mut spare = log.create("spare.part").unwrap();
+        let mut sector0 = [0u8; 512];
+        sector0[..48].copy_from_slice(&alt_out[..48]);
+        spare.set_len(512 + alt_out.len() as u64).unwrap();
+        spare.write_at(0, &sector0).unwrap();
+        spare.write_at(BATCH_AT, &alt_out).unwrap();
+        spare.sync().unwrap();
+        drop(spare);
+        log.sync().unwrap();
+        disk
+    };
+
+    for (how, (lost, astray)) in lies {
+        for seed in 0..16u64 {
+            let probe = build(7000 + seed);
+            let syncs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let wrapped = std::sync::Arc::new(LiesOnce {
+                dir: probe.dir(LOG),
+                lies: Lies {
+                    disk: probe.clone(),
+                    lost,
+                    astray,
+                    k: u64::MAX,
+                    syncs: syncs.clone(),
+                },
+            });
+            drop(BatchStore::boot(wrapped, probe.dir(META)).unwrap());
+            let total = syncs.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(total >= 1);
+            for k in 0..total {
+                let disk = build(7000 + seed);
+                let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let wrapped = std::sync::Arc::new(LiesOnce {
+                    dir: disk.dir(LOG),
+                    lies: Lies {
+                        disk: disk.clone(),
+                        lost,
+                        astray,
+                        k,
+                        syncs: count,
+                    },
+                });
+                let (store, first_boot, _) = BatchStore::boot(wrapped, disk.dir(META)).unwrap();
+                assert_eq!(first_boot.batches[1].header, None);
+                assert!(!first_boot.batches[1].intact);
+                drop(store);
+                lose_crash(&disk);
+                let (_, second_boot, _) = start(&disk).unwrap();
+                assert_eq!(second_boot.batches.len(), 2, "{how}, seed {seed}, sync {k}");
+                let b2 = &second_boot.batches[1];
+                assert!(
+                    !b2.intact && b2.header.is_none(),
+                    "{how}, seed {seed}, sync {k}: stale spare revived as intact={} header={:?}",
+                    b2.intact,
+                    b2.header
+                );
+            }
+        }
+    }
+}
