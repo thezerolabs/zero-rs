@@ -142,7 +142,10 @@ fn read_all(view: &View, size: usize) -> Reference {
     let mut page = Page::new(size, 1 << 10);
     for table in [ITEMS, COUNTS] {
         let mut after: Option<Vec<u8>> = None;
+        let mut pages = 0;
         loop {
+            pages += 1;
+            assert!(pages < 10_000, "a scan of table {table} never ended");
             let done = view
                 .scan(table, KeyRange::all(), after.as_deref(), &mut page)
                 .unwrap();

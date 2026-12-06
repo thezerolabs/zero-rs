@@ -311,6 +311,10 @@ impl ReaderStepsOf {
                     if done {
                         break;
                     }
+                    if read.len() > want.len() {
+                        // A stream that does not move on would never end.
+                        break;
+                    }
                     match self.page.last_key() {
                         Some(last) => after = Some(last.to_vec()),
                         None => {
@@ -321,8 +325,7 @@ impl ReaderStepsOf {
                         }
                     }
                 }
-                // Past its time between two pages: the stream goes on from
-                // the key it was told, on a view of the same position.
+                // Past its time between two pages: nothing whole to compare.
                 Err(ReadError::Expired(_)) => return,
                 Err(e) => {
                     self.find(format!("a scan of table {table} at {at}: {e}"));

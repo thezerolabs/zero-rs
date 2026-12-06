@@ -63,7 +63,10 @@ fn wait_sees_own_write() {
     for partition in 0..2 {
         let view = handle.reader(partition).unwrap().view().unwrap();
         let mut after: Option<Vec<u8>> = None;
+        let mut pages = 0;
         loop {
+            pages += 1;
+            assert!(pages < 1_000, "the scan never ended");
             let done = view
                 .scan(ITEMS, KeyRange::all(), after.as_deref(), &mut page)
                 .unwrap();
