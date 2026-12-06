@@ -3,10 +3,11 @@
 //! start goes on from the snapshot and reports the damage; where none does,
 //! the start is refused as before, with the error the log's open gives.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zero_rs_runtime::{DirStorage, Handle, Outcome, Runtime, RuntimeError};
-use zr_core::{LogError, Lsn};
+use zero_rs_runtime::{Builder, DirStorage, Handle, Outcome, Runtime, RuntimeError};
+use zr_core::{Committed, LogError, Lsn, PartitionId, Sink, SinkError};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::ledger::{Command, Ledger};
 use zr_wal::{Wal, WalConfig};
@@ -35,6 +36,10 @@ fn disk() -> SimDisk {
 /// Starts partition 0 on `disk`, taking a snapshot every `every` records,
 /// with the scrub on at a short interval or off.
 fn start(disk: &SimDisk, every: u64, scrub: bool) -> Result<Runtime<Ledger>, RuntimeError> {
+    builder(disk, every, scrub).start()
+}
+
+fn builder(disk: &SimDisk, every: u64, scrub: bool) -> Builder<Ledger> {
     Runtime::builder(Ledger)
         .partitions(1)
         .storage(DirStorage::new(disk.dir("node")).segment_size(SEGMENT))
@@ -50,7 +55,6 @@ fn start(disk: &SimDisk, every: u64, scrub: bool) -> Result<Runtime<Ledger>, Run
                 cfg.scrub_rate = 0;
             }
         })
-        .start()
 }
 
 fn started(disk: &SimDisk, every: u64, scrub: bool) -> Runtime<Ledger> {
@@ -156,6 +160,19 @@ fn damage_before_last(disk: &SimDisk) -> String {
     name
 }
 
+/// Every file of partition 0's log, by name, with its bytes.
+fn files(disk: &SimDisk) -> Vec<(String, Vec<u8>)> {
+    let mut names = disk.dir(LOG).list().unwrap();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let bytes = disk.read_file(LOG, &name).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
 /// The error the log's own open gives, which changes nothing on disk.
 fn refusal_of_the_open(disk: &SimDisk) -> (Lsn, String) {
     let opened = Wal::open(
@@ -171,24 +188,34 @@ fn refusal_of_the_open(disk: &SimDisk) -> (Lsn, String) {
     }
 }
 
+/// Asserts that the start is refused with the error the log's own open
+/// gives, and that what the refused start wrote is all that open would
+/// write: after it, that open finds the same damage and writes nothing.
 fn assert_refused_as_the_open_is(disk: &SimDisk, every: u64) {
-    let (lsn, detail) = refusal_of_the_open(disk);
+    let (lsn, detail) = match start(disk, every, false) {
+        Err(RuntimeError::Log {
+            partition: 0,
+            error: LogError::Corrupt { lsn, detail },
+        }) => (lsn, detail),
+        Err(other) => panic!("refused with another error: {other:?}"),
+        Ok(_) => panic!("a start that no snapshot covers went on"),
+    };
     assert!(
         detail.starts_with("batch header fails its checksum"),
         "{detail}"
     );
-    match start(disk, every, false) {
+    let left = files(disk);
+    assert_eq!(refusal_of_the_open(disk), (lsn, detail));
+    assert!(files(disk) == left, "the open wrote after a refused start");
+    // A start refused again refuses the same way.
+    assert!(matches!(
+        start(disk, every, false),
         Err(RuntimeError::Log {
             partition: 0,
-            error:
-                LogError::Corrupt {
-                    lsn: refused_at,
-                    detail: why,
-                },
-        }) => assert_eq!((refused_at, why), (lsn, detail)),
-        Err(other) => panic!("refused with another error: {other:?}"),
-        Ok(_) => panic!("a start that no snapshot covers went on"),
-    }
+            error: LogError::Corrupt { .. }
+        })
+    ));
+    assert!(files(disk) == left, "a second refused start wrote");
 }
 
 #[test]
@@ -260,4 +287,73 @@ fn a_start_from_a_snapshot_one_record_short_of_the_last_segment_is_refused_as_be
     snapshot_at(&disk, last_first - 2, last);
     damage_before_last(&disk);
     assert_refused_as_the_open_is(&disk, NONE_DUE);
+}
+
+/// A sink that keeps the positions it is given, and says it has got as far
+/// as the last of them.
+struct Kept(Arc<Mutex<Vec<u64>>>);
+
+impl Sink for Kept {
+    fn name(&self) -> &str {
+        "kept"
+    }
+
+    fn position(&mut self, _: PartitionId) -> Result<Lsn, SinkError> {
+        Ok(Lsn(self.0.lock().unwrap().last().copied().unwrap_or(0)))
+    }
+
+    fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        self.0.lock().unwrap().extend(batch.iter().map(|c| c.lsn.0));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_sink_that_reaches_into_the_reported_segment_is_given_the_damage_as_an_error_and_nothing_past_it()
+ {
+    let disk = disk();
+    let (last, last_first) = written(&disk);
+    snapshot_at(&disk, last_first - 1, last);
+    let damaged = damage_before_last(&disk);
+    let damaged_first = headed(&disk)
+        .into_iter()
+        .find(|(name, _)| *name == damaged)
+        .unwrap()
+        .1;
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let kept = delivered.clone();
+    // The sink has got nowhere: it needs the log from its first record.
+    let runtime = match builder(&disk, NONE_DUE, false)
+        .sink(move |_| Box::new(Kept(kept.clone())))
+        .start()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => panic!("the start was refused: {e:?}"),
+    };
+    let handle = runtime.handle();
+    assert_eq!(handle.health().log_damage.len(), 1);
+    let failing = |handle: &Handle<Ledger>| {
+        handle
+            .health()
+            .followers
+            .iter()
+            .any(|(partition, name, error)| {
+                *partition == 0
+                    && name == "kept"
+                    && error.contains("batch header fails its checksum")
+            })
+    };
+    wait_for("the sink to meet the damage", || failing(&handle));
+    // Commands after the start are not given to it either: it is tried
+    // again from where it got to, and meets the damage again.
+    let after = deposit(&handle, "after");
+    assert!(after > last);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(failing(&handle), "{:?}", handle.health());
+    let seen = delivered.lock().unwrap().clone();
+    assert!(
+        seen.iter().all(|lsn| *lsn < damaged_first),
+        "the sink was given records at or past {damaged_first}: {seen:?}"
+    );
+    runtime.shutdown();
 }
