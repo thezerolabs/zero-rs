@@ -74,8 +74,12 @@ pub(crate) fn sector_of(header: &BatchHeader) -> [u8; SECTOR] {
 }
 
 /// Classifies the non-empty bytes of a `.frame` file for `first` into
-/// `(header, intact)` under the agreement rule.
+/// `(header, intact)` under the agreement rule. A first sector equal to
+/// [`SPARE_MARK`] always reads as faulty with an unknown header.
 pub(crate) fn classify_frame(first: u64, bytes: &[u8]) -> (Option<BatchHeader>, bool) {
+    if bytes.get(..SECTOR) == Some(&SPARE_MARK[..]) {
+        return (None, false);
+    }
     let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
     let record = record_of(bytes, first);
     match check_batch(frame) {
@@ -129,10 +133,8 @@ pub(crate) fn copy_frame(
         file.write_at(BATCH_AT, frame)?;
     }
     file.sync()?;
-    if header.is_some() {
-        file.write_at(0, &sector0)?;
-        file.sync()?;
-    }
+    file.write_at(0, &sector0)?;
+    file.sync()?;
     Ok(len)
 }
 
