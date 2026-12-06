@@ -28,6 +28,7 @@
 
 pub mod block;
 pub mod cache;
+pub mod erase;
 pub mod filter;
 pub mod footer;
 pub mod format;
