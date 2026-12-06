@@ -24,6 +24,15 @@
 //! each child. The counts are read first, all together, so that the locked
 //! operations find their lines in the cache instead of waiting on memory one
 //! after another.
+//!
+//! A tree counts the bytes it stops sharing with its snapshots: a node it
+//! copies, a node or a long value it lets go that a snapshot still holds.
+//! From then on only older versions keep those bytes alive, so the count of
+//! the newest tree less the count a snapshot was taken at bounds what that
+//! snapshot keeps beyond the newest; with no other snapshot between, it is
+//! exactly that. A node is counted by its own size, about: the node, its
+//! bytes as long as they are, and its count; a long value by its length and
+//! its count.
 
 use std::cmp::Ordering;
 use std::ops::{Bound, Range};
@@ -220,6 +229,25 @@ impl Clone for Leaf {
     }
 }
 
+/// The bytes a reference-counted allocation takes beyond what it holds: its
+/// two counts.
+const COUNTS: usize = 2 * std::mem::size_of::<usize>();
+
+/// The bytes of a long value, about.
+fn long_size(value: &Arc<[u8]>) -> u64 {
+    (COUNTS + value.len()) as u64
+}
+
+/// The bytes of a long value a leaf of the newest tree lets go that a
+/// snapshot still holds; zero if the leaf held the last reference.
+fn let_go_long(value: &Arc<[u8]>) -> u64 {
+    if Arc::strong_count(value) > 1 {
+        long_size(value)
+    } else {
+        0
+    }
+}
+
 /// The index a long value's entry holds.
 fn index(held: &[u8]) -> usize {
     let mut four = [0; 4];
@@ -379,8 +407,9 @@ impl Leaf {
     }
 
     /// Puts `value` in place of entry `i`'s. Returns the length of the
-    /// value it replaced.
-    fn set(&mut self, i: usize, value: &[u8]) -> usize {
+    /// value it replaced; adds to `unshared` the long value it let go, if a
+    /// snapshot still holds it.
+    fn set(&mut self, i: usize, value: &[u8], unshared: &mut u64) -> usize {
         let old = self.val(i).len();
         let [key_end, end] = self.ends[i];
         let (from, to) = (key_end as usize, (end & !LONG) as usize);
@@ -389,10 +418,11 @@ impl Leaf {
             if value.len() > SHORT {
                 // A long value in place of a long value: the entry keeps
                 // its index.
-                self.long[at] = Arc::from(value);
+                let gone = std::mem::replace(&mut self.long[at], Arc::from(value));
+                *unshared += let_go_long(&gone);
                 return old;
             }
-            self.drop_long(at);
+            self.drop_long(at, unshared);
         } else if value.len() == to - from {
             // A value of the same length, as a counter's lanes are: in
             // place.
@@ -415,12 +445,12 @@ impl Leaf {
     }
 
     /// Takes entry `i` out.
-    fn remove(&mut self, i: usize) {
+    fn remove(&mut self, i: usize, unshared: &mut u64) {
         let (from, to) = (self.start(i), self.start(i + 1));
         let (held, long) = self.held(i);
         if long {
             let gone = index(held);
-            self.drop_long(gone);
+            self.drop_long(gone, unshared);
         }
         self.bytes.drain(from..to);
         let n = self.len;
@@ -434,9 +464,11 @@ impl Leaf {
     }
 
     /// Lets long value `gone` go: the last long value takes its index.
-    fn drop_long(&mut self, gone: usize) {
+    fn drop_long(&mut self, gone: usize, unshared: &mut u64) {
         let last = self.long.len() - 1;
-        self.long.swap_remove(gone);
+        let value = self.long.swap_remove(gone);
+        *unshared += let_go_long(&value);
+        drop(value);
         if gone == last {
             return;
         }
@@ -455,9 +487,9 @@ impl Leaf {
     }
 
     /// Takes the entries from `lo` to `hi` out.
-    fn drain(&mut self, lo: usize, hi: usize) {
+    fn drain(&mut self, lo: usize, hi: usize, unshared: &mut u64) {
         for i in (lo..hi).rev() {
-            self.remove(i);
+            self.remove(i, unshared);
         }
     }
 
@@ -731,6 +763,45 @@ impl Node {
             Node::Inner(inner) => inner.len,
         }
     }
+
+    /// The bytes of the node itself, about: its allocation and the buffer of
+    /// its bytes, as long as they are, and for a leaf its list of long
+    /// values. A copy has the size of what it copied.
+    fn own(&self) -> u64 {
+        let buffers = match self {
+            Node::Leaf(leaf) => {
+                leaf.bytes.len() + leaf.long.len() * std::mem::size_of::<Arc<[u8]>>()
+            }
+            Node::Inner(inner) => inner.seps.len(),
+        };
+        (COUNTS + std::mem::size_of::<Node>() + buffers) as u64
+    }
+
+    /// The bytes of the node and of everything below it.
+    fn held(&self) -> u64 {
+        self.own()
+            + match self {
+                Node::Leaf(leaf) => leaf.long.iter().map(long_size).sum::<u64>(),
+                Node::Inner(inner) => inner.kids[..inner.len]
+                    .iter()
+                    .flatten()
+                    .map(|kid| kid.held())
+                    .sum(),
+            }
+    }
+}
+
+/// The bytes that the newest tree, letting `node` go, leaves to the
+/// snapshots alone: all of it if a snapshot shares the node, else what
+/// below it a snapshot shares.
+fn let_go(node: &Arc<Node>) -> u64 {
+    if Arc::strong_count(node) > 1 {
+        return node.held();
+    }
+    match &**node {
+        Node::Leaf(leaf) => leaf.long.iter().map(let_go_long).sum(),
+        Node::Inner(inner) => inner.kids[..inner.len].iter().flatten().map(let_go).sum(),
+    }
 }
 
 /// A table's tree. Cloning it is a snapshot.
@@ -739,6 +810,8 @@ pub(crate) struct Tree {
     root: Option<Arc<Node>>,
     len: usize,
     bytes: usize,
+    /// The bytes it has stopped sharing with its snapshots, from its start.
+    unshared: u64,
 }
 
 /// What a visit of a range found when it stopped.
@@ -762,6 +835,19 @@ impl Tree {
         self.bytes
     }
 
+    /// The bytes it has stopped sharing with its snapshots since it was
+    /// made: what it copied or let go that a snapshot still held. It never
+    /// goes down; a snapshot keeps it as it was when taken.
+    pub(crate) fn unshared(&self) -> u64 {
+        self.unshared
+    }
+
+    /// The bytes of all its nodes and long values, about, counted as
+    /// [`Tree::unshared`] counts them.
+    pub(crate) fn held(&self) -> u64 {
+        self.root.as_deref().map_or(0, Node::held)
+    }
+
     pub(crate) fn get(&self, key: &[u8]) -> Option<&[u8]> {
         let mut node = self.root.as_deref()?;
         loop {
@@ -783,7 +869,7 @@ impl Tree {
             self.bytes = added;
             return;
         };
-        let (old, split) = insert(root, key, value);
+        let (old, split) = insert(root, key, value, &mut self.unshared);
         match old {
             Some(old) => self.bytes = self.bytes + added - key.len() - old,
             None => {
@@ -803,7 +889,7 @@ impl Tree {
             return false;
         };
         let root = self.root.as_mut().expect("a key found has a root");
-        remove(root, key);
+        remove(root, key, &mut self.unshared);
         self.len -= 1;
         self.bytes -= key.len() + old;
         self.settle();
@@ -822,7 +908,7 @@ impl Tree {
             return 0;
         }
         let root = self.root.as_mut().expect("a key found has a root");
-        let (count, bytes) = remove_range(root, from, to);
+        let (count, bytes) = remove_range(root, from, to, &mut self.unshared);
         self.len -= count;
         self.bytes -= bytes;
         self.settle();
@@ -832,13 +918,16 @@ impl Tree {
     /// Takes a root left with one child or none down.
     fn settle(&mut self) {
         loop {
-            match self.root.as_deref() {
-                Some(Node::Inner(inner)) if inner.len == 1 => {
-                    let only = Arc::clone(inner.kid(0));
-                    self.root = Some(only);
-                }
-                Some(node) if node.size() == 0 => self.root = None,
+            let next = match self.root.as_deref() {
+                Some(Node::Inner(inner)) if inner.len == 1 => Some(Arc::clone(inner.kid(0))),
+                Some(node) if node.size() == 0 => None,
                 _ => return,
+            };
+            let old = std::mem::replace(&mut self.root, next).expect("a root to take down");
+            // Its child stays in the tree; a snapshot that shares the root
+            // keeps the node alone.
+            if Arc::strong_count(&old) > 1 {
+                self.unshared += old.own();
             }
         }
     }
@@ -967,8 +1056,10 @@ fn backward(
 
 type Split = Option<(SmallBytes, Arc<Node>)>;
 
-/// `node`, to be written: copied first if a snapshot shares it.
-fn write(node: &mut Arc<Node>) -> &mut Node {
+/// `node`, to be written: copied first if a snapshot shares it, and the
+/// copy's size added to `unshared`, since the snapshots alone keep the node
+/// as it was.
+fn write<'a>(node: &'a mut Arc<Node>, unshared: &mut u64) -> &'a mut Node {
     // No node has a weak reference, so `make_mut` copies exactly when
     // another holds it; a plain load of the count, which the timings of
     // the tests can bear, where `get_mut` would take the count's line.
@@ -976,7 +1067,14 @@ fn write(node: &mut Arc<Node>) -> &mut Node {
     if Arc::strong_count(node) > 1 {
         tally::copied(node);
     }
-    Arc::make_mut(node)
+    // Whether it copied is told by where the node now is, which costs no
+    // load of the count beside the one `make_mut` makes.
+    let before = Arc::as_ptr(node);
+    let node = Arc::make_mut(node);
+    if !std::ptr::eq(before, node) {
+        *unshared += node.own();
+    }
+    node
 }
 
 /// What searches read and writes copied, counted on this thread, for the
@@ -1056,10 +1154,15 @@ pub(crate) mod tally {
 
 /// Puts `value` under `key` below `node`. Returns the length of the value it
 /// replaced, and the right half if the node split.
-fn insert(node: &mut Arc<Node>, key: &[u8], value: &[u8]) -> (Option<usize>, Split) {
-    match write(node) {
+fn insert(
+    node: &mut Arc<Node>,
+    key: &[u8],
+    value: &[u8],
+    unshared: &mut u64,
+) -> (Option<usize>, Split) {
+    match write(node, unshared) {
         Node::Leaf(leaf) => match leaf.find(key) {
-            Ok(i) => (Some(leaf.set(i, value)), None),
+            Ok(i) => (Some(leaf.set(i, value, unshared)), None),
             Err(i) => {
                 leaf.insert(i, key, Value::Bytes(value));
                 if leaf.len() <= MAX {
@@ -1072,7 +1175,7 @@ fn insert(node: &mut Arc<Node>, key: &[u8], value: &[u8]) -> (Option<usize>, Spl
         },
         Node::Inner(inner) => {
             let i = inner.child(key);
-            let (old, split) = insert(inner.kid_mut(i), key, value);
+            let (old, split) = insert(inner.kid_mut(i), key, value, unshared);
             let Some((sep, right)) = split else {
                 return (old, None);
             };
@@ -1087,30 +1190,35 @@ fn insert(node: &mut Arc<Node>, key: &[u8], value: &[u8]) -> (Option<usize>, Spl
 }
 
 /// Removes `key`, which is there, below `node`.
-fn remove(node: &mut Arc<Node>, key: &[u8]) {
-    match write(node) {
+fn remove(node: &mut Arc<Node>, key: &[u8], unshared: &mut u64) {
+    match write(node, unshared) {
         Node::Leaf(leaf) => {
             if let Ok(i) = leaf.find(key) {
-                leaf.remove(i);
+                leaf.remove(i, unshared);
             }
         }
         Node::Inner(inner) => {
             let i = inner.child(key);
-            remove(inner.kid_mut(i), key);
-            repair(inner);
+            remove(inner.kid_mut(i), key, unshared);
+            repair(inner, unshared);
         }
     }
 }
 
 /// Removes the keys from `from` to `to` below `node`. Returns how many, and
 /// their bytes.
-fn remove_range(node: &mut Arc<Node>, from: &[u8], to: &[u8]) -> (usize, usize) {
-    match write(node) {
+fn remove_range(
+    node: &mut Arc<Node>,
+    from: &[u8],
+    to: &[u8],
+    unshared: &mut u64,
+) -> (usize, usize) {
+    match write(node, unshared) {
         Node::Leaf(leaf) => {
             let lo = leaf.rank(from, false);
             let hi = leaf.rank(to, false);
             let bytes = leaf.weight(lo..hi);
-            leaf.drain(lo, hi);
+            leaf.drain(lo, hi, unshared);
             (hi - lo, bytes)
         }
         Node::Inner(inner) => {
@@ -1126,18 +1234,19 @@ fn remove_range(node: &mut Arc<Node>, from: &[u8], to: &[u8]) -> (usize, usize) 
                     bytes += b;
                 }
                 for _ in lo + 1..hi {
-                    inner.take(lo + 1);
+                    let (kid, _) = inner.take(lo + 1);
+                    *unshared += let_go(&kid);
                 }
             }
-            let (c, b) = remove_range(inner.kid_mut(lo), from, to);
+            let (c, b) = remove_range(inner.kid_mut(lo), from, to, unshared);
             count += c;
             bytes += b;
             if hi > lo {
-                let (c, b) = remove_range(inner.kid_mut(lo + 1), from, to);
+                let (c, b) = remove_range(inner.kid_mut(lo + 1), from, to, unshared);
                 count += c;
                 bytes += b;
             }
-            repair(inner);
+            repair(inner, unshared);
             (count, bytes)
         }
     }
@@ -1161,19 +1270,20 @@ fn measure(node: &Node) -> (usize, usize) {
 
 /// Removes empty children and merges small ones with a neighbour they fit
 /// beside.
-fn repair(inner: &mut Inner) {
+fn repair(inner: &mut Inner, unshared: &mut u64) {
     let mut i = 0;
     while i < inner.len {
         let size = inner.kid(i).size();
         if size == 0 {
-            inner.take(i);
+            let (kid, _) = inner.take(i);
+            *unshared += let_go(&kid);
             continue;
         }
         if i + 1 < inner.len {
             let next = inner.kid(i + 1).size();
             if (size < MIN || next < MIN) && size + next <= MAX && next > 0 {
                 let (right, sep) = inner.take(i + 1);
-                merge(inner.kid_mut(i), right, &sep);
+                merge(inner.kid_mut(i), right, &sep, unshared);
                 continue;
             }
         }
@@ -1181,8 +1291,13 @@ fn repair(inner: &mut Inner) {
     }
 }
 
-fn merge(left: &mut Arc<Node>, right: Arc<Node>, sep: &[u8]) {
-    match (write(left), &*right) {
+/// Moves what `right` holds into `left`. What was below `right` stays in
+/// the tree; a snapshot that shares `right` keeps the node alone.
+fn merge(left: &mut Arc<Node>, right: Arc<Node>, sep: &[u8], unshared: &mut u64) {
+    if Arc::strong_count(&right) > 1 {
+        *unshared += right.own();
+    }
+    match (write(left, unshared), &*right) {
         (Node::Leaf(left), Node::Leaf(right)) => left.extend(right),
         (Node::Inner(left), Node::Inner(_)) => {
             let mut right = Arc::unwrap_or_clone(right);

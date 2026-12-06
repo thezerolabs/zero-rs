@@ -17,6 +17,9 @@ pub struct Version {
     pub(crate) at: Lsn,
     pub(crate) ids: Arc<[TableId]>,
     pub(crate) trees: Box<[Tree]>,
+    /// The bytes the store had stopped sharing with older versions when it
+    /// made this one, from its start.
+    pub(crate) replaced: u64,
 }
 
 /// Counted for the tests, which bound where a version is let go.
@@ -67,11 +70,25 @@ impl Version {
     pub fn bytes(&self) -> usize {
         self.trees.iter().map(Tree::bytes).sum()
     }
+
+    /// The bytes the store had stopped sharing with older versions when it
+    /// made this one, counted from its start: the nodes it copied to write
+    /// them, and the nodes and long values it let go, that an older version
+    /// still held. This version keeps alive at most the newest version's
+    /// figure less its own beyond what the newest keeps; with no version
+    /// kept between the two, exactly that, about.
+    pub fn replaced(&self) -> u64 {
+        self.replaced
+    }
 }
 
 impl StateVersion for Version {
     fn position(&self) -> Lsn {
         self.at
+    }
+
+    fn replaced(&self) -> u64 {
+        self.replaced
     }
 
     fn get_in_memory(&self, table: TableId, key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {

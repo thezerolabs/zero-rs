@@ -764,6 +764,10 @@ impl StateVersion for Paged {
         self.inner.position()
     }
 
+    fn replaced(&self) -> u64 {
+        self.inner.replaced()
+    }
+
     fn get_in_memory(&self, table: TableId, key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {
         let warm = match self.mode {
             Mode::Warm => true,

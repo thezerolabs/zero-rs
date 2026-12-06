@@ -1381,9 +1381,9 @@ impl fmt::Debug for View {
 /// Reads come from the version as it stands in memory: a record is copied
 /// once into the caller's buffer, a counter not at all, and a scan reads
 /// the range once a page. `splits` and `estimate` walk the range, since the
-/// kernel's versions keep no counts by key. These versions do not say how
-/// many bytes they stopped sharing, so `replaced` is zero and the readers'
-/// memory budget never revokes them: their time does.
+/// kernel's versions keep no counts by key. `replaced` is the store's own
+/// count of the bytes it stopped sharing, so the readers' memory budget
+/// revokes the views that keep the most of them.
 pub struct TablesVersion {
     version: std::sync::Arc<dyn StateVersion>,
     kinds: std::sync::Arc<[(TableId, TableKind)]>,
@@ -1487,7 +1487,7 @@ impl Snapshot for TablesVersion {
     }
 
     fn replaced(&self) -> u64 {
-        0
+        self.version.replaced()
     }
 
     fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, ReadError> {

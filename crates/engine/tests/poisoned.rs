@@ -157,6 +157,10 @@ impl StateVersion for EmptyVersion {
         Lsn::ZERO
     }
 
+    fn replaced(&self) -> u64 {
+        0
+    }
+
     fn get_in_memory(&self, _table: TableId, _key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {
         Ok(None)
     }

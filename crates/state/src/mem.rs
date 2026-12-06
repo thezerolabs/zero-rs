@@ -160,6 +160,10 @@ pub struct MemStore {
     changed: bool,
     newest: Arc<Version>,
     slot: Arc<Slot>,
+    /// The bytes of the trees a restore let go, and what they had stopped
+    /// sharing before: the part of the versions' `replaced` that the trees
+    /// now held do not count.
+    released: u64,
     /// A version published while a reader held the slot, to place at the
     /// next step.
     pending: bool,
@@ -178,6 +182,7 @@ impl MemStore {
             at: Lsn(0),
             ids: ids.clone(),
             trees: trees.clone().into_boxed_slice(),
+            replaced: 0,
         });
         let slot = Arc::new(Slot {
             newest: Mutex::new(newest.clone()),
@@ -196,6 +201,7 @@ impl MemStore {
             changed: false,
             newest,
             slot,
+            released: 0,
             pending: false,
             scratch: Vec::new(),
         }
@@ -216,6 +222,13 @@ impl MemStore {
     /// The bytes of the keys and values it holds.
     pub fn bytes(&self) -> usize {
         self.trees.iter().map(Tree::bytes).sum()
+    }
+
+    /// The bytes it has stopped sharing with the versions it published, from
+    /// its start: what [`Version::replaced`] of a version published now
+    /// would say.
+    pub fn replaced(&self) -> u64 {
+        self.released + self.trees.iter().map(Tree::unshared).sum::<u64>()
     }
 
     fn at(&self, table: TableId) -> usize {
@@ -329,6 +342,7 @@ impl StateStore for MemStore {
             at: self.position,
             ids: self.ids.clone(),
             trees: self.trees.clone().into_boxed_slice(),
+            replaced: self.replaced(),
         });
         self.place();
         Some(self.newest.clone())
@@ -406,6 +420,8 @@ impl StateStore for MemStore {
                 }
             }
         }
+        // The trees let go are kept, whole, by the versions published before.
+        self.released = self.replaced() + self.trees.iter().map(Tree::held).sum::<u64>();
         self.trees = trees;
         self.recorded = Some(recorded);
         self.position = at;

@@ -751,6 +751,14 @@ pub trait StateVersion: Send + Sync + 'static {
     /// The position it holds everything up to.
     fn position(&self) -> Lsn;
 
+    /// The bytes the store had stopped sharing with its older versions when
+    /// it made this one, counted from its start: it never goes down. A
+    /// version whose figure is `r` keeps alive at most the newest version's
+    /// figure less `r` beyond what the newest version keeps, which is what a
+    /// memory budget of its readers counts. A store that cannot count them
+    /// says so in its own documentation; zero then keeps no budget.
+    fn replaced(&self) -> u64;
+
     /// The record under `key`, read from memory only: [`NotLoaded`] when
     /// the answer would need the disk. For the engine, on its own thread.
     fn get_in_memory(&self, table: TableId, key: &[u8]) -> Result<Option<&[u8]>, NotLoaded>;
