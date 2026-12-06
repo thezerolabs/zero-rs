@@ -1460,20 +1460,16 @@ impl ClusterWorld {
     pub fn lose_disk(&mut self, i: usize) {
         self.crash(i);
         let disk = &self.nodes[i].disk;
-        // Cleared with the disk's faults held off: a removal or a directory
-        // sync that failed here would leave half a disk, which is not what
-        // a replaced disk is.
-        disk.undisturbed(|| {
-            for dir in [CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR] {
-                disk.fail_next_writes_in(dir, 0);
-                disk.fail_next_syncs_in(dir, 0);
-                let dir = disk.dir(dir);
-                for name in dir.list().unwrap_or_default() {
-                    let _ = dir.remove(&name);
-                }
-                let _ = dir.sync();
-            }
-        });
+        // Every name goes, from what the disk holds durable as from what it
+        // shows. Where a failed sync of a directory forgot a removal and the
+        // crash kept the cache, the name is durable alone: removing what the
+        // directory lists would leave it, and the next crash of the machine
+        // would bring it back, which never happens to a replaced disk.
+        for dir in [CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR] {
+            disk.fail_next_writes_in(dir, 0);
+            disk.fail_next_syncs_in(dir, 0);
+            disk.wipe(dir);
+        }
         self.nodes[i].on_disk.clear();
         self.nodes[i].cut_off.clear();
         self.nodes[i].in_doubt.clear();

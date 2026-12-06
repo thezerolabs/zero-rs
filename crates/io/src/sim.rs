@@ -1653,6 +1653,25 @@ impl Disk {
         }
     }
 
+    /// See [`SimDisk::wipe`]. A file left without a name goes at the next
+    /// crash of the machine, as one removed and synced does.
+    fn wipe(&mut self, path: &str) {
+        if !self.dirs.contains_key(path) {
+            return;
+        }
+        for gone in self.under(path).into_iter().skip(1) {
+            self.dirs.remove(&gone);
+        }
+        let dir = self.dirs.get_mut(path).expect("looked up above");
+        dir.current.clear();
+        dir.durable.clear();
+        dir.ops.clear();
+        dir.unsynced = false;
+        dir.doomed = false;
+        dir.fresh = 0;
+        self.count_links();
+    }
+
     /// The process dies and the machine stays up: every handle is dead,
     /// and what was written is in the cache as it was, durable or not. A
     /// write-and-sync whose time had come did finish; the sync of one
@@ -2116,6 +2135,17 @@ impl SimDisk {
         d.catch_up();
         d.stats.crashes += 1;
         d.process_died();
+    }
+
+    /// Takes every name in the directory at `path`, and every directory
+    /// under it, for good, as on a disk that was replaced: the names go
+    /// from what is durable as from what is current, with every change not
+    /// yet synced, so no crash brings one back. The directory at `path`
+    /// stays, empty and durable. Nothing is asked of the disk, so no fault
+    /// strikes and no random choice is made. Nothing happens if there is
+    /// no directory at `path`.
+    pub fn wipe(&self, path: &str) {
+        self.lock().wipe(path);
     }
 
     /// Whether there is a directory at `path`. A crash can take one that
@@ -4468,6 +4498,35 @@ mod tests {
             assert_eq!(new, Vec::<u8>::new());
         }
         assert!(disk.is_dir("p/q"));
+    }
+
+    #[test]
+    fn a_wiped_directory_holds_no_name_at_any_later_crash_and_the_directories_under_it_are_gone() {
+        let (disk, _) = losing(7, Faults::default());
+        let dir = disk.dir("p");
+        let other = disk.dir("o");
+        durable_file(&dir, "old", &[1; 10]);
+        durable_file(&other, "kept", &[2; 10]);
+        dir.remove("old").unwrap();
+        drop(dir.create("new").unwrap());
+        let sub = dir.subdir("q").unwrap();
+        drop(sub.create("in").unwrap());
+        disk.crash_process();
+        // The removal is not durable: the name is in the durable view alone.
+        assert_eq!(dir.list().unwrap(), ["new"]);
+        assert_eq!(disk.durable_names("p"), ["old"]);
+        disk.wipe("p");
+        assert_eq!(dir.list().unwrap(), Vec::<String>::new());
+        assert_eq!(disk.durable_names("p"), Vec::<String>::new());
+        assert!(!disk.is_dir("p/q"));
+        disk.crash();
+        assert_eq!(dir.list().unwrap(), Vec::<String>::new());
+        assert_eq!(other.list().unwrap(), ["kept"]);
+        assert_eq!(disk.read_file("o", "kept"), Some(vec![2; 10]));
+        // The directory is there to be used again.
+        durable_file(&dir, "again", &[3; 4]);
+        disk.crash();
+        assert_eq!(disk.read_file("p", "again"), Some(vec![3; 4]));
     }
 
     #[test]

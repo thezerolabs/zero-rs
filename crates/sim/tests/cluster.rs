@@ -23,7 +23,7 @@ use zero_rs_sim::{
 };
 use zr_cluster::{Body, Message, QueryMode, Role};
 use zr_core::{Lsn, Nanos};
-use zr_io::{Dir, Faults};
+use zr_io::Faults;
 use zr_store::segments::{Part, PartKind, SegmentCounters, Shape};
 use zr_wal::LogSecret;
 
