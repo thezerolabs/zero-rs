@@ -84,13 +84,27 @@ pub enum Step {
     },
 }
 
+/// How event ids of an unfiltered single-subscription event stream are written.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum EventIds {
+    /// Full marks (`<partition>:<lsn>[:<fact>][@<run>]`), with an opening
+    /// id-only block and a terminal `<partition>:<lsn>!` on an immediate gap.
+    #[default]
+    Marks,
+    /// Whole-record ids (`<partition>:<lsn>`, where an indexed push names
+    /// `lsn - 1`, saturating at 0, and without a run part) for upgrade and
+    /// rollback windows. Terminal ids stay `<partition>:<lsn>!`.
+    Compatible,
+}
+
 /// How subscriptions are streamed as server-sent events.
 ///
 /// Each push is sent as one event. Its id says how far each subscription
 /// of the stream has got, so that a client that reconnects can say where
 /// it got to in `last-event-id`: [`EventFilter::id`] writes it, by default
-/// as [`event_id`] does, which for a stream of one subscription is the
-/// push's position, `<partition>:<lsn>`. Its data is the push's body, or
+/// as `<partition>:<lsn>[:<fact>][@<run>]` for a single subscription (or
+/// `<partition>:<lsn>` under [`EventIds::Compatible`]), and as [`event_id`]
+/// for a stream of more than one. Its data is the push's body, or
 /// what [`filter`](EventStream::filter) makes of it. Data that is not
 /// UTF-8 text without carriage returns is sent in base64, in an event whose
 /// name has `-base64` after [`name`](EventStream::name).
@@ -114,6 +128,8 @@ pub struct EventStream {
     /// partition once its first answer says which partition that is, if
     /// the floor is before that answer. Empty for none.
     pub floors: Vec<Position>,
+    /// How event ids are formatted on an unfiltered single-subscription stream.
+    pub event_ids: EventIds,
 }
 
 impl EventStream {
@@ -127,7 +143,15 @@ impl EventStream {
             once: false,
             lagging: Lagging::Tell,
             floors: Vec::new(),
+            event_ids: EventIds::Marks,
         }
+    }
+
+    /// Sets how event ids are written on an unfiltered single-subscription
+    /// stream.
+    pub fn with_event_ids(mut self, event_ids: EventIds) -> EventStream {
+        self.event_ids = event_ids;
+        self
     }
 
     /// Sends `ping` whenever its interval passes with no other event sent.

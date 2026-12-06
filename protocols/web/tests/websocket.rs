@@ -598,7 +598,11 @@ fn a_subscription_over_the_websocket() {
             heard(&f.reply(1, push(body)), 1),
             vec![Outbound {
                 request: 5,
-                reply: push(body),
+                reply: Reply::Push {
+                    topic: Bytes::from_static(b"room"),
+                    place: zr_core::Place::untold(at(0, 2)),
+                    body: Bytes::from_static(body.as_bytes()),
+                },
                 promised: None,
             }]
         );
@@ -753,7 +757,11 @@ fn a_client_that_vanishes_ends_its_subscriptions() {
         heard(&f.reply(2, push("b")), 3),
         vec![Outbound {
             request: 1,
-            reply: push("b"),
+            reply: Reply::Push {
+                topic: Bytes::from_static(b"room"),
+                place: zr_core::Place::untold(at(0, 2)),
+                body: Bytes::from_static(b"b"),
+            },
             promised: None,
         }]
     );
@@ -1683,4 +1691,134 @@ fn not_leader_crosses_the_websocket_only_to_a_client_that_offered_zr_v2() {
             ),
         ]
     );
+}
+
+#[test]
+fn a_zr_v3_session_gets_numbered_pushes_and_older_ones_do_not() {
+    let run = zr_core::Run {
+        kind: zr_core::RunKind::Strict,
+        id: 11,
+        floor: zr_core::Lsn(3),
+        hash: 55,
+    };
+    let sub_reply = Reply::Subscribed {
+        mark: zr_core::Mark::index(at(0, 5), 1).with_run(run),
+    };
+    let push_reply = Reply::Push {
+        topic: Bytes::from_static(b"room"),
+        place: zr_core::Place::index(at(0, 6), 2),
+        body: Bytes::from_static(b"item"),
+    };
+    let not_leader = Refusal::not_leader(Some(3), "elsewhere");
+
+    let raw_tags = |out: &[HttpOut], stream: u64| -> Vec<u8> {
+        let (bytes, ended) = sent(out, stream);
+        assert!(!ended);
+        server_events(&bytes)
+            .into_iter()
+            .map(|ev| match ev {
+                WsEvent::Message { data, binary: true } => data[0],
+                other => panic!("expected binary message, got {other:?}"),
+            })
+            .collect()
+    };
+
+    for (offer, want_proto, want_sub_tag, want_push_tag, keeps_not_leader) in [
+        ("zr.v1", "zr.v1", 5u8, 7u8, false),
+        ("zr.v2, zr.v1", "zr.v2", 5, 7, true),
+        ("zr.v3, zr.v2, zr.v1", "zr.v3", 13, 12, true),
+    ] {
+        let mut f = Fixture::plain();
+        let mut req = upgrade();
+        req.headers.remove("sec-websocket-protocol");
+        req.headers.push("sec-websocket-protocol", offer);
+        let resp = accepted(f.request(1, req), 1);
+        assert_eq!(field(&resp, "sec-websocket-protocol"), Some(want_proto));
+
+        assert!(say(&mut f, 1, &Message::subscribe(1, "room")).is_empty());
+        let _ = f.gateway.take();
+        let sub_out = f.reply(1, sub_reply.clone());
+        assert_eq!(raw_tags(&sub_out, 1), vec![want_sub_tag], "{offer}");
+        let push_out = f.reply(1, push_reply.clone());
+        assert_eq!(raw_tags(&push_out, 1), vec![want_push_tag], "{offer}");
+
+        if want_proto == "zr.v3" {
+            assert_eq!(
+                heard(&push_out, 1)[0].reply,
+                push_reply,
+                "zr.v3 preserves fact index"
+            );
+            assert_eq!(
+                heard(&sub_out, 1)[0].reply,
+                sub_reply,
+                "zr.v3 preserves mark and run"
+            );
+        } else {
+            // Tag 7 decodes to Fact::UNTOLD so a zr.v2 -> zr.v3 client resumes at (P - 1, whole).
+            let mut follow = zr_core::Follow::new();
+            heard(&sub_out, 1)[0].reply.follow(&mut follow);
+            heard(&push_out, 1)[0].reply.follow(&mut follow);
+            assert_eq!(
+                follow.mark(),
+                Some(zr_core::Mark::whole(at(0, 5))),
+                "{offer}"
+            );
+        }
+
+        // Verify NotLeader capability strip is independent of marks.
+        assert!(say(&mut f, 1, &Message::command(2, "set", "k", "")).is_empty());
+        let _ = f.gateway.take();
+        let ref_out = f.reply(2, Reply::Refused(not_leader.clone()));
+        let want_code = if keeps_not_leader {
+            RefusalCode::NotLeader
+        } else {
+            RefusalCode::Stopped
+        };
+        assert!(
+            matches!(&heard(&ref_out, 1)[0].reply, Reply::Refused(r) if r.code == want_code),
+            "{offer}"
+        );
+    }
+
+    // Resume twin: a client that read tag 7 on zr.v2 (Follow -> (5, whole)) reconnects
+    // on zr.v3 sending HAS_MARK (5, whole), replaying record 6 from its start.
+    let mut f = Fixture::plain();
+    let mut req = upgrade();
+    req.headers.remove("sec-websocket-protocol");
+    req.headers.push("sec-websocket-protocol", "zr.v3");
+    let _ = accepted(f.request(1, req), 1);
+    let resume = Message::subscribe(1, "room").with_after(zr_core::Mark::whole(at(0, 5)));
+    assert!(say(&mut f, 1, &resume).is_empty());
+    let submitted = f.gateway.take();
+    assert_eq!(submitted.len(), 1);
+    assert_eq!(
+        submitted[0].after_mark(),
+        Some(zr_core::Mark::whole(at(0, 5)))
+    );
+}
+
+#[test]
+fn a_zr_v2_session_that_sends_a_mark_is_refused_unsupported() {
+    for offer in ["zr.v1", "zr.v2"] {
+        let mut f = Fixture::plain();
+        let mut req = upgrade();
+        req.headers.remove("sec-websocket-protocol");
+        req.headers.push("sec-websocket-protocol", offer);
+        let resp = accepted(f.request(1, req), 1);
+        assert_eq!(field(&resp, "sec-websocket-protocol"), Some(offer));
+
+        let marked = Message::subscribe(9, "room").with_after(zr_core::Mark::index(at(0, 4), 1));
+        let out = say(&mut f, 1, &marked);
+        assert!(
+            f.gateway.take().is_empty(),
+            "marked subscribe on {offer} must not reach gateway"
+        );
+        let replies = heard(&out, 1);
+        assert_eq!(replies.len(), 1, "{offer}");
+        assert_eq!(replies[0].request, 9, "{offer}");
+        assert!(
+            matches!(&replies[0].reply, Reply::Refused(r) if r.code == RefusalCode::Unsupported),
+            "{offer}: {replies:?}"
+        );
+    }
 }

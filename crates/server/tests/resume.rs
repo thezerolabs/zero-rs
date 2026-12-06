@@ -140,6 +140,7 @@ fn an_event_stream_resumes_after_the_last_event_id_or_the_position_asked_for() {
     let handle = runtime.handle();
     let positions: Vec<Position> = (1..=20).map(|n| deposit(&handle, "erin", n)).collect();
     let id = |position: &Position| format!("{}:{}", position.partition, position.lsn.0);
+    let fact_id = |position: &Position| format!("{}:{}:0", position.partition, position.lsn.0);
 
     // A browser that reconnects sends the address it first opened and the
     // id of the last event it got, which wins.
@@ -150,7 +151,9 @@ fn an_event_stream_resumes_after_the_last_event_id_or_the_position_asked_for() {
         id(&positions[4]),
     );
     let (stream, ids, data) = events(addr, &request, "deposited 20\n");
-    assert_eq!(ids, positions[5..].iter().map(id).collect::<Vec<_>>());
+    let mut want_ids = vec![id(&positions[4])];
+    want_ids.extend(positions[5..].iter().map(fact_id));
+    assert_eq!(ids, want_ids);
     assert_eq!(
         data,
         (6..=20)
@@ -165,7 +168,9 @@ fn an_event_stream_resumes_after_the_last_event_id_or_the_position_asked_for() {
         id(&positions[17]),
     );
     let (mut stream, ids, data) = events(addr, &request, "deposited 20\n");
-    assert_eq!(ids, positions[18..].iter().map(id).collect::<Vec<_>>());
+    let mut want_ids = vec![id(&positions[17])];
+    want_ids.extend(positions[18..].iter().map(fact_id));
+    assert_eq!(ids, want_ids);
     assert_eq!(data, ["deposited 19", "deposited 20"]);
 
     // Then what is published from now on.
@@ -174,7 +179,7 @@ fn an_event_stream_resumes_after_the_last_event_id_or_the_position_asked_for() {
     assert!(
         text.contains(&format!(
             "id: {}\nevent: push\ndata: deposited 21\n",
-            id(&live)
+            fact_id(&live)
         )),
         "{text}"
     );

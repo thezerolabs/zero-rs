@@ -64,7 +64,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use zr_core::{Lsn, Nanos, Position, Refusal, RefusalCode};
+use zr_core::{Lsn, Nanos, Place, Position, Refusal, RefusalCode};
 use zr_gateway::{Budget, Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
 use zr_http::{
     EventStream, Filtered, HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, Lagging,
@@ -393,6 +393,14 @@ struct Feed {
     ending: Option<RequestId>,
     /// Where it is to be made again after, if it is.
     again: Option<Again>,
+    /// Whether at least one push has been delivered since the last
+    /// `Subscribed`, for attaching terminal ids to immediate `lagged` events.
+    pushed: bool,
+    /// Pre-encoded `@<run>` suffix from the last `Subscribed`, copied onto
+    /// every event id on an unfiltered single-subscription stream.
+    run_tag: [u8; sse::MAX_RUN_TAG_LEN],
+    /// Valid prefix length in `run_tag`.
+    run_tag_len: u8,
 }
 
 /// A subscription of an event stream that is to be made again after a
@@ -1092,6 +1100,9 @@ impl GatewayHandler {
                             floor: floors && after.is_none(),
                             ending: None,
                             again: None,
+                            pushed: false,
+                            run_tag: [0u8; sse::MAX_RUN_TAG_LEN],
+                            run_tag_len: 0,
                         },
                         after,
                     )),
@@ -1406,15 +1417,44 @@ impl GatewayHandler {
         // before its response has begun.
         let mut over = false;
         let mut failure = None;
+        let plain_marks = events.stream.filter.is_none() && events.feeds.len() == 1;
         match reply {
             Reply::Subscribed { mark } => {
                 let position = mark.position();
                 events.answered(index);
+                {
+                    let feed = &mut events.feeds[index];
+                    if !events.started {
+                        feed.pushed = false;
+                    }
+                    feed.run_tag_len = match mark.run {
+                        Some(run) if plain_marks => {
+                            sse::encode_run_tag(run, &mut feed.run_tag) as u8
+                        }
+                        _ => 0,
+                    };
+                }
                 match self.rewind(&mut events, index, position, gateway) {
                     // A subscription that resumes, or was pushed to
                     // already, has got as far as it says.
                     Ok(false) => {
                         events.at[index].get_or_insert(position);
+                        if plain_marks && !events.started {
+                            let mut id = std::mem::take(&mut self.ids);
+                            id.clear();
+                            let feed = &events.feeds[index];
+                            let run_tag = &feed.run_tag[..usize::from(feed.run_tag_len)];
+                            sse::write_place_id(
+                                mark.place,
+                                run_tag,
+                                events.stream.event_ids,
+                                &mut id,
+                            );
+                            if sendable(&id) {
+                                sse::id_only(&mut data, &id);
+                            }
+                            self.ids = id;
+                        }
                     }
                     Ok(true) => {}
                     Err(_) => over = true,
@@ -1429,7 +1469,7 @@ impl GatewayHandler {
                 match self.rewind(&mut events, index, position, gateway) {
                     Ok(false) => {
                         (fresh, over) =
-                            self.push(&mut events, index, position, &body, &mut data, gateway);
+                            self.push(&mut events, index, place, &body, &mut data, gateway);
                     }
                     Ok(true) => {}
                     Err(_) => over = true,
@@ -1438,6 +1478,7 @@ impl GatewayHandler {
             Reply::Lagged { position, .. } => {
                 // The gateway has let the subscription go.
                 let feed = &mut events.feeds[index];
+                let pushed = feed.pushed;
                 feed.held = false;
                 feed.floor = false;
                 match events.stream.lagging {
@@ -1460,7 +1501,11 @@ impl GatewayHandler {
                     }
                     Lagging::Resume => over = true,
                     _ => {
-                        sse::lagged(&mut data, position);
+                        if plain_marks && !pushed {
+                            sse::lagged_terminal(&mut data, position);
+                        } else {
+                            sse::lagged(&mut data, position);
+                        }
                         over = true;
                     }
                 }
@@ -1518,13 +1563,15 @@ impl GatewayHandler {
         &mut self,
         events: &mut Events,
         index: usize,
-        position: Position,
+        place: Place,
         body: &[u8],
         data: &mut Vec<u8>,
         gateway: &mut dyn Dispatch,
     ) -> (bool, bool) {
+        let position = place.position();
         events.at[index] = Some(position);
         events.feeds[index].resuming = false;
+        events.feeds[index].pushed = true;
         let mut filtered = std::mem::take(&mut self.filtered);
         filtered.clear();
         let mut id = std::mem::take(&mut self.ids);
@@ -1538,6 +1585,11 @@ impl GatewayHandler {
             Filtered::Send(sent) => {
                 match &events.stream.filter {
                     Some(filter) => filter.id(&events.at, &mut id),
+                    None if events.feeds.len() == 1 => {
+                        let feed = &events.feeds[index];
+                        let run_tag = &feed.run_tag[..usize::from(feed.run_tag_len)];
+                        sse::write_place_id(place, run_tag, events.stream.event_ids, &mut id);
+                    }
                     None => event_id(&events.at, &mut id),
                 }
                 if sendable(&id) {

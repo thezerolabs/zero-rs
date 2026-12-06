@@ -69,11 +69,16 @@
 //! * An event stream ends after a `lagged` event, or after a `refused`
 //!   event if the gateway ends the subscription with a refusal.
 //! * A subscription resumes from `Last-Event-ID`, which a browser sends on
-//!   its own when it reconnects: what was published after that event comes
-//!   first, read from the log, then the live items. A subscription whose
-//!   events the log no longer holds ends at once with `lagged`; the client
-//!   then reads the state again and subscribes after its position, with
-//!   `after`, from a new event source so that the old id is not sent again.
+//!   its own when it reconnects: what was published after that event's mark
+//!   (`<partition>:<lsn>[:<fact>][@<run>]`) comes first, read from the log,
+//!   then the live items. The stream begins with an id-only block carrying the
+//!   `Subscribed` mark, so a stream lost before its first event still resumes
+//!   after it. A `lagged` event with no push since `Subscribed` carries a
+//!   terminal id `<partition>:<lsn>!`, and a request presenting that id is
+//!   answered 204 No Content so `EventSource` stops instead of looping; the
+//!   client reads the state again and opens a new event source after its
+//!   position. [`PlainConfig::event_ids`] switches to whole-record compatible
+//!   ids (`<partition>:<lsn>`) during upgrade and rollback windows.
 //! * Until the handler has been told the time once, `next_timeout` answers
 //!   zero, which asks the framing layer to call `tick` as soon as it can.
 //! * Tables are ordered maps, so that what the handler sends does not depend
@@ -92,6 +97,6 @@ pub mod ws;
 
 pub use error::{error_response, refusal_name, refusal_response, refusal_status};
 pub use handler::{GatewayHandler, WebLimits, WebTally, upgrade_required};
-pub use plain::{MediaType, PlainBinding, PlainConfig};
+pub use plain::{EventIds, MediaType, ParsedId, PlainBinding, PlainConfig, parse_mark};
 pub use policy::{OriginPolicy, PolicyError};
 pub use router::Router;

@@ -401,7 +401,7 @@ fn a_subscription_with_two_pushes() {
         s.text(),
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-store\r\n\
-             {DATE}transfer-encoding: chunked\r\n\r\n"
+             {DATE}transfer-encoding: chunked\r\n\r\n9\r\nid: 0:4\n\n\r\n"
         )
     );
 

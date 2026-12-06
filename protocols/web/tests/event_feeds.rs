@@ -404,7 +404,7 @@ fn a_position_the_gateway_cannot_resume_after_is_subscribed_again_from_now() {
         ),
         1,
     );
-    assert!(response.body.is_empty());
+    assert_eq!(&response.body[..], b"id: 0:20\n\n");
     assert_eq!(
         events(f.reply(2, push("a", at(0, 21), b"y")), 1).0,
         "id: 0:21\nevent: push\ndata: y\n\n"

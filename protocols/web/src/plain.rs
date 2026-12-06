@@ -32,11 +32,12 @@
 //!   deployment's routing seed (see [`IdemDomain::Http`]);
 //! * for a query, `after=<partition>:<lsn>`, to be answered only once that
 //!   position has been applied;
-//! * for a subscription, `after=<partition>:<lsn>`, or a `last-event-id`
-//!   header field with the id of the last event received, to get first
-//!   every item published for the key after that position, read from the
+//! * for a subscription, `after=<partition>:<lsn>[:<fact>][@<run>]`, or a
+//!   `last-event-id` header field with the id of the last event received, to
+//!   get first every item published for the key after that mark, read from the
 //!   log. When both are there, `last-event-id` is the one used: a client
-//!   that reconnects sends it with the newest id it has.
+//!   that reconnects sends it with the newest id it has. A terminal id
+//!   `<partition>:<lsn>!` is answered `204 No Content`.
 //!
 //! Replies become responses like this:
 //!
@@ -57,18 +58,21 @@
 //! WebSocket with code 1003, one that cannot be decoded with code 1007.
 //!
 //! A client that reads every refusal code this version sends, code 13,
-//! `NotLeader`, among them, offers [`SUBPROTOCOL_V2`] as well, before
-//! [`SUBPROTOCOL`]; the server then confirms it, and sends that code as it
-//! is. A client that does not, as a client of zero-rs 0.2 does not, is sent
-//! `Stopped` in its place, as
-//! [`zr_gateway::codec::for_older_client`] says (D360).
+//! `NotLeader`, among them, offers [`SUBPROTOCOL_V2`] before [`SUBPROTOCOL`];
+//! one that also reads numbered pushes and resume marks (tags 12 and 13, flag
+//! bit 2) offers [`SUBPROTOCOL_V3`] first. The server confirms the newest one
+//! offered, replaces `NotLeader` with `Stopped` when `zr.v2` or `zr.v3` was
+//! not negotiated, strips tags 12 and 13 to 7 and 5 when `zr.v3` was not
+//! negotiated, and refuses any mark sent on a non-`zr.v3` session with
+//! `Unsupported`.
 
 use std::fmt;
 use std::str::FromStr;
 
 use bytes::Bytes;
-use zr_core::{BlobRef, IdemDomain, Lsn, Position};
-use zr_gateway::{ConnInfo, Kind, Message, Outbound, Reply, codec};
+use zr_core::{BlobRef, Fact, IdemDomain, Lsn, Mark, Place, Position, Refusal, RefusalCode};
+use zr_gateway::{After, ConnInfo, Kind, Message, Outbound, Reply, codec};
+pub use zr_http::EventIds;
 use zr_http::{
     EventStream, Headers, HttpBinding, HttpRequest, HttpResponse, State, Step, WsAction, WsSession,
     percent_decode,
@@ -77,7 +81,7 @@ use zr_http::{
 use crate::error::{error_response, refusal_response};
 use crate::handler::upgrade_required;
 use crate::policy::PolicyError;
-use crate::sse::position_text;
+use crate::sse::{self, position_text};
 use crate::ws::close;
 
 /// The WebSocket subprotocol of the plain binding: gateway messages in their
@@ -90,6 +94,20 @@ const PUSH: &str = "push";
 /// [`SUBPROTOCOL`], and every refusal code this version sends: a client
 /// that offers it reads code 13, `NotLeader`, and its hint (D360).
 pub const SUBPROTOCOL_V2: &str = "zr.v2";
+
+/// [`SUBPROTOCOL_V2`], plus numbered pushes and resume marks (tags 12 and 13,
+/// and message flag bit 2).
+pub const SUBPROTOCOL_V3: &str = "zr.v3";
+
+/// What [`parse_mark`] reads from a `Last-Event-ID` header or subscription
+/// `after` parameter.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ParsedId {
+    /// A resume mark (`<partition>:<lsn>[:<fact>][@<run>]`).
+    Mark(Mark),
+    /// A terminal gap id (`<partition>:<lsn>!`), answered `204 No Content`.
+    Terminal(Position),
+}
 
 /// Settings of the plain binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +128,9 @@ pub struct PlainConfig {
     /// regard to case: parameters, `; charset=utf-8`, are left out of the
     /// setting and of what a client sends.
     pub command_content_type: Option<MediaType>,
+    /// How event ids on `GET /sub` are written: full marks by default, or
+    /// whole-record compatible ids during upgrade and rollback windows.
+    pub event_ids: EventIds,
 }
 
 /// A media type, `type/subtype`, without its parameters and in lowercase:
@@ -185,6 +206,7 @@ impl Default for PlainConfig {
             max_blob: 16 * 1024 * 1024,
             content_type: "application/octet-stream".to_string(),
             command_content_type: None,
+            event_ids: EventIds::Marks,
         }
     }
 }
@@ -198,6 +220,7 @@ pub struct PlainBinding {
     max_blob: usize,
     content_type: Bytes,
     command_content_type: Option<MediaType>,
+    event_ids: EventIds,
 }
 
 impl PlainBinding {
@@ -208,6 +231,7 @@ impl PlainBinding {
             max_blob: config.max_blob,
             content_type: Bytes::from(config.content_type),
             command_content_type: config.command_content_type,
+            event_ids: config.event_ids,
         }
     }
 
@@ -403,20 +427,25 @@ impl HttpBinding for PlainBinding {
             Route::Subscribe => match method {
                 "GET" => subscribe(&request).map(|message| Step::Events {
                     messages: vec![message],
-                    stream: EventStream::new(PUSH),
+                    stream: EventStream::new(PUSH).with_event_ids(self.event_ids),
                 }),
                 _ => Err(not_allowed("GET")),
             },
             Route::Socket => match method {
                 "GET" | "CONNECT" if request.wants_websocket() => {
                     let credential = bearer_token(&request.headers);
-                    let reads_not_leader = request
+                    let reads_marks = request
                         .headers
-                        .has_token("sec-websocket-protocol", SUBPROTOCOL_V2);
+                        .has_token("sec-websocket-protocol", SUBPROTOCOL_V3);
+                    let reads_not_leader = reads_marks
+                        || request
+                            .headers
+                            .has_token("sec-websocket-protocol", SUBPROTOCOL_V2);
                     Ok(Step::WebSocket {
                         session: Box::new(PlainSession {
                             credential,
                             reads_not_leader,
+                            reads_marks,
                         }),
                     })
                 }
@@ -500,28 +529,37 @@ fn subscribe(request: &HttpRequest) -> Result<Message, HttpResponse> {
         return Err(bad_request("a subscription needs a key"));
     };
     let mut message = Message::subscribe(0, key).with_credential(bearer_token(&request.headers));
-    message.after = resume_after(request)?.map(zr_gateway::After::Position);
+    message.after = resume_after(request)?.map(|mark| {
+        if mark.fact().is_whole() && mark.run.is_none() {
+            After::Position(mark.position())
+        } else {
+            After::Mark(Box::new(mark))
+        }
+    });
     Ok(message)
 }
 
-/// The position a subscription catches up from, if it asks for one: the id
-/// in `last-event-id`, or else the `after` query parameter.
+/// The mark a subscription catches up from, if it asks for one: the id in
+/// `last-event-id`, or else the `after` query parameter.
 ///
 /// A client that reconnects sends the id of the last event it got in
 /// `last-event-id`, along with the address it first opened, `after` and
-/// all. The id is the newer of the two, so it wins.
-fn resume_after(request: &HttpRequest) -> Result<Option<Position>, HttpResponse> {
+/// all. The id is the newer of the two, so it wins. A terminal id
+/// `<partition>:<lsn>!` ends the stream with `204 No Content`.
+fn resume_after(request: &HttpRequest) -> Result<Option<Mark>, HttpResponse> {
     if let Some(id) = request.headers.get("last-event-id") {
-        return match parse_position(id.trim_ascii()) {
-            Some(position) => Ok(Some(position)),
+        return match parse_mark(id.trim_ascii()) {
+            Some(ParsedId::Mark(mark)) => Ok(Some(mark)),
+            Some(ParsedId::Terminal(_)) => Err(HttpResponse::new(204)),
             None => Err(bad_request(
-                "last-event-id must be the id of an event: <partition>:<lsn>",
+                "last-event-id must be the id of an event: <partition>:<lsn>[:<fact>][@<run>]",
             )),
         };
     }
     match request.query_param("after") {
-        Some(after) => match parse_position(&after) {
-            Some(position) => Ok(Some(position)),
+        Some(after) => match parse_mark(&after) {
+            Some(ParsedId::Mark(mark)) => Ok(Some(mark)),
+            Some(ParsedId::Terminal(_)) => Err(HttpResponse::new(204)),
             None => Err(bad_request("after must be <partition>:<lsn>")),
         },
         None => Ok(None),
@@ -605,6 +643,36 @@ pub fn parse_position(text: &[u8]) -> Option<Position> {
     })
 }
 
+/// Reads an event id written as `<partition>:<lsn>[:<fact>][@<run>]`, or a
+/// terminal gap id written as `<partition>:<lsn>!`.
+pub fn parse_mark(text: &[u8]) -> Option<ParsedId> {
+    if let Some(body) = text.strip_suffix(b"!") {
+        return parse_position(body).map(ParsedId::Terminal);
+    }
+    let (left, run) = match text.iter().position(|&b| b == b'@') {
+        Some(at) => (&text[..at], Some(sse::decode_run_text(&text[at + 1..])?)),
+        None => (text, None),
+    };
+    let first = left.iter().position(|&b| b == b':')?;
+    let partition = u32::try_from(parse_decimal(&left[..first])?).ok()?;
+    let rest = &left[first + 1..];
+    let place = match rest.iter().position(|&b| b == b':') {
+        Some(second) => {
+            let lsn = Lsn(parse_decimal(&rest[..second])?);
+            let fact = u32::try_from(parse_decimal(&rest[second + 1..])?).ok()?;
+            if fact > Fact::MAX_INDEX {
+                return None;
+            }
+            Place::index(Position { partition, lsn }, fact)
+        }
+        None => {
+            let lsn = Lsn(parse_decimal(rest)?);
+            Place::whole(Position { partition, lsn })
+        }
+    };
+    Some(ParsedId::Mark(Mark::new(place, run)))
+}
+
 /// The id of a blob as the plain binding writes it: 64 hex digits, a hyphen
 /// and the length in decimal.
 pub fn blob_id(blob: &BlobRef) -> String {
@@ -636,15 +704,22 @@ struct PlainSession {
     /// The bearer token of the request that opened the WebSocket: the
     /// credential of every message that carries none of its own.
     credential: Bytes,
-    /// The client offered [`SUBPROTOCOL_V2`]: it reads every refusal code.
+    /// The client offered [`SUBPROTOCOL_V2`] or [`SUBPROTOCOL_V3`]: it reads
+    /// every refusal code.
     reads_not_leader: bool,
+    /// The client offered [`SUBPROTOCOL_V3`]: it reads tags 12 and 13 and may
+    /// send message flag bit 2 (`HAS_MARK`).
+    reads_marks: bool,
 }
 
 impl WsSession for PlainSession {
     fn subprotocol(&self) -> Option<&str> {
-        Some(match self.reads_not_leader {
-            true => SUBPROTOCOL_V2,
-            false => SUBPROTOCOL,
+        Some(if self.reads_marks {
+            SUBPROTOCOL_V3
+        } else if self.reads_not_leader {
+            SUBPROTOCOL_V2
+        } else {
+            SUBPROTOCOL
         })
     }
 
@@ -658,6 +733,14 @@ impl WsSession for PlainSession {
         }
         match codec::decode_message(&data) {
             Ok(mut message) => {
+                if !self.reads_marks && message.after.as_ref().is_some_and(After::is_mark) {
+                    let refusal = Refusal::new(
+                        RefusalCode::Unsupported,
+                        "resume marks require WebSocket subprotocol zr.v3",
+                    );
+                    self.on_outbound(Outbound::new(message.request, Reply::Refused(refusal)), out);
+                    return;
+                }
                 if message.credential.is_empty() {
                     message.credential = self.credential.clone();
                 }
@@ -675,8 +758,13 @@ impl WsSession for PlainSession {
             true => None,
             false => codec::for_older_client(&outbound),
         };
+        let current = older.as_ref().unwrap_or(&outbound);
+        let stripped = match self.reads_marks {
+            true => None,
+            false => codec::without_marks(current),
+        };
         let mut data = Vec::new();
-        codec::encode_outbound(older.as_ref().unwrap_or(&outbound), &mut data);
+        codec::encode_outbound(stripped.as_ref().unwrap_or(current), &mut data);
         out.push(WsAction::Send {
             data: data.into(),
             binary: true,
@@ -1082,7 +1170,7 @@ mod tests {
         assert_eq!(events(reconnect).after_position(), Some(at(0, 7)));
         assert_eq!(events(request("GET", "/sub?key=room-9")).after, None);
 
-        for id in ["", "7", "x:1", "1:2:3", "1:-2"] {
+        for id in ["", "7", "x:1", "1:2:3:4", "1:-2", "1:2@", "1:2:3!"] {
             let response = responded(with(
                 request("GET", "/sub?key=room-9&after=3:42"),
                 &[("last-event-id", id)],
@@ -1090,7 +1178,7 @@ mod tests {
             assert_eq!(response.status, 400, "{id:?}");
             assert_eq!(
                 body_text(&response),
-                "{\"error\":\"badmessage\",\"detail\":\"last-event-id must be the id of an event: <partition>:<lsn>\"}"
+                "{\"error\":\"badmessage\",\"detail\":\"last-event-id must be the id of an event: <partition>:<lsn>[:<fact>][@<run>]\"}"
             );
         }
         for after in ["", "7", "x:1"] {
@@ -1150,6 +1238,7 @@ mod tests {
         let mut session = PlainSession {
             credential: Bytes::from_static(b"upgrade-token"),
             reads_not_leader: false,
+            reads_marks: false,
         };
         let mut out = Vec::new();
 
@@ -1178,6 +1267,7 @@ mod tests {
         let mut session = PlainSession {
             credential: Bytes::new(),
             reads_not_leader: false,
+            reads_marks: false,
         };
         let mut out = Vec::new();
         session.on_message(Bytes::from_static(b"hello"), false, &mut out);
@@ -1204,6 +1294,7 @@ mod tests {
         let mut session = PlainSession {
             credential: Bytes::new(),
             reads_not_leader: false,
+            reads_marks: false,
         };
         let outbound = Outbound {
             request: 7,

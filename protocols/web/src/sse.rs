@@ -20,9 +20,13 @@
 //! subscription, the position of the item.
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use zr_core::Position;
-use zr_http::HttpResponse;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use zr_core::{Mark, Place, Position, Run, mark};
+use zr_http::{EventIds, HttpResponse};
+
+/// Longest encoded `@<run>` suffix: `'@'` plus unpadded base64url of at most
+/// 27 bytes (1 byte kind + 10 bytes varint floor + 8 bytes id + 8 bytes hash).
+pub const MAX_RUN_TAG_LEN: usize = 37;
 
 /// The comment sent now and then so that an idle stream is not taken for a
 /// dead one.
@@ -132,10 +136,91 @@ fn push_body(out: &mut Vec<u8>, name: &str, data: &[u8]) {
 }
 
 /// Appends the event that says the subscription was dropped because the
-/// client fell behind. Its data is the last position that was pushed. The
-/// stream ends after it.
+/// client fell behind. Its data is the position the server named, with no id
+/// so a reconnecting client keeps its last push's id. The stream ends after it.
 pub fn lagged(out: &mut Vec<u8>, position: Position) {
     event(out, None, "lagged", position_text(position).as_bytes());
+}
+
+/// Appends a terminal `lagged` event carrying id `<partition>:<lsn>!`, sent
+/// when no push arrived since the stream's last `Subscribed`. A client that
+/// reconnects with this id is answered 204 No Content instead of looping.
+pub fn lagged_terminal(out: &mut Vec<u8>, position: Position) {
+    let text = position_text(position);
+    let mut id = String::with_capacity(text.len() + 1);
+    id.push_str(&text);
+    id.push('!');
+    event(out, Some(&id), "lagged", text.as_bytes());
+}
+
+/// Encodes `run` as `@<unpadded-base64url>` into `out` and returns the bytes
+/// written. A stream calls this once per `Subscribed` and copies the slice on
+/// every event.
+pub fn encode_run_tag(run: Run, out: &mut [u8; MAX_RUN_TAG_LEN]) -> usize {
+    let mut raw = Vec::with_capacity(27);
+    mark::encode_run(run, &mut raw);
+    out[0] = b'@';
+    let written = URL_SAFE_NO_PAD
+        .encode_slice(&raw, &mut out[1..])
+        .expect("MAX_RUN_TAG_LEN holds the largest run token");
+    1 + written
+}
+
+/// Decodes an unpadded base64url `<run>` token (without the leading `@`).
+pub fn decode_run_text(text: &[u8]) -> Option<Run> {
+    if text.is_empty() || text.len() > MAX_RUN_TAG_LEN - 1 {
+        return None;
+    }
+    let mut raw = [0u8; 32];
+    let len = URL_SAFE_NO_PAD.decode_slice(text, &mut raw).ok()?;
+    let (run, used) = mark::decode_run(&raw[..len]).ok()?;
+    (used == len).then_some(run)
+}
+
+/// Appends the event id for `place` with pre-encoded `run_tag` (`b""` or
+/// `b"@..."`) under `mode`. Allocates nothing beyond `out`.
+pub fn write_place_id(place: Place, run_tag: &[u8], mode: EventIds, out: &mut Vec<u8>) {
+    match mode {
+        EventIds::Compatible => {
+            zr_http::position_text(place.compatible_position(), out);
+        }
+        EventIds::Marks => {
+            zr_http::position_text(place.position(), out);
+            if let Some(fact) = place.fact().as_index() {
+                out.push(b':');
+                write_u32(fact, out);
+            }
+            out.extend_from_slice(run_tag);
+        }
+    }
+}
+
+/// Appends the event id for `mark` under `mode`.
+pub fn write_mark_id(mark: Mark, mode: EventIds, out: &mut Vec<u8>) {
+    let mut buf = [0u8; MAX_RUN_TAG_LEN];
+    let run_tag = match (mode, mark.run) {
+        (EventIds::Marks, Some(run)) => {
+            let len = encode_run_tag(run, &mut buf);
+            &buf[..len]
+        }
+        _ => &[],
+    };
+    write_place_id(mark.place, run_tag, mode, out);
+}
+
+/// Writes `value` in ASCII decimal without allocating.
+fn write_u32(mut value: u32, out: &mut Vec<u8>) {
+    let mut digits = [0u8; 10];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[i..]);
 }
 
 /// Appends a comment, which a reader of events ignores.
