@@ -353,7 +353,7 @@ pub(super) fn walk(
         && let Some(entry) = kept.iter_mut().find(|e| e.relabelled)
     {
         relabel_kept = true;
-        if mark_read.set.contains(&from) {
+        if mark_read.set.contains(&from) || mark_read.set.contains(&after) {
             let bytes = read_all(&*dir.open(&batch_file(from))?)?;
             match copy_into_part(dir, after, None, &bytes) {
                 Ok(copied_len) => {

@@ -1380,7 +1380,8 @@ impl SegmentStore {
                     scan.header.is_some()
                         || scan.items.iter().any(|it| {
                             (si < last.seg || it.at < last.at)
-                                && matches!(it.kind, ItemKind::Mark(_) | ItemKind::Frame { .. })
+                                && (matches!(&it.kind, ItemKind::Mark(m) if !m.open)
+                                    || matches!(it.kind, ItemKind::Frame { .. }))
                         })
                 });
                 if fixed && let Some(end) = park::headed_end(&*park, raw_last.first)? {
@@ -2463,7 +2464,7 @@ impl SegmentStore {
         {
             let from = entries[i].0;
             let to = base.saturating_add(1);
-            let was_marked = self.disk.park_mark.contains(from);
+            let was_marked = self.disk.park_mark.contains(from) || self.disk.park_mark.contains(to);
             let mark = was_marked || self.disk.should_mark_park(true, to);
             ios.push(Io::ParkRename {
                 from,
@@ -3174,6 +3175,59 @@ impl SegmentStore {
             .then_some(sb.commit_chain_hash)
     }
 
+    /// Whether units `from..to` of segment `seq` hold at least one non-zero
+    /// byte. Returns `false` if the segment file cannot be read.
+    fn seg_has_nonzero(&self, seq: u64, from: u32, to: u32) -> bool {
+        if from >= to {
+            return false;
+        }
+        let Ok(file) = self.disk.dir.open(&segment_file(seq)) else {
+            return false;
+        };
+        let shape = self.disk.shape;
+        let mut buf = vec![0u8; shape.unit()];
+        for unit in from..to {
+            match read_full(&*file, shape.at(unit), &mut buf) {
+                Ok(true) if buf.iter().any(|&b| b != 0) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// When trimming the log's first batch (headerless, possibly anchored only
+    /// by loose non-zero units ahead of the first whole item) shrinks its run
+    /// or cuts away its cross-segment tail, durably writes a non-zero loose
+    /// unit at `batch.at` if `batch.at..cut_at` is all zeros so restart recovery
+    /// still retains the run.
+    fn ensure_floored_stray(
+        &self,
+        kept_si: usize,
+        kept_bi: usize,
+        cut_at: u32,
+        after: u64,
+        ios: &mut Vec<Io>,
+    ) {
+        if after <= self.base || self.batch_before(kept_si, kept_bi).is_some() {
+            return;
+        }
+        let batch = self.segs[kept_si].batches[kept_bi];
+        let shrinks = batch.units == 0 || cut_at < batch.at.saturating_add(batch.units);
+        if !shrinks {
+            return;
+        }
+        let seq = self.segs[kept_si].seq;
+        let end = cut_at.min(self.disk.shape.segment_units);
+        if !self.seg_has_nonzero(seq, batch.at, end) {
+            ios.push(Io::Write {
+                seq,
+                at: batch.at,
+                bytes: vec![0xffu8; self.disk.shape.unit()],
+            });
+        }
+    }
+
     /// Chooses the unit where a trimmed headerless batch's closing end marks
     /// begin, staying at `batch.at + batch.units` whenever two mark units fit
     /// and leaving at least one loose unit at `batch.at` otherwise.
@@ -3298,6 +3352,7 @@ impl SegmentStore {
                 let overflow_next = cut_at >= n && si + 1 < self.segs.len();
                 let keep = if overflow_next { si + 2 } else { si + 1 };
                 let mut ios = Vec::new();
+                self.ensure_floored_stray(si, bi, cut_at, after, &mut ios);
                 for seq in self.beyond.drain(..).rev() {
                     ios.push(Io::SetLen {
                         seq,
@@ -3343,6 +3398,7 @@ impl SegmentStore {
                     let seq = self.segs[si + 1].seq;
                     self.write_headerless_overflow_marks(seq, after, hash, &mut ios);
                     let seg = &mut self.segs[si + 1];
+                    seg.first = after.saturating_add(1);
                     seg.batches.clear();
                     seg.index = SegIndex::of(seg.seq, seg.first, &seg.batches, n as usize);
                 }
@@ -3404,6 +3460,14 @@ impl SegmentStore {
             (None, false, base_keep)
         };
         let mut ios = Vec::new();
+        if let Some((kept_si, cut_at)) = kept_cut {
+            let kept_bi = if stays {
+                bi - 1
+            } else {
+                self.segs[kept_si].batches.len() - 1
+            };
+            self.ensure_floored_stray(kept_si, kept_bi, cut_at, after, &mut ios);
+        }
         // The files after an open end go first, highest first: they follow
         // every segment.
         for seq in self.beyond.drain(..).rev() {
@@ -3469,6 +3533,7 @@ impl SegmentStore {
                 let seq = self.segs[kept_si + 1].seq;
                 self.write_headerless_overflow_marks(seq, last.unwrap_or(0), hash, &mut ios);
                 let seg = &mut self.segs[kept_si + 1];
+                seg.first = after.saturating_add(1);
                 removed += seg.batches.len();
                 seg.batches.clear();
                 seg.index = SegIndex::of(seg.seq, seg.first, &seg.batches, n as usize);
@@ -13225,7 +13290,7 @@ mod tests {
         // closed by an intact mark (through = 5) in segment 2 with no later batch.
         {
             let disk = formatted(1492);
-            let n = 12u32;
+            let n = 11u32;
             let shape = Shape::new(UNIT as u32, n, SECRET, 9).unwrap();
             let (mut store, _, _) = boot_n(&disk, n);
             let (f1, h1) = frame(1, 0, b"one");
@@ -13699,13 +13764,19 @@ mod tests {
         drop(s);
 
         let log = disk.dir(LOG);
-        // Segment 1: full-sized, headerless, all zeros (no header, mark, or frame).
+        // Segment 1: full-sized and headerless with only an unanchored closing
+        // open mark (`open = true, end = n * UNIT`), so it is neither drained
+        // as an empty file nor opens `walk.loose` in segment 0, leaving the
+        // open tail in segment 1 (`last.seg == 1`) with no valid anchor before it.
         let mut seg1 = log.create(&segment_file(1)).unwrap();
         seg1.set_len(u64::from(n) * UNIT).unwrap();
+        let mut unanchored_open = Vec::new();
+        mark(shape, 1, 1, n, 3, 0, true).encode(shape.layout, &mut unanchored_open);
+        seg1.write_at(UNIT, &unanchored_open).unwrap();
         seg1.sync().unwrap();
         drop(seg1);
         // Segment 2: headerless, loose non-zero bytes at unit 1, open mark for
-        // position 5 at unit 2 (no anchor strictly before `(1, 1)`).
+        // position 5 at unit 2 (no header, frame, or closed mark before `(1, 1)`).
         let mut seg2 = log.create(&segment_file(2)).unwrap();
         seg2.set_len(u64::from(n) * UNIT).unwrap();
         seg2.write_at(UNIT, &[0x77u8; UNIT as usize]).unwrap();
@@ -13721,11 +13792,358 @@ mod tests {
         park_at(&disk, 1, Some(&f12));
         disk.crash();
 
-        let (_, found, _) = boot_n(&disk, n);
+        let (store, found, _) = boot_n(&disk, n);
         assert_eq!(
             found_as(&found),
             vec![(5, false, false)],
             "unanchored open tail at 5 in segment 2 must not be closed by leftover 1.frame"
         );
+        let (si, bi) = store.find(5).expect("batch 5 must reside in segment 2");
+        assert_eq!(si, 1);
+        assert_eq!(bi, 0);
+        assert_eq!(store.segs[si].seq, 2);
+    }
+
+    #[test]
+    fn a_relabel_crash_between_cap_mark_swap_and_rename_recovers_with_only_target_marked() {
+        use crate::batches::mark::{MARK_CAP, MARK_COPY_B, encode_mark_sector, read_mark};
+        use zr_io::Faults;
+
+        // Subcase 1: `doubt.mark` is at MARK_CAP holding `after = 7` (not `from = 5`),
+        // as left by a crash right after `add_replacing(5, 7)` before `rename`.
+        // Under `no_room`, boot must still preserve `7` in `doubt.mark`.
+        {
+            let disk = formatted(1701);
+            let sb = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(6),
+                commit_chain_hash: 0x6,
+                base: Lsn(6),
+                base_chain_hash: 0x6,
+                ..SuperblockState::default()
+            };
+            let mut s = Superblock::open(disk.dir(META)).unwrap();
+            s.write(&sb).unwrap();
+            drop(s);
+
+            park_at(&disk, 5, None);
+            let mut set = BTreeSet::new();
+            set.insert(7);
+            for k in 10..(10 + (MARK_CAP - 1) as u64) {
+                park_at(&disk, k, None);
+                set.insert(k);
+            }
+            assert_eq!(set.len(), MARK_CAP);
+            let park = disk.dir(PARKED);
+            let sector = encode_mark_sector(&set);
+            let mut mf = park.create(MARK).unwrap();
+            mf.write_at(0, &sector).unwrap();
+            mf.write_at(MARK_COPY_B, &sector).unwrap();
+            mf.sync().unwrap();
+            drop(mf);
+            park.sync().unwrap();
+
+            disk.set_room(Some(0));
+            let (_, found, stats) = boot_n(&disk, 16);
+            disk.set_room(None);
+            assert_eq!(found.batches.first().map(|b| b.first), Some(7));
+            assert!(stats.uncopied >= 1);
+            let mr = read_mark(&*park).unwrap();
+            assert_eq!(mr.set.len(), MARK_CAP);
+            assert!(mr.set.contains(&7));
+            assert!(!mr.set.contains(&5));
+        }
+
+        // Subcase 2: with room available and only `after = 7` in `doubt.mark`,
+        // boot copies `5.frame` to `7.frame`, keeps `7` marked on dir-sync error,
+        // and recovers durably across process restart and power cut.
+        let mut forgotten = 0u64;
+        for seed in 0..32u64 {
+            let disk = formatted(1710 + seed);
+            let sb = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(6),
+                commit_chain_hash: 0x6,
+                base: Lsn(6),
+                base_chain_hash: 0x6,
+                ..SuperblockState::default()
+            };
+            let mut s = Superblock::open(disk.dir(META)).unwrap();
+            s.write(&sb).unwrap();
+            drop(s);
+
+            park_at(&disk, 5, None);
+            let park = disk.dir(PARKED);
+            let set: BTreeSet<u64> = [7].into_iter().collect();
+            let sector = encode_mark_sector(&set);
+            let mut mf = park.create(MARK).unwrap();
+            mf.write_at(0, &sector).unwrap();
+            mf.write_at(MARK_COPY_B, &sector).unwrap();
+            mf.sync().unwrap();
+            drop(mf);
+            park.sync().unwrap();
+
+            disk.fail_next_dir_syncs_in(PARKED, 8);
+            let shape = Shape::new(UNIT as u32, 16, SECRET, 9).unwrap();
+            assert!(SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape).is_err());
+            disk.fail_next_dir_syncs_in(PARKED, 0);
+            assert!(read_mark(&*park).unwrap().set.contains(&7));
+            forgotten += u64::from(!disk.durable_names(PARKED).contains(&batch_file(7)));
+
+            disk.crash_process();
+            let (_, after_death, stats) = boot_n(&disk, 16);
+            assert_eq!(found_as(&after_death), vec![(7, false, false)]);
+            assert!(stats.in_doubt >= 1);
+            assert!(disk.durable_names(PARKED).contains(&batch_file(7)));
+
+            disk.set_faults(Faults {
+                crash_keep: (0, 1),
+                crash_tear: (0, 1),
+                crash_scramble: (1, 2),
+                ..Faults::default()
+            });
+            disk.crash();
+            disk.set_faults(Faults::default());
+            let (_, after_crash, _) = boot_n(&disk, 16);
+            assert_eq!(after_crash.batches, after_death.batches);
+        }
+        assert!(
+            forgotten > 0,
+            "expected at least one seed to forget 7.frame"
+        );
+
+        // Subcase 3: runtime Release relabel keeps `to = 7` marked when only `7`
+        // is already present in `park_mark`.
+        {
+            let disk = formatted(1750);
+            park_at(&disk, 5, None);
+            let (mut store, _, _) = boot_n(&disk, 16);
+            store.disk.park_mark.add(&*store.disk.park, 7).unwrap();
+            let sb = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(6),
+                commit_chain_hash: 0x6,
+                base: Lsn(6),
+                base_chain_hash: 0x6,
+                ..SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
+            assert_eq!(store.run(DiskOp::Release { upto: 6 }), DiskDone::Done);
+            assert!(store.disk.park_mark.contains(7));
+            assert!(read_mark(&*disk.dir(PARKED)).unwrap().set.contains(&7));
+            assert!(parked_bytes(&disk, 7).is_some());
+            assert_eq!(parked_bytes(&disk, 5), None);
+        }
+    }
+
+    #[test]
+    fn a_floored_zero_prefixed_headerless_run_keeps_a_nonzero_unit_when_trimmed() {
+        let n = 12u32;
+        let shape = Shape::new(UNIT as u32, n, SECRET, 9).unwrap();
+
+        // Subcase 1: single-segment zero-prefixed run whose only non-zero unit
+        // sits at `n - 1`, cut strictly inside before a valid next segment.
+        {
+            let disk = formatted(1760);
+            let meta = disk.dir(META);
+            meta.remove(SUPERBLOCK_NAME).unwrap();
+            meta.remove(SUPERBLOCK_TWIN_NAME).unwrap();
+            meta.sync().unwrap();
+
+            let h5 = 0x5555u64;
+            let (f6, h6) = frame(6, h5, b"six");
+            let log = disk.dir(LOG);
+            let mut seg1 = log.create(&segment_file(1)).unwrap();
+            seg1.set_len(u64::from(n) * UNIT).unwrap();
+            seg1.write_at(0, &[0x55u8; UNIT as usize]).unwrap();
+            seg1.write_at(u64::from(n - 1) * UNIT, &[0x77u8; UNIT as usize])
+                .unwrap();
+            seg1.sync().unwrap();
+            drop(seg1);
+
+            let mut seg2 = log.create(&segment_file(2)).unwrap();
+            seg2.set_len(u64::from(n) * UNIT).unwrap();
+            let mut buf = Vec::new();
+            ReplicaSegment {
+                seq: 2,
+                first: Lsn(6),
+                size: shape.segment_bytes(),
+                cluster_id: shape.cluster_id,
+                prev_chain_hash: h5,
+            }
+            .encode(shape.layout, &mut buf);
+            mark(shape, 2, 1, 3, 5, h5, false).encode(shape.layout, &mut buf);
+            encode_replica_frame(&mut buf, shape.layout, &f6).unwrap();
+            mark(shape, 2, 3, 4, 6, h6, false).encode(shape.layout, &mut buf);
+            seg2.write_at(0, &buf).unwrap();
+            seg2.sync().unwrap();
+            drop(seg2);
+            log.sync().unwrap();
+
+            let (mut store, found, _) = boot_n(&disk, n);
+            assert_eq!(found_as(&found), vec![(1, false, false), (6, true, true)]);
+            assert_eq!(store.run(DiskOp::Truncate { after: 3 }), DiskDone::Done);
+            assert_eq!(store.last, Some(3));
+            assert!(!store.open);
+            drop(store);
+
+            let (store, found, _) = boot_n(&disk, n);
+            assert_eq!(found_as(&found), vec![(1, false, false)]);
+            assert_eq!(store.last, Some(3));
+            assert!(!store.open);
+        }
+
+        // Subcase 2: cross-segment split run where segment 1 units `1..n` are
+        // all zeros and the sole non-zero loose unit lies in segment 2.
+        {
+            let disk = formatted(1761);
+            let meta = disk.dir(META);
+            meta.remove(SUPERBLOCK_NAME).unwrap();
+            meta.remove(SUPERBLOCK_TWIN_NAME).unwrap();
+            meta.sync().unwrap();
+
+            let log = disk.dir(LOG);
+            let mut seg1 = log.create(&segment_file(1)).unwrap();
+            seg1.set_len(u64::from(n) * UNIT).unwrap();
+            seg1.write_at(0, &[0x55u8; UNIT as usize]).unwrap();
+            seg1.sync().unwrap();
+            drop(seg1);
+
+            let mut seg2 = log.create(&segment_file(2)).unwrap();
+            seg2.set_len(u64::from(n) * UNIT).unwrap();
+            seg2.write_at(0, &[0x56u8; UNIT as usize]).unwrap();
+            seg2.write_at(UNIT, &[0x77u8; UNIT as usize]).unwrap();
+            let mut m = Vec::new();
+            mark(shape, 2, 2, 3, 5, 0x5555, false).encode(shape.layout, &mut m);
+            seg2.write_at(2 * UNIT, &m).unwrap();
+            seg2.sync().unwrap();
+            drop(seg2);
+            log.sync().unwrap();
+
+            let (mut store, found, _) = boot_n(&disk, n);
+            assert_eq!(found_as(&found), vec![(1, false, false)]);
+            assert_eq!(store.segs[0].batches[0].units, 0);
+            assert_eq!(store.last, Some(5));
+            assert_eq!(store.run(DiskOp::Truncate { after: 3 }), DiskDone::Done);
+            assert_eq!(store.last, Some(3));
+            assert!(!store.open);
+            drop(store);
+
+            let (store, found, _) = boot_n(&disk, n);
+            assert_eq!(found_as(&found), vec![(1, false, false)]);
+            assert_eq!(store.last, Some(3));
+            assert!(!store.open);
+        }
+    }
+
+    #[test]
+    fn an_overflow_next_headerless_cut_keeps_segment_first_sorted_for_find_and_reader() {
+        let disk = formatted(1770);
+        let n = 12u32;
+        let shape = Shape::new(UNIT as u32, n, SECRET, 9).unwrap();
+        let (mut store, _, _) = boot_n(&disk, n);
+        let (f1, h1) = frame(1, 0, b"one");
+        let h3 = 0x3333u64;
+        let h5 = 0x5555u64;
+        let (f6, h6) = frame(6, h5, b"six");
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 1,
+                frame: f1.clone(),
+            }),
+            DiskDone::Done
+        );
+        let sb = SuperblockState {
+            cluster_id: 9,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: Lsn(3),
+            commit_chain_hash: h3,
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
+        drop(store);
+
+        let log = disk.dir(LOG);
+        {
+            let mut seg1 = log.open(&segment_file(1)).unwrap();
+            for u in 4..n - 1 {
+                let mut m = Vec::new();
+                mark(shape, 1, u, u + 1, 1, h1, false).encode(shape.layout, &mut m);
+                seg1.write_at(u64::from(u) * UNIT, &m).unwrap();
+            }
+            seg1.write_at(u64::from(n - 1) * UNIT, &[0x5au8; UNIT as usize])
+                .unwrap();
+            seg1.sync().unwrap();
+        }
+        {
+            let mut seg2 = log.create(&segment_file(2)).unwrap();
+            seg2.set_len(u64::from(n) * UNIT).unwrap();
+            seg2.write_at(0, &[0x5bu8; UNIT as usize]).unwrap();
+            seg2.write_at(UNIT, &[0x5bu8; UNIT as usize]).unwrap();
+            let mut buf = Vec::new();
+            mark(shape, 2, 2, 3, 5, h5, false).encode(shape.layout, &mut buf);
+            mark(shape, 2, 3, 5, 5, h5, false).encode(shape.layout, &mut buf);
+            encode_replica_frame(&mut buf, shape.layout, &f6).unwrap();
+            mark(shape, 2, 5, 6, 6, h6, false).encode(shape.layout, &mut buf);
+            seg2.write_at(2 * UNIT, &buf).unwrap();
+            seg2.sync().unwrap();
+        }
+        log.sync().unwrap();
+
+        let (mut store, found, _) = boot_n(&disk, n);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, false, false), (6, true, true)]
+        );
+        assert_eq!(store.segs[0].batches[1].at, n - 1);
+        assert_eq!(store.segs[0].batches[1].units, 0);
+        assert_eq!(store.segs[1].first, 6);
+
+        assert_eq!(store.run(DiskOp::Truncate { after: 3 }), DiskDone::Done);
+        assert_eq!(store.segs.len(), 2);
+        assert!(store.segs[1].batches.is_empty());
+        assert_eq!(store.segs[1].first, 4);
+        assert!(store.segs[0].first <= store.segs[1].first);
+
+        let (f4_new, _) = frame(4, h3, b"four-new");
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 4,
+                frame: f4_new.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(store.segs.len(), 3);
+        assert!(store.segs.windows(2).all(|w| w[0].first <= w[1].first));
+        assert_eq!(store.find(2), Some((0, 1)));
+        assert_eq!(store.find(4), Some((2, 0)));
+        assert_eq!(
+            store.run(DiskOp::Read { first: 2 }),
+            DiskDone::Read(Some(Bytes::new()))
+        );
+        assert_eq!(
+            store.run(DiskOp::Read { first: 4 }),
+            DiskDone::Read(Some(f4_new.clone()))
+        );
+        let mut reader = store.reader();
+        assert_eq!(reader.batch(1).unwrap().unwrap().first.0, 1);
+        assert_eq!(&reader.frame[..], &f1[..]);
+        assert_eq!(reader.batch(4).unwrap().unwrap().first.0, 4);
+        assert_eq!(&reader.frame[..], &f4_new[..]);
+        drop(store);
+
+        let (store, found, _) = boot_n(&disk, n);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, false, false), (4, true, true)]
+        );
+        assert_eq!(store.last, Some(4));
     }
 }
