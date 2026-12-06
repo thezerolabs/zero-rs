@@ -351,7 +351,16 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 ///
 /// The view's checkpoint is written in the same write as the changes it
 /// covers, so after a crash the follower resumes exactly where the view
-/// left off and no fact is projected twice or skipped.
+/// left off: no fact's changes are committed twice, and none is skipped.
+///
+/// Each fact is projected once, unless something fails or the view is
+/// changed by something else. A step that fails, by a read of the log or
+/// of the view, an error of the projection or a commit, or that panics,
+/// keeps none of its changes, and the next step projects again the
+/// records it was given; a follower made anew, after a restart, projects
+/// every fact after the view's checkpoint. And a record the bound of a
+/// step leaves out (below) is projected again only if, between the two
+/// steps, anything else committed to the view.
 ///
 /// The changes of many facts go to the store in one batch. They count in
 /// the order of the facts: a key that one fact removes and a later fact
@@ -366,10 +375,13 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// follower keeps its place, and the next step is given the same records.
 ///
 /// A step takes at most 1,024 records, whose changes come to at most
-/// 4 MiB: a record that would take them past that is left to the next
-/// step, which projects it again, and a record whose changes alone pass it
-/// goes in a step of its own. A step's checkpoint is the last record it
-/// took.
+/// 4 MiB, and a record whose changes alone pass that goes in a step of its
+/// own. A record that would take a step past 4 MiB is left to the next
+/// step, which takes the changes it was projected to as they are, since
+/// they were made against the view that the step commits; if anything else
+/// has committed to the view in between, which its checkpoint shows, the
+/// next step projects the record again instead. A step's checkpoint is the
+/// last record it took.
 pub struct ViewFollower<A: App> {
     app: Arc<A>,
     name: String,
@@ -384,8 +396,14 @@ pub struct ViewFollower<A: App> {
     fact: ViewBatch,
     /// The changes of the record being projected, in the order the facts
     /// asked for them: a value to put, or none to remove the key. They join
-    /// `changes` once the record is taken.
+    /// `changes` once the record is taken. Between steps they are those of
+    /// the record in `held`, if any.
     record: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The record the last step left out at the bound, and the bytes of its
+    /// changes, which wait in `record`: the next step takes them as they
+    /// are, without projecting the record again, if the view is still as
+    /// the last step left it.
+    held: Option<(Lsn, usize)>,
     /// The last change to each key in the records taken so far: a value to
     /// put, or none to remove the key.
     changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
@@ -401,11 +419,12 @@ pub struct ViewFollower<A: App> {
     /// next step, unless it is the step's first: a record whose changes
     /// alone pass this is committed all the same, in a step of its own.
     max_bytes: usize,
-    /// The most records the next step reads from the log: `max`, or, after
-    /// a step that stopped at `max_bytes`, twice the records that step
-    /// took, since a step passes over the records it reads past the bound
-    /// and the next reads them again. It doubles after each step that does
-    /// not stop at the bound, back up to `max`.
+    /// The most records the next step takes, the record carried over from
+    /// the last step among them: `max`, or, after a step that stopped at
+    /// `max_bytes`, twice the records that step took, since a step passes
+    /// over the records it reads past the bound and the next reads them
+    /// again. It doubles after each step that does not stop at the bound,
+    /// back up to `max`.
     limit: usize,
     /// How far the projection may run ahead of the stored checkpoint when
     /// the records it reads change nothing in the view.
@@ -432,6 +451,7 @@ impl<A: App> ViewFollower<A> {
             stored: at,
             fact: ViewBatch::new(),
             record: Vec::new(),
+            held: None,
             changes: BTreeMap::new(),
             batch: ViewBatch::new(),
             max: 1024,
@@ -453,8 +473,35 @@ impl<A: App> Follower for ViewFollower<A> {
     }
 
     fn step(&mut self) -> Result<bool, EngineError> {
-        let from = self.at.next();
         self.changes.clear();
+        let mut gathered = 0usize;
+        let mut taken = 0usize;
+        let mut last_taken = self.at;
+        if let Some((lsn, asked)) = self.held.take() {
+            // The record the last step left out was projected against the
+            // view as that step left it: the store as committed, under the
+            // changes of the records the step took, which it then
+            // committed. Its changes still hold if the view is still that
+            // view. A view holds what its projection makes of the log up to
+            // its checkpoint, so if the store's checkpoint is still the one
+            // this follower left, the view is the one the record was
+            // projected against. Anything else that commits to the view, a
+            // second follower, a restore or a repair, moves the checkpoint,
+            // and then the record is projected again against the view as it
+            // now is. (A commit that changed the view and kept its
+            // checkpoint would break the rule this follower resumes by, and
+            // no check here could see it.)
+            if lsn == self.at.next() && lock(&self.store).checkpoint() == self.stored {
+                for (key, change) in self.record.drain(..) {
+                    self.changes.insert(key, change);
+                }
+                gathered = asked;
+                taken = 1;
+                last_taken = lsn;
+            }
+            self.record.clear();
+        }
+        let from = last_taken.next();
         let app = &self.app;
         let projection = &mut self.projection;
         let one = &mut self.fact;
@@ -462,68 +509,73 @@ impl<A: App> Follower for ViewFollower<A> {
         let changes = &mut self.changes;
         let store = &self.store;
         let max_bytes = self.max_bytes;
-        let mut gathered = 0usize;
-        let mut taken = 0usize;
-        let mut last_taken = self.at;
-        let mut full = false;
-        let read = read_records(self.reader.as_mut(), from, self.limit, |lsn, payload| {
-            // Records read past the bound are passed over, and the next
-            // step reads them again.
-            if full {
-                return Ok(());
-            }
-            let view =
-                RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
-            // The record's changes are held apart until it is known to fit.
-            record.clear();
-            let mut asked = 0usize;
-            for bytes in view.facts() {
-                let fact = app
-                    .decode_fact(bytes)
+        let mut full = gathered >= max_bytes;
+        let mut hold = None;
+        // A record carried over counts among the records the step takes.
+        let room = self.limit.saturating_sub(taken);
+        let read = if full || room == 0 {
+            Ok(from)
+        } else {
+            read_records(self.reader.as_mut(), from, room, |lsn, payload| {
+                // Records read past the bound are passed over, and the next
+                // step reads them again.
+                if full {
+                    return Ok(());
+                }
+                let view = RecordView::parse(payload)
                     .map_err(|error| EngineError::Record { lsn, error })?;
-                // A batch applies its removals after its puts, so each
-                // fact's changes are gathered on their own and laid over
-                // those of the facts before it.
-                one.clear();
-                let step = StepRead {
-                    record: record.as_slice(),
-                    changes: &*changes,
-                    store,
-                    failed: RefCell::new(None),
-                };
-                let done = projection.project_read(&step, lsn, view.at, view.key, &fact, one);
-                // A read that failed fails the step even when the
-                // projection let the error go: its changes may rest on a
-                // value it was never given.
-                if let Some(e) = step.failed.into_inner() {
-                    return Err(e.into());
-                }
-                done?;
-                for (key, value) in one.puts.drain(..) {
-                    asked = asked.saturating_add(8 + key.len() + value.len());
-                    record.push((key, Some(value)));
-                }
-                for key in one.deletes.drain(..) {
-                    asked = asked.saturating_add(4 + key.len());
-                    record.push((key, None));
-                }
-            }
-            // A record that would take the step past the bound is left to
-            // the next step, unless it is the first: then it goes alone.
-            if taken > 0 && gathered.saturating_add(asked) > max_bytes {
+                // The record's changes are held apart until it is known to fit.
                 record.clear();
-                full = true;
-                return Ok(());
-            }
-            gathered = gathered.saturating_add(asked);
-            for (key, change) in record.drain(..) {
-                changes.insert(key, change);
-            }
-            taken += 1;
-            last_taken = lsn;
-            full = gathered >= max_bytes;
-            Ok(())
-        });
+                let mut asked = 0usize;
+                for bytes in view.facts() {
+                    let fact = app
+                        .decode_fact(bytes)
+                        .map_err(|error| EngineError::Record { lsn, error })?;
+                    // A batch applies its removals after its puts, so each
+                    // fact's changes are gathered on their own and laid over
+                    // those of the facts before it.
+                    one.clear();
+                    let step = StepRead {
+                        record: record.as_slice(),
+                        changes: &*changes,
+                        store,
+                        failed: RefCell::new(None),
+                    };
+                    let done = projection.project_read(&step, lsn, view.at, view.key, &fact, one);
+                    // A read that failed fails the step even when the
+                    // projection let the error go: its changes may rest on a
+                    // value it was never given.
+                    if let Some(e) = step.failed.into_inner() {
+                        return Err(e.into());
+                    }
+                    done?;
+                    for (key, value) in one.puts.drain(..) {
+                        asked = asked.saturating_add(8 + key.len() + value.len());
+                        record.push((key, Some(value)));
+                    }
+                    for key in one.deletes.drain(..) {
+                        asked = asked.saturating_add(4 + key.len());
+                        record.push((key, None));
+                    }
+                }
+                // A record that would take the step past the bound is left to
+                // the next step, unless it is the first: then it goes alone.
+                // Its changes wait in `record` for the next step.
+                if taken > 0 && gathered.saturating_add(asked) > max_bytes {
+                    hold = Some((lsn, asked));
+                    full = true;
+                    return Ok(());
+                }
+                gathered = gathered.saturating_add(asked);
+                for (key, change) in record.drain(..) {
+                    changes.insert(key, change);
+                }
+                taken += 1;
+                last_taken = lsn;
+                full = gathered >= max_bytes;
+                Ok(())
+            })
+        };
         let next = match read {
             Ok(next) => next,
             Err(e) => {
@@ -531,7 +583,7 @@ impl<A: App> Follower for ViewFollower<A> {
                 return Err(e);
             }
         };
-        if next == from {
+        if taken == 0 && next == from {
             return Ok(false);
         }
         // A step that stopped at the bound read records it did not take.
@@ -552,6 +604,9 @@ impl<A: App> Follower for ViewFollower<A> {
             self.batch.clear();
         }
         self.at = last;
+        // Only now, with the step's changes in the store, may the record it
+        // left out be taken as it was projected.
+        self.held = hold;
         let limit = if full { taken } else { self.limit };
         self.limit = limit.saturating_mul(2).min(self.max);
         Ok(true)

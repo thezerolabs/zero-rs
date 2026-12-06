@@ -166,10 +166,10 @@ pub trait ViewReader: Send + Sync + 'static {
 /// same facts again: after a read of the log or of the view that failed,
 /// after a commit that failed, after a panic in the projection, and after a
 /// restart, it starts once more from the last position that was committed,
-/// and every fact after that position comes a second time. Nothing need
-/// fail, either: a record whose changes would take a batch past its bound
-/// in bytes is left to the next batch, and its facts are given again
-/// there. Changes that were not committed are dropped, so the view holds a
+/// and every fact after that position comes a second time. A record left to
+/// the next batch, to keep a batch within its bound in bytes, has its facts
+/// given again there if the view was changed by anything else in between.
+/// Changes that were not committed are dropped, so the view holds a
 /// fact's changes once however often the fact was projected, as long as
 /// the projection asks for the same changes each time.
 ///
