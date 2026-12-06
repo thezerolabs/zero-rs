@@ -30,6 +30,6 @@ pub use state::{
 };
 pub use store::{
     BlobPin, BlobRef, BlobStore, BlobWriteId, Committed, Projection, Sink, SnapshotStore,
-    StateStore, StateVersion, TenantUse, ViewBatch, ViewRead, ViewReader, ViewStore, counter_add,
-    counter_lanes,
+    StateStore, StateVersion, Submitted, TenantUse, ViewBatch, ViewRead, ViewReader, ViewStore,
+    counter_add, counter_lanes,
 };

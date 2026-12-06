@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::app::App;
 use crate::error::{SinkError, StoreError};
@@ -99,12 +100,65 @@ impl ViewBatch {
 /// its checkpoint, or none of it. That is what lets a projection resume from
 /// `checkpoint()` without applying a fact twice or skipping one.
 pub trait ViewStore: Send + 'static {
-    /// The position up to which facts have been applied.
+    /// The position up to which facts have been applied. A batch taken by
+    /// [`ViewStore::submit`] counts only once it is durable and applied.
     fn checkpoint(&self) -> Lsn;
 
     /// Applies `batch` and moves the checkpoint to `checkpoint`, atomically
-    /// and durably.
+    /// and durably. A store that takes batches with
+    /// [`ViewStore::submit`] first makes every batch it took before this one
+    /// durable, in order, and applies them, so the batches of both calls are
+    /// applied in the order they were given.
     fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError>;
+
+    /// Hands `batch` over to be applied with `checkpoint`, as
+    /// [`ViewStore::commit`] applies it, without waiting for it to be made
+    /// durable. A store that writes in the background takes it and returns
+    /// at once; [`ViewStore::poll_durable`] then says when it is durable and
+    /// applied. Batches are applied in the order they are taken, each whole
+    /// and with its checkpoint, and none before it is durable: the store's
+    /// reads, its reader and [`ViewStore::checkpoint`] show a batch only
+    /// then.
+    ///
+    /// A store that holds as many batches as it may takes nothing and gives
+    /// the batch back ([`Submitted::Full`]); it never waits for the device
+    /// here. A checkpoint behind the newest one taken, and a batch over the
+    /// store's limits, are [`StoreError::Invalid`], and change nothing. A
+    /// storage failure stops the store, and the batches it held and had not
+    /// made durable are never applied: its caller starts again from
+    /// [`ViewStore::checkpoint`].
+    ///
+    /// The calls that follow a submission, [`ViewStore::poll_durable`],
+    /// [`ViewStore::wait_durable`] and any `commit`, are made on the thread
+    /// that made it: a store may write through a file that only the thread
+    /// that began a write can collect it on.
+    ///
+    /// The default commits the batch and says it was taken: a store that
+    /// does not write in the background is durable when this returns.
+    fn submit(&mut self, batch: ViewBatch, checkpoint: Lsn) -> Result<Submitted, StoreError> {
+        self.commit(&batch, checkpoint)?;
+        Ok(Submitted::Taken)
+    }
+
+    /// Takes in what the store has finished writing, applies it, and sends
+    /// on what waits, without waiting for the device. Returns the position
+    /// durable and applied: the checkpoint of the last batch made durable,
+    /// as [`ViewStore::checkpoint`] then says. An error is a storage failure
+    /// that stopped the store (see [`ViewStore::submit`]).
+    ///
+    /// The default returns [`ViewStore::checkpoint`].
+    fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
+        Ok(self.checkpoint())
+    }
+
+    /// Waits until a write in flight may have finished, or until `timeout`
+    /// has passed. It may return early, and says nothing of the outcome:
+    /// [`ViewStore::poll_durable`] does.
+    ///
+    /// The default returns at once: nothing is in flight.
+    fn wait_durable(&mut self, timeout: Duration) {
+        let _ = timeout;
+    }
 
     /// The value for `key`, if any.
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
@@ -120,7 +174,7 @@ pub trait ViewStore: Send + 'static {
     /// A reader of this view for other threads, which a commit does not hold
     /// up while it writes and syncs. It sees a batch, together with its
     /// checkpoint, only once the batch is durable, as the store's own reads
-    /// do.
+    /// do, whether the batch was committed or submitted.
     ///
     /// The default is none. The view is then read under the same lock as its
     /// commits, so a read waits for any commit in progress.
@@ -175,6 +229,18 @@ pub trait ViewStore: Send + 'static {
         self.commit(batch, checkpoint)?;
         Ok(true)
     }
+}
+
+/// What became of a batch handed to [`ViewStore::submit`].
+#[derive(Debug)]
+pub enum Submitted {
+    /// The store took the batch. It is durable and applied once
+    /// [`ViewStore::poll_durable`] returns its checkpoint or a later one.
+    Taken,
+    /// The store holds as many batches as it may, and took nothing: the
+    /// batch comes back whole, to be handed over again once
+    /// [`ViewStore::poll_durable`] has moved on.
+    Full(ViewBatch),
 }
 
 /// Reads a view from any thread while its store goes on taking commits. A

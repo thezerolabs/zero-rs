@@ -354,6 +354,13 @@ pub struct ViewConfig {
     /// than the size of its batch. With `u64::MAX`, every compaction is done
     /// in one step and no base file of version 2 is written.
     pub compact_step_bytes: u64,
+    /// The most the store holds of batches handed to it with
+    /// [`ViewStore::submit`] and not yet durable and applied, measured as
+    /// `max_batch_bytes` measures a batch. A batch that would take it over
+    /// is given back ([`Submitted::Full`](zr_core::Submitted::Full)), unless
+    /// the store holds nothing:
+    /// a batch is always taken then. Default 8 MiB.
+    pub max_pending_bytes: usize,
 }
 
 impl Default for ViewConfig {
@@ -366,6 +373,7 @@ impl Default for ViewConfig {
             compact_ratio: 2,
             scan_page_bytes: 64 * 1024,
             compact_step_bytes: 1024 * 1024,
+            max_pending_bytes: 8 * 1024 * 1024,
         }
     }
 }
