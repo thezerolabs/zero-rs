@@ -202,6 +202,10 @@ impl StuckDir {
 }
 
 impl Dir for StuckDir {
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+
     fn list(&self) -> io::Result<Vec<String>> {
         self.inner.list()
     }
@@ -267,6 +271,10 @@ impl StuckFile {
 }
 
 impl File for StuckFile {
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+
     fn len(&self) -> io::Result<u64> {
         self.inner.len()
     }

@@ -2365,6 +2365,10 @@ mod tests {
     }
 
     impl Dir for SlowDir {
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+
         fn list(&self) -> io::Result<Vec<String>> {
             self.inner.list()
         }
@@ -2409,6 +2413,10 @@ mod tests {
     }
 
     impl File for SlowFile {
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+
         fn len(&self) -> io::Result<u64> {
             self.inner.len()
         }
