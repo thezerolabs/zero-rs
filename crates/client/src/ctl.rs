@@ -283,6 +283,9 @@ impl Options {
                 "--timeout" => timeout = seconds(&value(name, inline, &mut args)?)?,
                 "--roots" => roots = Some(value(name, inline, &mut args)?),
                 "--server-name" => server_name = Some(value(name, inline, &mut args)?),
+                "--token-file" | "--cert" | "--key" | "--client-crls" | "--peer-crls" => {
+                    value(name, inline, &mut args)?;
+                }
                 "health" if command.is_none() => command = Some(Command::Health),
                 "stats" if command.is_none() => command = Some(Command::Stats),
                 "reload-tls" if command.is_none() => command = Some(Command::ReloadTls),

@@ -24,7 +24,7 @@ pub use carrier::{Carrier, Dispatch, Judged, SharedCredential};
 pub use check::{Check, CheckCtx, Checks, Lineup, Slot, Verdict};
 pub use conn::{
     CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
-    Transport,
+    Transport, VerifiedName,
 };
 pub use gate::{Backend, ConnGate, ConnState, Gateway, GatewayStats, Limits, MAX_KEY_PREFIX};
 pub use message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};

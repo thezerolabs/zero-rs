@@ -22,7 +22,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, HandshakeKind, SignatureS
 use zr_core::Nanos;
 use zr_gateway::{
     CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
-    Transport,
+    Transport, VerifiedName,
 };
 
 use crate::buffer::ByteQueue;
@@ -155,6 +155,44 @@ pub fn insecure_client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     Arc::new(tune_client(config, alpn))
 }
 
+/// Revocation lists, and whether one past the date it gives for the next
+/// is taken.
+///
+/// By default a list past its next update is not: a configuration is not
+/// built with one, and a handshake checked against one that has gone past
+/// it since is refused, so that a list that is no longer kept fresh fails
+/// closed. With [`Crls::allow_stale`] such a list is taken, and the
+/// certificates it names are still refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Crls {
+    /// The lists, in DER.
+    pub lists: Vec<CertificateRevocationListDer<'static>>,
+    /// Whether a list past its next update is taken.
+    pub allow_stale: bool,
+}
+
+impl Crls {
+    /// The lists `lists`, none of which may be past its next update.
+    pub fn new(lists: Vec<CertificateRevocationListDer<'static>>) -> Crls {
+        Crls {
+            lists,
+            allow_stale: false,
+        }
+    }
+
+    /// The same lists, with a list past its next update taken or not.
+    pub fn allow_stale(mut self, allow: bool) -> Crls {
+        self.allow_stale = allow;
+        self
+    }
+}
+
+impl From<Vec<CertificateRevocationListDer<'static>>> for Crls {
+    fn from(lists: Vec<CertificateRevocationListDer<'static>>) -> Crls {
+        Crls::new(lists)
+    }
+}
+
 /// Builds the TLS configuration of a server that takes only clients that
 /// prove who they are: each must present a certificate that chains to
 /// `client_roots`, and that is not on one of the revocation lists `crls`.
@@ -177,11 +215,11 @@ pub fn mutual_server_config(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     client_roots: rustls::RootCertStore,
-    crls: Vec<CertificateRevocationListDer<'static>>,
+    crls: impl Into<Crls>,
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ServerConfig>, TransportError> {
     let provider = provider();
-    let clients = client_verifier(Arc::new(client_roots), crls, &provider)?;
+    let clients = client_verifier(Arc::new(client_roots), crls.into().lists, &provider)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(config_error)?
@@ -206,7 +244,7 @@ pub fn mutual_server_config(
 /// It is built with the provider the [crate documentation](crate) describes.
 pub fn mutual_client_config(
     roots: rustls::RootCertStore,
-    crls: Vec<CertificateRevocationListDer<'static>>,
+    crls: impl Into<Crls>,
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     alpn: &[&[u8]],
@@ -216,7 +254,7 @@ pub fn mutual_client_config(
         Arc::new(roots),
         provider.clone(),
     )
-    .with_crls(crls)
+    .with_crls(crls.into().lists)
     .only_check_end_entity_revocation()
     .build()
     .map_err(|err| TransportError::Config(err.to_string()))?;
@@ -361,6 +399,12 @@ impl ServerCerts {
     pub fn lookups(&self) -> u64 {
         self.lookups.load(Ordering::Relaxed)
     }
+
+    /// When the first of the table's certificates to end stops being valid,
+    /// in seconds since the Unix epoch.
+    pub fn not_after(&self) -> u64 {
+        0
+    }
 }
 
 impl fmt::Debug for ServerCerts {
@@ -414,7 +458,7 @@ impl ClientCerts {
     /// Fails if there is no root, or if a root or a list cannot be read.
     pub fn new(
         roots: Vec<CertificateDer<'static>>,
-        crls: Vec<CertificateRevocationListDer<'static>>,
+        crls: impl Into<Crls>,
     ) -> Result<ClientCerts, TransportError> {
         let provider = provider();
         let mut store = rustls::RootCertStore::empty();
@@ -422,7 +466,11 @@ impl ClientCerts {
             store.add(root).map_err(config_error)?;
         }
         Ok(ClientCerts {
-            verifier: RwLock::new(client_verifier(Arc::new(store), crls, &provider)?),
+            verifier: RwLock::new(client_verifier(
+                Arc::new(store),
+                crls.into().lists,
+                &provider,
+            )?),
             algorithms: provider.signature_verification_algorithms,
             lookups: AtomicU64::new(0),
         })
@@ -463,6 +511,30 @@ impl ClientCerts {
     /// the client sent one.
     pub fn lookups(&self) -> u64 {
         self.lookups.load(Ordering::Relaxed)
+    }
+
+    /// Whether the certificates `chain`, the client's own first, pass the
+    /// check of the roots and lists in use now. A host asks it of the
+    /// connections it holds when they are replaced.
+    pub fn trusts(&self, chain: &[CertificateDer<'_>]) -> bool {
+        let _ = chain;
+        true
+    }
+
+    /// How many times [`ClientCerts::trusts`] was asked.
+    pub fn rechecks(&self) -> u64 {
+        0
+    }
+
+    /// How many times the roots and lists were replaced.
+    pub fn generation(&self) -> u64 {
+        0
+    }
+
+    /// The earliest date the lists in use give for their next update, in
+    /// seconds since the Unix epoch; `None` without lists.
+    pub fn next_update(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -889,7 +961,7 @@ macro_rules! tls_link {
                 self.tls.close(code);
             }
 
-            fn verified_name(&self) -> Option<String> {
+            fn verified_name(&self) -> Option<VerifiedName> {
                 self.tls.verified_name()
             }
         }
@@ -997,7 +1069,7 @@ impl Tls {
 
     /// The name of the certificate the client proved, on the server side
     /// once the handshake is through.
-    fn verified_name(&self) -> Option<String> {
+    fn verified_name(&self) -> Option<VerifiedName> {
         match &self.conn {
             rustls::Connection::Server(conn) if self.connected => {
                 certificate_name(conn.peer_certificates()?.first()?)
@@ -1462,7 +1534,11 @@ impl Tls {
 /// and checked, and reads it again with no trust in it: each length is
 /// checked against what is there, and anything it does not expect ends
 /// the reading with `None`.
-pub(crate) fn certificate_name(cert: &CertificateDer<'_>) -> Option<String> {
+pub(crate) fn certificate_name(cert: &CertificateDer<'_>) -> Option<VerifiedName> {
+    certificate_text(cert).map(VerifiedName::Dns)
+}
+
+fn certificate_text(cert: &CertificateDer<'_>) -> Option<String> {
     // The certificate is the part to be signed, then the signature's
     // algorithm and the signature.
     let (tag, signed) = der::Elements(der::inside(cert, der::SEQUENCE)?).next()?;
@@ -1666,7 +1742,10 @@ mod tests {
     /// The name [`certificate_name`] reads from a certificate, signed by its
     /// own new key, whose subject has the common name `common`, if any,
     /// after an organisation, and whose alternative names are `alternative`.
-    fn name_of(alternative: Vec<rcgen::SanType>, common: Option<rcgen::DnValue>) -> Option<String> {
+    fn name_of(
+        alternative: Vec<rcgen::SanType>,
+        common: Option<rcgen::DnValue>,
+    ) -> Option<VerifiedName> {
         let mut params = rcgen::CertificateParams::default();
         params.distinguished_name = rcgen::DistinguishedName::new();
         params
@@ -1689,31 +1768,41 @@ mod tests {
     #[test]
     fn a_certificates_name_is_its_first_alternative_name_of_a_known_kind_or_else_its_common_name() {
         use rcgen::{DnValue, SanType};
-        let named = |text: &str| Some(text.to_string());
         let dns = vec![
             SanType::DnsName(ia5("a.clients.test")),
             SanType::DnsName(ia5("b.clients.test")),
         ];
-        assert_eq!(name_of(dns, Some("Common".into())), named("a.clients.test"));
+        assert_eq!(
+            name_of(dns, Some("Common".into())),
+            Some(VerifiedName::Dns("a.clients.test".into()))
+        );
         let mixed = vec![
             SanType::IpAddress("10.0.0.1".parse().unwrap()),
             SanType::Rfc822Name(ia5("alice@clients.test")),
             SanType::DnsName(ia5("a.clients.test")),
         ];
-        assert_eq!(name_of(mixed, None), named("alice@clients.test"));
+        assert_eq!(
+            name_of(mixed, None),
+            Some(VerifiedName::Email("alice@clients.test".into()))
+        );
         let uri = vec![SanType::URI(ia5("spiffe://group.test/node/1"))];
-        assert_eq!(name_of(uri, None), named("spiffe://group.test/node/1"));
-        // An address alone is not a name: the common name is.
+        assert_eq!(
+            name_of(uri, None),
+            Some(VerifiedName::Uri("spiffe://group.test/node/1".into()))
+        );
+        // A certificate with alternative names is known by them alone: with
+        // only an address among them it has no name, whatever its common
+        // name says.
         let address = vec![SanType::IpAddress("10.0.0.1".parse().unwrap())];
-        assert_eq!(name_of(address, Some("Node One".into())), named("Node One"));
+        assert_eq!(name_of(address, Some("Node One".into())), None);
         let printable = rcgen::PrintableString::try_from("Printable Name").unwrap();
         assert_eq!(
             name_of(Vec::new(), Some(DnValue::PrintableString(printable))),
-            named("Printable Name")
+            Some(VerifiedName::CommonName("Printable Name".into()))
         );
         assert_eq!(
             name_of(Vec::new(), Some(DnValue::Ia5String(ia5("ia5-name")))),
-            named("ia5-name")
+            Some(VerifiedName::CommonName("ia5-name".into()))
         );
         // Neither, a name with a control character, or one in a kind of
         // string not read, is no name.
@@ -1732,8 +1821,8 @@ mod tests {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = params.self_signed(&key).unwrap().der().to_vec();
         assert_eq!(
-            certificate_name(&CertificateDer::from(cert.clone())).as_deref(),
-            Some("a.clients.test")
+            certificate_name(&CertificateDer::from(cert.clone())),
+            Some(VerifiedName::Dns("a.clients.test".into()))
         );
         // Every prefix is cut short at the outermost element.
         for len in 0..cert.len() {

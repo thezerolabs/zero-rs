@@ -198,3 +198,27 @@ fn a_group_run_is_refused_the_options_of_writes_its_replicas_do_not_make() {
     // Nothing was started, so nothing was written.
     assert!(!dir.exists());
 }
+
+#[test]
+fn a_group_run_over_tls_links_says_so_and_a_plain_one_says_its_links_are_plain_tcp() {
+    for (option, links) in [("on", "links over TLS"), ("off", "links over plain TCP")] {
+        let (text, ok, errors) = bench(&[&TINY[..], &["--tls", option][..]].concat());
+        assert!(ok, "--tls {option}: {text}\n{errors}");
+        let head = text
+            .lines()
+            .find(|line| line.contains(": a group of 3 on the loopback interface, 2 partitions"))
+            .unwrap_or_else(|| panic!("no head line in {text}"));
+        assert!(head.contains(links), "--tls {option}: {head}");
+        // Commands went over the links, which made their connections.
+        let summary = text
+            .lines()
+            .find(|line| line.starts_with("links: "))
+            .unwrap_or_else(|| panic!("no links line in {text}"));
+        assert!(!summary.starts_with("links: 0 messages"), "{summary}");
+        assert!(!summary.contains(" 0 connections made"), "{summary}");
+    }
+    // Without the option, the links are plain.
+    let (text, ok, errors) = bench(&TINY);
+    assert!(ok, "{text}\n{errors}");
+    assert!(text.contains("links over plain TCP"), "{text}");
+}

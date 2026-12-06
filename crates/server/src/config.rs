@@ -87,6 +87,9 @@ pub struct TlsSettings {
     names: Vec<Named>,
     /// What client certificates are checked against.
     clients: Clients,
+    /// What the client certificates of the operator's path are checked
+    /// against, apart from those of the public listeners.
+    admin: Clients,
 }
 
 /// The authorities that issue the certificates of clients, and their
@@ -97,6 +100,8 @@ struct Clients {
     roots_file: Option<PathBuf>,
     crls: Vec<CertificateRevocationListDer<'static>>,
     crls_file: Option<PathBuf>,
+    /// Whether a list past its next update is taken.
+    allow_stale: bool,
 }
 
 impl Clients {
@@ -138,6 +143,7 @@ impl TlsSettings {
             files: None,
             names: Vec::new(),
             clients: Clients::default(),
+            admin: Clients::default(),
         }
     }
 
@@ -241,6 +247,40 @@ impl TlsSettings {
         let crls = crls.as_ref();
         self.clients.crls = read_crls(crls)?;
         self.clients.crls_file = Some(crls.to_path_buf());
+        Ok(self)
+    }
+
+    /// Takes a client revocation list past the date it gives for its next
+    /// update, which is refused by default: a server does not start with
+    /// one, a reload to one is refused, and a handshake checked against one
+    /// that has gone past it since is refused, so that lists no longer kept
+    /// fresh fail closed. With `allow` such a list is taken, and the
+    /// certificates on it are still refused.
+    pub fn allow_stale_crls(mut self, allow: bool) -> TlsSettings {
+        self.clients.allow_stale = allow;
+        self
+    }
+
+    /// Checks the client certificates of the operator's path, on the HTTPS
+    /// and HTTP/3 listeners of [`ServerConfig::admin_listeners`], against
+    /// the authorities `roots`, which are apart from the roots of the
+    /// public listeners: a client whose certificate chains to one of them
+    /// may ask for what the path changes. These replace any given before.
+    pub fn with_admin_roots(mut self, roots: Vec<CertificateDer<'static>>) -> TlsSettings {
+        self.admin.roots = roots;
+        self.admin.roots_file = None;
+        self
+    }
+
+    /// The same as [`TlsSettings::with_admin_roots`], with the roots read
+    /// from a PEM file, which a reload reads again.
+    pub fn with_admin_roots_from_pem_file(
+        mut self,
+        roots: impl AsRef<Path>,
+    ) -> Result<TlsSettings, ServerError> {
+        let roots = roots.as_ref();
+        self.admin.roots = read_roots(roots)?;
+        self.admin.roots_file = Some(roots.to_path_buf());
         Ok(self)
     }
 
@@ -397,6 +437,7 @@ impl Clone for TlsSettings {
             files: self.files.clone(),
             names: self.names.clone(),
             clients: self.clients.clone(),
+            admin: self.admin.clone(),
         }
     }
 }
@@ -409,8 +450,66 @@ impl fmt::Debug for TlsSettings {
             .field("names", &names)
             .field("client_roots", &self.clients.roots.len())
             .field("client_crls", &self.clients.crls.len())
+            .field("allow_stale_crls", &self.clients.allow_stale)
+            .field("admin_roots", &self.admin.roots.len())
             .field("from_files", &self.has_files())
             .finish_non_exhaustive()
+    }
+}
+
+/// The secret a client of the operator's path proves itself with, sent as
+/// `authorization: Bearer <token>`: see [`ServerConfig::admin_token`].
+///
+/// It is compared in a time that does not depend on where a guess first
+/// differs, and it is never shown: its `Debug` says only that it is there.
+#[derive(Clone)]
+pub struct AdminToken(std::sync::Arc<[u8]>);
+
+impl AdminToken {
+    /// The shortest token taken, in bytes.
+    pub const MIN_LEN: usize = 16;
+    /// The longest token taken, in bytes.
+    pub const MAX_LEN: usize = 4096;
+
+    /// The token `token`: from 16 to 4,096 visible ASCII characters, with
+    /// no space, as an HTTP header carries it.
+    pub fn new(token: impl Into<Vec<u8>>) -> Result<AdminToken, ServerError> {
+        let token = token.into();
+        if !(AdminToken::MIN_LEN..=AdminToken::MAX_LEN).contains(&token.len()) {
+            return Err(ServerError::Config(format!(
+                "the admin token has {} bytes, and must have from {} to {}",
+                token.len(),
+                AdminToken::MIN_LEN,
+                AdminToken::MAX_LEN
+            )));
+        }
+        if !token.iter().all(u8::is_ascii_graphic) {
+            return Err(ServerError::Config(
+                "the admin token must be visible ASCII characters, with no space".into(),
+            ));
+        }
+        Ok(AdminToken(token.into()))
+    }
+
+    /// The token held in the file at `path`, with the line break that ends
+    /// it, if one does, taken off.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<AdminToken, ServerError> {
+        let path = path.as_ref();
+        let mut token = std::fs::read(path)
+            .map_err(|e| ServerError::io(format!("could not read {}", path.display()), e))?;
+        while token
+            .last()
+            .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
+        {
+            token.pop();
+        }
+        AdminToken::new(token)
+    }
+}
+
+impl fmt::Debug for AdminToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AdminToken(..)")
     }
 }
 
@@ -720,6 +819,21 @@ pub struct ServerConfig {
     /// also
     /// [`ServerBuilder::listen_with_client_auth`](crate::ServerBuilder::listen_with_client_auth).
     pub client_auth: Vec<(usize, ClientAuth)>,
+    /// Whether a client certificate with no subject alternative names is
+    /// known by the common name of its subject. Off by default: a common
+    /// name is a label, not a name an authority vouches for in the way it
+    /// does for an alternative name, and the name is handed on as a
+    /// credential. With it off, such a certificate passes the handshake and
+    /// its connection has no verified name.
+    pub client_common_name: bool,
+    /// The token the operator's path asks for, on the listeners of
+    /// [`ServerConfig::admin_listeners`]: a request that changes something
+    /// must carry it as `authorization: Bearer <token>`, or come over a
+    /// connection whose client certificate chains to the admin roots
+    /// ([`TlsSettings::with_admin_roots`]). One of the two is needed for a
+    /// server with admin listeners to start. See also
+    /// [`ServerBuilder::admin_token`](crate::ServerBuilder::admin_token).
+    pub admin_token: Option<AdminToken>,
 }
 
 impl ServerConfig {
@@ -971,6 +1085,8 @@ impl Default for ServerConfig {
             h3_reset_window: 30_000_000_000,
             admin_listeners: Vec::new(),
             client_auth: Vec::new(),
+            client_common_name: false,
+            admin_token: None,
         }
     }
 }

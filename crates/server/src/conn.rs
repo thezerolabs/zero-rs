@@ -142,7 +142,7 @@ impl Connection for Held<'_> {
         }
     }
 
-    fn verified_name(&self) -> Option<String> {
+    fn verified_name(&self) -> Option<zr_gateway::VerifiedName> {
         self.link.verified_name()
     }
 }

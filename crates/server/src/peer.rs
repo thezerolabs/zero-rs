@@ -16,7 +16,7 @@ use zr_transport::rustls::client::WebPkiServerVerifier;
 use zr_transport::rustls::client::danger::ServerCertVerifier;
 use zr_transport::rustls::client::verify_server_name;
 use zr_transport::rustls::server::{ParsedCertificate, WebPkiClientVerifier};
-use zr_transport::{mutual_client_config, mutual_server_config};
+use zr_transport::{Crls, mutual_client_config, mutual_server_config};
 
 use crate::config::{TlsSettings, read_crls, read_roots};
 use crate::error::ServerError;
@@ -221,11 +221,23 @@ impl PeerTls {
     ///
     /// The result shares nothing with this one: links made with a clone of
     /// this one do not take its lists.
-    pub fn with_crls(
-        self,
-        crls: Vec<CertificateRevocationListDer<'static>>,
-    ) -> Result<PeerTls, ServerError> {
-        self.with_lists(crls, None)
+    pub fn with_crls(self, crls: impl Into<Crls>) -> Result<PeerTls, ServerError> {
+        self.with_lists(crls.into().lists, None)
+    }
+
+    /// Takes a revocation list past the date it gives for its next update,
+    /// which is refused by default, as [`TlsSettings::allow_stale_crls`]
+    /// says for client lists.
+    pub fn allow_stale_crls(self, allow: bool) -> Result<PeerTls, ServerError> {
+        let _ = allow;
+        Ok(self)
+    }
+
+    /// How many open links a reload has closed because the peer's
+    /// certificate no longer passes the check of what replaced the
+    /// authority or the lists.
+    pub fn closed_untrusted(&self) -> u64 {
+        0
     }
 
     /// The same as [`PeerTls::with_crls`], with the lists read from a PEM

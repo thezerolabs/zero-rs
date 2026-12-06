@@ -97,6 +97,9 @@ pub(crate) struct EdgeCounts {
     /// Datagrams of another edge's HTTP/3 connections it dropped instead of
     /// passing them on.
     pub(crate) steering_dropped: u64,
+    /// Connections it closed because a reload brought client roots or
+    /// lists that no longer pass their client's certificate.
+    pub(crate) closed_untrusted: u64,
     /// Whether its thread has died. An edge at work never sets it: its
     /// thread does, with [`EdgeBlock::died`], once the edge is over.
     pub(crate) dead: bool,
@@ -156,6 +159,7 @@ impl EdgeCounts {
             closed_at_limit: self.closed_at_limit,
             accept_errors: self.accept_errors,
             steering_dropped: self.steering_dropped,
+            closed_untrusted: self.closed_untrusted,
         }
     }
 }
@@ -179,6 +183,7 @@ pub(crate) struct EdgeBlock {
     closed_at_limit: AtomicU64,
     accept_errors: AtomicU64,
     steering_dropped: AtomicU64,
+    closed_untrusted: AtomicU64,
     dead: AtomicBool,
 }
 
@@ -206,6 +211,7 @@ impl EdgeBlock {
             closed_at_limit,
             accept_errors,
             steering_dropped,
+            closed_untrusted,
             dead,
         } = counts;
         let relaxed = Ordering::Relaxed;
@@ -228,6 +234,7 @@ impl EdgeBlock {
         self.closed_at_limit.store(*closed_at_limit, relaxed);
         self.accept_errors.store(*accept_errors, relaxed);
         self.steering_dropped.store(*steering_dropped, relaxed);
+        self.closed_untrusted.store(*closed_untrusted, relaxed);
         self.dead.store(*dead, relaxed);
     }
 
@@ -264,6 +271,7 @@ impl EdgeBlock {
             closed_at_limit: self.closed_at_limit.load(relaxed),
             accept_errors: self.accept_errors.load(relaxed),
             steering_dropped: self.steering_dropped.load(relaxed),
+            closed_untrusted: self.closed_untrusted.load(relaxed),
             dead: self.dead.load(relaxed),
         }
     }
@@ -334,6 +342,12 @@ pub struct EdgeStats {
     /// datagram was longer than any endpoint lets its peers send. QUIC sends
     /// what was in them again, as for datagrams the network lost.
     pub steering_dropped: u64,
+    /// Connections the edge closed because a reload of the server's TLS
+    /// settings brought client roots or revocation lists that refuse the
+    /// certificate their client gave, since the server started. The
+    /// connection is closed as the handshake would now refuse it: a reload
+    /// that revokes a certificate ends what it already let in.
+    pub closed_untrusted: u64,
 }
 
 impl EdgeStats {
@@ -389,6 +403,7 @@ mod tests {
             closed_at_limit: 32,
             accept_errors: 33,
             steering_dropped: 34,
+            closed_untrusted: 35,
             dead: false,
         };
         let block = EdgeBlock::default();
@@ -423,9 +438,10 @@ mod tests {
             (
                 stats.closed_at_limit,
                 stats.accept_errors,
-                stats.steering_dropped
+                stats.steering_dropped,
+                stats.closed_untrusted
             ),
-            (32, 33, 34)
+            (32, 33, 34, 35)
         );
     }
 
@@ -462,6 +478,7 @@ mod tests {
             closed_at_limit: 32,
             accept_errors: 33,
             steering_dropped: 34,
+            closed_untrusted: 35,
             dead: false,
         };
         let block = EdgeBlock::default();
@@ -488,9 +505,10 @@ mod tests {
             (
                 stats.closed_at_limit,
                 stats.accept_errors,
-                stats.steering_dropped
+                stats.steering_dropped,
+                stats.closed_untrusted
             ),
-            (32, 33, 34)
+            (32, 33, 34, 35)
         );
     }
 }

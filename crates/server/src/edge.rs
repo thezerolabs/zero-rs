@@ -823,6 +823,8 @@ impl<A: App> Edge<A> {
             transport: if tls { Transport::Tls } else { Transport::Tcp },
             alpn: bytes::Bytes::new(),
             server_name: String::new(),
+            verified_name: None,
+            client_certificate: false,
         };
         let limits = self.shared.config.link;
         let link: Box<dyn ByteLink + Send> = if tls {
@@ -1019,7 +1021,7 @@ impl<A: App> Edge<A> {
                                 .names
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
-                                .push(conn.state.verified_name().map(str::to_owned));
+                                .push(conn.state.verified_name().cloned());
                             // The carrier that asked for TLS goes on over it.
                             let carrier = match std::mem::replace(&mut conn.phase, Phase::Closing) {
                                 Phase::Upgrading(carrier) => carrier,
@@ -1430,7 +1432,7 @@ impl<A: App> Edge<A> {
                     .names
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(q.state.verified_name().map(str::to_owned));
+                    .push(q.state.verified_name().cloned());
                 match self.sources.admit(conn.info().peer.ip()) {
                     Ok(source) => q.source = source,
                     Err(Full) => {
@@ -1757,8 +1759,7 @@ mod tests {
     /// table's entry. A field added to a connection makes it larger, and
     /// every connection held pays for it: the bounds are the sizes as they
     /// were measured, so that growth is a choice made with the figure in
-    /// hand. The name of a client's certificate, in the gateway's state of
-    /// the connection, took eight bytes of each (440, 296 and 440 before).
+    /// hand.
     #[test]
     fn a_connection_in_the_table_is_no_larger_than_it_was_measured() {
         let (conn, quic, entry) = (
@@ -1769,9 +1770,9 @@ mod tests {
         println!("size_of: Conn {conn} bytes, QConn {quic} bytes, Entry {entry} bytes");
         #[cfg(target_pointer_width = "64")]
         for (name, size, bound) in [
-            ("Conn", conn, 448),
-            ("QConn", quic, 304),
-            ("Entry", entry, 448),
+            ("Conn", conn, 440),
+            ("QConn", quic, 296),
+            ("Entry", entry, 440),
         ] {
             assert!(size <= bound, "{name} is {size} bytes, over {bound}");
         }

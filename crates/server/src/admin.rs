@@ -365,21 +365,114 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use zr_gateway::VerifiedName;
     use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use zr_transport::rustls;
 
     use crate::{ClientAuth, Protocol, Server, TlsSettings};
 
     type Pair = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
+    type Ca = (rcgen::Certificate, rcgen::KeyPair);
 
     /// A certificate for `names` that `ca` signs, and its key.
-    fn issue(ca: &(rcgen::Certificate, rcgen::KeyPair), names: &[&str]) -> Pair {
+    fn issue(ca: &Ca, names: &[&str]) -> Pair {
+        issue_with(ca, names, |_| {})
+    }
+
+    /// A certificate as [`issue`] makes, with the settings `change` makes.
+    fn issue_with(
+        ca: &Ca,
+        names: &[&str],
+        change: impl FnOnce(&mut rcgen::CertificateParams),
+    ) -> Pair {
         let key = rcgen::KeyPair::generate().unwrap();
         let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
-        let params = rcgen::CertificateParams::new(names).unwrap();
+        let mut params = rcgen::CertificateParams::new(names).unwrap();
+        change(&mut params);
         let cert = params.signed_by(&key, &ca.0, &ca.1).unwrap();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
         (vec![cert.der().clone()], key)
+    }
+
+    /// A certificate authority of its own.
+    fn authority() -> Ca {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        (params.self_signed(&key).unwrap(), key)
+    }
+
+    /// A revocation list of `ca` that names the certificates with these
+    /// serial numbers.
+    fn crl(
+        ca: &Ca,
+        serials: &[u8],
+    ) -> zr_transport::pki_types::CertificateRevocationListDer<'static> {
+        let params = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2020, 1, 1),
+            next_update: rcgen::date_time_ymd(2090, 1, 1),
+            crl_number: rcgen::SerialNumber::from_slice(&[1]),
+            issuing_distribution_point: None,
+            revoked_certs: serials
+                .iter()
+                .map(|&serial| rcgen::RevokedCertParams {
+                    serial_number: rcgen::SerialNumber::from_slice(&[serial]),
+                    revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+                    reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                    invalidity_date: None,
+                })
+                .collect(),
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        };
+        params.signed_by(&ca.0, &ca.1).unwrap().der().clone()
+    }
+
+    /// A runtime for a server, in memory.
+    fn runtime() -> zr_runtime::Runtime<zr_testkit::Ledger> {
+        zr_runtime::Runtime::builder(zr_testkit::Ledger)
+            .memory()
+            .partitions(1)
+            .start()
+            .unwrap()
+    }
+
+    /// The TLS of a client that trusts `ca` and presents `identity`, if it
+    /// has one, offering the protocols `alpn`.
+    fn client_tls(
+        ca: &CertificateDer<'static>,
+        identity: Option<Pair>,
+        alpn: &[&[u8]],
+    ) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+        let mut config = match identity {
+            Some((chain, key)) => builder.with_client_auth_cert(chain, key).unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        Arc::new(config)
+    }
+
+    /// Reads an SMTP reply, all its lines, and returns its code.
+    fn smtp_reply(reader: &mut impl BufRead) -> u16 {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.len() >= 4, "short reply {line:?}");
+            if line.as_bytes()[3] == b' ' {
+                return line[..3].parse().unwrap();
+            }
+        }
     }
 
     /// A TLS connection that trusts `ca` and presents `identity`, if it
@@ -461,7 +554,8 @@ mod tests {
         let alice = issue(&ca, &["alice.clients.test"]);
         let mut stream = connect(addr, &root, Some(alice));
         healthz(&mut stream);
-        assert_eq!(names(), [Some("alice.clients.test".to_string())]);
+        let alice = Some(VerifiedName::Dns("alice.clients.test".into()));
+        assert_eq!(names(), std::slice::from_ref(&alice));
         assert_eq!(clients.lookups(), 1);
         // What the connection carries reads neither the roots nor the name
         // from the certificate again.
@@ -472,8 +566,153 @@ mod tests {
         assert_eq!(names().len(), 1);
         // A client with no certificate has no name, and nothing to check.
         healthz(&mut connect(addr, &root, None));
-        assert_eq!(names(), [Some("alice.clients.test".to_string()), None]);
+        assert_eq!(names(), [alice, None]);
         assert_eq!(clients.lookups(), 1);
+        server.shutdown();
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn a_clients_name_over_smtps_and_after_starttls_is_kept_as_over_https() {
+        let ca = authority();
+        let root = ca.0.der().clone();
+        let (chain, own) = issue(&ca, &["localhost"]);
+        let runtime = runtime();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let server = Server::builder(&runtime)
+            .listen_with_client_auth(Protocol::Smtps, local, ClientAuth::Optional)
+            .listen_with_client_auth(Protocol::Smtp, local, ClientAuth::Optional)
+            .tls(TlsSettings::new(chain, own).with_client_roots(vec![root.clone()]))
+            .start()
+            .unwrap();
+        let names = || server.faults().names.lock().unwrap().clone();
+        let name = ServerName::try_from("localhost").unwrap();
+
+        // SMTPS: TLS from the first byte.
+        let alice = issue(&ca, &["alice.clients.test"]);
+        let tls = client_tls(&root, Some(alice), &[]);
+        let conn = rustls::ClientConnection::new(tls, name.clone()).unwrap();
+        let tcp = TcpStream::connect(server.addr(Protocol::Smtps).unwrap()).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut smtps = BufReader::new(rustls::StreamOwned::new(conn, tcp));
+        assert_eq!(smtp_reply(&mut smtps), 220);
+        smtps.get_mut().write_all(b"EHLO client.test\r\n").unwrap();
+        assert_eq!(smtp_reply(&mut smtps), 250);
+        let alice = Some(VerifiedName::Dns("alice.clients.test".into()));
+        assert_eq!(names(), std::slice::from_ref(&alice));
+
+        // SMTP, turned into TLS by STARTTLS.
+        let tcp = TcpStream::connect(server.addr(Protocol::Smtp).unwrap()).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut plain = BufReader::new(tcp.try_clone().unwrap());
+        let mut writer = tcp;
+        assert_eq!(smtp_reply(&mut plain), 220);
+        writer.write_all(b"EHLO client.test\r\n").unwrap();
+        assert_eq!(smtp_reply(&mut plain), 250);
+        writer.write_all(b"STARTTLS\r\n").unwrap();
+        assert_eq!(smtp_reply(&mut plain), 220);
+        assert!(plain.buffer().is_empty());
+        let bob = issue(&ca, &["bob.clients.test"]);
+        let conn = rustls::ClientConnection::new(client_tls(&root, Some(bob), &[]), name).unwrap();
+        let mut smtp = BufReader::new(rustls::StreamOwned::new(conn, plain.into_inner()));
+        smtp.get_mut().write_all(b"EHLO client.test\r\n").unwrap();
+        assert_eq!(smtp_reply(&mut smtp), 250);
+        let bob = Some(VerifiedName::Dns("bob.clients.test".into()));
+        assert_eq!(names(), [alice, bob]);
+        server.shutdown();
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn a_clients_common_name_is_its_name_only_where_the_server_is_told_to_take_it() {
+        let ca = authority();
+        let root = ca.0.der().clone();
+        let runtime = runtime();
+        for take in [false, true] {
+            let (chain, own) = issue(&ca, &["localhost"]);
+            let local = "127.0.0.1:0".parse().unwrap();
+            let server = Server::builder(&runtime)
+                .listen_with_client_auth(Protocol::Https, local, ClientAuth::Required)
+                .tls(TlsSettings::new(chain, own).with_client_roots(vec![root.clone()]))
+                .configure(|cfg| cfg.client_common_name = take)
+                .start()
+                .unwrap();
+            let addr = server.addr(Protocol::Https).unwrap();
+            // No alternative name, and a common name.
+            let bob = issue_with(&ca, &[], |params| {
+                params.distinguished_name = rcgen::DistinguishedName::new();
+                params
+                    .distinguished_name
+                    .push(rcgen::DnType::CommonName, "Bob");
+            });
+            healthz(&mut connect(addr, &root, Some(bob)));
+            let expected = take.then(|| VerifiedName::CommonName("Bob".into()));
+            let names = server.faults().names.lock().unwrap().clone();
+            assert_eq!(names, [expected], "taken: {take}");
+            server.shutdown();
+        }
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn a_reload_rechecks_each_open_certificate_once_and_what_connections_carry_never() {
+        const REQUESTS: u64 = 100;
+        let ca = authority();
+        let root = ca.0.der().clone();
+        let (chain, own) = issue(&ca, &["localhost"]);
+        let settings = TlsSettings::new(chain, own).with_client_roots(vec![root.clone()]);
+        let runtime = runtime();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let server = Server::builder(&runtime)
+            .listen_with_client_auth(Protocol::Https, local, ClientAuth::Optional)
+            .tls(settings.clone())
+            .configure(|cfg| cfg.edges = 1)
+            .start()
+            .unwrap();
+        let addr = server.addr(Protocol::Https).unwrap();
+        let clients = server.certificates().clients.clone().unwrap();
+        let serial = |n: u8| {
+            move |params: &mut rcgen::CertificateParams| {
+                params.serial_number = Some(rcgen::SerialNumber::from_slice(&[n]));
+            }
+        };
+        let alice = issue_with(&ca, &["alice.clients.test"], serial(5));
+        let bob = issue_with(&ca, &["bob.clients.test"], serial(6));
+        let copy = |pair: &Pair| Some((pair.0.clone(), pair.1.clone_key()));
+        // Alice twice, Bob once, and a client with no certificate.
+        let mut open: Vec<_> = [copy(&alice), copy(&alice), copy(&bob), None]
+            .into_iter()
+            .map(|identity| connect(addr, &root, identity))
+            .collect();
+        for _ in 0..REQUESTS {
+            for stream in &mut open {
+                healthz(stream);
+            }
+        }
+        assert_eq!(clients.rechecks(), 0);
+        assert_eq!(clients.lookups(), 3);
+
+        // Bob's certificate goes on the list: each certificate the open
+        // connections gave is checked once, and Bob's connection closed.
+        let listed = settings.with_client_crls(vec![crl(&ca, &[6])]);
+        assert!(server.reload_tls(listed).unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while clients.rechecks() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(clients.rechecks(), 2);
+        let mut bob_open = open.remove(2);
+        let mut line = String::new();
+        let _ = bob_open.write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n");
+        let read = BufReader::new(&mut bob_open).read_line(&mut line);
+        assert!(read.is_err() || line.is_empty(), "{line}");
+        for _ in 0..REQUESTS {
+            for stream in &mut open {
+                healthz(stream);
+            }
+        }
+        assert_eq!(clients.rechecks(), 2);
+        assert_eq!(clients.lookups(), 3);
         server.shutdown();
         runtime.shutdown();
     }

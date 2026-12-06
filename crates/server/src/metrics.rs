@@ -347,6 +347,12 @@ pub(crate) fn render(
     for (i, edge) in edges.iter().enumerate() {
         let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.steering_dropped);
     }
+    let name = "zr_edge_closed_untrusted_total";
+    let help = "Connections closed because a reload brought client roots or revocation lists that refuse their client's certificate.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.closed_untrusted);
+    }
     let name = "zr_edge_died_total";
     let help = "Times the edge's thread died, by a panic or because its poll failed. A dead edge is not started again, so 0 or 1.";
     header(&mut out, name, COUNTER, help);
@@ -471,6 +477,7 @@ mod tests {
             closed_at_limit: base + 32,
             accept_errors: base + 33,
             steering_dropped: base + 34,
+            closed_untrusted: base + 35,
             // An edge made from 200 or more is a dead one.
             dead: base >= 200,
         }
@@ -561,6 +568,8 @@ mod tests {
             assert_eq!(accepts, base + 33);
             let steering = e("zr_edge_steering_dropped_total{edge=\"EDGE\"}");
             assert_eq!(steering, base + 34);
+            let untrusted = e("zr_edge_closed_untrusted_total{edge=\"EDGE\"}");
+            assert_eq!(untrusted, base + 35);
             assert_eq!(e("zr_edge_died_total{edge=\"EDGE\"}"), i);
         }
         assert_eq!(sample(&text, "zr_memory_held_bytes"), 4096);
@@ -611,6 +620,6 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(families.len(), PARTITION.len() + 14);
+        assert_eq!(families.len(), PARTITION.len() + 15);
     }
 }

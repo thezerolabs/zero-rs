@@ -39,7 +39,7 @@ use zr_core::{BlobRef, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
 use crate::budget::{Budget, Charge};
 use crate::carrier::{Dispatch, SharedCredential};
 use crate::check::{CheckCtx, Checks, Verdict};
-use crate::conn::ConnInfo;
+use crate::conn::{ConnInfo, VerifiedName};
 use crate::message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};
 
 /// Where admitted messages go: in a server, the queues to the partitions.
@@ -238,7 +238,7 @@ pub struct ConnState {
 /// The name of the certificate a client proved, boxed apart from its
 /// connection's state.
 #[derive(Debug)]
-struct ProvedName(String);
+struct ProvedName(VerifiedName);
 
 impl ConnState {
     /// The state of a new connection.
@@ -315,14 +315,14 @@ impl ConnState {
     /// The name of the certificate the client proved at the handshake, as
     /// [`Connection::verified_name`](crate::Connection::verified_name) gave
     /// it; `None` if it proved none.
-    pub fn verified_name(&self) -> Option<&str> {
-        self.verified_name.as_deref().map(|name| name.0.as_str())
+    pub fn verified_name(&self) -> Option<&VerifiedName> {
+        self.verified_name.as_deref().map(|name| &name.0)
     }
 
     /// Notes the name of the certificate the client proved. The host calls
     /// it once, when the handshake ends, with what the connection's
     /// [`Connection::verified_name`](crate::Connection::verified_name) says.
-    pub fn set_verified_name(&mut self, name: Option<String>) {
+    pub fn set_verified_name(&mut self, name: Option<VerifiedName>) {
         self.verified_name = name.map(|name| Box::new(ProvedName(name)));
     }
 }

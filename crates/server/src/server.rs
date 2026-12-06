@@ -19,7 +19,7 @@ use zr_transport::{ClientAuth, QuicEndpoint, QuicGroup, ServerCerts, rustls};
 use zr_web::{PlainBinding, Router};
 
 use crate::admin::{Admin, AdminBinding, Certificates};
-use crate::config::{Listener, Protocol, ServerConfig, TlsSettings};
+use crate::config::{AdminToken, Listener, Protocol, ServerConfig, TlsSettings};
 use crate::edge::{self, EdgeMemory, EdgeParts, QuicSide, WAKER, listener_token};
 use crate::error::ServerError;
 use crate::health::{EdgeHealth, HealthBinding, ServerHealth};
@@ -89,7 +89,7 @@ pub(crate) struct Faults {
     pub(crate) buffers: Mutex<Vec<(&'static str, usize, usize)>>,
     /// The client's verified name each TLS or QUIC handshake left in its
     /// connection's gateway state, in the order the handshakes ended.
-    pub(crate) names: Mutex<Vec<Option<String>>>,
+    pub(crate) names: Mutex<Vec<Option<zr_gateway::VerifiedName>>>,
 }
 
 impl Shared {
@@ -168,6 +168,13 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         let at = self.config.listeners.len();
         self.config.listeners.push(Listener { protocol, addr });
         self.config.client_auth.push((at, auth));
+        self
+    }
+
+    /// Sets the token the operator's path asks for. See
+    /// [`ServerConfig::admin_token`].
+    pub fn admin_token(mut self, token: AdminToken) -> Self {
+        self.config.admin_token = Some(token);
         self
     }
 

@@ -1,6 +1,7 @@
 //! What the single-stream transports share: the interface an event loop
 //! drives them through, their buffer limits and their event bookkeeping.
 
+use rustls::pki_types::CertificateDer;
 use zr_core::Nanos;
 use zr_gateway::{CloseReason, ConnEvent, Connection, StreamId};
 
@@ -83,6 +84,15 @@ pub trait ByteLink: Connection {
     /// does, never ask for this.
     fn wants_write_shutdown(&self) -> bool {
         false
+    }
+
+    /// The certificates the client proved itself with, its own first, on
+    /// the side that took the connection once the handshake is through:
+    /// what a host checks again when the roots or the revocation lists it
+    /// trusts change. `None` for a client that sent none, for a transport
+    /// without TLS, and on the side that dialled.
+    fn client_chain(&self) -> Option<&[CertificateDer<'static>]> {
+        None
     }
 }
 

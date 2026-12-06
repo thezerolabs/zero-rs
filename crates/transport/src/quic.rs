@@ -1250,7 +1250,7 @@ impl Connection for QuicConn {
         });
     }
 
-    fn verified_name(&self) -> Option<String> {
+    fn verified_name(&self) -> Option<zr_gateway::VerifiedName> {
         if !self.server || !self.connected {
             return None;
         }
@@ -1881,6 +1881,8 @@ impl QuicEndpoint {
                 transport: Transport::Quic,
                 alpn: Bytes::new(),
                 server_name: name,
+                verified_name: None,
+                client_certificate: false,
             };
             Box::new(Entry {
                 conn: QuicConn::new(conn, info, server, config),

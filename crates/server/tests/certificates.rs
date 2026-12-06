@@ -80,9 +80,17 @@ impl Authority {
     /// A revocation list that names the certificates with these serial
     /// numbers.
     fn crl(&self, serials: &[u8]) -> CertificateRevocationListDer<'static> {
+        let next =
+            (rcgen::date_time_ymd(2090, 1, 1) - rcgen::date_time_ymd(1970, 1, 1)).unsigned_abs();
+        self.crl_until(serials, next)
+    }
+
+    /// A revocation list as [`Authority::crl`] makes, whose next update is
+    /// `next` after the start of 1970.
+    fn crl_until(&self, serials: &[u8], next: Duration) -> CertificateRevocationListDer<'static> {
         let params = rcgen::CertificateRevocationListParams {
             this_update: rcgen::date_time_ymd(2020, 1, 1),
-            next_update: rcgen::date_time_ymd(2090, 1, 1),
+            next_update: rcgen::date_time_ymd(1970, 1, 1) + next,
             crl_number: rcgen::SerialNumber::from_slice(&[1]),
             issuing_distribution_point: None,
             revoked_certs: serials
@@ -131,6 +139,24 @@ impl Authority {
         let key = rcgen::KeyPair::generate().unwrap();
         let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
         let params = rcgen::CertificateParams::new(names).unwrap();
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        (vec![cert.der().clone()], key)
+    }
+
+    /// A certificate for `names` that is valid from `from` to `until` after
+    /// the start of 1970, and its key.
+    fn issue_dated(
+        &self,
+        names: &[&str],
+        from: Duration,
+        until: Duration,
+    ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        let mut params = rcgen::CertificateParams::new(names).unwrap();
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + from;
+        params.not_after = rcgen::date_time_ymd(1970, 1, 1) + until;
         let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
         (vec![cert.der().clone()], key)
@@ -587,7 +613,7 @@ fn a_listener_that_asks_for_a_client_certificate_serves_those_its_roots_trust_an
 }
 
 #[test]
-fn a_reload_gives_the_next_handshake_new_client_roots_and_lists_and_leaves_an_open_connection_alone()
+fn a_reload_gives_the_next_handshake_new_client_roots_and_lists_and_closes_open_connections_they_refuse()
  {
     let ca = Authority::new("ours");
     let next = Authority::new("next");
@@ -595,34 +621,65 @@ fn a_reload_gives_the_next_handshake_new_client_roots_and_lists_and_leaves_an_op
     let runtime = runtime();
     let server = Server::builder(&runtime)
         .listen_with_client_auth(Protocol::Https, local(), ClientAuth::Required)
+        .listen(Protocol::Https, local())
+        .listen(Protocol::Http, local())
         .tls(settings.clone().with_client_roots(ca.der()))
+        .configure(|cfg| cfg.metrics_listeners = vec![2])
         .start()
         .unwrap();
-    let addr = server.addr(Protocol::Https).unwrap();
+    let addrs = server.addrs();
+    let (addr, open, metrics) = (addrs[0].1, addrs[1].1, addrs[2].1);
     let http = b"http/1.1";
     let alice = || Some(ca.client_identity(5, "alice.clients.test"));
     let mut before = tls_with(addr, ca.client_with(alice(), http)).unwrap();
     assert_eq!(healthz(&mut before), 200);
+    // A listener that asks for no certificate has nothing to recheck.
+    let mut unasked = tls_with(open, ca.client_with(None, http)).unwrap();
+    assert_eq!(healthz(&mut unasked), 200);
 
-    // Another authority's clients, and not this one's.
+    // Another authority's clients, and not this one's: the connection
+    // made before, whose certificate the new roots refuse, is closed.
     let roots = settings.clone().with_client_roots(next.der());
     assert!(server.reload_tls(roots.clone()).unwrap());
     assert!(!server.reload_tls(roots).unwrap());
-    assert_eq!(healthz(&mut before), 200);
+    assert!(closed(&mut before), "a refused connection was left open");
     assert!(!served(addr, ca.client_with(alice(), http)));
     let carol = || Some(next.client_identity(8, "carol.clients.test"));
     let dave = || Some(next.client_identity(9, "dave.clients.test"));
     assert!(served(addr, ca.client_with(carol(), http)));
+    let mut carol_open = tls_with(addr, ca.client_with(carol(), http)).unwrap();
+    assert_eq!(healthz(&mut carol_open), 200);
+    let mut dave_open = tls_with(addr, ca.client_with(dave(), http)).unwrap();
+    assert_eq!(healthz(&mut dave_open), 200);
 
-    // Carol's certificate goes on the list, and Dave's is not on it.
+    // Carol's certificate goes on the list, and Dave's is not on it: her
+    // open connection is closed, and his goes on.
     let listed = settings
         .clone()
         .with_client_roots(next.der())
         .with_client_crls(vec![next.crl(&[8])]);
     assert!(server.reload_tls(listed).unwrap());
+    assert!(
+        closed(&mut carol_open),
+        "a revoked connection was left open"
+    );
+    assert_eq!(healthz(&mut dave_open), 200);
     assert!(!served(addr, ca.client_with(carol(), http)));
     assert!(served(addr, ca.client_with(dave(), http)));
-    assert_eq!(healthz(&mut before), 200);
+    assert_eq!(healthz(&mut unasked), 200);
+    // Each is counted, by the edge that closed it.
+    let closed_untrusted: u64 = server
+        .edge_stats()
+        .iter()
+        .map(|edge| edge.closed_untrusted)
+        .sum();
+    assert_eq!(closed_untrusted, 2);
+    let text = get(metrics, "/metrics");
+    assert_eq!(
+        metric_sum(&text, "zr_edge_closed_untrusted_total{"),
+        2,
+        "{text}"
+    );
 
     // Settings without client roots are refused, and change nothing.
     assert!(matches!(
@@ -631,6 +688,202 @@ fn a_reload_gives_the_next_handshake_new_client_roots_and_lists_and_leaves_an_op
     ));
     assert!(served(addr, ca.client_with(dave(), http)));
     assert!(!served(addr, ca.client_with(carol(), http)));
+    assert_eq!(healthz(&mut dave_open), 200);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// Whether the server closes `stream` within a few seconds. A connection
+/// the server still serves answers `/healthz` meanwhile.
+fn closed(stream: &mut Tls) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if try_healthz(stream).is_none() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// What a plain HTTP `GET path` at `addr` is answered with: the head and
+/// the body.
+fn get(addr: SocketAddr, path: &str) -> String {
+    let mut tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        tcp,
+        "GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut text = String::new();
+    tcp.read_to_string(&mut text).unwrap();
+    text
+}
+
+/// The sum of the values of the metric lines of `text` that start with
+/// `prefix`.
+fn metric_sum(text: &str, prefix: &str) -> u64 {
+    text.lines()
+        .filter(|line| line.starts_with(prefix))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+/// The value of the metric line of `text` that starts with `prefix`, if
+/// there is one.
+fn metric(text: &str, prefix: &str) -> Option<f64> {
+    text.lines()
+        .find(|line| line.starts_with(prefix))
+        .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+}
+
+/// How long after the start of 1970 it is now.
+fn now() -> Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+}
+
+/// A day.
+const DAY: Duration = Duration::from_secs(86_400);
+
+#[test]
+fn a_certificate_past_its_end_or_before_its_start_stops_a_start_and_a_reload_with_a_named_reason() {
+    let ca = Authority::new("ours");
+    let runtime = runtime();
+    let start = |pair: (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)| {
+        Server::builder(&runtime)
+            .listen(Protocol::Https, local())
+            .listen(Protocol::Http, local())
+            .tls(TlsSettings::new(pair.0, pair.1))
+            .configure(|cfg| cfg.metrics_listeners = vec![1])
+            .start()
+    };
+    let expired = || ca.issue_dated(&["localhost"], now() - 10 * DAY, now() - DAY);
+    let early = || ca.issue_dated(&["localhost"], now() + DAY, now() + 10 * DAY);
+    let why = |got: Result<_, ServerError>| match got {
+        Err(ServerError::Tls(why)) => why,
+        Err(other) => panic!("refused for another reason: {other:?}"),
+        Ok(_) => panic!("taken"),
+    };
+    let refused = why(start(expired()).map(Server::shutdown));
+    assert!(refused.contains("expired"), "{refused}");
+    let refused = why(start(early()).map(Server::shutdown));
+    assert!(refused.contains("not valid until"), "{refused}");
+
+    // A server that started with a good one keeps it when a reload brings
+    // one that has ended, or not begun.
+    let fine = ca.issue_dated(&["localhost"], now() - DAY, now() + 30 * DAY);
+    let given = fine.0[0].clone();
+    let server = start(fine).unwrap();
+    let addr = server.addr(Protocol::Https).unwrap();
+    let metrics = server.addrs()[1].1;
+    for pair in [expired(), early()] {
+        let refused = why(server
+            .reload_tls(TlsSettings::new(pair.0, pair.1))
+            .map(drop));
+        assert!(
+            refused.contains("expired") || refused.contains("not valid until"),
+            "{refused}"
+        );
+        assert_eq!(presented(&tls(addr, "localhost")), given);
+    }
+    // How many days it has left is published.
+    let text = get(metrics, "/metrics");
+    let left = metric(&text, "zr_tls_certificate_days_left{scope=\"public\"}");
+    assert!(
+        left.is_some_and(|days| (29.0..=30.0).contains(&days)),
+        "{text}"
+    );
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn client_lists_from_another_authority_stop_a_start_and_a_reload_and_keep_the_old() {
+    let ca = Authority::new("ours");
+    let other = Authority::new("other");
+    let settings = || ca.settings(&["localhost"]).with_client_roots(ca.der());
+    let runtime = runtime();
+    let refused = Server::builder(&runtime)
+        .listen_with_client_auth(Protocol::Https, local(), ClientAuth::Required)
+        .tls(settings().with_client_crls(vec![other.crl(&[])]))
+        .start()
+        .map(Server::shutdown);
+    assert!(matches!(refused, Err(ServerError::Tls(_))), "{refused:?}");
+    let server = Server::builder(&runtime)
+        .listen_with_client_auth(Protocol::Https, local(), ClientAuth::Required)
+        .tls(settings().with_client_crls(vec![ca.crl(&[5])]))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Https).unwrap();
+    let http = b"http/1.1";
+    let alice = || Some(ca.client_identity(5, "alice.clients.test"));
+    let bob = || Some(ca.client_identity(6, "bob.clients.test"));
+    assert!(!served(addr, ca.client_with(alice(), http)));
+    // A list that names nobody, from an authority that is not a root: had
+    // it been taken, Alice would be refused for want of a list of her
+    // authority's, and so would every other client.
+    let got = server.reload_tls(settings().with_client_crls(vec![other.crl(&[])]));
+    assert!(matches!(got, Err(ServerError::Tls(_))), "{got:?}");
+    assert!(!served(addr, ca.client_with(alice(), http)));
+    assert!(served(addr, ca.client_with(bob(), http)));
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_stale_client_list_stops_a_start_and_a_reload_unless_stale_lists_are_allowed() {
+    let ca = Authority::new("ours");
+    let settings = || ca.settings(&["localhost"]).with_client_roots(ca.der());
+    let stale = || vec![ca.crl_until(&[5], now() - DAY)];
+    let fresh = || vec![ca.crl_until(&[6], now() + 2 * DAY)];
+    let runtime = runtime();
+    let builder = || {
+        Server::builder(&runtime)
+            .listen_with_client_auth(Protocol::Https, local(), ClientAuth::Required)
+            .listen(Protocol::Http, local())
+            .configure(|cfg| cfg.metrics_listeners = vec![1])
+    };
+    let refused = builder()
+        .tls(settings().with_client_crls(stale()))
+        .start()
+        .map(Server::shutdown);
+    assert!(matches!(refused, Err(ServerError::Tls(_))), "{refused:?}");
+    let server = builder()
+        .tls(settings().with_client_crls(fresh()))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Https).unwrap();
+    let metrics = server.addrs()[1].1;
+    let http = b"http/1.1";
+    let alice = || Some(ca.client_identity(5, "alice.clients.test"));
+    let bob = || Some(ca.client_identity(6, "bob.clients.test"));
+    assert!(served(addr, ca.client_with(alice(), http)));
+    assert!(!served(addr, ca.client_with(bob(), http)));
+    // The time left until the list's next update is published.
+    let text = get(metrics, "/metrics");
+    let left = metric(&text, "zr_tls_crl_next_update_seconds{scope=\"clients\"}");
+    let expected = (2 * DAY).as_secs_f64();
+    assert!(
+        left.is_some_and(|left| (expected - 600.0..=expected).contains(&left)),
+        "{text}"
+    );
+
+    // A stale list is refused, and the fresh one kept.
+    let got = server.reload_tls(settings().with_client_crls(stale()));
+    assert!(matches!(got, Err(ServerError::Tls(_))), "{got:?}");
+    assert!(served(addr, ca.client_with(alice(), http)));
+    assert!(!served(addr, ca.client_with(bob(), http)));
+    // Allowed, it is taken, and still refuses what it names.
+    let allowed = settings().with_client_crls(stale()).allow_stale_crls(true);
+    assert!(server.reload_tls(allowed).unwrap());
+    assert!(!served(addr, ca.client_with(alice(), http)));
+    assert!(served(addr, ca.client_with(bob(), http)));
+    let text = get(metrics, "/metrics");
+    let left = metric(&text, "zr_tls_crl_next_update_seconds{scope=\"clients\"}");
+    assert!(left.is_some_and(|left| left < 0.0), "{text}");
     server.shutdown();
     runtime.shutdown();
 }

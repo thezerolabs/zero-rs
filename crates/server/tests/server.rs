@@ -2532,3 +2532,30 @@ fn what_the_links_hold_leaves_less_of_the_budget_for_the_other_connections() {
     server.shutdown();
     runtime.shutdown();
 }
+
+#[test]
+fn limits_that_would_let_a_connection_count_past_what_it_holds_stop_a_start() {
+    let runtime = runtime(1);
+    let start = |in_flight: usize, subscriptions: usize| {
+        Server::builder(&runtime)
+            .listen(Protocol::Http, local())
+            .configure(|cfg| {
+                cfg.limits.max_in_flight = in_flight;
+                cfg.limits.max_subscriptions = subscriptions;
+            })
+            .start()
+            .map(Server::shutdown)
+    };
+    // A connection counts the requests it has on their way and its
+    // subscriptions together, in 32 bits.
+    let most = u32::MAX as usize;
+    for (in_flight, subscriptions) in [(most, 1), (most / 2 + 1, most / 2 + 1), (most + 1, 0)] {
+        let got = start(in_flight, subscriptions);
+        assert!(
+            matches!(&got, Err(zero_rs_server::ServerError::Config(why)) if why.contains("max_in_flight")),
+            "{in_flight} + {subscriptions}: {got:?}"
+        );
+    }
+    assert!(start(most / 2, most / 2).is_ok());
+    runtime.shutdown();
+}

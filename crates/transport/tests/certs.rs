@@ -6,7 +6,9 @@ use std::sync::Arc;
 use zero_rs_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use zero_rs_transport::rustls::{ClientConnection, ConnectionCommon, ServerConnection};
 use zero_rs_transport::rustls::{ServerConfig, SideData};
-use zero_rs_transport::{CertTable, ServerCerts, insecure_client_config, server_config_from};
+use zero_rs_transport::{
+    CertTable, ServerCerts, TransportError, insecure_client_config, server_config_from,
+};
 
 type Pair = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
@@ -155,4 +157,100 @@ fn a_table_refuses_what_could_not_be_served() {
     // the default.
     let certs = ServerCerts::new(table);
     assert_eq!(certs.choose(Some("b.test")).cert[0], a.0[0]);
+}
+
+/// A certificate for `names`, signed by itself, with the settings `change`
+/// makes, and its key.
+fn issue_with(names: &[&str], change: impl FnOnce(&mut rcgen::CertificateParams)) -> Pair {
+    let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(names).unwrap();
+    change(&mut params);
+    let cert = params.self_signed(&key).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    (vec![cert.der().clone()], key)
+}
+
+/// Seconds since 1970 now.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A day, in seconds.
+const DAY: u64 = 86_400;
+
+/// Seconds since 1970 at the start of the day `y`-`m`-`d`, by the civil
+/// calendar.
+fn seconds_at(y: i64, m: i64, d: i64) -> u64 {
+    // Days from 1970-01-01, counted in eras of 400 years from 0000-03-01.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let year_of_era = y - era * 400;
+    let day_of_year = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    u64::try_from(days).unwrap() * DAY
+}
+
+#[test]
+fn a_certificate_past_its_end_or_before_its_start_is_refused_with_a_named_reason() {
+    let epoch = || rcgen::date_time_ymd(1970, 1, 1);
+    let at = |seconds: u64| epoch() + std::time::Duration::from_secs(seconds);
+    let expired = issue_with(&["a.test"], |p| {
+        p.not_before = at(now() - 10 * DAY);
+        p.not_after = at(now() - DAY);
+    });
+    let early = issue_with(&["a.test"], |p| {
+        p.not_before = at(now() + DAY);
+        p.not_after = at(now() + 10 * DAY);
+    });
+    let fine = issue_with(&["a.test"], |p| {
+        p.not_before = at(now() - DAY);
+        p.not_after = at(now() + DAY);
+    });
+    let message = |got: Result<CertTable, TransportError>| match got {
+        Err(TransportError::Config(why)) => why,
+        Err(other) => panic!("not a setting refused: {other:?}"),
+        Ok(table) => panic!("taken: {table:?}"),
+    };
+    let why = message(CertTable::new(copy(&expired).0, expired.1.clone_key()));
+    assert!(why.contains("expired"), "{why}");
+    let why = message(CertTable::new(copy(&early).0, early.1.clone_key()));
+    assert!(why.contains("not valid until"), "{why}");
+    // A name's certificate is checked as the default's is.
+    let mut table = CertTable::new(copy(&fine).0, fine.1.clone_key()).unwrap();
+    let got = table.name("a.test", copy(&expired).0, expired.1.clone_key());
+    assert!(
+        matches!(&got, Err(TransportError::Config(why)) if why.contains("expired")),
+        "{got:?}"
+    );
+    let got = table.name("a.test", copy(&early).0, early.1.clone_key());
+    assert!(
+        matches!(&got, Err(TransportError::Config(why)) if why.contains("not valid until")),
+        "{got:?}"
+    );
+    assert!(table.name("a.test", fine.0, fine.1).is_ok());
+}
+
+#[test]
+fn a_servers_certificates_end_at_the_earliest_end_of_those_its_table_holds() {
+    // Up to 2049 a certificate's dates are written as UTC times, and from
+    // 2050 as generalized times: both are read.
+    let ending = |y: i32| {
+        issue_with(&["a.test"], move |p| {
+            p.not_after = rcgen::date_time_ymd(y, 6, 1);
+        })
+    };
+    let (sooner, later) = (ending(2049), ending(2051));
+    let certs = ServerCerts::new(CertTable::new(later.0.clone(), later.1.clone_key()).unwrap());
+    assert_eq!(certs.not_after(), seconds_at(2051, 6, 1));
+    let mut table = CertTable::new(later.0.clone(), later.1.clone_key()).unwrap();
+    table.name("a.test", sooner.0, sooner.1).unwrap();
+    certs.replace(table);
+    assert_eq!(certs.not_after(), seconds_at(2049, 6, 1));
+    certs.replace(CertTable::new(later.0, later.1).unwrap());
+    assert_eq!(certs.not_after(), seconds_at(2051, 6, 1));
 }

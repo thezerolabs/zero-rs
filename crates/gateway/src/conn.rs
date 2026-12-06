@@ -12,6 +12,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -199,6 +200,60 @@ pub struct ConnInfo {
     pub alpn: Bytes,
     /// The server name the client asked for (SNI). Empty if none.
     pub server_name: String,
+    /// The name of the certificate the client proved in the handshake, with
+    /// its kind, once the handshake has checked it against the roots the
+    /// listener trusts; `None` before, for a client that proved none, for a
+    /// certificate whose name the host does not take, and on the side that
+    /// dialled. The host sets it once, when the handshake ends.
+    pub verified_name: Option<Arc<VerifiedName>>,
+    /// Whether the client proved a certificate in the handshake, named or
+    /// not. The host sets it once, when the handshake ends.
+    pub client_certificate: bool,
+}
+
+/// The name of a certificate a client proved, with its kind: the first
+/// email address, DNS name or URI among the certificate's subject
+/// alternative names, or, for a certificate with no such extension, the
+/// common name of its subject.
+///
+/// The kinds are apart: `alice@example.com` as an email address and as a
+/// common name are different names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum VerifiedName {
+    /// A DNS name among the subject alternative names.
+    Dns(String),
+    /// An email address among the subject alternative names.
+    Email(String),
+    /// A URI among the subject alternative names.
+    Uri(String),
+    /// The common name of the subject, of a certificate that has no subject
+    /// alternative names.
+    CommonName(String),
+}
+
+impl VerifiedName {
+    /// The name, without its kind.
+    pub fn as_str(&self) -> &str {
+        match self {
+            VerifiedName::Dns(name)
+            | VerifiedName::Email(name)
+            | VerifiedName::Uri(name)
+            | VerifiedName::CommonName(name) => name,
+        }
+    }
+}
+
+impl fmt::Display for VerifiedName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            VerifiedName::Dns(_) => "dns",
+            VerifiedName::Email(_) => "email",
+            VerifiedName::Uri(_) => "uri",
+            VerifiedName::CommonName(_) => "cn",
+        };
+        write!(f, "{kind}:{}", self.as_str())
+    }
 }
 
 impl ConnInfo {
@@ -212,6 +267,8 @@ impl ConnInfo {
             transport: Transport::Memory,
             alpn: Bytes::new(),
             server_name: String::new(),
+            verified_name: None,
+            client_certificate: false,
         }
     }
 
@@ -288,16 +345,17 @@ pub trait Connection {
         false
     }
 
-    /// The name of the certificate the client presented, once the handshake
-    /// has checked it against the roots the listener trusts: on the side
-    /// that took the connection, after [`ConnEvent::Connected`]. `None` for
-    /// a client that presented none, for a transport without TLS, and on
-    /// the side that dialled.
+    /// The name of the certificate the client presented, with its kind,
+    /// once the handshake has checked it against the roots the listener
+    /// trusts: on the side that took the connection, after
+    /// [`ConnEvent::Connected`]. `None` for a client that presented none,
+    /// for a certificate with no name it can give, for a transport without
+    /// TLS, and on the side that dialled.
     ///
     /// It is read from the certificate on each call, so a host reads it
     /// once, when the handshake ends, and keeps it, as the server does in
-    /// the connection's `ConnState`.
-    fn verified_name(&self) -> Option<String> {
+    /// the connection's [`ConnInfo::verified_name`].
+    fn verified_name(&self) -> Option<VerifiedName> {
         None
     }
 }
