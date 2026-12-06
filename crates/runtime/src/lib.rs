@@ -194,6 +194,7 @@ pub use stream::{Next, Subscription, TimedOut};
 pub use system::{System, SystemEvent, SystemFeed};
 pub use zr_base::{Histogram, Latency, SmallBytes};
 pub use zr_cluster::{Config as ReplicaConfig, QueryMode};
+pub use zr_core::{SinkEvent, SinkMode};
 pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};
 /// The lock that [`Storage::lock`] returns, held while a runtime runs, so
 /// that a storage of an application's own can name it.

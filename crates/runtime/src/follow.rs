@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zr_core::{App, LogReader, Lsn, PartitionId};
-use zr_engine::{CatchUpFollower, EngineError, Follower, Replica};
+use zr_engine::{CatchUpFollower, EngineError, Follower, Replica, SinkLead};
 
 use crate::catchup::deliver;
 use crate::group::{self, StandbyStart};
@@ -358,6 +358,12 @@ pub(crate) struct PartFollowers<A: App> {
     /// Whether health was told that partition 0 of a group has no standby
     /// to feed the system records from.
     unfed: bool,
+    /// Shared leadership and clock handle for leader-only sinks on this
+    /// partition, when any are configured in a replication group.
+    pub(crate) sink_lead: Option<SinkLead>,
+    /// Newest verified durable snapshot position found when this partition
+    /// opened, retained in case snapshots are disabled during this run.
+    pub(crate) initial_snapshot: Lsn,
 }
 
 impl<A: App> PartFollowers<A> {
@@ -389,6 +395,8 @@ impl<A: App> PartFollowers<A> {
             tables: None,
             fed: 0,
             unfed: false,
+            sink_lead: None,
+            initial_snapshot: Lsn::ZERO,
         }
     }
 
@@ -490,17 +498,19 @@ impl<A: App> PartFollowers<A> {
 
     /// Clears ordinary error back-offs once when shutdown begins so a
     /// follower that hit a transient error just before shutdown gets one
-    /// final drain attempt. Cut sinks and panic back-offs stay in place.
+    /// final drain attempt. Dormant followers and panic back-offs stay in
+    /// place.
     fn clear_error_waits(&mut self) {
         self.replica_wait.clear_error();
         for (at, wait) in self.waits.iter_mut().enumerate() {
-            if !self.others.get(at).is_some_and(|f| f.is_cut()) {
+            if !self.others.get(at).is_some_and(|f| f.is_dormant()) {
                 wait.clear_error();
             }
         }
     }
 
-    /// Earliest pending retry deadline among this partition's followers.
+    /// Earliest pending retry or backup poll deadline among this partition's
+    /// followers.
     fn retry_due(&self, now: Instant) -> Option<Instant> {
         self.broken
             .due(now)
@@ -510,10 +520,27 @@ impl<A: App> PartFollowers<A> {
                 self.waits
                     .iter()
                     .enumerate()
-                    .filter(|(at, _)| !self.others.get(*at).is_some_and(|f| f.is_cut()))
+                    .filter(|(at, _)| !self.others.get(*at).is_some_and(|f| f.is_dormant()))
                     .filter_map(|(_, wait)| wait.due(now)),
             )
+            .chain(
+                self.others
+                    .iter()
+                    .filter_map(|f| f.poll_in().map(|wait| later(now, wait))),
+            )
             .min()
+    }
+
+    /// Newest durable snapshot position known for this partition.
+    fn newest_snapshot(&self, shared: &Shared<A>) -> Lsn {
+        let mut newest = self.initial_snapshot;
+        if let Some(replica) = &self.replica {
+            newest = newest.max(replica.newest());
+        }
+        if let Some(inbox) = shared.parts[self.partition as usize].group.get() {
+            newest = newest.max(inbox.installed());
+        }
+        newest
     }
 
     /// Whether it has followers that look at the log on their own, as
@@ -824,15 +851,17 @@ impl<A: App> PartFollowers<A> {
         if self.cut_notes.len() != self.others.len() {
             self.cut_notes.resize(self.others.len(), None);
         }
+        let newest_snapshot = self.newest_snapshot(shared);
         for at in 0..self.others.len() {
             if self.left_at_shutdown(shared) {
                 break;
             }
-            if self.others[at].is_cut() || self.waits[at].waits(now) {
+            if self.others[at].is_dormant() || self.waits[at].waits(now) {
                 continue;
             }
             let before = self.others[at].lag_from();
             let follower = &mut self.others[at];
+            follower.set_snapshot(newest_snapshot);
             let stepped = guarded(|| follower.step());
             let name = follower.name().to_string();
             let settled = follower.settled();
@@ -843,13 +872,16 @@ impl<A: App> PartFollowers<A> {
             match stepped {
                 Ok(result) => match result {
                     Ok(moved) => {
-                        if !is_cut
-                            && self.cut_notes[at].take().is_some()
-                            && let Some(slot) = self.other_slot(at)
-                        {
-                            slot.set_cut(false);
+                        if !is_cut {
+                            if self.cut_notes[at].take().is_some()
+                                && let Some(slot) = self.other_slot(at)
+                            {
+                                slot.set_cut(false);
+                            }
+                            self.note(shared, &name, &Ok(moved));
+                        } else if let Some(cut_note) = self.cut_notes[at].clone() {
+                            self.set_note(shared, &name, Some(cut_note));
                         }
-                        self.note(shared, &name, &Ok(moved));
                         progress |= moved;
                         self.waits[at].got_to(settled);
                         if let Some(slot) = self.other_slot(at) {
@@ -862,6 +894,12 @@ impl<A: App> PartFollowers<A> {
                         }
                     }
                     Err(err) => {
+                        if !is_cut
+                            && self.cut_notes[at].take().is_some()
+                            && let Some(slot) = self.other_slot(at)
+                        {
+                            slot.set_cut(false);
+                        }
                         if is_cut && let Some(cut_note) = self.cut_notes[at].clone() {
                             self.set_note(shared, &name, Some(cut_note));
                         } else {
@@ -1207,6 +1245,17 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             }
         }
         let now = Instant::now();
+        let clock_now = parts
+            .iter()
+            .any(|part| part.sink_lead.is_some())
+            .then(|| shared.clock.now());
+        if let Some(t) = clock_now {
+            for part in &parts {
+                if let Some(lead) = &part.sink_lead {
+                    lead.set_now(t);
+                }
+            }
+        }
         let mut progress = false;
         for part in &mut parts {
             if part.broken.waits(now) {
@@ -1255,6 +1304,14 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             // A version of the tables or a follower retry due before the idle
             // sleep ends shortens it too.
             let now = Instant::now();
+            if parts.iter().any(|part| part.sink_lead.is_some()) {
+                let t = shared.clock.now();
+                for part in &parts {
+                    if let Some(lead) = &part.sink_lead {
+                        lead.set_now(t);
+                    }
+                }
+            }
             let scrub = parts
                 .iter()
                 .filter_map(PartFollowers::scrub_due)

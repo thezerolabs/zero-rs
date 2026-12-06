@@ -67,11 +67,11 @@ use zr_cluster::{
 };
 use zr_core::{
     App, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner, Refusal,
-    RefusalCode, RoutingSeed, SnapshotStore,
+    RefusalCode, RoutingSeed, SinkMode, SnapshotStore,
 };
 use zr_engine::{
     Caller, CatchUpFollower, Core, EngineConfig, EngineError, EngineStats, Follower, Member,
-    Outcome, Replica as Standby, SharedView, SinkFollower, ViewFollower,
+    Outcome, Replica as Standby, SharedView, SinkLead, ViewFollower,
 };
 use zr_io::{Clock, Dir, File, IoBuf, Pending};
 use zr_store::FileSnapshotStore;
@@ -88,7 +88,8 @@ use crate::load::{self, FollowerTables, PartitionTables, TablesConfig, TablesSha
 use crate::partition::guarded;
 use crate::request::{Request, Stamped, Token};
 use crate::runtime::{
-    MakeSink, MakeView, Notes, Runtime, check_sink_caps, note, reaches, touch_local,
+    MakeSink, MakeView, Notes, Runtime, check_sink_caps, check_sink_modes, note, open_sink,
+    reaches, touch_local,
 };
 use crate::shared::{
     AWAKE, EmbeddedShare, PARKED, PartShared, PeerDrops, Shared, from_embedding, later,
@@ -1245,6 +1246,9 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// For an application with tables: the ends of the queues to the standby
     /// and the loader.
     tables: Option<PartitionTables<A>>,
+    /// Shared leadership handle updated on role transitions when this
+    /// partition has any [`SinkMode::LeaderOnly`] sink.
+    sink_lead: Option<SinkLead>,
 }
 
 /// Why a system record written by a primary that left its view is not
@@ -1677,7 +1681,19 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         bump(&counts.rounds, 1);
                     }
                 }
-                Output::ReadReady { .. } | Output::ReadFailed { .. } | Output::Role { .. } => {}
+                Output::Role { view, role } => {
+                    if let Some(lead) = &self.sink_lead {
+                        let next = if role == Role::Primary { view } else { 0 };
+                        lead.set_view(next);
+                        if next != 0
+                            && let Some(follower) =
+                                self.shared.parts[self.id as usize].catch_up.follower.get()
+                        {
+                            follower.unpark();
+                        }
+                    }
+                }
+                Output::ReadReady { .. } | Output::ReadFailed { .. } => {}
             }
         }
         if self.member.engine().is_none() {
@@ -2070,6 +2086,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// engine, hands out what the member holds, and reports the partition
     /// stopped.
     fn fail(&mut self, reason: String) {
+        if let Some(lead) = &self.sink_lead {
+            lead.set_view(0);
+        }
         // A request the member took has its answer there already, and the
         // halt below settles what it is. Only one whose token went with the
         // panic is answered from here: a second answer would be one too
@@ -2112,6 +2131,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// step has a guard of its own, so that one that fails does not keep
     /// the next from being made (DX11220).
     fn give_up(&mut self, payload: &(dyn Any + Send)) {
+        if let Some(lead) = &self.sink_lead {
+            lead.set_view(0);
+        }
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         let mut reason = format!("the partition's thread failed: {}", panic_text(payload));
@@ -2338,6 +2360,7 @@ type GroupStartMsg<A> = (
     Arc<Shared<A>>,
     Arc<DiskQueue>,
     Option<Box<PartitionTables<A>>>,
+    Option<SinkLead>,
 );
 
 /// Channel sender handing `Shared`, the disk queue, and table handles to a
@@ -2372,6 +2395,8 @@ struct Opened<A: App> {
     tables_shared: Option<Arc<TablesShared<A>>>,
     /// The partition thread's ends of the table queues.
     part_tables: Option<PartitionTables<A>>,
+    /// Shared leadership handle for leader-only sinks on this partition.
+    sink_lead: Option<SinkLead>,
 }
 
 /// Opens every partition as a replica of its group and starts the threads.
@@ -2468,7 +2493,11 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         tally.started(&found);
         // Without a standby that takes snapshots, the replica keeps its
         // whole log, and has no snapshot to send or to start from.
-        let snapshots = dirs.snapshots.filter(|_| cfg.snapshot_every > 0);
+        let snapshots = dirs
+            .snapshots
+            .as_ref()
+            .filter(|_| cfg.snapshot_every > 0)
+            .cloned();
         if let Some(dir) = &snapshots {
             store
                 .keep_snapshots(CountedDir::over(dir.clone(), &tally))
@@ -2547,7 +2576,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             return;
                         }
                     };
-                    let Ok((shared, disk, tables)) = start_rx.recv() else {
+                    let Ok((shared, disk, tables, sink_lead)) = start_rx.recv() else {
                         return;
                     };
                     if let Some(t) = shared.parts[partition as usize].tables.get() {
@@ -2583,6 +2612,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         published: EngineStats::default(),
                         system: (partition == 0).then(SystemSide::default),
                         tables: tables.map(|t| *t),
+                        sink_lead,
                     };
                     part.run();
                 })
@@ -2651,6 +2681,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             newest = standby.newest();
             part.replica = Some(standby);
             part.restart = Some(begin);
+        } else if replica.base() > Lsn::ZERO
+            && !sinks.is_empty()
+            && let Some(dir) = &dirs.snapshots
+        {
+            let mut snap_store = FileSnapshotStore::open(dir.clone(), dirs.keep_snapshots)?;
+            if let Some((lsn, _)) = snap_store.latest()? {
+                newest = lsn;
+            }
         }
         let (tables_shared, part_tables) = if let Some(link_cfg) = &link_cfg {
             let Some(standby) = part.replica.as_ref() else {
@@ -2668,6 +2706,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         } else {
             (None, None)
         };
+        part.initial_snapshot = newest;
         // A view or a sink starts only where the log still reaches back
         // to: its replica's log holds the batches after its base (D366).
         let first = base.next();
@@ -2691,20 +2730,33 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 None,
             );
         }
+        let mut sink_lead: Option<SinkLead> = None;
         for make in sinks.iter_mut() {
-            let mut sink = make(partition);
+            let sink = make(partition);
             let name = sink.name().to_string();
             seen_sinks.insert(name.clone());
             let cap = cfg.max_follower_lag_bytes.get(&name).copied();
-            let follower = match sink.position(partition) {
-                Ok(at) => {
-                    reaches(partition, "sink", &name, at, first)?;
-                    SinkFollower::new(partition, sink, reader()?).starting_at(at)
-                }
-                Err(_) => SinkFollower::new(partition, sink, reader()?),
-            };
+            let mode = cfg.sink_modes.get(&name).copied().unwrap_or_default();
+            if mode == SinkMode::LeaderOnly && cap.is_none() {
+                return Err(RuntimeError::Config(format!(
+                    "leader-only sink {name:?} in a replication group requires a lag cap \
+                     (max_follower_lag_bytes)"
+                )));
+            }
+            let leader_only = (mode == SinkMode::LeaderOnly).then(|| {
+                let lead = sink_lead
+                    .get_or_insert_with(|| {
+                        let lead = SinkLead::new();
+                        lead.set_now(started);
+                        lead
+                    })
+                    .clone();
+                (lead, cfg.sink_poll)
+            });
+            let follower = open_sink(partition, sink, reader()?, first, newest, leader_only)?;
             part.push_other(FollowerKind::Sink, Box::new(follower), cap);
         }
+        part.sink_lead = sink_lead.clone();
         // Use the uncounted log directory for observability snapshots so
         // polling health or metrics does not inflate replica reader listings.
         let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(
@@ -2727,15 +2779,18 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             newest,
             tables_shared,
             part_tables,
+            sink_lead,
         });
     }
     check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
+    check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
 
     let mut parts = Vec::new();
     let mut inboxes = Vec::new();
     let mut stores = Vec::new();
     let mut followers = Vec::new();
     let mut part_tables_list = Vec::new();
+    let mut sink_leads = Vec::new();
     for o in opened {
         let part = PartShared::new(o.tx, Stall::new());
         // The standby started from a snapshot on the disk: the replica can
@@ -2747,6 +2802,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             let _ = part.tables.set(tables);
         }
         part_tables_list.push(o.part_tables);
+        sink_leads.push(o.sink_lead);
         parts.push(part);
         inboxes.push(o.inbox);
         stores.push(o.store);
@@ -2791,8 +2847,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let use_local = !waiting.0.is_empty();
     let mut unspawned_iter = unspawned.into_iter();
     let mut part_tables_iter = part_tables_list.into_iter();
+    let mut sink_leads_iter = sink_leads.into_iter();
     for (partition, (store, inbox)) in stores.into_iter().zip(inboxes).enumerate() {
         let part_tables = part_tables_iter.next().flatten();
+        let sink_lead = sink_leads_iter.next().flatten();
         let id = partition as PartitionId;
         let disk = Arc::new(DiskQueue::new(group.disk_queue));
         let (shared2, inbox2, disk2) = (shared.clone(), inbox.clone(), disk.clone());
@@ -2808,7 +2866,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 .0
                 .pop_front()
                 .expect("pinned replica thread opened for partition");
-            let _ = start_tx.send((shared.clone(), disk, part_tables.map(Box::new)));
+            let _ = start_tx.send((shared.clone(), disk, part_tables.map(Box::new), sink_lead));
             runtime.partitions.push(handle);
         } else {
             let mut u = unspawned_iter
@@ -2847,6 +2905,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 published: EngineStats::default(),
                 system: (id == 0).then(SystemSide::default),
                 tables: part_tables,
+                sink_lead,
             };
             let core = shared.cfg.pin_from.map(|first| first + partition);
             let handle = runtime

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use zr_core::SinkMode;
 use zr_engine::EngineConfig;
 use zr_io::thread::{CoreSet, MAX_CORES};
 use zr_state::ReaderSettings;
@@ -401,13 +402,27 @@ pub struct RuntimeConfig {
     pub follower_slow_after: Duration,
     /// Maximum bytes of log storage a named sink may hold back before it is
     /// cut, stops holding the log back, and is reported failing until
-    /// rebuilt or dropped. Empty (no cap for any sink) by default; see also
-    /// [`Builder::sink_cap`](crate::Builder::sink_cap).
+    /// reseeded, rebuilt or dropped. Empty (no cap for any sink) by default;
+    /// see also [`Builder::sink_cap`](crate::Builder::sink_cap).
     ///
     /// A cap of zero, a cap naming an unknown sink, or a cap over a log
     /// whose reader cannot measure held bytes is refused at start with
     /// [`RuntimeError::Config`].
     pub max_follower_lag_bytes: BTreeMap<String, u64>,
+    /// Delivery mode for named sinks in a replication group. Sinks absent from
+    /// this map default to [`SinkMode::Every`]; see also
+    /// [`Builder::sink_mode`](crate::Builder::sink_mode).
+    ///
+    /// Naming an unknown sink, or setting [`SinkMode::LeaderOnly`] in a
+    /// replication group without a matching entry in
+    /// [`max_follower_lag_bytes`](Self::max_follower_lag_bytes), is refused at
+    /// start with [`RuntimeError::Config`]. A single-node runtime always leads.
+    pub sink_modes: BTreeMap<String, SinkMode>,
+    /// How often a paused [`SinkMode::LeaderOnly`] follower on a backup polls
+    /// [`Sink::position`](zr_core::Sink::position) so its log can be released
+    /// as the shared sink moves forward. Default one second; zero is refused
+    /// at start with [`RuntimeError::Config`].
+    pub sink_poll: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -457,6 +472,8 @@ impl Default for RuntimeConfig {
             stall_after: Duration::from_secs(2),
             follower_slow_after: Duration::from_secs(30),
             max_follower_lag_bytes: BTreeMap::new(),
+            sink_modes: BTreeMap::new(),
+            sink_poll: Duration::from_secs(1),
         }
     }
 }
@@ -514,6 +531,16 @@ impl RuntimeConfig {
                     "max_follower_lag_bytes for sink {name:?} must be more than zero"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Checks that [`sink_poll`](Self::sink_poll) is more than zero.
+    pub(crate) fn check_sink_poll(&self) -> Result<(), RuntimeError> {
+        if self.sink_poll.is_zero() {
+            return Err(RuntimeError::Config(
+                "sink_poll must be more than zero".to_string(),
+            ));
         }
         Ok(())
     }

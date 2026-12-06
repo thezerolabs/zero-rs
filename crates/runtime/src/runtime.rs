@@ -13,11 +13,12 @@ use zr_base::{CachePadded, Histogram, Latency, SmallBytes, mpsc};
 use zr_core::{
     App, BlobRef, BlobStore, Hooks, IdemDeriver, IdemKey, LogError, LogHalt, LogReader, Lsn,
     PartitionId, Partitioner, Position, Projection, Refusal, RefusalCode, RoutingHash, Scrub,
-    ScrubDamage, Sink, SnapshotStore, StateVersion, StoreError, Timestamp, ViewStore,
+    ScrubDamage, Sink, SinkEvent, SinkMode, SnapshotStore, StateVersion, StoreError, Timestamp,
+    ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Engine, EngineConfig, EngineStats,
-    MissingBlob, Outcome, Replica, Residency, SharedBlobStore, SharedView, SinkFollower,
+    MissingBlob, Outcome, Replica, Residency, SharedBlobStore, SharedView, SinkFollower, SinkLead,
     ViewFollower, view_checkpoint, view_get, view_scan,
 };
 use zr_io::{Clock, StdOptions, SystemClock};
@@ -217,13 +218,24 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// Sets [`RuntimeConfig::max_follower_lag_bytes`] for the sink named
     /// `name`: once the log storage holding durable records past the sink's
     /// settled position exceeds `bytes`, the sink is cut, stops holding the
-    /// log back, and is reported failing until rebuilt or dropped.
+    /// log back, and is reported failing until reseeded, rebuilt or dropped.
     ///
     /// None by default. Passing `0`, naming an unknown sink, or setting a
     /// cap over a log whose reader cannot measure held bytes makes
     /// [`Builder::start`] fail with [`RuntimeError::Config`].
     pub fn sink_cap(mut self, name: impl Into<String>, bytes: u64) -> Self {
         self.cfg.max_follower_lag_bytes.insert(name.into(), bytes);
+        self
+    }
+
+    /// Sets [`RuntimeConfig::sink_modes`] for the sink named `name`.
+    ///
+    /// Defaults to [`SinkMode::Every`]. Naming an unknown sink, or configuring
+    /// [`SinkMode::LeaderOnly`] in a replication group without also setting a
+    /// lag cap via [`Builder::sink_cap`], makes [`Builder::start`] fail with
+    /// [`RuntimeError::Config`]. A single-node runtime always leads.
+    pub fn sink_mode(mut self, name: impl Into<String>, mode: SinkMode) -> Self {
+        self.cfg.sink_modes.insert(name.into(), mode);
         self
     }
 
@@ -275,6 +287,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         cfg.check_profile(zr_io::thread::can_pin())?;
         cfg.check_stall()?;
         cfg.check_follower_caps()?;
+        cfg.check_sink_poll()?;
         cfg.check_tables(!app.tables().is_empty())?;
         // Before anything is opened: a partition pinned where its thread
         // cannot run refuses the start. Where nothing can be pinned, the
@@ -614,6 +627,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 };
                 part.replica = Some(Replica::new(core, reader()?, store, cfg.snapshot_every));
             }
+            let newest = snapshot.as_ref().map_or(Lsn::ZERO, |(lsn, _)| *lsn);
+            part.initial_snapshot = newest;
             drop(snapshot);
             match load::link(residency, tables_version, partition, &link_cfg) {
                 Some(Err(why)) => return bad(why),
@@ -657,19 +672,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 );
             }
             for make in sinks.iter_mut() {
-                let mut sink = make(partition);
+                let sink = make(partition);
                 let name = sink.name().to_string();
                 seen_sinks.insert(name.clone());
                 let cap = cfg.max_follower_lag_bytes.get(&name).copied();
-                // A sink that cannot say yet how far it got is asked again by
-                // its follower. Nothing is released until it has answered.
-                let follower = match sink.position(partition) {
-                    Ok(at) => {
-                        reaches(partition, "sink", &name, at, first)?;
-                        SinkFollower::new(partition, sink, reader()?).starting_at(at)
-                    }
-                    Err(_) => SinkFollower::new(partition, sink, reader()?),
-                };
+                // A single-node runtime always leads, even for sinks marked
+                // `SinkMode::LeaderOnly`. A sink behind `first` is offered
+                // `SinkEvent::ReseedRequired` before `Behind` is returned.
+                let follower = open_sink(partition, sink, reader()?, first, newest, None)?;
                 part.push_other(FollowerKind::Sink, Box::new(follower), cap);
             }
             if let Some(pins) = &pins {
@@ -699,6 +709,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             stamps.push(stamp);
         }
         check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
+        check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
 
         // Each partition's stall is watched through its engine's stamp,
         // which the engine clears as each write ends.
@@ -1530,6 +1541,84 @@ pub(crate) fn check_sink_caps(
         }
     }
     Ok(())
+}
+
+/// Refuses a configured sink mode that names no registered sink.
+pub(crate) fn check_sink_modes(
+    modes: &BTreeMap<String, SinkMode>,
+    seen: &BTreeSet<String>,
+) -> Result<(), RuntimeError> {
+    for name in modes.keys() {
+        if !seen.contains(name) {
+            return Err(RuntimeError::Config(format!(
+                "sink_modes names unknown sink {name:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Wraps `sink` in a [`SinkFollower`], offering [`SinkEvent::ReseedRequired`]
+/// when the sink starts behind `first` unless it starts paused as a
+/// leader-only sink in a replication group.
+pub(crate) fn open_sink(
+    partition: PartitionId,
+    mut sink: Box<dyn Sink>,
+    reader: Box<dyn LogReader>,
+    first: Lsn,
+    newest: Lsn,
+    leader_only: Option<(SinkLead, Duration)>,
+) -> Result<SinkFollower, RuntimeError> {
+    let name = sink.name().to_string();
+    let follower = match sink.position(partition) {
+        Ok(at) if at.next() < first => {
+            if let Some((lead, poll)) = leader_only {
+                SinkFollower::new(partition, sink, reader)
+                    .starting_at(at)
+                    .with_snapshot(newest)
+                    .leader_only(lead, poll)
+            } else {
+                let event = SinkEvent::ReseedRequired {
+                    partition,
+                    held: at,
+                    first,
+                    snapshot: newest,
+                };
+                if sink.event(&event).is_err() {
+                    return Err(RuntimeError::Behind {
+                        partition,
+                        kind: "sink",
+                        name,
+                        at,
+                        first,
+                    });
+                }
+                SinkFollower::new(partition, sink, reader)
+                    .starting_at(at)
+                    .with_snapshot(newest)
+                    .awaiting_reseed(newest)
+            }
+        }
+        Ok(at) => {
+            let follower = SinkFollower::new(partition, sink, reader)
+                .starting_at(at)
+                .with_snapshot(newest);
+            match leader_only {
+                Some((lead, poll)) => follower.leader_only(lead, poll),
+                None => follower,
+            }
+        }
+        // A sink that cannot say yet how far it got is asked again by its
+        // follower. Nothing is released until it has answered.
+        Err(_) => {
+            let follower = SinkFollower::new(partition, sink, reader).with_snapshot(newest);
+            match leader_only {
+                Some((lead, poll)) => follower.leader_only(lead, poll),
+                None => follower,
+            }
+        }
+    };
+    Ok(follower)
 }
 
 /// Refuses a view or sink that has got less far than `first`, the first
