@@ -136,6 +136,7 @@
 //! returns is checked again at run time (`verbs.rs`).
 
 pub mod buffers;
+pub mod frame;
 mod loader;
 pub mod net;
 mod sys;
