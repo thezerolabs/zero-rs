@@ -2221,6 +2221,235 @@ mod tests {
         assert!(leftovers > 0, "no crash brought a removed file back");
     }
 
+    /// Appends batches of `sizes` records each, the first at 1, and returns
+    /// where each starts.
+    fn append_sized(store: &mut BatchStore, sizes: &[u64]) -> Vec<u64> {
+        let mut parent = 0;
+        let mut first = 1;
+        let mut firsts = Vec::new();
+        for size in sizes {
+            let payloads: Vec<&[u8]> = (0..*size).map(|_| &b"removed"[..]).collect();
+            let (frame, hash) = batch(first, parent, &payloads);
+            assert_eq!(store.run(DiskOp::Append { first, frame }), DiskDone::Done);
+            firsts.push(first);
+            parent = hash;
+            first += size;
+        }
+        firsts
+    }
+
+    /// A removal and what it leaves: the records of each batch, the
+    /// batches whose headers are lost, the range, and the batches left.
+    type Removal = (&'static [u64], &'static [u64], (u64, u64), &'static [u64]);
+
+    /// A removal takes every batch that starts in its range, each whole:
+    /// one that holds positions after the range's last, and one without a
+    /// header, whose end the store cannot see. A batch that starts before
+    /// the range and reaches into it stays, as does every other. Once it is
+    /// answered it is durable: a start after a crash of the machine finds
+    /// the batches left as they were, and no file to take out.
+    #[test]
+    fn a_removal_takes_every_batch_that_starts_in_its_range_whole_and_no_other() {
+        let shapes: [Removal; 6] = [
+            (&[1, 3, 3, 1, 1], &[], (3, 6), &[1, 2, 8, 9]),
+            (&[1, 1, 1, 1, 1, 1], &[4], (4, 5), &[1, 2, 3, 6]),
+            (&[1, 1, 1, 1, 1], &[], (4, 9), &[1, 2, 3]),
+            (&[2, 2, 2], &[], (1, 4), &[5]),
+            (&[1, 1, 1], &[], (1, 3), &[]),
+            (&[1, 1, 1], &[], (2, 2), &[1, 3]),
+        ];
+        for (seed, (sizes, lost, (first, last), left)) in (1500..).zip(shapes) {
+            let told = format!("{sizes:?}, {lost:?} lost, {first}..={last}");
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            let all = append_sized(&mut store, sizes);
+            drop(store);
+            for at in lost {
+                lose_header(&disk, *at);
+            }
+            disk.crash_process();
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(firsts(&found), all, "{told}");
+            let before = disk.stats_in(LOG);
+            let op = DiskOp::Remove { first, last };
+            assert_eq!(store.run(op), DiskDone::Done, "{told}");
+            // A sync of each file, and one of the directory.
+            let after = disk.stats_in(LOG);
+            assert_eq!(
+                (
+                    after.syncs - before.syncs,
+                    after.dir_syncs - before.dir_syncs
+                ),
+                ((all.len() - left.len()) as u64, 1),
+                "{told}"
+            );
+            drop(store);
+            disk.crash();
+            let (_, found, stats) = boot(&disk);
+            assert_eq!(firsts(&found), left, "{told}");
+            assert!(found.batches.iter().all(|b| b.intact), "{told}");
+            let taken = (stats.empty, stats.leftovers, stats.dropped);
+            assert_eq!(taken, (0, 0, 0), "{told}");
+        }
+    }
+
+    /// A removal of a range where no batch starts, inside a batch or after
+    /// the last, is answered at once: nothing is written or synced, and
+    /// every batch stays.
+    #[test]
+    fn a_removal_where_no_batch_starts_writes_and_syncs_nothing() {
+        let disk = formatted(1510);
+        let (mut store, _, _) = boot(&disk);
+        let all = append_sized(&mut store, &[1, 3, 3]);
+        let names = || {
+            let mut names = disk.dir(LOG).list().unwrap();
+            names.sort_unstable();
+            names
+        };
+        for (first, last) in [(3, 4), (6, 7), (8, 20)] {
+            let told = format!("{first}..={last}");
+            let before = disk.stats_in(LOG);
+            let kept = names();
+            let op = DiskOp::Remove { first, last };
+            assert_eq!(store.run(op), DiskDone::Done, "{told}");
+            let after = disk.stats_in(LOG);
+            assert_eq!(
+                (after.writes, after.syncs, after.dir_syncs),
+                (before.writes, before.syncs, before.dir_syncs),
+                "{told}"
+            );
+            assert_eq!(names(), kept, "{told}");
+        }
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert_eq!(firsts(&found), all);
+    }
+
+    /// A store that keeps what it holds tells a removal's range as soon as
+    /// the removal begins, before any file changes, and nothing more.
+    #[test]
+    fn a_removal_tells_its_range_among_what_the_store_holds_before_any_file_changes() {
+        let disk = formatted(1511);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 5, b"held");
+        store.track_held();
+        let _ = store.take_held();
+        let mut pending = store.begin(DiskOp::Remove { first: 2, last: 3 });
+        assert_eq!(store.take_held(), [Held::Between { first: 2, last: 3 }]);
+        while store.step(&mut pending).is_none() {}
+        assert!(store.take_held().is_empty());
+    }
+
+    /// A removal cut short by a crash at any step, of the process or of
+    /// the machine, leaves the batches of its range from the highest down,
+    /// each whole: it empties their files from the lowest up, each synced
+    /// before the next, and a start takes out each file it emptied. The
+    /// batches outside the range are untouched, and the next start, after a
+    /// crash of the machine, finds the same.
+    #[test]
+    fn a_removal_cut_short_by_a_crash_at_any_step_leaves_the_batches_of_its_range_from_the_highest_down()
+     {
+        let removal = |seed: u64| {
+            let disk = formatted(1520 + seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 8, b"removed");
+            let pending = store.begin(DiskOp::Remove { first: 3, last: 6 });
+            (disk, store, pending)
+        };
+        for machine in [false, true] {
+            for seed in 0..16 {
+                // The steps of the whole removal, counted on a disk of its
+                // own: one for each file emptied, before the last.
+                let (_, mut store, mut pending) = removal(seed);
+                let mut steps = 0;
+                while store.step(&mut pending).is_none() {
+                    steps += 1;
+                }
+                assert_eq!(steps, 4, "seed {seed}");
+                for stop in 0..=steps {
+                    let told = format!("machine {machine}, seed {seed}, step {stop}");
+                    let (disk, mut store, mut pending) = removal(seed);
+                    for _ in 0..stop {
+                        assert_eq!(store.step(&mut pending), None, "{told}");
+                    }
+                    drop(pending);
+                    drop(store);
+                    if machine {
+                        disk.crash();
+                    } else {
+                        disk.crash_process();
+                    }
+                    let left: Vec<u64> = [1, 2]
+                        .into_iter()
+                        .chain(3 + stop..=6)
+                        .chain([7, 8])
+                        .collect();
+                    let (_, found, stats) = boot(&disk);
+                    assert_eq!(firsts(&found), left, "{told}");
+                    assert!(found.batches.iter().all(|b| b.intact), "{told}");
+                    assert_eq!(stats.empty, stop, "{told}");
+                    disk.crash();
+                    let (_, found, stats) = boot(&disk);
+                    assert_eq!(firsts(&found), left, "{told}");
+                    assert_eq!(stats.empty, 0, "{told}");
+                }
+            }
+        }
+    }
+
+    /// A removal whose one sync of the directory fails leaves the names of
+    /// its files in doubt, but none of its batches comes back: a crash that
+    /// undoes the removal of a name brings back an empty file, which a
+    /// start takes out.
+    #[test]
+    fn a_removal_whose_directory_sync_fails_never_brings_a_batch_back_once_a_start_passed() {
+        let mut doubted = 0;
+        // The seeds in which a start found a file the removal emptied.
+        let mut emptied = 0;
+        for seed in 0..32 {
+            let disk = formatted(1540 + seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 6, b"removed");
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            let syncs = disk.stats_in(LOG).dir_syncs;
+            let op = DiskOp::Remove { first: 2, last: 4 };
+            assert_eq!(store.run(op), DiskDone::Failed, "seed {seed}");
+            assert_eq!(disk.stats_in(LOG).dir_syncs, syncs + 1, "seed {seed}");
+            drop(store);
+            doubted += u32::from(in_doubt(&disk));
+            disk.crash_process();
+            let (_, found, after_removal) = boot(&disk);
+            assert_eq!(firsts(&found), [1, 5, 6], "seed {seed}");
+            assert!(found.batches.iter().all(|b| b.intact), "seed {seed}");
+            disk.crash();
+            let (_, found, after_crash) = boot(&disk);
+            assert_eq!(firsts(&found), [1, 5, 6], "seed {seed}");
+            emptied += u32::from(after_removal.empty + after_crash.empty > 0);
+        }
+        assert!(doubted > 0, "no failed sync left a removal in doubt");
+        assert!(
+            emptied > 0,
+            "no start found a file the removal emptied, in {doubted} seeds in doubt"
+        );
+    }
+
+    /// A start tells the replica that the store can remove a range of
+    /// batches, append before later ones, and tell where no batch starts
+    /// from where it cannot tell: on a log that holds no batch, and on one
+    /// that holds some.
+    #[test]
+    fn a_start_tells_the_replica_that_the_store_repairs_a_log_in_the_middle() {
+        let disk = formatted(1580);
+        let (mut store, found, _) = boot(&disk);
+        assert!(found.repairs);
+        append(&mut store, 2, b"repairs");
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert!(found.repairs);
+    }
+
     #[test]
     fn a_snapshot_is_read_for_a_peer_from_a_file_kept_open_even_once_pruned() {
         let disk = formatted(6);
