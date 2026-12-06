@@ -495,6 +495,24 @@ fn what_waits_for_the_response_is_bounded_and_charged_and_the_rest_waits_in_the_
 }
 
 #[test]
+fn what_waits_for_the_response_is_given_back_when_the_client_goes_away() {
+    let mut f = capped(3 * 34);
+    assert!(f.request(1, get("/feeds/a@0:10,b?resume")).is_empty());
+    f.gateway.take();
+    assert!(f.reply(1, fact('c', 11)).is_empty());
+    assert!(f.reply(1, fact('c', 12)).is_empty());
+    assert_eq!(f.gateway.budget.used(), 2 * 34, "while events wait");
+
+    f.closed(1);
+    assert_eq!(f.gateway.budget.used(), 0, "nothing held once it is gone");
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(1, "a"), Message::unsubscribe(2, "b")]
+    );
+    assert!(f.is_idle());
+}
+
+#[test]
 fn a_subscription_whose_unsubscribe_is_refused_is_let_go_and_subscribed_again_at_once() {
     let mut f = capped(34);
     assert!(f.request(1, get("/feeds/a@0:10,b?resume")).is_empty());
