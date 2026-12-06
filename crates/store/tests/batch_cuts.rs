@@ -48,13 +48,14 @@ fn seeds() -> u64 {
 
 /// The ways a power cut settles a write that was not synced.
 fn way(k: usize) -> (&'static str, Faults) {
-    let (never, always) = ((0, 1), (1, 1));
+    let (never, always, scramble) = ((0, 1), (1, 1), (1, 2));
     match k {
         0 => (
             "lost",
             Faults {
                 crash_keep: never,
                 crash_tear: never,
+                crash_scramble: scramble,
                 ..Faults::default()
             },
         ),
@@ -62,6 +63,7 @@ fn way(k: usize) -> (&'static str, Faults) {
             "kept",
             Faults {
                 crash_keep: always,
+                crash_scramble: scramble,
                 ..Faults::default()
             },
         ),
@@ -70,6 +72,7 @@ fn way(k: usize) -> (&'static str, Faults) {
             Faults {
                 crash_keep: never,
                 crash_tear: always,
+                crash_scramble: scramble,
                 ..Faults::default()
             },
         ),
@@ -79,6 +82,7 @@ fn way(k: usize) -> (&'static str, Faults) {
                 crash_keep: never,
                 crash_tear: always,
                 crash_tear_block: always,
+                crash_scramble: scramble,
                 ..Faults::default()
             },
         ),

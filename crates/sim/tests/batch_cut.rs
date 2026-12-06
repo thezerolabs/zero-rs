@@ -57,6 +57,7 @@ fn loaded(seed: u64) -> ClusterWorld {
         crash_keep: (0, 1),
         crash_tear: (1, 1),
         crash_tear_block: (1, 1),
+        crash_scramble: (1, 2),
         ..Faults::default()
     };
     let mut world = ClusterWorld::new(cfg);

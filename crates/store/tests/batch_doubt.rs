@@ -110,6 +110,7 @@ fn a_start_after_a_failed_directory_sync_reports_a_batch_appended_below_others_o
         disk.set_faults(Faults {
             crash_keep: (0, 1),
             crash_tear: (0, 1),
+            crash_scramble: (1, 2),
             ..Faults::default()
         });
         disk.crash();
