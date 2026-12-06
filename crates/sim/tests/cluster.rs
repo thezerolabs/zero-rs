@@ -329,6 +329,26 @@ fn a_cluster_of_five_reading_under_leases_keeps_every_rule_while_clocks_drift_wi
     );
 }
 
+/// One seed of the group of three reading under leases, on segments, run
+/// as the suite runs a seed by name. A replica of it once installed a
+/// snapshot whose base lay in a batch that had lost its header, took the
+/// hash it could not read at the base for a log that does not follow the
+/// snapshot, and cut the batches after the base, acknowledged writes among
+/// them. The run must keep every rule: no acknowledged write is missing at
+/// its end.
+#[test]
+fn a_cluster_of_three_on_segments_keeps_the_acknowledged_writes_a_snapshot_install_once_cut() {
+    let seed = 23_014_474;
+    let mut group = under_leases(seed, 3);
+    group.store = LogStore::segments(seed);
+    let plan = ClusterPlan {
+        steps: STEPS,
+        ..ClusterPlan::default()
+    };
+    let report = held(run_cluster(group, &plan));
+    assert!(report.writes[2] > 0, "the run acknowledged no write");
+}
+
 #[test]
 fn a_cluster_of_one_keeps_every_rule_through_crashes() {
     let plan = ClusterPlan {
