@@ -138,7 +138,10 @@ impl WalReader {
             seq: info.seq,
             size: info.size,
             format: info.format,
-            reader: SegReader::new(file, Seal::new(info.format, self.shared.secret)),
+            reader: SegReader::new(
+                file,
+                Seal::of_segment(info.format, info.kind, self.shared.secret, info.seq),
+            ),
             offset: SEG_HEADER as u64,
             next: info.first,
             parent: info.prev_chain_hash,

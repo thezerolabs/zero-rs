@@ -22,7 +22,7 @@ use zr_core::{Lsn, Scrub, ScrubDamage, ScrubStep};
 use zr_io::File;
 
 use crate::format::{
-    Format, READ_AHEAD, SEG_HEADER, Scan, Seal, SegHeader, SegReader, segment_name,
+    Format, READ_AHEAD, SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, segment_name,
 };
 use crate::wal::Shared;
 
@@ -58,6 +58,8 @@ pub(crate) struct WalScrub {
 struct Segment {
     seq: u64,
     format: Format,
+    kind: SegKind,
+    first: Lsn,
     size: u64,
     reader: SegReader,
     /// The offset of the next batch.
@@ -234,10 +236,12 @@ impl WalScrub {
         header: SegHeader,
         until: Option<(Lsn, Format, u64)>,
     ) -> Segment {
-        let seal = Seal::new(header.format, self.shared.secret);
+        let seal = Seal::of_segment(header.format, header.kind, self.shared.secret, seq);
         Segment {
             seq,
             format: header.format,
+            kind: header.kind,
+            first: header.first,
             size: header.size,
             reader: SegReader::with_buffer(file, seal, std::mem::take(&mut self.buf)),
             offset: SEG_HEADER as u64,
@@ -363,6 +367,13 @@ impl WalScrub {
         let segment = self.at.as_mut()?;
         let found = match scanned {
             Ok(Scan::Frame(batch)) => {
+                if segment.until.is_none()
+                    && segment.kind == SegKind::Reused
+                    && batch.first < segment.first
+                {
+                    self.done();
+                    return None;
+                }
                 out.checked += batch.end - at;
                 let misplaced = batch.out_of_place(segment.format, segment.next, segment.parent);
                 let (next, parent) = (segment.next, segment.parent);
@@ -416,6 +427,13 @@ impl WalScrub {
                 }
             },
             Ok(Scan::Bad { why, .. }) => {
+                if segment.until.is_none()
+                    && segment.kind == SegKind::Reused
+                    && why == "not a batch header"
+                {
+                    self.done();
+                    return None;
+                }
                 let crcs = segment.reader.take_body_crcs();
                 if self.released(seq, self.at.as_ref()?.reader.file()) {
                     out.skipped += 1;

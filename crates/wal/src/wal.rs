@@ -6,14 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use zr_base::{batch_chain_hash, crc32c};
 use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenDamage, Records, ScrubDamage};
 use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
-    CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD, Rewrite,
-    SECTOR, SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, Torn, batch_after, encode_frame,
-    formats_read, frame_len, noise, parse_pool_name, parse_segment_name, pool_name, segment_name,
-    segment_noise, unknown_format,
+    Batch, CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD,
+    Peek, Rewrite, SECTOR, SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, Torn,
+    batch_after, check_body, encode_frame, formats_read, frame_len, noise, parse_pool_name,
+    parse_segment_name, peek_frame, pool_name, seal_frame_header, sector_split_zero,
+    segment_magic_stem, segment_name, segment_noise, segment_noise_for, unknown_format,
 };
 use crate::reader::WalReader;
 
@@ -70,6 +72,7 @@ pub(crate) struct SegInfo {
     pub first: Lsn,
     pub size: u64,
     pub format: Format,
+    pub kind: SegKind,
     /// What its header names as the chain hash of the last batch before
     /// it: the anchor of its chain.
     pub prev_chain_hash: u64,
@@ -302,6 +305,8 @@ struct Active {
     /// earlier format than the one that is written takes no more batches
     /// (D294, DX11316).
     format: Format,
+    /// How the segment was prepared (fresh zero-filled or reused from pool).
+    kind: SegKind,
     /// The chain hash its header names for the batch before its first.
     prev_chain_hash: u64,
     /// Its file's write unit, which its batches are padded to, so that no
@@ -370,6 +375,9 @@ struct Rolling {
     from: usize,
     /// The padding at the end of `buf`.
     pad: usize,
+    /// The segment kind encoded into the headers in `buf`; rewritten in
+    /// `roll_on` if a retry yields a spare of the other kind.
+    kind: SegKind,
     /// Whether a failed preparation of the segment has been tried again.
     retried: bool,
 }
@@ -382,8 +390,7 @@ enum Spare {
         from_pool: bool,
     },
     Ready {
-        #[allow(dead_code, reason = "segment kind is wired in the next commit")]
-        from_pool: bool,
+        kind: SegKind,
     },
     /// Tried again when the segment is needed, and reported if that fails
     /// too.
@@ -391,6 +398,18 @@ enum Spare {
         error: io::Error,
         from_pool: bool,
     },
+}
+
+impl Spare {
+    fn expected_kind(&self) -> SegKind {
+        match self {
+            Spare::Ready { kind } => *kind,
+            Spare::Preparing {
+                from_pool: true, ..
+            } => SegKind::Reused,
+            _ => SegKind::Fresh,
+        }
+    }
 }
 
 /// A write-ahead log in a directory of segment files.
@@ -508,14 +527,28 @@ fn check_headless(
     seq: u64,
     from: u64,
     secret: Option<LogSecret>,
+    bound: Lsn,
+    check_reused: bool,
 ) -> Result<(), LogError> {
     let len = file.len()?;
     let seals = match secret {
-        Some(secret) => vec![Seal::new(Format::WRITTEN, secret)],
-        None => Format::ALL.map(Seal::without_secret).to_vec(),
+        Some(secret) if check_reused => {
+            vec![Seal::new(Format::V3, secret), Seal::reused(secret, seq)]
+        }
+        Some(secret) => vec![Seal::new(Format::V3, secret)],
+        None => vec![
+            Seal::without_secret(Format::V1),
+            Seal::without_secret(Format::V2),
+            Seal::without_secret(Format::V3),
+        ],
+    };
+    let check_bound = if secret.is_some() && check_reused {
+        bound
+    } else {
+        Lsn(1)
     };
     if last_data(file, from, len)?.is_some()
-        && batch_after(file, SEG_HEADER as u64, len, Lsn(1), &seals)?
+        && batch_after(file, SEG_HEADER as u64, len, check_bound, &seals)?
     {
         return Err(corrupt(
             Lsn::ZERO,
@@ -525,9 +558,23 @@ fn check_headless(
     Ok(())
 }
 
-/// Whether segment `info` holds nothing but zeros after its header.
-fn holds_only_its_header(dir: &dyn Dir, info: SegInfo) -> Result<bool, LogError> {
+/// Whether segment `info` holds no batches of its own after its header.
+fn holds_only_its_header(
+    dir: &dyn Dir,
+    info: SegInfo,
+    secret: LogSecret,
+) -> Result<bool, LogError> {
     let file = dir.open(&segment_name(info.seq))?;
+    if info.kind == SegKind::Reused {
+        let seal = Seal::of_segment(info.format, info.kind, secret, info.seq);
+        return Ok(!batch_after(
+            &*file,
+            SEG_HEADER as u64,
+            info.size,
+            info.first,
+            &[seal],
+        )?);
+    }
     Ok(last_data(&*file, SEG_HEADER as u64, info.size)?.is_none())
 }
 
@@ -544,7 +591,7 @@ fn last_chain_of(
     until: Lsn,
     secret: LogSecret,
 ) -> Result<Result<u64, Inside>, LogError> {
-    let seal = Seal::new(info.format, secret);
+    let seal = Seal::of_segment(info.format, info.kind, secret, info.seq);
     let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, seal);
     let mut offset = SEG_HEADER as u64;
     let mut next = info.first;
@@ -843,13 +890,94 @@ fn settle_tail(
     size: u64,
     align: u64,
     header: usize,
+    kind: SegKind,
 ) -> io::Result<()> {
-    let settled = settle_in_steps(file, from, tail, padding, zeros_from, size, align, header);
+    let settled = if kind == SegKind::Reused {
+        settle_in_steps_reused(file, from, tail, padding, size, align)
+    } else {
+        settle_in_steps(file, from, tail, padding, zeros_from, size, align, header)
+    };
     if settled.is_err() {
         // What the failure is reported for, not this.
         let _ = file.sync();
     }
     settled
+}
+
+/// Settles the tail of a reused (kind-1) format-5 segment in three synced
+/// phases: clear the keyed magic (`bytes 44..48`) at `tail`, clear all 48
+/// bytes of the slot while leaving bytes past the slot untouched so a torn
+/// all-zero body cannot pass its checksum as a damaged magic, and finally wipe
+/// from `tail` to `size` with zeros.
+fn settle_in_steps_reused(
+    file: &mut dyn File,
+    from: u64,
+    tail: u64,
+    padding: Option<u64>,
+    size: u64,
+    align: u64,
+) -> io::Result<()> {
+    let slot_end = size.min(tail + FRAME_HEADER as u64);
+    let has_slot = (slot_end - tail) as usize == FRAME_HEADER;
+    let unit_start = if align > 1 { tail - tail % align } else { tail };
+    let unit_end = if align > 1 {
+        size.min(slot_end.next_multiple_of(align))
+    } else {
+        slot_end
+    };
+    let rewrite_start = if align > 1 { from - from % align } else { from };
+    let mut last_bytes = vec![0u8; (tail - rewrite_start) as usize];
+    if read_full(file, rewrite_start, &mut last_bytes)? < last_bytes.len() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    if let Some(at) = padding {
+        last_bytes[(at - rewrite_start) as usize..].fill(0);
+    }
+    if unit_start > rewrite_start {
+        file.write_at(
+            rewrite_start,
+            &last_bytes[..(unit_start - rewrite_start) as usize],
+        )?;
+        file.sync()?;
+    }
+    if has_slot {
+        let mut unit = vec![0u8; (unit_end - unit_start) as usize];
+        if read_full(file, unit_start, &mut unit)? < (slot_end - unit_start) as usize {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let before = (tail - unit_start) as usize;
+        if before > 0 {
+            unit[..before].copy_from_slice(&last_bytes[(unit_start - rewrite_start) as usize..]);
+        }
+        if unit[before..before + FRAME_HEADER].iter().any(|b| *b != 0) {
+            unit[before + FRAME_HEADER - 4..before + FRAME_HEADER].fill(0);
+            file.write_at(unit_start, &unit)?;
+            file.sync()?;
+        }
+        // Always write and sync the zeroed slot even if the page cache already
+        // displays zeros after an earlier failed sync.
+        unit[before..before + FRAME_HEADER].fill(0);
+        file.write_at(unit_start, &unit)?;
+        file.sync()?;
+        unit[before..].fill(0);
+        file.write_at(unit_start, &unit)?;
+        if unit_end < size {
+            write_zeros(file, unit_end, size, &[], tail)?;
+        }
+        file.sync()?;
+    } else {
+        let wipe_len = (size - unit_start) as usize;
+        let mut unit = vec![0u8; wipe_len];
+        let before = (tail - unit_start) as usize;
+        if before > 0 {
+            unit[..before].copy_from_slice(&last_bytes[(unit_start - rewrite_start) as usize..]);
+        }
+        if !unit.is_empty() {
+            file.write_at(unit_start, &unit)?;
+            file.sync()?;
+        }
+    }
+    Ok(())
 }
 
 /// The writes of [`settle_tail`].
@@ -1108,13 +1236,169 @@ struct End {
 /// padding holds: a crash or a bit that rotted can leave padding that is not
 /// zero. Where it is the last whole batch it is kept, and the open writes
 /// its padding as zeros; with a whole batch after it, it is damage (D512).
+fn closed_matches(closed: Option<Closed>, seq: u64, offset: u64, next: Lsn) -> bool {
+    closed.is_some_and(|c| {
+        c.seq == seq && c.tail == offset && c.last.0.checked_add(1) == Some(next.0)
+    })
+}
+
+/// Scans a reused (kind-1) format-5 last segment using the four-class slot
+/// rule without requiring zeros after the tail.
+fn find_end_reused(
+    dir: &dyn Dir,
+    info: SegInfo,
+    closed: Option<Closed>,
+    secret: LogSecret,
+) -> Result<End, LogError> {
+    let seal = Seal::of_segment(info.format, info.kind, secret, info.seq);
+    let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, seal);
+    let mut offset = SEG_HEADER as u64;
+    let mut next = info.first;
+    let mut chain = info.prev_chain_hash;
+    let mut last_start = 0;
+    let mut trusted = false;
+    let mut padding: Option<(u64, Lsn)> = None;
+    loop {
+        if offset + FRAME_HEADER as u64 > info.size {
+            trusted = closed_matches(closed, info.seq, offset, next);
+            break;
+        }
+        let Some(slice) = reader.read_bytes(offset, FRAME_HEADER, info.size)? else {
+            return Err(corrupt(next, "segment is shorter than its header says"));
+        };
+        let mut raw = [0u8; FRAME_HEADER];
+        raw.copy_from_slice(slice);
+        if raw[FRAME_HEADER - 4..FRAME_HEADER] == seal.magic() {
+            match peek_frame(&raw, seal) {
+                Peek::Header(hdr) => {
+                    if hdr.first >= info.first {
+                        let body_at = offset + FRAME_HEADER as u64;
+                        let body_len = hdr.body_len as usize;
+                        let whole = body_len + hdr.pad as usize;
+                        let end = body_at + whole as u64;
+                        if end > info.size {
+                            return Err(corrupt(next, "batch runs past the end of its segment"));
+                        }
+                        let Some(data) = reader.read_bytes(body_at, whole, info.size)? else {
+                            return Err(corrupt(next, "segment is shorter than its header says"));
+                        };
+                        let body = &data[..body_len];
+                        if crc32c(body) == hdr.body_crc {
+                            if !check_body(body, hdr.count) {
+                                return Err(corrupt(next, "batch body is not framed records"));
+                            }
+                            let padded = (!data[body_len..].iter().all(|b| *b == 0))
+                                .then_some(body_at + body_len as u64);
+                            if let Some((_, first)) = padding {
+                                return Err(corrupt(first, "batch padding is not zero"));
+                            }
+                            let batch = Batch {
+                                first: hdr.first,
+                                count: hdr.count,
+                                view: hdr.view,
+                                parent: hdr.parent,
+                                hash: batch_chain_hash(
+                                    hdr.parent,
+                                    hdr.view,
+                                    hdr.first.0,
+                                    hdr.count,
+                                    hdr.body_crc,
+                                ),
+                                end,
+                            };
+                            if let Some(why) = batch.out_of_place(info.format, next, chain) {
+                                return Err(corrupt(next, why));
+                            }
+                            padding = padded.map(|at| (at, next));
+                            last_start = if offset == SEG_HEADER as u64 {
+                                0
+                            } else {
+                                offset
+                            };
+                            offset = batch.end;
+                            next = Lsn(next.0 + u64::from(batch.count));
+                            chain = batch.hash;
+                            continue;
+                        }
+                    }
+                    // Class 1 with an earlier-life position or a torn body: hole.
+                }
+                Peek::Wrong(why) => return Err(corrupt(next, why)),
+                Peek::Bad(why) => {
+                    // Class 2: keyed magic intact and seal failed -> damage,
+                    // except a split across a 512-byte sector with one side zero.
+                    if !sector_split_zero(&raw, offset) {
+                        return Err(corrupt(next, why));
+                    }
+                }
+                Peek::End => {}
+            }
+        } else {
+            let mut mended = raw;
+            mended[FRAME_HEADER - 4..FRAME_HEADER].copy_from_slice(&seal.magic());
+            match peek_frame(&mended, seal) {
+                Peek::Wrong(why) => return Err(corrupt(next, why)),
+                Peek::Header(hdr) => {
+                    // Class 3: damaged magic (3a, refused) if body checks out,
+                    // or a write stopped inside the last four bytes (3b, hole).
+                    let body_at = offset + FRAME_HEADER as u64;
+                    let end = body_at
+                        .checked_add(u64::from(hdr.body_len))
+                        .and_then(|e| e.checked_add(u64::from(hdr.pad)));
+                    if end.is_some_and(|e| e <= info.size)
+                        && let Some(body) =
+                            reader.read_bytes(body_at, hdr.body_len as usize, info.size)?
+                        && crc32c(body) == hdr.body_crc
+                        && check_body(body, hdr.count)
+                    {
+                        return Err(corrupt(next, "not a batch header"));
+                    }
+                }
+                Peek::End | Peek::Bad(_) => {
+                    // Class 4: trusted without reading further after a matching
+                    // close in order; otherwise a hole.
+                    if closed_matches(closed, info.seq, offset, next) {
+                        trusted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // Hole at `offset`: at K = 1, any sealed header of this segment's life
+        // after `offset` with `first >= next` is damage.
+        if batch_after(reader.file(), offset + 1, info.size, next, &[seal])? {
+            return Err(corrupt(
+                next,
+                "a batch is missing, and the log goes on after it",
+            ));
+        }
+        break;
+    }
+    if padding.is_some() {
+        trusted = false;
+    }
+    Ok(End {
+        file: reader.into_file(),
+        offset,
+        last_start,
+        next,
+        chain,
+        trusted,
+        padding: padding.map(|(at, _)| at),
+        zeros_from: None,
+    })
+}
+
 fn find_end(
     dir: &dyn Dir,
     info: SegInfo,
     closed: Option<Closed>,
     secret: LogSecret,
 ) -> Result<End, LogError> {
-    let seal = Seal::new(info.format, secret);
+    if info.kind == SegKind::Reused {
+        return find_end_reused(dir, info, closed, secret);
+    }
+    let seal = Seal::of_segment(info.format, info.kind, secret, info.seq);
     let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, seal);
     let mut offset = SEG_HEADER as u64;
     let mut next = info.first;
@@ -1367,17 +1651,20 @@ impl Wal {
         seqs.sort_unstable();
         let mut pool_seqs: Vec<u64> = names.iter().filter_map(|n| parse_pool_name(n)).collect();
         pool_seqs.sort_unstable();
+        let has_pool = !pool_seqs.is_empty();
+        let reuse_on = cfg.reuse_segments > 0 || has_pool;
 
         let mut valid: Vec<SegInfo> = Vec::new();
         // The first segment that names a cluster, and the cluster.
         let mut cluster: Option<(u64, u64)> = None;
         // The first keyed segment, and the secret it carries: the log's.
         let mut keyed: Option<(u64, LogSecret)> = None;
-        let mut blank: Vec<u64> = Vec::new();
-        // Segments a close in order found prepared and unwritten, and how
-        // much of their headers was read: they are read through only if the
-        // close turns out not to describe the log.
-        let mut unread: Vec<(u64, u64)> = Vec::new();
+        // Unwritten segment numbers above the log, and the earlier segment
+        // number carried in its header if it was a renamed pool file.
+        let mut blank: Vec<(u64, Option<u64>)> = Vec::new();
+        // Segments a close in order found prepared and unwritten:
+        // `(seq, header_bytes_read, header_all_zero, position_bound, check_reused)`.
+        let mut unread: Vec<(u64, u64, bool, Lsn, bool)> = Vec::new();
         // Files without a byte, below every segment that has a header and
         // every prepared one. If a segment with a header follows them, they
         // are segments that a release emptied and whose removal did not
@@ -1414,30 +1701,107 @@ impl Wal {
                     ),
                 ));
             }
+            let allow_reused_blank = reuse_on && !valid.is_empty();
+            let bound = if allow_reused_blank {
+                valid.last().map_or(Lsn(1), |s| s.first)
+            } else {
+                Lsn(1)
+            };
+            let decoded_head = (got == SEG_HEADER)
+                .then(|| SegHeader::decode(&head))
+                .flatten();
+            let mut earlier_header = None;
             let unwritten = if head[..got].iter().all(|b| *b == 0) {
                 // Zeros where the header should be. The segment's first
                 // write held the header and a batch whose header was in the
                 // same sector, so a batch later in the file shows that the
                 // segment was in use and its first sector was lost (D132).
                 if closed.is_some_and(|c| c.left_unwritten(seq)) {
-                    unread.push((seq, got as u64));
+                    unread.push((seq, got as u64, true, bound, allow_reused_blank));
                 } else {
-                    check_headless(&*file, seq, got as u64, keyed.map(|(_, s)| s))?;
+                    check_headless(
+                        &*file,
+                        seq,
+                        got as u64,
+                        keyed.map(|(_, s)| s),
+                        bound,
+                        allow_reused_blank,
+                    )?;
                 }
                 true
-            } else if got == SEG_HEADER && closed.is_none() && segment_noise(&head) {
-                // A first write that a crash left as noise from the start of
-                // the segment, on a disk that writes in blocks: the header
-                // and the batch that went with it in one write. As where the
-                // header is zeros, a batch later in the file shows that the
-                // segment was in use (D510).
-                check_headless(&*file, seq, SEG_HEADER as u64, keyed.map(|(_, s)| s))?;
+            } else if allow_reused_blank
+                && let Some(h) = decoded_head
+                && h.seq < seq
+                && h.format == Format::V5
+                && keyed.is_some_and(|(_, s)| s == h.secret)
+            {
+                // A pooled format-5 file renamed to `seq` whose new header has
+                // not reached the disk yet.
+                if closed.is_some_and(|c| c.left_unwritten(seq)) {
+                    unread.push((seq, SEG_HEADER as u64, false, bound, true));
+                } else {
+                    check_headless(
+                        &*file,
+                        seq,
+                        SEG_HEADER as u64,
+                        keyed.map(|(_, s)| s),
+                        bound,
+                        true,
+                    )?;
+                }
+                earlier_header = Some(h.seq);
                 true
+            } else if got == SEG_HEADER
+                && ((closed.is_none() && segment_noise(&head))
+                    || (allow_reused_blank
+                        && closed.is_none_or(|c| c.seq < seq)
+                        && segment_noise_for(&head, seq)))
+            {
+                // A first write that a crash left as noise from the start of
+                // the segment, on a disk that writes in blocks, or a renamed
+                // pool file whose start holds noise or rotated earlier bytes.
+                if allow_reused_blank && closed.is_some_and(|c| c.left_unwritten(seq)) {
+                    unread.push((seq, SEG_HEADER as u64, false, bound, true));
+                } else {
+                    check_headless(
+                        &*file,
+                        seq,
+                        SEG_HEADER as u64,
+                        keyed.map(|(_, s)| s),
+                        bound,
+                        allow_reused_blank,
+                    )?;
+                }
+                true
+            } else if allow_reused_blank {
+                // A first write that stopped inside the header over an earlier
+                // life (byte 63 need not be zero and old bytes follow).
+                if got == SEG_HEADER
+                    && closed.is_none_or(|c| c.seq < seq)
+                    && segment_magic_stem(&head)
+                    && decoded_head.is_none()
+                {
+                    if closed.is_some_and(|c| c.left_unwritten(seq)) {
+                        unread.push((seq, SEG_HEADER as u64, false, bound, true));
+                    } else {
+                        check_headless(
+                            &*file,
+                            seq,
+                            SEG_HEADER as u64,
+                            keyed.map(|(_, s)| s),
+                            bound,
+                            true,
+                        )?;
+                    }
+                    true
+                } else {
+                    false
+                }
             } else {
-                // A first write that stopped inside the header.
+                // A first write that stopped inside the header (reuse off).
                 got == SEG_HEADER
                     && head[SEG_HEADER - 1] == 0
-                    && SegHeader::decode(&head).is_none()
+                    && decoded_head.is_none()
                     && last_data(&*file, SEG_HEADER as u64, file.len()?)?.is_none()
             };
             if unwritten {
@@ -1445,21 +1809,22 @@ impl Wal {
                 if prepared.is_none() && file.len()? > 0 {
                     prepared = Some(seq);
                 }
-                blank.push(seq);
+                blank.push((seq, earlier_header));
                 continue;
             }
-            if let Some(b) = blank.first() {
+            if let Some(&(b, carried)) = blank.first() {
+                if let Some(other) = carried {
+                    return Err(corrupt(
+                        Lsn::ZERO,
+                        format!("segment {b} carries the header of segment {other}"),
+                    ));
+                }
                 return Err(corrupt(
                     Lsn::ZERO,
                     format!("segment {b} has no header but segment {seq} follows it"),
                 ));
             }
-            let header = if got == SEG_HEADER {
-                SegHeader::decode(&head)
-            } else {
-                None
-            };
-            let Some(header) = header else {
+            let Some(header) = decoded_head else {
                 return Err(corrupt(
                     Lsn::ZERO,
                     format!("segment {seq} has a damaged header"),
@@ -1499,7 +1864,7 @@ impl Wal {
                     // smaller (DX11317).
                     let after_empty = header.first == prev.first
                         && prev.format <= header.format
-                        && holds_only_its_header(&*dir, *prev)?;
+                        && holds_only_its_header(&*dir, *prev, keyed.map_or(secret, |(_, s)| s))?;
                     if !after_empty {
                         return Err(corrupt(
                             header.first,
@@ -1573,16 +1938,19 @@ impl Wal {
                 first: header.first,
                 size: header.size,
                 format: header.format,
+                kind: header.kind,
                 prev_chain_hash: header.prev_chain_hash,
             });
         }
         if valid.is_empty() {
             // No segment with a header follows them: files that were made
             // and never written, like the prepared ones after them.
-            emptied.append(&mut blank);
-            blank = std::mem::take(&mut emptied);
+            let mut merged: Vec<(u64, Option<u64>)> =
+                emptied.drain(..).map(|s| (s, None)).collect();
+            merged.append(&mut blank);
+            blank = merged;
         }
-        if valid.is_empty() && blank.iter().any(|s| *s > 2) {
+        if valid.is_empty() && blank.iter().any(|(s, _)| *s > 2) {
             return Err(corrupt(Lsn::ZERO, "the segment written last is missing"));
         }
         // The last segment starts where the one before it ends, and goes on
@@ -1647,7 +2015,7 @@ impl Wal {
         // ending the log early without a word is the worse error, so the
         // open refuses and names both (DX20307).
         if let (Some(last), Some(end), Some(above)) = (valid.last(), end.as_ref(), prepared)
-            && blank.first() != Some(&(last.seq + 1))
+            && blank.first().map(|(s, _)| *s) != Some(last.seq + 1)
         {
             return Err(corrupt(
                 end.next,
@@ -1687,8 +2055,15 @@ impl Wal {
                 .is_some_and(|c| c.seq == 1 && c.last == Lsn::ZERO && c.tail == SEG_HEADER as u64);
         let trusted = empty || end.as_ref().is_some_and(|e| e.trusted);
         if !trusted {
-            for (seq, from) in &unread {
-                check_headless(&*dir.open(&segment_name(*seq))?, *seq, *from, on_disk)?;
+            for &(seq, from, _, bound, check_reused) in &unread {
+                check_headless(
+                    &*dir.open(&segment_name(seq))?,
+                    seq,
+                    from,
+                    on_disk,
+                    bound,
+                    check_reused,
+                )?;
             }
         }
         // What a release left behind goes now. Each file is emptied again
@@ -1714,28 +2089,44 @@ impl Wal {
         let spare_seq = valid.last().map_or(2, |info| info.seq + 1);
         let mut spare = Spare::None;
         let mut kept_first = None;
+        let pool_unit_ok = dir.write_unit() >= SECTOR as usize;
         // Highest first, and each emptied and synced before it goes: a
         // crash may keep the removal of any of them and forget any other,
         // and what it brings back is a file without a byte, never a
         // prepared segment above one that is gone (DX20302).
-        for seq in blank.iter().rev() {
+        for &(seq, _) in blank.iter().rev() {
             // Prepared and synced before the close, and untouched since: it
             // is as it was then.
+            let unread_entry = unread.iter().find(|(s, ..)| *s == seq);
             let kept = trusted
-                && unread.iter().any(|(s, _)| s == seq)
-                && dir.open(&segment_name(*seq))?.len()? == cfg.segment_size;
-            if kept && empty && *seq == 1 {
+                && unread_entry.is_some()
+                && dir.open(&segment_name(seq))?.len()? == cfg.segment_size;
+            let all_zero_head = unread_entry.is_some_and(|e| e.2);
+            if kept && empty && seq == 1 && all_zero_head {
                 kept_first = Some(dir.open(&segment_name(1))?);
                 continue;
             }
-            if kept && *seq == spare_seq {
-                spare = Spare::Ready { from_pool: false };
-                continue;
+            if kept && seq == spare_seq {
+                if on_disk.is_some() && cfg.reuse_segments > 0 && pool_unit_ok {
+                    // Mark as reused without scanning its contents: sound over
+                    // both an earlier life (even one with rotated zeros at
+                    // 0..64) and a zero-filled file.
+                    spare = Spare::Ready {
+                        kind: SegKind::Reused,
+                    };
+                    continue;
+                }
+                if all_zero_head && !has_pool {
+                    spare = Spare::Ready {
+                        kind: SegKind::Fresh,
+                    };
+                    continue;
+                }
             }
             // Emptied even when it reads empty: the process that emptied it
             // may have stopped on a failed sync, as for a released one.
             wrote = true;
-            let name = segment_name(*seq);
+            let name = segment_name(seq);
             let mut file = dir.open(&name)?;
             file.set_len(0)?;
             file.sync()?;
@@ -1746,7 +2137,6 @@ impl Wal {
         // lengths alone, removing wrong-sized or surplus entries after the
         // link check. A failed removal leaves the file out of the pool without
         // failing the open.
-        let pool_unit_ok = dir.write_unit() >= SECTOR as usize;
         let mut pool = VecDeque::new();
         let mut pool_removed = false;
         for seq in pool_seqs {
@@ -1795,6 +2185,7 @@ impl Wal {
                         info.size,
                         align,
                         info.format.frame_header(),
+                        info.kind,
                     )?;
                 }
                 // Nothing but a header, left so by a crash in the segment's
@@ -1811,6 +2202,7 @@ impl Wal {
                     offset: end.offset,
                     headed: !rewrite_header,
                     format: info.format,
+                    kind: info.kind,
                     prev_chain_hash: info.prev_chain_hash,
                     align,
                 };
@@ -1856,6 +2248,7 @@ impl Wal {
                     first: Lsn(1),
                     size: cfg.segment_size,
                     format: Format::WRITTEN,
+                    kind: SegKind::Fresh,
                     prev_chain_hash: 0,
                 });
                 let active = Active {
@@ -1866,6 +2259,7 @@ impl Wal {
                     offset: SEG_HEADER as u64,
                     headed: false,
                     format: Format::WRITTEN,
+                    kind: SegKind::Fresh,
                     prev_chain_hash: 0,
                     align,
                 };
@@ -2007,7 +2401,14 @@ impl Wal {
             let from_pool = *from_pool;
             match pending.poll() {
                 None => {}
-                Some(Ok(())) => self.spare = Spare::Ready { from_pool },
+                Some(Ok(())) => {
+                    let kind = if from_pool {
+                        SegKind::Reused
+                    } else {
+                        SegKind::Fresh
+                    };
+                    self.spare = Spare::Ready { kind };
+                }
                 Some(Err(error)) => self.spare = Spare::Failed { error, from_pool },
             }
         }
@@ -2020,7 +2421,7 @@ impl Wal {
     /// error. A log halted meanwhile begins neither the segment nor the
     /// batch: the append fails with [`LogError::Stopped`].
     fn roll_on(&mut self) -> Result<(), LogError> {
-        loop {
+        let kind = loop {
             self.poll_spare();
             let retried = match self.in_flight.as_ref().and_then(|f| f.rolling.as_ref()) {
                 Some(rolling) => rolling.retried,
@@ -2030,7 +2431,7 @@ impl Wal {
                 return Err(LogError::Stopped);
             }
             match std::mem::replace(&mut self.spare, Spare::None) {
-                Spare::Ready { .. } => break,
+                Spare::Ready { kind } => break kind,
                 Spare::Preparing { pending, from_pool } => {
                     self.spare = Spare::Preparing { pending, from_pool };
                     return Ok(());
@@ -2057,11 +2458,34 @@ impl Wal {
                 }
                 Spare::None => self.prepare_spare(),
             }
-        }
-        let Some(rolling) = self.in_flight.as_mut().and_then(|f| f.rolling.take()) else {
+        };
+        let Some(mut rolling) = self.in_flight.as_mut().and_then(|f| f.rolling.take()) else {
             return Ok(());
         };
         let seq = self.active.seq + 1;
+        let first = self.last.next();
+        let size = self.cfg.segment_size;
+        if kind != rolling.kind {
+            let mut head = Vec::with_capacity(SEG_HEADER);
+            SegHeader {
+                format: Format::WRITTEN,
+                seq,
+                first,
+                size,
+                cluster_id: self.cluster_id,
+                prev_chain_hash: self.chain,
+                secret: self.secret,
+                kind,
+            }
+            .encode(&mut head);
+            rolling.buf[rolling.from..rolling.from + SEG_HEADER].copy_from_slice(&head);
+            let seal = Seal::of_segment(Format::WRITTEN, kind, self.secret, seq);
+            seal_frame_header(
+                &mut rolling.buf
+                    [rolling.from + SEG_HEADER..rolling.from + SEG_HEADER + FRAME_HEADER],
+                seal,
+            );
+        }
         let mut file = self.shared.dir.open(&segment_name(seq))?;
         let align = unit_of(&*file)?;
         if !self.keyed {
@@ -2076,13 +2500,12 @@ impl Wal {
             file.sync()?;
             self.keyed = true;
         }
-        let first = self.last.next();
-        let size = self.cfg.segment_size;
         self.shared.segments().push(SegInfo {
             seq,
             first,
             size,
             format: Format::WRITTEN,
+            kind,
             prev_chain_hash: self.chain,
         });
         self.active = Active {
@@ -2093,6 +2516,7 @@ impl Wal {
             offset: SEG_HEADER as u64,
             headed: false,
             format: Format::WRITTEN,
+            kind,
             prev_chain_hash: self.chain,
             align,
         };
@@ -2160,22 +2584,25 @@ impl Wal {
         // DX11316). Nor does one whose batches end off the unit the log
         // pads to, as one written before the log padded them to it: the
         // next batch would go into the unit the last one ends in (D402).
-        let seal = Seal::new(Format::WRITTEN, self.secret);
         if self.active.format != Format::WRITTEN
             || self.active.offset + frame > self.active.size
             || (self.active.headed && !self.active.offset.is_multiple_of(self.active.align))
         {
             // The batch opens the next segment, whose header goes out with
-            // it in the same write.
+            // it in the same write. `roll_on` rewrites both headers if a spare
+            // retry ends up producing the other segment kind.
+            let next_seq = self.active.seq + 1;
+            let roll_kind = self.spare.expected_kind();
+            let roll_seal = Seal::of_segment(Format::WRITTEN, roll_kind, self.secret, next_seq);
             SegHeader {
                 format: Format::WRITTEN,
-                seq: self.active.seq + 1,
+                seq: next_seq,
                 first,
                 size: self.cfg.segment_size,
                 cluster_id: self.cluster_id,
                 prev_chain_hash: self.chain,
                 secret: self.secret,
-                kind: SegKind::Fresh,
+                kind: roll_kind,
             }
             .encode(&mut buf);
             // Padded as this segment's batches are: the next one is in the
@@ -2185,7 +2612,7 @@ impl Wal {
             let pad = padding(end, self.active.align, self.cfg.segment_size);
             let chain = encode_frame(
                 &mut buf,
-                seal,
+                roll_seal,
                 first,
                 view,
                 self.chain,
@@ -2200,6 +2627,7 @@ impl Wal {
                     buf,
                     from,
                     pad: pad as usize,
+                    kind: roll_kind,
                     retried: false,
                 }),
                 chain,
@@ -2212,6 +2640,12 @@ impl Wal {
             }
             return Ok(());
         }
+        let seal = Seal::of_segment(
+            Format::WRITTEN,
+            self.active.kind,
+            self.secret,
+            self.active.seq,
+        );
         let at = if self.active.headed {
             self.active.offset
         } else {
@@ -2224,7 +2658,7 @@ impl Wal {
                 cluster_id: self.cluster_id,
                 prev_chain_hash: self.active.prev_chain_hash,
                 secret: self.secret,
-                kind: SegKind::Fresh,
+                kind: self.active.kind,
             }
             .encode(&mut buf);
             0
@@ -2417,6 +2851,34 @@ impl Log for Wal {
             }
             unmark(&**dir)?;
             self.marked = false;
+        }
+        if self.active.kind == SegKind::Reused
+            && self.active.offset + FRAME_HEADER as u64 <= self.active.size
+        {
+            // Clear a chance per-segment batch magic at the tail of a reused
+            // segment so reopening after a clean close never rejects an intact
+            // log on a 2^-32 earlier-life collision.
+            let mut tail = [0u8; FRAME_HEADER];
+            let got = read_full(&*self.active.file, self.active.offset, &mut tail)?;
+            let seal = Seal::of_segment(
+                self.active.format,
+                self.active.kind,
+                self.secret,
+                self.active.seq,
+            );
+            if got == FRAME_HEADER && tail[FRAME_HEADER - 4..FRAME_HEADER] == seal.magic() {
+                let clear_at = self.active.offset + (FRAME_HEADER - 4) as u64;
+                let cleared = self
+                    .active
+                    .file
+                    .write_at(clear_at, &[0u8; 4])
+                    .and_then(|()| self.active.file.sync());
+                if let Err(e) = cleared {
+                    self.stopped = true;
+                    self.shared.halted.store(true, Ordering::Release);
+                    return Err(LogError::Io(e));
+                }
+            }
         }
         let mut file = dir.create(CLOSED_NAME)?;
         file.write_at(0, &closed.encode())?;

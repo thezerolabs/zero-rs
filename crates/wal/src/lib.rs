@@ -77,9 +77,16 @@
 //! | 44..48 | the seal: the low 32 bits of the SipHash-2-4 of bytes 0..44 |
 //!
 //! The key of the seal is 16 bytes: the log's secret, as it is in the
-//! segment header, then the eight bytes `ZRB3seal`. Every segment of a log
-//! carries the same secret, and segments that carry different ones are
-//! damage. The secret is given when the log is created
+//! segment header, then the eight bytes `ZRB3seal`. In a reused format-5
+//! segment (segment kind 1, opt-in via [`WalConfig::reuse_segments`]), bytes
+//! 0..4 hold the low 32 bits of SipHash-2-4 under `secret || ZRB5seal` over
+//! the segment sequence number (little-endian `u64`) followed by bytes 4..48,
+//! and bytes 44..48 hold a non-zero per-segment batch magic derived from the
+//! low 32 bits of SipHash-2-4 under `secret || ZRB5magc` over the segment
+//! sequence number (replaced by 1 if zero); bytes after the last batch may
+//! belong to an earlier life of the segment rather than zeros. Every segment
+//! of a log carries the same secret, and segments that carry different ones
+//! are damage. The secret is given when the log is created
 //! ([`Wal::open_with_secret`]); a log created without one ([`Wal::open`])
 //! has secret 0, which is no secret (DX11310, DX11312, DX11313).
 //!
@@ -91,8 +98,10 @@
 //! (D401, D501, D502). Padding that is not zero is damage, except in the
 //! last batch of the log: a batch whose header and body pass their
 //! checksums is whole, and an open writes the padding of the last one as
-//! zeros (D512). The first 48 zero bytes where a batch header would be
-//! mark the end of the data in a segment.
+//! zeros (D512). In zero-filled segments (kind 0 and earlier formats), the
+//! first 48 zero bytes where a batch header would be mark the end of the data
+//! in a segment; in reused segments (kind 1), the data end at the first hole
+//! not followed by a valid batch header of this segment's life.
 //!
 //! A reader that predates padding reads its length as flags it does not
 //! know and refuses the batch as damage, so a log with padded batches opens

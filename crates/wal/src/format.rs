@@ -69,18 +69,23 @@ pub(crate) enum SegKind {
     /// Created and filled with zeros; uses format 3's batch layout and rules.
     #[default]
     Fresh,
+    /// Renamed in from the release pool without zero-filling; uses the keyed
+    /// batch layout with the seal at bytes 0..4 and per-segment magic at 44..48.
+    Reused,
 }
 
 impl SegKind {
     pub(crate) fn byte(self) -> u8 {
         match self {
             SegKind::Fresh => 0,
+            SegKind::Reused => 1,
         }
     }
 
     pub(crate) fn from_byte(b: u8) -> Option<SegKind> {
         match b {
             0 => Some(SegKind::Fresh),
+            1 => Some(SegKind::Reused),
             _ => None,
         }
     }
@@ -203,29 +208,77 @@ impl fmt::Debug for LogSecret {
     }
 }
 
-/// The second half of the key a batch header of format 3 is sealed under;
-/// the first half is the log's secret.
+/// The second half of the key a batch header of format 3 (and format 5 kind 0)
+/// is sealed under; the first half is the log's secret.
 const SEAL_KEY: [u8; 8] = *b"ZRB3seal";
 
+/// The second half of the key a batch header of format 5 kind 1 is sealed
+/// under; the first half is the log's secret.
+const SEAL_KEY_V5: [u8; 8] = *b"ZRB5seal";
+
+/// The second half of the key used to derive the per-segment batch magic of a
+/// format 5 kind 1 segment; the first half is the log's secret.
+const MAGIC_KEY_V5: [u8; 8] = *b"ZRB5magc";
+
+/// The non-zero 4-byte batch magic placed at bytes 44..48 of every batch
+/// header in reused (kind-1) format-5 segment `seq`.
+pub(crate) fn batch_magic(secret: LogSecret, seq: u64) -> [u8; 4] {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&secret.0.to_le_bytes());
+    key[8..].copy_from_slice(&MAGIC_KEY_V5);
+    let raw = siphash24(&key, &seq.to_le_bytes()) as u32;
+    (if raw == 0 { 1 } else { raw }).to_le_bytes()
+}
+
 /// What it takes to write the batch headers of a segment and to tell them
-/// from other bytes: the segment's format and, where the format seals them
-/// with it, the log's secret.
+/// from other bytes: the segment's format, kind and, where the format seals
+/// them with it, the log's secret (and sequence number for reused segments).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Seal {
     pub format: Format,
+    pub kind: SegKind,
     /// `None` when the format is keyed and the secret is not known: the
     /// header that held it is lost.
     secret: Option<LogSecret>,
+    /// Sequence number of a reused (kind-1) segment; 0 otherwise.
+    seq: u64,
+    /// Batch magic for this segment: `format.frame_magic()` for fresh and
+    /// earlier segments, or [`batch_magic`] for reused format-5 segments.
+    magic: [u8; 4],
 }
 
 impl Seal {
-    /// The seal of a segment of `format` in the log whose secret is
-    /// `secret`. Formats 1 and 2 make no use of the secret.
+    /// The seal of a fresh (or pre-format-5) segment of `format` in the log
+    /// whose secret is `secret`. Formats 1 and 2 make no use of the secret.
     pub(crate) fn new(format: Format, secret: LogSecret) -> Seal {
         Seal {
             format,
+            kind: SegKind::Fresh,
             secret: Some(secret),
+            seq: 0,
+            magic: format.frame_magic(),
         }
+    }
+
+    /// The seal of segment `seq` of `format` and `kind`. Computes the
+    /// per-segment batch magic once for reused format-5 segments.
+    pub(crate) fn of_segment(format: Format, kind: SegKind, secret: LogSecret, seq: u64) -> Seal {
+        if format == Format::V5 && kind == SegKind::Reused {
+            Seal {
+                format,
+                kind,
+                secret: Some(secret),
+                seq,
+                magic: batch_magic(secret, seq),
+            }
+        } else {
+            Seal::new(format, secret)
+        }
+    }
+
+    /// The seal of a reused (kind-1) format-5 segment numbered `seq`.
+    pub(crate) fn reused(secret: LogSecret, seq: u64) -> Seal {
+        Seal::of_segment(Format::V5, SegKind::Reused, secret, seq)
     }
 
     /// The seal of a segment of `format` in a log whose secret went with
@@ -236,15 +289,29 @@ impl Seal {
     pub(crate) fn without_secret(format: Format) -> Seal {
         Seal {
             format,
+            kind: SegKind::Fresh,
             secret: None,
+            seq: 0,
+            magic: format.frame_magic(),
         }
+    }
+
+    /// Whether this seal uses format 5's reused (kind-1) layout.
+    pub(crate) fn is_reused(self) -> bool {
+        self.format == Format::V5 && self.kind == SegKind::Reused
+    }
+
+    /// The 4-byte batch magic for this segment (at bytes 44..48 in kind 1,
+    /// bytes 0..4 otherwise).
+    pub(crate) fn magic(self) -> [u8; 4] {
+        self.magic
     }
 
     /// What the last four bytes of a batch header hold for the bytes
     /// before them, `covered`: their CRC-32C in formats 1 and 2, and in
-    /// format 3 the low 32 bits of their SipHash-2-4 under the log's secret
-    /// followed by [`SEAL_KEY`]. `None` if the secret is needed and not
-    /// known.
+    /// format 3 (and format 5 kind 0) the low 32 bits of their SipHash-2-4
+    /// under the log's secret followed by [`SEAL_KEY`]. `None` if the secret
+    /// is needed and not known.
     fn check(self, covered: &[u8]) -> Option<u32> {
         if !self.format.keyed() {
             return Some(crc32c(covered));
@@ -254,6 +321,21 @@ impl Seal {
         key[..8].copy_from_slice(&secret.0.to_le_bytes());
         key[8..].copy_from_slice(&SEAL_KEY);
         Some(siphash24(&key, covered) as u32)
+    }
+
+    /// What bytes 0..4 of a format-5 kind-1 batch header hold for bytes
+    /// 4..48 (`tail`): the low 32 bits of SipHash-2-4 under the log's secret
+    /// followed by [`SEAL_KEY_V5`], over `seq` (u64 LE) followed by `tail`.
+    fn check_v5(self, tail: &[u8]) -> Option<u32> {
+        debug_assert_eq!(tail.len(), FRAME_HEADER - 4);
+        let secret = self.secret?;
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&secret.0.to_le_bytes());
+        key[8..].copy_from_slice(&SEAL_KEY_V5);
+        let mut msg = [0u8; 8 + FRAME_HEADER - 4];
+        msg[..8].copy_from_slice(&self.seq.to_le_bytes());
+        msg[8..].copy_from_slice(tail);
+        Some(siphash24(&key, &msg) as u32)
     }
 }
 
@@ -605,7 +687,6 @@ pub(crate) fn encode_frame(
 /// Encodes `header` sealed under `seal`.
 pub(crate) fn encode_frame_header(seal: Seal, header: &FrameHeader) -> [u8; FRAME_HEADER] {
     let mut h = [0u8; FRAME_HEADER];
-    h[0..4].copy_from_slice(&seal.format.frame_magic());
     h[4..8].copy_from_slice(&header.count.to_le_bytes());
     h[8..16].copy_from_slice(&header.first.0.to_le_bytes());
     h[16..24].copy_from_slice(&header.view.to_le_bytes());
@@ -615,10 +696,26 @@ pub(crate) fn encode_frame_header(seal: Seal, header: &FrameHeader) -> [u8; FRAM
     // Bytes 40..44 are flags: the length of the padding, in the high half.
     h[40..44].copy_from_slice(&(header.pad << PAD_SHIFT).to_le_bytes());
     // Nothing is written under a seal whose secret is not known.
-    let check = seal.check(&h[..44]);
-    debug_assert!(check.is_some());
-    h[44..48].copy_from_slice(&check.unwrap_or(0).to_le_bytes());
+    seal_frame_header(&mut h, seal);
     h
+}
+
+/// Writes the magic and seal bytes of a 48-byte batch header whose body fields
+/// already occupy `h[4..44]`. Used both when encoding a batch and when a spare
+/// retry switches a rolling batch between kind 0 and kind 1.
+pub(crate) fn seal_frame_header(h: &mut [u8], seal: Seal) {
+    debug_assert_eq!(h.len(), FRAME_HEADER);
+    if seal.is_reused() {
+        h[44..48].copy_from_slice(&seal.magic);
+        let check = seal.check_v5(&h[4..48]);
+        debug_assert!(check.is_some());
+        h[0..4].copy_from_slice(&check.unwrap_or(0).to_le_bytes());
+    } else {
+        h[0..4].copy_from_slice(&seal.format.frame_magic());
+        let check = seal.check(&h[..44]);
+        debug_assert!(check.is_some());
+        h[44..48].copy_from_slice(&check.unwrap_or(0).to_le_bytes());
+    }
 }
 
 /// The size of the batch that would hold `records`.
@@ -660,16 +757,28 @@ pub(crate) fn peek_frame(h: &[u8], seal: Seal) -> Peek {
     if h.iter().all(|b| *b == 0) {
         return Peek::End;
     }
-    if h[..4] != format.frame_magic() {
-        return Peek::Bad("not a batch header");
-    }
-    // Without the secret of a keyed format there is nothing to check the
-    // last four bytes against (see `Seal::without_secret`).
-    if seal
-        .check(&h[..len - 4])
-        .is_some_and(|check| check != u32_at(h, len - 4))
-    {
-        return Peek::Bad("batch header fails its checksum");
+    if seal.is_reused() {
+        if h[len - 4..len] != seal.magic {
+            return Peek::Bad("not a batch header");
+        }
+        if seal
+            .check_v5(&h[4..len])
+            .is_none_or(|check| check != u32_at(h, 0))
+        {
+            return Peek::Bad("batch header fails its checksum");
+        }
+    } else {
+        if h[..4] != format.frame_magic() {
+            return Peek::Bad("not a batch header");
+        }
+        // Without the secret of a keyed format there is nothing to check the
+        // last four bytes against (see `Seal::without_secret`).
+        if seal
+            .check(&h[..len - 4])
+            .is_some_and(|check| check != u32_at(h, len - 4))
+        {
+            return Peek::Bad("batch header fails its checksum");
+        }
     }
     let header = match format {
         Format::V1 => FrameHeader {
@@ -874,6 +983,17 @@ pub(crate) fn torn_header(h: &[u8], offset: u64, format: Format) -> Torn {
     Torn::No
 }
 
+/// Whether `h` at `offset` crosses a 512-byte sector boundary with one of the
+/// two halves entirely zero (possible only on a write unit below 64 bytes).
+pub(crate) fn sector_split_zero(h: &[u8], offset: u64) -> bool {
+    let boundary = (offset / SECTOR + 1) * SECTOR;
+    if boundary < offset + h.len() as u64 {
+        let split = (boundary - offset) as usize;
+        return zero(&h[..split]) || zero(&h[split..]);
+    }
+    false
+}
+
 /// What the magic of every batch header starts with: the byte after it is
 /// the number of the batch's format.
 const FRAME_MAGIC_STEM: [u8; 3] = *b"ZRB";
@@ -912,6 +1032,27 @@ pub(crate) fn segment_noise(b: &[u8]) -> bool {
     })
 }
 
+/// Whether `b` begins with the 7-byte stem common to all segment headers.
+pub(crate) fn segment_magic_stem(b: &[u8]) -> bool {
+    b.len() >= SEGMENT_MAGIC_STEM.len() && b[..SEGMENT_MAGIC_STEM.len()] == SEGMENT_MAGIC_STEM
+}
+
+/// Whether `b`, in a directory with segment reuse enabled, is noise for
+/// segment `seq`: does not start with the segment header stem, and replacing
+/// bytes 0..8 with any known format's magic does not decode as a header whose
+/// sequence number is `seq`.
+pub(crate) fn segment_noise_for(b: &[u8], seq: u64) -> bool {
+    if b.len() < SEG_HEADER || segment_magic_stem(b) {
+        return false;
+    }
+    let mut mended = [0u8; SEG_HEADER];
+    mended.copy_from_slice(&b[..SEG_HEADER]);
+    !Format::ALL.into_iter().any(|format| {
+        mended[..8].copy_from_slice(&format.segment_magic());
+        SegHeader::decode(&mended).is_some_and(|h| h.seq == seq)
+    })
+}
+
 /// Whether a valid batch header for a batch at `next` or later lies
 /// anywhere from `from` to `size`, at any byte offset. `seals` is the seal
 /// of the segment, or, if its header is lost, each seal its batches may be
@@ -945,12 +1086,14 @@ pub(crate) fn batch_after(
         for i in 0..=n - shortest {
             for seal in seals {
                 let len = seal.format.frame_header();
-                if i + len <= n
-                    && window[i..i + 4] == seal.format.frame_magic()
-                    && let Peek::Header(h) = peek_frame(&window[i..i + len], *seal)
-                    && h.first >= next
-                {
-                    return Ok(true);
+                if i + len <= n {
+                    let magic_at = if seal.is_reused() { i + len - 4 } else { i };
+                    if window[magic_at..magic_at + 4] == seal.magic()
+                        && let Peek::Header(h) = peek_frame(&window[i..i + len], *seal)
+                        && h.first >= next
+                    {
+                        return Ok(true);
+                    }
                 }
             }
         }
@@ -1057,6 +1200,22 @@ impl SegReader {
         self.valid = n;
         self.at = offset;
         Ok((0, len.min(n)))
+    }
+
+    /// Reads `len` bytes starting at `offset` through the read-ahead buffer,
+    /// without reading ahead past `limit`. Returns `None` if fewer than `len`
+    /// bytes remain in the file.
+    pub(crate) fn read_bytes(
+        &mut self,
+        offset: u64,
+        len: usize,
+        limit: u64,
+    ) -> io::Result<Option<&[u8]>> {
+        let (start, n) = self.fill(offset, len, limit)?;
+        if n < len {
+            return Ok(None);
+        }
+        Ok(Some(&self.buf[start..start + len]))
     }
 
     /// Looks for a batch at `offset` in a segment of `size` bytes.
@@ -3918,5 +4077,60 @@ mod tests {
             bad[60..64].copy_from_slice(&crc.to_le_bytes());
             assert_eq!(SegHeader::decode(&bad), None, "byte {at}");
         }
+        let reused = SegHeader {
+            kind: SegKind::Reused,
+            ..h
+        };
+        let mut r = Vec::new();
+        reused.encode(&mut r);
+        assert_eq!(r[56], 1);
+        assert_eq!(&r[57..60], &[0, 0, 0]);
+        assert_eq!(SegHeader::decode(&r), Some(reused));
+        assert_eq!(parse_pool_name(&pool_name(42)), Some(42));
+        assert_eq!(parse_pool_name("0000000042.seg"), None);
+        assert_eq!(parse_pool_name("42.pool"), None);
+    }
+
+    #[test]
+    fn a_batch_header_of_format_5_kind_1_puts_seal_first_and_keyed_magic_last() {
+        let records = three_records();
+        let seal = Seal::reused(SECRET, 7);
+        let mut frame = Vec::new();
+        let hash = encode_frame(&mut frame, seal, Lsn(12), 2, 0x1234, &records, 16);
+        let h = &frame[..FRAME_HEADER];
+        assert_eq!(&h[44..48], &batch_magic(SECRET, 7));
+        assert_ne!(&h[44..48], &[0, 0, 0, 0]);
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&SECRET.0.to_le_bytes());
+        key[8..].copy_from_slice(b"ZRB5seal");
+        let mut msg = [0u8; 8 + 44];
+        msg[..8].copy_from_slice(&7u64.to_le_bytes());
+        msg[8..].copy_from_slice(&h[4..48]);
+        assert_eq!(u32_at(h, 0), siphash24(&key, &msg) as u32);
+        assert!(
+            matches!(peek_frame(h, seal), Peek::Header(ph) if ph.first == Lsn(12) && ph.pad == 16)
+        );
+        assert!(matches!(
+            peek_frame(h, Seal::reused(SECRET, 8)),
+            Peek::Bad(_)
+        ));
+        assert!(matches!(
+            peek_frame(h, Seal::new(Format::V3, SECRET)),
+            Peek::Bad(_)
+        ));
+        // Rekeying between kind 0 and kind 1 preserves the chain hash and body.
+        let mut fresh = Vec::new();
+        let fresh_hash = encode_frame(
+            &mut fresh,
+            Seal::new(Format::V5, SECRET),
+            Lsn(12),
+            2,
+            0x1234,
+            &records,
+            16,
+        );
+        assert_eq!(fresh_hash, hash);
+        seal_frame_header(&mut fresh[..FRAME_HEADER], seal);
+        assert_eq!(fresh, frame);
     }
 }

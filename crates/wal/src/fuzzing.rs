@@ -7,7 +7,7 @@
 
 use zr_core::{Lsn, Records};
 
-use crate::format::{self, Format, LogSecret, Peek, Seal, SegHeader, Torn};
+use crate::format::{self, Format, LogSecret, Peek, Seal, SegHeader, SegKind, Torn};
 
 /// The size of a segment header.
 pub const SEGMENT_HEADER: usize = format::SEG_HEADER;
@@ -100,11 +100,19 @@ pub enum FramePeek {
     },
 }
 
+/// The non-zero per-segment batch magic at bytes 44..48 of a format-5 kind-1
+/// (reused) batch header.
+pub fn batch_magic(secret: u64, seq: u64) -> [u8; 4] {
+    format::batch_magic(LogSecret::new(secret), seq)
+}
+
 /// What the log makes of `h`, which must be as long as a batch header of
 /// the format, as the header of a batch of a log whose secret is `secret`.
-pub fn peek_frame(h: &[u8], format: u8, secret: u64) -> FramePeek {
+/// For format 5 kind 1 (reused), pass `kind = 1` and the segment `seq`.
+pub fn peek_frame(h: &[u8], format: u8, kind: u8, secret: u64, seq: u64) -> FramePeek {
     assert_eq!(h.len(), frame_header_len(format), "a batch header's length");
-    let seal = Seal::new(format_of(format), LogSecret::new(secret));
+    let seg_kind = SegKind::from_byte(kind).expect("a segment kind the log knows: 0 or 1");
+    let seal = Seal::of_segment(format_of(format), seg_kind, LogSecret::new(secret), seq);
     match format::peek_frame(h, seal) {
         Peek::End => FramePeek::End,
         Peek::Bad(why) => FramePeek::Bad(why),
@@ -160,13 +168,16 @@ pub fn torn_header(h: &[u8], offset: u64, format: u8) -> Option<(Option<u64>, Op
     }
 }
 
-/// A batch of `format`, 2 or 3, holding `records`, the first at `first`,
+/// A batch of `format`, 2, 3 or 5, holding `records`, the first at `first`,
 /// written in `view` after the batch whose chain hash is `parent`, with
 /// `pad` zero bytes after its body, as a log whose secret is `secret` writes
-/// it; and its own chain hash.
+/// it (with `kind` and segment `seq` for format 5); and its own chain hash.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_frame(
     format: u8,
+    kind: u8,
     secret: u64,
+    seq: u64,
     first: u64,
     view: u64,
     parent: u64,
@@ -174,7 +185,8 @@ pub fn encode_frame(
     pad: u16,
 ) -> (Vec<u8>, u64) {
     assert!(format >= 2, "a format whose batches the log writes");
-    let seal = Seal::new(format_of(format), LogSecret::new(secret));
+    let seg_kind = SegKind::from_byte(kind).expect("a segment kind the log knows: 0 or 1");
+    let seal = Seal::of_segment(format_of(format), seg_kind, LogSecret::new(secret), seq);
     let mut batch = Records::new();
     for record in records {
         batch.push(record);
