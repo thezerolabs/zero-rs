@@ -10,12 +10,13 @@ use zr_io::{Clock, Dir, SystemClock};
 
 use super::back::{Back, BackError, Damage, FoundBy, Identity, JournalMark};
 use super::config::DiskViewConfig;
-use super::journal::{AppendError, Journal, JournalSettings};
+use super::journal::{self, AppendError, Journal, JournalSettings};
 use super::mark::{self, Health};
 use super::mem_back::{MemBack, MemBackDisk, MemBackSettings};
 use super::reader::{Reader, Shared, State};
+use super::runs::{RunBack, RunBackSettings, RunsUnderTest, TestRunBack, TestRunSettings};
 use super::table::{Account, Table, growth};
-use crate::util::{le_u32, le_u64, stopped};
+use crate::util::{le_u32, le_u64, no_room as io_no_room, stopped};
 
 /// The bytes of a record before its entries: the checkpoint and the two
 /// counts.
@@ -84,7 +85,7 @@ fn replay(record: &[u8], table: &mut Table) -> Option<Lsn> {
 fn no_room(e: &StoreError) -> bool {
     match e {
         StoreError::Full(_) => true,
-        StoreError::Io(e) => e.kind() == std::io::ErrorKind::StorageFull,
+        StoreError::Io(e) => io_no_room(e),
         _ => false,
     }
 }
@@ -244,6 +245,47 @@ impl DiskViewStore {
         DiskViewStore::over::<MemBack>(dir, config, &settings, Arc::new(SystemClock::new()))
     }
 
+    /// Opens the view kept in `dir` over immutable on-disk sorted runs and a
+    /// sequential manifest, creating an empty view if `dir` holds none.
+    ///
+    /// A marked view (`DAMAGE` or `DAMAGE.tmp`) opens in a refusing state
+    /// without reading runs or the journal and without removing any file.
+    /// Runs or a journal with no manifest, a corrupt highest-generation
+    /// manifest, or a manifest naming a missing run are recorded in `DAMAGE`
+    /// and opened in the same refusing state.
+    pub fn open_runs(
+        dir: Arc<dyn Dir>,
+        config: DiskViewConfig,
+    ) -> Result<DiskViewStore, StoreError> {
+        let settings = RunBackSettings::from_config(&config);
+        DiskViewStore::over::<RunBack>(dir, config, &settings, Arc::new(SystemClock::new()))
+    }
+
+    /// Opens the view kept in `dir` over sorted runs using an explicit `clock`
+    /// to timestamp damage marks.
+    pub fn open_runs_with_clock(
+        dir: Arc<dyn Dir>,
+        config: DiskViewConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Result<DiskViewStore, StoreError> {
+        let settings = RunBackSettings::from_config(&config);
+        DiskViewStore::over::<RunBack>(dir, config, &settings, clock)
+    }
+
+    /// Opens the view kept in `dir` over sorted runs wrapped by `hooks` for
+    /// the generic front test suites.
+    pub(crate) fn open_runs_under_test(
+        dir: Arc<dyn Dir>,
+        config: DiskViewConfig,
+        hooks: &RunsUnderTest,
+    ) -> Result<DiskViewStore, StoreError> {
+        let settings = TestRunSettings {
+            inner: RunBackSettings::from_config(&config),
+            hooks: hooks.clone(),
+        };
+        DiskViewStore::over::<TestRunBack>(dir, config, &settings, Arc::new(SystemClock::new()))
+    }
+
     /// Opens the view kept in `dir` over a store behind it of kind `B`.
     /// `clock` gives the time a finding of damage is recorded with.
     fn over<B: Back + 'static>(
@@ -258,6 +300,15 @@ impl DiskViewStore {
         if let Some(checkpoint) = marked {
             return Ok(DiskViewStore::unread(health, checkpoint, &config));
         }
+
+        // Reject invalid journal segment sizes before the backend creates files.
+        let precheck = JournalSettings {
+            secret: config.journal_secret,
+            epoch: 1,
+            segment_bytes: config.journal_segment_bytes,
+            max_batch_bytes: config.max_batch_bytes,
+        };
+        journal::check_settings(&*dir, &precheck)?;
 
         let identity = Identity {
             partition: config.partition,
@@ -308,6 +359,24 @@ impl DiskViewStore {
                 return Ok(DiskViewStore::unread(health, checkpoint, &config));
             }
         };
+        // Guard against a directory wrapper that cannot probe `journal/`
+        // without creating it: a freshly initialized backend with pre-existing
+        // journal segments means the manifest was lost (damage, not empty).
+        if back.created_fresh() && journal.had_segments() {
+            health.record(
+                Damage {
+                    found_by: FoundBy::Open,
+                    file: 0,
+                    unit: 0,
+                    first: Lsn(0),
+                    last: Lsn(0),
+                    expected: 0,
+                    found: 0,
+                },
+                Lsn(0),
+            );
+            return Ok(DiskViewStore::unread(health, Lsn(0), &config));
+        }
 
         // What the journal held when none of it went back into the table
         // is not behind the table: the store behind holds all of it.
@@ -613,29 +682,53 @@ impl Front {
         self.back.install(table, upto, mark)
     }
 
-    /// Once the store behind holds the table handed on: readers pass from
-    /// the table to that store in one step, and the journal that covered
-    /// the table is let go of.
+    /// Once the store behind holds the table handed on, or installs a newer
+    /// version: readers switch in one step, unpinned retired files are reaped,
+    /// and the journal behind an installed table is let go of.
     fn settle(&mut self) -> Result<(), StoreError> {
-        let Some(seq) = self.owed else {
-            return Ok(());
+        let mut swapped = false;
+        let released = if let Some(seq) = self.owed {
+            let (_, mark) = self.back.position();
+            if mark.seq >= seq {
+                let version = self.back.version();
+                let freed = {
+                    let mut state = self.shared.write();
+                    (
+                        mem::replace(&mut state.version, version),
+                        state.frozen.take(),
+                    )
+                };
+                // Freed here, not under the lock: a large table takes a while.
+                drop(freed);
+                self.owed = None;
+                swapped = true;
+                Some(mark.seq)
+            } else {
+                None
+            }
+        } else {
+            let latest = self.back.version();
+            let same = std::ptr::addr_eq(
+                Arc::as_ptr(&self.shared.read().version),
+                Arc::as_ptr(&latest),
+            );
+            if !same {
+                let old = {
+                    let mut state = self.shared.write();
+                    mem::replace(&mut state.version, latest)
+                };
+                drop(old);
+                swapped = true;
+            }
+            None
         };
-        let (_, mark) = self.back.position();
-        if mark.seq < seq {
-            return Ok(());
+        if swapped {
+            self.back.reap().map_err(|e| self.shared.tell(e))?;
         }
-        let version = self.back.version();
-        let freed = {
-            let mut state = self.shared.write();
-            (
-                mem::replace(&mut state.version, version),
-                state.frozen.take(),
-            )
-        };
-        // Freed here, not under the lock: a large table takes a while.
-        drop(freed);
-        self.owed = None;
-        self.journal.release(mark.seq)
+        if let Some(seq) = released {
+            self.journal.release(seq)?;
+        }
+        Ok(())
     }
 
     /// What a commit does once it is durable and applied, and what a step
@@ -670,6 +763,7 @@ impl Front {
         self.note_peaks();
         match done {
             Ok(()) => Ok(self.owed_bytes),
+            Err(BackError::Store(e)) if no_room(&e) && !self.back.is_stopped() => Err(e),
             Err(BackError::Store(e)) => {
                 self.failed = true;
                 Err(e)
@@ -776,6 +870,7 @@ impl Front {
         // call after this one is refused by its name.
         match self.maintain(false) {
             Ok(()) => {}
+            Err(BackError::Store(e)) if no_room(&e) && !self.back.is_stopped() => {}
             Err(BackError::Store(_)) => self.failed = true,
             Err(BackError::Damage(damage)) => {
                 self.shared.health.record(damage, checkpoint);

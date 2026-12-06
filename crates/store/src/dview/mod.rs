@@ -24,25 +24,31 @@
 //!   call by call, in that run and after every later open, until an
 //!   operator has repaired it.
 //!
-//! Here the store behind is one kept in memory ([`MemBackDisk`]), which a
-//! test holds across a crash as a disk holds its files. The tests of the
-//! front are written over any store behind that is [`BackUnderTest`], and
-//! the one kept in memory is one.
+//! The store opens over immutable on-disk sorted runs and a sequential
+//! manifest via [`DiskViewStore::open_runs`], or over an in-memory backend
+//! ([`MemBackDisk`]) via [`DiskViewStore::open`]. The generic tests of the
+//! front run against any backend implementing [`BackUnderTest`], including both
+//! [`MemBackDisk`] and [`RunsUnderTest`].
 
 mod back;
 pub mod block;
 mod config;
 pub mod filter;
+mod iter;
 mod journal;
+pub mod manifest;
 mod mark;
 mod mem_back;
 mod reader;
 pub mod run;
+mod runs;
 mod store;
 mod table;
 mod under_test;
+mod version;
 
 pub use config::DiskViewConfig;
 pub use mem_back::MemBackDisk;
+pub use runs::{DEFAULT_L0_STOP, RunsUnderTest};
 pub use store::{DiskViewStats, DiskViewStore};
 pub use under_test::BackUnderTest;

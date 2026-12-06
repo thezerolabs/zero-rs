@@ -295,6 +295,21 @@ pub(crate) trait Back: Send {
 
     /// Figures for health and for measurements.
     fn stats(&self) -> BackStats;
+
+    /// Removes retired files whose versions are no longer held by any reader.
+    fn reap(&mut self) -> Result<(), BackError> {
+        Ok(())
+    }
+
+    /// Whether the back has stopped after an unrecoverable write or sync failure.
+    fn is_stopped(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Back::open`] initialized a brand-new empty store in `dir`.
+    fn created_fresh(&self) -> bool {
+        false
+    }
 }
 
 /// A back as it was at one moment.

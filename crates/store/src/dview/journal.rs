@@ -195,9 +195,18 @@ pub(crate) struct Journal {
     /// find it the only segment: all it is known to hold durably is its
     /// header, and a journal of a header alone is one that holds nothing.
     anchored: bool,
+    /// Whether the journal directory already contained segment files when opened.
+    had_segments: bool,
     records: Records,
     plain: Vec<u8>,
     out: Vec<u8>,
+}
+
+/// Validates journal segment sizing against `view`'s write unit without touching disk.
+pub(crate) fn check_settings(view: &dyn Dir, settings: &JournalSettings) -> Result<(), StoreError> {
+    let layout = layout_for(view.write_unit(), LogSecret::new(settings.secret))?;
+    let _ = segment_units(layout, settings.segment_bytes, settings.max_batch_bytes)?;
+    Ok(())
 }
 
 /// The layout of a journal whose segments are files of a directory with
@@ -579,6 +588,7 @@ impl Journal {
             hash,
             written: 0,
             anchored: false,
+            had_segments: true,
             records: Records::new(),
             plain: Vec::new(),
             out: Vec::new(),
@@ -656,6 +666,7 @@ impl Journal {
             hash: 0,
             written: 1,
             anchored: false,
+            had_segments: false,
             records: Records::new(),
             plain: Vec::new(),
             out,
@@ -665,6 +676,11 @@ impl Journal {
     /// The number of the last record: 0 before the first.
     pub(crate) fn last(&self) -> u64 {
         self.last
+    }
+
+    /// Whether existing segment files were found in `journal/` when opened.
+    pub(crate) fn had_segments(&self) -> bool {
+        self.had_segments
     }
 
     /// The bytes of the segments held, up to the end of what each holds.

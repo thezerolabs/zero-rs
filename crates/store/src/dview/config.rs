@@ -1,7 +1,12 @@
 //! The settings of a view store larger than memory.
 
 use zr_core::{PartitionId, StoreError};
+use zr_io::MIN_WRITE_UNIT;
 
+use super::block::MAX_BLOCK_BYTES;
+use super::filter::{DEFAULT_FILTER_BITS, MAX_FILTER_BITS};
+use super::run::{DEFAULT_BLOCK_BYTES, DEFAULT_RUN_BYTES, DEFAULT_WRITE_BUFFER_BYTES};
+use super::runs::DEFAULT_L0_STOP;
 use crate::view::MAX_BATCH_BYTES;
 
 /// Settings of a [`DiskViewStore`](super::DiskViewStore).
@@ -62,6 +67,24 @@ pub struct DiskViewConfig {
     /// step is given, and through no reader taken before. The store records
     /// the declaration and does not compare it at open. Default false.
     pub reads_only_through_step: bool,
+    /// Target size of data and index blocks in sorted runs, in bytes. A nonzero
+    /// multiple of the directory's write unit up to 64 KiB. Default 16 KiB.
+    pub block_bytes: usize,
+    /// Target maximum size of one sorted run file, in bytes (at least
+    /// `block_bytes`). Default 64 MiB.
+    pub run_bytes: u64,
+    /// Bloom filter bits per key for sorted runs (`0` disables filters, at most
+    /// 64). Default 10.
+    pub filter_bits: u32,
+    /// 16-byte SipHash-2-4 key used for sorted-run Bloom filters. Fixed when
+    /// the view is created. Default all zeros.
+    pub filter_key: [u8; 16],
+    /// Maximum number of runs allowed in level 0 before the next commit that
+    /// would freeze a table waits for the backend. Default 12.
+    pub l0_stop: usize,
+    /// Write batching buffer size for flushing sorted runs, in bytes (at least
+    /// the directory's write unit). Default 1 MiB.
+    pub step_bytes: usize,
 }
 
 impl Default for DiskViewConfig {
@@ -80,6 +103,12 @@ impl Default for DiskViewConfig {
             app_version: String::new(),
             cluster: 0,
             reads_only_through_step: false,
+            block_bytes: DEFAULT_BLOCK_BYTES,
+            run_bytes: DEFAULT_RUN_BYTES,
+            filter_bits: DEFAULT_FILTER_BITS,
+            filter_key: [0u8; 16],
+            l0_stop: DEFAULT_L0_STOP,
+            step_bytes: DEFAULT_WRITE_BUFFER_BYTES,
         }
     }
 }
@@ -97,6 +126,39 @@ impl DiskViewConfig {
             return Err(StoreError::Invalid(
                 "table_bytes of 0 leaves no room for a commit".into(),
             ));
+        }
+        if self.block_bytes == 0
+            || self.block_bytes > MAX_BLOCK_BYTES
+            || !self.block_bytes.is_multiple_of(MIN_WRITE_UNIT)
+        {
+            return Err(StoreError::Invalid(format!(
+                "block_bytes of {} must be a nonzero multiple of {MIN_WRITE_UNIT} up to \
+                 {MAX_BLOCK_BYTES}",
+                self.block_bytes
+            )));
+        }
+        if self.run_bytes < self.block_bytes as u64 {
+            return Err(StoreError::Invalid(format!(
+                "run_bytes of {} must be at least block_bytes {}",
+                self.run_bytes, self.block_bytes
+            )));
+        }
+        if self.filter_bits > MAX_FILTER_BITS {
+            return Err(StoreError::Invalid(format!(
+                "filter_bits of {} exceeds maximum of {MAX_FILTER_BITS}",
+                self.filter_bits
+            )));
+        }
+        if self.l0_stop == 0 {
+            return Err(StoreError::Invalid(
+                "l0_stop of 0 leaves no room for a level-0 run".into(),
+            ));
+        }
+        if self.step_bytes < MIN_WRITE_UNIT {
+            return Err(StoreError::Invalid(format!(
+                "step_bytes of {} must be at least {MIN_WRITE_UNIT}",
+                self.step_bytes
+            )));
         }
         Ok(())
     }

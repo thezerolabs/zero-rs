@@ -588,6 +588,10 @@ impl Back for MemBack {
             installs: self.installs,
         }
     }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped
+    }
 }
 
 /// What a back kept in memory held durably at one moment.
