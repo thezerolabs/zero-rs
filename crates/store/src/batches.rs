@@ -44,14 +44,18 @@ use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zr_cluster::{Boot, DiskDone, DiskOp, Found, OpenReader};
+use zr_cluster::{Boot, DiskDone, DiskOp, OpenReader};
 use zr_core::{LogError, LogReader, Lsn};
 use zr_io::{Dir, File};
-use zr_wal::batch::{BATCH_HEADER, BatchHeader, batch_records, check_batch, decode_batch_header};
+use zr_wal::batch::{batch_records, check_batch};
 use zr_wal::{SUPERBLOCK_NAME, Superblock, SuperblockState};
 
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
+
+use files::{BatchFiles, FileJob};
+
+mod files;
 
 /// Where a batch starts in its file. The sector before it holds the
 /// persist record.
@@ -76,9 +80,6 @@ const SPARE: &str = "spare.part";
 /// a start never drops, rather than as never written.
 const SPARE_MARK: [u8; SECTOR] = [0xff; SECTOR];
 
-/// The bytes of zeros the spare is made with at each write.
-const SPARE_CHUNK: usize = 64 * 1024;
-
 /// The name of the file of the batch that starts at `first`.
 pub fn batch_file(first: u64) -> String {
     format!("{first:020}.batch")
@@ -92,40 +93,6 @@ pub fn batch_of(name: &str) -> Option<u64> {
         return None;
     }
     digits.parse().ok()
-}
-
-/// What the persist record of a file holds.
-#[derive(Debug, PartialEq, Eq)]
-enum Record {
-    /// Zeros: it was never written.
-    Zero,
-    /// The header of the batch the file is for.
-    Whole(BatchHeader),
-    /// Something else: written and damaged since.
-    Damaged,
-}
-
-fn record_of(bytes: &[u8], first: u64) -> Record {
-    let sector = &bytes[..bytes.len().min(SECTOR)];
-    if sector.iter().all(|b| *b == 0) {
-        return Record::Zero;
-    }
-    if sector.len() == SECTOR
-        && sector[BATCH_HEADER..].iter().all(|b| *b == 0)
-        && let Ok(h) = decode_batch_header(&sector[..BATCH_HEADER])
-        && h.first.0 == first
-    {
-        return Record::Whole(h);
-    }
-    Record::Damaged
-}
-
-/// The sector that records `frame` as complete: its header, then zeros.
-fn record_for(frame: &[u8]) -> [u8; SECTOR] {
-    let mut sector = [0u8; SECTOR];
-    let n = frame.len().min(BATCH_HEADER);
-    sector[..n].copy_from_slice(&frame[..n]);
-    sector
 }
 
 /// A change in which batches a store holds durable, by chain hash, for
@@ -165,13 +132,6 @@ pub enum Held {
     },
 }
 
-/// The chain hash of the batch in `frame`, if it has a header.
-fn hash_of(frame: &[u8]) -> Option<(u64, u64)> {
-    decode_batch_header(frame)
-        .ok()
-        .map(|h| (h.first.0, h.hash()))
-}
-
 fn read_all(file: &dyn File) -> io::Result<Vec<u8>> {
     let len = file.len()? as usize;
     let mut bytes = vec![0u8; len];
@@ -187,70 +147,11 @@ fn read_all(file: &dyn File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Whether `e` says the disk has no room: it is full, or the quota of the
-/// user or the volume is used up.
-fn no_room(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-    )
-}
-
-/// Writes `bytes`, all of the file of a batch, into the spare as an append
-/// writes a batch, each step synced: the length, with a first sector that
-/// is no persist record; then the record; then the batch. Returns the
-/// length the spare had, none if there was no spare. Fails with an error
-/// that says there is no room (`no_room`) if the disk has none for it.
-fn copy_into_spare(log: &dyn Dir, bytes: &[u8]) -> io::Result<u64> {
-    let mut spare = if log.exists(SPARE)? {
-        log.open(SPARE)?
-    } else {
-        log.create(SPARE)?
-    };
-    let had = spare.len()?;
-    let head = bytes.len().min(SECTOR);
-    spare.set_len(bytes.len() as u64)?;
-    spare.write_at(0, &SPARE_MARK[..head])?;
-    spare.sync()?;
-    spare.write_at(0, &bytes[..head])?;
-    spare.sync()?;
-    if bytes.len() > head {
-        spare.write_at(BATCH_AT, &bytes[head..])?;
-        spare.sync()?;
-    }
-    Ok(had)
-}
-
-/// Makes the spare anew: `len` bytes of zeros, synced, or as many of them
-/// as the disk has room for.
-fn make_spare(log: &dyn Dir, len: u64) -> io::Result<()> {
-    let mut spare = log.create(SPARE)?;
-    let zeros = vec![0u8; len.min(SPARE_CHUNK as u64) as usize];
-    let mut at = 0;
-    while at < len {
-        let n = (len - at).min(zeros.len() as u64);
-        match spare.write_at(at, &zeros[..n as usize]) {
-            Ok(()) => at += n,
-            Err(e) if no_room(&e) => break,
-            Err(e) => return Err(e),
-        }
-    }
-    match spare.sync() {
-        Err(e) if no_room(&e) => Ok(()),
-        done => done,
-    }
-}
-
 fn log_io(e: LogError) -> io::Error {
     match e {
         LogError::Io(e) => e,
         other => io::Error::other(other.to_string()),
     }
-}
-
-/// The error for an operation the store cannot carry out as asked.
-fn refuse(why: impl ToString) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, why.to_string())
 }
 
 /// What a start found and did, for the report of a run.
@@ -311,44 +212,10 @@ pub struct StoreStats {
     pub failed: u64,
 }
 
-/// What a write of a batch is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Wrote {
-    /// A batch in a new file.
-    Appended,
-    /// A damaged batch, again.
-    Replaced,
-    /// Another batch over one that could not be read.
-    Overwritten,
-}
-
 enum Job {
-    /// An append, a replace or an overwrite: the batch is in the cache,
-    /// and the record follows once it is durable.
-    Write {
-        frame: Bytes,
-        file: Box<dyn File>,
-        wrote: Wrote,
-    },
-    /// A batch that does not take the place of the one it was to be
-    /// written over: nothing is written.
-    Unfit,
-    /// A cut: the files of the batches after it, highest first, each
-    /// emptied and synced in a phase of its own (`emptied` of them so far),
-    /// then all removed, and the directory synced once.
-    Truncate {
-        names: Vec<String>,
-        emptied: usize,
-    },
-    Read {
-        first: u64,
-    },
+    /// Work on the files of batches.
+    Files(FileJob),
     Superblock(SuperblockState),
-    /// The files of released batches: removed in one phase, and the
-    /// directory synced in the next.
-    Release {
-        names: Vec<String>,
-    },
     SnapRead {
         lsn: u64,
         offset: u64,
@@ -375,7 +242,7 @@ pub struct Pending {
 
 /// One replica's store, while the replica runs.
 pub struct BatchStore {
-    log: Arc<dyn Dir>,
+    files: BatchFiles,
     /// The directory of the replica's snapshots, if it keeps any.
     snapshots: Option<Arc<dyn Dir>>,
     /// The file of the snapshot last read for a peer, checked whole when
@@ -491,130 +358,21 @@ impl BatchStore {
         if !trusted {
             stats.untrusted += 1;
         }
-
-        let mut names: Vec<(u64, String)> = log
-            .list()?
-            .into_iter()
-            .filter_map(|name| batch_of(&name).map(|first| (first, name)))
-            .collect();
-        names.sort_unstable();
-        // Batches released before a crash cut the removal of their files
-        // short: the superblock that released them is durable.
+        // The base the superblock names, if it can be trusted: the files of
+        // batches at or below it are leftovers of a release.
         let base = if trusted {
             superblock.state().base.0
         } else {
             0
         };
-        let kept = names.partition_point(|(first, _)| *first <= base);
-        for (_, name) in names.drain(..kept) {
-            log.remove(&name)?;
-            stats.leftovers += 1;
-        }
-        let mut batches = Vec::with_capacity(names.len());
-        let mut held = Vec::new();
-        // The last file that is not empty: the file of an append that
-        // never completed is told from that of a damaged batch only there.
-        let mut last = None;
-        for (i, (_, name)) in names.iter().enumerate().rev() {
-            if log.open(name)?.len()? > 0 {
-                last = Some(i);
-                break;
-            }
-        }
-        // The name of the file of the last batch reported, and the length
-        // of the longest file of a batch found.
-        let mut last_name = None;
-        let mut longest = 0;
-        for (i, (first, name)) in names.iter().enumerate() {
-            let mut file = log.open(name)?;
-            let bytes = read_all(&*file)?;
-            if bytes.is_empty() {
-                // Emptied by a cut whose removal of it a crash undid, or
-                // made by an append whose first write never reached the
-                // disk: it holds no batch.
-                drop(file);
-                log.remove(name)?;
-                stats.empty += 1;
-                continue;
-            }
-            longest = longest.max(bytes.len() as u64);
-            let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
-            let record = record_of(&bytes, *first);
-            match check_batch(frame) {
-                Ok(h) if h.first.0 == *first => {
-                    if record != Record::Whole(h) {
-                        file.write_at(0, &record_for(frame))?;
-                        stats.recorded += 1;
-                    }
-                    held.push(Held::Durable {
-                        first: *first,
-                        hash: h.hash(),
-                    });
-                    batches.push(Found {
-                        first: *first,
-                        header: Some(h),
-                        intact: true,
-                    });
-                }
-                _ => {
-                    let header = match record {
-                        Record::Zero if Some(i) == last => {
-                            // An append that never completed: never reported,
-                            // so never acknowledged.
-                            drop(file);
-                            log.remove(name)?;
-                            stats.dropped += 1;
-                            continue;
-                        }
-                        Record::Whole(h) => Some(h),
-                        Record::Zero | Record::Damaged => decode_batch_header(frame)
-                            .ok()
-                            .filter(|h| h.first.0 == *first),
-                    };
-                    stats.faulty += 1;
-                    batches.push(Found {
-                        first: *first,
-                        header,
-                        intact: false,
-                    });
-                }
-            }
-            file.sync()?;
-            last_name = Some(name);
-        }
-        if let Some(name) = last_name {
-            let bytes = read_all(&*log.open(name)?)?;
-            match copy_into_spare(&*log, &bytes) {
-                Ok(had) => {
-                    log.rename(SPARE, name)?;
-                    make_spare(&*log, had.max(longest))?;
-                }
-                Err(e) if no_room(&e) => stats.uncopied += 1,
-                Err(e) => return Err(e),
-            }
-        }
-        // Where the batch after the last one reported starts, if that is
-        // known: after the base, in a log that holds no batch.
-        let next = match batches.last() {
-            Some(Found {
-                header: Some(h), ..
-            }) => Some(h.last().0.saturating_add(1)),
-            Some(_) => None,
-            None => Some(base.saturating_add(1)),
-        };
-        if let Some(gone) = next.map(batch_file)
-            && !log.exists(&gone)?
-        {
-            drop(log.create(&gone)?);
-            log.remove(&gone)?;
-        }
-        log.sync()?;
+        let files = BatchFiles::new(log);
+        let (batches, held) = files.boot(base, &mut stats)?;
         let boot = Boot {
             superblock: trusted.then(|| *superblock.state()),
             batches,
         };
         let store = BatchStore {
-            log,
+            files,
             snapshots: None,
             sending: None,
             superblock,
@@ -705,195 +463,35 @@ impl BatchStore {
     }
 
     fn job(&mut self, op: DiskOp) -> io::Result<Job> {
-        Ok(match op {
-            DiskOp::Append { first, frame } => {
-                let mut file = self.log.create(&batch_file(first))?;
-                file.write_at(BATCH_AT, &frame)?;
-                Job::Write {
-                    frame,
-                    file,
-                    wrote: Wrote::Appended,
-                }
-            }
-            DiskOp::Replace { first, frame } => {
-                if let Some((_, hash)) = hash_of(&frame) {
-                    self.held.push(Held::Writing { first, hash });
-                }
-                let mut file = self.log.open(&batch_file(first))?;
-                file.write_at(BATCH_AT, &frame)?;
-                file.set_len(BATCH_AT + frame.len() as u64)?;
-                Job::Write {
-                    frame,
-                    file,
-                    wrote: Wrote::Replaced,
-                }
-            }
+        let files = &self.files;
+        let held = &mut self.held;
+        Ok(Job::Files(match op {
+            DiskOp::Append { first, frame } => files.append(first, frame)?,
+            DiskOp::Replace { first, frame } => files.replace(first, frame, held)?,
             DiskOp::Overwrite { first, frame } => {
-                if !self.takes_the_place(first, &frame)? {
-                    self.stats.unfit += 1;
-                    return Ok(Job::Unfit);
-                }
-                if let Some((_, hash)) = hash_of(&frame) {
-                    self.held.push(Held::Writing { first, hash });
-                }
-                let mut file = self.log.open(&batch_file(first))?;
-                file.write_at(BATCH_AT, &frame)?;
-                file.set_len(BATCH_AT + frame.len() as u64)?;
-                Job::Write {
-                    frame,
-                    file,
-                    wrote: Wrote::Overwritten,
-                }
+                files.overwrite(first, frame, held, &mut self.stats)?
             }
-            DiskOp::Truncate { after } => {
-                self.held.push(Held::Above { after });
-                let mut left: Vec<(u64, String)> = self
-                    .log
-                    .list()?
-                    .into_iter()
-                    .filter_map(|name| batch_of(&name).map(|first| (first, name)))
-                    .filter(|(first, _)| *first > after)
-                    .collect();
-                // Emptied from the highest down, so that whatever a crash
-                // keeps, the batches left have no gap; and only then
-                // removed, so that a crash or a failed sync of the
-                // directory that undoes a removal brings back an empty
-                // file, which a start removes.
-                left.sort_unstable_by(|a, b| b.cmp(a));
-                Job::Truncate {
-                    names: left.into_iter().map(|(_, name)| name).collect(),
-                    emptied: 0,
-                }
-            }
-            DiskOp::Read { first } => Job::Read { first },
-            DiskOp::Superblock(state) => Job::Superblock(state),
-            DiskOp::Release { upto } => {
-                self.held.push(Held::Below { upto });
-                let mut names: Vec<(u64, String)> = self
-                    .log
-                    .list()?
-                    .into_iter()
-                    .filter_map(|name| batch_of(&name).map(|first| (first, name)))
-                    .filter(|(first, _)| *first <= upto)
-                    .collect();
-                names.sort_unstable();
-                Job::Release {
-                    names: names.into_iter().map(|(_, name)| name).collect(),
-                }
-            }
-            DiskOp::SnapRead { lsn, offset, len } => Job::SnapRead { lsn, offset, len },
-            DiskOp::SnapWrite { offset, bytes } => Job::SnapWrite { offset, bytes },
-            DiskOp::SnapInstall { lsn, len } => Job::SnapInstall { lsn, len },
-        })
-    }
-
-    /// Whether the batch in `frame` takes exactly the place of the batch
-    /// whose file is named by `first`: the next file, if there is one, is
-    /// named by the position after the batch's last. A file named by a
-    /// position inside the batch, or one that leaves positions between,
-    /// shows that the batch which was written there held other positions.
-    /// It is an error, as for any operation the store cannot carry out, if
-    /// no file is named by `first` or the batch does not start there:
-    /// nothing then shows what the batch there is.
-    fn takes_the_place(&self, first: u64, frame: &[u8]) -> io::Result<bool> {
-        let header = decode_batch_header(frame).map_err(refuse)?;
-        if header.first.0 != first {
-            return Err(refuse(
-                "a batch that does not start where it is to be written",
-            ));
-        }
-        let mut found = false;
-        let mut next = None;
-        for at in self.log.list()?.iter().filter_map(|name| batch_of(name)) {
-            if at == first {
-                found = true;
-            } else if at > first && next.is_none_or(|n| at < n) {
-                next = Some(at);
-            }
-        }
-        if !found {
-            return Err(refuse("a batch to write over one the store does not hold"));
-        }
-        Ok(next.is_none_or(|n| n == header.last().0 + 1))
+            DiskOp::Truncate { after } => files.truncate(after, held)?,
+            DiskOp::Read { first } => FileJob::Read { first },
+            DiskOp::Release { upto } => files.release(upto, held)?,
+            DiskOp::Superblock(state) => return Ok(Job::Superblock(state)),
+            DiskOp::SnapRead { lsn, offset, len } => return Ok(Job::SnapRead { lsn, offset, len }),
+            DiskOp::SnapWrite { offset, bytes } => return Ok(Job::SnapWrite { offset, bytes }),
+            DiskOp::SnapInstall { lsn, len } => return Ok(Job::SnapInstall { lsn, len }),
+        }))
     }
 
     /// One phase of the work under way. Returns the report once it is done.
     fn phase(&mut self, job: &mut Job, phase: u32) -> io::Result<Option<DiskDone>> {
         match job {
             Job::Failed => Ok(Some(DiskDone::Failed)),
-            Job::Unfit => Ok(Some(DiskDone::Refused)),
-            Job::Write { frame, file, wrote } => {
-                if phase == 1 {
-                    file.sync()?;
-                    file.write_at(0, &record_for(frame))?;
-                    return Ok(None);
-                }
-                file.sync()?;
-                match *wrote {
-                    Wrote::Appended => {
-                        self.log.sync()?;
-                        self.stats.appended += 1;
-                    }
-                    Wrote::Replaced => self.stats.replaced += 1,
-                    Wrote::Overwritten => self.stats.overwritten += 1,
-                }
-                if let Some((first, hash)) = hash_of(frame) {
-                    self.held.push(Held::Durable { first, hash });
-                }
-                Ok(Some(DiskDone::Done))
-            }
-            Job::Truncate { names, emptied } => {
-                if let Some(name) = names.get(*emptied) {
-                    let mut file = self.log.open(name)?;
-                    file.set_len(0)?;
-                    file.sync()?;
-                    *emptied += 1;
-                    return Ok(None);
-                }
-                if names.is_empty() {
-                    return Ok(Some(DiskDone::Done));
-                }
-                for name in names.iter() {
-                    self.log.remove(name)?;
-                }
-                self.log.sync()?;
-                self.stats.removed += names.len() as u64;
-                Ok(Some(DiskDone::Done))
-            }
-            Job::Read { first } => {
-                self.stats.read += 1;
-                let bytes = match self.log.open(&batch_file(*first)) {
-                    Ok(file) => {
-                        let bytes = read_all(&*file)?;
-                        let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
-                        Some(Bytes::copy_from_slice(frame))
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e),
-                };
-                Ok(Some(DiskDone::Read(bytes)))
-            }
+            Job::Files(job) => self
+                .files
+                .phase(job, phase, &mut self.held, &mut self.stats),
             Job::Superblock(state) => {
                 let state = *state;
                 self.superblock.write(&state).map_err(log_io)?;
                 self.stats.superblocks += 1;
-                Ok(Some(DiskDone::Done))
-            }
-            Job::Release { names } => {
-                if phase == 1 {
-                    // Lowest first. Removals a crash undoes are leftovers
-                    // the next start removes: the superblock says where
-                    // the log starts.
-                    for name in names.iter() {
-                        match self.log.remove(name) {
-                            Ok(()) => self.stats.released += 1,
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    return Ok(None);
-                }
-                self.log.sync()?;
                 Ok(Some(DiskDone::Done))
             }
             Job::SnapRead { lsn, offset, len } => {
@@ -1096,6 +694,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use zr_core::{Lsn, Records};
     use zr_io::{Faults, IoBuf, SimClock, SimDisk};
+    use zr_wal::batch::BATCH_HEADER;
     use zr_wal::encode_batch;
 
     const LOG: &str = "log";
