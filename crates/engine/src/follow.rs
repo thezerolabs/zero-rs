@@ -11,13 +11,14 @@
 //! got, so one thread can run several in turn and the log can be released up
 //! to the slowest of them.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_core::record::RecordView;
 use zr_core::{
     App, Committed, LogError, LogReader, Lsn, PartitionId, Projection, Sink, SnapshotStore,
-    StoreError, ViewBatch, ViewReader, ViewStore,
+    StoreError, ViewBatch, ViewRead, ViewReader, ViewStore,
 };
 
 use crate::error::EngineError;
@@ -355,6 +356,13 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// The changes of many facts go to the store in one batch. They count in
 /// the order of the facts: a key that one fact removes and a later fact
 /// puts back is kept.
+///
+/// The projection is given each fact through [`Projection::project_read`],
+/// with the view as it stands after every fact before it: the changes the
+/// step has gathered, over the store as committed. A read that fails fails
+/// the step as an error of the log does, whether or not the projection
+/// passed the error on: the step's changes are dropped, the follower keeps
+/// its place, and the next step is given the same records.
 pub struct ViewFollower<A: App> {
     app: Arc<A>,
     name: String,
@@ -422,6 +430,7 @@ impl<A: App> Follower for ViewFollower<A> {
         let projection = &mut self.projection;
         let one = &mut self.fact;
         let changes = &mut self.changes;
+        let store = &self.store;
         let read = read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
             let view =
                 RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
@@ -433,7 +442,19 @@ impl<A: App> Follower for ViewFollower<A> {
                 // fact's changes are gathered on their own and laid over
                 // those of the facts before it.
                 one.clear();
-                projection.project(lsn, view.at, view.key, &fact, one);
+                let step = StepRead {
+                    changes: &*changes,
+                    store,
+                    failed: RefCell::new(None),
+                };
+                let done = projection.project_read(&step, lsn, view.at, view.key, &fact, one);
+                // A read that failed fails the step even when the
+                // projection let the error go: its changes may rest on a
+                // value it was never given.
+                if let Some(e) = step.failed.into_inner() {
+                    return Err(e.into());
+                }
+                done?;
                 for (key, value) in one.puts.drain(..) {
                     changes.insert(key, Some(value));
                 }
@@ -475,6 +496,44 @@ impl<A: App> Follower for ViewFollower<A> {
 
     fn settled(&self) -> Lsn {
         self.stored
+    }
+}
+
+/// The view as a projection reads it in a step of its follower: the changes
+/// the step has gathered from the facts before, over the store as
+/// committed. It is made on the stack for each fact, and costs nothing
+/// until it is read.
+struct StepRead<'a> {
+    changes: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    store: &'a SharedView,
+    /// The first error a read of the store met. It fails the step.
+    failed: RefCell<Option<StoreError>>,
+}
+
+impl ViewRead for StepRead<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        // A change the step holds is newer than anything committed: a put
+        // gives its value, and a removal says that the key is not there.
+        if let Some(change) = self.changes.get(key) {
+            return Ok(change.clone());
+        }
+        view_get(self.store, key).map_err(|e| {
+            let told = same_error(&e);
+            self.failed.borrow_mut().get_or_insert(e);
+            told
+        })
+    }
+}
+
+/// An error that says what `e` says, for a projection to be given while
+/// its follower keeps `e` itself.
+fn same_error(e: &StoreError) -> StoreError {
+    match e {
+        StoreError::Io(e) => StoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        StoreError::Corrupt(detail) => StoreError::Corrupt(detail.clone()),
+        StoreError::NotFound => StoreError::NotFound,
+        StoreError::Invalid(detail) => StoreError::Invalid(detail.clone()),
+        StoreError::Full(detail) => StoreError::Full(detail.clone()),
     }
 }
 
