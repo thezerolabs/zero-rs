@@ -3322,7 +3322,7 @@ impl BlobCopier {
                         )
                         .is_some()
                 })
-                .min_by_key(|(&k, t)| (!t.is_foreground(), t.ready_at, k))
+                .min_by_key(|&(k, t)| (!t.is_foreground(), t.ready_at, *k))
                 .map(|(&k, _)| k);
             let Some(key) = next_key else {
                 break;
