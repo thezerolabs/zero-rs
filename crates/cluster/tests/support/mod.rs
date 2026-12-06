@@ -44,6 +44,14 @@ pub struct Store {
     pub released: Vec<u64>,
     /// The snapshots, by the position each was taken at.
     pub snapshots: BTreeMap<u64, Bytes>,
+    /// How many snapshots it keeps, the newest, removing the rest each time
+    /// one is saved or installed, as the file store does; `None` keeps them
+    /// all.
+    pub keep: Option<usize>,
+    /// The snapshot last read for a peer, while `keep` is set. It can still
+    /// be read once it is removed, until another is read, as the file store
+    /// reads it through a file it keeps open.
+    pub sending: Option<(u64, Bytes)>,
     /// The snapshot being received from a peer.
     pub received: Vec<u8>,
     /// Refuse the next snapshot installed, as a store whose check of it
@@ -148,20 +156,32 @@ impl Store {
                 self.released.push(upto);
                 DiskDone::Done
             }
-            DiskOp::SnapRead { lsn, offset, len } => match self.snapshots.get(&lsn) {
-                None => DiskDone::Chunk {
-                    total: 0,
-                    bytes: Bytes::new(),
-                },
-                Some(s) => {
-                    let at = (offset as usize).min(s.len());
-                    let end = (at + len).min(s.len());
-                    DiskDone::Chunk {
-                        total: s.len() as u64,
-                        bytes: s.slice(at..end),
+            DiskOp::SnapRead { lsn, offset, len } => {
+                let open = match self.snapshots.get(&lsn) {
+                    Some(s) => Some(s.clone()),
+                    None => self
+                        .sending
+                        .as_ref()
+                        .filter(|(at, _)| *at == lsn)
+                        .map(|(_, s)| s.clone()),
+                };
+                match open {
+                    None => DiskDone::Chunk {
+                        total: 0,
+                        bytes: Bytes::new(),
+                    },
+                    Some(s) => {
+                        let at = (offset as usize).min(s.len());
+                        let end = (at + len).min(s.len());
+                        let bytes = s.slice(at..end);
+                        let total = s.len() as u64;
+                        if self.keep.is_some() {
+                            self.sending = Some((lsn, s));
+                        }
+                        DiskDone::Chunk { total, bytes }
                     }
                 }
-            },
+            }
             DiskOp::SnapWrite { offset, bytes } => {
                 if offset == 0 {
                     self.received.clear();
@@ -179,6 +199,7 @@ impl Store {
                     DiskDone::Refused
                 } else {
                     self.snapshots.insert(lsn, Bytes::from(whole));
+                    self.prune();
                     DiskDone::Done
                 }
             }
@@ -189,6 +210,17 @@ impl Store {
     /// saved one would.
     pub fn save_snapshot(&mut self, lsn: u64, bytes: &[u8]) {
         self.snapshots.insert(lsn, Bytes::copy_from_slice(bytes));
+        self.prune();
+    }
+
+    /// Removes the snapshots beyond the newest `keep`.
+    fn prune(&mut self) {
+        let Some(keep) = self.keep else {
+            return;
+        };
+        while self.snapshots.len() > keep {
+            self.snapshots.pop_first();
+        }
     }
 
     /// Flips a bit in the last byte of the batch that starts at `first`: its
@@ -243,7 +275,7 @@ pub struct Group {
     /// their way, their checksum left as it was.
     pub damage_chunks: usize,
     seed: u64,
-    tune: fn(&mut Config),
+    tune: Box<dyn Fn(&mut Config)>,
 }
 
 fn usual(_: &mut Config) {}
@@ -255,7 +287,7 @@ impl Group {
     }
 
     /// The same, with each configuration changed by `tune`.
-    pub fn tuned(n: u16, seed: u64, tune: fn(&mut Config)) -> Group {
+    pub fn tuned(n: u16, seed: u64, tune: impl Fn(&mut Config) + 'static) -> Group {
         let mut g = Group {
             now: 0,
             nodes: (0..n).map(|_| Node::default()).collect(),
@@ -265,7 +297,7 @@ impl Group {
             recording: false,
             damage_chunks: 0,
             seed,
-            tune,
+            tune: Box::new(tune),
         };
         for i in 0..n as usize {
             g.nodes[i].store.superblock = Some(SuperblockState {
