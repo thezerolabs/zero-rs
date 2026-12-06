@@ -128,6 +128,14 @@ impl Revoked {
         Ok(())
     }
 
+    /// Holds `id`, if it is held, until `until` at least: the expiry of a
+    /// token with that id that was seen. Allocates nothing.
+    pub(crate) fn raise(&mut self, id: &TokenId, until: Timestamp) {
+        if let Some(held) = self.ids.get_mut(&u128::from_le_bytes(*id.as_bytes())) {
+            *held = (*held).max(until);
+        }
+    }
+
     /// Whether `id` is revoked. A set with nothing in it is not hashed into.
     pub(crate) fn contains(&self, id: &TokenId) -> bool {
         !self.ids.is_empty() && self.ids.contains_key(&u128::from_le_bytes(*id.as_bytes()))

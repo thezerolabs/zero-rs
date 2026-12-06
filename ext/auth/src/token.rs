@@ -381,6 +381,8 @@ pub(crate) struct View<'a> {
     pub(crate) expires: Timestamp,
     pub(crate) not_before: Option<Timestamp>,
     pub(crate) issued_at: Option<Timestamp>,
+    /// The id of the key it was signed with.
+    pub(crate) key: u32,
 }
 
 impl<'a> View<'a> {
@@ -392,7 +394,7 @@ impl<'a> View<'a> {
         if version != VERSION {
             return None;
         }
-        take(&mut rest, 4)?;
+        let key = u32::from_be_bytes(take(&mut rest, 4)?.try_into().ok()?);
         let flags = take(&mut rest, 1)?[0];
         if flags & !FLAGS != 0 {
             return None;
@@ -419,12 +421,14 @@ impl<'a> View<'a> {
             expires,
             not_before,
             issued_at,
+            key,
         })
     }
 
     /// Whether the token is good at `wall`, give or take `leeway`
-    /// nanoseconds: refused as expired from `expires + leeway` on, and as not
-    /// valid yet before `not_before - leeway`. The sums do not wrap.
+    /// nanoseconds: refused as expired from `expires + leeway` on, as not
+    /// valid yet before `not_before - leeway`, and as issued later than now
+    /// when its issue time is past `wall + leeway`. The sums do not wrap.
     pub(crate) fn check_times(&self, wall: Timestamp, leeway: u64) -> Result<(), TokenError> {
         if wall.0 >= self.expires.0.saturating_add(leeway) {
             return Err(TokenError::Expired);
@@ -434,6 +438,12 @@ impl<'a> View<'a> {
             .is_some_and(|not_before| wall.0.saturating_add(leeway) < not_before.0)
         {
             return Err(TokenError::NotYetValid);
+        }
+        if self
+            .issued_at
+            .is_some_and(|issued| wall.0.saturating_add(leeway) < issued.0)
+        {
+            return Err(TokenError::IssuedLater);
         }
         Ok(())
     }

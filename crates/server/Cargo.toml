@@ -35,6 +35,6 @@ zr-client.workspace = true
 zr-cluster.workspace = true
 zr-jmap.workspace = true
 serde_json.workspace = true
-zr-seal.workspace = true
+zr-seal = { workspace = true, features = ["testing"] }
 zr-tenancy.workspace = true
 zr-testkit.workspace = true

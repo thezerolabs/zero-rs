@@ -172,9 +172,10 @@ const SCHEME: &[u8] = b"bearer ";
 ///
 /// A subscription lives on after the message that made it, so the check
 /// also says what it granted that message ([`Check::grant`]): the time from
-/// which the token is refused, which is its expiry plus the leeway, and its
-/// id. A subscription made under a token ends when the token expires or its
-/// id is revoked.
+/// which the token is refused, which is its expiry plus the leeway, its id,
+/// and the id of the key it was signed with. A subscription made under a
+/// token ends when the token expires, when its id is revoked, and when its
+/// key is removed ([`Check::holds`]).
 ///
 /// To refuse a principal rather than a token, add a check of your own to
 /// [`Slot::Authenticate`](zr_gateway::Slot::Authenticate) after this one.
@@ -228,10 +229,12 @@ const SCHEME: &[u8] = b"bearer ";
 ///
 /// [`TokenAuth::max_lifetime`] caps how long a token may live: from its issue
 /// time to its expiry, and from now to its expiry, so that a token which says
-/// it was issued later than it was gains nothing. [`TokenAuth::leeway`] lets
-/// a token be taken that long after its expiry and that long before its
-/// not-before time, for an issuer whose clock differs from the server's. Both
-/// are unset by default: times are compared exactly, and lifetimes are not
+/// it was issued earlier than it was gains nothing. A token that says it was
+/// issued later than now is refused. [`TokenAuth::leeway`] lets a token be
+/// taken that long after its expiry, that long before its not-before time,
+/// and with an issue time up to that long from now, for an issuer whose
+/// clock differs from the server's; it is at most [`MAX_LEEWAY`]. Both are
+/// unset by default: times are compared exactly, and lifetimes are not
 /// capped.
 ///
 /// # Cost
@@ -357,6 +360,9 @@ impl TokenAuth {
     ///
     /// [`LeewayError::TooLong`] for a leeway longer than [`MAX_LEEWAY`].
     pub fn leeway(mut self, leeway: Duration) -> Result<TokenAuth, LeewayError> {
+        if leeway > MAX_LEEWAY {
+            return Err(LeewayError::TooLong);
+        }
         self.leeway = nanos(leeway);
         Ok(self)
     }
@@ -398,8 +404,18 @@ impl TokenAuth {
     /// lifetimes when there is one. The id is held until `until` plus the
     /// leeway, and forgotten at a later call once `now` has passed that.
     ///
+    /// The time given is not trusted to be the token's own. With a cap on
+    /// lifetimes, the id is held at least until `now` plus the cap plus the
+    /// leeway, past which no token with an issue time, issued before now,
+    /// can pass. And when the token is seen while its id is held, the id is
+    /// held until that token's own expiry plus the leeway, if that is
+    /// later. Without a cap, a token not seen again before `until` passes
+    /// once the id is forgotten, so give its real expiry.
+    ///
     /// # Errors
     ///
+    /// [`RevokeError::Passed`] when `until` is not later than `now`: a token
+    /// that expired then cannot pass, so the time is not its expiry.
     /// [`RevokeError::Full`] when [`MAX_REVOKED`](crate::MAX_REVOKED) ids are
     /// held and none of them has run out by `now`.
     pub fn revoke(
@@ -408,6 +424,13 @@ impl TokenAuth {
         until: Timestamp,
         now: Timestamp,
     ) -> Result<(), RevokeError> {
+        if until <= now {
+            return Err(RevokeError::Passed);
+        }
+        let until = match self.max_lifetime {
+            Some(cap) => until.max(Timestamp(now.0.saturating_add(cap))),
+            None => until,
+        };
         self.revoked.insert(id, until, now, self.leeway)
     }
 
@@ -562,22 +585,38 @@ impl Check for TokenAuth {
             return Verdict::Refuse(refusal);
         }
         let mut raw = [0u8; MAX_RAW_LEN];
-        let judged = token::open(&self.keys, bare(&message.credential), &mut raw)
-            .and_then(|view| self.judge(&view, ctx).map(|()| view));
+        // A revoked token that is seen holds its id until it expires.
+        let mut seen = None;
+        let judged = token::open(&self.keys, bare(&message.credential), &mut raw).and_then(
+            |view| match self.judge(&view, ctx) {
+                Ok(()) => Ok(view),
+                Err(TokenError::Revoked) => {
+                    seen = view.id.map(|id| (id, view.expires));
+                    Err(TokenError::Revoked)
+                }
+                Err(error) => Err(error),
+            },
+        );
         let error = match judged {
             Ok(view) => {
                 message.principal = view.principal.to_vec().into();
                 if let Some(tenant) = view.tenant {
                     message.tenant = tenant.to_vec().into();
                 }
-                self.last = Some(Grant::new(
-                    Timestamp(view.expires.0.saturating_add(self.leeway)),
-                    view.id.map(|id| *id.as_bytes()),
-                ));
+                self.last = Some(
+                    Grant::new(
+                        Timestamp(view.expires.0.saturating_add(self.leeway)),
+                        view.id.map(|id| *id.as_bytes()),
+                    )
+                    .with_key(view.key),
+                );
                 return Verdict::Pass;
             }
             Err(error) => error,
         };
+        if let Some((id, expires)) = seen {
+            self.revoked.raise(&id, expires);
+        }
         self.failures.count(source, ctx.now);
         refuse(match error {
             TokenError::Expired => DETAIL_EXPIRED,
@@ -608,8 +647,9 @@ impl Check for TokenAuth {
     }
 
     /// For the last message that passed with a token: the time from which
-    /// the token is refused as expired, its expiry plus the leeway, and its
-    /// id if it has one. Nothing for one that passed without a credential.
+    /// the token is refused as expired, its expiry plus the leeway, its id
+    /// if it has one, and the id of the key it was signed with. Nothing for
+    /// one that passed without a credential.
     fn grant(&self) -> Option<Grant> {
         self.last
     }
@@ -633,10 +673,13 @@ impl Check for TokenAuth {
     }
 
     /// False for a grant whose key this check no longer has, or whose id
-    /// it has revoked: the subscriptions made under that token end.
+    /// it has revoked: the subscriptions made under that token end. A
+    /// lookup in the keys and one in the revoked ids, with no allocation.
     fn holds(&self, grant: &Grant) -> bool {
-        let _ = grant;
-        true
+        grant.key.is_none_or(|key| self.keys.contains(key))
+            && grant
+                .id
+                .is_none_or(|id| !self.revoked.contains(&TokenId::new(id)))
     }
 }
 

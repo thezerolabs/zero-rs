@@ -355,6 +355,9 @@ struct Edge<A: App> {
     recheck_later: HashSet<u64>,
     /// Working space for the changes sent to its checks.
     changes: Vec<Change>,
+    /// The number of the last change it took in: one with a lower number
+    /// is older and is not applied.
+    last_change: u64,
     /// Working space for the subscriptions whose credential has run out or
     /// been revoked, by connection and request.
     lapsed: Vec<(u64, RequestId)>,
@@ -476,6 +479,7 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
         trusted_at,
         recheck_later: HashSet::new(),
         changes: Vec::new(),
+        last_change: 0,
         lapsed: Vec::new(),
     };
     let events = Events::with_capacity(1024);
@@ -688,7 +692,14 @@ impl<A: App> Edge<A> {
             .fetch_add(1, Ordering::Relaxed);
         self.shared.inboxes[self.index].take(&mut self.changes);
         for change in self.changes.drain(..) {
-            let applied = self.gateway.change(&*change.what);
+            // The server sends the changes in order; one older than a
+            // change already taken in is never applied after it.
+            let applied = if change.seq > self.last_change {
+                self.last_change = change.seq;
+                self.gateway.change(&*change.what)
+            } else {
+                0
+            };
             let _ = change.done.send((self.index, applied));
         }
     }

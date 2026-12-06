@@ -13,7 +13,8 @@
 //! the operating system once each time the process starts:
 //! [`seeded_by_os`](CounterNonces::seeded_by_os) draws them. A test that
 //! must give the same nonces each time hands a seed of its own to
-//! [`Sealed::new`](crate::Sealed::new). The first four bytes
+//! `Sealed::new`, which is built only for tests: those of this crate, and
+//! with the `testing` feature those of others. The first four bytes
 //! of the seed are a prefix that stays the same for the life of the source.
 //! The last eight are where a 64-bit counter starts. Each nonce is the prefix
 //! followed by the counter, big-endian, and the counter then goes up by one,
@@ -98,7 +99,8 @@ impl CounterNonces {
     /// under one key. Outside this crate a source is made by
     /// [`seeded_by_os`](CounterNonces::seeded_by_os), which does all of
     /// that, so that no program can give a seed of its own by mistake; a
-    /// test that must repeat gives one to [`Sealed::new`](crate::Sealed::new).
+    /// test that must repeat gives one to `Sealed::new`, which is built only
+    /// for tests.
     pub(crate) fn new(seed: [u8; NONCE_LEN]) -> CounterNonces {
         let [p0, p1, p2, p3, start @ ..] = seed;
         CounterNonces {

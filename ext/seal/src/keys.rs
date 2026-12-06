@@ -1,6 +1,7 @@
 //! The keys that seal and open.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ring::aead;
 use zr_base::wipe::Wiped;
@@ -68,9 +69,6 @@ pub enum RetireError {
     Unknown(u32),
     /// The key is the current one: items are still being sealed with it.
     Current(u32),
-    /// The references were counted while this key was current, or before it
-    /// was in the ring, so items sealed with it since are not in the count.
-    Uncounted(u32),
     /// The references were taken from another ring, or from this one before
     /// a key was added to it or its current key changed, so items sealed
     /// since may not be in the count.
@@ -101,10 +99,6 @@ impl fmt::Display for RetireError {
         match self {
             RetireError::Unknown(id) => write!(f, "no key has id {id}"),
             RetireError::Current(id) => write!(f, "key {id} is the current key"),
-            RetireError::Uncounted(id) => write!(
-                f,
-                "the references were counted while key {id} could still seal: count them again"
-            ),
             RetireError::Stale(id) => write!(
                 f,
                 "the ring has changed since the references were counted, so key {id} may seal items they missed: count them again"
@@ -168,10 +162,22 @@ struct Entry {
 /// 2. take [`references`](KeyRing::references) from the ring it runs with
 ///    ([`Sealed::keys`](crate::Sealed::keys)) and
 ///    [`count`](References::count) every item it stores: the log's records,
-///    its snapshots and its remembered replies;
-/// 3. [`retire`](KeyRing::retire) the old key with that count, in the ring
-///    the next start will use. It is refused, with the number of items, while
-///    any item counted is sealed with it.
+///    its snapshots and its remembered replies, with
+///    [`count_unreadable`](References::count_unreadable) for any that could
+///    not be read;
+/// 3. mark the count [`complete`](References::complete) once every item is
+///    in it;
+/// 4. [`retire`](KeyRing::retire) the old key with that count, in a clone of
+///    the ring it was taken from. It is refused, with the number of items,
+///    while any item counted is sealed with it, and refused while any item
+///    could not be read. Once it is retired there, the next start may leave
+///    the key out.
+///
+/// A count belongs to the ring it was taken from as that ring stood: adding
+/// a key or changing the current one, in that ring or a clone of it, makes
+/// a count taken before refused as stale, since items sealed after it was
+/// taken may not be in it. A clone keeps the ring's standing until it is
+/// changed.
 ///
 /// # Wiping
 ///
@@ -184,6 +190,17 @@ struct Entry {
 pub struct KeyRing {
     keys: Vec<Entry>,
     current: usize,
+    /// Which standing of a ring this is: taken afresh, from a number no
+    /// other ring in the process has had, whenever a key is added or the
+    /// current key changes. A clone keeps it until it changes.
+    generation: u64,
+}
+
+/// The source of [`KeyRing`] generations: each is used once in a process.
+static GENERATIONS: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    GENERATIONS.fetch_add(1, Ordering::Relaxed)
 }
 
 impl KeyRing {
@@ -192,6 +209,7 @@ impl KeyRing {
         Ok(KeyRing {
             keys: vec![entry(id, algorithm, key)?],
             current: 0,
+            generation: next_generation(),
         })
     }
 
@@ -204,12 +222,14 @@ impl KeyRing {
             return Err(KeyError::Full);
         }
         self.keys.push(entry(id, algorithm, key)?);
+        self.generation = next_generation();
         Ok(())
     }
 
     /// Makes an existing key the one that seals.
     pub fn set_current(&mut self, id: u32) -> Result<(), KeyError> {
         self.current = self.index(id).ok_or(KeyError::Unknown(id))?;
+        self.generation = next_generation();
         Ok(())
     }
 
@@ -218,6 +238,7 @@ impl KeyRing {
     pub fn rotate(&mut self, id: u32, algorithm: Algorithm, key: &[u8]) -> Result<(), KeyError> {
         self.add(id, algorithm, key)?;
         self.current = self.keys.len() - 1;
+        self.generation = next_generation();
         Ok(())
     }
 
@@ -271,8 +292,9 @@ impl KeyRing {
     pub fn references(&self) -> References {
         References {
             counts: self.keys.iter().map(|entry| (entry.id, 0)).collect(),
-            sealing: self.current(),
+            generation: self.generation,
             other: 0,
+            complete: false,
         }
     }
 
@@ -283,8 +305,12 @@ impl KeyRing {
     ///
     /// * [`RetireError::Unknown`] if no key has this id.
     /// * [`RetireError::Current`] if it is the current key.
-    /// * [`RetireError::Uncounted`] if `references` were taken from a ring in
-    ///   which it was the current key, or did not hold it.
+    /// * [`RetireError::Stale`] if `references` were taken from another ring,
+    ///   or from this one (or the ring it was cloned from) before a key was
+    ///   added or the current key changed.
+    /// * [`RetireError::Incomplete`] if the count was never marked complete.
+    /// * [`RetireError::Unread`], with the number of items, if any item
+    ///   counted could not be read or named no key of the ring.
     /// * [`RetireError::Referenced`], with the number of items, if any item
     ///   counted is sealed with it.
     pub fn retire(&mut self, id: u32, references: &References) -> Result<(), RetireError> {
@@ -294,9 +320,18 @@ impl KeyRing {
         }
         let counted = references.counts.iter().find(|(held, _)| *held == id);
         let count = match counted {
-            Some((_, count)) if references.sealing != id => *count,
-            _ => return Err(RetireError::Uncounted(id)),
+            Some((_, count)) if references.generation == self.generation => *count,
+            _ => return Err(RetireError::Stale(id)),
         };
+        if !references.complete {
+            return Err(RetireError::Incomplete(id));
+        }
+        if references.other > 0 {
+            return Err(RetireError::Unread {
+                id,
+                count: references.other,
+            });
+        }
         if count > 0 {
             return Err(RetireError::Referenced { id, count });
         }
@@ -338,12 +373,13 @@ impl fmt::Debug for KeyRing {
 
 /// The number of stored items sealed with each key of a ring, as
 /// [`KeyRing::retire`] needs it. Made by [`KeyRing::references`]: it has a
-/// count for each key that ring held, and remembers which key was current.
+/// count for each key that ring held, and remembers the ring as it stood.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct References {
     counts: Vec<(u32, u64)>,
-    sealing: u32,
+    generation: u64,
     other: u64,
+    complete: bool,
 }
 
 impl References {
@@ -390,7 +426,9 @@ impl References {
     /// Marks the count complete: every stored item has been counted, the
     /// log's records, the snapshots and the remembered replies. A key is
     /// retired only with a complete count.
-    pub fn complete(&mut self) {}
+    pub fn complete(&mut self) {
+        self.complete = true;
+    }
 }
 
 fn entry(id: u32, algorithm: Algorithm, key: &[u8]) -> Result<Entry, KeyError> {

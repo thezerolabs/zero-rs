@@ -16,3 +16,16 @@ ring.workspace = true
 # `Sealed::new`, which takes the nonce seed from its caller, for tests that
 # must repeat what they seal. Never for a program that runs.
 testing = []
+
+# These build their applications with `Sealed::new`.
+[[test]]
+name = "sealed"
+required-features = ["testing"]
+
+[[test]]
+name = "sink"
+required-features = ["testing"]
+
+[[test]]
+name = "forwarding"
+required-features = ["testing"]

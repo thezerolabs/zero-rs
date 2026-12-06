@@ -242,12 +242,13 @@ fn id_not_new() -> Refusal {
 }
 
 /// The refusal that ends a subscription whose credential has run out by
-/// `wall`, or else been revoked.
+/// `wall`, or else been revoked or stopped being taken, as when the key it
+/// was signed with is removed.
 fn lapsed_refusal(grant: Grant, wall: Timestamp) -> Refusal {
     let detail = if wall >= grant.expires {
         "the credential this subscription was made under has expired"
     } else {
-        "the credential this subscription was made under has been revoked"
+        "the credential this subscription was made under has been revoked or is no longer accepted"
     };
     Refusal::new(RefusalCode::Unauthorized, detail)
 }
@@ -265,8 +266,11 @@ struct Lapses {
     by_time: BTreeSet<(Timestamp, u64, RequestId)>,
     /// By the credential's id, for those that have one.
     by_id: BTreeSet<([u8; 16], u64, RequestId)>,
-    /// Those made under an id revoked since the owner last took what has
-    /// lapsed.
+    /// Each one's grant, by connection and request, for the checks to be
+    /// asked whether they still hold it after a change.
+    held: BTreeMap<(u64, RequestId), Grant>,
+    /// Those made under an id revoked, or a grant a check stopped holding,
+    /// since the owner last took what has lapsed.
     revoked: Vec<(u64, RequestId)>,
     /// From when the owner has something to take: the start of time while
     /// `revoked` holds any, or else the earliest time in `by_time`, or the
@@ -279,6 +283,7 @@ impl Lapses {
         Lapses {
             by_time: BTreeSet::new(),
             by_id: BTreeSet::new(),
+            held: BTreeMap::new(),
             revoked: Vec::new(),
             due: Timestamp(u64::MAX),
         }
@@ -299,6 +304,7 @@ impl Lapses {
         if let Some(id) = grant.id {
             self.by_id.insert((id, conn, request));
         }
+        self.held.insert((conn, request), grant);
         self.due = self.due.min(grant.expires);
     }
 
@@ -307,6 +313,7 @@ impl Lapses {
         if let Some(id) = grant.id {
             self.by_id.remove(&(id, conn, request));
         }
+        self.held.remove(&(conn, request));
         if removed && grant.expires == self.due {
             self.refresh();
         }
@@ -318,6 +325,23 @@ impl Lapses {
             .range((id, 0, 0)..=(id, u64::MAX, RequestId::MAX))
             .map(|&(_, conn, request)| (conn, request));
         self.revoked.extend(under);
+        self.refresh();
+    }
+
+    /// Names, as lapsed, every subscription whose grant `holds` no longer
+    /// holds. Each is named once, however many ways it lapsed.
+    fn withdraw(&mut self, holds: impl Fn(&Grant) -> bool) {
+        let before = self.revoked.len();
+        self.revoked.extend(
+            self.held
+                .iter()
+                .filter(|(_, grant)| !holds(grant))
+                .map(|(&at, _)| at),
+        );
+        if self.revoked.len() > before {
+            self.revoked.sort_unstable();
+            self.revoked.dedup();
+        }
         self.refresh();
     }
 
@@ -524,15 +548,24 @@ impl<B: Backend> Gateway<B> {
     /// given the time of the round, as set by [`Gateway::set_time`].
     ///
     /// A [`Revoke`] also ends every subscription the connections hold
-    /// under its id, whether or not a check applied it: they are named by
-    /// the next call to [`Gateway::lapsed`].
+    /// under its id, whether or not a check applied it. And after a change
+    /// some check applied, every check is asked, once for each
+    /// subscription that holds a grant, whether it still holds that grant
+    /// (see [`Check::holds`]): a subscription whose grant one no longer
+    /// holds ends too. Those that end are named by the next call to
+    /// [`Gateway::lapsed`].
     ///
     /// [`Check::change`]: crate::Check::change
+    /// [`Check::holds`]: crate::Check::holds
     /// [`Revoke`]: crate::Revoke
     pub fn change(&mut self, change: &dyn Any) -> usize {
         let applied = self.checks.change(change, self.wall);
         if let Some(revoke) = change.downcast_ref::<Revoke>() {
             self.lapses.revoke(revoke.id);
+        }
+        if applied > 0 {
+            let checks = &self.checks;
+            self.lapses.withdraw(|grant| checks.holds(grant));
         }
         applied
     }

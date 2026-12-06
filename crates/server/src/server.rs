@@ -1133,6 +1133,11 @@ impl Server {
     /// own, which it looks at once a round and locks only when something
     /// waits there.
     ///
+    /// Changes sent from several threads at once reach every edge in one
+    /// order: each is numbered and put into every edge's queue before the
+    /// next is, and an edge applies no change older than one it has
+    /// applied. So every edge ends on the same last change.
+    ///
     /// An edge takes a change in within one round, which is short unless
     /// one event takes long. The call waits up to 5 seconds for every edge
     /// and then says how many have yet to; those apply it at their next
@@ -1150,15 +1155,17 @@ impl Server {
         let inboxes = &self.shared.inboxes;
         let (done, acks) = mpsc::channel();
         let mut sent = vec![false; inboxes.len()];
-        let seq = {
-            let mut last = self
-                .shared
-                .changes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            *last += 1;
-            *last
-        };
+        // One change at a time is put into the inboxes, so that every edge
+        // has the changes in the order of their numbers: two calls at once
+        // cannot leave one edge on the first and another on the second.
+        // The lock is let go before the wait for the edges.
+        let mut last = self
+            .shared
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *last += 1;
+        let seq = *last;
         for (index, inbox) in inboxes.iter().enumerate() {
             #[cfg(test)]
             if index > 0 {
@@ -1176,6 +1183,7 @@ impl Server {
                 }
             }
         }
+        drop(last);
         // The edges hold the only senders left: once each has applied the
         // change or ended, the wait is over.
         drop(done);

@@ -6,7 +6,7 @@ use zr_core::{App, ApplyCtx, BlobRef, CodecError, DecideCtx, PartitionId, QueryC
 
 use crate::envelope::{self, Kind, OpenError, SealError};
 use crate::keys::KeyRing;
-use crate::nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};
+use crate::nonce::{CounterNonces, NonceSource, SeedError};
 
 /// An application whose stored bytes are encrypted.
 ///
@@ -62,7 +62,7 @@ use crate::nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};
 /// repeat what it sealed byte for byte. A program that chose its own seed
 /// could repeat nonces under one key, so `new` is there for the tests of
 /// this crate and, with the `testing` feature, for the tests of others:
-#[cfg_attr(not(feature = "testing"), doc = "```compile_fail")]
+#[cfg_attr(not(feature = "testing"), doc = "```compile_fail,E0599")]
 #[cfg_attr(feature = "testing", doc = "```")]
 /// use zero_rs_seal::nonce::NONCE_LEN;
 /// use zero_rs_seal::{KeyRing, Sealed};
@@ -101,7 +101,9 @@ pub struct Sealed<A: App, N: NonceSource = CounterNonces> {
 impl<A: App> Sealed<A> {
     /// For tests only: wraps `inner` with nonces started at a seed the
     /// caller chooses. A running application uses
-    /// [`seeded_by_os`](Sealed::seeded_by_os).
+    /// [`seeded_by_os`](Sealed::seeded_by_os). It is built for the tests of
+    /// this crate, and with the `testing` feature for the tests of others,
+    /// and never otherwise.
     ///
     /// Seals with the current key of `keys` and takes nonces from a new
     /// [`CounterNonces`] started at `seed`, so that a test can repeat what it
@@ -113,7 +115,8 @@ impl<A: App> Sealed<A> {
     /// and authenticity are lost. See the [`nonce`](crate::nonce) module for
     /// why. [`seeded_by_os`](Sealed::seeded_by_os) draws them itself, and
     /// reports when it cannot.
-    pub fn new(inner: A, keys: KeyRing, seed: [u8; NONCE_LEN]) -> Sealed<A> {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn new(inner: A, keys: KeyRing, seed: [u8; crate::nonce::NONCE_LEN]) -> Sealed<A> {
         Sealed::with_nonces(inner, keys, CounterNonces::new(seed))
     }
 
