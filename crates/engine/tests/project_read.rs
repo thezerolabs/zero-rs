@@ -13,6 +13,7 @@ use zr_io::{SimClock, SimDisk};
 use zr_store::{FileViewStore, MemViewStore};
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Command, Fact, Ledger};
+use zr_testkit::stores::CommitHook;
 
 use zero_rs_engine::{
     Caller, Engine, EngineConfig, EngineError, Follower, SharedView, ViewFollower, view_checkpoint,
@@ -307,10 +308,24 @@ struct Commit {
     keys: Vec<Vec<u8>>,
 }
 
-/// Passes everything on to the store inside it, and notes each commit.
+/// Passes everything on to the store inside it, and notes each commit that
+/// was asked of it, or, of those made only at a count of commits, each that
+/// was made.
 struct Recorded {
     inner: Box<dyn ViewStore>,
     commits: Arc<Mutex<Vec<Commit>>>,
+}
+
+impl Recorded {
+    fn note(&self, batch: &ViewBatch, checkpoint: Lsn) {
+        let puts = batch.puts.iter().map(|(k, v)| 8 + k.len() + v.len());
+        let deletes = batch.deletes.iter().map(|k| 4 + k.len());
+        self.commits.lock().unwrap().push(Commit {
+            checkpoint,
+            bytes: puts.chain(deletes).sum(),
+            keys: batch.puts.iter().map(|(k, _)| k.clone()).collect(),
+        });
+    }
 }
 
 impl ViewStore for Recorded {
@@ -319,14 +334,21 @@ impl ViewStore for Recorded {
     }
 
     fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
-        let puts = batch.puts.iter().map(|(k, v)| 8 + k.len() + v.len());
-        let deletes = batch.deletes.iter().map(|k| 4 + k.len());
-        self.commits.lock().unwrap().push(Commit {
-            checkpoint,
-            bytes: puts.chain(deletes).sum(),
-            keys: batch.puts.iter().map(|(k, _)| k.clone()).collect(),
-        });
+        self.note(batch, checkpoint);
         self.inner.commit(batch, checkpoint)
+    }
+
+    fn commit_if_count(
+        &mut self,
+        batch: &ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<bool, StoreError> {
+        let made = self.inner.commit_if_count(batch, checkpoint, count)?;
+        if made {
+            self.note(batch, checkpoint);
+        }
+        Ok(made)
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
@@ -897,4 +919,127 @@ fn after_a_step_that_stops_at_the_cap_the_next_reads_at_most_twice_the_records_t
         let value = view_get(&store, format!("slot/{slot}").as_bytes()).unwrap();
         assert_eq!(value, Some(vec![0xAB; PAD]));
     }
+}
+
+/// A batch that sets the count of account `a` to 10: what something else
+/// commits to the view in the tests below.
+fn ten() -> ViewBatch {
+    let mut batch = ViewBatch::new();
+    batch.put(count_key(b"a"), "10");
+    batch
+}
+
+/// What a follower makes of `log` in a view kept in memory when something
+/// else commits [`ten`] at checkpoint 1 between the follower's first step,
+/// which must end there, and the next: the entries and the checkpoint of
+/// the view after the follower has caught up.
+fn serial(log: &MemLog) -> (Vec<(Vec<u8>, Vec<u8>)>, Lsn) {
+    let beside = MemViewStore::new();
+    let store = SharedView::new(Box::new(beside.clone()));
+    let tally = Tally {
+        seen: Arc::default(),
+    };
+    let mut f = follower(log, Box::new(tally), &store);
+    assert!(f.step().unwrap());
+    assert_eq!(view_checkpoint(&store), Lsn(1));
+    let mut outside = beside.clone();
+    outside.commit(&ten(), Lsn(1)).unwrap();
+    catch_up(&mut f);
+    (beside.entries(), view_checkpoint(&store))
+}
+
+#[test]
+fn a_step_writes_nothing_over_a_commit_made_between_its_projection_and_its_commit_and_is_done_again_over_it()
+ {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    // Two records of two facts and 3 MiB of changes each, then two of one
+    // deposit each.
+    run(
+        &mut e,
+        b"a",
+        [
+            Command::Memo(vec![7; 3 << 10]),
+            Command::Memo(vec![7; 3 << 10]),
+            Command::Deposit(5),
+            Command::Deposit(5),
+        ],
+    );
+    assert_eq!(e.durable(), Lsn(4));
+    // Just before the follower's second commit, after its step has
+    // projected what it commits, something else commits to the same
+    // entries: it sets the count to 10 and leaves the checkpoint at 1.
+    let beside = MemViewStore::new();
+    let mut outside = beside.clone();
+    let hook = CommitHook::before(Box::new(beside.clone()), 2, move || {
+        outside.commit(&ten(), Lsn(1)).unwrap();
+    });
+    let store = SharedView::new(Box::new(hook));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tally = Tally { seen: seen.clone() };
+    let mut f = follower(&log, Box::new(tally), &store);
+
+    // The first step takes the first record and leaves out the second.
+    assert!(f.step().unwrap());
+    assert_eq!(view_checkpoint(&store), Lsn(1));
+    // The second takes the second record's changes as they were projected,
+    // and projects the third, all on the count of 2 the first step left.
+    // The count moved before its commit, so it writes none of it: the view
+    // holds what the first step and the other commit wrote, and nothing
+    // more.
+    assert!(f.step().unwrap());
+    assert_eq!(
+        beside.commits(),
+        2,
+        "only the other commit came after the first step's"
+    );
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 10);
+    assert_eq!(view_checkpoint(&store), Lsn(1));
+    assert_eq!(view_get(&store, &entry(b"a", 2)).unwrap(), None);
+    catch_up(&mut f);
+
+    // The step is done again from the view's checkpoint, over the count of
+    // 10: the second and third records are projected once more, and the
+    // view ends as it would have had the other commit come between the
+    // first two steps.
+    let seen: Vec<u64> = seen.lock().unwrap().iter().map(|lsn| lsn.0).collect();
+    assert_eq!(seen, [1, 1, 2, 2, 3, 2, 2, 3, 4]);
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 14);
+    assert_eq!((beside.entries(), view_checkpoint(&store)), serial(&log));
+}
+
+#[test]
+fn a_commit_by_something_else_just_after_the_followers_own_is_not_taken_for_part_of_it() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(
+        &mut e,
+        b"a",
+        (0..3).map(|_| Command::Memo(vec![7; 3 << 10])),
+    );
+    // Just after the follower's first commit, while it still holds the
+    // store, something else commits to the same entries: it sets the count
+    // to 10 and leaves the checkpoint at 1.
+    let beside = MemViewStore::new();
+    let mut outside = beside.clone();
+    let hook = CommitHook::after(Box::new(beside.clone()), 1, move || {
+        outside.commit(&ten(), Lsn(1)).unwrap();
+    });
+    let store = SharedView::new(Box::new(hook));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tally = Tally { seen: seen.clone() };
+    let mut f = follower(&log, Box::new(tally), &store);
+
+    assert!(f.step().unwrap());
+    assert_eq!(beside.commits(), 2);
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 10);
+    catch_up(&mut f);
+
+    // The other commit is not the follower's own, so the second record,
+    // which the first step left out on the count of 2, is projected again
+    // over the count of 10.
+    let seen: Vec<u64> = seen.lock().unwrap().iter().map(|lsn| lsn.0).collect();
+    assert_eq!(seen, [1, 1, 2, 2, 2, 2, 3, 3]);
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 14);
+    assert_eq!((beside.entries(), view_checkpoint(&store)), serial(&log));
 }

@@ -128,17 +128,51 @@ pub trait ViewStore: Send + 'static {
     }
 
     /// How many commits the store has taken, if it counts them. Every
-    /// commit that returns `Ok` raises the count, whoever made it: through
-    /// this value or through any other that shares the same entries, as a
-    /// clone of a store kept in memory does. So two reads that give the
-    /// same count show that nothing was committed between them, whatever
-    /// the checkpoint says. Where the count starts is the store's own
-    /// affair, and it need not survive a restart.
+    /// commit that writes, that is every call of [`ViewStore::commit`] that
+    /// returns `Ok` and of [`ViewStore::commit_if_count`] that returns
+    /// `Ok(true)`, raises the count by one, whoever made it: through this
+    /// value or through any other that shares the same entries, as a clone
+    /// of a store kept in memory does. So two reads that give the same count
+    /// show that nothing was committed between them, whatever the
+    /// checkpoint says, and a caller that read the count just before its own
+    /// commit knows the count that commit left. Where the count starts is
+    /// the store's own affair, and it need not survive a restart.
     ///
     /// The default is none: the store does not say. A store that wraps
     /// another passes this on, or gives a count of its own.
     fn commit_count(&self) -> Option<u64> {
         None
+    }
+
+    /// Commits as [`ViewStore::commit`] does, but only if the store's count
+    /// of commits ([`ViewStore::commit_count`]) is `count`, and returns
+    /// whether it did. If the count is another, nothing is written and the
+    /// result is `Ok(false)`. The count is compared under the same lock as
+    /// the commit takes, so no other commit comes between the two: a caller
+    /// that read `count` before it began to work out `batch` writes it only
+    /// over the view it read.
+    ///
+    /// A store that does not count its commits cannot tell. It commits as
+    /// `commit` does and returns `Ok(true)`, and its caller must be its only
+    /// writer. That is the default for such a store. For a store that
+    /// counts, the default reads the count and then commits, which holds
+    /// when only commits through this value raise the count, since
+    /// `&mut self` keeps any other from coming between. A store whose
+    /// entries other values share, as the clones of a store kept in memory
+    /// do, compares the count under the lock its commit takes. A store that
+    /// wraps another passes this on: the default over a wrapper would read
+    /// the count and commit apart.
+    fn commit_if_count(
+        &mut self,
+        batch: &ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<bool, StoreError> {
+        if self.commit_count().is_some_and(|now| now != count) {
+            return Ok(false);
+        }
+        self.commit(batch, checkpoint)?;
+        Ok(true)
     }
 }
 

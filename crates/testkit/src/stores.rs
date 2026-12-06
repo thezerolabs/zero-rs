@@ -13,6 +13,11 @@
 //! count can stop everything (which stands for a crash), fail that one
 //! operation, or call back into the test. That lets a test interrupt a store
 //! in the middle of any call and then look at what a restart finds.
+//!
+//! [`CommitHook`] does the same for a view store at the level of its
+//! commits: it calls back into the test just before or just after a chosen
+//! commit, so that something else can commit to the view at exactly that
+//! point.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -281,10 +286,10 @@ fn commit(
     }
     match (before, store.commit_count()) {
         (None, None) => {}
-        (Some(before), Some(after)) if after > before => {}
+        (Some(before), Some(after)) if before.checked_add(1) == Some(after) => {}
         (before, after) => panic!(
-            "view store: a store that counts its commits raises the count with each commit: \
-             the count was {before:?} before a commit at {checkpoint} and {after:?} after it"
+            "view store: a store that counts its commits raises the count by one with each \
+             commit: the count was {before:?} before a commit at {checkpoint} and {after:?} after it"
         ),
     }
     model.apply(batch, checkpoint);
@@ -364,6 +369,15 @@ impl ViewStore for Agreed {
         self.store.commit_count()
     }
 
+    fn commit_if_count(
+        &mut self,
+        batch: &ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<bool, StoreError> {
+        self.store.commit_if_count(batch, checkpoint, count)
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let got = self.store.get(key);
         if let Some(reader) = &self.reader {
@@ -421,6 +435,123 @@ impl ViewStore for Agreed {
     }
 }
 
+/// A view store that passes everything on to the store inside it, and
+/// calls a hook of the test's at one chosen commit made through it: just
+/// before the commit goes on to the store inside, or just after it comes
+/// back. A test has something else commit to the same view in the hook, at
+/// exactly that point: between a view follower's projection and its commit,
+/// say, or between its commit and what it does next while it still holds
+/// the store.
+///
+/// Commits are numbered from 1, those made through [`ViewStore::commit`]
+/// and through [`ViewStore::commit_if_count`] alike, whether or not they
+/// write. The hook is called once.
+pub struct CommitHook {
+    inner: Box<dyn ViewStore>,
+    /// The commits made through this store so far.
+    made: u64,
+    /// The commit at which the hook is called.
+    at: u64,
+    /// Whether the hook is called after that commit, rather than before.
+    after: bool,
+    hook: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl CommitHook {
+    /// Calls `hook` just before commit `commit`, which then goes on to
+    /// `inner`.
+    pub fn before(
+        inner: Box<dyn ViewStore>,
+        commit: u64,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> CommitHook {
+        CommitHook {
+            inner,
+            made: 0,
+            at: commit,
+            after: false,
+            hook: Some(Box::new(hook)),
+        }
+    }
+
+    /// Calls `hook` just after commit `commit` has come back from `inner`,
+    /// whatever it returned.
+    pub fn after(
+        inner: Box<dyn ViewStore>,
+        commit: u64,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> CommitHook {
+        CommitHook {
+            after: true,
+            ..CommitHook::before(inner, commit, hook)
+        }
+    }
+
+    /// The commits made through this store so far.
+    pub fn made(&self) -> u64 {
+        self.made
+    }
+
+    /// Counts a commit, and calls the hook if this is its place: `after`
+    /// says which side of the commit the caller stands on.
+    fn arrive(&mut self, after: bool) {
+        if !after {
+            self.made += 1;
+        }
+        if self.made == self.at
+            && after == self.after
+            && let Some(hook) = self.hook.take()
+        {
+            hook();
+        }
+    }
+}
+
+impl ViewStore for CommitHook {
+    fn checkpoint(&self) -> Lsn {
+        self.inner.checkpoint()
+    }
+
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        self.arrive(false);
+        let done = self.inner.commit(batch, checkpoint);
+        self.arrive(true);
+        done
+    }
+
+    fn commit_if_count(
+        &mut self,
+        batch: &ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<bool, StoreError> {
+        self.arrive(false);
+        let done = self.inner.commit_if_count(batch, checkpoint, count);
+        self.arrive(true);
+        done
+    }
+
+    fn commit_count(&self) -> Option<u64> {
+        self.inner.commit_count()
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        self.inner.scan(prefix, visit)
+    }
+
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        self.inner.reader()
+    }
+}
+
 /// Checks an implementation of [`ViewStore`].
 ///
 /// Each call to `open` must open the same underlying store again, as after a
@@ -435,7 +566,10 @@ impl ViewStore for Agreed {
 /// store that gives out a [`ViewReader`] is read through the one it gave out
 /// when it was opened as well, at every read, and the two must agree. A
 /// store that counts its commits ([`ViewStore::commit_count`]) raises the
-/// count with each commit the suite makes.
+/// count by one with each commit the suite makes. A commit made only at a
+/// count of commits ([`ViewStore::commit_if_count`]) is made at the store's
+/// count and at no other, where it changes nothing; a store that does not
+/// count its commits makes it whatever the count.
 pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
     let mut store = Agreed::open(open);
     let mut model = ViewModel {
@@ -532,6 +666,68 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
         panic!("view store: a commit whose checkpoint is behind the current one must be refused");
     }
     expect_view(&store, &model, "a refused commit changes nothing");
+
+    let mut batch = ViewBatch::new();
+    batch.put("only", "at the count");
+    batch.delete("k");
+    let count = store.commit_count();
+    if let Some(count) = count {
+        match store.commit_if_count(&batch, Lsn(9), count.wrapping_add(1)) {
+            Ok(false) => {}
+            Ok(true) => panic!(
+                "view store: a commit made only at a count of commits other than the store's is \
+                 not made: it was made at count {}, the store's being {count}",
+                count.wrapping_add(1)
+            ),
+            Err(e) => panic!(
+                "view store: a commit made only at a count of commits other than the store's \
+                 returns that it was not made: it failed: {e}"
+            ),
+        }
+        if store.commit_count() != Some(count) {
+            panic!(
+                "view store: a commit that was not made leaves the count of commits as it was: it \
+                 went from {count} to {:?}",
+                store.commit_count()
+            );
+        }
+        expect_view(
+            &store,
+            &model,
+            "a commit made only at a count of commits other than the store's changes nothing",
+        );
+        if store.commit_if_count(&batch, Lsn(3), count).is_ok() {
+            panic!(
+                "view store: a commit whose checkpoint is behind the current one must be refused, \
+                 at the store's count of commits as well"
+            );
+        }
+        expect_view(&store, &model, "a refused commit changes nothing");
+    }
+    match store.commit_if_count(&batch, Lsn(9), count.unwrap_or(0)) {
+        Ok(true) => {}
+        Ok(false) => panic!(
+            "view store: a commit made only at the store's count of commits is made, and a store \
+             that does not count them makes it whatever the count: it was not made, the count \
+             being {count:?}"
+        ),
+        Err(e) => {
+            panic!("view store: a commit made only at the store's count of commits failed: {e}")
+        }
+    }
+    let after = store.commit_count();
+    if after != count.and_then(|count| count.checked_add(1)) {
+        panic!(
+            "view store: a commit made only at the store's count of commits raises the count by \
+             one: it went from {count:?} to {after:?}"
+        );
+    }
+    model.apply(&batch, 9);
+    expect_view(
+        &store,
+        &model,
+        "a commit made only at the store's count of commits reads back",
+    );
 
     let mut batch = ViewBatch::new();
     for key in [

@@ -171,6 +171,36 @@ fn the_view_stores_of_this_crate_count_every_commit() {
 }
 
 #[test]
+fn a_commit_made_only_at_a_count_is_not_made_after_a_commit_through_a_clone() {
+    let mem = MemViewStore::new();
+    let mut clone = mem.clone();
+    let mut mine = mem.clone();
+    let count = mem
+        .commit_count()
+        .expect("a store in memory counts its commits");
+    let mut theirs = ViewBatch::new();
+    theirs.put("a", "theirs");
+    clone.commit(&theirs, Lsn(1)).expect("commit");
+
+    // The clone's commit moved the count every clone reads, so a commit
+    // made only at the count read before it is not made.
+    let mut batch = ViewBatch::new();
+    batch.put("a", "mine");
+    assert!(!mine.commit_if_count(&batch, Lsn(2), count).expect("commit"));
+    assert_eq!(mem.get(b"a").expect("get"), Some(b"theirs".to_vec()));
+    assert_eq!(mem.checkpoint(), Lsn(1));
+    assert_eq!(mem.commit_count(), Some(count + 1));
+    // At the count as it now is, it is made, and raises it by one.
+    assert!(
+        mine.commit_if_count(&batch, Lsn(2), count + 1)
+            .expect("commit")
+    );
+    assert_eq!(mem.get(b"a").expect("get"), Some(b"mine".to_vec()));
+    assert_eq!(mem.checkpoint(), Lsn(2));
+    assert_eq!(mem.commit_count(), Some(count + 2));
+}
+
+#[test]
 fn mem_view_store() {
     let store = MemViewStore::new();
     check_view_store(&mut || Box::new(store.clone()));
