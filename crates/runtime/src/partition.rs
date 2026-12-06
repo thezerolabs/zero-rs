@@ -12,13 +12,13 @@ use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
 use zr_base::mpsc;
-use zr_core::{App, Hooks, PartitionId, Refusal, RefusalCode};
+use zr_core::{App, Hooks, Nanos, PartitionId, Refusal, RefusalCode};
 use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
 use crate::config::Profile;
 use crate::edge::EdgeEvent;
 use crate::load::PartitionTables;
-use crate::request::{Request, Token};
+use crate::request::{Request, Stamped, Token};
 use crate::shared::{AWAKE, IN_RING, PARKED, Shared, from_embedding, later, shutting_down};
 use crate::stream::Offer;
 use crate::system::{SystemEvent, SystemSide, set_of};
@@ -34,13 +34,14 @@ const GAVE_UP: &str = "shutdown gave up waiting for the disk";
 pub(crate) struct Partition<A: App, H: Hooks<A>> {
     id: PartitionId,
     shared: Arc<Shared<A>>,
-    engine: Engine<A, Token<A>, H>,
+    engine: Engine<A, Stamped<A>, H>,
     rx: mpsc::Receiver<Request<A>>,
     /// Edges that were given something this turn and must be woken.
     touched: Vec<u32>,
-    /// The edge request being decided, so that it still gets an answer if
-    /// the application panics while deciding it.
-    current: Option<(u32, u64, u64)>,
+    /// The edge request being decided (edge, conn, request, arrival stamp),
+    /// so that it still gets an answer and latency sample if the application
+    /// panics while deciding it.
+    current: Option<(u32, u64, u64, u64)>,
     /// How many requests the engine had taken when `current` was noted. If
     /// it has taken one more since, the answer to `current` is the engine's
     /// to give (DX11201).
@@ -90,7 +91,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
     pub(crate) fn new(
         id: PartitionId,
         shared: Arc<Shared<A>>,
-        engine: Engine<A, Token<A>, H>,
+        engine: Engine<A, Stamped<A>, H>,
         rx: mpsc::Receiver<Request<A>>,
     ) -> Partition<A, H> {
         Partition {
@@ -303,13 +304,15 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             }
             let appending = self.engine.is_appending();
             let (mut taken, mut embedded) = (0, 0);
+            let mut intake_now: Option<Nanos> = None;
             while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
                 let Some(request) = self.rx.pop() else { break };
                 if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
                     self.read_time();
+                    intake_now = None;
                 }
                 embedded += usize::from(from_embedding(&request));
-                self.offer(request);
+                self.offer(request, &mut intake_now);
                 taken += 1;
             }
             if taken > 0 {
@@ -480,9 +483,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
     /// got something.
     fn release(&mut self) -> bool {
         let mut any = false;
+        let mut release_now: Option<Nanos> = None;
         while let Some((token, outcome)) = self.engine.next_outcome() {
             any = true;
-            self.deliver(token, outcome);
+            self.deliver(token, outcome, &mut release_now);
         }
         for edge in self.touched.drain(..) {
             if let Some(port) = self.shared.edge(edge) {
@@ -492,7 +496,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         any
     }
 
-    fn offer(&mut self, request: Request<A>) {
+    fn offer(&mut self, request: Request<A>, intake_now: &mut Option<Nanos>) {
         match request {
             Request::Command {
                 to,
@@ -502,13 +506,15 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 idem,
                 command,
             } => {
-                self.mark(&to);
+                let at = *intake_now.get_or_insert_with(|| self.shared.clock.now());
+                let stamped = Stamped::command(to, at);
+                self.mark(&stamped);
                 let caller = Caller {
                     key: &key,
                     principal: &principal,
                     tenant: &tenant,
                 };
-                self.engine.command(to, &caller, idem, command);
+                self.engine.command(stamped, &caller, idem, command);
             }
             Request::Query {
                 to,
@@ -518,38 +524,45 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 after,
                 query,
             } => {
-                self.mark(&to);
+                let stamped = Stamped::plain(to);
+                self.mark(&stamped);
                 let caller = Caller {
                     key: &key,
                     principal: &principal,
                     tenant: &tenant,
                 };
-                self.engine.query(to, &caller, after, query);
+                self.engine.query(stamped, &caller, after, query);
             }
             Request::Signal { to, key, payload } => {
-                self.mark(&to);
-                self.engine.signal(to, &key, payload);
+                let stamped = Stamped::plain(to);
+                self.mark(&stamped);
+                self.engine.signal(stamped, &key, payload);
             }
-            Request::Subscribe { to, key, after } => match after {
-                Some(after) => self.engine.subscribe_after(to, &key, after),
-                None => self.engine.subscribe(to, &key),
-            },
-            Request::Unsubscribe { to, key } => self.engine.unsubscribe(to, &key),
+            Request::Subscribe { to, key, after } => {
+                let stamped = Stamped::plain(to);
+                match after {
+                    Some(after) => self.engine.subscribe_after(stamped, &key, after),
+                    None => self.engine.subscribe(stamped, &key),
+                }
+            }
+            Request::Unsubscribe { to, key } => {
+                self.engine.unsubscribe(Stamped::plain(to), &key);
+            }
             Request::Drop { to, key } => {
-                self.engine.drop_subscription(&to, &key);
+                self.engine.drop_subscription(&Stamped::plain(to), &key);
             }
         }
         self.current = None;
     }
 
-    fn mark(&mut self, token: &Token<A>) {
+    fn mark(&mut self, stamped: &Stamped<A>) {
         if let Token::Edge {
             edge,
             conn,
             request,
-        } = token
+        } = stamped.token
         {
-            self.current = Some((*edge, *conn, *request));
+            self.current = Some((edge, conn, request, stamped.arrived));
             self.taken = self.engine.taken();
         }
     }
@@ -560,8 +573,19 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         }
     }
 
-    fn deliver(&mut self, token: Token<A>, outcome: Outcome<A>) {
-        match token {
+    fn deliver(
+        &mut self,
+        stamped: Stamped<A>,
+        outcome: Outcome<A>,
+        release_now: &mut Option<Nanos>,
+    ) {
+        if stamped.arrived != 0 && outcome.is_answer() {
+            let now = *release_now.get_or_insert_with(|| self.shared.clock.now());
+            if let Some(elapsed) = stamped.elapsed(now) {
+                self.shared.parts[self.id as usize].latency.record(elapsed);
+            }
+        }
+        match stamped.token {
             Token::Slot { tx, .. } => tx.fill(outcome),
             Token::Stream(tx) => match tx.stream.offer(outcome) {
                 Offer::Taken => {}
@@ -570,14 +594,14 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     // rather than hold more for it; the stream takes nothing
                     // after its last item, so no later item slips through.
                     self.engine
-                        .drop_subscription(&Token::Stream(tx.clone()), &key);
+                        .drop_subscription(&Stamped::plain(Token::Stream(tx.clone())), &key);
                     // The subscriber who hears of it sees it counted.
                     self.publish();
                     tx.stream.end(Outcome::Lagged { key, position });
                 }
                 Offer::Gone(Outcome::Push { key, .. }) => {
                     self.engine
-                        .drop_subscription(&Token::Stream(tx.clone()), &key);
+                        .drop_subscription(&Stamped::plain(Token::Stream(tx.clone())), &key);
                 }
                 Offer::Full(_) | Offer::Gone(_) => {}
             },
@@ -593,11 +617,11 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     // Nobody reads this port any more.
                     if let Outcome::Push { key, .. } = &outcome {
                         self.engine.drop_subscription(
-                            &Token::Edge {
+                            &Stamped::plain(Token::Edge {
                                 edge,
                                 conn,
                                 request,
-                            },
+                            }),
                             key,
                         );
                     }
@@ -627,11 +651,11 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         // so that nothing follows the one that was lost.
                         // Its subscriber is told so.
                         self.engine.cut_subscription(
-                            &Token::Edge {
+                            &Stamped::plain(Token::Edge {
                                 edge,
                                 conn,
                                 request,
-                            },
+                            }),
                             &key,
                         );
                         self.publish();
@@ -660,7 +684,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             | Request::Query { to, .. }
             | Request::Signal { to, .. }
             | Request::Subscribe { to, .. }
-            | Request::Unsubscribe { to, .. } => self.deliver(to, Outcome::Refused(refusal)),
+            | Request::Unsubscribe { to, .. } => {
+                self.deliver(Stamped::plain(to), Outcome::Refused(refusal), &mut None);
+            }
             Request::Drop { .. } => {}
         }
     }
@@ -679,18 +705,23 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         // What the application left behind cannot be trusted. Nothing more
         // is decided on it; the log has what was durable.
         self.engine.halt(reason.clone());
-        if let Some((edge, conn, request)) = lost {
+        if let Some((edge, conn, request, arrived)) = lost {
             // No longer in hand from here on: whatever becomes of this
             // answer, nobody gives the request another (DX11220).
             self.current = None;
             let refusal = Refusal::new(RefusalCode::Internal, reason);
+            let mut release_now = None;
             self.deliver(
-                Token::Edge {
-                    edge,
-                    conn,
-                    request,
+                Stamped {
+                    token: Token::Edge {
+                        edge,
+                        conn,
+                        request,
+                    },
+                    arrived,
                 },
                 Outcome::Refused(refusal),
+                &mut release_now,
             );
         }
         self.current = None;
@@ -733,16 +764,21 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             .current
             .take()
             .filter(|_| self.engine.taken() == self.taken);
-        if let Some((edge, conn, request)) = lost {
+        let mut release_now = None;
+        if let Some((edge, conn, request, arrived)) = lost {
             let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
             guarded(|| {
                 self.deliver(
-                    Token::Edge {
-                        edge,
-                        conn,
-                        request,
+                    Stamped {
+                        token: Token::Edge {
+                            edge,
+                            conn,
+                            request,
+                        },
+                        arrived,
                     },
                     Outcome::Refused(refusal),
+                    &mut release_now,
                 );
             });
         }
@@ -753,7 +789,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             let Ok(Some((token, outcome))) = next else {
                 break;
             };
-            guarded(|| self.deliver(token, outcome));
+            guarded(|| self.deliver(token, outcome, &mut release_now));
         }
         // From here on senders are told at the door that the partition
         // stopped, and whoever is in the queue is told so here.

@@ -85,7 +85,7 @@ use crate::follow::{self, FollowerLagTable, PartFollowers};
 use crate::held::Lease;
 use crate::links::{Inbound, KeyPlacement, PeerLinks};
 use crate::partition::guarded;
-use crate::request::{Request, Token};
+use crate::request::{Request, Stamped, Token};
 use crate::runtime::{MakeSink, MakeView, Runtime, check_sink_caps, reaches};
 use crate::shared::{
     AWAKE, EmbeddedShare, PARKED, PartShared, PeerDrops, Shared, from_embedding, later,
@@ -1029,7 +1029,7 @@ struct GroupPart<A: App, H: Hooks<A>> {
     shared: Arc<Shared<A>>,
     inbox: Arc<GroupInbox<A>>,
     replica: Replica,
-    member: Member<A, Token<A>, H>,
+    member: Member<A, Stamped<A>, H>,
     /// The hooks each engine is given a clone of.
     hooks: H,
     clone_hooks: fn(&H) -> H,
@@ -1038,7 +1038,7 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// They are read here, not on the follower thread, so that they end
     /// with the engine: nothing reaches a subscriber after the notice that
     /// its subscription ended (D358).
-    catch_up: Option<CatchUpFollower<Token<A>>>,
+    catch_up: Option<CatchUpFollower<Stamped<A>>>,
     rx: mpsc::Receiver<Request<A>>,
     links: Arc<dyn PeerLinks>,
     disk: Arc<DiskQueue>,
@@ -1053,9 +1053,10 @@ struct GroupPart<A: App, H: Hooks<A>> {
     dones: VecDeque<(DiskDone, Instant)>,
     /// Edges that were given something this turn and must be woken.
     touched: Vec<u32>,
-    /// The edge request being decided, so that it still gets an answer if
-    /// the application panics while deciding it.
-    current: Option<(u32, u64, u64)>,
+    /// The edge request being decided (edge, conn, request, arrival stamp),
+    /// so that it still gets an answer and latency sample if the application
+    /// panics while deciding it.
+    current: Option<(u32, u64, u64, u64)>,
     /// How many requests the member had taken when `current` was noted. If
     /// it has taken more since, the answer to `current` is the member's to
     /// give (DX11202).
@@ -1279,12 +1280,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // Read again for the requests: a query that a primary answers under
         // its backups' leases is answered as of this time, so the margin
         // for drift need not cover the work above (D382).
-        let now = self.now();
+        let mut now = self.now();
         let (mut taken, mut embedded) = (0, 0);
         while taken < self.shared.cfg.intake_burst && self.can_accept() {
             let Some(request) = self.rx.pop() else { break };
             if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
                 self.read_time();
+                now = self.now();
             }
             embedded += usize::from(from_embedding(&request));
             self.offer(request, now);
@@ -1545,13 +1547,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 idem,
                 command,
             } => {
-                self.mark(&to);
+                let stamped = Stamped::command(to, now);
+                self.mark(&stamped);
                 let caller = Caller {
                     key: &key,
                     principal: &principal,
                     tenant: &tenant,
                 };
-                self.member.command(to, &caller, idem, command);
+                self.member.command(stamped, &caller, idem, command);
             }
             Request::Query {
                 to,
@@ -1561,7 +1564,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 after,
                 query,
             } => {
-                self.mark(&to);
+                let stamped = Stamped::plain(to);
+                self.mark(&stamped);
                 let caller = Caller {
                     key: &key,
                     principal: &principal,
@@ -1570,7 +1574,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 self.member.query(
                     &mut self.replica,
                     now,
-                    to,
+                    stamped,
                     &caller,
                     after,
                     query,
@@ -1578,31 +1582,37 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 );
             }
             Request::Signal { to, key, payload } => {
-                self.mark(&to);
-                self.member.signal(to, &key, payload);
+                let stamped = Stamped::plain(to);
+                self.mark(&stamped);
+                self.member.signal(stamped, &key, payload);
             }
-            Request::Subscribe { to, key, after } => match after {
-                Some(after) => self.member.subscribe_after(to, &key, after),
-                None => self.member.subscribe(to, &key),
-            },
-            Request::Unsubscribe { to, key } => self.member.unsubscribe(to, &key),
+            Request::Subscribe { to, key, after } => {
+                let stamped = Stamped::plain(to);
+                match after {
+                    Some(after) => self.member.subscribe_after(stamped, &key, after),
+                    None => self.member.subscribe(stamped, &key),
+                }
+            }
+            Request::Unsubscribe { to, key } => {
+                self.member.unsubscribe(Stamped::plain(to), &key);
+            }
             Request::Drop { to, key } => {
                 if let Some(engine) = self.member.engine_mut() {
-                    engine.drop_subscription(&to, &key);
+                    engine.drop_subscription(&Stamped::plain(to), &key);
                 }
             }
         }
         self.current = None;
     }
 
-    fn mark(&mut self, token: &Token<A>) {
+    fn mark(&mut self, stamped: &Stamped<A>) {
         if let Token::Edge {
             edge,
             conn,
             request,
-        } = token
+        } = stamped.token
         {
-            self.current = Some((*edge, *conn, *request));
+            self.current = Some((edge, conn, request, stamped.arrived));
             self.taken = self.member.taken();
         }
     }
@@ -1611,9 +1621,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// got something.
     fn release(&mut self) -> bool {
         let mut any = false;
+        let mut release_now: Option<Nanos> = None;
         while let Some((token, outcome)) = self.member.next_outcome() {
             any = true;
-            self.deliver(token, outcome);
+            self.deliver(token, outcome, &mut release_now);
         }
         self.wake_edges();
         any
@@ -1670,21 +1681,32 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// Hands one outcome to whoever waits for it, as a partition of a
     /// single node does. A subscription whose subscriber has gone, or
     /// cannot keep up, is ended in the engine, if there still is one.
-    fn deliver(&mut self, token: Token<A>, outcome: Outcome<A>) {
-        match token {
+    fn deliver(
+        &mut self,
+        stamped: Stamped<A>,
+        outcome: Outcome<A>,
+        release_now: &mut Option<Nanos>,
+    ) {
+        if stamped.arrived != 0 && outcome.is_answer() {
+            let now = *release_now.get_or_insert_with(|| self.now());
+            if let Some(elapsed) = stamped.elapsed(now) {
+                self.shared.parts[self.id as usize].latency.record(elapsed);
+            }
+        }
+        match stamped.token {
             Token::Slot { tx, .. } => tx.fill(outcome),
             Token::Stream(tx) => match tx.stream.offer(outcome) {
                 Offer::Taken => {}
                 Offer::Full(Outcome::Push { key, position, .. }) => {
                     if let Some(engine) = self.member.engine_mut() {
-                        engine.drop_subscription(&Token::Stream(tx.clone()), &key);
+                        engine.drop_subscription(&Stamped::plain(Token::Stream(tx.clone())), &key);
                     }
                     self.publish();
                     tx.stream.end(Outcome::Lagged { key, position });
                 }
                 Offer::Gone(Outcome::Push { key, .. }) => {
                     if let Some(engine) = self.member.engine_mut() {
-                        engine.drop_subscription(&Token::Stream(tx.clone()), &key);
+                        engine.drop_subscription(&Stamped::plain(Token::Stream(tx.clone())), &key);
                     }
                 }
                 Offer::Full(_) | Offer::Gone(_) => {}
@@ -1697,11 +1719,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 let Some(port) = self.shared.edge(edge).cloned() else {
                     return;
                 };
-                let token = Token::Edge {
+                let token = Stamped::plain(Token::Edge {
                     edge,
                     conn,
                     request,
-                };
+                });
                 if port.closed.load(Ordering::Relaxed) {
                     if let (Outcome::Push { key, .. }, Some(engine)) =
                         (&outcome, self.member.engine_mut())
@@ -1761,7 +1783,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             | Request::Query { to, .. }
             | Request::Signal { to, .. }
             | Request::Subscribe { to, .. }
-            | Request::Unsubscribe { to, .. } => self.deliver(to, Outcome::Refused(refusal)),
+            | Request::Unsubscribe { to, .. } => {
+                self.deliver(Stamped::plain(to), Outcome::Refused(refusal), &mut None);
+            }
             Request::Drop { .. } => {}
         }
     }
@@ -1823,15 +1847,20 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             .filter(|_| self.member.taken() == self.taken);
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.member.halt(reason.clone());
-            if let Some((edge, conn, request)) = lost {
+            if let Some((edge, conn, request, arrived)) = lost {
                 let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
+                let mut release_now = None;
                 self.deliver(
-                    Token::Edge {
-                        edge,
-                        conn,
-                        request,
+                    Stamped {
+                        token: Token::Edge {
+                            edge,
+                            conn,
+                            request,
+                        },
+                        arrived,
                     },
                     Outcome::Refused(refusal),
+                    &mut release_now,
                 );
             }
             self.release();
@@ -1875,16 +1904,21 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             .current
             .take()
             .filter(|_| self.member.taken() == self.taken);
-        if let Some((edge, conn, request)) = lost {
+        let mut release_now = None;
+        if let Some((edge, conn, request, arrived)) = lost {
             let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
             guarded(|| {
                 self.deliver(
-                    Token::Edge {
-                        edge,
-                        conn,
-                        request,
+                    Stamped {
+                        token: Token::Edge {
+                            edge,
+                            conn,
+                            request,
+                        },
+                        arrived,
                     },
                     Outcome::Refused(refusal),
+                    &mut release_now,
                 );
             });
         }
@@ -1895,7 +1929,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             let Ok(Some((token, outcome))) = next else {
                 break;
             };
-            guarded(|| self.deliver(token, outcome));
+            guarded(|| self.deliver(token, outcome, &mut release_now));
         }
         // The disk thread ends once it has run what it was given.
         guarded(|| self.disk.stop());
@@ -2032,7 +2066,7 @@ struct Opened<A: App, H: Hooks<A>> {
     /// When the replica started, by the runtime's clock.
     started: Nanos,
     tick_every: Nanos,
-    member: Member<A, Token<A>, H>,
+    member: Member<A, Stamped<A>, H>,
     hooks: H,
     open: OpenReader,
     store: BatchStore,

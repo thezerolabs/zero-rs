@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use zr_base::{SmallBytes, mpsc};
+use zr_base::{Histogram, Latency, SmallBytes, mpsc};
 use zr_core::{
     App, BlobRef, BlobStore, Hooks, IdemDeriver, IdemKey, Lsn, PartitionId, Partitioner, Position,
     Projection, Refusal, RefusalCode, RoutingHash, ScrubDamage, Sink, StoreError, Timestamp,
@@ -30,7 +30,7 @@ use crate::held::{Lease, Thread};
 use crate::links::{KeyPlacement, PeerLinks};
 use crate::load::{self, TablesConfig};
 use crate::partition::Partition;
-use crate::request::{Request, Token};
+use crate::request::{Request, Stamped, Token};
 use crate::shared::{
     DroppedMessage, EmbeddedShare, PartShared, PeerDrops, Shared, Sleeps, later, shutting_down,
 };
@@ -494,7 +494,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 partition,
                 ..cfg.engine.clone()
             };
-            let mut engine: Engine<A, Token<A>, H> = Engine::open(
+            let mut engine: Engine<A, Stamped<A>, H> = Engine::open(
                 app.clone(),
                 partition_hooks,
                 log,
@@ -1034,6 +1034,21 @@ impl<A: App> Runtime<A> {
         health(&self.shared)
     }
 
+    /// Command latency merged across every partition's histogram, read without
+    /// locking or asking the partitions.
+    pub fn latency(&self) -> Histogram {
+        merged_latency(&self.shared)
+    }
+
+    /// One partition's command latency histogram, read without locking or
+    /// asking the partition. `None` for a partition that does not exist.
+    pub fn partition_latency(&self, partition: PartitionId) -> Option<Histogram> {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .map(|part| part.latency.snapshot())
+    }
+
     /// Stops the runtime: requests still queued are refused, what was
     /// decided is given time to reach the disk, subscribers are told, the
     /// followers catch up, and the threads that end in time are joined.
@@ -1363,6 +1378,14 @@ pub(crate) fn reaches(
     Ok(())
 }
 
+fn merged_latency<A: App>(shared: &Shared<A>) -> Histogram {
+    let mut merged = Histogram::new();
+    for part in &shared.parts {
+        part.latency.merge_into(&mut merged);
+    }
+    merged
+}
+
 fn health<A: App>(shared: &Shared<A>) -> Health {
     let stopped = shared
         .parts
@@ -1496,6 +1519,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         unreadable_messages,
         last_dropped,
         follower_lag,
+        command_latency: merged_latency(shared).summary(),
     }
 }
 
@@ -1670,6 +1694,11 @@ pub struct Health {
     /// uploads are staged). Any entry with [`FollowerLag::slow`] set makes
     /// [`Health::is_ok`] return `false`.
     pub follower_lag: Vec<FollowerLag>,
+    /// Command latency across all partitions (merged from each partition
+    /// thread's histogram), from arrival at the partition to release of the
+    /// answer, in nanoseconds: sample count, p50, p99, p99.9 and maximum.
+    /// Does not affect [`Health::is_ok`].
+    pub command_latency: Latency,
 }
 
 impl Health {
@@ -2014,6 +2043,35 @@ impl<A: App> Handle<A> {
             .parts
             .get(partition as usize)
             .map(PartShared::snapshot)
+    }
+
+    /// Snapshots every partition's counters alongside the command latency
+    /// histogram merged from those same per-partition snapshots, without
+    /// locking or asking the partitions.
+    pub fn stats_with_latency(&self) -> (Vec<PartitionStats>, Histogram) {
+        let mut merged = Histogram::new();
+        let stats = self
+            .shared
+            .parts
+            .iter()
+            .map(|part| part.snapshot_into(&mut merged))
+            .collect();
+        (stats, merged)
+    }
+
+    /// Command latency merged across every partition's histogram, read without
+    /// locking or asking the partitions.
+    pub fn latency(&self) -> Histogram {
+        merged_latency(&self.shared)
+    }
+
+    /// One partition's command latency histogram, read without locking or
+    /// asking the partition. `None` for a partition that does not exist.
+    pub fn partition_latency(&self, partition: PartitionId) -> Option<Histogram> {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .map(|part| part.latency.snapshot())
     }
 
     /// How often one partition's thread has slept so far, and how. Read

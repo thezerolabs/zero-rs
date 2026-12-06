@@ -20,7 +20,7 @@ use zr_core::{App, Lsn, Position};
 use zr_engine::{CatchUp, CaughtUp, Delivery, Outcome};
 
 use crate::edge::EdgeEvent;
-use crate::request::Token;
+use crate::request::{Stamped, Token};
 use crate::shared::Shared;
 
 /// A report on a part of a catch-up, as the engine takes it.
@@ -30,7 +30,7 @@ pub(crate) type Report = (u64, Lsn, CaughtUp);
 /// other. Both lists hold at most one entry for each catch-up, so they are
 /// bounded by `max_catching_up`.
 pub(crate) struct CatchUpLink<A: App> {
-    parts: Mutex<Vec<CatchUp<Token<A>>>>,
+    parts: Mutex<Vec<CatchUp<Stamped<A>>>>,
     reports: Mutex<Vec<Report>>,
     /// Whether `reports` has any. The partition looks at it on every turn
     /// and before it sleeps.
@@ -57,7 +57,7 @@ impl<A: App> CatchUpLink<A> {
 
     /// The partition's side: hands parts to the follower thread and wakes
     /// it.
-    pub(crate) fn hand_over(&self, more: impl IntoIterator<Item = CatchUp<Token<A>>>) {
+    pub(crate) fn hand_over(&self, more: impl IntoIterator<Item = CatchUp<Stamped<A>>>) {
         lock(&self.parts).extend(more);
         if let Some(thread) = self.follower.get() {
             thread.unpark();
@@ -65,7 +65,7 @@ impl<A: App> CatchUpLink<A> {
     }
 
     /// The follower's side: the parts handed over since it last looked.
-    pub(crate) fn take_parts(&self) -> Vec<CatchUp<Token<A>>> {
+    pub(crate) fn take_parts(&self) -> Vec<CatchUp<Stamped<A>>> {
         let mut parts = lock(&self.parts);
         if parts.is_empty() {
             return Vec::new();
@@ -97,7 +97,7 @@ impl<A: App> CatchUpLink<A> {
 /// something are added to `touched`, to be woken.
 pub(crate) fn deliver<A: App>(
     shared: &Shared<A>,
-    token: &Token<A>,
+    stamped: &Stamped<A>,
     key: &Bytes,
     position: Position,
     body: &Bytes,
@@ -108,7 +108,7 @@ pub(crate) fn deliver<A: App>(
         position,
         body: body.clone(),
     };
-    match token {
+    match &stamped.token {
         // Calls never subscribe.
         Token::Slot { .. } => Delivery::Gone,
         Token::Stream(tx) => tx.stream.offer_early(outcome()),

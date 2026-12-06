@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use zr_base::CachePadded;
+use zr_base::{CachePadded, Latency};
 use zr_core::{Lsn, PartitionId};
 use zr_engine::EngineStats;
 use zr_store::batches::BootStats;
@@ -133,6 +133,9 @@ pub struct PartitionStats {
     /// Lag of each active follower on this partition, read when the
     /// snapshot is taken.
     pub followers: Vec<FollowerLag>,
+    /// Command latency from arrival at the partition thread to answer release,
+    /// in nanoseconds: sample count, p50, p99, p99.9 and maximum.
+    pub latency: Latency,
 }
 
 /// How many buckets each power of two of a time is split into.

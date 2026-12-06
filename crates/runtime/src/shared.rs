@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
-use zr_base::{CachePadded, mpsc};
+use zr_base::{AtomicHistogram, CachePadded, Histogram, mpsc};
 use zr_cluster::{DecodeError, MAX_REPLICAS};
 use zr_core::{App, IdemDeriver, LogHalt, PartitionId, Partitioner, Refusal, RefusalCode};
 use zr_engine::{BlobPins, SharedView};
@@ -100,6 +100,9 @@ pub(crate) struct PartShared<A: App> {
     /// published them. Written when they change, which is rare.
     resubmits: AtomicU64,
     resubmit_pause: AtomicU64,
+    /// Per-partition command latency histogram, written only by the partition
+    /// thread on its own cache line and read without locks.
+    pub(crate) latency: CachePadded<AtomicHistogram>,
 }
 
 impl<A: App> PartShared<A> {
@@ -129,6 +132,7 @@ impl<A: App> PartShared<A> {
             followers_left: AtomicBool::new(false),
             resubmits: AtomicU64::new(0),
             resubmit_pause: AtomicU64::new(0),
+            latency: CachePadded::default(),
         }
     }
 
@@ -208,6 +212,18 @@ impl<A: App> PartShared<A> {
 
     /// The partition's counters, read without asking it.
     pub(crate) fn snapshot(&self) -> PartitionStats {
+        self.snapshot_with(self.latency.snapshot())
+    }
+
+    /// The partition's counters, read alongside a single latency snapshot that
+    /// is also merged into `merged`.
+    pub(crate) fn snapshot_into(&self, merged: &mut Histogram) -> PartitionStats {
+        let hist = self.latency.snapshot();
+        merged.merge(&hist);
+        self.snapshot_with(hist)
+    }
+
+    fn snapshot_with(&self, hist: Histogram) -> PartitionStats {
         PartitionStats {
             engine: self.stats.load(),
             queued: self.tx.len(),
@@ -228,6 +244,7 @@ impl<A: App> PartShared<A> {
                 .get()
                 .map(|lag| lag.snapshot(Instant::now()))
                 .unwrap_or_default(),
+            latency: hist.summary(),
         }
     }
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::SmallBytes;
-use zr_core::{App, IdemKey, Lsn, Refusal, RefusalCode};
+use zr_core::{App, IdemKey, Lsn, Nanos, Refusal, RefusalCode};
 use zr_engine::Outcome;
 
 use crate::slot::{Abandoned, SlotTx};
@@ -105,6 +105,62 @@ impl<A: App> Hash for Token<A> {
                 request.hash(state);
             }
         }
+    }
+}
+
+/// A [`Token`] paired with the monotonic arrival time of a command at its
+/// partition, encoded as `now.saturating_add(1)` so `0` marks requests that
+/// are not timed as commands. Kept outside [`Token`] so queued requests keep
+/// a three-word token.
+pub(crate) struct Stamped<A: App> {
+    pub(crate) token: Token<A>,
+    pub(crate) arrived: u64,
+}
+
+impl<A: App> Stamped<A> {
+    /// Wraps a token with no command arrival stamp.
+    #[inline]
+    pub(crate) fn plain(token: Token<A>) -> Stamped<A> {
+        Stamped { token, arrived: 0 }
+    }
+
+    /// Wraps a command token with its monotonic arrival timestamp.
+    #[inline]
+    pub(crate) fn command(token: Token<A>, now: Nanos) -> Stamped<A> {
+        Stamped {
+            token,
+            arrived: now.saturating_add(1),
+        }
+    }
+
+    /// Returns elapsed nanoseconds since arrival if this token carries a
+    /// command stamp.
+    #[inline]
+    pub(crate) fn elapsed(&self, now: Nanos) -> Option<u64> {
+        (self.arrived != 0).then(|| now.saturating_sub(self.arrived - 1))
+    }
+}
+
+impl<A: App> Clone for Stamped<A> {
+    fn clone(&self) -> Stamped<A> {
+        Stamped {
+            token: self.token.clone(),
+            arrived: self.arrived,
+        }
+    }
+}
+
+impl<A: App> PartialEq for Stamped<A> {
+    fn eq(&self, other: &Stamped<A>) -> bool {
+        self.token == other.token
+    }
+}
+
+impl<A: App> Eq for Stamped<A> {}
+
+impl<A: App> Hash for Stamped<A> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.token.hash(state);
     }
 }
 

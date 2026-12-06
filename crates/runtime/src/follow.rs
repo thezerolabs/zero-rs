@@ -27,7 +27,7 @@ use crate::catchup::deliver;
 use crate::group::{self, StandbyStart};
 use crate::load::{CHECKPOINTS, FollowerTables};
 use crate::partition::panic_text;
-use crate::request::Token;
+use crate::request::Stamped;
 use crate::scrub::Paced;
 use crate::shared::{Shared, later};
 use crate::stats::{FollowerKind, FollowerLag};
@@ -329,7 +329,7 @@ pub(crate) struct PartFollowers<A: App> {
     restarted: Lsn,
     /// Subscriptions catching up. They do not hold the log back: one whose
     /// history is released before it is read lags (D275).
-    catch_up: CatchUpFollower<Token<A>>,
+    catch_up: CatchUpFollower<Stamped<A>>,
     /// While health holds a note of damage that a catch-up met: the highest
     /// position of the damage it noted since the note was put up.
     damage_at: Option<Lsn>,
@@ -363,7 +363,7 @@ pub(crate) struct PartFollowers<A: App> {
 impl<A: App> PartFollowers<A> {
     pub(crate) fn new(
         partition: PartitionId,
-        catch_up: CatchUpFollower<Token<A>>,
+        catch_up: CatchUpFollower<Stamped<A>>,
     ) -> PartFollowers<A> {
         PartFollowers {
             partition,
