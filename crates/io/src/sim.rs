@@ -42,6 +42,9 @@
 //! * With [`Faults::crash_tear_block`], a torn write is torn in physical
 //!   blocks of 4 KiB, and a block can be left as noise from end to end,
 //!   with whatever else it held.
+//! * With [`Faults::earlier_life`], a file prepared under a segment's name
+//!   can hold an earlier life in place of zeros: what the last segment the
+//!   directory emptied or removed held, or noise.
 //! * A read can fail and change nothing ([`Faults::read_fail`]), and a
 //!   read can find a bit of what it reads flipped for good
 //!   ([`Faults::rot`]).
@@ -305,6 +308,26 @@ pub struct Faults {
     /// it began, with no deadline after which it stops and says so
     /// (DX16019).
     pub hang: (u64, u64),
+    /// The chance that a file [`Dir::begin_prepare`] makes under a name
+    /// ending `.seg` holds an earlier life in place of zeros: what the last
+    /// file of such a name in the directory held before the directory
+    /// emptied or removed it, or noise if there was none. Then, by the
+    /// seed, the bytes stay as they are, or some of their blocks of 4 KiB
+    /// are noise, or the whole is turned round by a whole number of write
+    /// units, so that frames of the earlier life lie where the next ones of
+    /// the new life go. The bytes are durable from the start.
+    ///
+    /// It models a log that takes a segment it released for its next one
+    /// without filling it with zeros first. It is there to find a reader
+    /// that takes what lies past the end of the present life for part of
+    /// it, or for damage, after whatever a crash leaves. It is not damage
+    /// ([`SimStats::damage`]): a log that reuses its segments meets it
+    /// every time.
+    ///
+    /// None by default. While it is none no random choice is made for it
+    /// and nothing is kept for it, so seeds give what they gave before it
+    /// existed.
+    pub earlier_life: (u64, u64),
 }
 
 impl Default for Faults {
@@ -335,6 +358,7 @@ impl Default for Faults {
             stall: (0, 1),
             stall_for: (10_000_000, 5_000_000_000),
             hang: (0, 1),
+            earlier_life: (0, 1),
         }
     }
 }
@@ -360,6 +384,11 @@ pub struct SimStats {
     /// sectors, so a crash in such a write could take that byte with it. A
     /// log that pads its batches to the alignment of direct writes puts
     /// none at risk (D401).
+    ///
+    /// A byte a file held when it was renamed onto a name ending `.seg`, or
+    /// that it was handed as an earlier life ([`Faults::earlier_life`]), is
+    /// not counted while it is still there: the writer never put it there.
+    /// After any other rename, what the file holds is counted as before.
     pub rewritten_sectors: u64,
     /// Shared full flushes begun ([`SimDisk::set_shared_full_flush`]).
     /// Counted only for the whole disk, as crashes are.
@@ -418,6 +447,15 @@ pub struct SimStats {
     pub stalled_nanos: u64,
     /// Write-and-syncs that were begun and hang ([`Faults::hang`]).
     pub hung_write_syncs: u64,
+    /// Files handed an earlier life ([`Faults::earlier_life`]).
+    pub earlier_lives: u64,
+    /// Renames onto a name ending `.seg`: files that took a segment's name
+    /// with what they held.
+    pub renamed_in: u64,
+    /// Sectors that a write torn at a crash touched while they held a byte
+    /// from before the file's name, as [`SimStats::rewritten_sectors`]
+    /// tells them. Counted only for the whole disk, as crashes are.
+    pub torn_over_earlier: u64,
 }
 
 impl SimStats {
@@ -607,6 +645,10 @@ struct FileState {
     /// How many names stand for the file now. One with none takes up no
     /// room on the disk.
     links: u32,
+    /// What the file held when it was renamed onto a name ending `.seg`,
+    /// or handed an earlier life, if any of it was not zero. A byte that is
+    /// still the one held then is not one the writer put there.
+    inherited: Option<Vec<u8>>,
 }
 
 enum DirOp {
@@ -671,6 +713,11 @@ struct DirState {
     /// How many directories made in this one since its last sync are still
     /// in doubt.
     fresh: u32,
+    /// What the last file of a name ending `.seg` held before the directory
+    /// emptied or removed it, if any of it was not zero: the earlier life
+    /// the next one prepared may hold. Kept only while
+    /// [`Faults::earlier_life`] is not none.
+    last_segment: Option<Vec<u8>>,
 }
 
 struct Disk {
@@ -735,6 +782,27 @@ fn write_into(content: &mut Vec<u8>, offset: usize, data: &[u8]) {
     content[offset..end].copy_from_slice(data);
 }
 
+/// Whether byte `i` of `durable` is one from before the file's name: not
+/// zero, and still the one `held` had there.
+fn inherited_at(durable: &[u8], held: Option<&[u8]>, i: usize) -> bool {
+    durable[i] != 0 && held.is_some_and(|h| h.get(i) == Some(&durable[i]))
+}
+
+/// How many of the sectors `range` touches hold a byte of `durable` from
+/// before the file's name.
+fn sectors_inherited(durable: &[u8], held: &[u8], range: Range<usize>) -> u64 {
+    let mut count = 0;
+    let mut sector = range.start / SECTOR * SECTOR;
+    while sector < range.end.min(durable.len()) {
+        let to = (sector + SECTOR).min(durable.len());
+        if (sector..to).any(|i| inherited_at(durable, Some(held), i)) {
+            count += 1;
+        }
+        sector += SECTOR;
+    }
+    count
+}
+
 /// What became of a write that a sync reported durable.
 enum Fate {
     /// It is on the medium where it belongs.
@@ -786,8 +854,9 @@ impl Disk {
         self.write_unit.max(self.direct_align)
     }
 
-    /// Settles a change whose fate is unknown: kept, lost or torn.
-    fn gamble(&mut self, durable: &mut Vec<u8>, pend: &Pend) {
+    /// Settles a change whose fate is unknown: kept, lost or torn. `held`
+    /// is what the file held from before its name, if anything.
+    fn gamble(&mut self, durable: &mut Vec<u8>, held: Option<&[u8]>, pend: &Pend) {
         let (kn, kd) = self.faults.crash_keep;
         if self.rng.chance(kn, kd) {
             apply(durable, pend);
@@ -805,6 +874,9 @@ impl Disk {
                 // may be scrambled instead, if the faults say so.
                 let start = *offset as usize;
                 let end = start + data.len();
+                if let Some(held) = held {
+                    self.stats.torn_over_earlier += sectors_inherited(durable, held, start..end);
+                }
                 let (bn, bd) = self.faults.crash_tear_block;
                 if bn > 0 && self.rng.chance(bn, bd) {
                     self.tear_blocks(durable, start, data);
@@ -923,11 +995,13 @@ impl Disk {
         let handed = std::mem::take(&mut f.handed);
         let pending = std::mem::take(&mut f.pending);
         let mut durable = std::mem::take(&mut f.durable);
+        let held = f.inherited.take();
         for p in handed.iter().map(|(_, p)| p).chain(&pending) {
-            self.gamble(&mut durable, p);
+            self.gamble(&mut durable, held.as_deref(), p);
         }
         if let Some(f) = self.files.get_mut(&id) {
             f.durable = durable;
+            f.inherited = held;
         }
     }
 
@@ -1143,10 +1217,13 @@ impl Disk {
             let f = self.files.get_mut(&id).expect("listed");
             let handed = std::mem::take(&mut f.handed);
             let mut durable = std::mem::take(&mut f.durable);
+            let held = f.inherited.take();
             for (_, p) in &handed {
-                self.gamble(&mut durable, p);
+                self.gamble(&mut durable, held.as_deref(), p);
             }
-            self.files.get_mut(&id).expect("listed").durable = durable;
+            let f = self.files.get_mut(&id).expect("listed");
+            f.durable = durable;
+            f.inherited = held;
         }
         for id in waiting {
             self.finish(id, Err(FLUSH_FAILED.to_string()));
@@ -1251,17 +1328,20 @@ impl Disk {
     }
 
     /// The sectors of file `id` whose durable data a write of `data` at
-    /// `offset` puts at risk: those with a byte that is not zero which the
-    /// write leaves out or changes. Gives how many they are, and the bytes
-    /// from the start of the first to the end of the last; `None` if there
-    /// is none.
+    /// `offset` puts at risk: those with a byte that is not zero, and not
+    /// one from before the file's name, which the write leaves out or
+    /// changes. Gives how many they are, and the bytes from the start of
+    /// the first to the end of the last; `None` if there is none.
     fn at_risk(&self, id: u64, offset: u64, data: &[u8]) -> Option<(u64, Range<u64>)> {
         let f = self.files.get(&id)?;
         let from = offset as usize;
         let to = from + data.len();
+        let held = f.inherited.as_deref();
         let at_risk = |i: usize| {
             let old = f.durable[i];
-            old != 0 && (i < from || i >= to || data[i - from] != old)
+            old != 0
+                && !inherited_at(&f.durable, held, i)
+                && (i < from || i >= to || data[i - from] != old)
         };
         let mut held = 0;
         let mut span: Option<(usize, usize)> = None;
@@ -1492,6 +1572,95 @@ impl Disk {
         }
     }
 
+    /// File `id` is about to be emptied, or to lose its name. If earlier
+    /// lives are handed out, the name ends `.seg` and the file holds a
+    /// byte that is not zero, what it holds is kept as its directory's last
+    /// segment, for the next one prepared there.
+    fn keep_segment(&mut self, id: u64) {
+        if self.faults.earlier_life.0 == 0 {
+            return;
+        }
+        let Some(f) = self.files.get(&id) else {
+            return;
+        };
+        let Some(dir) = self.dirs.get_mut(&*f.dir) else {
+            return;
+        };
+        let named = dir
+            .current
+            .iter()
+            .any(|(name, held)| *held == id && name.ends_with(".seg"));
+        if named && f.current.iter().any(|b| *b != 0) {
+            dir.last_segment = Some(f.current.clone());
+        }
+    }
+
+    /// File `id` took a name ending `.seg` with what it holds: that is not
+    /// what the writer puts there under the name.
+    fn renamed_in(&mut self, id: u64) {
+        self.stats.renamed_in += 1;
+        if let Some(d) = self.dir_of(id) {
+            d.stats.renamed_in += 1;
+        }
+        if let Some(f) = self.files.get_mut(&id) {
+            f.inherited = f.current.iter().any(|b| *b != 0).then(|| f.current.clone());
+        }
+    }
+
+    /// By the chance of [`Faults::earlier_life`], gives the file just
+    /// prepared as `name` in the directory at `path` an earlier life in
+    /// place of its zeros.
+    fn earlier_life(&mut self, path: &str, name: &str) {
+        let (n, d) = self.faults.earlier_life;
+        if n == 0 || self.undisturbed > 0 || !self.rng.chance(n, d) {
+            return;
+        }
+        let Some(dir) = self.dirs.get(path) else {
+            return;
+        };
+        let (Some(id), last) = (dir.current.get(name).copied(), dir.last_segment.clone()) else {
+            return;
+        };
+        let len = self.files.get(&id).map_or(0, |f| f.current.len());
+        let mut bytes = match last {
+            Some(mut last) => {
+                last.resize(len, 0);
+                last
+            }
+            None => {
+                let mut noise = vec![0u8; len];
+                self.rng.fill(&mut noise);
+                noise
+            }
+        };
+        let unit = self.write_unit();
+        match self.rng.below(3) {
+            0 => {}
+            1 => {
+                for block in bytes.chunks_mut(BLOCK) {
+                    if self.rng.chance(1, 4) {
+                        self.rng.fill(block);
+                    }
+                }
+            }
+            _ => {
+                let units = (len / unit) as u64;
+                if units >= 2 {
+                    bytes.rotate_right(self.rng.range(1, units - 1) as usize * unit);
+                }
+            }
+        }
+        if let Some(f) = self.files.get_mut(&id) {
+            f.durable.clone_from(&bytes);
+            f.inherited = bytes.iter().any(|b| *b != 0).then(|| bytes.clone());
+            f.current = bytes;
+        }
+        self.stats.earlier_lives += 1;
+        if let Some(dir) = self.dirs.get_mut(path) {
+            dir.stats.earlier_lives += 1;
+        }
+    }
+
     /// Counts the names of every file again, and the room the files with a
     /// name take up.
     fn count_links(&mut self) {
@@ -1666,6 +1835,7 @@ impl Disk {
         dir.current.clear();
         dir.durable.clear();
         dir.ops.clear();
+        dir.last_segment = None;
         dir.unsynced = false;
         dir.doomed = false;
         dir.fresh = 0;
@@ -1800,12 +1970,14 @@ impl Disk {
             let handed = std::mem::take(&mut f.handed);
             let pending = std::mem::take(&mut f.pending);
             let mut durable = std::mem::take(&mut f.durable);
+            let held = f.inherited.take();
             for p in handed.iter().map(|(_, p)| p).chain(&pending) {
-                self.gamble(&mut durable, p);
+                self.gamble(&mut durable, held.as_deref(), p);
             }
             if let Some(f) = self.files.get_mut(id) {
                 f.current = durable.clone();
                 f.durable = durable;
+                f.inherited = held;
             }
         }
         let names: Vec<String> = self.dirs.keys().cloned().collect();
@@ -2328,6 +2500,9 @@ impl Dir for SimDir {
         if d.call_fails(&self.path, Call::Remove) {
             return Err(injected(Call::Remove.name()));
         }
+        if let Some(id) = d.dir_at(&self.path)?.current.get(name).copied() {
+            d.keep_segment(id);
+        }
         let dir = d.dir_at(&self.path)?;
         let gone = dir.current.remove(name);
         dir.ops.push(DirOp::Remove(name.to_string()));
@@ -2359,6 +2534,9 @@ impl Dir for SimDir {
         // The file that had the name before has one name fewer.
         if let Some(old) = replaced.filter(|old| *old != id) {
             d.unlinked(old);
+        }
+        if to.ends_with(".seg") {
+            d.renamed_in(id);
         }
         Ok(())
     }
@@ -2452,6 +2630,8 @@ impl Dir for SimDir {
                 // As the real directory does: a file that could not be
                 // prepared is not left behind under its name.
                 let _ = self.remove(name);
+            } else if name.ends_with(".seg") {
+                self.disk.lock().earlier_life(&self.path, name);
             }
             made
         })();
@@ -2611,6 +2791,9 @@ impl File for SimFile {
         if named && d.room(grow) < grow {
             d.found_full(self.id);
             return Err(full());
+        }
+        if (len as usize) < was {
+            d.keep_segment(self.id);
         }
         let f = d.files.get_mut(&self.id).expect("checked by live");
         f.current.resize(len as usize, 0);
@@ -3211,6 +3394,167 @@ mod tests {
         assert!(disk.corrupt("p", "seg", 10, 0xff));
         assert_eq!(disk.read_file("p", "seg").unwrap()[10], 0xff);
         assert!(!disk.corrupt("p", "seg", 5000, 1));
+    }
+
+    /// Writes `len` bytes that are not zero to a new file `name` of `dir`,
+    /// syncs them, then empties the file and removes it, as a log releases
+    /// a segment. Gives what the file held.
+    fn release(dir: &Arc<dyn Dir>, name: &str, len: usize) -> Vec<u8> {
+        let held: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
+        let mut f = dir.create(name).unwrap();
+        f.write_at(0, &held).unwrap();
+        f.sync().unwrap();
+        f.set_len(0).unwrap();
+        f.sync().unwrap();
+        dir.remove(name).unwrap();
+        dir.sync().unwrap();
+        held
+    }
+
+    /// Prepares `name` in the directory "p" of `disk`, crashes, and gives
+    /// what the file holds then.
+    fn prepared(disk: &SimDisk, name: &str, len: u64) -> Vec<u8> {
+        let mut p = disk.dir("p").begin_prepare(name, len);
+        p.poll().unwrap().unwrap();
+        disk.crash();
+        disk.read_file("p", name).unwrap()
+    }
+
+    #[test]
+    fn a_segment_prepared_with_earlier_lives_on_holds_what_the_last_one_released_held() {
+        let len = 4 * 4096;
+        // Off: a prepared segment holds zeros, and nothing is kept for later.
+        let (disk, _) = disk(5);
+        let dir = disk.dir("p");
+        let held = release(&dir, "0000000001.seg", len);
+        assert_eq!(
+            prepared(&disk, "0000000002.seg", len as u64),
+            vec![0u8; len]
+        );
+        disk.set_faults(Faults {
+            earlier_life: (1, 1),
+            ..Faults::default()
+        });
+        let noise = prepared(&disk, "0000000003.seg", len as u64);
+        assert!(noise.iter().any(|b| *b != 0));
+        assert!(
+            noise
+                .chunks(4096)
+                .all(|c| held.chunks(4096).all(|h| h != c)),
+            "nothing was kept while the fault was off"
+        );
+        assert_eq!(disk.stats().earlier_lives, 1);
+
+        // On: what the segment emptied and removed last held, as it was,
+        // with some of its blocks of 4 KiB noise, or turned round by whole
+        // write units. Never a file of another name.
+        let (mut same, mut noisy, mut turned) = (0, 0, 0);
+        for seed in 1..=60 {
+            let (disk, _) = disk(seed);
+            disk.set_faults(Faults {
+                earlier_life: (1, 1),
+                ..Faults::default()
+            });
+            let dir = disk.dir("p");
+            let held = release(&dir, "0000000001.seg", len);
+            assert_eq!(prepared(&disk, "spare", len as u64), vec![0u8; len]);
+            let got = prepared(&disk, "0000000002.seg", len as u64);
+            assert_eq!(disk.stats().earlier_lives, 1, "seed {seed}");
+            assert_eq!(disk.stats_in("p").earlier_lives, 1, "seed {seed}");
+            let blocks = got.chunks(4096).zip(held.chunks(4096));
+            if got == held {
+                same += 1;
+            } else if (1..4).any(|k| {
+                let mut h = held.clone();
+                h.rotate_right(k * 4096);
+                h == got
+            }) {
+                turned += 1;
+            } else if blocks
+                .filter(|(g, h)| g != h)
+                .all(|(g, _)| g.iter().any(|b| *b != 0))
+            {
+                noisy += 1;
+            } else {
+                panic!("seed {seed}: neither the earlier life nor one of its changes");
+            }
+        }
+        assert!(
+            same > 0 && noisy > 0 && turned > 0,
+            "{same} {noisy} {turned}"
+        );
+    }
+
+    #[test]
+    fn bytes_from_before_a_segment_name_are_not_counted_as_put_at_risk() {
+        let (disk, clock) = disk(6);
+        disk.set_faults(Faults {
+            earlier_life: (1, 1),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        // An earlier life of noise.
+        let mut p = dir.begin_prepare("0000000001.seg", 4096);
+        p.poll().unwrap().unwrap();
+        let mut f = dir.open("0000000001.seg").unwrap();
+        disk.record_rewrites();
+        // Into part of a sector of the earlier life: nothing there is the
+        // writer's.
+        append(&mut f, &clock, 0, 100, 7);
+        assert_eq!(disk.stats().rewritten_sectors, 0);
+        // Into the rest of that sector: the first write is the writer's.
+        append(&mut f, &clock, 100, 100, 8);
+        assert_eq!(disk.stats().rewritten_sectors, 1);
+        // Renamed onto a segment's name, what a file held is not the
+        // writer's under that name.
+        let mut g = dir.create("a.part").unwrap();
+        g.write_at(0, &[5u8; 1024]).unwrap();
+        g.sync().unwrap();
+        dir.rename("a.part", "0000000002.seg").unwrap();
+        append(&mut g, &clock, 0, 100, 6);
+        assert_eq!(disk.stats().rewritten_sectors, 1);
+        assert_eq!(disk.stats().renamed_in, 1);
+        assert_eq!(disk.stats_in("p").renamed_in, 1);
+        // Renamed onto any other name, it is counted and kept as before.
+        let mut h = dir.create("b.part").unwrap();
+        h.write_at(0, &[5u8; 1024]).unwrap();
+        h.sync().unwrap();
+        dir.rename("b.part", "b").unwrap();
+        append(&mut h, &clock, 0, 100, 6);
+        assert_eq!(disk.stats().rewritten_sectors, 2);
+        assert_eq!(disk.stats().renamed_in, 1);
+        let p = || "p".to_string();
+        assert_eq!(
+            disk.take_rewrites(),
+            vec![
+                (p(), "0000000001.seg".to_string(), 0..512),
+                (p(), "b".to_string(), 0..512)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_write_torn_at_a_crash_over_an_earlier_life_is_counted() {
+        let (disk, _) = disk(7);
+        disk.set_faults(Faults {
+            earlier_life: (1, 1),
+            crash_keep: (0, 1),
+            crash_tear: (1, 1),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        let mut p = dir.begin_prepare("0000000001.seg", 8192);
+        p.poll().unwrap().unwrap();
+        let mut f = dir.open("0000000001.seg").unwrap();
+        f.write_at(0, &[9u8; 8192]).unwrap();
+        // A file with no earlier life, torn too.
+        let mut g = dir.create("a").unwrap();
+        g.write_at(0, &[9u8; 4096]).unwrap();
+        dir.sync().unwrap();
+        disk.crash();
+        let stats = disk.stats();
+        assert_eq!(stats.torn_over_earlier, 16, "every sector held noise");
+        assert_eq!(stats.damage(), 0, "an earlier life is not damage");
     }
 
     #[test]
