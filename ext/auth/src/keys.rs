@@ -159,6 +159,20 @@ impl Keys {
         self.index(id).map(|at| &**self.keys[at].1)
     }
 
+    /// The first id held here that `other` holds with another secret. Two
+    /// keys are told apart by the tag each makes of one fixed message, so
+    /// no secret is read, and nothing is kept.
+    pub(crate) fn rebound(&self, other: &Keys) -> Option<u32> {
+        const PROBE: &[u8] = b"token key probe";
+        self.ids().find(|&id| {
+            other.get(id).is_some_and(|theirs| {
+                self.get(id).is_some_and(|ours| {
+                    hmac::sign(ours, PROBE).as_ref() != hmac::sign(theirs, PROBE).as_ref()
+                })
+            })
+        })
+    }
+
     fn index(&self, id: u32) -> Option<usize> {
         self.keys.iter().position(|(have, _)| *have == id)
     }

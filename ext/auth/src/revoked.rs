@@ -10,10 +10,15 @@ use crate::token::TokenId;
 
 /// The most revoked ids one [`TokenAuth`](crate::TokenAuth) holds at once.
 ///
-/// An id is held until its token would have expired anyway, so this bounds
-/// the ids revoked within one lifetime of a token. Past it, retire the key
-/// the tokens were signed with instead: that refuses all of them at once.
+/// With a cap on lifetimes an id is held for about one capped lifetime, so
+/// this bounds the ids revoked within one; without a cap an id is held until
+/// it is unrevoked ([`TokenAuth::revoke`](crate::TokenAuth::revoke)). Past
+/// it, retire the key the tokens were signed with instead: that refuses all
+/// of them at once, and their ids can then be unrevoked.
 pub const MAX_REVOKED: usize = 16_384;
+
+/// The time of an id held until it is unrevoked: it never runs out.
+pub(crate) const FOREVER: Timestamp = Timestamp(u64::MAX);
 
 /// Why a token id could not be revoked.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -21,12 +26,12 @@ pub const MAX_REVOKED: usize = 16_384;
 pub enum RevokeError {
     /// [`MAX_REVOKED`] ids are held already, and none of them has run out.
     /// None is dropped to make room, since a token it was dropped for would
-    /// pass again.
+    /// pass again. Without a cap on lifetimes none runs out: unrevoke some,
+    /// or retire their key.
     Full,
-    /// The time given as the token's expiry is not later than now. A
-    /// token that expired then could not pass anyway, so the time is
-    /// wrong: holding the id until then would hold it for nothing while
-    /// the token, if it lives longer, still passes.
+    /// The time given as the token's expiry, plus the leeway, is not later
+    /// than now. A token that expired then could not pass now anyway, so
+    /// the time is wrong.
     Passed,
 }
 
@@ -35,7 +40,7 @@ impl fmt::Display for RevokeError {
         match self {
             RevokeError::Full => write!(
                 f,
-                "{MAX_REVOKED} token ids are revoked and none has run out: retire their key instead"
+                "{MAX_REVOKED} token ids are revoked and none has run out: unrevoke some, or retire their key"
             ),
             RevokeError::Passed => write!(
                 f,
@@ -81,7 +86,8 @@ fn mix(mut z: u64) -> u64 {
 }
 
 /// The revoked ids, each with the time after which its token cannot pass
-/// anyway. One per check, so per edge core: a lookup reads nothing shared.
+/// anyway, or [`FOREVER`]. One per check, so per edge core: a lookup reads
+/// nothing shared.
 #[derive(Clone, Default)]
 pub(crate) struct Revoked {
     /// Each id as a number, with the expiry of its token.
@@ -92,9 +98,10 @@ pub(crate) struct Revoked {
 }
 
 impl Revoked {
-    /// Revokes `id` until `until` plus `leeway`, at wall-clock time `now`.
-    /// Ids whose time has passed by `now` are forgotten first. Revoking an
-    /// id again keeps the later of the two times.
+    /// Revokes `id` until `until` plus `leeway`, or until it is removed if
+    /// `until` is [`FOREVER`], at wall-clock time `now`. Ids whose time has
+    /// passed by `now` are forgotten first. Revoking an id again keeps the
+    /// later of the two times.
     pub(crate) fn insert(
         &mut self,
         id: TokenId,
@@ -102,7 +109,7 @@ impl Revoked {
         now: Timestamp,
         leeway: u64,
     ) -> Result<(), RevokeError> {
-        let live = |until: &Timestamp| until.0.saturating_add(leeway) > now.0;
+        let live = |until: &Timestamp| *until == FOREVER || until.0.saturating_add(leeway) > now.0;
         if !self.ids.is_empty() && !live(&self.earliest) {
             self.ids.retain(|_, until| live(until));
             self.earliest = self.ids.values().copied().min().unwrap_or(Timestamp(0));
@@ -128,12 +135,12 @@ impl Revoked {
         Ok(())
     }
 
-    /// Holds `id`, if it is held, until `until` at least: the expiry of a
-    /// token with that id that was seen. Allocates nothing.
-    pub(crate) fn raise(&mut self, id: &TokenId, until: Timestamp) {
-        if let Some(held) = self.ids.get_mut(&u128::from_le_bytes(*id.as_bytes())) {
-            *held = (*held).max(until);
-        }
+    /// Forgets `id`. Whether it was held. The earliest time held stays
+    /// what it was, which is no later than any left.
+    pub(crate) fn remove(&mut self, id: &TokenId) -> bool {
+        self.ids
+            .remove(&u128::from_le_bytes(*id.as_bytes()))
+            .is_some()
     }
 
     /// Whether `id` is revoked. A set with nothing in it is not hashed into.

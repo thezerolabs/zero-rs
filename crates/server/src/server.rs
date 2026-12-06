@@ -164,10 +164,12 @@ pub struct Applied {
 #[non_exhaustive]
 pub enum ChangeError {
     /// No check of edge `edge` applied the change: none of them knows a
-    /// change of its type, or the one that does could not take it, as a
-    /// token check cannot take a revoke while its table of revoked ids is
-    /// full of ids that have not run out. This is the first such edge in
-    /// the order of the edges; others may have applied the change.
+    /// change of its type, or the one that does turned it down, as a token
+    /// check turns down a revoke while its table of revoked ids is full of
+    /// ids that have not run out, a revoke whose time has passed, and keys
+    /// that bind the id of a key it holds to another secret. This is the
+    /// first such edge in the order of the edges; others may have applied
+    /// the change.
     NotApplied {
         /// The edge, by its place in the order of the edges.
         edge: usize,
@@ -1231,16 +1233,20 @@ impl Server {
     /// # Errors
     ///
     /// As [`Server::change_checks`]: [`ChangeError::NotApplied`] if `keys`
-    /// is not of the type an edge's token check takes, or an edge has none.
+    /// is not of the type an edge's token check takes, an edge has none, or
+    /// `keys` binds the id of a key the checks hold to another secret, which
+    /// they turn down: a new secret takes a new id.
     pub fn rotate_token_keys(&self, keys: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
         self.change_checks(keys)
     }
 
     /// Revokes the token with the id `id` on every edge: the token checks
-    /// refuse it from then on, until `until`, the time it would have
-    /// expired anyway, and every subscription made under it ends with a
-    /// refusal that says it was revoked. As [`Server::change_checks`] with a
-    /// [`Revoke`].
+    /// refuse it from then on, at least until `until`, the time it would
+    /// have expired anyway, and for as long as a token that passed when
+    /// they took the revoke could still pass; a token check with no cap on
+    /// lifetimes holds it until [`Server::unrevoke_token`]. Every
+    /// subscription made under it ends with a refusal that says it was
+    /// revoked. As [`Server::change_checks`] with a [`Revoke`].
     ///
     /// # Errors
     ///

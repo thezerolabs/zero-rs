@@ -6,11 +6,11 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use zr_core::{Refusal, RefusalCode, Timestamp};
-use zr_gateway::{Check, CheckCtx, Grant, Message, Revoke, Verdict};
+use zr_gateway::{Check, CheckCtx, Grant, Message, Revoke, Unrevoke, Verdict};
 
 use crate::failures::{DEFAULT_FAILURE_LIMIT, DEFAULT_MAX_SOURCES, FailureLimit, Failures, Source};
 use crate::keys::Keys;
-use crate::revoked::{RevokeError, Revoked};
+use crate::revoked::{FOREVER, RevokeError, Revoked};
 use crate::token::{self, MAX_AUDIENCE_LEN, MAX_RAW_LEN, TokenError, TokenId, View};
 
 /// The most listeners a [`TokenAuth`] keeps a name for.
@@ -155,20 +155,28 @@ const SCHEME: &[u8] = b"bearer ";
 /// # Revoking tokens
 ///
 /// [`TokenAuth::revoke`] refuses the token with an id, with the detail
-/// "revoked credential", until that token would have expired anyway. Up to
-/// [`MAX_REVOKED`](crate::MAX_REVOKED) ids are held. A key removed from
-/// [`Keys`] no longer verifies any token it signed. Each clone of the check
-/// holds its own set, so a revocation must reach every edge core's clone.
+/// "revoked credential", for as long as a token that passed when the check
+/// took the revoke could still pass: with a cap on lifetimes
+/// ([`TokenAuth::max_lifetime`]), until the cap and twice the leeway have
+/// passed; without one, until [`TokenAuth::unrevoke`] takes it back, since
+/// such a token may live for ever. Every clone of the check works this out alike from what it
+/// holds and the time it takes the revoke, so it needs to hear of nothing
+/// another clone saw. Up to [`MAX_REVOKED`](crate::MAX_REVOKED) ids are
+/// held. A key removed from [`Keys`] no longer verifies any token it signed.
+/// Each clone of the check holds its own set, so a revocation must reach
+/// every edge core's clone.
 ///
 /// # Changes while the server runs
 ///
 /// Every edge core holds a clone of the check, so new keys and revoked ids
 /// are sent to each as a change ([`Check::change`]), which an edge core
 /// applies between its rounds of work: the check takes [`Keys`], which
-/// replace the keys it holds, and a [`Revoke`], which it holds as
-/// [`TokenAuth::revoke`] would. The server sends them to every edge core
-/// and waits for each to apply them. Verifying a token takes no lock for
-/// it, and reads nothing another thread writes.
+/// replace the keys it holds as [`TokenAuth::set_keys`] would, a
+/// [`Revoke`], which it holds as [`TokenAuth::revoke`] would, and an
+/// [`Unrevoke`], which it takes as [`TokenAuth::unrevoke`] would. The server
+/// sends them to every edge core and waits for each to apply them.
+/// Verifying a token takes no lock for it, and reads nothing another thread
+/// writes.
 ///
 /// A subscription lives on after the message that made it, so the check
 /// also says what it granted that message ([`Check::grant`]): the time from
@@ -369,6 +377,11 @@ impl TokenAuth {
     /// `cap` after its issue time, or more than `cap` plus the leeway after
     /// the time it is checked at, is refused with "credential lives too
     /// long". `None`, the default, sets no cap.
+    ///
+    /// Set a cap where tokens are revoked: it bounds how long a revoked id
+    /// is held. Without one a token may live for ever, so a revoked id is
+    /// held until it is unrevoked, and ids revoked over the life of the
+    /// server fill the table ([`TokenAuth::revoke`]).
     pub fn max_lifetime(mut self, cap: Option<Duration>) -> TokenAuth {
         self.max_lifetime = cap.map(nanos);
         self
@@ -377,8 +390,10 @@ impl TokenAuth {
     /// Lets a token pass for `leeway` after its expiry and from `leeway`
     /// before its not-before time, and lets it say it was issued up to
     /// `leeway` from now, for an issuer whose clock is not the server's.
-    /// Zero, the default, compares the times exactly. Revoked ids are held
-    /// for as much longer.
+    /// Zero, the default, compares the times exactly. A revoke takes a
+    /// token's expiry as long as the token could still pass, so for the
+    /// leeway after it, and holds the id as much longer
+    /// ([`TokenAuth::revoke`]).
     ///
     /// # Errors
     ///
@@ -422,38 +437,49 @@ impl TokenAuth {
     }
 
     /// Revokes the token with id `id`: it is refused from now on, with
-    /// "revoked credential", until it would have expired anyway. `until` is
-    /// that token's expiry; if it is not known, give the latest time a token
-    /// accepted now could expire at, which is `now` plus the cap on
-    /// lifetimes when there is one. The id is held until `until` plus the
-    /// leeway, and forgotten at a later call once `now` has passed that.
+    /// "revoked credential", for as long as a token that passes at `now`
+    /// could still pass. `until` is that token's expiry, or a later time;
+    /// the id is held at least until `until` plus the leeway.
     ///
-    /// The time given is not trusted to be the token's own. With a cap on
-    /// lifetimes, the id is held at least until `now` plus the cap plus the
-    /// leeway, past which no token with an issue time, issued before now,
-    /// can pass. And when the token is seen while its id is held, the id is
-    /// held until that token's own expiry plus the leeway, if that is
-    /// later. Without a cap, a token not seen again before `until` passes
-    /// once the id is forgotten, so give its real expiry.
+    /// How long that is does not rest on the time given, nor on whether this
+    /// check sees the token, so every clone of the check, on every edge
+    /// core, holds the id as long:
+    ///
+    /// - With a cap on lifetimes ([`TokenAuth::max_lifetime`]), a token that
+    ///   passes at `now` expires by `now` plus the cap plus the leeway, and
+    ///   passes until a leeway after that. The id is held until then, or
+    ///   until `until` plus the leeway if that is later, and forgotten at a
+    ///   later call once it has passed. A token that cannot pass at `now`,
+    ///   because it says it was issued later than `now` plus the leeway, or
+    ///   carries no issue time where none is required and expires later than
+    ///   `now` plus the cap plus the leeway, is held only until `until` plus
+    ///   the leeway: give its own expiry.
+    /// - Without a cap a token may live for ever, so the id is held until
+    ///   [`TokenAuth::unrevoke`] takes it back, whatever `until` is.
     ///
     /// # Errors
     ///
-    /// [`RevokeError::Passed`] when `until` is not later than `now`: a token
-    /// that expired then cannot pass, so the time is not its expiry.
-    /// [`RevokeError::Full`] when [`MAX_REVOKED`](crate::MAX_REVOKED) ids are
-    /// held and none of them has run out by `now`.
+    /// [`RevokeError::Passed`] when `until` plus the leeway is not later
+    /// than `now`: a token that expired then cannot pass now, so the time
+    /// is not its expiry. [`RevokeError::Full`] when
+    /// [`MAX_REVOKED`](crate::MAX_REVOKED) ids are held and none of them has
+    /// run out by `now`; without a cap none does.
     pub fn revoke(
         &mut self,
         id: TokenId,
         until: Timestamp,
         now: Timestamp,
     ) -> Result<(), RevokeError> {
-        if until <= now {
+        if until.0.saturating_add(self.leeway) <= now.0 {
             return Err(RevokeError::Passed);
         }
         let until = match self.max_lifetime {
-            Some(cap) => until.max(Timestamp(now.0.saturating_add(cap))),
-            None => until,
+            // No token that passes now expires later than this, and the
+            // table holds the id for the leeway after the time it is given.
+            Some(cap) => until.max(Timestamp(
+                now.0.saturating_add(cap).saturating_add(self.leeway),
+            )),
+            None => FOREVER,
         };
         self.revoked.insert(id, until, now, self.leeway)
     }
@@ -461,17 +487,24 @@ impl TokenAuth {
     /// Takes the token with id `id` again, if its id is held: it passes
     /// from then on, if it passes otherwise. Whether the id was held.
     pub fn unrevoke(&mut self, id: TokenId) -> bool {
-        let _ = id;
-        false
+        self.revoked.remove(&id)
     }
 
-    /// Replaces the keys tokens are verified against with `keys`.
+    /// Replaces the keys tokens are verified against with `keys`. A key
+    /// held now and left out of `keys` is removed: tokens it signed are
+    /// refused, and so are the grants made under them ([`Check::holds`]).
+    ///
+    /// The secrets are told apart by a tag each key makes of one fixed
+    /// message, made here and dropped; no secret is read or kept.
     ///
     /// # Errors
     ///
     /// [`SetKeysError::Rebound`] when `keys` binds the id of a key held now
     /// to another secret; the keys held stay as they were.
     pub fn set_keys(&mut self, keys: Keys) -> Result<(), SetKeysError> {
+        if let Some(id) = self.keys.rebound(&keys) {
+            return Err(SetKeysError::Rebound(id));
+        }
         self.keys = keys;
         Ok(())
     }
@@ -627,18 +660,8 @@ impl Check for TokenAuth {
             return Verdict::Refuse(refusal);
         }
         let mut raw = [0u8; MAX_RAW_LEN];
-        // A revoked token that is seen holds its id until it expires.
-        let mut seen = None;
-        let judged = token::open(&self.keys, bare(&message.credential), &mut raw).and_then(
-            |view| match self.judge(&view, ctx) {
-                Ok(()) => Ok(view),
-                Err(TokenError::Revoked) => {
-                    seen = view.id.map(|id| (id, view.expires));
-                    Err(TokenError::Revoked)
-                }
-                Err(error) => Err(error),
-            },
-        );
+        let judged = token::open(&self.keys, bare(&message.credential), &mut raw)
+            .and_then(|view| self.judge(&view, ctx).map(|()| view));
         let error = match judged {
             Ok(view) => {
                 message.principal = view.principal.to_vec().into();
@@ -656,9 +679,6 @@ impl Check for TokenAuth {
             }
             Err(error) => error,
         };
-        if let Some((id, expires)) = seen {
-            self.revoked.raise(&id, expires);
-        }
         self.failures.count(source, ctx.now);
         refuse(match error {
             TokenError::Expired => DETAIL_EXPIRED,
@@ -696,20 +716,27 @@ impl Check for TokenAuth {
         self.last
     }
 
-    /// Takes [`Keys`], which replace the keys tokens are verified against,
-    /// and a [`Revoke`], whose id is refused from `wall` on as
-    /// [`TokenAuth::revoke`] would refuse it. A revoke that cannot be held,
-    /// because [`MAX_REVOKED`](crate::MAX_REVOKED) ids are held and none has
-    /// run out, is not applied.
+    /// Takes [`Keys`], which replace the keys tokens are verified against
+    /// as [`TokenAuth::set_keys`] would, a [`Revoke`], whose id is refused
+    /// from `wall` on as [`TokenAuth::revoke`] would refuse it, and an
+    /// [`Unrevoke`], whose id is taken again as [`TokenAuth::unrevoke`]
+    /// would. Keys that bind a held id to another secret are not applied,
+    /// nor is a revoke whose time has passed or that cannot be held, because
+    /// [`MAX_REVOKED`](crate::MAX_REVOKED) ids are held and none has run
+    /// out. An unrevoke is applied whether or not the id is held, so that
+    /// one that did not reach every edge core can be sent again.
     fn change(&mut self, change: &dyn Any, wall: Timestamp) -> bool {
         if let Some(keys) = change.downcast_ref::<Keys>() {
-            self.keys = keys.clone();
-            return true;
+            return self.set_keys(keys.clone()).is_ok();
         }
         if let Some(revoke) = change.downcast_ref::<Revoke>() {
             return self
                 .revoke(TokenId::new(revoke.id), revoke.until, wall)
                 .is_ok();
+        }
+        if let Some(unrevoke) = change.downcast_ref::<Unrevoke>() {
+            self.unrevoke(TokenId::new(unrevoke.id));
+            return true;
         }
         false
     }

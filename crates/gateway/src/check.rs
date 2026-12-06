@@ -106,10 +106,13 @@ impl Grant {
 /// A credential to refuse from now on, sent to the checks of every edge
 /// core while the server runs: see [`Check::change`].
 ///
-/// A check that knows credentials by id refuses the one with `id` until
-/// `until`, the time it would have expired anyway. The gateway of each core
-/// also ends every subscription made under that id, whether or not a check
-/// there took the change: see [`Gateway::change`](crate::Gateway::change).
+/// A check that knows credentials by id refuses the one with `id` from then
+/// on, at least until `until`, the time it would have expired anyway, and
+/// for as long as its own rules say a credential that passed when it took
+/// the change could still pass; an [`Unrevoke`] ends that early. The gateway
+/// of each core also ends every subscription made under that id, whether or
+/// not a check there took the change: see
+/// [`Gateway::change`](crate::Gateway::change).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Revoke {
