@@ -182,3 +182,5 @@ pub use zr_cluster::{Config as ReplicaConfig, QueryMode};
 pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};
 /// A set of processors, as [`RuntimeConfig::keep_off`] takes it.
 pub use zr_io::thread::CoreSet;
+/// The settings of a partition's readers, as [`RuntimeConfig::readers`] takes them.
+pub use zr_state::ReaderSettings;

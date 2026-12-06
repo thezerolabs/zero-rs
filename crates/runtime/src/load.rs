@@ -719,6 +719,7 @@ pub(crate) struct TablesConfig {
     pub(crate) loads_max: usize,
     pub(crate) publish_gap: Duration,
     pub(crate) publish_floor: Duration,
+    pub(crate) readers: ReaderSettings,
     pub(crate) snapshot_every: u64,
     pub(crate) device_rate: Option<u64>,
     pub(crate) records_rate: Option<u64>,
@@ -744,7 +745,7 @@ pub(crate) fn link<A: App, T: Clone + PartialEq, H: Hooks<A>>(
     };
     let slotted = head.position();
     // The readers start from the version the engine was built with.
-    let readers = Readers::new(ReaderSettings::default(), cfg.clock.clone());
+    let readers = Readers::new(cfg.readers.clone(), cfg.clock.clone());
     let first = Arc::new(TablesVersion::new(head.clone(), cfg.kinds.clone()));
     let _ = readers.publish(first, cfg.clock.now());
     let (versions_tx, versions_rx) = spsc::channel(VERSIONS);

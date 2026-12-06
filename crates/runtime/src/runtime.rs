@@ -393,6 +393,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             loads_max: cfg.engine.loads_max,
             publish_gap: cfg.publish_gap,
             publish_floor: cfg.publish_floor,
+            readers: cfg.readers.clone(),
             snapshot_every: cfg.snapshot_every,
             device_rate: cfg.device_rate,
             records_rate: cfg.records_rate,

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use zr_engine::EngineConfig;
 use zr_io::thread::{CoreSet, MAX_CORES};
+use zr_state::ReaderSettings;
 
 use crate::error::RuntimeError;
 
@@ -213,6 +214,12 @@ pub struct RuntimeConfig {
     /// published because a reader waits for a position or the engine has
     /// requests set aside. At most `publish_gap`.
     pub publish_floor: Duration,
+    /// For an application with tables: the settings of the readers of each
+    /// partition's tables (see [`Handle::reader`](crate::Handle::reader)):
+    /// how long a view may be kept, the memory the views may keep beyond
+    /// the newest version, and how many versions may be held at once. The
+    /// times must be more than zero.
+    pub readers: ReaderSettings,
     /// For an application with tables: the rate, in bytes a second, at
     /// which the device that holds the snapshots writes, for the check that
     /// the store's checkpoints keep up with the records. Unset, 1 GB/s is
@@ -405,6 +412,7 @@ impl Default for RuntimeConfig {
             loaders: 8,
             publish_gap: Duration::from_millis(2),
             publish_floor: Duration::from_micros(100),
+            readers: ReaderSettings::default(),
             device_rate: None,
             records_rate: None,
             blob_queue: 1024,
@@ -498,6 +506,21 @@ impl RuntimeConfig {
         if self.publish_gap.is_zero() || self.publish_floor > self.publish_gap {
             return bad(
                 "publish_gap must be more than zero, and publish_floor at most publish_gap",
+            );
+        }
+        let readers = &self.readers;
+        if [
+            readers.view_hold,
+            readers.scan_hold,
+            readers.export_hold,
+            readers.view_check,
+        ]
+        .iter()
+        .any(Duration::is_zero)
+        {
+            return bad(
+                "the readers' view_hold, scan_hold, export_hold and view_check must be more \
+                 than zero",
             );
         }
         Ok(())
@@ -965,9 +988,9 @@ mod tests {
     }
 
     /// An application with tables is refused at start by a replica of a
-    /// group, and where it lacks snapshots, a loader or publish settings
-    /// that agree, each refusal saying why; one with no tables is not
-    /// checked.
+    /// group, and where it lacks snapshots, a loader, publish settings that
+    /// agree or readers' times above zero, each refusal saying why; one with
+    /// no tables is not checked.
     #[test]
     fn an_application_with_tables_is_refused_in_a_group_and_without_what_it_needs() {
         let cfg = RuntimeConfig::default();
@@ -991,6 +1014,16 @@ mod tests {
         let mut other = cfg.clone();
         other.publish_floor = other.publish_gap + Duration::from_millis(1);
         assert!(why(&other, false).contains("publish_floor at most publish_gap"));
+        for zero in 0..4 {
+            let mut other = cfg.clone();
+            *[
+                &mut other.readers.view_hold,
+                &mut other.readers.scan_hold,
+                &mut other.readers.export_hold,
+                &mut other.readers.view_check,
+            ][zero] = Duration::ZERO;
+            assert!(why(&other, false).contains("view_check must be more than zero"));
+        }
     }
 
     #[test]

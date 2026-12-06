@@ -136,3 +136,67 @@ fn the_views_are_told_the_store_closed_once_the_runtime_stops() {
         other => panic!("a view taken after the stop gave {other:?}"),
     }
 }
+
+#[test]
+fn a_waiting_reader_makes_the_standby_publish_before_its_gap() {
+    // A gap far longer than the wait: the version that holds the second
+    // write is published in time only because a reader waits for it.
+    let runtime = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .configure(|config| {
+            config.publish_gap = Duration::from_secs(60);
+            config.publish_floor = Duration::from_millis(1);
+        })
+        .memory()
+        .start()
+        .expect("the runtime starts");
+    let handle = runtime.handle();
+    let reader = handle
+        .reader(0)
+        .expect("an application with tables has readers");
+    let first = put(&runtime, b"item-1", b"one");
+    let second = put(&runtime, b"item-2", b"two");
+    assert!(second > first);
+    let start = Instant::now();
+    let view = reader
+        .wait(second, Duration::from_secs(10))
+        .expect("the waiting reader had the standby publish");
+    assert!(view.position() >= second);
+    let mut out = Vec::new();
+    assert!(view.get(ITEMS, b"item-2", &mut out).unwrap());
+    assert_eq!(out, b"two");
+    println!("published for the waiting reader in {:?}", start.elapsed());
+    runtime.shutdown();
+}
+
+#[test]
+fn the_readers_take_their_settings_from_the_runtimes_config() {
+    // One slot: a view held of one version leaves none for a view of the
+    // next, which is refused as overloaded.
+    let runtime = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .configure(|config| config.readers.slots = 1)
+        .memory()
+        .start()
+        .expect("the runtime starts");
+    let handle = runtime.handle();
+    let reader = handle.reader(0).unwrap();
+    let first = put(&runtime, b"item-1", b"one");
+    let held = reader
+        .wait(first, WAIT)
+        .expect("the first write is published");
+    let second = put(&runtime, b"item-2", b"two");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reader.newest() < second {
+        assert!(
+            Instant::now() < deadline,
+            "the second write was never published"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(reader.view().unwrap_err(), ReadError::Overloaded);
+    assert_eq!(reader.stats().refused_full, 1);
+    drop(held);
+    assert!(reader.view().unwrap().position() >= second);
+    runtime.shutdown();
+}
