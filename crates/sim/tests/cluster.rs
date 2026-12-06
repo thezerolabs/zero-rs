@@ -17,12 +17,13 @@ mod common;
 
 use common::{each, one_seed, soak_seeds, soak_steps, total};
 use zero_rs_sim::{
-    BATCH_AT, CLUSTER_LOG_DIR, ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport,
-    ClusterRule, ClusterWorld, LogStore, NetFaults, SIM_CLUSTER, batch_file, run_cluster,
+    BATCH_AT, CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR, ClusterConfig, ClusterFailure,
+    ClusterPlan, ClusterReport, ClusterRule, ClusterWorld, LogStore, NetFaults, SIM_CLUSTER,
+    batch_file, run_cluster,
 };
 use zr_cluster::{Body, Message, QueryMode, Role};
 use zr_core::{Lsn, Nanos};
-use zr_io::Faults;
+use zr_io::{Dir, Faults};
 use zr_store::segments::{Part, PartKind, SegmentCounters, Shape};
 use zr_wal::LogSecret;
 
@@ -574,6 +575,61 @@ fn a_cluster_replica_that_lost_its_disk_after_its_peers_released_rejoins_through
         assert!(r.released > 0);
         rules_kept(&mut world);
     }
+}
+
+/// A calm group of three in which a removal from replica 0's log directory
+/// is left in doubt: the name was made durable, then removed, and the sync
+/// of the directory that would have made the removal durable failed, which
+/// settled it as kept or forgotten.
+fn removal_in_doubt(seed: u64) -> ClusterWorld {
+    let world = calm(seed, 3);
+    let disk = world.disk(0);
+    let log = disk.dir(CLUSTER_LOG_DIR);
+    drop(log.create("stray").expect("a new name"));
+    log.sync().expect("a calm disk syncs its directories");
+    log.remove("stray").expect("the name is there");
+    disk.fail_next_dir_syncs_in(CLUSTER_LOG_DIR, 1);
+    assert!(log.sync().is_err());
+    world
+}
+
+/// A replica that lost its disk finds no name of it at any later crash of
+/// its machine: a replaced disk holds nothing of the old one. Here the
+/// crash that took the replica down kept the machine's cache, so a removal
+/// that a failed sync of the directory forgot was still to be seen as done
+/// when the disk was lost. Without the loss, the name comes back at the
+/// next crash of the machine; with it, it never does.
+#[test]
+fn a_cluster_replica_that_lost_its_disk_finds_no_name_of_it_at_any_later_crash() {
+    let mut forgotten = 0;
+    for seed in 0..16 {
+        // The same steps without the loss show whether the failed sync
+        // forgot the removal.
+        let control = removal_in_doubt(seed);
+        control.disk(0).crash();
+        let back = control.disk(0).dir(CLUSTER_LOG_DIR).exists("stray");
+        if back.expect("the directory is there") {
+            forgotten += 1;
+        }
+        let mut world = removal_in_doubt(seed);
+        let disk = world.disk(0).clone();
+        let faults = disk.faults();
+        disk.set_faults(Faults {
+            crash_keep_cache: (1, 1),
+            ..faults.clone()
+        });
+        world.lose_disk(0);
+        disk.set_faults(faults);
+        disk.crash();
+        for dir in [CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR] {
+            let names = disk.dir(dir).list().expect("the directory is there");
+            assert!(
+                names.is_empty(),
+                "seed {seed}: {dir} holds {names:?} after the disk was lost"
+            );
+        }
+    }
+    assert!(forgotten > 0, "no failed sync forgot the removal");
 }
 
 #[test]
