@@ -86,11 +86,14 @@ pub struct Config {
     pub max_batches: usize,
     /// The most batches a replica keeps in its log for a peer that is
     /// catching up from it, after the lowest position that peer still
-    /// needs: see [`Config::catch_up_room_in_force`].
+    /// needs: see [`Config::catch_up_room_in_force`]. `None` derives it from
+    /// `max_batches` and `pipeline`. At most `max_batches` less `pipeline`,
+    /// so that the log has room for a pipeline of batches beside what it
+    /// keeps.
     pub catch_up_room: Option<usize>,
     /// The most bytes of batches a replica keeps in its log for a peer that
     /// is catching up from it, after the lowest position that peer still
-    /// needs.
+    /// needs. A batch found without its header counts as `max_batch_bytes`.
     pub catch_up_bytes: u64,
     /// The largest batch, header included, that a replica accepts. At least
     /// 6,100 bytes, so that a batch holds the longest group record.
@@ -167,9 +170,21 @@ impl Config {
     }
 
     /// The most batches a replica keeps in its log for a peer that is
-    /// catching up from it.
+    /// catching up from it: `catch_up_room` if it is set, otherwise three
+    /// quarters of `max_batches` less `pipeline`. A room that cannot hold
+    /// four fetch windows keeps nothing: a peer that fetches a window at a
+    /// time would find what it asks for released before it could use it,
+    /// and the log is better released at once.
     pub fn catch_up_room_in_force(&self) -> usize {
-        0
+        let room = match self.catch_up_room {
+            Some(n) => n,
+            None => (self.max_batches - self.max_batches / 4).saturating_sub(self.pipeline),
+        };
+        if room < self.fetch_window.saturating_mul(4) {
+            0
+        } else {
+            room
+        }
     }
 
     /// How many replicas may fail: f, for 2f + 1 replicas.
@@ -206,8 +221,15 @@ impl Config {
             || self.release_step == 0
             || self.snapshot_chunk == 0
             || self.snapshot_window == 0
+            || self.catch_up_bytes == 0
         {
             return Err("a bound is zero");
+        }
+        if self
+            .catch_up_room
+            .is_some_and(|n| n > self.max_batches.saturating_sub(self.pipeline))
+        {
+            return Err("the room kept for a peer leaves no room for a pipeline of batches");
         }
         if self.max_batch_bytes < GROUP_BATCH {
             return Err(

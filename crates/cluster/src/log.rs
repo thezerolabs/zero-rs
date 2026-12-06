@@ -25,6 +25,10 @@ pub(crate) struct Entry {
     /// The number of the disk operation that last wrote it, 0 if it was
     /// found at start. It is durable once that operation has completed.
     pub written: u64,
+    /// The bytes of the log's batches up to this one's end, counted from
+    /// the log's first batch, as [`Log::push`] sets it: what it is given is
+    /// not read.
+    pub total: u64,
 }
 
 /// The batches of a log, in order of position, with no gaps, from the
@@ -49,11 +53,16 @@ pub(crate) struct Entry {
 /// touches all of its room: up to twice that length is resident. A log with
 /// a snapshot every 100,000 batches peaks near 200,000 when its snapshots
 /// lag nothing and near 220,000 when they lag up to 20,000 positions: a
-/// plain vector kept about 18 MiB and about 20 MiB resident, the ring keeps
-/// 24 MiB in both. It grows by doubling, as a vector does: growing it
-/// closer to its length would, once it runs round its end, move batches on
-/// the replica's thread each time the longest log grows, and sizing it once
-/// to the bound would make all of the bound resident.
+/// plain vector kept about 20 MiB and about 22 MiB resident, the ring keeps
+/// 26 MiB in both, at 104 bytes a batch. It grows by doubling, as a vector
+/// does: growing it closer to its length would, once it runs round its end,
+/// move batches on the replica's thread each time the longest log grows,
+/// and sizing it once to the bound would make all of the bound resident.
+///
+/// Each batch carries the bytes of the log up to its end, so that the bytes
+/// after any position cost one search and one subtraction. A batch without
+/// a header counts as the most a batch may be, and keeps that count when its
+/// header is learned later: the count is never below what the log holds.
 #[derive(Clone, Debug)]
 pub(crate) struct Log {
     base: u64,
@@ -64,6 +73,11 @@ pub(crate) struct Log {
     /// Since when the log has held at most a quarter of its room, at every
     /// look [`Log::trim`] took: `None` while it holds more.
     low_since: Option<Nanos>,
+    /// The bytes counted up to the base: the running count the first
+    /// batch's continues.
+    base_total: u64,
+    /// The bytes a batch without a header counts as.
+    headerless: u64,
 }
 
 impl Default for Log {
@@ -90,6 +104,8 @@ impl Log {
             faulty: BTreeSet::new(),
             unknown: BTreeSet::new(),
             low_since: None,
+            base_total: 0,
+            headerless: 0,
         }
     }
 
@@ -113,11 +129,27 @@ impl Log {
     }
 
     /// Counts each batch added without a header as `len` bytes.
-    pub fn count_headerless_as(&mut self, _len: u64) {}
+    pub fn count_headerless_as(&mut self, len: u64) {
+        self.headerless = len;
+    }
 
-    /// The bytes of the batches after position `pos`.
-    pub fn bytes_after(&self, _pos: u64) -> u64 {
-        0
+    /// The bytes of the batches after position `pos`, a batch that holds
+    /// `pos` counted whole: all of them below the base.
+    pub fn bytes_after(&self, pos: u64) -> u64 {
+        self.end_total() - self.total_before(self.index_after(pos))
+    }
+
+    /// The bytes counted up to the end of the batch before batch `i`.
+    fn total_before(&self, i: usize) -> u64 {
+        match i {
+            0 => self.base_total,
+            _ => self.entries[i - 1].total,
+        }
+    }
+
+    /// The bytes counted up to the end of the last batch.
+    fn end_total(&self) -> u64 {
+        self.entries.back().map_or(self.base_total, |e| e.total)
     }
 
     /// How many batches the ring has room for before it grows.
@@ -195,9 +227,10 @@ impl Log {
         &self.entries[i]
     }
 
-    /// Adds a batch after the last.
-    pub fn push(&mut self, e: Entry) {
+    /// Adds a batch after the last, counting its bytes.
+    pub fn push(&mut self, mut e: Entry) {
         debug_assert_eq!(e.first, self.head() + 1);
+        e.total = self.end_total() + e.header.map_or(self.headerless, |h| h.len() as u64);
         if !e.intact {
             self.faulty.insert(e.first);
         }
@@ -241,8 +274,11 @@ impl Log {
     /// that `header` describes ends inside it: that batch starts where
     /// batch `i` starts. The first part becomes that batch, with its header
     /// and chain hash; the second is what follows it, without a header,
-    /// with the chain hash the whole had. Both stay faulty.
+    /// with the chain hash the whole had. Both stay faulty. The first part
+    /// counts its header's length, at most what the whole counted, and the
+    /// rest what remains.
     pub fn split(&mut self, i: usize, header: BatchHeader) {
+        let before = self.total_before(i);
         let e = &mut self.entries[i];
         let at = header.last().0;
         debug_assert!(e.header.is_none() && !e.intact);
@@ -254,7 +290,9 @@ impl Log {
             header: None,
             intact: false,
             written: e.written,
+            total: e.total,
         };
+        e.total = (before + header.len() as u64).min(e.total);
         e.last = at;
         e.hash = Some(header.hash());
         e.header = Some(header);
@@ -270,8 +308,12 @@ impl Log {
     /// inside it, where a batch is known to end without its header being
     /// known. The first part's chain hash is not known; the second keeps
     /// what was known of the whole (its end, and its chain hash if the
-    /// batch after it told it). Both stay faulty and without a header.
+    /// batch after it told it). Both stay faulty and without a header. The
+    /// first part counts as a batch without a header, at most what the
+    /// whole counted, and the rest what remains.
     pub fn cut(&mut self, i: usize, at: u64) {
+        let before = self.total_before(i);
+        let headerless = self.headerless;
         let e = &mut self.entries[i];
         debug_assert!(e.header.is_none() && !e.intact);
         debug_assert!(e.first <= at && at < e.last);
@@ -282,7 +324,9 @@ impl Log {
             header: None,
             intact: false,
             written: e.written,
+            total: e.total,
         };
+        e.total = (before + headerless).min(e.total);
         e.last = at;
         e.hash = None;
         self.unknown.insert(e.first);
@@ -319,6 +363,7 @@ impl Log {
         }
         let hash = self.hash_at(upto)?;
         let gone = self.index_after(upto);
+        self.base_total = self.total_before(gone);
         // From the front of the ring: none of the batches that stay moves.
         self.entries.drain(..gone);
         // `split_off` walks one of the set's two halves to count it, not each
@@ -385,7 +430,7 @@ impl Log {
     /// to the system when the room is a mapping of its own; when the room
     /// lies in a larger heap it keeps it for the process's later
     /// allocations, and the process's resident bytes do not fall. The
-    /// trim's time is mostly that return to the system, up to 96 MiB at the
+    /// trim's time is mostly that return to the system, up to 104 MiB at the
     /// default bound, for a full log that a rebase emptied.
     pub fn trim(&mut self, now: Nanos, after: Nanos, floor: usize, quiet: bool) -> bool {
         let target = (2 * self.entries.len()).max(floor).next_power_of_two();
@@ -429,6 +474,7 @@ mod tests {
             header: None,
             intact,
             written: 0,
+            total: 0,
         }
     }
 
@@ -695,6 +741,7 @@ mod tests {
                 header: Some(h),
                 intact: true,
                 written: first,
+                total: 0,
             });
         }
         let quarter = max as u64 / 4;
@@ -736,6 +783,7 @@ mod tests {
                     header: None,
                     intact: false,
                     written: first,
+                    total: 0,
                 });
             }
             let mut cut = log.clone();
@@ -1059,6 +1107,7 @@ mod tests {
                 header: None,
                 intact: false,
                 written: e.written,
+                total: 0,
             };
             e.last = at;
             e.hash = Some(header.hash());
@@ -1082,6 +1131,7 @@ mod tests {
                 header: None,
                 intact: false,
                 written: e.written,
+                total: 0,
             };
             e.last = at;
             e.hash = None;
@@ -1299,6 +1349,7 @@ mod tests {
                         header: h,
                         intact,
                         written: step,
+                        total: 0,
                     };
                     log.push(e.clone());
                     model.push(e);

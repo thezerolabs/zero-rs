@@ -256,6 +256,25 @@ enum Pending {
 /// transfer is given up.
 const TRANSFER_TRIES: u32 = 4;
 
+/// The longest an asker's back-off lets it wait between two requests to a
+/// silent peer, in request timeouts.
+const BACK_OFF_CAP: u64 = 16;
+
+/// What a replica keeps of its log for one peer that catches up from it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Slot {
+    /// Nothing is kept for the peer.
+    Empty,
+    /// The log is kept after `need`, at or below every position the peer
+    /// has yet to fetch, until the hold timeout after `heard`, when the
+    /// peer's last request that kept it came.
+    Live { need: u64, heard: Nanos },
+    /// What was kept after `need` reached the room the log has for a peer,
+    /// and the log was released past it. A request inside the room makes
+    /// the slot live again.
+    GaveWay,
+}
+
 /// What a peer said a snapshot it sends is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct SnapId {
@@ -535,12 +554,19 @@ fn whole(batches: &[Found], base: u64, base_hash: Option<u64>) -> (usize, Option
 
 /// The log the store found: its batches in order from the position after
 /// `base`, whose chain hash is `base_hash` if it is known. Also whether the
-/// end of the last batch is unknown: it is faulty and its header lost.
-fn load(batches: &[Found], base: u64, base_hash: Option<u64>) -> Result<(Log, bool), BootError> {
+/// end of the last batch is unknown: it is faulty and its header lost. A
+/// batch without a header counts as `headerless` bytes.
+fn load(
+    batches: &[Found],
+    base: u64,
+    base_hash: Option<u64>,
+    headerless: u64,
+) -> Result<(Log, bool), BootError> {
     let mut log = match base_hash {
         Some(hash) => Log::after(base, hash),
         None => Log::after_unknown(base),
     };
+    log.count_headerless_as(headerless);
     let mut open_end = false;
     for (i, b) in batches.iter().enumerate() {
         if b.first != log.head() + 1 || open_end {
@@ -568,6 +594,7 @@ fn load(batches: &[Found], base: u64, base_hash: Option<u64>) -> Result<(Log, bo
             header: b.header,
             intact: b.intact,
             written: 0,
+            total: 0,
         });
     }
     log.derive_hashes();
@@ -710,11 +737,11 @@ pub struct Replica {
     snapshot: u64,
     /// A release given to the store and not yet reported.
     releasing: bool,
-    /// The base named for the last snapshot sent to a peer, and when: the
-    /// log is not released past it for an election timeout, so that the
-    /// peer finds the batches after it here once it has the snapshot, as
-    /// long as the log has room for a pipeline of batches besides.
-    sending: Option<(u64, Nanos)>,
+    /// For each peer, what the log is kept for while it catches up from
+    /// this replica: the log is not released past a live slot's `need`, so
+    /// that the peer finds here the batches it has yet to fetch, the ones
+    /// after a snapshot it is sent included.
+    slots: Vec<Slot>,
     /// The snapshot being received.
     transfer: Option<Transfer>,
     counters: Counters,
@@ -756,7 +783,10 @@ impl Replica {
             Some(_) => whole(found, base, base_hash),
             None => (found.len(), None),
         };
-        let (log, open_end) = load(&found[..kept], base, base_hash)?;
+        // A batch found without its header counts as the most a batch may
+        // be: the bytes a hold keeps for a peer are never under-counted.
+        let headerless = config.max_batch_bytes as u64;
+        let (log, open_end) = load(&found[..kept], base, base_hash, headerless)?;
         let blank = SuperblockState {
             cluster_id: config.cluster_id,
             partition: config.partition,
@@ -822,7 +852,7 @@ impl Replica {
             checking: None,
             snapshot: 0,
             releasing: false,
-            sending: None,
+            slots: vec![Slot::Empty; n],
             transfer: None,
             counters: Counters::default(),
             cfg: config,
@@ -1243,30 +1273,42 @@ impl Replica {
     /// durable snapshot of the replica's standby, and whatever else reads
     /// the log, no longer need it. Only committed batches that the log can
     /// be read up to go, at most `release_step` of them at a time, never
-    /// past a snapshot being sent to a peer while the log has room for a
-    /// pipeline of batches besides, and never past a read waiting for its
-    /// barrier, whose answer names the position it sees. The superblock
-    /// that says where the log now starts is written before their files
-    /// are removed (D366). A replica that is not anchored releases too,
-    /// under a superblock marked as recovering: its log can fill before it
-    /// has brought it into line with its primary's, which it could then
-    /// never do (D369, D386).
+    /// past what the log keeps for a peer catching up from it, and never
+    /// past a read waiting for its barrier, whose answer names the position
+    /// it sees. The superblock that says where the log now starts is
+    /// written before their files are removed (D366). A replica that is not
+    /// anchored releases too, under a superblock marked as recovering: its
+    /// log can fill before it has brought it into line with its primary's,
+    /// which it could then never do (D369, D386).
+    ///
+    /// What is kept for a peer is looked at first, whether or not anything
+    /// is then released. A hold ends once its peer has asked nothing that
+    /// kept it for the hold timeout, or once the log no longer holds its
+    /// position. It gives way, counted, once the batches after it reach
+    /// [`Config::catch_up_room_in_force`] or their bytes reach
+    /// [`Config::catch_up_bytes`]: past that, the log would come to refuse
+    /// what its primary takes, and the peer takes a newer snapshot.
     pub fn release(&mut self, now: Nanos, upto: Lsn, out: &mut Vec<Output>) {
-        if self.status == Status::Stopped || self.releasing || !self.room() {
+        if self.status == Status::Stopped {
             return;
         }
         let mut limit = upto.0.min(self.commit).min(self.readable);
-        if let Some((base, at)) = self.sending {
-            if now >= at + self.cfg.election_timeout {
-                self.sending = None;
-            } else if self.log.len() + self.cfg.pipeline < self.cfg.max_batches {
-                // The batches after the snapshot are kept for the peer
-                // only out of room the log does not need: past that, the
-                // log would refuse what its primary takes, and a peer that
-                // then finds them released takes a newer snapshot, as it
-                // does once the hold has run out (D372).
-                limit = limit.min(base);
+        let timeout = self.hold_timeout();
+        for j in 0..self.slots.len() {
+            let Slot::Live { need, heard } = self.slots[j] else {
+                continue;
+            };
+            if now >= heard.saturating_add(timeout) || need < self.log.base() {
+                self.slots[j] = Slot::Empty;
+            } else if !self.within_room(need) {
+                self.slots[j] = Slot::GaveWay;
+                self.counters.holds_yielded += 1;
+            } else {
+                limit = limit.min(need);
             }
+        }
+        if self.releasing || !self.room() {
+            return;
         }
         if let Some(r) = self.reads.front() {
             limit = limit.min(r.lsn);
@@ -1538,7 +1580,13 @@ impl Replica {
     /// The peers it keeps its log for, each with the position it keeps the
     /// log after.
     pub fn holds(&self) -> impl Iterator<Item = (u16, Lsn)> + '_ {
-        std::iter::empty()
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(j, slot)| match *slot {
+                Slot::Live { need, .. } => Some((j as u16, Lsn(need))),
+                Slot::Empty | Slot::GaveWay => None,
+            })
     }
 
     /// How many batches its log has room for before it grows: the room of
@@ -1634,6 +1682,72 @@ impl Replica {
         self.ops.len() < 2 * self.cfg.pipeline + 4 * self.cfg.fetch_window + 64
     }
 
+    // ----- Keeping the log for a peer catching up -----
+
+    /// How long the log is kept for a peer after its last request that
+    /// kept it: as long as an asker waits for a silent source, its tries at
+    /// the back-off's cap. 6.4 s at the default request timeout.
+    fn hold_timeout(&self) -> Nanos {
+        self.cfg
+            .request_timeout
+            .saturating_mul(u64::from(TRANSFER_TRIES) * BACK_OFF_CAP)
+    }
+
+    /// The position a request after `pos` keeps the log after: the end of
+    /// the batch `margin` batches before the first that ends after `pos`,
+    /// or the log's start where there are fewer. `None` where the log does
+    /// not hold `pos`.
+    fn hold_point(&self, pos: u64, margin: usize) -> Option<u64> {
+        if pos < self.log.base() || pos > self.log.head() {
+            return None;
+        }
+        let k = self.log.index_after(pos).saturating_sub(margin);
+        Some(match k {
+            0 => self.log.base(),
+            _ => self.log.get(k - 1).last,
+        })
+    }
+
+    /// The batches a request for headers or for a batch keeps below the
+    /// position it names: two fetch windows, at most a quarter of the
+    /// room. A peer asks for at most a window at a time, in order, so every
+    /// batch it has yet to fetch lies above.
+    fn hold_margin(&self) -> usize {
+        let room = self.cfg.catch_up_room_in_force();
+        self.cfg.fetch_window.saturating_mul(2).min(room / 4)
+    }
+
+    /// Whether the batches after `pos`, and their bytes, are fewer than
+    /// the log keeps for a peer.
+    fn within_room(&self, pos: u64) -> bool {
+        self.log.len() - self.log.index_after(pos) < self.cfg.catch_up_room_in_force()
+            && self.log.bytes_after(pos) < self.cfg.catch_up_bytes
+    }
+
+    /// Keeps the log after `pos` for `peer`, which asked for what follows
+    /// it, where that is within the room: its slot becomes live there, or
+    /// a live one is lowered to it, or set to it if `set`. Outside the room
+    /// nothing changes: a hold cannot bring back what is released, and none
+    /// is made that would give way at once.
+    fn hold_for(&mut self, now: Nanos, peer: u16, pos: u64, set: bool) {
+        if peer == self.cfg.replica || !self.within_room(pos) {
+            return;
+        }
+        let Some(slot) = self.slots.get_mut(peer as usize) else {
+            return;
+        };
+        *slot = match *slot {
+            Slot::Live { need, .. } if !set => Slot::Live {
+                need: need.min(pos),
+                heard: now,
+            },
+            _ => Slot::Live {
+                need: pos,
+                heard: now,
+            },
+        };
+    }
+
     fn issue(&mut self, op: DiskOp, pending: Pending, out: &mut Vec<Output>) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -1716,6 +1830,7 @@ impl Replica {
             header: Some(h),
             intact: true,
             written: seq,
+            total: 0,
         });
         self.remember(first, h.hash(), frame);
     }
@@ -2078,6 +2193,11 @@ impl Replica {
         if head > self.acks[j] && round >= self.recovered[j] && self.log.hash_at(head) == Some(hash)
         {
             self.acks[j] = head;
+            // The backup holds everything up to `head` on disk, so a hold
+            // for it need keep nothing below.
+            if let Some(Slot::Live { need, .. }) = self.slots.get_mut(j) {
+                *need = (*need).max(head);
+            }
         }
         // The backup promised after it saw `round`, so after the round was
         // sent; counting from when it was sent, by this clock, and giving
@@ -3351,6 +3471,11 @@ impl Replica {
         out: &mut Vec<Output>,
     ) {
         self.heard_from_new_primary(now, from, view);
+        // The asker has yet to fetch what follows `after`: the log is kept
+        // after a margin below it.
+        if let Some(pos) = self.hold_point(after, self.hold_margin()) {
+            self.hold_for(now, from, pos, false);
+        }
         let after_hash = if after < self.log.base() {
             // Released: the asker learns the base, and needs a snapshot
             // unless its own log reaches it.
@@ -3404,6 +3529,15 @@ impl Replica {
     ) {
         self.heard_from_new_primary(now, from, view);
         let base = self.log.base();
+        // The asker fetches its batches in order, a window at a time: none
+        // it has yet to fetch lies a margin below this one, so the log is
+        // kept from there, raised or lowered to it.
+        if let Some(before) = first.checked_sub(1)
+            && before < self.log.head()
+            && let Some(pos) = self.hold_point(before, self.hold_margin())
+        {
+            self.hold_for(now, from, pos, true);
+        }
         if let Some((h, frame)) = self.cache.get(&first)
             && *h == hash
         {
@@ -4222,7 +4356,11 @@ impl Replica {
             self.send(from, Self::no_snapshot(snap_lsn), out);
             return;
         };
-        self.sending = Some((base, now));
+        // Once it has the snapshot, the asker fetches what follows its base
+        // from here.
+        if let Some(pos) = self.hold_point(base, 0) {
+            self.hold_for(now, from, pos, false);
+        }
         let chunk = self.cfg.snapshot_chunk as u64;
         let cap = self.cfg.fetch_window * self.cfg.replicas as usize;
         for k in 0..self.cfg.snapshot_window as u64 {
