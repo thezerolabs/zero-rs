@@ -252,12 +252,8 @@ fn a_batch_out_of_its_place_in_the_segment_before_the_last_is_kept() {
     // The second batch, whole and sound, put where the first was: a batch
     // header that passes its check, at the wrong position.
     let bytes = disk.read_file(WAL, &prev).unwrap();
-    let first = SEG_HEADER as usize;
-    let magic = bytes[first..first + 4].to_vec();
-    let second = (first + 1..bytes.len() - 4)
-        .find(|at| bytes[*at..*at + 4] == magic[..])
-        .expect("a second batch");
-    let len = second - first;
+    let len = batch_len(&disk, &prev) as usize;
+    let second = SEG_HEADER as usize + len;
     write(&disk, &prev, SEG_HEADER, &bytes[second..second + len]);
     let (lsn, detail) = refusal(&disk);
     let wal = kept(&disk);
@@ -311,12 +307,30 @@ fn the_scrub_of_a_log_opened_so_does_not_report_the_kept_damage_again() {
     assert!(checked > 3 * SEG_HEADER, "{checked}");
 }
 
+/// The length of each batch of segment `name`, whose batches are all of one
+/// record of the same length: where its second batch starts, from its
+/// first.
+fn batch_len(disk: &SimDisk, name: &str) -> u64 {
+    let bytes = disk.read_file(WAL, name).unwrap();
+    let first = SEG_HEADER as usize;
+    let magic = bytes[first..first + 4].to_vec();
+    let second = (first + 1..bytes.len() - 4)
+        .find(|at| bytes[*at..*at + 4] == magic[..])
+        .expect("a second batch");
+    (second - first) as u64
+}
+
 #[test]
 fn opened_so_it_writes_what_the_other_open_writes_on_the_same_log_without_the_damage() {
     let (disk, clock) = sim();
-    // Unclosed: the open writes the last batch again and makes the segment
-    // prepared ahead anew.
+    // Unclosed, with noise where the batch after the last would go, as a
+    // crash in the middle of its write leaves: the open makes it zeros.
     written(&disk, &clock, 1, false);
+    let segments = headed(&disk);
+    let len = batch_len(&disk, &segments[0].0);
+    let (last, _) = segments[segments.len() - 1].clone();
+    let torn = SEG_HEADER + len;
+    write(&disk, &last, torn, &[0xa5; 16]);
     let (other, _) = sim();
     for (name, bytes) in files(&disk) {
         let mut file = other.dir(WAL).create(&name).unwrap();
@@ -326,9 +340,19 @@ fn opened_so_it_writes_what_the_other_open_writes_on_the_same_log_without_the_da
     other.dir(WAL).sync().unwrap();
     let (prev, ..) = before_last(&disk);
     assert!(disk.corrupt(WAL, &prev, SEG_HEADER + 9, 0x01));
+    // The open that keeps nothing refuses it, writing nothing.
+    let before = files(&disk);
+    let refused = refusal(&disk);
+    assert!(files(&disk) == before, "the refusing open wrote");
     let wal = kept(&disk);
     assert!(wal.damage_at_open().is_some());
     drop(wal);
+    let tail = disk.read_file(WAL, &last).unwrap();
+    assert_eq!(
+        &tail[torn as usize..torn as usize + 16],
+        &[0; 16],
+        "the open left the noise"
+    );
     drop(Wal::open(other.dir(WAL), cfg()).unwrap());
     let (with, without) = (files(&disk), files(&other));
     let names = |f: &[(String, Vec<u8>)]| f.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
@@ -342,6 +366,10 @@ fn opened_so_it_writes_what_the_other_open_writes_on_the_same_log_without_the_da
             assert!(differ.is_empty(), "{name} differs at {differ:?}");
         }
     }
+    // After it, the open that keeps nothing refuses as it did, and writes
+    // nothing more.
+    assert_eq!(refusal(&disk), refused);
+    assert!(files(&disk) == with, "the refusing open wrote");
 }
 
 #[test]
