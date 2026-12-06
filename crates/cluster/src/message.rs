@@ -638,20 +638,114 @@ impl Message {
     /// version this process does not know, one outside
     /// [`Versions::KNOWN`] unless it is the version of the tests of
     /// upgrades, is refused with [`EncodeError::UnknownVersion`]; a message
-    /// whose meaning `version` cannot express (such as a
-    /// [`Body::DoViewChange`] with `whole: false` at version 1) is refused
-    /// with [`EncodeError::NoForm`]. On any error nothing is appended.
+    /// whose meaning `version` cannot express (such as a non-absent
+    /// version-2 field at version 1, or reserved flag bits set at version 2)
+    /// is refused with [`EncodeError::NoForm`]. On any error nothing is
+    /// appended.
     pub fn encode_at(&self, version: u16, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         if !knows(version) {
             return Err(EncodeError::UnknownVersion(version));
         }
-        if version < 2 && matches!(self.body, Body::DoViewChange { whole: false, .. }) {
-            return Err(EncodeError::NoForm {
-                version,
-                what: "a DoViewChange that is not whole",
-            });
-        }
+        self.check_form(version)?;
         self.write(version, out);
+        Ok(())
+    }
+
+    fn check_form(&self, version: u16) -> Result<(), EncodeError> {
+        let no_form = |what| Err(EncodeError::NoForm { version, what });
+        if version < 2 {
+            match &self.body {
+                Body::Prepare {
+                    commit,
+                    commit_mem,
+                    want,
+                    ..
+                } => {
+                    if *commit_mem != *commit {
+                        return no_form("a Prepare with a memory commit point");
+                    }
+                    if *want != 0 {
+                        return no_form("a Prepare asking for memory acknowledgement");
+                    }
+                }
+                Body::PrepareOk {
+                    head,
+                    hash,
+                    memory,
+                    memory_hash,
+                    low_water,
+                    store,
+                    ..
+                } => {
+                    if *memory != *head || *memory_hash != *hash {
+                        return no_form("a PrepareOk with a memory point");
+                    }
+                    if *low_water != 0 {
+                        return no_form("a PrepareOk with a low-water mark");
+                    }
+                    if !store.is_none() {
+                        return no_form("a PrepareOk with a store position");
+                    }
+                }
+                Body::Commit {
+                    commit, commit_mem, ..
+                } => {
+                    if *commit_mem != *commit {
+                        return no_form("a Commit with a memory commit point");
+                    }
+                }
+                Body::DoViewChange {
+                    whole,
+                    flags,
+                    q_rec,
+                    incarnation,
+                    incarnation_at,
+                    ..
+                } => {
+                    if !*whole {
+                        return no_form("a DoViewChange that is not whole");
+                    }
+                    if *flags != 0 {
+                        return no_form("a DoViewChange with view-change flags");
+                    }
+                    if *q_rec != 0 {
+                        return no_form("a DoViewChange with a recorded memory quorum");
+                    }
+                    if *incarnation != 0 || *incarnation_at != 0 {
+                        return no_form("a DoViewChange with an incarnation");
+                    }
+                }
+                Body::StartView {
+                    incarnation,
+                    incarnation_at,
+                    ..
+                } => {
+                    if *incarnation != 0 || *incarnation_at != 0 {
+                        return no_form("a StartView with an incarnation");
+                    }
+                }
+                Body::RecoveryResponse {
+                    incarnation,
+                    incarnation_at,
+                    ..
+                } => {
+                    if *incarnation != 0 || *incarnation_at != 0 {
+                        return no_form("a RecoveryResponse with an incarnation");
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            match &self.body {
+                Body::PrepareOk { store, .. } if store.flags & !StorePosition::FLAGS_MASK != 0 => {
+                    return no_form("a PrepareOk with reserved store flag bits");
+                }
+                Body::DoViewChange { flags, .. } if *flags & !Body::DVC_FLAGS_MASK != 0 => {
+                    return no_form("a DoViewChange with reserved flag bits");
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -680,34 +774,60 @@ impl Message {
         out.extend_from_slice(&self.from.to_le_bytes());
         put_u64(out, self.view);
         match &self.body {
-            Body::Prepare { commit, frame, .. } => {
+            Body::Prepare {
+                commit,
+                commit_mem,
+                want,
+                frame,
+            } => {
                 put_u64(out, *commit);
                 put_frame(out, frame);
+                if version >= 2 {
+                    put_u64(out, *commit_mem);
+                    out.push(*want);
+                }
             }
             Body::PrepareOk {
                 head,
                 hash,
                 round,
                 lease,
-                ..
+                memory,
+                memory_hash,
+                low_water,
+                store,
             } => {
                 put_u64(out, *head);
                 put_u64(out, *hash);
                 put_u64(out, *round);
                 put_u64(out, *lease);
+                if version >= 2 {
+                    put_u64(out, *memory);
+                    put_u64(out, *memory_hash);
+                    put_u64(out, *low_water);
+                    put_u64(out, store.applied);
+                    put_u64(out, store.runs_owed);
+                    put_u64(out, store.sealed_boundary);
+                    put_u64(out, store.sealed_position);
+                    out.extend_from_slice(&store.seal_hash);
+                    out.push(store.flags);
+                }
                 if rehearsed(version) {
                     put_u64(out, !*head);
                 }
             }
             Body::Commit {
                 commit,
+                commit_mem,
                 head,
                 round,
-                ..
             } => {
                 put_u64(out, *commit);
                 put_u64(out, *head);
                 put_u64(out, *round);
+                if version >= 2 {
+                    put_u64(out, *commit_mem);
+                }
             }
             Body::StartViewChange => {}
             Body::DoViewChange {
@@ -716,7 +836,10 @@ impl Message {
                 head,
                 head_hash,
                 whole,
-                ..
+                flags,
+                q_rec,
+                incarnation,
+                incarnation_at,
             } => {
                 put_u64(out, *log_view);
                 put_u64(out, *commit);
@@ -724,11 +847,24 @@ impl Message {
                 put_u64(out, *head_hash);
                 if version >= 2 {
                     out.push(u8::from(*whole));
+                    out.push(*flags);
+                    out.push(*q_rec);
+                    put_u32(out, *incarnation);
+                    put_u64(out, *incarnation_at);
                 }
             }
-            Body::StartView { commit, head, .. } => {
+            Body::StartView {
+                commit,
+                head,
+                incarnation,
+                incarnation_at,
+            } => {
                 put_u64(out, *commit);
                 put_u64(out, *head);
+                if version >= 2 {
+                    put_u32(out, *incarnation);
+                    put_u64(out, *incarnation_at);
+                }
             }
             Body::HeadersRequest { after } => put_u64(out, *after),
             Body::Headers {
@@ -787,11 +923,16 @@ impl Message {
                 nonce,
                 commit,
                 head,
-                ..
+                incarnation,
+                incarnation_at,
             } => {
                 put_u64(out, *nonce);
                 put_u64(out, *commit);
                 put_u64(out, *head);
+                if version >= 2 {
+                    put_u32(out, *incarnation);
+                    put_u64(out, *incarnation_at);
+                }
             }
             Body::InstallSnap {
                 snap_lsn,
@@ -855,10 +996,15 @@ impl Message {
             PREPARE => {
                 let commit = r.u64()?;
                 let frame = r.frame()?;
+                let (commit_mem, want) = if version >= 2 {
+                    (r.u64()?, r.u8()?)
+                } else {
+                    (commit, 0)
+                };
                 Body::Prepare {
                     commit,
-                    commit_mem: commit,
-                    want: 0,
+                    commit_mem,
+                    want,
                     frame,
                 }
             }
@@ -867,6 +1013,36 @@ impl Message {
                 let hash = r.u64()?;
                 let round = r.u64()?;
                 let lease = r.u64()?;
+                let (memory, memory_hash, low_water, store) = if version >= 2 {
+                    let memory = r.u64()?;
+                    let memory_hash = r.u64()?;
+                    let low_water = r.u64()?;
+                    let applied = r.u64()?;
+                    let runs_owed = r.u64()?;
+                    let sealed_boundary = r.u64()?;
+                    let sealed_position = r.u64()?;
+                    let mut seal_hash = [0u8; 16];
+                    seal_hash.copy_from_slice(r.take(16)?);
+                    let flags = r.u8()?;
+                    if flags & !StorePosition::FLAGS_MASK != 0 {
+                        return Err(DecodeError::Malformed("reserved flag bits are set"));
+                    }
+                    (
+                        memory,
+                        memory_hash,
+                        low_water,
+                        StorePosition {
+                            applied,
+                            runs_owed,
+                            sealed_boundary,
+                            sealed_position,
+                            seal_hash,
+                            flags,
+                        },
+                    )
+                } else {
+                    (head, hash, 0, StorePosition::NONE)
+                };
                 if rehearsed(version) && r.u64()? != !head {
                     return Err(DecodeError::Malformed(
                         "an acknowledgement whose mark does not match its head",
@@ -877,49 +1053,74 @@ impl Message {
                     hash,
                     round,
                     lease,
-                    memory: head,
-                    memory_hash: hash,
-                    low_water: 0,
-                    store: StorePosition::NONE,
+                    memory,
+                    memory_hash,
+                    low_water,
+                    store,
                 }
             }
             COMMIT => {
                 let commit = r.u64()?;
                 let head = r.u64()?;
                 let round = r.u64()?;
+                let commit_mem = if version >= 2 { r.u64()? } else { commit };
                 Body::Commit {
                     commit,
-                    commit_mem: commit,
+                    commit_mem,
                     head,
                     round,
                 }
             }
             START_VIEW_CHANGE => Body::StartViewChange,
-            DO_VIEW_CHANGE => Body::DoViewChange {
-                log_view: r.u64()?,
-                commit: r.u64()?,
-                head: r.u64()?,
-                head_hash: r.u64()?,
-                whole: if version >= 2 {
-                    match r.u8()? {
+            DO_VIEW_CHANGE => {
+                let log_view = r.u64()?;
+                let commit = r.u64()?;
+                let head = r.u64()?;
+                let head_hash = r.u64()?;
+                let (whole, flags, q_rec, incarnation, incarnation_at) = if version >= 2 {
+                    let whole = match r.u8()? {
                         0 => false,
                         1 => true,
                         _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
+                    };
+                    let flags = r.u8()?;
+                    if flags & !Body::DVC_FLAGS_MASK != 0 {
+                        return Err(DecodeError::Malformed("reserved flag bits are set"));
                     }
+                    let q_rec = r.u8()?;
+                    let incarnation = r.u32()?;
+                    let incarnation_at = r.u64()?;
+                    (whole, flags, q_rec, incarnation, incarnation_at)
                 } else {
-                    true
-                },
-                flags: 0,
-                q_rec: 0,
-                incarnation: 0,
-                incarnation_at: 0,
-            },
-            START_VIEW => Body::StartView {
-                commit: r.u64()?,
-                head: r.u64()?,
-                incarnation: 0,
-                incarnation_at: 0,
-            },
+                    (true, 0, 0, 0, 0)
+                };
+                Body::DoViewChange {
+                    log_view,
+                    commit,
+                    head,
+                    head_hash,
+                    whole,
+                    flags,
+                    q_rec,
+                    incarnation,
+                    incarnation_at,
+                }
+            }
+            START_VIEW => {
+                let commit = r.u64()?;
+                let head = r.u64()?;
+                let (incarnation, incarnation_at) = if version >= 2 {
+                    (r.u32()?, r.u64()?)
+                } else {
+                    (0, 0)
+                };
+                Body::StartView {
+                    commit,
+                    head,
+                    incarnation,
+                    incarnation_at,
+                }
+            }
             HEADERS_REQUEST => Body::HeadersRequest { after: r.u64()? },
             HEADERS => {
                 let normal = match r.u8()? {
@@ -989,13 +1190,23 @@ impl Message {
                 }
             }
             RECOVERY => Body::Recovery { nonce: r.u64()? },
-            RECOVERY_RESPONSE => Body::RecoveryResponse {
-                nonce: r.u64()?,
-                commit: r.u64()?,
-                head: r.u64()?,
-                incarnation: 0,
-                incarnation_at: 0,
-            },
+            RECOVERY_RESPONSE => {
+                let nonce = r.u64()?;
+                let commit = r.u64()?;
+                let head = r.u64()?;
+                let (incarnation, incarnation_at) = if version >= 2 {
+                    (r.u32()?, r.u64()?)
+                } else {
+                    (0, 0)
+                };
+                Body::RecoveryResponse {
+                    nonce,
+                    commit,
+                    head,
+                    incarnation,
+                    incarnation_at,
+                }
+            }
             INSTALL_SNAP => {
                 let snap_lsn = r.u64()?;
                 let total_len = r.u64()?;
@@ -1361,12 +1572,8 @@ mod tests {
             };
             let mut out = Vec::new();
             m.encode_at(2, &mut out).unwrap();
-            assert_eq!(
-                out.last(),
-                Some(&u8::from(whole)),
-                "the flag is the last byte"
-            );
-            *out.last_mut().unwrap() = 2;
+            assert_eq!(out[55], u8::from(whole), "whole sits right after head_hash");
+            out[55] = 2;
             assert_eq!(
                 Message::decode_at(2, &Bytes::from(out)),
                 Err(DecodeError::Malformed("a flag is neither 0 nor 1"))
@@ -1376,9 +1583,10 @@ mod tests {
 
     #[test]
     fn a_do_view_change_without_its_last_byte_is_refused_as_cut_short() {
-        // Version 2 always carries the flag that says whether the log is
-        // whole, so a DoViewChange without it is refused as cut short; at
-        // version 1 the form without it is the only one and reads as whole.
+        // Version 2 always carries whole and the version 2 view-change tail,
+        // so a DoViewChange missing its last byte (or its whole flag) is
+        // refused as cut short; at version 1 the 55-byte form without them is
+        // the only one and reads as whole with absent defaults.
         for whole in [false, true] {
             let m = Message {
                 cluster_id: 7,
@@ -1399,11 +1607,13 @@ mod tests {
             };
             let mut out = Vec::new();
             m.encode_at(2, &mut out).unwrap();
+            assert_eq!(out.len(), 70);
+            assert_eq!(out[55], u8::from(whole));
             assert_eq!(
-                out.pop(),
-                Some(u8::from(whole)),
-                "the flag is the last byte"
+                Message::decode_at(2, &Bytes::copy_from_slice(&out[..55])),
+                Err(DecodeError::Malformed("message cut short"))
             );
+            out.pop();
             assert_eq!(
                 Message::decode_at(2, &Bytes::from(out)),
                 Err(DecodeError::Malformed("message cut short"))
@@ -1472,8 +1682,8 @@ mod tests {
         assert!(m.encode_at(1, &mut out).is_err());
         assert!(out.is_empty());
         m.encode_at(2, &mut out).unwrap();
-        assert_eq!(out.last(), Some(&0));
-        assert_eq!(out.len(), 23 + 33);
+        assert_eq!(out[55], 0);
+        assert_eq!(out.len(), 23 + 32 + 15);
         assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
     }
 
@@ -1756,7 +1966,10 @@ mod tests {
     fn a_version_two_do_view_change_carries_its_whole_flag() {
         let base = "0507000000000000000300000002000900000000000000\
                     0100000000000000020000000000000006000000000000000500000000000000";
-        for (whole, suffix) in [(true, "01"), (false, "00")] {
+        for (whole, suffix) in [
+            (true, "010000000000000000000000000000"),
+            (false, "000000000000000000000000000000"),
+        ] {
             let m = Message::new(
                 7,
                 3,
