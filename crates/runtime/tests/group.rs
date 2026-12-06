@@ -14,6 +14,7 @@ use zero_rs_runtime::{
     Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PartitionStats, PeerLinks,
     QueryMode, ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, TcpLinks,
 };
+use zr_cluster::Message;
 use zr_core::{
     App, ApplyCtx, CodecError, Committed, DecideCtx, IdemKey, Lsn, PartitionId, QueryCtx,
     RefusalCode, Sink, SinkError,
@@ -25,6 +26,10 @@ const MS: u64 = 1_000_000;
 
 /// Far longer than anything here takes when it works.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A guard against a group that never settles: far longer than a loaded
+/// machine keeps a group choosing its primary.
+const SETTLE: Duration = Duration::from_secs(90);
 
 /// Timers for a group that notices a lost primary quickly.
 fn quick(c: &mut ReplicaConfig) {
@@ -56,6 +61,10 @@ enum Node {
 struct Net {
     nodes: Mutex<Vec<Node>>,
     cut: Mutex<Vec<bool>>,
+    /// Whether `views` is kept.
+    noting: AtomicBool,
+    /// The highest view each node has sent a message in, once noted.
+    views: Mutex<Vec<u64>>,
 }
 
 impl Net {
@@ -63,7 +72,21 @@ impl Net {
         Arc::new(Net {
             nodes: Mutex::new((0..n).map(|_| Node::Waiting(VecDeque::new())).collect()),
             cut: Mutex::new(vec![false; n]),
+            noting: AtomicBool::new(false),
+            views: Mutex::new(vec![0; n]),
         })
+    }
+
+    /// Notes from now on the view of every message sent; see
+    /// [`Net::views`].
+    fn note_views(&self) {
+        self.noting.store(true, Ordering::SeqCst);
+    }
+
+    /// The highest view each node has sent a message in since
+    /// [`Net::note_views`].
+    fn views(&self) -> Vec<u64> {
+        lock(&self.views).clone()
     }
 
     fn links(self: &Arc<Net>, me: u16) -> Arc<dyn PeerLinks> {
@@ -107,6 +130,14 @@ impl PeerLinks for NetLinks {
     }
 
     fn send(&self, to: u16, message: Bytes) -> bool {
+        // Noted even when the message is lost.
+        if self.net.noting.load(Ordering::SeqCst)
+            && let Ok(message) = Message::decode(&message)
+        {
+            let mut views = lock(&self.net.views);
+            let view = &mut views[usize::from(self.me)];
+            *view = (*view).max(message.view);
+        }
         {
             let cut = lock(&self.net.cut);
             if cut[usize::from(self.me)] || cut.get(usize::from(to)).is_none_or(|&c| c) {
@@ -165,7 +196,16 @@ fn group(
     tune: fn(&mut ReplicaConfig),
     change: fn(&mut RuntimeConfig),
 ) -> (Arc<Net>, Vec<Option<Runtime<Ledger>>>) {
-    let net = Net::new(usize::from(n));
+    group_on(Net::new(usize::from(n)), n, tune, change)
+}
+
+/// The same, on `net`.
+fn group_on(
+    net: Arc<Net>,
+    n: u16,
+    tune: fn(&mut ReplicaConfig),
+    change: fn(&mut RuntimeConfig),
+) -> (Arc<Net>, Vec<Option<Runtime<Ledger>>>) {
     let nodes = (0..n)
         .map(|me| {
             let mut cfg = GroupConfig::new(7, me, n);
@@ -179,12 +219,13 @@ fn group(
 
 /// Sends a request to the group as a client that follows refusals would:
 /// to the node it was pointed at, or else to the next one, until one
-/// answers it. Returns the node that did, and the outcome.
+/// answers it, before `deadline`. Returns the node that did, and the
+/// outcome.
 fn ask(
     nodes: &[Option<Runtime<Ledger>>],
+    deadline: Instant,
     mut send: impl FnMut(&Runtime<Ledger>) -> Outcome<Ledger>,
 ) -> (usize, Outcome<Ledger>) {
-    let deadline = Instant::now() + PATIENCE;
     let mut at = 0;
     loop {
         assert!(Instant::now() < deadline, "no node took the request");
@@ -225,7 +266,18 @@ fn answered<T>(call: Call<T>) -> T {
 }
 
 fn deposit(nodes: &[Option<Runtime<Ledger>>], key: &str, idem: u128, amount: u64) -> (usize, u64) {
-    let (at, outcome) = ask(nodes, |node| {
+    deposit_until(nodes, key, idem, amount, Instant::now() + PATIENCE)
+}
+
+/// The same, taken by a node until `deadline`.
+fn deposit_until(
+    nodes: &[Option<Runtime<Ledger>>],
+    key: &str,
+    idem: u128,
+    amount: u64,
+    deadline: Instant,
+) -> (usize, u64) {
+    let (at, outcome) = ask(nodes, deadline, |node| {
         answered(
             node.handle()
                 .command_once(key, IdemKey(idem), Command::Deposit(amount)),
@@ -241,7 +293,12 @@ fn deposit(nodes: &[Option<Runtime<Ledger>>], key: &str, idem: u128, amount: u64
 }
 
 fn balance(nodes: &[Option<Runtime<Ledger>>], key: &str) -> (usize, u64) {
-    let (at, outcome) = ask(nodes, |node| {
+    balance_until(nodes, key, Instant::now() + PATIENCE)
+}
+
+/// The same, answered by a node until `deadline`.
+fn balance_until(nodes: &[Option<Runtime<Ledger>>], key: &str, deadline: Instant) -> (usize, u64) {
+    let (at, outcome) = ask(nodes, deadline, |node| {
         answered(node.handle().query(key, Query::Balance))
     });
     match outcome {
@@ -289,22 +346,77 @@ fn a_group_of_three_keeps_what_it_acknowledged_when_its_primary_stops() {
     assert_eq!(balance(&nodes, "alice").1, 60);
 }
 
+/// Whether the running nodes were all in one view from `before` to
+/// `after`, two readings of [`Net::views`]: the lowest view one of them had
+/// sent in at the first is the highest any had at the second. A node's view
+/// only grows and is never below one it has sent in, and a primary commits
+/// a command, or answers a query under its lease, only on
+/// acknowledgements its backups sent in its own view. So a command taken
+/// and a query answered between the two readings were both taken in that
+/// one view, whose primary is one node.
+fn one_view(nodes: &[Option<Runtime<Ledger>>], before: &[u64], after: &[u64]) -> bool {
+    let running = || (0..nodes.len()).filter(|&i| nodes[i].is_some());
+    running().map(|i| before[i]).min() == running().map(|i| after[i]).max()
+}
+
+/// Checks that a query is answered with every deposit acknowledged so far,
+/// `now`, and by the primary: the node that took a deposit, `at`, when the
+/// nodes were all in one view from `before`, read before the deposit, to
+/// the answer. A loaded machine that leaves a replica unrun for longer
+/// than its election timeout makes the group choose again, and the node
+/// that took a deposit may then no longer be the primary; a deposit of
+/// nothing, with a key of its own from `idem`, then finds the primary
+/// again, until a deposit and a query pass in one view. Returns the
+/// primary.
+fn answered_by_the_primary(
+    nodes: &[Option<Runtime<Ledger>>],
+    net: &Net,
+    mut before: Vec<u64>,
+    mut at: usize,
+    now: u64,
+    idem: &mut u128,
+) -> usize {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let (by, answer) = balance_until(nodes, "alice", deadline);
+        assert_eq!(answer, now, "a query missed an acknowledged deposit");
+        if one_view(nodes, &before, &net.views()) {
+            assert_eq!(by, at, "a node other than the primary answered a query");
+            return at;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the group never kept one view for a deposit and a query"
+        );
+        before = net.views();
+        *idem += 1;
+        let (taken, balance) = deposit_until(nodes, "alice", *idem, 0, deadline);
+        assert_eq!(balance, now);
+        at = taken;
+    }
+}
+
 #[test]
 fn a_group_under_leases_answers_queries_and_keeps_what_it_acknowledged_when_its_primary_stops() {
-    let (_net, mut nodes) = group(3, quick_leases, |_| {});
+    let net = Net::new(3);
+    net.note_views();
+    let (net, mut nodes) = group_on(net, 3, quick_leases, |_| {});
     let mut primary = 0;
+    // The keys of the deposits of nothing that find the primary again.
+    let mut idem = 1000;
     for i in 1..=10u64 {
-        let (at, now) = deposit(&nodes, "alice", u128::from(i), i);
+        let before = net.views();
+        let (at, now) = deposit_until(&nodes, "alice", u128::from(i), i, Instant::now() + SETTLE);
         assert_eq!(now, i * (i + 1) / 2);
-        primary = at;
         // Answered by the primary, with every deposit acknowledged so far.
-        assert_eq!(balance(&nodes, "alice"), (primary, now));
+        primary = answered_by_the_primary(&nodes, &net, before, at, now, &mut idem);
     }
     nodes[primary].take().unwrap().shutdown();
-    let (next, now) = deposit(&nodes, "alice", 11, 5);
+    let before = net.views();
+    let (next, now) = deposit_until(&nodes, "alice", 11, 5, Instant::now() + SETTLE);
     assert_ne!(next, primary);
     assert_eq!(now, 60, "the new primary has every acknowledged deposit");
-    assert_eq!(balance(&nodes, "alice"), (next, 60));
+    answered_by_the_primary(&nodes, &net, before, next, 60, &mut idem);
 }
 
 #[test]
