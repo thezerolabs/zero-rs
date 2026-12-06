@@ -1,8 +1,10 @@
 //! Choosing a server's certificate for a handshake takes one read of its
 //! table and allocates nothing, whether the name is in the table or not.
 //!
-//! The allocator counts every thread's allocations, so this file holds one
-//! test: another running beside it would be counted too.
+//! The allocator counts this test's own thread alone: the test harness's
+//! thread may allocate while the test runs, once it has started it. The
+//! counter is still one for the whole process, so this file holds this one
+//! test only.
 
 use zero_rs_transport::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use zero_rs_transport::{CertTable, ServerCerts};
@@ -32,7 +34,7 @@ fn choosing_a_certificate_reads_the_table_once_and_allocates_nothing() {
         certs.choose(name);
     }
     let before = certs.lookups();
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     let mut chosen = 0usize;
     for i in 0..CHOICES {
         let cert = certs.choose(names[i as usize % names.len()]);
