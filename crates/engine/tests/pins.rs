@@ -4,12 +4,12 @@
 use std::sync::{Arc, Mutex};
 
 use zr_blob::MemBlobStore;
-use zr_core::{BlobRef, BlobStore, Log, Lsn, Timestamp};
+use zr_core::{BlobRef, BlobStore, Log, LogError, LogReader, Lsn, Timestamp};
 use zr_testkit::MemLog;
 use zr_testkit::inbox::{Command, Inbox};
 
 use zero_rs_engine::{
-    BlobPinFollower, BlobPins, Caller, Engine, EngineConfig, Follower, SharedBlobStore,
+    BlobPinFollower, BlobPins, Caller, Engine, EngineConfig, EngineError, Follower, SharedBlobStore,
 };
 
 type E = Engine<Inbox, u64>;
@@ -329,4 +329,103 @@ fn a_checkpoint_behind_the_first_record_keeps_every_staged_blob_for_good() {
     assert!(store.contains(&named).unwrap());
     assert!(store.contains(&unnamed).unwrap());
     assert_eq!(pins.missing(), 0);
+}
+
+/// Where the log the test below reads is damaged.
+const DAMAGED: Lsn = Lsn(7);
+
+fn damage() -> LogError {
+    LogError::Corrupt {
+        lsn: DAMAGED,
+        detail: "batch header fails its checksum".into(),
+    }
+}
+
+/// A reader of a log damaged at [`DAMAGED`]. It reads each record before
+/// the damage whole and fails at it, as a log's own reader does at a batch
+/// that fails its checksum.
+struct Damaged(Box<dyn LogReader>);
+
+impl LogReader for Damaged {
+    fn last(&self) -> Lsn {
+        self.0.last()
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        let mut met = false;
+        let read = self.0.read(from, max, &mut |lsn, payload| {
+            if lsn >= DAMAGED {
+                met = true;
+                return Err(damage());
+            }
+            visit(lsn, payload)
+        });
+        if met { Err(damage()) } else { read }
+    }
+
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
+        self.0.release_before(lsn)
+    }
+}
+
+/// Steps `follower` until a step fails, and returns where the damage it
+/// met is.
+fn step_to_damage(follower: &mut dyn Follower) -> Lsn {
+    for _ in 0..1000 {
+        match follower.step() {
+            Ok(_) => {}
+            Err(EngineError::Log(LogError::Corrupt { lsn, .. })) => return lsn,
+            Err(other) => panic!("the follower failed otherwise: {other}"),
+        }
+    }
+    panic!("the follower never met the damage");
+}
+
+#[test]
+fn the_blobs_of_every_record_before_damage_in_the_log_are_pinned_and_none_past_it() {
+    let log = MemLog::new();
+    let mut store = MemBlobStore::new();
+    let mut e = open(&log);
+    let mut blobs = Vec::new();
+    for at in 1..=10u64 {
+        let blob = stage(&mut store, format!("message {at}").as_bytes(), 1_000);
+        deliver(&mut e, at, b"ann", blob);
+        blobs.push(blob);
+    }
+    assert_eq!(e.durable(), Lsn(10));
+    let pins = Arc::new(BlobPins::new(1));
+    let mut follower = BlobPinFollower::new(
+        Arc::new(Inbox),
+        0,
+        handle(&store),
+        Box::new(Damaged(log.reopen().reader().unwrap())),
+        pins.clone(),
+        log.reopen().first(),
+    )
+    .unwrap();
+    // Four blobs a step, so the first step reads past the records it takes
+    // before it meets the damage; the checkpoint is saved at every step.
+    follower.set_limits(1024, 4, 0);
+    let before = Lsn(DAMAGED.0 - 1);
+    assert_eq!(step_to_damage(&mut follower), DAMAGED);
+    assert_eq!(follower.pinned_to(), before);
+    assert_eq!(store.pinned(0).unwrap(), before);
+    assert_eq!(pins.pinned(), before.0);
+    let check = |store: &MemBlobStore| {
+        let unpinned = staged(store);
+        for (lsn, blob) in (1..).zip(&blobs) {
+            assert_eq!(unpinned.contains(blob), lsn >= DAMAGED.0, "record {lsn}");
+        }
+    };
+    check(&store);
+    // Tried again, it starts at the damage and pins nothing more.
+    assert_eq!(step_to_damage(&mut follower), DAMAGED);
+    assert_eq!(follower.pinned_to(), before);
+    assert_eq!(pins.pinned(), before.0);
+    check(&store);
 }

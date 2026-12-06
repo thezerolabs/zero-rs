@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use zr_base::Rng;
@@ -35,10 +35,15 @@ fn refused(outcome: &Out, code: RefusalCode) -> bool {
     outcome.refusal().is_some_and(|r| r.code == code)
 }
 
-/// A log reader that counts its reads.
+/// A log reader that counts its reads, over a log that can be made to read
+/// as damaged.
 struct Counting {
     inner: Box<dyn LogReader>,
     reads: Arc<AtomicUsize>,
+    /// Where the log is damaged, if not 0. A read takes each record before
+    /// the damage whole and fails at it, as a log's own reader does at a
+    /// batch that fails its checksum.
+    damaged: Arc<AtomicU64>,
 }
 
 impl LogReader for Counting {
@@ -53,7 +58,23 @@ impl LogReader for Counting {
         visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
     ) -> Result<Lsn, LogError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.read(from, max, visit)
+        let damaged = Lsn(self.damaged.load(Ordering::Relaxed));
+        if damaged == Lsn::ZERO {
+            return self.inner.read(from, max, visit);
+        }
+        let damage = || LogError::Corrupt {
+            lsn: damaged,
+            detail: "batch header fails its checksum".into(),
+        };
+        let mut met = false;
+        let read = self.inner.read(from, max, &mut |lsn, payload| {
+            if lsn >= damaged {
+                met = true;
+                return Err(damage());
+            }
+            visit(lsn, payload)
+        });
+        if met { Err(damage()) } else { read }
     }
 
     fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
@@ -82,6 +103,8 @@ struct Rig {
     /// Subscribers that have gone.
     gone: HashSet<u64>,
     reads: Arc<AtomicUsize>,
+    /// Where the log reads as damaged, if not 0.
+    damaged: Arc<AtomicU64>,
 }
 
 impl Rig {
@@ -93,11 +116,13 @@ impl Rig {
     fn open(log: MemLog, cfg: EngineConfig) -> Rig {
         let e: E = Engine::open(Arc::new(Ledger), (), Box::new(log.reopen()), None, cfg).unwrap();
         let reads = Arc::new(AtomicUsize::new(0));
+        let damaged = Arc::new(AtomicU64::new(0));
         let readers: Vec<Box<dyn LogReader>> = (0..2)
             .map(|_| {
                 Box::new(Counting {
                     inner: e.reader().unwrap(),
                     reads: reads.clone(),
+                    damaged: damaged.clone(),
                 }) as Box<dyn LogReader>
             })
             .collect();
@@ -114,6 +139,7 @@ impl Rig {
             full: HashSet::new(),
             gone: HashSet::new(),
             reads,
+            damaged,
         }
     }
 
@@ -760,6 +786,36 @@ fn a_history_released_while_it_is_read_ends_with_lagged() {
     rig.settle();
     let got = rig.got(1);
     assert_eq!(got.last(), Some(&lagged(b"a", 800)));
+    assert_eq!(rig.e.stats().subscriptions, 0, "nothing is left behind");
+}
+
+#[test]
+fn a_catch_up_over_a_damaged_log_hands_out_every_item_before_the_damage_then_lags() {
+    let mut rig = Rig::new(EngineConfig::default());
+    rig.write(b"a", 40);
+    rig.damaged.store(17, Ordering::Relaxed);
+    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.settle();
+    let got = rig.got(1);
+    assert!(got.len() >= 2, "{got:?}");
+    assert_eq!(got[0], subscribed(0));
+    // Nothing after the last record before the damage was handed out.
+    assert_eq!(got[got.len() - 1], lagged(b"a", 16), "{got:?}");
+    let items: Vec<Lsn> = got[1..got.len() - 1]
+        .iter()
+        .map(|outcome| match outcome {
+            Outcome::Push { position, .. } => position.lsn,
+            other => panic!("an item was due, not {other:?}"),
+        })
+        .collect();
+    let before: Vec<Lsn> = rig
+        .written(b"a", Lsn(0))
+        .into_iter()
+        .map(|(lsn, _)| lsn)
+        .filter(|lsn| *lsn < Lsn(17))
+        .collect();
+    assert_eq!(before.len(), 16);
+    assert_eq!(items, before, "every record before the damage, once each");
     assert_eq!(rig.e.stats().subscriptions, 0, "nothing is left behind");
 }
 

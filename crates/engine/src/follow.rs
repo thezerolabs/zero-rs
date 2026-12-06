@@ -1229,3 +1229,112 @@ pub fn view_checkpoint(view: &SharedView) -> Lsn {
         None => lock(view).checkpoint(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A log of `last` records, damaged at `damaged`. A read visits each
+    /// record before the damage whole, then fails at it, as a log's reader
+    /// does at a batch that fails its checksum.
+    struct Damaged {
+        last: u64,
+        damaged: u64,
+    }
+
+    impl LogReader for Damaged {
+        fn last(&self) -> Lsn {
+            Lsn(self.last)
+        }
+
+        fn read(
+            &mut self,
+            from: Lsn,
+            max: usize,
+            visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+        ) -> Result<Lsn, LogError> {
+            let mut at = from.0;
+            while at <= self.last && at - from.0 < max as u64 {
+                if at == self.damaged {
+                    return Err(LogError::Corrupt {
+                        lsn: Lsn(at),
+                        detail: "batch header fails its checksum".into(),
+                    });
+                }
+                visit(Lsn(at), &at.to_le_bytes())?;
+                at += 1;
+            }
+            Ok(Lsn(at))
+        }
+
+        fn release_before(&mut self, _: Lsn) -> Result<(), LogError> {
+            Ok(())
+        }
+    }
+
+    /// Where the damage a read met is.
+    fn damage_of(read: Result<Lsn, EngineError>) -> Lsn {
+        match read {
+            Err(EngineError::Log(LogError::Corrupt { lsn, .. })) => lsn,
+            other => panic!("expected the damage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_read_that_meets_damage_keeps_the_records_before_it_and_the_next_read_meets_it() {
+        let mut log = Damaged {
+            last: 40,
+            damaged: 17,
+        };
+        let mut taken = Vec::new();
+        let read = read_records(&mut log, Lsn(1), 100, |lsn, _| {
+            taken.push(lsn.0);
+            Ok(())
+        });
+        assert!(matches!(read, Ok(Lsn(17))), "{read:?}");
+        assert_eq!(taken, (1..17).collect::<Vec<u64>>());
+        // The next read starts at the damage: it takes nothing, and fails.
+        taken.clear();
+        let read = read_records(&mut log, Lsn(17), 100, |lsn, _| {
+            taken.push(lsn.0);
+            Ok(())
+        });
+        assert_eq!(damage_of(read), Lsn(17));
+        assert!(taken.is_empty());
+    }
+
+    #[test]
+    fn a_read_that_ends_before_the_damage_is_an_ordinary_read() {
+        let mut log = Damaged {
+            last: 40,
+            damaged: 17,
+        };
+        let read = read_records(&mut log, Lsn(1), 16, |_, _| Ok(()));
+        assert!(matches!(read, Ok(Lsn(17))), "{read:?}");
+        let read = read_records(&mut log, Lsn(1), 10, |_, _| Ok(()));
+        assert!(matches!(read, Ok(Lsn(11))), "{read:?}");
+    }
+
+    #[test]
+    fn a_failure_of_the_visitor_fails_the_read_whatever_it_took_before() {
+        let mut log = Damaged {
+            last: 40,
+            damaged: 17,
+        };
+        let mut taken = Vec::new();
+        let read = read_records(&mut log, Lsn(1), 100, |lsn, _| {
+            if lsn == Lsn(10) {
+                return Err(EngineError::Store(StoreError::Invalid("half taken".into())));
+            }
+            taken.push(lsn.0);
+            Ok(())
+        });
+        // The visitor may hold part of the record it failed on, so its
+        // error is the read's, and no position comes back.
+        assert!(
+            matches!(&read, Err(EngineError::Store(StoreError::Invalid(why))) if why == "half taken"),
+            "{read:?}"
+        );
+        assert_eq!(taken, (1..10).collect::<Vec<u64>>());
+    }
+}

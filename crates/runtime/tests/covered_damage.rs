@@ -7,9 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zero_rs_runtime::{Builder, DirStorage, Handle, Outcome, Runtime, RuntimeError};
-use zr_core::{Committed, Log, LogError, Lsn, PartitionId, Sink, SinkError};
+use zr_core::{
+    Committed, Log, LogError, Lsn, PartitionId, Projection, Sink, SinkError, Timestamp, ViewBatch,
+    ViewStore,
+};
 use zr_io::{Faults, SimClock, SimDisk};
-use zr_testkit::ledger::{Command, Ledger};
+use zr_store::MemViewStore;
+use zr_testkit::ledger::{Command, Fact, Ledger};
 use zr_wal::{Wal, WalConfig};
 
 /// The longest a test waits for what should come much sooner.
@@ -333,6 +337,26 @@ fn a_start_from_a_snapshot_one_record_short_of_the_last_segment_is_refused_as_be
     assert_refused_as_the_open_is(&disk, NONE_DUE);
 }
 
+/// The first position of segment `name`.
+fn first_of(disk: &SimDisk, name: &str) -> u64 {
+    headed(disk)
+        .into_iter()
+        .find(|(segment, _)| segment == name)
+        .unwrap()
+        .1
+}
+
+/// What health says of follower `name` of partition 0: the error its last
+/// step met, if it failed.
+fn said(handle: &Handle<Ledger>, name: &str) -> Option<String> {
+    handle
+        .health()
+        .followers
+        .into_iter()
+        .find(|(partition, follower, _)| *partition == 0 && follower == name)
+        .map(|(_, _, error)| error)
+}
+
 /// A sink that keeps the positions it is given, and says it has got as far
 /// as the last of them.
 struct Kept(Arc<Mutex<Vec<u64>>>);
@@ -359,11 +383,7 @@ fn a_sink_that_reaches_into_the_reported_segment_is_given_the_damage_as_an_error
     let (last, last_first) = written(&disk);
     snapshot_at(&disk, last_first - 1, last);
     let damaged = damage_before_last(&disk);
-    let damaged_first = headed(&disk)
-        .into_iter()
-        .find(|(name, _)| *name == damaged)
-        .unwrap()
-        .1;
+    let damaged_first = first_of(&disk, &damaged);
     let delivered = Arc::new(Mutex::new(Vec::new()));
     let kept = delivered.clone();
     // The sink has got nowhere: it needs the log from its first record.
@@ -378,27 +398,83 @@ fn a_sink_that_reaches_into_the_reported_segment_is_given_the_damage_as_an_error
     assert_eq!(handle.health().log_damage.len(), 1);
     // What health says of the sink: the log's error, which names where in
     // the log the damage is.
-    let said = |handle: &Handle<Ledger>| {
-        handle
-            .health()
-            .followers
-            .into_iter()
-            .find(|(partition, name, _)| *partition == 0 && name == "kept")
-            .map(|(_, _, error)| error)
-    };
     let stopped = format!("log corrupt at {damaged_first}: batch header fails its checksum");
-    wait_for("the sink to meet the damage", || said(&handle).is_some());
-    assert_eq!(said(&handle), Some(stopped.clone()));
+    wait_for("the sink to meet the damage", || {
+        said(&handle, "kept").is_some()
+    });
+    assert_eq!(said(&handle, "kept"), Some(stopped.clone()));
     // Commands after the start are not given to it either: it is tried
     // again from where it got to, and meets the damage again.
     let after = deposit(&handle, "after");
     assert!(after > last);
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(said(&handle), Some(stopped));
+    assert_eq!(said(&handle, "kept"), Some(stopped));
+    // It was given every record before the damage, once each and in
+    // order, and none past it.
     let seen = delivered.lock().unwrap().clone();
-    assert!(
-        seen.iter().all(|lsn| *lsn < damaged_first),
-        "the sink was given records at or past {damaged_first}: {seen:?}"
-    );
+    assert_eq!(seen, (1..damaged_first).collect::<Vec<u64>>());
+    runtime.shutdown();
+}
+
+/// Puts the position of every record with a fact into its view, as the key.
+struct Positions;
+
+impl Projection<Ledger> for Positions {
+    fn name(&self) -> &str {
+        "positions"
+    }
+
+    fn project(&mut self, lsn: Lsn, _: Timestamp, _: &[u8], _: &Fact, out: &mut ViewBatch) {
+        out.put(lsn.0.to_be_bytes().to_vec(), Vec::new());
+    }
+}
+
+#[test]
+fn a_view_that_reaches_into_the_reported_segment_takes_every_record_before_the_damage() {
+    let disk = disk();
+    let (last, last_first) = written(&disk);
+    snapshot_at(&disk, last_first - 1, last);
+    let damaged = damage_before_last(&disk);
+    let damaged_first = first_of(&disk, &damaged);
+    // The view has got nowhere: it needs the log from its first record.
+    let runtime = match builder(&disk, NONE_DUE, false)
+        .view(|_| {
+            Ok((
+                Box::new(Positions) as Box<dyn Projection<Ledger>>,
+                Box::new(MemViewStore::new()) as Box<dyn ViewStore>,
+            ))
+        })
+        .start()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => panic!("the start was refused: {e:?}"),
+    };
+    let handle = runtime.handle();
+    let view = handle.view("positions").expect("the view is there");
+    let stopped = format!("log corrupt at {damaged_first}: batch header fails its checksum");
+    wait_for("the view to meet the damage", || {
+        said(&handle, "positions").is_some()
+    });
+    assert_eq!(said(&handle, "positions"), Some(stopped.clone()));
+    // It took every record before the damage, and stopped there.
+    let held = || {
+        let mut held = Vec::new();
+        view.scan(0, b"", |key, _| {
+            held.push(u64::from_be_bytes(key.try_into().unwrap()));
+            true
+        })
+        .unwrap();
+        held
+    };
+    let before: Vec<u64> = (1..damaged_first).collect();
+    assert_eq!(view.checkpoint(0).unwrap(), Lsn(damaged_first - 1));
+    assert_eq!(held(), before);
+    // Commands after the start are not taken either.
+    let after = deposit(&handle, "after");
+    assert!(after > last);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(said(&handle, "positions"), Some(stopped));
+    assert_eq!(view.checkpoint(0).unwrap(), Lsn(damaged_first - 1));
+    assert_eq!(held(), before);
     runtime.shutdown();
 }

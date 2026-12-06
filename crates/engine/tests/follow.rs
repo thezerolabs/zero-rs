@@ -7,15 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use zr_base::Rng;
 use zr_core::{
-    Committed, Log, LogReader, Lsn, PartitionId, Projection, Sink, SinkError, SnapshotStore,
-    StoreError, Timestamp, ViewBatch, ViewStore,
+    Committed, Log, LogError, LogReader, Lsn, PartitionId, Projection, Sink, SinkError,
+    SnapshotStore, StoreError, Timestamp, ViewBatch, ViewStore,
 };
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Command, Fact, Ledger};
 
 use zero_rs_engine::{
-    Caller, Core, Engine, EngineConfig, Follower, Replica, SharedView, SinkFollower, ViewFollower,
-    view_checkpoint, view_get, view_scan,
+    Caller, Core, Engine, EngineConfig, EngineError, Follower, Replica, SharedView, SinkFollower,
+    ViewFollower, view_checkpoint, view_get, view_scan,
 };
 
 type E = Engine<Ledger, u64>;
@@ -894,4 +894,171 @@ fn a_sink_is_delivered_every_record_in_order_and_a_failed_batch_again() {
         })
         .unwrap();
     assert_eq!(*seen, want);
+}
+
+// ---- a log damaged partway
+
+/// Where the log the tests below read is damaged.
+const DAMAGED: Lsn = Lsn(17);
+
+/// The last record before the damage.
+const BEFORE: Lsn = Lsn(DAMAGED.0 - 1);
+
+/// A reader of a log damaged at [`DAMAGED`]. It reads each record before
+/// the damage whole and fails at it, as a log's own reader does at a batch
+/// that fails its checksum.
+struct Damaged(Box<dyn LogReader>);
+
+fn damage() -> LogError {
+    LogError::Corrupt {
+        lsn: DAMAGED,
+        detail: "batch header fails its checksum".into(),
+    }
+}
+
+impl LogReader for Damaged {
+    fn last(&self) -> Lsn {
+        self.0.last()
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        let mut met = false;
+        let read = self.0.read(from, max, &mut |lsn, payload| {
+            if lsn >= DAMAGED {
+                met = true;
+                return Err(damage());
+            }
+            visit(lsn, payload)
+        });
+        if met { Err(damage()) } else { read }
+    }
+
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
+        self.0.release_before(lsn)
+    }
+}
+
+fn damaged(log: &MemLog) -> Box<dyn LogReader> {
+    Box::new(Damaged(log.reopen().reader().unwrap()))
+}
+
+/// A log written well past the damage.
+fn written_past_the_damage(seed: u64) -> MemLog {
+    let log = MemLog::new();
+    let mut e = open(&log, None);
+    work(&mut e, &mut Rng::new(seed), 200);
+    assert!(e.durable() > DAMAGED, "{:?}", e.durable());
+    log
+}
+
+/// Steps `follower` until a step fails, and returns where the damage it
+/// met is.
+fn step_to_damage(follower: &mut dyn Follower) -> Lsn {
+    for _ in 0..10_000 {
+        match follower.step() {
+            Ok(_) => {}
+            Err(EngineError::Log(LogError::Corrupt { lsn, .. })) => return lsn,
+            Err(other) => panic!("{} failed otherwise: {other}", follower.name()),
+        }
+    }
+    panic!("{} never met the damage", follower.name());
+}
+
+#[test]
+fn a_sink_over_a_damaged_log_is_given_every_record_before_the_damage_then_fails_there() {
+    let log = written_past_the_damage(8);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut f = SinkFollower::new(
+        0,
+        Box::new(Collect {
+            seen: seen.clone(),
+            position: Arc::new(AtomicU64::new(0)),
+            fail: Arc::new(AtomicU32::new(0)),
+        }),
+        damaged(&log),
+    );
+    let given = || -> Vec<Lsn> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|(lsn, _, _)| *lsn)
+            .collect()
+    };
+    let before: Vec<Lsn> = (1..DAMAGED.0).map(Lsn).collect();
+    assert_eq!(step_to_damage(&mut f), DAMAGED);
+    assert_eq!(given(), before, "every record before the damage, once each");
+    assert_eq!(f.settled(), BEFORE);
+    // Tried again, it starts at the damage and is given nothing more.
+    assert_eq!(step_to_damage(&mut f), DAMAGED);
+    assert_eq!(given(), before);
+    assert_eq!(f.settled(), BEFORE);
+}
+
+/// The position of an entry of [`Movements`].
+fn position_of(entry: &[u8]) -> u64 {
+    std::str::from_utf8(&entry[entry.len() - 8..])
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn a_view_over_a_damaged_log_takes_every_record_before_the_damage_then_fails_there() {
+    let log = written_past_the_damage(9);
+    let store = SharedView::new(Box::new(View::default()));
+    let shown = Arc::new(AtomicU64::new(0));
+    let mut f = ViewFollower::new(
+        Arc::new(Ledger),
+        Box::new(Movements { shown }),
+        store.clone(),
+        damaged(&log),
+    );
+    assert_eq!(step_to_damage(&mut f), DAMAGED);
+    assert_eq!(view_checkpoint(&store), BEFORE);
+    assert_eq!(f.settled(), BEFORE);
+    let (all, _) = movements_in(&log);
+    let want: BTreeMap<Vec<u8>, Vec<u8>> = all
+        .into_iter()
+        .filter(|(entry, _)| position_of(entry) <= BEFORE.0)
+        .collect();
+    assert!(!want.is_empty());
+    let held = || {
+        let mut held = BTreeMap::new();
+        view_scan(&store, b"", &mut |k, v| {
+            held.insert(k.to_vec(), v.to_vec());
+            true
+        })
+        .unwrap();
+        held
+    };
+    assert_eq!(
+        held(),
+        want,
+        "the view holds what the records before the damage say"
+    );
+    // Tried again, it starts at the damage and takes nothing more.
+    assert_eq!(step_to_damage(&mut f), DAMAGED);
+    assert_eq!(view_checkpoint(&store), BEFORE);
+    assert_eq!(held(), want);
+}
+
+#[test]
+fn a_replica_over_a_damaged_log_applies_every_record_before_the_damage_then_fails_there() {
+    let log = written_past_the_damage(10);
+    let snaps = Snaps::default();
+    let cfg = EngineConfig::default();
+    let core = Core::new(Arc::new(Ledger), 0, cfg.idem_entries, cfg.idem_bytes);
+    let mut r = Replica::new(core, damaged(&log), Box::new(snaps.clone()), 5);
+    assert_eq!(step_to_damage(&mut r), DAMAGED);
+    assert_eq!(r.core().applied(), BEFORE);
+    // A snapshot every five records: the last before the damage is at 15.
+    assert_eq!(r.newest(), Lsn(15));
+    assert_eq!(step_to_damage(&mut r), DAMAGED);
+    assert_eq!(r.core().applied(), BEFORE);
+    assert_eq!(r.newest(), Lsn(15));
 }
