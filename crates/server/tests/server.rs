@@ -1216,9 +1216,16 @@ fn connections_are_served_by_every_edge() {
 /// from the system's table of TCP sockets.
 #[cfg(target_os = "linux")]
 fn listening_sockets(port: u16) -> Vec<u64> {
-    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    listening_in(&std::fs::read_to_string("/proc/net/tcp").unwrap(), port)
+}
+
+/// The inodes of the sockets listening on `port` of the loopback interface
+/// in `table`, a text in the form of `/proc/net/tcp`, each once: a table read
+/// while sockets are made and closed can list a socket twice.
+#[cfg(target_os = "linux")]
+fn listening_in(table: &str, port: u16) -> Vec<u64> {
     let local = format!("0100007F:{port:04X}");
-    table
+    let mut inodes: Vec<u64> = table
         .lines()
         .skip(1)
         .filter_map(|line| {
@@ -1230,7 +1237,10 @@ fn listening_sockets(port: u16) -> Vec<u64> {
             }
             fields.get(9)?.parse().ok()
         })
-        .collect()
+        .collect();
+    inodes.sort_unstable();
+    inodes.dedup();
+    inodes
 }
 
 /// The inodes of the sockets this process holds a descriptor of.
@@ -1247,6 +1257,22 @@ fn sockets_held() -> Vec<u64> {
             inode.parse().ok()
         })
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_the_table_lists_twice_is_counted_once() {
+    let listener = std::net::TcpListener::bind(local()).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    let once = listening_in(&table, port);
+    assert_eq!(once.len(), 1, "{once:?}");
+    // Each row listed twice, as a table read while it changed once listed
+    // the rows of a port.
+    let (_, rows) = table.split_once('\n').unwrap();
+    let twice = format!("{table}{rows}");
+    assert_eq!(listening_in(&twice, port), once);
+    drop(listener);
 }
 
 #[cfg(target_os = "linux")]
