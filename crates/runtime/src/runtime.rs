@@ -1391,6 +1391,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         left_running: shared.left_running.load(Ordering::SeqCst),
         windows,
         stuck_timers,
+        peers_refused: Vec::new(),
     }
 }
 
@@ -1521,6 +1522,20 @@ pub struct Health {
     /// dropped 100 times in a row, by partition and id. They are tried
     /// again, and leave the list when one runs.
     pub stuck_timers: Vec<(PartitionId, u64)>,
+    /// The peers this replica's links have refused since the start because
+    /// they place keys otherwise ([`Inbound::peer_refused`]): each named
+    /// once, by where it connected from, the replica it proved it is over
+    /// links that prove it, and how each side places keys; the latest 16,
+    /// oldest first. Such a peer takes no part in the group until it is
+    /// given the group's number of partitions and routing seed, and, if it
+    /// recorded others in its storage, a new storage.
+    ///
+    /// It does not make the runtime unhealthy: the rest of the group goes on
+    /// without such a peer, and over plain links whoever can reach this
+    /// node's port can send what such a peer sends.
+    ///
+    /// [`Inbound::peer_refused`]: crate::Inbound::peer_refused
+    pub peers_refused: Vec<String>,
 }
 
 impl Health {

@@ -302,6 +302,7 @@ mod tests {
             left_running: 0,
             windows: Vec::new(),
             stuck_timers: Vec::new(),
+            peers_refused: Vec::new(),
         }
     }
 

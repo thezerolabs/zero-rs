@@ -78,12 +78,57 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use zr_core::RoutingSeed;
 
-/// Where a node's links hand the messages that arrive.
+/// Where a node's links hand the messages that arrive, and what they ask of
+/// the node: how it places keys, and whom to name when a peer places them
+/// otherwise.
 pub trait Inbound: Send + Sync + 'static {
     /// Takes one message as it arrived. It must not block: a message that
     /// finds no room is dropped.
     fn deliver(&self, message: Bytes);
+
+    /// How this node places keys, which its links tell each peer as they
+    /// connect to it, and hold each peer that connects to them to. A
+    /// runtime gives its number of partitions and its routing seed's
+    /// fingerprint. The default, [`KeyPlacement::default`], is for links
+    /// tried alone, with no runtime behind them: it agrees only with itself.
+    fn placement(&self) -> KeyPlacement {
+        KeyPlacement::default()
+    }
+
+    /// A peer that connected and was refused because it places keys
+    /// otherwise, named in `why`: where it connected from, the replica it
+    /// proved it is if it did, and how each of the two places keys. It
+    /// must not block. The default does nothing; a runtime lists what it
+    /// is told in [`Health::peers_refused`](crate::Health::peers_refused).
+    fn peer_refused(&self, why: String) {
+        let _ = why;
+    }
+}
+
+/// How a node places keys on its partitions: their number, and the
+/// fingerprint of the routing seed that chooses a key's partition
+/// ([`RoutingSeed::fingerprint`]), never the seed. Two replicas of a group
+/// that place keys otherwise would hold a key in different partitions, so
+/// their links refuse each other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct KeyPlacement {
+    /// The number of partitions.
+    pub partitions: u32,
+    /// The fingerprint of the routing seed.
+    pub fingerprint: u64,
+}
+
+impl KeyPlacement {
+    /// How a node with `partitions` partitions, whose keys `seed` places,
+    /// places keys.
+    pub fn new(partitions: u32, seed: RoutingSeed) -> KeyPlacement {
+        KeyPlacement {
+            partitions,
+            fingerprint: seed.fingerprint(),
+        }
+    }
 }
 
 /// The links of one node to the other replicas of its group.
@@ -324,6 +369,11 @@ pub struct LinkStats {
     /// certificate, a record or a name this node would not take is
     /// [`refused`](Self::refused).
     pub abandoned: u64,
+    /// Of [`refused`](Self::refused), the connections whose peer places
+    /// keys otherwise than this node: its hello names another number of
+    /// partitions, or another routing seed. Each is named to the node
+    /// ([`Inbound::peer_refused`]).
+    pub misplaced: u64,
     /// Connections from a peer's address taken into the slots kept for the
     /// group's replicas ([`LinkConfig::reserved_for_proven`]), because the
     /// room for connections not yet proven was full, or their address held
@@ -788,6 +838,7 @@ impl TcpLinks {
             refused: s.refused.load(Ordering::Relaxed),
             refused_per_address: s.refused_per_address.load(Ordering::Relaxed),
             abandoned: s.abandoned.load(Ordering::Relaxed),
+            misplaced: 0,
             taken_into_reserve: s.taken_into_reserve.load(Ordering::Relaxed),
             inbound,
             inbound_unproven,

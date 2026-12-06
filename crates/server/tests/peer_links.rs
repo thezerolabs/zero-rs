@@ -12,8 +12,8 @@ use bytes::Bytes;
 use zero_rs_server::{PeerTls, ServerError, TlsLinks, TlsSettings};
 use zr_core::{IdemKey, RefusalCode};
 use zr_runtime::{
-    GroupConfig, Inbound, LinkConfig, LinkStats, Outcome, PeerLinks, ReplicaConfig, Runtime,
-    TcpLinks,
+    GroupConfig, Inbound, KeyPlacement, LinkConfig, LinkStats, Outcome, PeerLinks, ReplicaConfig,
+    Runtime, TcpLinks,
 };
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
 use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -21,6 +21,9 @@ use zr_transport::rustls;
 
 /// The routing seed of the groups these tests start.
 const GROUP_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([7; 16]);
+
+/// A routing seed other than the group's.
+const OTHER_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([9; 16]);
 
 const MS: u64 = 1_000_000;
 
@@ -1237,6 +1240,185 @@ fn a_group_of_three_over_tls_on_one_machine_decides_for_every_partition() {
         // not counted here.
         assert_eq!(stats.refused, 0, "{stats:?}");
     }
+}
+
+/// A node's side of its links that places keys as it is made to, and keeps
+/// what arrives and what it is told of the peers it refused.
+struct Placed {
+    placement: KeyPlacement,
+    got: Collect,
+    refused: Mutex<Vec<String>>,
+}
+
+impl Placed {
+    fn new(placement: KeyPlacement) -> Arc<Placed> {
+        Arc::new(Placed {
+            placement,
+            got: Collect::default(),
+            refused: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn refused(&self) -> Vec<String> {
+        self.refused.lock().unwrap().clone()
+    }
+}
+
+impl Inbound for Placed {
+    fn deliver(&self, message: Bytes) {
+        self.got.deliver(message);
+    }
+
+    fn placement(&self) -> KeyPlacement {
+        self.placement
+    }
+
+    fn peer_refused(&self, why: String) {
+        self.refused.lock().unwrap().push(why);
+    }
+}
+
+/// What a test names a seed by: the hex of its fingerprint.
+fn hex(seed: zr_core::RoutingSeed) -> String {
+    format!("{:016x}", seed.fingerprint())
+}
+
+#[test]
+fn tls_links_whose_nodes_place_keys_otherwise_carry_nothing_and_say_which() {
+    let ours = Authority::new("ours");
+    let by_seed = (
+        KeyPlacement::new(4, GROUP_SEED),
+        KeyPlacement::new(4, OTHER_SEED),
+        [hex(GROUP_SEED), hex(OTHER_SEED)],
+    );
+    let by_count = (
+        KeyPlacement::new(4, GROUP_SEED),
+        KeyPlacement::new(8, GROUP_SEED),
+        ["4 partitions".to_string(), "8 partitions".to_string()],
+    );
+    for (a, b, names) in [by_seed, by_count] {
+        let mut group = Group::new();
+        group.hold();
+        let la = group.links(0, ours.peer(0), LinkConfig::default());
+        let lb = group.links(1, ours.peer(1), LinkConfig::default());
+        let (na, nb) = (Placed::new(a), Placed::new(b));
+        la.start(na.clone()).unwrap();
+        lb.start(nb.clone()).unwrap();
+        // Long enough for each to dial the other a few times.
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            la.send(1, message(0, 1));
+            lb.send(0, message(1, 1));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(na.got.count(), 0, "replica 0 took a message");
+        assert_eq!(nb.got.count(), 0, "replica 1 took a message");
+        // No connection was made, and a refused setup is a failed one,
+        // after which the pause before the next dial doubles from 10 ms.
+        for links in [&la, &lb] {
+            let stats = links.stats();
+            assert_eq!((stats.connects, stats.sent), (0, 0), "{stats:?}");
+            assert!(stats.failed <= 10, "{stats:?}");
+        }
+        wait_for(|| {
+            !na.refused().is_empty()
+                && !nb.refused().is_empty()
+                && la.stats().misplaced > 0
+                && lb.stats().misplaced > 0
+        });
+        // Each names the replica its setup proved, and both placements.
+        for (node, peer) in [(&na, "replica 1"), (&nb, "replica 0")] {
+            let why = &node.refused()[0];
+            assert!(why.contains(peer), "{why}");
+            for name in &names {
+                assert!(why.contains(name.as_str()), "{why}");
+            }
+        }
+        for links in [&la, &lb] {
+            let stats = links.stats();
+            assert_eq!(stats.received, 0, "{stats:?}");
+        }
+        la.stop();
+        lb.stop();
+    }
+}
+
+#[test]
+fn a_replica_given_another_seed_on_an_empty_directory_starts_and_every_link_to_it_is_refused_by_name()
+ {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    group.hold();
+    let root = std::env::temp_dir().join(format!("zr-other-seed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut links = Vec::new();
+    // Replica 2 is given another seed than the others, on a directory of
+    // its own that is empty: nothing at its start can tell.
+    let nodes: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let tls = Arc::new(group.links(usize::from(me), ours.peer(me), LinkConfig::default()));
+            links.push(tls.clone());
+            let seed = if me == 2 { OTHER_SEED } else { GROUP_SEED };
+            let mut cfg = GroupConfig::new(11, me, 3, seed);
+            cfg.new_group = true;
+            cfg.tune = quick;
+            let builder = Runtime::builder(Ledger).partitions(4);
+            let builder = if me == 2 {
+                builder.dir(&root)
+            } else {
+                builder.memory()
+            };
+            builder.group(cfg, tls).start().unwrap()
+        })
+        .collect();
+    // It records the seed it was given, with its number of partitions.
+    let recorded = std::fs::read_to_string(root.join("partitions")).unwrap();
+    assert_eq!(
+        recorded,
+        format!("4\nseed siphash-1-3 {}\n", "09".repeat(16))
+    );
+
+    // The other two decide without it, for every partition.
+    let (two, _) = nodes.split_at(2);
+    let mut keys = Vec::new();
+    for partition in 0..4 {
+        let handle = two[0].handle();
+        let its = (0..)
+            .map(|i| format!("key-{i}"))
+            .filter(|key| handle.partition_of(key.as_bytes()) == partition);
+        keys.extend(its.take(1));
+    }
+    for (i, key) in keys.iter().enumerate() {
+        assert_eq!(deposit(two, key, i as u128 + 1, 5), 5);
+    }
+
+    // Each side refuses the other's connections, and names it and both
+    // seeds.
+    let told = |node: &Runtime<Ledger>| node.handle().health().peers_refused;
+    wait_for(|| nodes.iter().all(|node| !told(node).is_empty()));
+    // Each refused peer is named once, however often it dials.
+    wait_for(|| links[..2].iter().all(|tls| tls.stats().misplaced >= 2));
+    for node in two {
+        let told = told(node);
+        assert_eq!(told.len(), 1, "{told:?}");
+        let why = &told[0];
+        assert!(why.contains("replica 2"), "{why}");
+        assert!(why.contains(&hex(OTHER_SEED)), "{why}");
+        assert!(why.contains(&hex(GROUP_SEED)), "{why}");
+    }
+    let told = told(&nodes[2]);
+    assert!(told.len() <= 2, "{told:?}");
+    for why in &told {
+        assert!(why.contains(&hex(GROUP_SEED)), "{why}");
+        assert!(why.contains(&hex(OTHER_SEED)), "{why}");
+    }
+    // A refused peer does not make a node unhealthy.
+    assert!(nodes[0].handle().health().is_ok());
+    drop(nodes);
+    for tls in links {
+        assert!(tls.stats().misplaced > 0, "{:?}", tls.stats());
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn peer_tls(
