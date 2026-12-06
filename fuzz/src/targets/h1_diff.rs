@@ -279,7 +279,7 @@ fn as_read(request: &HttpRequest) -> Request {
 }
 
 impl HttpHandler for Recorder {
-    fn body_limit(&self, head: &HttpRequest) -> usize {
+    fn body_limit(&self, _stream: u64, head: &HttpRequest) -> usize {
         self.requests().push(as_read(head));
         usize::MAX
     }

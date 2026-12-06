@@ -15,10 +15,10 @@
 //!
 //! Opening allocates once at most, for the plaintext, whatever it is given.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use zr_seal::envelope::{self, OVERHEAD};
-use zr_seal::{Algorithm, CounterNonces, KeyRing, Kind, NONCE_LEN, OpenError};
+use zr_seal::{Algorithm, KeyRing, Kind, NONCE_LEN, NonceSource, OpenError};
 
 use crate::input::{Input, Script};
 use crate::work::{Linear, counted};
@@ -147,13 +147,24 @@ fn seal(id: u32, nonce: [u8; NONCE_LEN], kind: Kind, plain: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     envelope::seal(
         &rings()[at],
-        &CounterNonces::new(nonce),
+        &Given(Mutex::new(Some(nonce))),
         kind,
         plain,
         &mut out,
     )
     .expect("a plaintext of the input's length seals");
     out
+}
+
+/// The one nonce the input names, given once and then none: the seal
+/// crate's own source takes a seed only from inside its crate, and the
+/// first nonce it gave was its seed, so the sealed bytes are the same.
+struct Given(Mutex<Option<[u8; NONCE_LEN]>>);
+
+impl NonceSource for Given {
+    fn next_nonce(&self) -> Option<[u8; NONCE_LEN]> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
 }
 
 /// Opens `bytes` as `kind` with the ring that holds both keys, and holds
