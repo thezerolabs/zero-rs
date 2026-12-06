@@ -13376,6 +13376,98 @@ mod tests {
         }
     }
 
+    /// Wraps a log directory so its `park` subdirectory succeeds on its initial
+    /// pre-walk `sync()` at boot and then arms `fail_next_dir_syncs_in` for the
+    /// subsequent post-walk `Io::ParkSync`.
+    struct ArmParkSyncFail {
+        inner: Arc<dyn Dir>,
+        disk: SimDisk,
+        is_park: bool,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl ArmParkSyncFail {
+        fn wrap_log(disk: &SimDisk) -> Arc<dyn Dir> {
+            Arc::new(Self {
+                inner: disk.dir(LOG),
+                disk: disk.clone(),
+                is_park: false,
+                armed: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl Dir for ArmParkSyncFail {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.inner.list()
+        }
+
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.inner.open(name)
+        }
+
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.inner.create(name)
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.inner.remove(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            let res = self.inner.sync();
+            if self.is_park && res.is_ok() && !self.armed.swap(true, Ordering::SeqCst) {
+                self.disk.fail_next_dir_syncs_in(PARKED, 8);
+            }
+            res
+        }
+
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            let sub = self.inner.subdir(name)?;
+            if !self.is_park && name == PARK {
+                Ok(Arc::new(Self {
+                    inner: sub,
+                    disk: self.disk.clone(),
+                    is_park: true,
+                    armed: std::sync::atomic::AtomicBool::new(false),
+                }))
+            } else {
+                Ok(sub)
+            }
+        }
+
+        fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+            self.inner.open_subdir(name)
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+            self.inner.begin_prepare(name, len)
+        }
+
+        fn lock(&self, name: &str) -> io::Result<Option<zr_io::DirLock>> {
+            self.inner.lock(name)
+        }
+
+        fn lock_anywhere(
+            &self,
+            name: &str,
+        ) -> io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+    }
+
     #[test]
     fn a_boot_relabel_copy_of_a_marked_park_entry_marks_the_new_name_before_rename() {
         use crate::batches::mark::{MARK_COPY_B, encode_mark_sector, read_mark};
@@ -13409,9 +13501,8 @@ mod tests {
             drop(mf);
             park.sync().unwrap();
 
-            disk.fail_next_dir_syncs_in(PARKED, 8);
             let shape = Shape::new(UNIT as u32, 16, SECRET, 9).unwrap();
-            let res = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape);
+            let res = SegmentStore::boot(ArmParkSyncFail::wrap_log(&disk), disk.dir(META), shape);
             disk.fail_next_dir_syncs_in(PARKED, 0);
             assert!(
                 res.is_err(),
@@ -13887,10 +13978,13 @@ mod tests {
             drop(mf);
             park.sync().unwrap();
 
-            disk.fail_next_dir_syncs_in(PARKED, 8);
             let shape = Shape::new(UNIT as u32, 16, SECRET, 9).unwrap();
-            assert!(SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape).is_err());
+            assert!(
+                SegmentStore::boot(ArmParkSyncFail::wrap_log(&disk), disk.dir(META), shape)
+                    .is_err()
+            );
             disk.fail_next_dir_syncs_in(PARKED, 0);
+            assert!(parked_bytes(&disk, 7).is_some());
             assert!(read_mark(&*park).unwrap().set.contains(&7));
             forgotten += u64::from(!disk.durable_names(PARKED).contains(&batch_file(7)));
 
@@ -14083,7 +14177,11 @@ mod tests {
             seg1.sync().unwrap();
         }
         {
-            let mut seg2 = log.create(&segment_file(2)).unwrap();
+            let mut seg2 = if log.exists(&segment_file(2)).unwrap() {
+                log.open(&segment_file(2)).unwrap()
+            } else {
+                log.create(&segment_file(2)).unwrap()
+            };
             seg2.set_len(u64::from(n) * UNIT).unwrap();
             seg2.write_at(0, &[0x5bu8; UNIT as usize]).unwrap();
             seg2.write_at(UNIT, &[0x5bu8; UNIT as usize]).unwrap();
