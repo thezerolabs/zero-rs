@@ -100,6 +100,9 @@ pub(crate) struct PartShared<A: App> {
     /// published them. Written when they change, which is rare.
     resubmits: AtomicU64,
     resubmit_pause: AtomicU64,
+    /// Current applied incarnation of this partition, published by the
+    /// partition thread so durable catch-up pushes report the true incarnation.
+    pub(crate) incarnation: AtomicU32,
     /// Per-partition command latency histogram, written only by the partition
     /// thread on its own cache line and read without locks.
     pub(crate) latency: CachePadded<AtomicHistogram>,
@@ -132,6 +135,7 @@ impl<A: App> PartShared<A> {
             followers_left: AtomicBool::new(false),
             resubmits: AtomicU64::new(0),
             resubmit_pause: AtomicU64::new(0),
+            incarnation: AtomicU32::new(0),
             latency: CachePadded::default(),
         }
     }

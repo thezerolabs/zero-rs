@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::SmallBytes;
-use zr_core::{App, IdemKey, Lsn, Mark, Nanos, Refusal, RefusalCode};
+use zr_core::{App, IdemKey, Lsn, Mark, Nanos, Promise, Refusal, RefusalCode};
 use zr_engine::Outcome;
 
 use crate::slot::{Abandoned, SlotTx};
@@ -164,6 +164,142 @@ impl<A: App> Hash for Stamped<A> {
     }
 }
 
+/// Tag combining presence of an idempotency key with `Option<Promise>`.
+#[derive(Copy, Clone)]
+#[repr(u8)]
+enum CommandTag {
+    NoIdemDefault = 0,
+    NoIdemDurable = 1,
+    NoIdemReplicated = 2,
+    IdemDefault = 3,
+    IdemDurable = 4,
+    IdemReplicated = 5,
+}
+
+/// Optional idempotency key and optional command promise, packed to keep the
+/// same size, alignment, and leading tag position as `Option<IdemKey>`.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct CommandMeta {
+    tag: CommandTag,
+    idem: u128,
+}
+
+impl CommandMeta {
+    #[inline]
+    pub(crate) fn new(idem: Option<IdemKey>, promise: Option<Promise>) -> CommandMeta {
+        let (has_idem, raw) = match idem {
+            Some(key) => (true, key.0),
+            None => (false, 0),
+        };
+        let tag = match (has_idem, promise) {
+            (false, None) => CommandTag::NoIdemDefault,
+            (false, Some(Promise::Durable)) => CommandTag::NoIdemDurable,
+            (false, Some(Promise::Replicated)) => CommandTag::NoIdemReplicated,
+            (true, None) => CommandTag::IdemDefault,
+            (true, Some(Promise::Durable)) => CommandTag::IdemDurable,
+            (true, Some(Promise::Replicated)) => CommandTag::IdemReplicated,
+        };
+        CommandMeta { tag, idem: raw }
+    }
+
+    #[inline]
+    pub(crate) fn unpack(self) -> (Option<IdemKey>, Option<Promise>) {
+        match self.tag {
+            CommandTag::NoIdemDefault => (None, None),
+            CommandTag::NoIdemDurable => (None, Some(Promise::Durable)),
+            CommandTag::NoIdemReplicated => (None, Some(Promise::Replicated)),
+            CommandTag::IdemDefault => (Some(IdemKey(self.idem)), None),
+            CommandTag::IdemDurable => (Some(IdemKey(self.idem)), Some(Promise::Durable)),
+            CommandTag::IdemReplicated => (Some(IdemKey(self.idem)), Some(Promise::Replicated)),
+        }
+    }
+}
+
+/// Tag combining `(has_after, has_incarnation, Option<Promise>)`.
+#[derive(Copy, Clone)]
+#[repr(u8)]
+enum QueryTag {
+    NoneDefault = 0,
+    NoneDurable = 1,
+    NoneReplicated = 2,
+    NoneWithIncDefault = 3,
+    NoneWithIncDurable = 4,
+    NoneWithIncReplicated = 5,
+    AfterDefault = 6,
+    AfterDurable = 7,
+    AfterReplicated = 8,
+    AfterIncDefault = 9,
+    AfterIncDurable = 10,
+    AfterIncReplicated = 11,
+}
+
+/// Optional query barrier, its optional incarnation, and optional read point,
+/// packed into the same 16 bytes as `Option<Lsn>`.
+#[derive(Copy, Clone)]
+pub(crate) struct QueryMeta {
+    lsn: u64,
+    incarnation: u32,
+    tag: QueryTag,
+}
+
+impl QueryMeta {
+    #[inline]
+    pub(crate) fn new(
+        after: Option<Lsn>,
+        after_incarnation: Option<u32>,
+        promise: Option<Promise>,
+    ) -> QueryMeta {
+        let tag = match (after.is_some(), after_incarnation.is_some(), promise) {
+            (false, false, None) => QueryTag::NoneDefault,
+            (false, false, Some(Promise::Durable)) => QueryTag::NoneDurable,
+            (false, false, Some(Promise::Replicated)) => QueryTag::NoneReplicated,
+            (false, true, None) => QueryTag::NoneWithIncDefault,
+            (false, true, Some(Promise::Durable)) => QueryTag::NoneWithIncDurable,
+            (false, true, Some(Promise::Replicated)) => QueryTag::NoneWithIncReplicated,
+            (true, false, None) => QueryTag::AfterDefault,
+            (true, false, Some(Promise::Durable)) => QueryTag::AfterDurable,
+            (true, false, Some(Promise::Replicated)) => QueryTag::AfterReplicated,
+            (true, true, None) => QueryTag::AfterIncDefault,
+            (true, true, Some(Promise::Durable)) => QueryTag::AfterIncDurable,
+            (true, true, Some(Promise::Replicated)) => QueryTag::AfterIncReplicated,
+        };
+        QueryMeta {
+            lsn: after.map_or(0, |l| l.0),
+            incarnation: after_incarnation.unwrap_or(0),
+            tag,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unpack(self) -> (Option<Lsn>, Option<u32>, Option<Promise>) {
+        match self.tag {
+            QueryTag::NoneDefault => (None, None, None),
+            QueryTag::NoneDurable => (None, None, Some(Promise::Durable)),
+            QueryTag::NoneReplicated => (None, None, Some(Promise::Replicated)),
+            QueryTag::NoneWithIncDefault => (None, Some(self.incarnation), None),
+            QueryTag::NoneWithIncDurable => (None, Some(self.incarnation), Some(Promise::Durable)),
+            QueryTag::NoneWithIncReplicated => {
+                (None, Some(self.incarnation), Some(Promise::Replicated))
+            }
+            QueryTag::AfterDefault => (Some(Lsn(self.lsn)), None, None),
+            QueryTag::AfterDurable => (Some(Lsn(self.lsn)), None, Some(Promise::Durable)),
+            QueryTag::AfterReplicated => (Some(Lsn(self.lsn)), None, Some(Promise::Replicated)),
+            QueryTag::AfterIncDefault => (Some(Lsn(self.lsn)), Some(self.incarnation), None),
+            QueryTag::AfterIncDurable => (
+                Some(Lsn(self.lsn)),
+                Some(self.incarnation),
+                Some(Promise::Durable),
+            ),
+            QueryTag::AfterIncReplicated => (
+                Some(Lsn(self.lsn)),
+                Some(self.incarnation),
+                Some(Promise::Replicated),
+            ),
+        }
+    }
+}
+
 /// One message for a partition core. Commands and queries arrive decoded:
 /// decoding is done by whoever sends, never on the partition core.
 pub(crate) enum Request<A: App> {
@@ -172,7 +308,7 @@ pub(crate) enum Request<A: App> {
         key: SmallBytes,
         principal: SmallBytes,
         tenant: SmallBytes,
-        idem: Option<IdemKey>,
+        meta: CommandMeta,
         command: A::Command,
     },
     Query {
@@ -180,7 +316,7 @@ pub(crate) enum Request<A: App> {
         key: SmallBytes,
         principal: SmallBytes,
         tenant: SmallBytes,
-        after: Option<Lsn>,
+        meta: QueryMeta,
         query: A::Query,
     },
     Signal {
@@ -193,10 +329,23 @@ pub(crate) enum Request<A: App> {
         key: SmallBytes,
         /// Catch up from the log on everything after this mark first.
         after: Option<Box<Mark>>,
+        after_incarnation: Option<u32>,
+        promise: Option<Promise>,
     },
     Unsubscribe {
         to: Token<A>,
         key: SmallBytes,
+    },
+    /// Wait until `lsn` in `incarnation` is durable on this partition.
+    WaitDurable {
+        to: Token<A>,
+        incarnation: u32,
+        lsn: Lsn,
+    },
+    /// List closed incarnation boundaries strictly after `since`.
+    Boundaries {
+        to: Token<A>,
+        since: Option<u32>,
     },
     /// End a subscription without an answer: the subscriber is gone.
     Drop {
@@ -215,6 +364,8 @@ impl<A: App> Request<A> {
             | Request::Signal { to, .. }
             | Request::Subscribe { to, .. }
             | Request::Unsubscribe { to, .. }
+            | Request::WaitDurable { to, .. }
+            | Request::Boundaries { to, .. }
             | Request::Drop { to, .. } => to,
         }
     }
@@ -232,6 +383,8 @@ impl<A: App> Request<A> {
             | Request::Signal { to, .. }
             | Request::Subscribe { to, .. }
             | Request::Unsubscribe { to, .. }
+            | Request::WaitDurable { to, .. }
+            | Request::Boundaries { to, .. }
             | Request::Drop { to, .. } => match to {
                 Token::Slot { counted: mark, .. } => {
                     *mark = counted;
@@ -269,6 +422,14 @@ mod tests {
 
     #[test]
     fn request_keeps_its_size_at_base() {
+        assert_eq!(
+            std::mem::size_of::<CommandMeta>(),
+            std::mem::size_of::<Option<IdemKey>>()
+        );
+        assert_eq!(
+            std::mem::size_of::<QueryMeta>(),
+            std::mem::size_of::<Option<Lsn>>()
+        );
         assert_eq!(std::mem::size_of::<Request<Ledger>>(), 192);
     }
 }

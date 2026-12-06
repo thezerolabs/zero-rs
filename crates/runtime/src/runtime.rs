@@ -33,7 +33,7 @@ use crate::held::{Lease, Thread};
 use crate::links::{KeyPlacement, PeerLinks};
 use crate::load::{self, PartitionTables, TablesConfig};
 use crate::partition::Partition;
-use crate::request::{Request, Stamped, Token};
+use crate::request::{CommandMeta, QueryMeta, Request, Stamped, Token};
 use crate::shared::{
     DroppedMessage, EmbeddedShare, PartShared, PeerDrops, Shared, Sleeps, later, shutting_down,
 };
@@ -2157,7 +2157,7 @@ impl<A: App> Handle<A> {
             key,
             principal,
             tenant,
-            idem,
+            meta: CommandMeta::new(idem, Some(zr_core::Promise::Durable)),
             command,
         })
     }
@@ -2208,7 +2208,7 @@ impl<A: App> Handle<A> {
             key,
             principal,
             tenant,
-            after,
+            meta: QueryMeta::new(after, None, Some(zr_core::Promise::Durable)),
             query,
         })
     }

@@ -1,9 +1,12 @@
 //! The gateway's backend in a server: an edge port of the runtime.
 
 use bytes::Bytes;
-use zr_core::{App, BlobRef, CodecError, IdemDomain, IdemKey, PartitionId, Refusal, RefusalCode};
-use zr_gateway::{Backend, Kind, Message, Outbound, Reply, RequestId};
-use zr_runtime::{EdgeEvent, EdgePort, Origin, Outcome};
+use zr_core::{
+    App, BlobRef, CodecError, IdemDomain, IdemKey, PartitionId, Promise, Refusal, RefusalCode,
+};
+use zr_gateway::message::Promised;
+use zr_gateway::{Backend, Kind, Message, Outbound, Reply, RequestId, codec};
+use zr_runtime::{EdgeEvent, EdgePort, EdgeRelease, Origin, Outcome};
 
 /// Decodes admitted messages on the edge core and queues them on the edge
 /// port.
@@ -29,6 +32,7 @@ impl<A: App> Backend for EdgeBackend<A> {
     }
 
     fn route(&mut self, conn: u64, message: Message) -> Result<(), Refusal> {
+        codec::check_promised(&message).map_err(codec_refusal)?;
         let Message {
             kind,
             request,
@@ -37,6 +41,8 @@ impl<A: App> Backend for EdgeBackend<A> {
             payload,
             idem,
             after,
+            after_incarnation,
+            promise,
             principal,
             tenant,
             ..
@@ -54,7 +60,8 @@ impl<A: App> Backend for EdgeBackend<A> {
                     principal: principal.into(),
                     tenant: tenant.into(),
                 };
-                self.port.command(conn, request, origin, idem, command)
+                self.port
+                    .command_with(conn, request, origin, idem, command, promise)
             }
             Kind::Query => {
                 let query = self
@@ -67,21 +74,51 @@ impl<A: App> Backend for EdgeBackend<A> {
                     principal: principal.into(),
                     tenant: tenant.into(),
                 };
-                self.port.query(
+                self.port.query_with(
                     conn,
                     request,
                     origin,
                     after.map(|at| at.position().lsn),
+                    after_incarnation,
                     query,
+                    promise,
                 )
             }
             Kind::Signal => self.port.signal_for(conn, request, tenant, key, payload),
             Kind::Subscribe => {
                 let after = after.map(|at| at.mark());
-                self.port.subscribe_for(conn, request, tenant, key, after)
+                self.port.subscribe_with(
+                    conn,
+                    request,
+                    tenant,
+                    key,
+                    after,
+                    after_incarnation,
+                    promise,
+                )
             }
             Kind::Unsubscribe => self.port.unsubscribe_for(conn, request, tenant, key),
-            Kind::WaitDurable | Kind::Boundaries => Err(codec_refusal(CodecError::unsupported())),
+            Kind::WaitDurable => {
+                let pos = after
+                    .ok_or_else(|| {
+                        codec_refusal(CodecError::new("a wait durable names no position"))
+                    })?
+                    .position();
+                let incarnation = after_incarnation.ok_or_else(|| {
+                    codec_refusal(CodecError::new("a wait durable names no incarnation"))
+                })?;
+                self.port
+                    .wait_durable(conn, request, tenant, pos.partition, incarnation, pos.lsn)
+            }
+            Kind::Boundaries => {
+                let pos = after
+                    .ok_or_else(|| {
+                        codec_refusal(CodecError::new("a boundaries request names no partition"))
+                    })?
+                    .position();
+                self.port
+                    .boundaries(conn, request, tenant, pos.partition, after_incarnation)
+            }
         }
     }
 
@@ -128,7 +165,12 @@ fn encoded(buf: &mut Vec<u8>, encode: impl FnOnce(&mut Vec<u8>)) -> Bytes {
 
 /// Turns an edge event into what is delivered, encoding the application's
 /// values on this core. Returns the connection it is for.
-pub(crate) fn delivery<A: App>(app: &A, event: EdgeEvent<A>, buf: &mut Vec<u8>) -> (u64, Delivery) {
+pub(crate) fn delivery<A: App>(
+    app: &A,
+    event: EdgeEvent<A>,
+    released: Option<EdgeRelease>,
+    buf: &mut Vec<u8>,
+) -> (u64, Delivery) {
     let (conn, request) = event.target();
     let reply = match event {
         EdgeEvent::Outcome { outcome, .. } => match outcome {
@@ -158,6 +200,14 @@ pub(crate) fn delivery<A: App>(app: &A, event: EdgeEvent<A>, buf: &mut Vec<u8>) 
                 position,
             },
             Outcome::Ended { refusal, .. } => return (conn, Delivery::Ended(request, refusal)),
+            Outcome::Durable {
+                incarnation,
+                position,
+            } => Reply::Durable {
+                incarnation,
+                position,
+            },
+            Outcome::Boundaries(boundaries) => Reply::Boundaries { boundaries },
             Outcome::Refused(refusal) => Reply::Refused(refusal),
         },
         EdgeEvent::BlobStored { result, .. } => match result {
@@ -169,5 +219,23 @@ pub(crate) fn delivery<A: App>(app: &A, event: EdgeEvent<A>, buf: &mut Vec<u8>) 
             Err(refusal) => Reply::Refused(refusal),
         },
     };
-    (conn, Delivery::Out(Outbound::new(request, reply)))
+    let promised = reply.position().and_then(|pos| {
+        released.map(|r| {
+            // Under relaxed durability every gate is 0, so the engine reports
+            // `Promise::Durable` even when `pos.lsn > durable_through`.
+            // `Outbound::promise()` treats `pos.lsn > durable_through` as
+            // `Replicated`, so clamp up when the engine promised `Durable`.
+            let durable_through = match r.release.promise {
+                Promise::Durable => r.release.durable_through.max(pos.lsn),
+                Promise::Replicated => r.release.durable_through,
+            };
+            Promised {
+                incarnation: r.incarnation,
+                durable_through,
+            }
+        })
+    });
+    let mut outbound = Outbound::new(request, reply);
+    outbound.promised = promised;
+    (conn, Delivery::Out(outbound))
 }

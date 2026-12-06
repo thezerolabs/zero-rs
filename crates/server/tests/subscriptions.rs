@@ -165,6 +165,14 @@ fn delivery(event: EdgeEvent<Ledger>) -> Delivery {
                 position,
             },
             Outcome::Ended { refusal, .. } => return Delivery::Ended(request, refusal),
+            Outcome::Durable {
+                incarnation,
+                position,
+            } => Reply::Durable {
+                incarnation,
+                position,
+            },
+            Outcome::Boundaries(boundaries) => Reply::Boundaries { boundaries },
             Outcome::Refused(refusal) => Reply::Refused(refusal),
         },
         EdgeEvent::BlobStored { result, .. } => match result {

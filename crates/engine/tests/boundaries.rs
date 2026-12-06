@@ -2,13 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use zero_rs_engine::{Caller, Core, Engine, EngineConfig};
+use zero_rs_engine::{Caller, Core, Engine, EngineConfig, Outcome};
 use zr_base::crc32c;
-use zr_core::{Lsn, Timestamp};
+use zr_core::{
+    Log, LogError, LogReader, Lsn, Position, Promise, Records, RefusalCode, Release, Timestamp,
+};
 use zr_testkit::MemLog;
-use zr_testkit::ledger::{Command, Ledger};
+use zr_testkit::ledger::{Answer, Command, Ledger, Query};
 
 fn seal_crc(bytes: &mut [u8]) {
     let end = bytes.len() - 4;
@@ -230,4 +232,425 @@ fn corrupt_version_5_snapshots_are_refused() {
     huge.extend_from_slice(&[0u8; 4]);
     seal_crc(&mut huge);
     assert!(restore(&huge).contains("ends early"));
+}
+
+#[derive(Default)]
+struct Points {
+    records: Vec<Vec<u8>>,
+    flying: Option<Vec<Vec<u8>>>,
+    durable: u64,
+}
+
+#[derive(Clone, Default)]
+struct TwoPoints(Arc<Mutex<Points>>);
+
+impl TwoPoints {
+    fn lock(&self) -> MutexGuard<'_, Points> {
+        self.0.lock().unwrap()
+    }
+
+    fn make_durable(&self, lsn: u64) {
+        let mut p = self.lock();
+        p.durable = p.durable.max(lsn);
+    }
+}
+
+type Visit<'a> = dyn FnMut(Lsn, &[u8]) -> Result<(), LogError> + 'a;
+
+fn read_to(p: &Points, from: Lsn, max: usize, visit: &mut Visit<'_>) -> Result<Lsn, LogError> {
+    let upto = p.durable.min(p.records.len() as u64);
+    let mut at = from.0.max(1);
+    let mut seen = 0;
+    while at <= upto && seen < max {
+        visit(Lsn(at), &p.records[(at - 1) as usize])?;
+        at += 1;
+        seen += 1;
+    }
+    Ok(Lsn(at))
+}
+
+impl Log for TwoPoints {
+    fn last(&self) -> Lsn {
+        Lsn(self.lock().records.len() as u64)
+    }
+
+    fn durable(&self) -> Lsn {
+        Lsn(self.lock().durable)
+    }
+
+    fn first(&self) -> Lsn {
+        Lsn(1)
+    }
+
+    fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
+        let mut p = self.lock();
+        if p.flying.is_some() {
+            return Err(LogError::Busy);
+        }
+        p.flying = Some(records.iter().map(<[u8]>::to_vec).collect());
+        Ok(())
+    }
+
+    fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+        let mut p = self.lock();
+        let batch = p.flying.take()?;
+        p.records.extend(batch);
+        Some(Ok(Lsn(p.records.len() as u64)))
+    }
+
+    fn replay(
+        &mut self,
+        from: Lsn,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        read_to(&self.lock(), from, usize::MAX, visit).map(|_| ())
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+
+    fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl LogReader for TwoPoints {
+    fn last(&self) -> Lsn {
+        let p = self.lock();
+        Lsn(p.durable.min(p.records.len() as u64))
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        read_to(&self.lock(), from, max, visit)
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+}
+
+fn pos(lsn: u64) -> Position {
+    Position {
+        partition: 0,
+        lsn: Lsn(lsn),
+    }
+}
+
+fn released(e: &mut Engine<Ledger, u64>) -> Vec<(u64, Outcome<Ledger>, Release)> {
+    let mut out = Vec::new();
+    while let Some(item) = e.next_released() {
+        out.push(item);
+    }
+    out
+}
+
+fn engine_with_incarnations(
+    records: u64,
+    closed: &[(u32, u64, u64)],
+) -> (TwoPoints, Engine<Ledger, u64>) {
+    let cfg = EngineConfig::default();
+    let log = TwoPoints::default();
+    let mut e: Engine<Ledger, u64> = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log.clone()),
+        None,
+        cfg.clone(),
+    )
+    .unwrap();
+    for i in 1..=records {
+        e.command(i, &Caller::key(b"a"), None, Command::Deposit(1));
+    }
+    run_engine(&mut e);
+    log.make_durable(records);
+    run_engine(&mut e);
+    let _ = released(&mut e);
+    let mut core = e.core().duplicate().unwrap().unwrap();
+    for &(ended, boundary, decided_at) in closed {
+        core.record_incarnation(ended, Lsn(boundary), decided_at)
+            .unwrap();
+    }
+    let reopened = Engine::from_core(core, (), Box::new(log.clone()), cfg).unwrap();
+    (log, reopened)
+}
+
+#[test]
+fn a_position_of_an_earlier_incarnation_above_its_boundary_is_refused_with_the_boundary() {
+    let (_log, mut e) = engine_with_incarnations(5, &[(0, 2, 1_000)]);
+    assert_eq!(e.incarnation(), 1);
+    let a = Caller::key(b"a");
+
+    // Above H_0 = 2 in incarnation 0 -> refused PositionLost, never answered.
+    e.query_with_incarnation(
+        1,
+        &a,
+        Some(Lsn(3)),
+        Some(0),
+        Query::Balance,
+        Promise::Durable,
+    );
+    e.query_with_incarnation(
+        2,
+        &a,
+        Some(Lsn(99)),
+        Some(0),
+        Query::Balance,
+        Promise::Durable,
+    );
+    e.subscribe_after_with_incarnation(3, b"a", pos(3), Some(0), Promise::Replicated);
+    // At or below H_0 = 2 in incarnation 0 -> served.
+    e.query_with_incarnation(
+        4,
+        &a,
+        Some(Lsn(2)),
+        Some(0),
+        Query::Balance,
+        Promise::Durable,
+    );
+    e.subscribe_after_with_incarnation(5, b"a", pos(2), Some(0), Promise::Durable);
+    // Absent incarnation means the current incarnation (1), where 5 is valid.
+    e.query_with_incarnation(6, &a, Some(Lsn(5)), None, Query::Balance, Promise::Durable);
+    // Incarnation without after is a bad message.
+    e.query_with_incarnation(7, &a, None, Some(0), Query::Balance, Promise::Durable);
+
+    let out = released(&mut e);
+    for token in [1u64, 2, 3] {
+        let (_, outcome, _) = out.iter().find(|(t, _, _)| *t == token).unwrap();
+        let refusal = outcome.refusal().expect("expected PositionLost refusal");
+        assert_eq!(refusal.code, RefusalCode::PositionLost);
+        assert_eq!(refusal.incarnation, Some(0));
+        assert_eq!(refusal.boundary, Some(Lsn(2)));
+    }
+    assert!(out.iter().any(|(t, o, _)| {
+        *t == 4
+            && matches!(
+                o,
+                Outcome::Answer {
+                    position,
+                    answer: Answer(5),
+                } if *position == pos(5)
+            )
+    }));
+    assert!(
+        out.iter()
+            .any(|(t, o, _)| *t == 5 && matches!(o, Outcome::Subscribed { .. }))
+    );
+    assert!(out.iter().any(|(t, o, _)| {
+        *t == 6
+            && matches!(
+                o,
+                Outcome::Answer {
+                    answer: Answer(5),
+                    ..
+                }
+            )
+    }));
+    assert!(out.iter().any(|(t, o, _)| {
+        *t == 7
+            && o.refusal()
+                .is_some_and(|r| r.code == RefusalCode::BadMessage)
+    }));
+}
+
+#[test]
+fn wait_durable_answers_lost_above_the_boundary_and_durable_at_or_below_it() {
+    let (log, mut e) = engine_with_incarnations(5, &[(0, 2, 1_000), (1, 4, 2_000)]);
+    let a = Caller::key(b"a");
+
+    // Closed incarnations answer immediately: lost above boundary, durable at/below.
+    e.wait_durable(1, 0, Lsn(3));
+    e.wait_durable(2, 0, Lsn(2));
+    e.wait_durable(3, 1, Lsn(5));
+    e.wait_durable(4, 1, Lsn(4));
+    e.wait_durable(5, 2, Lsn(5));
+    let out = released(&mut e);
+    assert_eq!(out.len(), 5);
+    assert_eq!(out[0].1.refusal().unwrap().code, RefusalCode::PositionLost);
+    assert_eq!(out[0].1.refusal().unwrap().incarnation, Some(0));
+    assert_eq!(out[0].1.refusal().unwrap().boundary, Some(Lsn(2)));
+    assert_eq!(
+        out[1].1,
+        Outcome::Durable {
+            incarnation: 0,
+            position: pos(2),
+        }
+    );
+    assert_eq!(out[2].1.refusal().unwrap().code, RefusalCode::PositionLost);
+    assert_eq!(out[2].1.refusal().unwrap().incarnation, Some(1));
+    assert_eq!(out[2].1.refusal().unwrap().boundary, Some(Lsn(4)));
+    assert_eq!(
+        out[3].1,
+        Outcome::Durable {
+            incarnation: 1,
+            position: pos(4),
+        }
+    );
+    assert_eq!(
+        out[4].1,
+        Outcome::Durable {
+            incarnation: 2,
+            position: pos(5),
+        }
+    );
+
+    // Current incarnation above durable waits at its own gate even behind a
+    // higher-gate durable command.
+    e.command_with(10, &a, None, Command::Deposit(1), Promise::Replicated);
+    e.command_with(11, &a, None, Command::Deposit(1), Promise::Durable);
+    run_engine(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(7), Lsn(5)));
+    let early = released(&mut e);
+    assert_eq!(early.len(), 1);
+    assert_eq!(early[0].0, 10);
+    assert_eq!(early[0].2.promise, Promise::Replicated);
+
+    e.wait_durable(12, 2, Lsn(6));
+    e.wait_durable(13, 2, Lsn(8)); // not assigned -> held BadMessage
+    assert!(released(&mut e).is_empty());
+
+    // Making LSN 6 durable releases wait_durable(12) ahead of durable command(11) at 7.
+    log.make_durable(6);
+    run_engine(&mut e);
+    let at_6 = released(&mut e);
+    assert_eq!(
+        at_6,
+        vec![(
+            12,
+            Outcome::Durable {
+                incarnation: 2,
+                position: pos(6),
+            },
+            Release {
+                promise: Promise::Durable,
+                durable_through: Lsn(6),
+            },
+        )]
+    );
+
+    // A waiter still pending when the primary steps down is refused NotLeader.
+    e.wait_durable(14, 2, Lsn(7));
+    e.step_down(Some(1));
+    let at_stop = released(&mut e);
+    for token in [11u64, 13, 14] {
+        let (_, outcome, _) = at_stop.iter().find(|(t, _, _)| *t == token).unwrap();
+        assert_eq!(outcome.refusal().unwrap().code, RefusalCode::NotLeader);
+    }
+}
+
+#[test]
+fn boundaries_lists_each_incarnation_after_the_one_asked_and_survives_a_snapshot() {
+    let cfg = EngineConfig::default();
+    let (log, mut e) = engine_with_incarnations(5, &[(0, 2, 1_000), (1, 4, 2_000)]);
+
+    e.boundaries(1, None);
+    e.boundaries(2, Some(0));
+    e.boundaries(3, Some(1));
+    e.boundaries(4, Some(9));
+    let out = released(&mut e);
+    assert_eq!(
+        out[0].1,
+        Outcome::Boundaries(vec![(0, Lsn(2)), (1, Lsn(4))])
+    );
+    assert_eq!(out[1].1, Outcome::Boundaries(vec![(1, Lsn(4))]));
+    assert_eq!(out[2].1, Outcome::Boundaries(Vec::new()));
+    assert_eq!(out[3].1, Outcome::Boundaries(Vec::new()));
+
+    let mut snap = Vec::new();
+    assert!(e.core().snapshot(&mut snap));
+    let mut restored: Engine<Ledger, u64> = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log),
+        Some((Lsn(5), &snap)),
+        cfg,
+    )
+    .unwrap();
+    restored.boundaries(10, None);
+    restored.boundaries(11, Some(0));
+    let after_snap = released(&mut restored);
+    assert_eq!(
+        after_snap[0].1,
+        Outcome::Boundaries(vec![(0, Lsn(2)), (1, Lsn(4))])
+    );
+    assert_eq!(after_snap[1].1, Outcome::Boundaries(vec![(1, Lsn(4))]));
+}
+
+#[test]
+fn a_position_of_an_incarnation_not_yet_applied_is_refused_as_not_caught_up() {
+    let (_log, mut e) = engine_with_incarnations(5, &[(0, 2, 1_000)]);
+    let a = Caller::key(b"a");
+
+    e.query_with_incarnation(
+        1,
+        &a,
+        Some(Lsn(1)),
+        Some(2),
+        Query::Balance,
+        Promise::Durable,
+    );
+    e.subscribe_after_with_incarnation(2, b"a", pos(1), Some(2), Promise::Replicated);
+    e.wait_durable(3, 2, Lsn(1));
+
+    let out = released(&mut e);
+    assert_eq!(out.len(), 3);
+    for (_, outcome, _) in out {
+        let refusal = outcome.refusal().expect("expected NotCaughtUp refusal");
+        assert_eq!(refusal.code, RefusalCode::NotCaughtUp);
+        assert_eq!(refusal.incarnation, Some(1));
+        assert_eq!(refusal.boundary, None);
+        assert!(refusal.retry_after_ms > 0);
+    }
+}
+
+#[test]
+fn a_position_lost_refusal_names_the_positions_own_incarnation_and_its_boundary() {
+    let (_log, mut e) = engine_with_incarnations(6, &[(0, 2, 1_000), (1, 5, 2_000)]);
+    assert_eq!(e.incarnation(), 2);
+    let a = Caller::key(b"a");
+
+    // Position (0, 3) is below H_1 = 5, but above its own incarnation's H_0 = 2.
+    e.query_with_incarnation(
+        1,
+        &a,
+        Some(Lsn(3)),
+        Some(0),
+        Query::Balance,
+        Promise::Durable,
+    );
+    e.subscribe_after_with_incarnation(2, b"a", pos(3), Some(0), Promise::Replicated);
+    e.wait_durable(3, 0, Lsn(3));
+    // Position (1, 3) is at or below H_1 = 5, so it is kept.
+    e.query_with_incarnation(
+        4,
+        &a,
+        Some(Lsn(3)),
+        Some(1),
+        Query::Balance,
+        Promise::Durable,
+    );
+
+    let out = released(&mut e);
+    for token in [1u64, 2, 3] {
+        let (_, outcome, _) = out.iter().find(|(t, _, _)| *t == token).unwrap();
+        let refusal = outcome.refusal().expect("expected PositionLost refusal");
+        assert_eq!(refusal.code, RefusalCode::PositionLost);
+        assert_eq!(refusal.incarnation, Some(0));
+        assert_eq!(refusal.boundary, Some(Lsn(2)));
+    }
+    assert!(out.iter().any(|(t, o, _)| {
+        *t == 4
+            && matches!(
+                o,
+                Outcome::Answer {
+                    answer: Answer(6),
+                    ..
+                }
+            )
+    }));
 }

@@ -1153,10 +1153,10 @@ impl<A: App> Edge<A> {
     fn deliver_outcomes(&mut self, now: Nanos) {
         self.more_outcomes = false;
         for _ in 0..OUTCOME_BURST {
-            let Some(event) = self.gateway.backend_mut().port.poll() else {
+            let Some((event, released)) = self.gateway.backend_mut().port.poll_released() else {
                 return;
             };
-            let (id, delivery) = delivery(&*self.app, event, &mut self.reply_buf);
+            let (id, delivery) = delivery(&*self.app, event, released, &mut self.reply_buf);
             self.hand(id, now, |gateway, state| to_send(gateway, state, delivery));
         }
         self.more_outcomes = true;

@@ -249,6 +249,8 @@ impl<A: App> Subscription<A> {
             to: Token::Stream(token.clone()),
             key: key.clone(),
             after: after.map(Box::new),
+            after_incarnation: None,
+            promise: Some(zr_core::Promise::Durable),
         };
         let token = match shared.send(partition, request) {
             Ok(()) => Some(token),

@@ -446,6 +446,38 @@ impl<A: App> Core<A> {
         Ok(())
     }
 
+    /// Checks a client-supplied position `(incarnation, lsn)` against the
+    /// applied incarnation list.
+    ///
+    /// An absent incarnation means the current incarnation and always passes
+    /// here. An incarnation above the current one is refused `NotCaughtUp`
+    /// carrying this partition's current incarnation; a closed incarnation
+    /// whose kept boundary lies below `lsn` is refused `PositionLost` carrying
+    /// the position's own incarnation and its boundary.
+    pub(crate) fn check_position(
+        &self,
+        incarnation: Option<u32>,
+        lsn: Lsn,
+        retry_after_ms: u32,
+    ) -> Result<(), Refusal> {
+        let Some(inc) = incarnation else {
+            return Ok(());
+        };
+        let current = self.incarnation();
+        if inc > current {
+            return Err(Refusal::not_caught_up(current, retry_after_ms));
+        }
+        if inc < current {
+            let boundary = self
+                .boundary_of(inc)
+                .expect("incarnation list is dense below current");
+            if lsn > boundary {
+                return Err(Refusal::position_lost(inc, boundary));
+            }
+        }
+        Ok(())
+    }
+
     /// The time on the last record applied.
     pub fn at(&self) -> Timestamp {
         self.at

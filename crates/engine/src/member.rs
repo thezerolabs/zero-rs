@@ -28,7 +28,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zr_cluster::{Feed, OpenReader, Output, ReadPoint, Replica, Role, replicated};
 use zr_core::{
-    App, Hooks, IdemKey, Lsn, Mark, Nanos, Records, Refusal, RefusalCode, StateVersion, Timestamp,
+    App, Hooks, IdemKey, Lsn, Mark, Nanos, Promise, Records, Refusal, RefusalCode, Release,
+    StateVersion, Timestamp,
 };
 
 use crate::engine::{Caller, Engine, EngineConfig, Outcome};
@@ -67,6 +68,8 @@ struct Waiting<A: App, T> {
     principal: Vec<u8>,
     tenant: Vec<u8>,
     after: Option<Lsn>,
+    after_incarnation: Option<u32>,
+    promise: Promise,
     /// Taken by the engine when the read is ready.
     query: Option<A::Query>,
 }
@@ -90,7 +93,7 @@ pub struct Member<A: App, T: Clone + Eq + Hash, H: Hooks<A> = ()> {
     next_read: u64,
     /// Answers the member gave itself, and what an engine still had to say
     /// when it was dropped.
-    answers: VecDeque<(T, Outcome<A>)>,
+    answers: VecDeque<(T, Outcome<A>, u32, Release)>,
     /// What a request is refused with while there is no engine.
     refusal: Refusal,
     /// How many requests the member took itself, and how many the engines
@@ -209,10 +212,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         if let Some(seat) = self.seat.as_mut() {
             seat.engine.halt(reason.clone());
         }
+        let inc = self.incarnation();
         for (_, w) in std::mem::take(&mut self.queries) {
             self.stats.queries_failed += 1;
             let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
-            self.answers.push_back((w.token, Outcome::Refused(refusal)));
+            self.answers
+                .push_back((w.token, Outcome::Refused(refusal), inc, refusal_release()));
         }
     }
 
@@ -376,7 +381,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             seat.engine.step_down(replica.leader());
             self.stats.step_downs += 1;
         }
-        while let Some((token, outcome)) = seat.engine.next_outcome() {
+        let inc = seat.engine.incarnation();
+        while let Some((token, outcome, release)) = seat.engine.next_released() {
             if outcome.is_answer()
                 && outcome
                     .refusal()
@@ -384,7 +390,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             {
                 self.stats.refused_at_step_down += 1;
             }
-            self.answers.push_back((token, outcome));
+            self.answers.push_back((token, outcome, inc, release));
         }
         // The count of what was taken never goes back.
         self.taken += seat.engine.taken();
@@ -418,7 +424,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                             // panics while it answers, the query is still
                             // here for `halt` to refuse (DX11202).
                             if let Some(query) = w.query.take() {
-                                seat.engine.query(w.token.clone(), &caller, w.after, query);
+                                seat.engine.query_with_incarnation(
+                                    w.token.clone(),
+                                    &caller,
+                                    w.after,
+                                    w.after_incarnation,
+                                    query,
+                                    w.promise,
+                                );
                             }
                             self.queries.remove(&id);
                         }
@@ -426,7 +439,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                             if let Some(w) = self.queries.remove(&id) {
                                 self.stats.queries_failed += 1;
                                 let refusal = self.refusal.clone();
-                                self.answers.push_back((w.token, Outcome::Refused(refusal)));
+                                let inc = self.incarnation();
+                                self.answers.push_back((
+                                    w.token,
+                                    Outcome::Refused(refusal),
+                                    inc,
+                                    refusal_release(),
+                                ));
                             }
                         }
                     }
@@ -434,7 +453,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                 Output::ReadFailed { id, refusal } if self.queries.contains_key(&id) => {
                     if let Some(w) = self.queries.remove(&id) {
                         self.stats.queries_failed += 1;
-                        self.answers.push_back((w.token, Outcome::Refused(refusal)));
+                        let inc = self.incarnation();
+                        self.answers.push_back((
+                            w.token,
+                            Outcome::Refused(refusal),
+                            inc,
+                            refusal_release(),
+                        ));
                     }
                 }
                 other => kept.push(other),
@@ -447,7 +472,15 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         self.stats.refused_without_engine += 1;
         self.taken += 1;
         let refusal = self.refusal.clone();
-        self.answers.push_back((token, Outcome::Refused(refusal)));
+        let inc = self.incarnation();
+        self.answers
+            .push_back((token, Outcome::Refused(refusal), inc, refusal_release()));
+    }
+
+    /// The current applied incarnation of the active engine, or `0` while
+    /// this member holds no engine.
+    pub fn incarnation(&self) -> u32 {
+        self.seat.as_ref().map_or(0, |s| s.engine.incarnation())
     }
 
     /// Decides a command, if the replica is the primary and its engine is
@@ -459,8 +492,23 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         idem: Option<IdemKey>,
         command: A::Command,
     ) {
+        self.command_with(token, caller, idem, command, Promise::Durable);
+    }
+
+    /// Decides a command under `promise`, if the replica is the primary and
+    /// its engine is up; refuses it otherwise.
+    pub fn command_with(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        command: A::Command,
+        promise: Promise,
+    ) {
         match self.seat.as_mut() {
-            Some(seat) => seat.engine.command(token, caller, idem, command),
+            Some(seat) => seat
+                .engine
+                .command_with(token, caller, idem, command, promise),
             None => self.refuse(token),
         }
     }
@@ -483,6 +531,37 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         query: A::Query,
         out: &mut Vec<Output>,
     ) {
+        self.query_with(
+            replica,
+            now,
+            token,
+            caller,
+            after,
+            None,
+            query,
+            Promise::Durable,
+            out,
+        );
+    }
+
+    /// Answers a query at the read point `promise` names, checking `after` in
+    /// `after_incarnation` (or the current incarnation when `None`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a query, its position incarnation, read point, and the replica it waits on"
+    )]
+    pub fn query_with(
+        &mut self,
+        replica: &mut Replica,
+        now: Nanos,
+        token: T,
+        caller: &Caller<'_>,
+        after: Option<Lsn>,
+        after_incarnation: Option<u32>,
+        query: A::Query,
+        promise: Promise,
+        out: &mut Vec<Output>,
+    ) {
         if self.seat.is_none() {
             return self.refuse(token);
         }
@@ -499,6 +578,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                         principal: caller.principal.to_vec(),
                         tenant: caller.tenant.to_vec(),
                         after,
+                        after_incarnation,
+                        promise,
                         query: Some(query),
                     },
                 );
@@ -508,7 +589,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             }
             Err(refusal) => {
                 self.taken += 1;
-                self.answers.push_back((token, Outcome::Refused(refusal)));
+                let inc = self.incarnation();
+                self.answers
+                    .push_back((token, Outcome::Refused(refusal), inc, refusal_release()));
             }
         }
     }
@@ -536,8 +619,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
 
     /// Subscribes to `key` on the engine, or refuses.
     pub fn subscribe(&mut self, token: T, key: &[u8]) {
+        self.subscribe_with(token, key, Promise::Durable);
+    }
+
+    /// Subscribes to `key` at the read point `promise` names, or refuses.
+    pub fn subscribe_with(&mut self, token: T, key: &[u8], promise: Promise) {
         match self.seat.as_mut() {
-            Some(seat) => seat.engine.subscribe(token, key),
+            Some(seat) => seat.engine.subscribe_with(token, key, promise),
             None => self.refuse(token),
         }
     }
@@ -553,6 +641,20 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         key: &[u8],
         after: impl Into<Mark>,
     ) {
+        self.subscribe_after_with(replica, token, key, after, None, Promise::Durable);
+    }
+
+    /// Subscribes to `key` after `after` in `after_incarnation` at the read
+    /// point `promise` names, or refuses.
+    pub fn subscribe_after_with(
+        &mut self,
+        replica: &Replica,
+        token: T,
+        key: &[u8],
+        after: impl Into<Mark>,
+        after_incarnation: Option<u32>,
+        promise: Promise,
+    ) {
         let mark = after.into();
         match self.seat.as_mut() {
             Some(seat) => {
@@ -561,10 +663,29 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                     token,
                     key,
                     mark,
-                    zr_core::Promise::Durable,
+                    after_incarnation,
+                    promise,
                     Some(judgement),
                 );
             }
+            None => self.refuse(token),
+        }
+    }
+
+    /// Answers `token` once `lsn` in `incarnation` is durable on the active
+    /// engine, or refuses.
+    pub fn wait_durable(&mut self, token: T, incarnation: u32, lsn: Lsn) {
+        match self.seat.as_mut() {
+            Some(seat) => seat.engine.wait_durable(token, incarnation, lsn),
+            None => self.refuse(token),
+        }
+    }
+
+    /// Answers `token` with closed incarnation boundaries strictly after
+    /// `since` on the active engine, or refuses.
+    pub fn boundaries(&mut self, token: T, since: Option<u32>) {
+        match self.seat.as_mut() {
+            Some(seat) => seat.engine.boundaries(token, since),
             None => self.refuse(token),
         }
     }
@@ -581,10 +702,28 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
     /// The next outcome to deliver: the member's own answers first, then
     /// the engine's.
     pub fn next_outcome(&mut self) -> Option<(T, Outcome<A>)> {
+        self.next_released()
+            .map(|(token, outcome, _, _)| (token, outcome))
+    }
+
+    /// The next outcome to deliver, paired with the applied incarnation and
+    /// release promise metadata.
+    pub fn next_released(&mut self) -> Option<(T, Outcome<A>, u32, Release)> {
         if let Some(o) = self.answers.pop_front() {
             return Some(o);
         }
-        self.seat.as_mut()?.engine.next_outcome()
+        let seat = self.seat.as_mut()?;
+        let inc = seat.engine.incarnation();
+        seat.engine
+            .next_released()
+            .map(|(token, outcome, release)| (token, outcome, inc, release))
+    }
+}
+
+fn refusal_release() -> Release {
+    Release {
+        promise: Promise::Durable,
+        durable_through: Lsn::ZERO,
     }
 }
 

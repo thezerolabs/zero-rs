@@ -358,6 +358,15 @@ pub enum Outcome<A: App> {
         /// Why.
         refusal: Refusal,
     },
+    /// The requested position is durable in `incarnation`.
+    Durable {
+        /// The incarnation named by the request.
+        incarnation: u32,
+        /// The durable position.
+        position: Position,
+    },
+    /// Closed `(incarnation, boundary)` pairs after the incarnation asked for.
+    Boundaries(Vec<(u32, Lsn)>),
     /// The engine refused. The application never saw the message, or, for
     /// `Stopped`, the outcome is not known.
     Refused(Refusal),
@@ -367,9 +376,10 @@ impl<A: App> Outcome<A> {
     /// Whether this is the answer to a request.
     ///
     /// Every request gets exactly one answer: `Accepted`, `Rejected`,
-    /// `Answer`, `Signalled`, `Subscribed`, `Unsubscribed` or `Refused`. The
-    /// rest are items and notices for a subscription that is already in
-    /// place: any number of `Push`, then at most one `Lagged` or `Ended`.
+    /// `Answer`, `Signalled`, `Subscribed`, `Unsubscribed`, `Durable`,
+    /// `Boundaries` or `Refused`. The rest are items and notices for a
+    /// subscription that is already in place: any number of `Push`, then at
+    /// most one `Lagged` or `Ended`.
     pub fn is_answer(&self) -> bool {
         !matches!(
             self,
@@ -455,6 +465,15 @@ where
                 .field("key", key)
                 .field("refusal", refusal)
                 .finish(),
+            Outcome::Durable {
+                incarnation,
+                position,
+            } => f
+                .debug_struct("Durable")
+                .field("incarnation", incarnation)
+                .field("position", position)
+                .finish(),
+            Outcome::Boundaries(list) => f.debug_tuple("Boundaries").field(list).finish(),
             Outcome::Refused(r) => f.debug_tuple("Refused").field(r).finish(),
         }
     }
@@ -526,6 +545,17 @@ where
                     refusal: r2,
                 },
             ) => k1 == k2 && r1 == r2,
+            (
+                Durable {
+                    incarnation: i1,
+                    position: p1,
+                },
+                Durable {
+                    incarnation: i2,
+                    position: p2,
+                },
+            ) => i1 == i2 && p1 == p2,
+            (Boundaries(a), Boundaries(b)) => a == b,
             (Refused(a), Refused(b)) => a == b,
             _ => false,
         }
@@ -1454,6 +1484,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.settled
     }
 
+    /// The current incarnation of the partition's applied state
+    /// ([`Core::incarnation`]).
+    pub fn incarnation(&self) -> u32 {
+        self.core.incarnation()
+    }
+
     /// The time the engine was last given.
     pub fn now(&self) -> Timestamp {
         self.now
@@ -2036,15 +2072,46 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         query: A::Query,
         promise: Promise,
     ) {
+        self.query_with_incarnation(token, caller, after, None, query, promise);
+    }
+
+    /// Answers a query, as [`Engine::query_with`] does, checking `after` in
+    /// `after_incarnation` (or the current incarnation when `None`).
+    pub fn query_with_incarnation(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        after: Option<Lsn>,
+        after_incarnation: Option<u32>,
+        query: A::Query,
+        promise: Promise,
+    ) {
         self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
-        if after.is_some_and(|lsn| lsn > self.assigned) {
-            // As the gateway refuses a position of another partition. It
-            // tells how far the partition has gone, so it waits as the
-            // answer would.
-            return self.refuse_held(token, Refusal::no_such_position());
+        match (after, after_incarnation) {
+            (None, Some(_)) => {
+                return self.refuse(
+                    token,
+                    Refusal::new(
+                        RefusalCode::BadMessage,
+                        "an incarnation of \"after\" with no \"after\"",
+                    ),
+                );
+            }
+            (Some(lsn), inc) => {
+                if let Err(refusal) = self.core.check_position(inc, lsn, self.cfg.retry_after_ms) {
+                    return self.refuse(token, refusal);
+                }
+                if lsn > self.assigned {
+                    // As the gateway refuses a position of another partition. It
+                    // tells how far the partition has gone, so it waits as the
+                    // answer would.
+                    return self.refuse_held(token, Refusal::no_such_position());
+                }
+            }
+            (None, None) => {}
         }
         if self.tables.is_some() {
             self.offer(
@@ -2239,7 +2306,68 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         after: impl Into<Mark>,
         promise: Promise,
     ) {
-        self.subscribe_after_judged(token, key, after.into(), promise, None);
+        self.subscribe_after_judged(token, key, after.into(), None, promise, None);
+    }
+
+    /// Subscribes after a mark, as [`Engine::subscribe_after_with`] does,
+    /// checking the mark's position in `after_incarnation` (or the current
+    /// incarnation when `None`).
+    pub fn subscribe_after_with_incarnation(
+        &mut self,
+        token: T,
+        key: &[u8],
+        after: impl Into<Mark>,
+        after_incarnation: Option<u32>,
+        promise: Promise,
+    ) {
+        self.subscribe_after_judged(token, key, after.into(), after_incarnation, promise, None);
+    }
+
+    /// Answers `token` with [`Outcome::Durable`] once `lsn` in `incarnation`
+    /// is durable, waiting at the durable point when `incarnation` is current
+    /// and `lsn` is assigned but not yet durable.
+    ///
+    /// Refuses `PositionLost` with `(incarnation, boundary)` when `lsn` lies
+    /// above a closed incarnation's boundary, `NotCaughtUp` with the server's
+    /// current incarnation when `incarnation` is above it, and `BadMessage`
+    /// (held) when `incarnation` is current and `lsn` has not been assigned.
+    pub fn wait_durable(&mut self, token: T, incarnation: u32, lsn: Lsn) {
+        self.check();
+        if let Some(refusal) = self.no_room() {
+            return self.refuse(token, refusal);
+        }
+        if let Err(refusal) =
+            self.core
+                .check_position(Some(incarnation), lsn, self.cfg.retry_after_ms)
+        {
+            return self.refuse(token, refusal);
+        }
+        let reply = Outcome::Durable {
+            incarnation,
+            position: Position {
+                partition: self.cfg.partition,
+                lsn,
+            },
+        };
+        if incarnation < self.core.incarnation() || lsn <= self.durable {
+            return self.ready_now(token, reply);
+        }
+        if lsn > self.assigned {
+            return self.refuse_held(token, Refusal::no_such_position());
+        }
+        self.hold_durable_at(lsn, token, reply);
+    }
+
+    /// Answers `token` with [`Outcome::Boundaries`] listing each closed
+    /// `(incarnation, boundary)` strictly after `since`, or all closed
+    /// incarnations when `since` is `None`.
+    pub fn boundaries(&mut self, token: T, since: Option<u32>) {
+        self.check();
+        if let Some(refusal) = self.no_room() {
+            return self.refuse(token, refusal);
+        }
+        let list = self.core.boundaries_since(since);
+        self.ready_now(token, Outcome::Boundaries(list));
     }
 
     /// Judges `mark` on a single node using only in-memory run history and the
@@ -2319,6 +2447,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         token: T,
         key: &[u8],
         mark: Mark,
+        after_incarnation: Option<u32>,
         promise: Promise,
         override_judgement: Option<Judgement>,
     ) {
@@ -2347,6 +2476,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let partition = self.cfg.partition;
         if mark.partition() != partition {
             return self.refuse_held(token, Refusal::no_such_position());
+        }
+        if let Err(refusal) =
+            self.core
+                .check_position(after_incarnation, mark.lsn(), self.cfg.retry_after_ms)
+        {
+            return self.refuse(token, refusal);
         }
         let at = Point::of(promise);
         let gate = self.gate();
@@ -3579,6 +3714,30 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.waiting += 1;
         self.taken += 1;
         self.push_held(at, gate, Class::Request, token, outcome);
+    }
+
+    /// Holds the outcome of a request in `at_durable` until `self.durable`
+    /// reaches `gate`, keeping `at_durable` non-decreasing in `gate` without
+    /// separating existing entries that share a gate.
+    fn hold_durable_at(&mut self, gate: Lsn, token: T, outcome: Outcome<A>) {
+        let seq = self.seq;
+        self.seq += 1;
+        self.waiting += 1;
+        self.taken += 1;
+        let mut at = self.at_durable.len();
+        while at > 0 && self.at_durable[at - 1].gate > gate {
+            at -= 1;
+        }
+        self.at_durable.insert(
+            at,
+            Held {
+                gate,
+                seq,
+                class: Class::Request,
+                token,
+                outcome,
+            },
+        );
     }
 
     fn push_held(&mut self, at: Point, gate: Lsn, class: Class, token: T, outcome: Outcome<A>) {

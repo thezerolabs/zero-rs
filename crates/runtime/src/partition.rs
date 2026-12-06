@@ -12,11 +12,11 @@ use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
 use zr_base::mpsc;
-use zr_core::{App, Hooks, Nanos, PartitionId, Refusal, RefusalCode};
+use zr_core::{App, Hooks, Nanos, PartitionId, Promise, Refusal, RefusalCode};
 use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
 use crate::config::Profile;
-use crate::edge::EdgeEvent;
+use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::load::PartitionTables;
 use crate::request::{Request, Stamped, Token};
 use crate::shared::{AWAKE, IN_RING, PARKED, Shared, from_embedding, later, shutting_down};
@@ -70,6 +70,25 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     system: Option<SystemSide>,
 }
 
+/// Resolves an inbound command's optional promise before handing it to the
+/// engine.
+///
+/// The engine always receives a concrete [`Promise`], never `None`. Clients
+/// that cannot read promises arrive as `Some(Promise::Durable)`; capable
+/// clients that left the promise bit clear arrive as `None`, resolved here to
+/// [`Promise::Durable`] until a partition-level default promise is wired in.
+#[inline]
+pub(crate) fn resolve_command_promise(promise: Option<Promise>) -> Promise {
+    promise.unwrap_or(Promise::Durable)
+}
+
+/// Resolves an inbound read point for a query or subscription before handing
+/// it to the engine. Leaving the bit clear always reads at the durable point.
+#[inline]
+pub(crate) fn resolve_read_point(promise: Option<Promise>) -> Promise {
+    promise.unwrap_or(Promise::Durable)
+}
+
 /// What a panic said, for whoever is told of it.
 pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> String {
     if let Some(text) = payload.downcast_ref::<&str>() {
@@ -94,6 +113,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         engine: Engine<A, Stamped<A>, H>,
         rx: mpsc::Receiver<Request<A>>,
     ) -> Partition<A, H> {
+        shared.parts[id as usize]
+            .incarnation
+            .store(engine.incarnation(), Ordering::Release);
         Partition {
             id,
             shared,
@@ -126,6 +148,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
     fn publish(&mut self) {
         let stats = self.engine.stats();
         let me = &self.shared.parts[self.id as usize];
+        me.incarnation
+            .store(self.engine.incarnation(), Ordering::Release);
         if stats != self.published {
             if let Some(tables) = &mut self.tables {
                 tables.note_health(&self.engine, &stats, &self.published);
@@ -484,9 +508,14 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
     fn release(&mut self) -> bool {
         let mut any = false;
         let mut release_now: Option<Nanos> = None;
-        while let Some((token, outcome)) = self.engine.next_outcome() {
+        let incarnation = self.engine.incarnation();
+        while let Some((token, outcome, release)) = self.engine.next_released() {
             any = true;
-            self.deliver(token, outcome, &mut release_now);
+            let released = Some(EdgeRelease {
+                incarnation,
+                release,
+            });
+            self.deliver(token, outcome, released, &mut release_now);
         }
         for edge in self.touched.drain(..) {
             if let Some(port) = self.shared.edge(edge) {
@@ -503,9 +532,11 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 key,
                 principal,
                 tenant,
-                idem,
+                meta,
                 command,
             } => {
+                let (idem, promise) = meta.unpack();
+                let promise = resolve_command_promise(promise);
                 let at = *intake_now.get_or_insert_with(|| self.shared.clock.now());
                 let stamped = Stamped::command(to, at);
                 self.mark(&stamped);
@@ -514,16 +545,19 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     principal: &principal,
                     tenant: &tenant,
                 };
-                self.engine.command(stamped, &caller, idem, command);
+                self.engine
+                    .command_with(stamped, &caller, idem, command, promise);
             }
             Request::Query {
                 to,
                 key,
                 principal,
                 tenant,
-                after,
+                meta,
                 query,
             } => {
+                let (after, after_incarnation, promise) = meta.unpack();
+                let promise = resolve_read_point(promise);
                 let stamped = Stamped::plain(to);
                 self.mark(&stamped);
                 let caller = Caller {
@@ -531,22 +565,53 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     principal: &principal,
                     tenant: &tenant,
                 };
-                self.engine.query(stamped, &caller, after, query);
+                self.engine.query_with_incarnation(
+                    stamped,
+                    &caller,
+                    after,
+                    after_incarnation,
+                    query,
+                    promise,
+                );
             }
             Request::Signal { to, key, payload } => {
                 let stamped = Stamped::plain(to);
                 self.mark(&stamped);
                 self.engine.signal(stamped, &key, payload);
             }
-            Request::Subscribe { to, key, after } => {
+            Request::Subscribe {
+                to,
+                key,
+                after,
+                after_incarnation,
+                promise,
+            } => {
+                let promise = resolve_read_point(promise);
                 let stamped = Stamped::plain(to);
                 match after {
-                    Some(after) => self.engine.subscribe_after(stamped, &key, *after),
-                    None => self.engine.subscribe(stamped, &key),
+                    Some(after) => self.engine.subscribe_after_with_incarnation(
+                        stamped,
+                        &key,
+                        *after,
+                        after_incarnation,
+                        promise,
+                    ),
+                    None => self.engine.subscribe_with(stamped, &key, promise),
                 }
             }
             Request::Unsubscribe { to, key } => {
                 self.engine.unsubscribe(Stamped::plain(to), &key);
+            }
+            Request::WaitDurable {
+                to,
+                incarnation,
+                lsn,
+            } => {
+                self.engine
+                    .wait_durable(Stamped::plain(to), incarnation, lsn);
+            }
+            Request::Boundaries { to, since } => {
+                self.engine.boundaries(Stamped::plain(to), since);
             }
             Request::Drop { to, key } => {
                 self.engine.drop_subscription(&Stamped::plain(to), &key);
@@ -577,6 +642,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         &mut self,
         stamped: Stamped<A>,
         outcome: Outcome<A>,
+        released: Option<EdgeRelease>,
         release_now: &mut Option<Nanos>,
     ) {
         if stamped.arrived != 0 && outcome.is_answer() {
@@ -631,17 +697,23 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     return;
                 }
                 if outcome.is_answer() {
-                    port.answer(EdgeEvent::Outcome {
-                        conn,
-                        request,
-                        outcome,
-                    });
+                    port.answer_released(
+                        EdgeEvent::Outcome {
+                            conn,
+                            request,
+                            outcome,
+                        },
+                        released,
+                    );
                 } else if matches!(outcome, Outcome::Push { .. }) {
-                    if let Err(event) = port.item(EdgeEvent::Outcome {
-                        conn,
-                        request,
-                        outcome,
-                    }) {
+                    if let Err(event) = port.item_released(
+                        EdgeEvent::Outcome {
+                            conn,
+                            request,
+                            outcome,
+                        },
+                        released,
+                    ) {
                         let EdgeEvent::Outcome {
                             outcome: Outcome::Push { key, place, .. },
                             ..
@@ -663,18 +735,24 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                             &key,
                         );
                         self.publish();
-                        port.spill(EdgeEvent::Outcome {
-                            conn,
-                            request,
-                            outcome: Outcome::Lagged { key, position },
-                        });
+                        port.spill_released(
+                            EdgeEvent::Outcome {
+                                conn,
+                                request,
+                                outcome: Outcome::Lagged { key, position },
+                            },
+                            released,
+                        );
                     }
                 } else {
-                    port.notice(EdgeEvent::Outcome {
-                        conn,
-                        request,
-                        outcome,
-                    });
+                    port.notice_released(
+                        EdgeEvent::Outcome {
+                            conn,
+                            request,
+                            outcome,
+                        },
+                        released,
+                    );
                 }
                 self.touch(edge);
             }
@@ -688,8 +766,15 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             | Request::Query { to, .. }
             | Request::Signal { to, .. }
             | Request::Subscribe { to, .. }
-            | Request::Unsubscribe { to, .. } => {
-                self.deliver(Stamped::plain(to), Outcome::Refused(refusal), &mut None);
+            | Request::Unsubscribe { to, .. }
+            | Request::WaitDurable { to, .. }
+            | Request::Boundaries { to, .. } => {
+                self.deliver(
+                    Stamped::plain(to),
+                    Outcome::Refused(refusal),
+                    None,
+                    &mut None,
+                );
             }
             Request::Drop { .. } => {}
         }
@@ -725,6 +810,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     arrived,
                 },
                 Outcome::Refused(refusal),
+                None,
                 &mut release_now,
             );
         }
@@ -782,6 +868,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         arrived,
                     },
                     Outcome::Refused(refusal),
+                    None,
                     &mut release_now,
                 );
             });
@@ -789,11 +876,20 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         // What the engine holds: the one answer of every request it took,
         // and the notice that ends every subscription.
         loop {
-            let next = catch_unwind(AssertUnwindSafe(|| self.engine.next_outcome()));
-            let Ok(Some((token, outcome))) = next else {
+            let next = catch_unwind(AssertUnwindSafe(|| {
+                let incarnation = self.engine.incarnation();
+                self.engine
+                    .next_released()
+                    .map(|(t, o, r)| (t, o, incarnation, r))
+            }));
+            let Ok(Some((token, outcome, incarnation, release))) = next else {
                 break;
             };
-            guarded(|| self.deliver(token, outcome, &mut release_now));
+            let released = Some(EdgeRelease {
+                incarnation,
+                release,
+            });
+            guarded(|| self.deliver(token, outcome, released, &mut release_now));
         }
         // From here on senders are told at the door that the partition
         // stopped, and whoever is in the queue is told so here.
@@ -901,5 +997,30 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 port.wake();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_command_promise_and_read_point_without_passing_none_to_engine() {
+        assert_eq!(
+            resolve_command_promise(Some(Promise::Replicated)),
+            Promise::Replicated
+        );
+        assert_eq!(
+            resolve_command_promise(Some(Promise::Durable)),
+            Promise::Durable
+        );
+        assert_eq!(resolve_command_promise(None), Promise::Durable);
+
+        assert_eq!(
+            resolve_read_point(Some(Promise::Replicated)),
+            Promise::Replicated
+        );
+        assert_eq!(resolve_read_point(Some(Promise::Durable)), Promise::Durable);
+        assert_eq!(resolve_read_point(None), Promise::Durable);
     }
 }

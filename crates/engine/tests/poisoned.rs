@@ -265,6 +265,11 @@ const CALLS: &[(&str, &str)] = &[
     ("table_count", "reads"),
     ("spent", "nothing"),
     ("tables_version", "reads"),
+    ("incarnation", "reads"),
+    ("query_with_incarnation", "refused"),
+    ("subscribe_after_with_incarnation", "refused"),
+    ("wait_durable", "refused"),
+    ("boundaries", "refused"),
 ];
 
 /// Makes every call a driver can make on `e`, in which the application has
@@ -285,9 +290,19 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.query_with(17, &a, None, 0, Promise::Replicated);
     e.subscribe_with(18, b"a", Promise::Replicated);
     e.subscribe_after_with(19, b"a", zr_core::Position::default(), Promise::Replicated);
+    e.query_with_incarnation(20, &a, None, None, 0, Promise::Replicated);
+    e.subscribe_after_with_incarnation(
+        21,
+        b"a",
+        zr_core::Position::default(),
+        None,
+        Promise::Replicated,
+    );
+    e.wait_durable(22, 0, Lsn::ZERO);
+    e.boundaries(23, None);
     assert!(!e.tick());
     let out = drain(e);
-    for token in 10..=19 {
+    for token in 10..=23 {
         let given = answers(&out, token);
         assert_eq!(given.len(), 1, "request {token}: {out:?}");
         let refusal = given[0]
@@ -323,6 +338,7 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
         e.current_run(),
         e.checks_in_flight(),
         e.catching_up(),
+        e.incarnation(),
     );
     e.set_run(
         zr_core::Run {

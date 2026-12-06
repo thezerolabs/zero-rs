@@ -79,13 +79,13 @@ use zr_store::batches::{BatchReader, BatchStore};
 
 use crate::catchup::deliver as deliver_item;
 use crate::config::{Profile, RuntimeConfig};
-use crate::edge::EdgeEvent;
+use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::error::RuntimeError;
 use crate::follow::{self, FollowerLagTable, PartFollowers};
 use crate::held::{Lease, Thread};
 use crate::links::{Inbound, KeyPlacement, PeerLinks};
 use crate::load::{self, FollowerTables, PartitionTables, TablesConfig, TablesShared};
-use crate::partition::guarded;
+use crate::partition::{guarded, resolve_command_promise, resolve_read_point};
 use crate::request::{Request, Stamped, Token};
 use crate::runtime::{
     MakeSink, MakeView, Notes, Runtime, check_sink_caps, check_sink_modes, note, open_sink,
@@ -1831,9 +1831,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 key,
                 principal,
                 tenant,
-                idem,
+                meta,
                 command,
             } => {
+                let (idem, promise) = meta.unpack();
+                let promise = resolve_command_promise(promise);
                 let stamped = Stamped::command(to, now);
                 self.mark(&stamped);
                 let caller = Caller {
@@ -1841,16 +1843,19 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     principal: &principal,
                     tenant: &tenant,
                 };
-                self.member.command(stamped, &caller, idem, command);
+                self.member
+                    .command_with(stamped, &caller, idem, command, promise);
             }
             Request::Query {
                 to,
                 key,
                 principal,
                 tenant,
-                after,
+                meta,
                 query,
             } => {
+                let (after, after_incarnation, promise) = meta.unpack();
+                let promise = resolve_read_point(promise);
                 let stamped = Stamped::plain(to);
                 self.mark(&stamped);
                 let caller = Caller {
@@ -1858,13 +1863,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     principal: &principal,
                     tenant: &tenant,
                 };
-                self.member.query(
+                self.member.query_with(
                     &mut self.replica,
                     now,
                     stamped,
                     &caller,
                     after,
+                    after_incarnation,
                     query,
+                    promise,
                     &mut self.out,
                 );
             }
@@ -1873,18 +1880,40 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 self.mark(&stamped);
                 self.member.signal(stamped, &key, payload);
             }
-            Request::Subscribe { to, key, after } => {
+            Request::Subscribe {
+                to,
+                key,
+                after,
+                after_incarnation,
+                promise,
+            } => {
+                let promise = resolve_read_point(promise);
                 let stamped = Stamped::plain(to);
                 match after {
-                    Some(after) => {
-                        self.member
-                            .subscribe_after(&self.replica, stamped, &key, *after)
-                    }
-                    None => self.member.subscribe(stamped, &key),
+                    Some(after) => self.member.subscribe_after_with(
+                        &self.replica,
+                        stamped,
+                        &key,
+                        *after,
+                        after_incarnation,
+                        promise,
+                    ),
+                    None => self.member.subscribe_with(stamped, &key, promise),
                 }
             }
             Request::Unsubscribe { to, key } => {
                 self.member.unsubscribe(Stamped::plain(to), &key);
+            }
+            Request::WaitDurable {
+                to,
+                incarnation,
+                lsn,
+            } => {
+                self.member
+                    .wait_durable(Stamped::plain(to), incarnation, lsn);
+            }
+            Request::Boundaries { to, since } => {
+                self.member.boundaries(Stamped::plain(to), since);
             }
             Request::Drop { to, key } => {
                 if let Some(engine) = self.member.engine_mut() {
@@ -1912,9 +1941,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn release(&mut self) -> bool {
         let mut any = false;
         let mut release_now: Option<Nanos> = None;
-        while let Some((token, outcome)) = self.member.next_outcome() {
+        while let Some((token, outcome, incarnation, release)) = self.member.next_released() {
             any = true;
-            self.deliver(token, outcome, &mut release_now);
+            let released = Some(EdgeRelease {
+                incarnation,
+                release,
+            });
+            self.deliver(token, outcome, released, &mut release_now);
         }
         self.wake_edges();
         any
@@ -1975,6 +2008,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         &mut self,
         stamped: Stamped<A>,
         outcome: Outcome<A>,
+        released: Option<EdgeRelease>,
         release_now: &mut Option<Nanos>,
     ) {
         if stamped.arrived != 0 && outcome.is_answer() {
@@ -2026,17 +2060,23 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     return;
                 }
                 if outcome.is_answer() {
-                    port.answer(EdgeEvent::Outcome {
-                        conn,
-                        request,
-                        outcome,
-                    });
+                    port.answer_released(
+                        EdgeEvent::Outcome {
+                            conn,
+                            request,
+                            outcome,
+                        },
+                        released,
+                    );
                 } else if matches!(outcome, Outcome::Push { .. }) {
-                    if let Err(event) = port.item(EdgeEvent::Outcome {
-                        conn,
-                        request,
-                        outcome,
-                    }) {
+                    if let Err(event) = port.item_released(
+                        EdgeEvent::Outcome {
+                            conn,
+                            request,
+                            outcome,
+                        },
+                        released,
+                    ) {
                         let EdgeEvent::Outcome {
                             outcome: Outcome::Push { key, place, .. },
                             ..
@@ -2052,18 +2092,24 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                             engine.cut_subscription(&token, &key);
                         }
                         self.publish();
-                        port.spill(EdgeEvent::Outcome {
-                            conn,
-                            request,
-                            outcome: Outcome::Lagged { key, position },
-                        });
+                        port.spill_released(
+                            EdgeEvent::Outcome {
+                                conn,
+                                request,
+                                outcome: Outcome::Lagged { key, position },
+                            },
+                            released,
+                        );
                     }
                 } else {
-                    port.notice(EdgeEvent::Outcome {
-                        conn,
-                        request,
-                        outcome,
-                    });
+                    port.notice_released(
+                        EdgeEvent::Outcome {
+                            conn,
+                            request,
+                            outcome,
+                        },
+                        released,
+                    );
                 }
                 self.touch(edge);
             }
@@ -2077,8 +2123,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             | Request::Query { to, .. }
             | Request::Signal { to, .. }
             | Request::Subscribe { to, .. }
-            | Request::Unsubscribe { to, .. } => {
-                self.deliver(Stamped::plain(to), Outcome::Refused(refusal), &mut None);
+            | Request::Unsubscribe { to, .. }
+            | Request::WaitDurable { to, .. }
+            | Request::Boundaries { to, .. } => {
+                self.deliver(
+                    Stamped::plain(to),
+                    Outcome::Refused(refusal),
+                    None,
+                    &mut None,
+                );
             }
             Request::Drop { .. } => {}
         }
@@ -2090,12 +2143,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let Some(engine) = self.member.engine() else {
             return;
         };
+        let me = &self.shared.parts[self.id as usize];
+        me.incarnation
+            .store(engine.incarnation(), Ordering::Release);
         let stats = engine.stats();
         if stats != self.published {
             if let Some(tables) = &mut self.tables {
                 tables.note_health(engine, &stats, &self.published);
             }
-            self.shared.parts[self.id as usize].stats.store(&stats);
+            me.stats.store(&stats);
             self.published = stats;
         }
     }
@@ -2163,6 +2219,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         arrived,
                     },
                     Outcome::Refused(refusal),
+                    None,
                     &mut release_now,
                 );
             }
@@ -2229,6 +2286,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         arrived,
                     },
                     Outcome::Refused(refusal),
+                    None,
                     &mut release_now,
                 );
             });
@@ -2236,11 +2294,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // What the member holds: the one answer of every request it took,
         // and the notice that ends every subscription.
         loop {
-            let next = catch_unwind(AssertUnwindSafe(|| self.member.next_outcome()));
-            let Ok(Some((token, outcome))) = next else {
+            let next = catch_unwind(AssertUnwindSafe(|| self.member.next_released()));
+            let Ok(Some((token, outcome, incarnation, release))) = next else {
                 break;
             };
-            guarded(|| self.deliver(token, outcome, &mut release_now));
+            let released = Some(EdgeRelease {
+                incarnation,
+                release,
+            });
+            guarded(|| self.deliver(token, outcome, released, &mut release_now));
         }
         // The disk thread ends once it has run what it was given.
         guarded(|| self.disk.stop());

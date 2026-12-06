@@ -16,10 +16,10 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 
 use bytes::Bytes;
-use zr_core::{App, Lsn, Place};
+use zr_core::{App, Lsn, Place, Promise, Release};
 use zr_engine::{CatchUp, CaughtUp, Delivery, Outcome};
 
-use crate::edge::EdgeEvent;
+use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::request::{Stamped, Token};
 use crate::shared::Shared;
 
@@ -128,7 +128,18 @@ pub(crate) fn deliver<A: App>(
                 request: *request,
                 outcome: outcome(),
             };
-            match port.early_item(event) {
+            let pos = place.position();
+            let incarnation = shared.parts[pos.partition as usize]
+                .incarnation
+                .load(Ordering::Acquire);
+            let released = EdgeRelease {
+                incarnation,
+                release: Release {
+                    promise: Promise::Durable,
+                    durable_through: pos.lsn,
+                },
+            };
+            match port.early_item_released(event, Some(released)) {
                 Ok(()) => {
                     if !touched.contains(edge) {
                         touched.push(*edge);

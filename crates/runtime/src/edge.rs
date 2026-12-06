@@ -215,11 +215,14 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
-use zr_core::{App, BlobRef, IdemDomain, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode};
+use zr_core::{
+    App, BlobRef, IdemDomain, IdemKey, Lsn, PartitionId, Promise, ReadSet, Refusal, RefusalCode,
+    Release,
+};
 use zr_engine::Outcome;
 
 use crate::blob::{BlobJob, EmbeddedBlobs, LoadTo, StoreTo, too_large};
-use crate::request::{Request, Token};
+use crate::request::{CommandMeta, QueryMeta, Request, Token};
 use crate::shared::Shared;
 
 /// Wakes an edge that is asleep in its poller. Called from other threads.
@@ -287,10 +290,23 @@ impl<A: App> EdgeEvent<A> {
     }
 }
 
+/// The partition's applied incarnation and durability release point when an
+/// [`EdgeEvent::Outcome`] was released.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EdgeRelease {
+    /// The partition's current applied incarnation when the outcome left the
+    /// partition or catch-up reader.
+    pub incarnation: u32,
+    /// The promise reached and durable point at release.
+    pub release: Release,
+}
+
+type Queued<A> = (EdgeEvent<A>, Option<EdgeRelease>);
+
 /// The part of a port that other threads write to.
 pub(crate) struct EdgeShared<A: App> {
-    tx: mpsc::Sender<EdgeEvent<A>>,
-    spilled: Mutex<VecDeque<EdgeEvent<A>>>,
+    tx: mpsc::Sender<Queued<A>>,
+    spilled: Mutex<VecDeque<Queued<A>>>,
     has_spilled: AtomicBool,
     sleeping: AtomicBool,
     pub(crate) closed: AtomicBool,
@@ -301,53 +317,74 @@ pub(crate) struct EdgeShared<A: App> {
 }
 
 impl<A: App> EdgeShared<A> {
-    /// Queues an answer. There is always room; if there is not, something is
-    /// wrong with the accounting, and the answer goes to the side list
-    /// rather than being lost.
+    /// Queues an answer with no release metadata.
     pub(crate) fn answer(&self, event: EdgeEvent<A>) {
-        if let Err(event) = self.tx.push(event) {
-            self.spill(event);
+        self.answer_released(event, None);
+    }
+
+    /// Queues an answer with optional release metadata. There is always room;
+    /// if there is not, something is wrong with the accounting, and the answer
+    /// goes to the side list rather than being lost.
+    pub(crate) fn answer_released(&self, event: EdgeEvent<A>, released: Option<EdgeRelease>) {
+        if let Err(item) = self.tx.push((event, released)) {
+            self.spill_queued(item);
         }
     }
 
-    /// Queues a notice that a subscription is over.
-    pub(crate) fn notice(&self, event: EdgeEvent<A>) {
+    /// Queues a notice that a subscription is over, with release metadata.
+    pub(crate) fn notice_released(&self, event: EdgeEvent<A>, released: Option<EdgeRelease>) {
         if self.tx.len() >= self.item_limit {
-            return self.spill(event);
+            return self.spill_queued((event, released));
         }
-        if let Err(event) = self.tx.push(event) {
-            self.spill(event);
+        if let Err(item) = self.tx.push((event, released)) {
+            self.spill_queued(item);
         }
     }
 
-    /// Queues an item for a subscriber, or hands it back if the edge is not
-    /// keeping up.
-    pub(crate) fn item(&self, event: EdgeEvent<A>) -> Result<(), EdgeEvent<A>> {
+    /// Queues an item for a subscriber with release metadata, or hands it back
+    /// if the edge is not keeping up.
+    pub(crate) fn item_released(
+        &self,
+        event: EdgeEvent<A>,
+        released: Option<EdgeRelease>,
+    ) -> Result<(), EdgeEvent<A>> {
         if self.tx.len() >= self.item_limit {
             return Err(event);
         }
-        self.tx.push(event)
+        self.tx.push((event, released)).map_err(|(event, _)| event)
     }
 
-    /// Queues an item a subscription catches up on, or hands it back to be
-    /// offered again later. It takes no more than half the room items have,
-    /// so that live items still find room, and it waits while anything is
-    /// on the side list: what is there was queued before it and has to come
-    /// out first (D274).
-    pub(crate) fn early_item(&self, event: EdgeEvent<A>) -> Result<(), EdgeEvent<A>> {
+    /// Queues an item a subscription catches up on, with release metadata, or
+    /// hands it back to be offered again later. It takes no more than half the
+    /// room items have, so that live items still find room, and it waits while
+    /// anything is on the side list: what is there was queued before it and
+    /// has to come out first (D274).
+    pub(crate) fn early_item_released(
+        &self,
+        event: EdgeEvent<A>,
+        released: Option<EdgeRelease>,
+    ) -> Result<(), EdgeEvent<A>> {
         if self.has_spilled.load(Ordering::SeqCst) || self.tx.len() >= (self.item_limit / 2).max(1)
         {
             return Err(event);
         }
-        self.tx.push(event)
+        self.tx.push((event, released)).map_err(|(event, _)| event)
     }
 
     pub(crate) fn spill(&self, event: EdgeEvent<A>) {
+        self.spill_queued((event, None));
+    }
+
+    pub(crate) fn spill_released(&self, event: EdgeEvent<A>, released: Option<EdgeRelease>) {
+        self.spill_queued((event, released));
+    }
+
+    fn spill_queued(&self, item: Queued<A>) {
         let mut spilled = self
             .spilled
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        spilled.push_back(event);
+        spilled.push_back(item);
         self.has_spilled.store(true, Ordering::SeqCst);
     }
 
@@ -405,7 +442,7 @@ pub struct EdgePort<A: App> {
     id: u32,
     shared: Arc<Shared<A>>,
     me: Arc<EdgeShared<A>>,
-    rx: mpsc::Receiver<EdgeEvent<A>>,
+    rx: mpsc::Receiver<Queued<A>>,
     outstanding: usize,
     limit: usize,
     /// For each partition and each slot of a tenant there ([`Slots`]), the
@@ -720,6 +757,20 @@ impl<A: App> EdgePort<A> {
         idem: Option<IdemKey>,
         command: A::Command,
     ) -> Result<(), Refusal> {
+        self.command_with(conn, request, from, idem, command, Some(Promise::Durable))
+    }
+
+    /// Offers a command with an optional requested `promise` (`None` leaves it
+    /// to the partition's default promise resolution).
+    pub fn command_with(
+        &mut self,
+        conn: u64,
+        request: u64,
+        from: Origin,
+        idem: Option<IdemKey>,
+        command: A::Command,
+        promise: Option<Promise>,
+    ) -> Result<(), Refusal> {
         self.room()?;
         let to = self.token(conn, request);
         let Origin {
@@ -738,7 +789,7 @@ impl<A: App> EdgePort<A> {
             key,
             principal,
             tenant,
-            idem,
+            meta: CommandMeta::new(idem, promise),
             command,
         };
         self.send((conn, request), partition, slot, waiting, message)
@@ -758,6 +809,33 @@ impl<A: App> EdgePort<A> {
         after: Option<Lsn>,
         query: A::Query,
     ) -> Result<(), Refusal> {
+        self.query_with(
+            conn,
+            request,
+            from,
+            after,
+            None,
+            query,
+            Some(Promise::Durable),
+        )
+    }
+
+    /// Offers a query with an optional incarnation for `after` and an optional
+    /// read point (`promise`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "edge query identifiers plus optional barrier incarnation and read point"
+    )]
+    pub fn query_with(
+        &mut self,
+        conn: u64,
+        request: u64,
+        from: Origin,
+        after: Option<Lsn>,
+        after_incarnation: Option<u32>,
+        query: A::Query,
+        promise: Option<Promise>,
+    ) -> Result<(), Refusal> {
         self.room()?;
         let to = self.token(conn, request);
         let Origin {
@@ -773,7 +851,7 @@ impl<A: App> EdgePort<A> {
             key,
             principal,
             tenant,
-            after,
+            meta: QueryMeta::new(after, after_incarnation, promise),
             query,
         };
         self.send((conn, request), partition, slot, waiting, message)
@@ -861,6 +939,33 @@ impl<A: App> EdgePort<A> {
         key: impl Into<SmallBytes>,
         after: Option<zr_core::Mark>,
     ) -> Result<(), Refusal> {
+        self.subscribe_with(
+            conn,
+            request,
+            tenant,
+            key,
+            after,
+            None,
+            Some(Promise::Durable),
+        )
+    }
+
+    /// Subscribes the request to `key` with an optional incarnation for
+    /// `after` and an optional read point (`promise`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "edge subscribe identifiers plus optional mark incarnation and read point"
+    )]
+    pub fn subscribe_with(
+        &mut self,
+        conn: u64,
+        request: u64,
+        tenant: impl Into<SmallBytes>,
+        key: impl Into<SmallBytes>,
+        after: Option<zr_core::Mark>,
+        after_incarnation: Option<u32>,
+        promise: Option<Promise>,
+    ) -> Result<(), Refusal> {
         self.room()?;
         let to = self.token(conn, request);
         let key = key.into();
@@ -872,12 +977,62 @@ impl<A: App> EdgePort<A> {
             to,
             key,
             after: after.map(Box::new),
+            after_incarnation,
+            promise,
         };
         self.send((conn, request), partition, slot, waiting, message)?;
         if slot != NO_TENANT {
             self.subscribed.insert((conn, request), (tenant, false));
         }
         Ok(())
+    }
+
+    /// Asks `partition` to answer once `lsn` in `incarnation` is durable.
+    pub fn wait_durable(
+        &mut self,
+        conn: u64,
+        request: u64,
+        tenant: impl Into<SmallBytes>,
+        partition: PartitionId,
+        incarnation: u32,
+        lsn: Lsn,
+    ) -> Result<(), Refusal> {
+        if partition >= self.shared.cfg.partitions {
+            return Err(Refusal::no_such_position());
+        }
+        self.room()?;
+        let to = self.token(conn, request);
+        let tenant = tenant.into();
+        let slot = self.admit(partition, &tenant)?;
+        let waiting = self.waiting(&tenant);
+        let message = Request::WaitDurable {
+            to,
+            incarnation,
+            lsn,
+        };
+        self.send((conn, request), partition, slot, waiting, message)
+    }
+
+    /// Asks `partition` for closed incarnation boundaries strictly after
+    /// `since` (or all closed incarnations when `since` is `None`).
+    pub fn boundaries(
+        &mut self,
+        conn: u64,
+        request: u64,
+        tenant: impl Into<SmallBytes>,
+        partition: PartitionId,
+        since: Option<u32>,
+    ) -> Result<(), Refusal> {
+        if partition >= self.shared.cfg.partitions {
+            return Err(Refusal::no_such_position());
+        }
+        self.room()?;
+        let to = self.token(conn, request);
+        let tenant = tenant.into();
+        let slot = self.admit(partition, &tenant)?;
+        let waiting = self.waiting(&tenant);
+        let message = Request::Boundaries { to, since };
+        self.send((conn, request), partition, slot, waiting, message)
     }
 
     /// Ends the subscription that was made with this connection, request and
@@ -1280,19 +1435,25 @@ impl<A: App> EdgePort<A> {
     /// and the port is flushed: a caller that polls until its answers come
     /// wakes the partitions it sent to.
     pub fn poll(&mut self) -> Option<EdgeEvent<A>> {
-        let event = self.next_event();
-        if event.is_none() {
+        self.poll_released().map(|(event, _)| event)
+    }
+
+    /// The next event together with its partition incarnation and durability
+    /// release metadata, if one is waiting.
+    pub fn poll_released(&mut self) -> Option<(EdgeEvent<A>, Option<EdgeRelease>)> {
+        let item = self.next_event();
+        if item.is_none() {
             if self.held_count > 0 {
                 self.send_all_held();
             }
             self.flush();
         }
-        event
+        item
     }
 
-    fn next_event(&mut self) -> Option<EdgeEvent<A>> {
-        let event = match self.rx.pop() {
-            Some(event) => event,
+    fn next_event(&mut self) -> Option<Queued<A>> {
+        let (event, released) = match self.rx.pop() {
+            Some(item) => item,
             None => {
                 if !self.me.has_spilled.load(Ordering::SeqCst) {
                     return None;
@@ -1302,11 +1463,11 @@ impl<A: App> EdgePort<A> {
                     .spilled
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let event = spilled.pop_front();
+                let item = spilled.pop_front();
                 if spilled.is_empty() {
                     self.me.has_spilled.store(false, Ordering::SeqCst);
                 }
-                event?
+                item?
             }
         };
         if event.is_answer() {
@@ -1324,7 +1485,7 @@ impl<A: App> EdgePort<A> {
         {
             self.subscription_answered((*conn, *request), outcome);
         }
-        Some(event)
+        Some((event, released))
     }
 
     /// Notes what `outcome` says of the subscription made under a tenant
