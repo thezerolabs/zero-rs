@@ -139,6 +139,8 @@ pub mod buffers;
 pub mod frame;
 mod loader;
 pub mod net;
+#[cfg(feature = "rdma-stand-in")]
+pub mod stand_in;
 mod sys;
 pub mod verbs;
 

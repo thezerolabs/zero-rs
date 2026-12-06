@@ -67,11 +67,8 @@ impl IbvContextOps {
     /// A table whose every entry is null: for a context a test or a
     /// stand-in builds, with the entries it needs filled in.
     #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used only by the tests' fakes until the stand-in uses it"
-        )
+        not(any(test, feature = "rdma-stand-in")),
+        expect(dead_code, reason = "used only by the tests' fakes and the stand-in")
     )]
     pub(crate) const NULL: Self = Self {
         _first: [ptr::null_mut(); 11],

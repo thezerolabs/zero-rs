@@ -309,11 +309,8 @@ impl Memory {
 
     /// `len` bytes of zeroed memory from the heap, aligned to a page.
     #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used only by the tests' fakes until the stand-in uses it"
-        )
+        not(any(test, feature = "rdma-stand-in")),
+        expect(dead_code, reason = "used only by the tests' fakes and the stand-in")
     )]
     pub(crate) fn heap(len: usize) -> Self {
         assert!(len > 0, "memory for registration has a length");
@@ -472,11 +469,8 @@ impl<'m> RecvRequest<'m> {
 }
 
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read only by the tests' fakes until the stand-in reads them"
-    )
+    not(any(test, feature = "rdma-stand-in")),
+    expect(dead_code, reason = "read only by the tests' fakes and the stand-in")
 )]
 impl RecvRequest<'_> {
     /// The request's identity, as its completion will carry it.
@@ -562,11 +556,8 @@ impl<'m> SendRequest<'m> {
 }
 
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read only by the tests' fakes until the stand-in reads them"
-    )
+    not(any(test, feature = "rdma-stand-in")),
+    expect(dead_code, reason = "read only by the tests' fakes and the stand-in")
 )]
 impl SendRequest<'_> {
     /// The request's identity, as its completion will carry it.
@@ -616,11 +607,8 @@ impl Completion {
     /// with its byte count and immediate value; otherwise a SEND's. Never
     /// public: the buffers lend a buffer on a completion's word.
     #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "made only by the tests' fakes until the stand-in makes them"
-        )
+        not(any(test, feature = "rdma-stand-in")),
+        expect(dead_code, reason = "made only by the tests' fakes and the stand-in")
     )]
     pub(crate) fn new(
         wr_id: u64,
