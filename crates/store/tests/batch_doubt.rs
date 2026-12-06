@@ -535,3 +535,69 @@ fn a_rotted_bit_in_copy_b_of_the_doubt_mark_does_not_hide_a_replaced_batch() {
         wrong.join("\n  ")
     );
 }
+
+#[test]
+fn a_tail_append_whose_directory_sync_and_doubt_mark_both_fail_is_not_reported_on_a_full_disk() {
+    let all = frames(11, 100);
+    let f11 = all[10].clone();
+    let mut forgotten = 0u64;
+    let mut wrong = Vec::new();
+    for seed in 0..seeds() {
+        let disk = SimDisk::new(6000 + seed, SimClock::new(0));
+        BatchStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap();
+        // First start of an empty log: no spare and no doubt.mark exist.
+        let (mut store, _, _) = start(&disk).unwrap();
+        for (idx, f) in all[..10].iter().enumerate() {
+            let first = (idx + 1) as u64;
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first,
+                    frame: f.clone(),
+                }),
+                DiskDone::Done,
+                "seed {seed}: batch {first}"
+            );
+        }
+        disk.set_room(Some(BATCH_AT + f11.len() as u64));
+        disk.fail_next_dir_syncs_in(LOG, 8);
+        let done = store.run(DiskOp::Append {
+            first: 11,
+            frame: f11.clone(),
+        });
+        disk.fail_next_dir_syncs_in(LOG, 0);
+        drop(store);
+        assert_eq!(done, DiskDone::Failed, "seed {seed}: append 11 must fail");
+        let lost = !disk.durable_names(LOG).contains(&batch_file(11));
+        forgotten += u64::from(lost);
+
+        disk.crash_process();
+        let after_death = match start(&disk) {
+            Ok((_, found, _)) => found,
+            Err(e) => {
+                wrong.push(format!("seed {seed}: cache start failed: {e}"));
+                continue;
+            }
+        };
+        lose_crash(&disk);
+        match start(&disk) {
+            Ok((_, after_crash, _)) if after_crash.batches == after_death.batches => {}
+            Ok((_, after_crash, _)) => wrong.push(format!(
+                "seed {seed} (forgotten {lost}): cache {:?}, crash {:?}",
+                firsts(&after_death),
+                firsts(&after_crash)
+            )),
+            Err(e) => wrong.push(format!("seed {seed}: crash start failed: {e}")),
+        }
+    }
+    let seeds = seeds();
+    assert!(
+        forgotten > 0,
+        "no seed of {seeds} forgot batch 11's name on a failed directory sync"
+    );
+    assert!(
+        wrong.is_empty(),
+        "of {seeds} seeds, {forgotten} forgot batch 11, and {} disagreed across crash:\n  {}",
+        wrong.len(),
+        wrong.join("\n  ")
+    );
+}
