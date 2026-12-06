@@ -304,11 +304,22 @@ struct Seen {
     went_back: u64,
 }
 
+/// How a crash may tear a write, besides sector by sector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Torn {
+    BySector,
+    Scrambled,
+    InBlocks,
+}
+
 /// Opens, crashes, restarts, writes, failed writes and failed syncs, at
 /// random. No open may give out an older generation than the last one an
 /// open or a write gave out, and one it gives out that is newer must be one
-/// whose write failed since.
-fn soak(seed: u64, steps: u64) -> Seen {
+/// whose write failed since. `torn` is how a crash may tear a write besides
+/// sector by sector: none, a sector it covered only in part left as noise
+/// ([`Faults::crash_scramble`]), or the write torn in whole blocks of 4 KiB,
+/// some of them left as noise ([`Faults::crash_tear_block`]).
+fn soak(seed: u64, steps: u64, torn: Torn) -> Seen {
     let disk = sim(seed);
     let mut rng = Rng::new(seed ^ 0x5b5b_5b5b);
     disk.set_faults(Faults {
@@ -316,6 +327,16 @@ fn soak(seed: u64, steps: u64) -> Seen {
         write_fail: (rng.below(2), 16),
         crash_keep: (rng.below(4), 3),
         crash_tear: (rng.below(3), 2),
+        crash_scramble: if torn == Torn::Scrambled {
+            (1, 2)
+        } else {
+            (0, 1)
+        },
+        crash_tear_block: if torn == Torn::InBlocks {
+            (1, 2)
+        } else {
+            (0, 1)
+        },
         ..Faults::default()
     });
     let mut seen = Seen::default();
@@ -397,12 +418,62 @@ fn no_crash_and_no_failed_write_or_sync_loses_the_last_generation_given_out() {
     let one = seeds.len() == 1;
     let mut total = Seen::default();
     for seed in seeds {
-        let seen = soak(seed, steps);
+        let seen = soak(seed, steps, Torn::BySector);
         total.took_failed += seen.took_failed;
         total.went_back += seen.went_back;
     }
     if !one {
         // Both ways a failed write can turn out were met.
+        assert!(total.took_failed > 0, "no failed write was found durable");
+        assert!(total.went_back > 0, "no failed write was found lost");
+    }
+}
+
+/// The same when a crash can leave as noise the sectors that a torn write
+/// covered in part, with what else they held, as a drive that writes whole
+/// sectors can: no write the superblock makes may take with it a copy that
+/// an open would have taken. Seed 1 first, which once went back from the
+/// vote of view 50 to that of view 49.
+#[test]
+fn no_crash_that_leaves_a_torn_sector_as_noise_loses_the_last_generation_given_out() {
+    let steps = number("ZR_SIM_STEPS").unwrap_or(300);
+    let seeds: Vec<u64> = match number("ZR_SIM_SEED") {
+        Some(seed) => vec![seed],
+        None => std::iter::once(1)
+            .chain(0..number("ZR_SIM_SEEDS").unwrap_or(500))
+            .collect(),
+    };
+    let one = seeds.len() == 1;
+    let mut total = Seen::default();
+    for seed in seeds {
+        let seen = soak(seed, steps, Torn::Scrambled);
+        total.took_failed += seen.took_failed;
+        total.went_back += seen.went_back;
+    }
+    if !one {
+        assert!(total.took_failed > 0, "no failed write was found durable");
+        assert!(total.went_back > 0, "no failed write was found lost");
+    }
+}
+
+/// The same when a crash can tear a write in whole blocks of 4 KiB and leave
+/// a block as noise, with whatever else it held, as a drive with sectors of
+/// 4 KiB can: a write of one copy may not take the other with it.
+#[test]
+fn no_crash_that_tears_a_write_in_whole_blocks_loses_the_last_generation_given_out() {
+    let steps = number("ZR_SIM_STEPS").unwrap_or(300);
+    let seeds: Vec<u64> = match number("ZR_SIM_SEED") {
+        Some(seed) => vec![seed],
+        None => (0..number("ZR_SIM_SEEDS").unwrap_or(500)).collect(),
+    };
+    let one = seeds.len() == 1;
+    let mut total = Seen::default();
+    for seed in seeds {
+        let seen = soak(seed, steps, Torn::InBlocks);
+        total.took_failed += seen.took_failed;
+        total.went_back += seen.went_back;
+    }
+    if !one {
         assert!(total.took_failed > 0, "no failed write was found durable");
         assert!(total.went_back > 0, "no failed write was found lost");
     }
