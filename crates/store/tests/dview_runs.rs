@@ -693,8 +693,8 @@ fn manifest_write_once_identity_unit_epoch_and_map_view_refusal() {
         let disk = SimDisk::new(1, SimClock::new(0));
         drop(disk.dir(DIR).create(map_file).expect("create"));
         disk.dir(DIR).sync().expect("sync");
-        match DiskViewStore::open_runs(disk.dir(DIR), small_runs_config(4)) {
-            Err(StoreError::Invalid(msg)) => assert!(msg.contains("map view"), "{msg}"),
+        match DiskViewStore::open_runs(disk.dir(DIR), small_runs_config(4)).err() {
+            Some(StoreError::Invalid(msg)) => assert!(msg.contains("map view"), "{msg}"),
             other => panic!("expected map view refusal for {map_file}, got {other:?}"),
         }
         assert_eq!(disk.dir(DIR).list().expect("list"), vec![map_file]);
@@ -2057,9 +2057,8 @@ fn every_fault_alone_and_all_together_against_runs() {
             let mut acked = BTreeMap::<Vec<u8>, Vec<u8>>::new();
             let mut acked_cp = 0u64;
             let mut in_doubt: Option<(BTreeMap<Vec<u8>, Vec<u8>>, u64)> = None;
-            let mut ever_marked = false;
 
-            for _ in 0..4 {
+            'rounds: for _ in 0..4 {
                 disk.set_room(None);
                 let mut store = match DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()) {
                     Ok(s) => s,
@@ -2077,8 +2076,7 @@ fn every_fault_alone_and_all_together_against_runs() {
                             &disk, &cfg, store, &text, &what,
                         );
                     }
-                    ever_marked = true;
-                    break;
+                    break 'rounds;
                 }
                 let mut scanned = BTreeMap::new();
                 match store.scan(b"", &mut |k, v| {
@@ -2115,8 +2113,7 @@ fn every_fault_alone_and_all_together_against_runs() {
                                 &disk, &cfg, store, &text, &what,
                             );
                         }
-                        ever_marked = true;
-                        break;
+                        break 'rounds;
                     }
                     Err(StoreError::Io(_)) => {
                         drop(store);
@@ -2151,8 +2148,7 @@ fn every_fault_alone_and_all_together_against_runs() {
                                     &disk, &cfg, store, &text, &what,
                                 );
                             }
-                            ever_marked = true;
-                            break;
+                            break 'rounds;
                         }
                         Err(StoreError::Io(_)) | Err(StoreError::Full(_)) => {
                             if store.is_failed() {
@@ -2167,9 +2163,6 @@ fn every_fault_alone_and_all_together_against_runs() {
                         }
                         Err(e) => panic!("{what}: unexpected commit error: {e}"),
                     }
-                }
-                if ever_marked {
-                    break;
                 }
                 disk.crash();
             }
