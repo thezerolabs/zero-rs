@@ -1425,18 +1425,33 @@ fn repair_journal(
     if *torn {
         file.set_len(*end)?;
     }
-    // The zeros after the last record, which the record of a batch after
-    // them needs whole. A retired journal gets them with its last record.
-    let padded = match *pad {
-        Some(from) if !*retired => {
-            file.write_at(from, &zeroed((*end - from) as usize)?)?;
-            true
+    let copy_bytes = |last: Last, file: &dyn File, at: u64| -> Result<Vec<u8>, StoreError> {
+        // A copy of a copy holds its payload as it is, which names the
+        // record the first copy copied.
+        let prefix = match last.kind {
+            RecordKind::Batch => COPY_PREFIX,
+            RecordKind::Copy => 0,
+        };
+        let size = RECORD_HEADER + prefix + (last.total as usize - RECORD_HEADER);
+        let mut bytes = zeroed((layout.next(at + size as u64) - at) as usize)?;
+        bytes[RECORD_HEADER..RECORD_HEADER + prefix]
+            .copy_from_slice(&last.original.to_le_bytes()[..prefix]);
+        if !read_full(
+            file,
+            last.offset + RECORD_HEADER as u64,
+            &mut bytes[RECORD_HEADER + prefix..size],
+        )? || le_u64(&bytes, RECORD_HEADER) != last.original
+            || crc32c(&bytes[RECORD_HEADER + COPY_PREFIX..size]) != last.crc
+        {
+            return Err(changed());
         }
-        _ => false,
+        encode_copy(&mut bytes[..size], generation, at);
+        Ok(bytes)
     };
-    let copied = last.is_some() && unclean && !*retired;
-    let wrote = match *last {
-        Some(last) if *retired => {
+    let copied = last.is_some() && !*retired && (unclean || pad.is_some());
+    let mut synced = false;
+    let wrote = match (*last, *pad) {
+        (Some(last), _) if *retired => {
             // The record and the zeros after it, from where it starts: in a
             // journal laid out on units, its own units and nothing else. In
             // one that is not, the file header too when it is the first.
@@ -1453,33 +1468,33 @@ fn repair_journal(
             file.write_at(from, &bytes)?;
             true
         }
-        Some(last) if unclean => {
-            // A copy of a copy holds its payload as it is, which names the
-            // record the first copy copied.
-            let prefix = match last.kind {
-                RecordKind::Batch => COPY_PREFIX,
-                RecordKind::Copy => 0,
-            };
-            let size = RECORD_HEADER + prefix + (last.total as usize - RECORD_HEADER);
-            let mut bytes = zeroed((layout.next(*end + size as u64) - *end) as usize)?;
-            bytes[RECORD_HEADER..RECORD_HEADER + prefix]
-                .copy_from_slice(&last.original.to_le_bytes()[..prefix]);
-            if !read_full(
-                &**file,
-                last.offset + RECORD_HEADER as u64,
-                &mut bytes[RECORD_HEADER + prefix..size],
-            )? || crc32c(&bytes[RECORD_HEADER + COPY_PREFIX..size]) != last.crc
-            {
-                return Err(changed());
-            }
-            encode_copy(&mut bytes[..size], generation, *end);
+        (Some(last), _) if unclean => {
+            // Never write into the last record's own unit before its copy is
+            // durable: replay accepts any padding before a copy record, and
+            // the copy itself ends in clean zeros before the next batch.
+            let bytes = copy_bytes(last, &**file, *end)?;
             file.write_at(*end, &bytes).map_err(full)?;
             *end += bytes.len() as u64;
             true
         }
+        (Some(last), Some(from)) => {
+            // Trailing zeros after a clean stop were damaged or shortened at
+            // rest. Save a durable copy past `end` before repairing those
+            // zeros in place so a power cut cannot tear the only copy of the
+            // last record, then trim the temporary copy once repaired.
+            let bytes = copy_bytes(last, &**file, *end)?;
+            file.write_at(*end, &bytes).map_err(full)?;
+            file.sync().map_err(full)?;
+            file.write_at(from, &zeroed((*end - from) as usize)?)?;
+            file.sync()?;
+            file.set_len(*end)?;
+            file.sync()?;
+            synced = true;
+            true
+        }
         _ => false,
     };
-    if *torn || padded || wrote {
+    if (*torn || wrote) && !synced {
         file.sync()
             .map_err(|e| if copied { full(e) } else { StoreError::Io(e) })?;
     }
