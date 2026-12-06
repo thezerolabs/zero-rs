@@ -217,7 +217,10 @@ fn a_replica_that_installs_a_snapshot_over_batches_of_unknown_chain_hash_keeps_w
 /// units of that batch as it entered the next segment, then found the
 /// batch's position missing where no unit held them, and refused the log
 /// at every start from then on. A start now keeps those units as the
-/// batch's.
+/// batch's. The run no longer meets that shape since the start's rule for
+/// the tail changed; the shape itself is the segment store's test of a
+/// segment that lost its header after one that lost its last batch and
+/// its end.
 #[test]
 fn a_replica_on_segments_whose_log_lost_a_segment_header_after_a_batch_without_its_own_starts() {
     let mut cfg = chaos_group(3_000_636, 3);
