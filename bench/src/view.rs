@@ -930,6 +930,11 @@ impl ViewStore for Timed {
         done
     }
 
+    /// Not timed: it only says how to group what is handed over.
+    fn set_catching_up(&mut self, catching_up: bool) -> Result<(), StoreError> {
+        self.inner.set_catching_up(catching_up)
+    }
+
     fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
         self.inner.poll_durable()
     }

@@ -440,6 +440,15 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// checkpoint says; and if the store gives no count, nothing shows that
 /// nothing did. Either way the step projects the record again, against the
 /// view as it then is. A step's checkpoint is the last record it took.
+///
+/// A follower far behind the log, by 16,384 records or more past the step
+/// it hands over, tells the store it is catching up
+/// ([`ViewStore::set_catching_up`]), once it copies the batches it hands
+/// over: a store that writes in the background may then hold them back and
+/// write them in fewer, larger groups, each with one sync. It tells the
+/// store it is not once fewer than 1,024 records are left past its step,
+/// once a step finds nothing to read, and before a step waits for its
+/// batches in flight to be durable, so that the batches held back go out.
 pub struct ViewFollower<A: App> {
     app: Arc<A>,
     name: String,
@@ -512,7 +521,15 @@ pub struct ViewFollower<A: App> {
     /// How far the projection may run ahead of the stored checkpoint when
     /// the records it reads change nothing in the view.
     slack: u64,
+    /// What the store was last told of whether this follower is catching
+    /// up: none until it is first told, so that what another follower told
+    /// the same store is not taken for this one's.
+    catching_up: Option<bool>,
 }
+
+/// How many records past a step a view follower must find in the log to
+/// tell its store it is catching up.
+const FAR_BEHIND: u64 = 16_384;
 
 /// A batch the store has taken and not yet said is durable, as the steps
 /// after it read it: its changes, sorted by key, in one buffer.
@@ -616,7 +633,24 @@ impl<A: App> ViewFollower<A> {
             max_changes: 2048,
             limit: 1024,
             slack: 4096,
+            catching_up: None,
         }
+    }
+
+    /// Tells the store whether this follower is catching up, unless it was
+    /// last told so. A failure stopped the store: the follower goes back to
+    /// what is durable (see [`ViewFollower::fall_back`]).
+    fn catch_up(&mut self, on: bool) -> Result<(), EngineError> {
+        if self.catching_up == Some(on) {
+            return Ok(());
+        }
+        let told = lock(&self.store).set_catching_up(on);
+        if let Err(e) = told {
+            self.fall_back();
+            return Err(e.into());
+        }
+        self.catching_up = Some(on);
+        Ok(())
     }
 
     /// The view store, for reading.
@@ -767,8 +801,9 @@ impl<A: App> Follower for ViewFollower<A> {
             // Something else committed to the view while batches of this
             // follower were in flight. Once they are durable, the follower
             // begins again from the store's checkpoint, over the view as it
-            // then is.
+            // then is. Until then nothing is held back for it.
             if !self.flights.is_empty() {
+                self.catch_up(false)?;
                 return Ok(progress);
             }
             let at = lock(&self.store).checkpoint();
@@ -781,7 +816,8 @@ impl<A: App> Follower for ViewFollower<A> {
         }
         if self.flights.front().is_some_and(|flight| !flight.copied) {
             // A batch that was not copied cannot be read: the step waits
-            // until it is durable.
+            // until it is durable, and nothing is held back for it.
+            self.catch_up(false)?;
             return Ok(progress);
         }
         self.changes.clear();
@@ -902,14 +938,20 @@ impl<A: App> Follower for ViewFollower<A> {
             Ok(next) => next,
             Err(e) => {
                 self.changes.clear();
+                // The step takes nothing; what is held back goes out.
+                self.catch_up(false)?;
                 return Err(e);
             }
         };
         if taken == 0 && next == from {
+            // Caught up: what is held back goes out.
+            self.catch_up(false)?;
             return Ok(progress);
         }
         // A step that stopped at the bound read records it did not take.
         let last = if full { last_taken } else { Lsn(next.0 - 1) };
+        // The records left in the log past this step.
+        let behind = self.reader.last().0.saturating_sub(last.0);
         // Records that change nothing in the view need no write of their
         // own, but the stored checkpoint must not fall far behind, or the
         // log could never be released.
@@ -925,6 +967,9 @@ impl<A: App> Follower for ViewFollower<A> {
                     Some(value) => batch.puts.push((key, value)),
                     None => batch.deletes.push(key),
                 }
+            }
+            if self.copy && behind >= FAR_BEHIND {
+                self.catch_up(true)?;
             }
             match self.hand_over(batch, last, begun)? {
                 Handed::Taken => {
@@ -956,6 +1001,7 @@ impl<A: App> Follower for ViewFollower<A> {
                     } else {
                         self.draining = true;
                     }
+                    self.catch_up(false)?;
                     return Ok(true);
                 }
             }
@@ -966,6 +1012,11 @@ impl<A: App> Follower for ViewFollower<A> {
         self.held = hold;
         let limit = if full { taken } else { self.limit };
         self.limit = limit.saturating_mul(2).min(self.max);
+        // Nearly caught up: what is held back goes out. A batch the store
+        // gave back stays as it is: the store sent what it held then.
+        if self.refused.is_none() && behind < self.max as u64 {
+            self.catch_up(false)?;
+        }
         Ok(true)
     }
 

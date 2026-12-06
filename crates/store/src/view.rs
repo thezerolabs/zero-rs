@@ -171,9 +171,21 @@
 //!   it is about to go out. No write is in flight then, and such a group
 //!   waits until every record written has been applied, so a compaction
 //!   copies the map with every group before it.
+//! * While the caller says it is catching up (`ViewStore::set_catching_up`),
+//!   far behind what it follows and with more batches to hand over at once,
+//!   the batches that wait are held back, even with no write in flight,
+//!   until they come to half of [`ViewConfig::max_pending_bytes`]. They then
+//!   go out as one group, and the next half fills while it is written: one
+//!   write and one sync for many batches, where each would otherwise go out
+//!   nearly alone. Once the caller says it is not, what waits goes out as
+//!   soon as no write is in flight. A held-back batch is like any other that
+//!   waits: durable, applied
+//!   and read only once the sync of its group is done, and written out
+//!   first by a commit or a compaction.
 //! * The store holds batches, waiting and being written, up to
 //!   [`ViewConfig::max_pending_bytes`]; a batch that would take it over is
-//!   given back, unless the store holds nothing. Nothing in `submit` or
+//!   given back, unless the store holds nothing, and what is held back goes
+//!   out then, so that room is made for it. Nothing in `submit` or
 //!   `poll_durable` waits for the device, except the steps of a compaction
 //!   and the move to a new generation, which are done as a commit does them.
 //! * A batch taken counts as a commit (`ViewStore::commit_count`) as it is
@@ -416,7 +428,9 @@ pub struct ViewConfig {
     /// [`ViewStore::submit`] and not yet durable and applied, measured as
     /// `max_batch_bytes` measures a batch. A batch that would take it over
     /// is given back ([`Submitted::Full`]), unless the store holds nothing:
-    /// a batch is always taken then. Default 8 MiB.
+    /// a batch is always taken then. While the caller catches up, the
+    /// batches that wait go out once they come to half of this, so it also
+    /// sets how large a group is then. Default 8 MiB.
     pub max_pending_bytes: usize,
     /// The most entries, puts and deletes, that one call applies to the map
     /// of batches whose write and sync are done, an empty batch counting as
@@ -1551,6 +1565,12 @@ pub struct FileViewStore {
     /// The size of the batches in `waiting`, `flying` and `done`, as
     /// `max_pending_bytes` counts them.
     held: usize,
+    /// The size of the batches in `waiting`, counted as `held` counts them.
+    waiting_bytes: usize,
+    /// Whether the caller is catching up (`ViewStore::set_catching_up`):
+    /// the batches that wait are then held back until they come to half of
+    /// `max_pending_bytes`.
+    catching_up: bool,
     /// What the last call of `submit` or `poll_durable` did, in the tests.
     #[cfg(test)]
     work: Work,
@@ -1659,6 +1679,8 @@ impl FileViewStore {
             flying_end: 0,
             done: VecDeque::new(),
             held: 0,
+            waiting_bytes: 0,
+            catching_up: false,
             #[cfg(test)]
             work: Work::default(),
             marks: Marks::default(),
@@ -1899,6 +1921,14 @@ impl FileViewStore {
         !self.waiting.is_empty() || !self.flying.is_empty() || !self.done.is_empty()
     }
 
+    /// Whether the batches that wait are held back, to go out in a larger
+    /// group: the caller is catching up, and they come to less than half of
+    /// what the store may hold. The other half is room for the batches the
+    /// caller hands over while that group is written.
+    fn holding_back(&self) -> bool {
+        self.catching_up && self.waiting_bytes < self.config.max_pending_bytes / 2
+    }
+
     /// Whether the next group, before its record, reads the map to write a
     /// file: to move off a retired journal, or for a step of compaction.
     fn map_work_due(&self) -> bool {
@@ -1946,6 +1976,8 @@ impl FileViewStore {
             size += more;
             count += 1;
         }
+        let sent: usize = self.waiting.iter().take(count).map(|p| p.size).sum();
+        self.waiting_bytes -= sent;
         self.flying.extend(self.waiting.drain(..count));
         #[cfg(test)]
         if !self.done.is_empty() && self.map_work_due() {
@@ -2244,9 +2276,12 @@ impl ViewStore for FileViewStore {
     /// limit and a batch over its limit are [`StoreError::Invalid`], and
     /// change nothing. A batch that would take what the store holds over
     /// [`ViewConfig::max_pending_bytes`] is given back, unless the store
-    /// holds nothing. When no write is in flight, the batch goes out at
-    /// once: after a move off a retired journal or a step of compaction,
-    /// when one is due, done here as a commit does them.
+    /// holds nothing; what is held back for a caller catching up then goes
+    /// out. When no write is in flight, the batch goes out at once, unless
+    /// the caller is catching up and the batches that wait come to less than
+    /// half of `max_pending_bytes`: after a move off a retired journal or a
+    /// step of compaction, when one is due, done here as a commit does
+    /// them.
     fn submit(&mut self, batch: ViewBatch, checkpoint: Lsn) -> Result<Submitted, StoreError> {
         if self.failed {
             return Err(stopped("view"));
@@ -2268,15 +2303,21 @@ impl ViewStore for FileViewStore {
             return Ok(Submitted::Taken);
         }
         if self.held > 0 && self.held.saturating_add(size) > self.config.max_pending_bytes {
+            // What is held back goes out now, so that the store makes room
+            // for the caller's next try.
+            self.send()?;
             return Ok(Submitted::Full(batch));
         }
         self.held += size;
+        self.waiting_bytes += size;
         self.waiting.push_back(Pending {
             batch,
             checkpoint: checkpoint.0,
             size,
         });
-        self.send()?;
+        if !self.holding_back() {
+            self.send()?;
+        }
         // Counted as it is taken, so that the next batch is handed over at
         // a count that holds it.
         self.commits += 1;
@@ -2301,8 +2342,9 @@ impl ViewStore for FileViewStore {
     /// Collects the write in flight, if it is done; applies batches whose
     /// write is done, one at a time and up to
     /// [`ViewConfig::max_apply_entries`] entries; and sends those that wait
-    /// out as the next group. An error of the write or its sync stops the
-    /// store, and none of the batches it held is applied.
+    /// out as the next group, unless they are held back for a caller
+    /// catching up. An error of the write or its sync stops the store, and
+    /// none of the batches it held is applied.
     fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
         if self.failed {
             return Err(stopped("view"));
@@ -2313,8 +2355,29 @@ impl ViewStore for FileViewStore {
         }
         self.collect()?;
         self.apply_done(self.config.max_apply_entries);
-        self.send()?;
+        if !self.holding_back() {
+            self.send()?;
+        }
         Ok(self.checkpoint())
+    }
+
+    /// While the caller is catching up, the batches that wait are held back
+    /// until they come to half of [`ViewConfig::max_pending_bytes`], and
+    /// then go out as one group; once it is not, they go out now, if no
+    /// write is in flight (see the module documentation, Submitting).
+    fn set_catching_up(&mut self, catching_up: bool) -> Result<(), StoreError> {
+        if self.failed {
+            return Err(stopped("view"));
+        }
+        #[cfg(test)]
+        {
+            self.work = Work::default();
+        }
+        self.catching_up = catching_up;
+        if !catching_up {
+            self.send()?;
+        }
+        Ok(())
     }
 
     fn wait_durable(&mut self, timeout: Duration) {

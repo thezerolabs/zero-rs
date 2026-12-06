@@ -400,6 +400,10 @@ impl ViewStore for Agreed {
         self.store.submit_if_count(batch, checkpoint, count)
     }
 
+    fn set_catching_up(&mut self, catching_up: bool) -> Result<(), StoreError> {
+        self.store.set_catching_up(catching_up)
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let got = self.store.get(key);
         if let Some(reader) = &self.reader {
@@ -571,6 +575,10 @@ impl ViewStore for CommitHook {
         let done = self.inner.submit_if_count(batch, checkpoint, count);
         self.arrive(true);
         done
+    }
+
+    fn set_catching_up(&mut self, catching_up: bool) -> Result<(), StoreError> {
+        self.inner.set_catching_up(catching_up)
     }
 
     fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
