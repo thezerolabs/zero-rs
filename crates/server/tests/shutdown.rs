@@ -216,15 +216,25 @@ fn wait_listener_closed(addr: SocketAddr) {
     std::thread::sleep(Duration::from_millis(20));
 }
 
-fn h2_write_frame(out: &mut impl Write, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+fn h2_try_write_frame(
+    out: &mut impl Write,
+    kind: u8,
+    flags: u8,
+    stream: u32,
+    payload: &[u8],
+) -> std::io::Result<()> {
     let len = payload.len() as u32;
     let mut head = [0u8; 9];
     head[..3].copy_from_slice(&len.to_be_bytes()[1..]);
     head[3] = kind;
     head[4] = flags;
     head[5..].copy_from_slice(&stream.to_be_bytes());
-    out.write_all(&head).unwrap();
-    out.write_all(payload).unwrap();
+    out.write_all(&head)?;
+    out.write_all(payload)
+}
+
+fn h2_write_frame(out: &mut impl Write, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+    h2_try_write_frame(out, kind, flags, stream, payload).unwrap();
 }
 
 #[derive(Debug, Default)]
@@ -244,6 +254,7 @@ struct H2Client {
     goaways: Vec<(u32, u32)>,
     pings: Vec<[u8; 8]>,
     auto_ack_ping: bool,
+    unacked_window: u32,
 }
 
 impl H2Client {
@@ -262,6 +273,7 @@ impl H2Client {
             goaways: Vec::new(),
             pings: Vec::new(),
             auto_ack_ping: false,
+            unacked_window: 0,
         }
     }
 
@@ -359,23 +371,41 @@ impl H2Client {
                     response.done = true;
                 }
                 if len > 0 {
-                    h2_write_frame(
+                    self.unacked_window += len as u32;
+                    let mut wrote = false;
+                    let mut update = |id: u32, amount: u32| match h2_try_write_frame(
                         &mut self.io,
                         H2_WINDOW_UPDATE,
                         0,
-                        0,
-                        &(len as u32).to_be_bytes(),
-                    );
-                    if flags & H2_END_STREAM == 0 {
-                        h2_write_frame(
-                            &mut self.io,
-                            H2_WINDOW_UPDATE,
-                            0,
-                            stream,
-                            &(len as u32).to_be_bytes(),
-                        );
+                        id,
+                        &amount.to_be_bytes(),
+                    ) {
+                        Ok(()) => wrote = true,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                            ) => {}
+                        Err(e) => panic!("write WINDOW_UPDATE failed: {e}"),
+                    };
+                    if self.unacked_window >= 16_384 {
+                        let amount = std::mem::take(&mut self.unacked_window);
+                        update(0, amount);
                     }
-                    self.io.flush().unwrap();
+                    if flags & H2_END_STREAM == 0 {
+                        update(stream, len as u32);
+                    }
+                    if wrote {
+                        match self.io.flush() {
+                            Ok(()) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                                ) => {}
+                            Err(e) => panic!("flush WINDOW_UPDATE failed: {e}"),
+                        }
+                    }
                 }
             }
             H2_RST_STREAM => {
