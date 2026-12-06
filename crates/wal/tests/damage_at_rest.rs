@@ -17,6 +17,9 @@
 //! (zeros or noise where the header goes, a header of other positions whose
 //! body runs on past the sector) is a batch the reader cannot tell from one
 //! that was never acknowledged, and is not among them.
+//!
+//! Each table has a control: the same logs, left intact, are kept whole,
+//! so the batch every other row damages was durable.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -41,6 +44,9 @@ const SEEDS: u64 = 6;
 /// What lies over the header of the last acknowledged batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Shape {
+    /// Nothing: the header as it was written. The control, which every open
+    /// keeps whole, so that every other row is of a batch that was durable.
+    Intact,
     /// A sector of zeros: a write the disk lost, over a segment that was
     /// filled with zeros.
     Zeros,
@@ -72,7 +78,8 @@ enum Shape {
 }
 
 impl Shape {
-    const ALL: [Shape; 12] = [
+    const ALL: [Shape; 13] = [
+        Shape::Intact,
         Shape::Zeros,
         Shape::Noise,
         Shape::OtherHeaderInSector,
@@ -281,6 +288,8 @@ fn build(seed: u64, unit: usize) -> Built {
 
 /// What is done to the last batch's header.
 enum Damage {
+    /// Nothing.
+    None,
     /// These bytes in place of the 512 from its start.
     Sector(Vec<u8>),
     /// The bits of a random mask changed in each of these bytes.
@@ -310,6 +319,7 @@ fn case(seed: u64, unit: usize, shape: Shape, restart: Restart) -> Option<Verdic
     let at = last.at;
     let body = at + HEADER + rng.below(last.body as u64) as usize;
     let damage = match shape {
+        Shape::Intact => Damage::None,
         Shape::Zeros => Damage::Sector(vec![0u8; SECTOR]),
         Shape::Noise => {
             let mut s = vec![0u8; SECTOR];
@@ -334,6 +344,7 @@ fn case(seed: u64, unit: usize, shape: Shape, restart: Restart) -> Option<Verdic
     drop(wal);
     let name = segment(3);
     match damage {
+        Damage::None => {}
         Damage::Sector(sector) => {
             let now = disk.read_file(DIR, &name).unwrap();
             for (i, b) in sector.iter().enumerate() {
@@ -371,8 +382,9 @@ struct Tally {
 }
 
 /// Runs every case asked for and returns the number of acknowledged
-/// batches cut off without a refusal, with a table of the verdicts.
-fn run(units: &[usize], shapes: &[Shape], restarts: &[Restart]) -> (u32, String) {
+/// batches cut off without a refusal, the number of intact logs not kept
+/// whole, and a table of the verdicts.
+fn run(units: &[usize], shapes: &[Shape], restarts: &[Restart]) -> (u32, u32, String) {
     let mut tallies: BTreeMap<(usize, Restart, Shape), Tally> = BTreeMap::new();
     for &unit in units {
         for &restart in restarts {
@@ -395,9 +407,13 @@ fn run(units: &[usize], shapes: &[Shape], restarts: &[Restart]) -> (u32, String)
         }
     }
     let mut table = String::from("unit restart shape: refused kept cut none\n");
-    let mut cut = 0;
+    let (mut cut, mut not_kept) = (0, 0);
     for ((unit, restart, shape), t) in &tallies {
-        cut += t.cut;
+        if *shape == Shape::Intact {
+            not_kept += t.refused + t.cut + t.none;
+        } else {
+            cut += t.cut;
+        }
         writeln!(
             table,
             "{unit} {restart:?} {shape:?}: {} {} {} {}{}",
@@ -413,7 +429,7 @@ fn run(units: &[usize], shapes: &[Shape], restarts: &[Restart]) -> (u32, String)
         .unwrap();
     }
     eprintln!("{table}");
-    (cut, table)
+    (cut, not_kept, table)
 }
 
 /// Damage no crash leaves over the last acknowledged header is refused: a
@@ -421,18 +437,24 @@ fn run(units: &[usize], shapes: &[Shape], restarts: &[Restart]) -> (u32, String)
 /// the log or from what a released one held, where the batch's body ends
 /// in the sector; one field changed; the magic's last byte changed with a
 /// field or a byte of the body. After a close in order, every shape is
-/// refused.
+/// refused. The same logs left intact are kept whole.
 #[test]
 fn damage_no_crash_leaves_over_the_last_acknowledged_header_is_refused() {
     let crash = [
+        Shape::Intact,
         Shape::OtherHeaderInSector,
         Shape::EarlierHeaderInSector,
         Shape::Field,
         Shape::MagicAndField,
         Shape::MagicAndBody,
     ];
-    let (crash_cut, crash_table) = run(&[512, 4096], &crash, &[Restart::Crash]);
-    let (close_cut, close_table) = run(&[512, 4096], &Shape::ALL, &[Restart::Close]);
+    let (crash_cut, crash_lost, crash_table) = run(&[512, 4096], &crash, &[Restart::Crash]);
+    let (close_cut, close_lost, close_table) = run(&[512, 4096], &Shape::ALL, &[Restart::Close]);
+    assert_eq!(
+        crash_lost + close_lost,
+        0,
+        "intact logs not kept whole:\n{crash_table}{close_table}"
+    );
     assert_eq!(
         crash_cut + close_cut,
         0,
@@ -444,10 +466,12 @@ fn damage_no_crash_leaves_over_the_last_acknowledged_header_is_refused() {
 /// header can lie anywhere in a sector and a crash leaves no noise: the
 /// bytes replaced are the 512 from the header's start. After a crash, a
 /// sector of noise or of a body, and the magic's first byte changed with a
-/// field, are refused too. After a close in order, every shape is.
+/// field, are refused too. After a close in order, every shape is. The
+/// same logs left intact are kept whole.
 #[test]
 fn damage_no_crash_leaves_over_the_last_acknowledged_header_on_a_unit_of_one_byte_is_refused() {
     let crash = [
+        Shape::Intact,
         Shape::Noise,
         Shape::OtherHeaderInSector,
         Shape::OtherBody,
@@ -458,8 +482,13 @@ fn damage_no_crash_leaves_over_the_last_acknowledged_header_on_a_unit_of_one_byt
         Shape::MagicAndBody,
         Shape::StemAndField,
     ];
-    let (crash_cut, crash_table) = run(&[1], &crash, &[Restart::Crash]);
-    let (close_cut, close_table) = run(&[1], &Shape::ALL, &[Restart::Close]);
+    let (crash_cut, crash_lost, crash_table) = run(&[1], &crash, &[Restart::Crash]);
+    let (close_cut, close_lost, close_table) = run(&[1], &Shape::ALL, &[Restart::Close]);
+    assert_eq!(
+        crash_lost + close_lost,
+        0,
+        "intact logs not kept whole:\n{crash_table}{close_table}"
+    );
     assert_eq!(
         crash_cut + close_cut,
         0,
