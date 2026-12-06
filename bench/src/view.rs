@@ -139,8 +139,12 @@ const VIEW_SLACK: u64 = 2 << 20;
 /// Cuts a run short, for tests, as [`Fail`] says.
 const FAIL: &str = "ZR_BENCH_VIEW_FAIL";
 /// The size of a log segment when [`FAIL`] asks for a signal as the log is
-/// written: small, so that new segment files are made all the while.
+/// written, or [`SMALL`] is set: small, so that new segment files are made
+/// all the while.
 const SMALL_SEGMENT: u64 = 1 << 20;
+/// Has the log make its new segments of [`SMALL_SEGMENT`], for tests that
+/// write past the end of a log across segments: set to anything.
+const SMALL: &str = "ZR_BENCH_VIEW_SMALL_SEGMENTS";
 /// How many times a folder is removed again while it is there.
 const PASSES: usize = 16;
 /// Marks a key the view lacks. A key at random takes its first bytes from
@@ -281,9 +285,10 @@ enum Fail {
     /// `wait`: a wait after take-in, until a signal stops the run.
     Wait,
     /// `term-while-writing` or `int-while-writing`: the signal named, which
-    /// the run sends itself as it writes its log from nothing, once the log
-    /// has made a new segment file; the run goes on writing, with segments
-    /// of [`SMALL_SEGMENT`], then waits until the signal stops it.
+    /// the run sends itself as it writes its log, from nothing or past the
+    /// end of one it found, once the log has made a new segment file; the
+    /// run goes on writing, with segments of [`SMALL_SEGMENT`], then waits
+    /// until the signal stops it.
     WhileWriting(&'static str),
 }
 
@@ -784,8 +789,9 @@ struct DiskLog {
 }
 
 /// Opens the log under `--dir`/log, and writes the records it lacks of the
-/// first `options.records`. A log written for other keys is refused.
-fn disk_log(options: &ViewOptions, fail: Option<Fail>) -> DiskLog {
+/// first `options.records`, in new segments of `segment` bytes when it is
+/// given. A log written for other keys is refused.
+fn disk_log(options: &ViewOptions, fail: Option<Fail>, segment: Option<u64>) -> DiskLog {
     let shape = options.shape;
     let asked = shape.describe();
     let mark = options.under("log-written-for");
@@ -804,16 +810,9 @@ fn disk_log(options: &ViewOptions, fail: Option<Fail>) -> DiskLog {
         Err(e) => panic!("{}: {e}", mark.display()),
     };
     let signal = match fail {
-        Some(Fail::WhileWriting(signal)) => {
-            assert!(
-                fresh,
-                "{FAIL}: a signal as the log is written needs a log written from nothing"
-            );
-            Some(signal)
-        }
+        Some(Fail::WhileWriting(signal)) => Some(signal),
         _ => None,
     };
-    let segment = signal.map(|_| SMALL_SEGMENT);
     // A log written from nothing: its folder and its mark are made and
     // listed, and the log opened, under the list's lock, so that a run
     // stopped meanwhile removes them once they are made, and nothing makes
@@ -1158,7 +1157,9 @@ fn measure(options: &ViewOptions) -> Figures {
     }
 
     // The log.
-    let mut disk = options.disk_log.then(|| disk_log(options, fail));
+    let small = matches!(fail, Some(Fail::WhileWriting(_))) || std::env::var_os(SMALL).is_some();
+    let segment = small.then_some(SMALL_SEGMENT);
+    let mut disk = options.disk_log.then(|| disk_log(options, fail, segment));
 
     // The view, empty at `from`, in a folder made and listed, and opened,
     // under the list's lock.
@@ -1801,7 +1802,7 @@ mod tests {
         };
         // The run makes `--dir` before it writes its log there.
         fs::create_dir_all(&dir).expect("the folder");
-        let mut disk = disk_log(&options, None);
+        let mut disk = disk_log(&options, None, None);
         assert_eq!(disk.made, "written");
         let view = SharedView::new(Box::new(MemViewStore::new()));
         let mut follower = ViewFollower::new(
@@ -1823,6 +1824,98 @@ mod tests {
         drop(follower);
         drop(view);
         disk.log.close().expect("the log closed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_found_shorter_than_asked_is_cut_back_to_where_it_was_found() {
+        // A log of 3,000 records in segments of 1 MiB, found by a run that
+        // asks for more: once written past its end across new segments, and
+        // once within its last segment. As the run ends the log is cut back,
+        // and an open finds the records it was found with, even with a
+        // segment prepared late, as the log's own thread may, above the
+        // files the cut leaves.
+        let dir =
+            std::env::temp_dir().join(format!("zr-bench-view-unit-found-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("the folder");
+        let shape = Shape {
+            order: Order::Ordered,
+            keys: None,
+        };
+        let options = |records| ViewOptions {
+            store: StoreKind::Mem,
+            shape,
+            records,
+            from: 0,
+            disk_log: true,
+            dir: Some(dir.clone()),
+            io: StdOptions {
+                sync: SyncMode::Os,
+                uring: false,
+                ..StdOptions::default()
+            },
+            lookups: 0,
+            busy_lookups: 0,
+            scan: 0,
+        };
+        let mut disk = disk_log(&options(3000), None, Some(SMALL_SEGMENT));
+        assert_eq!(disk.made, "written");
+        disk.log.close().expect("the log closed");
+        drop(disk);
+        // Where the storage keeps the log of partition 0: the numbers of its
+        // segment files, in order, each with whether it has a header.
+        let segments = dir.join("log").join("p0000").join("log");
+        let numbers = || {
+            let mut found: Vec<(u64, bool)> = fs::read_dir(&segments)
+                .expect("the log's folder")
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    let seq = name.strip_suffix(".seg")?.parse().ok()?;
+                    let bytes = fs::read(entry.path()).ok()?;
+                    Some((seq, bytes.first().is_some_and(|b| *b != 0)))
+                })
+                .collect();
+            found.sort_unstable();
+            found
+        };
+        for (records, rolls) in [(12_000, true), (3100, false)] {
+            let disk = disk_log(&options(records), None, Some(SMALL_SEGMENT));
+            assert_eq!(disk.made, "extended");
+            assert_eq!(disk.log.last(), Lsn(records));
+            let headed = numbers().iter().filter(|(_, headed)| *headed).count();
+            if rolls {
+                assert!(headed >= 3, "{headed} segments written");
+            } else {
+                assert_eq!(headed, 1, "written past its last segment");
+            }
+            drop(disk);
+            // The run ends.
+            drop(remove_left(false));
+            let top = numbers().last().map_or(0, |(seq, _)| *seq);
+            fs::write(
+                segments.join(format!("{:010}.seg", top + 1)),
+                vec![0; SMALL_SEGMENT as usize],
+            )
+            .expect("a segment prepared late");
+            let log = open_log(&dir.join("log"), &options(records), Some(SMALL_SEGMENT))
+                .unwrap_or_else(|e| panic!("written up to {records}: {e}"));
+            assert_eq!(log.last(), Lsn(3000), "written up to {records}");
+            let mut expected = Vec::new();
+            shape.record(3000, &mut expected);
+            let mut same = false;
+            log.reader()
+                .and_then(|mut reader| {
+                    reader.read(Lsn(3000), 1, &mut |_, payload| {
+                        same = payload == expected.as_slice();
+                        Ok(())
+                    })
+                })
+                .expect("the last record read");
+            assert!(same, "its last record is not the one it was found with");
+            drop(log);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

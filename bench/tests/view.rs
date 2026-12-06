@@ -3,9 +3,11 @@
 //! log on disk taken up again from a position, and the lines it refuses.
 //! What a run leaves on disk is checked too: a run that ends well removes
 //! its view, a run cut short by a panic or a signal removes everything it
-//! wrote, even while it writes, a folder it would make that is there already
-//! is refused and left, and a run that would fill more than half the free
-//! disk is refused before it writes. Only counts and names are checked here, never a rate:
+//! wrote, even while it writes, a log it found and wrote past the end of is
+//! cut back to where it was found however the run ends, a folder it would
+//! make that is there already is refused and left, and a run that would fill
+//! more than half the free disk is refused before it writes. Only counts and
+//! names are checked here, never a rate:
 //! the figures of a run this small, on a machine that builds other things,
 //! say nothing.
 
@@ -67,9 +69,15 @@ const FIELDS: [&str; 45] = [
 /// Runs `zr-bench view` with `args` and returns what it printed, whether it
 /// ended well, and what it wrote of errors.
 fn run(args: &[&str]) -> (String, bool, String) {
+    run_with(args, &[])
+}
+
+/// As [`run`], with the variables `env`.
+fn run_with(args: &[&str], env: &[(&str, &str)]) -> (String, bool, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
         .arg("view")
         .args(args)
+        .envs(env.iter().copied())
         .output()
         .expect("the benchmark ran");
     (
@@ -82,7 +90,12 @@ fn run(args: &[&str]) -> (String, bool, String) {
 /// Runs a line that must end well and returns the fields of its last line,
 /// after checking that they are the fields the load prints, in its order.
 fn fields(args: &[&str]) -> HashMap<String, String> {
-    let (text, ok, errors) = run(args);
+    fields_with(args, &[])
+}
+
+/// As [`fields`], with the variables `env`.
+fn fields_with(args: &[&str], env: &[(&str, &str)]) -> HashMap<String, String> {
+    let (text, ok, errors) = run_with(args, env);
     assert!(ok, "{args:?}: {text}\n{errors}");
     let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("view ")).collect();
     assert_eq!(lines.len(), 1, "{text}");
@@ -398,6 +411,86 @@ fn a_log_on_disk_is_written_once_and_read_again_from_a_position() {
     ]);
     assert_eq!(f["log_made"], "extended");
     check_counts(&f, 4000, 3500, 500);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Checks that the log on disk under `dir` holds `records` records and no
+/// more: a run of that many finds it, and a view is fed all of them from it,
+/// and a run of one more writes past its end.
+fn holds_records(dir: &Path, records: u64) {
+    let asked = records.to_string();
+    let args = |entries| {
+        [
+            "--store",
+            "mem",
+            "--log",
+            "disk",
+            "--entries",
+            entries,
+            "--lookups",
+            "200",
+            "--dir",
+            path(dir),
+        ]
+    };
+    let f = fields(&args(&asked));
+    assert_eq!(f["log_made"], "found", "a run of {records}");
+    check_counts(&f, records, 0, records);
+    let more = (records + 1).to_string();
+    let f = fields(&args(&more));
+    assert_eq!(f["log_made"], "extended", "a run of {more}");
+}
+
+#[test]
+fn a_log_a_run_found_is_cut_back_to_where_it_was_found_however_the_run_ends() {
+    let dir = scratch("found");
+    let d = path(&dir);
+    let args = |entries| {
+        [
+            "--store",
+            "mem",
+            "--log",
+            "disk",
+            "--entries",
+            entries,
+            "--lookups",
+            "200",
+            "--dir",
+            d,
+        ]
+    };
+    // A log of 3,000 records in segments of 1 MiB, which a run that writes
+    // past its end soon fills, and makes new ones.
+    let small = [("ZR_BENCH_VIEW_SMALL_SEGMENTS", "1")];
+    let f = fields_with(&args("3000"), &small);
+    assert_eq!(f["log_made"], "written");
+    holds_records(&dir, 3000);
+
+    // A run stopped by a signal as it writes past the end, once it has made
+    // new segment files.
+    let ran = run_within(
+        &args("40000"),
+        &[("ZR_BENCH_VIEW_FAIL", "term-while-writing")],
+        300,
+    );
+    let (text, code, errors) = ran.expect("the run ended");
+    assert!(errors.contains("sends itself SIGTERM"), "{errors}");
+    assert_eq!(code, Some(128 + 15), "{text}\n{errors}");
+    assert!(!errors.contains("not cut back"), "{errors}");
+    holds_records(&dir, 3000);
+
+    // A run cut short by a panic after take-in.
+    let (text, ok, errors) = run_with(&args("4000"), &[("ZR_BENCH_VIEW_FAIL", "panic")]);
+    assert!(!ok, "{text}");
+    assert!(errors.contains("cut short after take-in"), "{errors}");
+    assert!(!errors.contains("not cut back"), "{errors}");
+    holds_records(&dir, 3000);
+
+    // A run that ends well.
+    let f = fields(&args("4000"));
+    assert_eq!(f["log_made"], "extended");
+    check_counts(&f, 4000, 0, 4000);
+    holds_records(&dir, 3000);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
