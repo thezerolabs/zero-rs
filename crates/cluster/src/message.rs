@@ -1860,6 +1860,998 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_peer_messages_round_trip_with_both_points_the_want_and_the_incarnation() {
+        let seal_hash = [
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+            0x1e, 0x1f,
+        ];
+        let cases: Vec<(u8, Body, &'static str, usize)> = vec![
+            (
+                PREPARE,
+                Body::Prepare {
+                    commit: 3,
+                    commit_mem: 9,
+                    want: 3,
+                    frame: Bytes::from_static(b"frame"),
+                },
+                "0300000000000000050000006672616d65090000000000000003",
+                49,
+            ),
+            (
+                PREPARE_OK,
+                Body::PrepareOk {
+                    head: 6,
+                    hash: 99,
+                    round: 4,
+                    lease: 100_000_000,
+                    memory: 12,
+                    memory_hash: 0xfeed_face_cafe_beef,
+                    low_water: 5,
+                    store: StorePosition {
+                        applied: 10,
+                        runs_owed: 2,
+                        sealed_boundary: 7,
+                        sealed_position: 11,
+                        seal_hash,
+                        flags: StorePosition::FLAG_RECEIVING | StorePosition::FLAG_HAS_TABLES,
+                    },
+                },
+                "06000000000000006300000000000000040000000000000000e1f50500000000\
+                 0c00000000000000efbefecacefaedfe0500000000000000\
+                 0a00000000000000020000000000000007000000000000000b00000000000000\
+                 101112131415161718191a1b1c1d1e1f03",
+                128,
+            ),
+            (
+                COMMIT,
+                Body::Commit {
+                    commit: 4,
+                    commit_mem: 8,
+                    head: 6,
+                    round: 2,
+                },
+                "0400000000000000060000000000000002000000000000000800000000000000",
+                55,
+            ),
+            (
+                DO_VIEW_CHANGE,
+                Body::DoViewChange {
+                    log_view: 1,
+                    commit: 2,
+                    head: 6,
+                    head_hash: 5,
+                    whole: false,
+                    flags: Body::DVC_FLAGS_MASK,
+                    q_rec: 3,
+                    incarnation: 42,
+                    incarnation_at: 1_700_000_000_123,
+                },
+                "0100000000000000020000000000000006000000000000000500000000000000\
+                 0007032a0000007b68e5cf8b010000",
+                70,
+            ),
+            (
+                START_VIEW,
+                Body::StartView {
+                    commit: 2,
+                    head: 6,
+                    incarnation: 42,
+                    incarnation_at: 1_700_000_000_123,
+                },
+                "020000000000000006000000000000002a0000007b68e5cf8b010000",
+                51,
+            ),
+            (
+                RECOVERY_RESPONSE,
+                Body::RecoveryResponse {
+                    nonce: 12,
+                    commit: 3,
+                    head: 6,
+                    incarnation: 42,
+                    incarnation_at: 1_700_000_000_123,
+                },
+                "0c00000000000000030000000000000006000000000000002a0000007b68e5cf8b010000",
+                59,
+            ),
+        ];
+        for (tag, body, expected_body, expected_len) in cases {
+            let m = Message::new(7, 3, 2, 9, body);
+            let header = format!("{tag:02x}07000000000000000300000002000900000000000000");
+            let mut out = Vec::new();
+            m.encode_at(2, &mut out).unwrap();
+            assert_eq!(out.len(), expected_len, "tag {tag}");
+            assert_eq!(hex(&out), format!("{header}{expected_body}"), "tag {tag}");
+            let bytes = Bytes::from(out.clone());
+            let decoded = Message::decode_at(2, &bytes).unwrap();
+            assert_eq!(decoded, m, "tag {tag}");
+            if let Body::Prepare { ref frame, .. } = decoded.body {
+                let within = bytes.as_ptr_range();
+                assert!(
+                    within.contains(&frame.as_ptr()) && frame.as_ptr_range().end <= within.end,
+                    "decoded Prepare frame must slice the input buffer without copying"
+                );
+            }
+            for cut in 0..out.len() {
+                assert!(
+                    Message::decode_at(2, &Bytes::copy_from_slice(&out[..cut])).is_err(),
+                    "tag {tag} cut at {cut}"
+                );
+            }
+            let mut extra = out;
+            extra.push(0);
+            assert_eq!(
+                Message::decode_at(2, &Bytes::from(extra)),
+                Err(DecodeError::Malformed("bytes after the message")),
+                "tag {tag} trailing byte"
+            );
+        }
+    }
+
+    #[test]
+    fn the_peer_messages_of_version_two_carry_every_field_with_the_mode_off_values_and_version_one_is_unchanged()
+     {
+        let frozen_v1 = frozen();
+        assert_eq!(
+            frozen_v1.len(),
+            usize::from(PRE_VOTE_ANSWER),
+            "one of each tag"
+        );
+        let v2_tails: [&str; 16] = [
+            // 1: Prepare (+9: commit_mem=3, want=0)
+            "030000000000000000",
+            // 2: PrepareOk (+73: memory=6, memory_hash=99, low_water=0, store=49 zero bytes)
+            "060000000000000063000000000000000000000000000000\
+             000000000000000000000000000000000000000000000000\
+             00000000000000000000000000000000000000000000000000",
+            // 3: Commit (+8: commit_mem=4)
+            "0400000000000000",
+            // 4: StartViewChange
+            "",
+            // 5: DoViewChange (+15: whole=1, flags=0, q_rec=0, incarnation=0, incarnation_at=0)
+            "010000000000000000000000000000",
+            // 6: StartView (+12: incarnation=0, incarnation_at=0)
+            "000000000000000000000000",
+            // 7..=11 unchanged
+            "",
+            "",
+            "",
+            "",
+            "",
+            // 12: RecoveryResponse (+12: incarnation=0, incarnation_at=0)
+            "000000000000000000000000",
+            // 13..=16 unchanged
+            "",
+            "",
+            "",
+            "",
+        ];
+        for ((tag, (body, v1_after)), v2_tail) in
+            (PREPARE..=PRE_VOTE_ANSWER).zip(frozen_v1).zip(v2_tails)
+        {
+            let m = Message::new(7, 3, 2, 9, body);
+            let header = format!("{tag:02x}07000000000000000300000002000900000000000000");
+
+            let mut out_v1 = Vec::new();
+            m.encode_at(1, &mut out_v1).unwrap();
+            assert_eq!(hex(&out_v1), format!("{header}{v1_after}"), "v1 tag {tag}");
+            let bytes_v1 = Bytes::from(out_v1);
+            let decoded_v1 = Message::decode_at(1, &bytes_v1).unwrap();
+            assert_eq!(decoded_v1, m, "v1 round-trip tag {tag}");
+            if let Body::Prepare { ref frame, .. } = decoded_v1.body {
+                let within = bytes_v1.as_ptr_range();
+                assert!(within.contains(&frame.as_ptr()) && frame.as_ptr_range().end <= within.end);
+            }
+
+            let mut out_v2 = Vec::new();
+            m.encode_at(2, &mut out_v2).unwrap();
+            assert_eq!(
+                hex(&out_v2),
+                format!("{header}{v1_after}{v2_tail}"),
+                "v2 tag {tag}"
+            );
+            if tag == PREPARE_OK {
+                assert_eq!(out_v2.len(), 128);
+            }
+            assert_eq!(
+                Message::decode_at(2, &Bytes::from(out_v2)),
+                Ok(m),
+                "v2 round-trip tag {tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_message_at_peer_version_one_carries_a_value_version_one_cannot_say() {
+        let base_prepare = || Body::Prepare {
+            commit: 3,
+            commit_mem: 3,
+            want: 0,
+            frame: Bytes::from_static(b"frame"),
+        };
+        let base_prepare_ok = || Body::PrepareOk {
+            head: 6,
+            hash: 99,
+            round: 4,
+            lease: 100_000_000,
+            memory: 6,
+            memory_hash: 99,
+            low_water: 0,
+            store: StorePosition::NONE,
+        };
+        let base_dvc = || Body::DoViewChange {
+            log_view: 1,
+            commit: 2,
+            head: 6,
+            head_hash: 5,
+            whole: true,
+            flags: 0,
+            q_rec: 0,
+            incarnation: 0,
+            incarnation_at: 0,
+        };
+
+        let mut refused: Vec<(&'static str, Body)> = vec![
+            (
+                "Prepare commit_mem > commit",
+                match base_prepare() {
+                    Body::Prepare { commit, frame, .. } => Body::Prepare {
+                        commit,
+                        commit_mem: 4,
+                        want: 0,
+                        frame,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "Prepare commit_mem < commit",
+                match base_prepare() {
+                    Body::Prepare { commit, frame, .. } => Body::Prepare {
+                        commit,
+                        commit_mem: 2,
+                        want: 0,
+                        frame,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "Prepare want nonzero",
+                match base_prepare() {
+                    Body::Prepare {
+                        commit,
+                        commit_mem,
+                        frame,
+                        ..
+                    } => Body::Prepare {
+                        commit,
+                        commit_mem,
+                        want: 2,
+                        frame,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "PrepareOk memory > head",
+                match base_prepare_ok() {
+                    Body::PrepareOk {
+                        head,
+                        hash,
+                        round,
+                        lease,
+                        memory_hash,
+                        low_water,
+                        store,
+                        ..
+                    } => Body::PrepareOk {
+                        head,
+                        hash,
+                        round,
+                        lease,
+                        memory: 7,
+                        memory_hash,
+                        low_water,
+                        store,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "PrepareOk memory < head",
+                match base_prepare_ok() {
+                    Body::PrepareOk {
+                        head,
+                        hash,
+                        round,
+                        lease,
+                        memory_hash,
+                        low_water,
+                        store,
+                        ..
+                    } => Body::PrepareOk {
+                        head,
+                        hash,
+                        round,
+                        lease,
+                        memory: 5,
+                        memory_hash,
+                        low_water,
+                        store,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "PrepareOk memory_hash != hash",
+                match base_prepare_ok() {
+                    Body::PrepareOk {
+                        head,
+                        hash,
+                        round,
+                        lease,
+                        memory,
+                        low_water,
+                        store,
+                        ..
+                    } => Body::PrepareOk {
+                        head,
+                        hash,
+                        round,
+                        lease,
+                        memory,
+                        memory_hash: 100,
+                        low_water,
+                        store,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "PrepareOk low_water nonzero",
+                match base_prepare_ok() {
+                    Body::PrepareOk {
+                        head,
+                        hash,
+                        round,
+                        lease,
+                        memory,
+                        memory_hash,
+                        store,
+                        ..
+                    } => Body::PrepareOk {
+                        head,
+                        hash,
+                        round,
+                        lease,
+                        memory,
+                        memory_hash,
+                        low_water: 1,
+                        store,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "PrepareOk store.applied nonzero",
+                Body::PrepareOk {
+                    head: 6,
+                    hash: 99,
+                    round: 4,
+                    lease: 0,
+                    memory: 6,
+                    memory_hash: 99,
+                    low_water: 0,
+                    store: StorePosition {
+                        applied: 1,
+                        ..StorePosition::NONE
+                    },
+                },
+            ),
+            (
+                "PrepareOk store.runs_owed nonzero",
+                Body::PrepareOk {
+                    head: 6,
+                    hash: 99,
+                    round: 4,
+                    lease: 0,
+                    memory: 6,
+                    memory_hash: 99,
+                    low_water: 0,
+                    store: StorePosition {
+                        runs_owed: 1,
+                        ..StorePosition::NONE
+                    },
+                },
+            ),
+            (
+                "PrepareOk store.sealed_boundary nonzero",
+                Body::PrepareOk {
+                    head: 6,
+                    hash: 99,
+                    round: 4,
+                    lease: 0,
+                    memory: 6,
+                    memory_hash: 99,
+                    low_water: 0,
+                    store: StorePosition {
+                        sealed_boundary: 1,
+                        ..StorePosition::NONE
+                    },
+                },
+            ),
+            (
+                "PrepareOk store.sealed_position nonzero",
+                Body::PrepareOk {
+                    head: 6,
+                    hash: 99,
+                    round: 4,
+                    lease: 0,
+                    memory: 6,
+                    memory_hash: 99,
+                    low_water: 0,
+                    store: StorePosition {
+                        sealed_position: 1,
+                        ..StorePosition::NONE
+                    },
+                },
+            ),
+            (
+                "PrepareOk store.flags receiving",
+                Body::PrepareOk {
+                    head: 6,
+                    hash: 99,
+                    round: 4,
+                    lease: 0,
+                    memory: 6,
+                    memory_hash: 99,
+                    low_water: 0,
+                    store: StorePosition {
+                        flags: StorePosition::FLAG_RECEIVING,
+                        ..StorePosition::NONE
+                    },
+                },
+            ),
+            (
+                "PrepareOk store.flags has_tables",
+                Body::PrepareOk {
+                    head: 6,
+                    hash: 99,
+                    round: 4,
+                    lease: 0,
+                    memory: 6,
+                    memory_hash: 99,
+                    low_water: 0,
+                    store: StorePosition {
+                        flags: StorePosition::FLAG_HAS_TABLES,
+                        ..StorePosition::NONE
+                    },
+                },
+            ),
+            (
+                "Commit commit_mem > commit",
+                Body::Commit {
+                    commit: 4,
+                    commit_mem: 5,
+                    head: 6,
+                    round: 2,
+                },
+            ),
+            (
+                "Commit commit_mem < commit",
+                Body::Commit {
+                    commit: 4,
+                    commit_mem: 3,
+                    head: 6,
+                    round: 2,
+                },
+            ),
+            (
+                "DoViewChange whole false",
+                match base_dvc() {
+                    Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        ..
+                    } => Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        whole: false,
+                        flags: 0,
+                        q_rec: 0,
+                        incarnation: 0,
+                        incarnation_at: 0,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "DoViewChange flag lost",
+                match base_dvc() {
+                    Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        ..
+                    } => Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        whole: true,
+                        flags: Body::DVC_FLAG_LOST,
+                        q_rec: 0,
+                        incarnation: 0,
+                        incarnation_at: 0,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "DoViewChange flag accept_loss",
+                match base_dvc() {
+                    Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        ..
+                    } => Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        whole: true,
+                        flags: Body::DVC_FLAG_ACCEPT_LOSS,
+                        q_rec: 0,
+                        incarnation: 0,
+                        incarnation_at: 0,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "DoViewChange flag auto_allowed",
+                match base_dvc() {
+                    Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        ..
+                    } => Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        whole: true,
+                        flags: Body::DVC_FLAG_AUTO_ALLOWED,
+                        q_rec: 0,
+                        incarnation: 0,
+                        incarnation_at: 0,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "DoViewChange q_rec nonzero",
+                match base_dvc() {
+                    Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        ..
+                    } => Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        whole: true,
+                        flags: 0,
+                        q_rec: 2,
+                        incarnation: 0,
+                        incarnation_at: 0,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "DoViewChange incarnation nonzero",
+                match base_dvc() {
+                    Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        ..
+                    } => Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        whole: true,
+                        flags: 0,
+                        q_rec: 0,
+                        incarnation: 1,
+                        incarnation_at: 0,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "DoViewChange incarnation_at nonzero",
+                match base_dvc() {
+                    Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        ..
+                    } => Body::DoViewChange {
+                        log_view,
+                        commit,
+                        head,
+                        head_hash,
+                        whole: true,
+                        flags: 0,
+                        q_rec: 0,
+                        incarnation: 0,
+                        incarnation_at: 1,
+                    },
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "StartView incarnation nonzero",
+                Body::StartView {
+                    commit: 2,
+                    head: 6,
+                    incarnation: 1,
+                    incarnation_at: 0,
+                },
+            ),
+            (
+                "StartView incarnation_at nonzero",
+                Body::StartView {
+                    commit: 2,
+                    head: 6,
+                    incarnation: 0,
+                    incarnation_at: 1,
+                },
+            ),
+            (
+                "RecoveryResponse incarnation nonzero",
+                Body::RecoveryResponse {
+                    nonce: 12,
+                    commit: 3,
+                    head: 6,
+                    incarnation: 1,
+                    incarnation_at: 0,
+                },
+            ),
+            (
+                "RecoveryResponse incarnation_at nonzero",
+                Body::RecoveryResponse {
+                    nonce: 12,
+                    commit: 3,
+                    head: 6,
+                    incarnation: 0,
+                    incarnation_at: 1,
+                },
+            ),
+        ];
+        for i in 0..16 {
+            let mut seal_hash = [0u8; 16];
+            seal_hash[i] = 1;
+            refused.push((
+                "PrepareOk store.seal_hash byte nonzero",
+                Body::PrepareOk {
+                    head: 6,
+                    hash: 99,
+                    round: 4,
+                    lease: 0,
+                    memory: 6,
+                    memory_hash: 99,
+                    low_water: 0,
+                    store: StorePosition {
+                        seal_hash,
+                        ..StorePosition::NONE
+                    },
+                },
+            ));
+        }
+
+        for (label, body) in refused {
+            let m = Message::new(7, 3, 2, 9, body);
+            let mut out = vec![0xaa, 0xbb];
+            let err = m
+                .encode_at(1, &mut out)
+                .expect_err(&format!("{label} must fail at version 1"));
+            assert!(
+                matches!(err, EncodeError::NoForm { version: 1, .. }),
+                "{label}: got {err:?}"
+            );
+            assert_eq!(out, [0xaa, 0xbb], "{label} appended bytes on error");
+
+            let mut v2 = Vec::new();
+            m.encode_at(2, &mut v2)
+                .unwrap_or_else(|e| panic!("{label} must encode at version 2: {e}"));
+            assert_eq!(
+                Message::decode_at(2, &Bytes::from(v2)),
+                Ok(m),
+                "{label} round-trip at version 2"
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_two_prepare_ok_maps_the_store_position_byte_for_byte() {
+        assert_eq!(StorePosition::WIRE_BYTES, 49);
+        assert!(StorePosition::NONE.is_none());
+        assert_eq!(StorePosition::default(), StorePosition::NONE);
+
+        let wrap = |store: StorePosition| {
+            Message::new(
+                7,
+                3,
+                2,
+                9,
+                Body::PrepareOk {
+                    head: 6,
+                    hash: 99,
+                    round: 4,
+                    lease: 100_000_000,
+                    memory: 6,
+                    memory_hash: 99,
+                    low_water: 0,
+                    store,
+                },
+            )
+        };
+
+        // All zero writes 49 zero bytes at the end (offsets 79..128).
+        let mut empty = Vec::new();
+        wrap(StorePosition::NONE).encode_at(2, &mut empty).unwrap();
+        assert_eq!(empty.len(), 128);
+        assert_eq!(&empty[79..128], &[0u8; 49]);
+
+        // Round-trip every field at 0, 1, and its largest valid value and pin each offset.
+        for v in [0u64, 1, u64::MAX] {
+            let samples = [
+                (
+                    StorePosition {
+                        applied: v,
+                        ..StorePosition::NONE
+                    },
+                    79..87,
+                ),
+                (
+                    StorePosition {
+                        runs_owed: v,
+                        ..StorePosition::NONE
+                    },
+                    87..95,
+                ),
+                (
+                    StorePosition {
+                        sealed_boundary: v,
+                        ..StorePosition::NONE
+                    },
+                    95..103,
+                ),
+                (
+                    StorePosition {
+                        sealed_position: v,
+                        ..StorePosition::NONE
+                    },
+                    103..111,
+                ),
+            ];
+            for (store, range) in samples {
+                assert_eq!(store.is_none(), v == 0);
+                let m = wrap(store);
+                let mut out = Vec::new();
+                m.encode_at(2, &mut out).unwrap();
+                assert_eq!(out.len(), 128);
+                assert_eq!(&out[range], &v.to_le_bytes());
+                assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
+            }
+        }
+        for seal_hash in [[0u8; 16], [1u8; 16], [0xffu8; 16]] {
+            let store = StorePosition {
+                seal_hash,
+                ..StorePosition::NONE
+            };
+            let m = wrap(store);
+            let mut out = Vec::new();
+            m.encode_at(2, &mut out).unwrap();
+            assert_eq!(&out[111..127], &seal_hash);
+            assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
+        }
+        for flags in 0..=StorePosition::FLAGS_MASK {
+            let store = StorePosition {
+                flags,
+                ..StorePosition::NONE
+            };
+            let m = wrap(store);
+            let mut out = Vec::new();
+            m.encode_at(2, &mut out).unwrap();
+            assert_eq!(out[127], flags);
+            assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
+        }
+
+        // Reserved flag bits (2 to 7) are refused on both encode and decode.
+        for bit in 2..8u8 {
+            let bad = 1u8 << bit;
+            let m = wrap(StorePosition {
+                flags: bad,
+                ..StorePosition::NONE
+            });
+            let mut out = Vec::new();
+            assert!(matches!(
+                m.encode_at(2, &mut out),
+                Err(EncodeError::NoForm { version: 2, .. })
+            ));
+            assert!(out.is_empty());
+
+            let mut wire = empty.clone();
+            wire[127] = bad;
+            assert_eq!(
+                Message::decode_at(2, &Bytes::from(wire)),
+                Err(DecodeError::Malformed("reserved flag bits are set"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_two_do_view_change_rejects_reserved_flag_bits() {
+        let wrap = |flags: u8| {
+            Message::new(
+                7,
+                3,
+                2,
+                9,
+                Body::DoViewChange {
+                    log_view: 1,
+                    commit: 2,
+                    head: 6,
+                    head_hash: 5,
+                    whole: true,
+                    flags,
+                    q_rec: 0,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                },
+            )
+        };
+        for flags in 0..=Body::DVC_FLAGS_MASK {
+            let m = wrap(flags);
+            let mut out = Vec::new();
+            m.encode_at(2, &mut out).unwrap();
+            assert_eq!(out.len(), 70);
+            assert_eq!(out[56], flags);
+            assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
+        }
+        let mut base = Vec::new();
+        wrap(0).encode_at(2, &mut base).unwrap();
+        for bad in [1u8 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7, 0xff] {
+            let mut out = Vec::new();
+            assert!(matches!(
+                wrap(bad).encode_at(2, &mut out),
+                Err(EncodeError::NoForm { version: 2, .. })
+            ));
+            assert!(out.is_empty());
+
+            let mut wire = base.clone();
+            wire[56] = bad;
+            assert_eq!(
+                Message::decode_at(2, &Bytes::from(wire)),
+                Err(DecodeError::Malformed("reserved flag bits are set"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_revised_message_at_version_one_and_version_two_never_decode_as_each_other() {
+        let revised = [
+            Body::Prepare {
+                commit: 3,
+                commit_mem: 3,
+                want: 0,
+                frame: Bytes::from_static(b"frame"),
+            },
+            Body::Prepare {
+                commit: 3,
+                commit_mem: 3,
+                want: 0,
+                frame: Bytes::new(),
+            },
+            Body::PrepareOk {
+                head: 6,
+                hash: 99,
+                round: 4,
+                lease: 100_000_000,
+                memory: 6,
+                memory_hash: 99,
+                low_water: 0,
+                store: StorePosition::NONE,
+            },
+            Body::Commit {
+                commit: 4,
+                commit_mem: 4,
+                head: 6,
+                round: 2,
+            },
+            Body::DoViewChange {
+                log_view: 1,
+                commit: 2,
+                head: 6,
+                head_hash: 5,
+                whole: true,
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+            Body::StartView {
+                commit: 2,
+                head: 6,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+            Body::RecoveryResponse {
+                nonce: 12,
+                commit: 3,
+                head: 6,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+        ];
+        for body in revised {
+            let m = Message::new(7, 3, 2, 9, body);
+            let (mut v1, mut v2) = (Vec::new(), Vec::new());
+            m.encode_at(1, &mut v1).unwrap();
+            m.encode_at(2, &mut v2).unwrap();
+            assert_eq!(
+                Message::decode_at(2, &Bytes::from(v1)),
+                Err(DecodeError::Malformed("message cut short")),
+                "{m:?}"
+            );
+            assert_eq!(
+                Message::decode_at(1, &Bytes::from(v2)),
+                Err(DecodeError::Malformed("bytes after the message")),
+                "{m:?}"
+            );
+        }
+        // An empty-frame version 2 Prepare whose commit_mem equals 9 (the
+        // tail length) must still fail at version 1 without length aliasing.
+        let alias_probe = Message::new(
+            7,
+            3,
+            2,
+            9,
+            Body::Prepare {
+                commit: 3,
+                commit_mem: 9,
+                want: 0,
+                frame: Bytes::new(),
+            },
+        );
+        let mut wire = Vec::new();
+        alias_probe.encode_at(2, &mut wire).unwrap();
+        assert_eq!(
+            Message::decode_at(1, &Bytes::from(wire)),
+            Err(DecodeError::Malformed("bytes after the message"))
+        );
+    }
+
     // The version made up for the tests of upgrades is tested where a test
     // can ask for it without the others here seeing it: in
     // `tests/rehearsal.rs`, a process of its own.
