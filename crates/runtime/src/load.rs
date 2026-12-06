@@ -199,7 +199,7 @@ impl<A: App> TablesShared<A> {
     /// before the command's turn. On the edge's thread; `reads` is the
     /// edge's own, kept between commands.
     pub(crate) fn hint(&self, app: &A, command: &A::Command, key: &[u8], reads: &mut ReadSet) {
-        if self.engine_gen.load(Ordering::Relaxed) == 0 {
+        if self.engine_gen.load(Ordering::Acquire) == 0 {
             return;
         }
         reads.clear();
@@ -679,6 +679,7 @@ impl<A: App> FollowerTables<A> {
             progress = true;
         }
         self.unsent = None;
+        self.due = None;
         self.shared.readers.housekeep(self.shared.clock.now());
         progress
     }
@@ -1190,7 +1191,7 @@ fn link_parts<A: App>(
             done: done_rx,
             spare: spare_tx,
             held_jobs: Vec::with_capacity(loads),
-            held_spare: Vec::with_capacity(HINTS),
+            held_spare: Vec::with_capacity(loads + HINTS),
             held_retired: Vec::with_capacity(RETIRED),
             engine_gen,
             next_gen: engine_gen,

@@ -210,7 +210,7 @@ enum CopyOutcome<A: App> {
     /// position): an application without tables replays the whole log.
     None,
     /// An application with tables could not be copied at the head, so its
-    /// engine cannot start without violating the head-only rule (DX28066).
+    /// engine cannot start without violating the head-only rule.
     Failed(String),
 }
 
@@ -449,6 +449,7 @@ impl<A: App> StandbyStart<A> {
             }
             None => Vec::new(),
         };
+        let reader = committed_reader(&self.open, &self.point)?;
         let core = match latest {
             Some((lsn, bytes)) => match current {
                 Some(standby) => standby.restore_core(lsn, &bytes)?,
@@ -473,7 +474,6 @@ impl<A: App> StandbyStart<A> {
                 "the snapshot does not hold the partition's tables".to_string(),
             ));
         }
-        let reader = committed_reader(&self.open, &self.point)?;
         let mut standby = Standby::new(core, reader, Box::new(store), self.every);
         // The snapshot kept before the one restored lets the log go up to it
         // at once. Without it, a log that was full when the replica stopped
@@ -1629,7 +1629,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             CopyOutcome::None => {
                 if !self.shared.app.tables().is_empty() {
                     // An application with tables starts only from a copy of
-                    // its standby at the head (DX28066).
+                    // its standby at the head.
                     self.retry_at = Some(Instant::now() + BUILD_RETRY);
                     return;
                 }
