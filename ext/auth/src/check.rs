@@ -263,6 +263,7 @@ const SCHEME: &[u8] = b"bearer ";
 pub struct TokenAuth {
     keys: Keys,
     anonymous: bool,
+    trust_client_certs: bool,
     failures: Failures,
     require_claims: bool,
     max_lifetime: Option<u64>,
@@ -373,6 +374,7 @@ impl TokenAuth {
         TokenAuth {
             keys,
             anonymous: false,
+            trust_client_certs: false,
             failures: Failures::new(Some(DEFAULT_FAILURE_LIMIT), DEFAULT_MAX_SOURCES),
             require_claims: true,
             max_lifetime: None,
@@ -583,7 +585,8 @@ impl TokenAuth {
     /// distinct so a common name cannot match an email, DNS, or URI principal.
     /// A bearer token sent on the same message always takes precedence and is
     /// never fallen back from when invalid, expired, or revoked.
-    pub fn trust_client_certs(self, _trust: bool) -> TokenAuth {
+    pub fn trust_client_certs(mut self, trust: bool) -> TokenAuth {
+        self.trust_client_certs = trust;
         self
     }
 
@@ -721,6 +724,14 @@ impl Check for TokenAuth {
     fn check(&mut self, message: &mut Message, ctx: &CheckCtx<'_>) -> Verdict {
         self.last = None;
         if message.credential.is_empty() {
+            if self.trust_client_certs
+                && let Some(name) = ctx.conn.verified_name.as_deref()
+                && !name.as_str().is_empty()
+                && !name.as_str().chars().any(char::is_control)
+            {
+                message.principal = name.to_string().into_bytes().into();
+                return Verdict::Pass;
+            }
             if !self.anonymous {
                 return refuse(DETAIL_MISSING);
             }

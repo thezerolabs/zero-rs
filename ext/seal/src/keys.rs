@@ -399,12 +399,24 @@ impl References {
     /// `record.facts()`, and `record.reply` when the record carries an
     /// idempotency key or a non-empty reply. Group and system records hold no
     /// sealed application items and are skipped.
-    pub fn count_record(&mut self, _record: &zr_core::record::RecordView<'_>) {}
+    pub fn count_record(&mut self, record: &zr_core::record::RecordView<'_>) {
+        if record.body.is_some() || record.system.is_some() {
+            return;
+        }
+        if record.idem.is_some() || !record.reply.is_empty() {
+            self.count(record.reply);
+        }
+        for fact in record.facts() {
+            self.count(fact);
+        }
+    }
 
     /// The ids of the keys in this ring that currently have at least one
     /// counted reference, in the order the keys were added.
     pub fn referenced_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        std::iter::empty()
+        self.counts
+            .iter()
+            .filter_map(|&(id, count)| (count > 0).then_some(id))
     }
 
     /// The number of items counted that are sealed with the key `id`.
