@@ -91,7 +91,8 @@ fn a_bit_flipped_in_a_sealed_segment_is_in_the_health_within_an_interval_and_a_p
     wait_for("two passes", LONG, || {
         handle.stats_snapshot(0).unwrap().scrub_passes >= 2
     });
-    assert!(handle.health().is_ok(), "{:?}", handle.health());
+    let health = handle.health();
+    assert!(health.is_ok(), "{health:?}");
     let damaged = segments(&disk)[0].clone();
     assert!(disk.corrupt(
         "node/p0000/log",
@@ -105,7 +106,7 @@ fn a_bit_flipped_in_a_sealed_segment_is_in_the_health_within_an_interval_and_a_p
         !handle.health().log_damage.is_empty()
     });
     let health = handle.health();
-    assert!(!health.is_ok());
+    assert!(!health.is_ok(), "{health:?}");
     assert_eq!(health.log_damage.len(), 1, "{health:?}");
     let (partition, damage) = &health.log_damage[0];
     assert_eq!(*partition, 0);
@@ -153,7 +154,7 @@ fn a_damaged_blob_is_in_the_health_and_counted_once() {
         handle.health().blob_damage > 0
     });
     let health = handle.health();
-    assert!(!health.is_ok());
+    assert!(!health.is_ok(), "{health:?}");
     assert_eq!(health.blob_damage, 1);
     assert_eq!(health.last_blob_damage.len(), 1, "{health:?}");
     assert_eq!(
@@ -243,7 +244,8 @@ fn a_scrub_rate_of_nought_reads_nothing_and_finds_nothing() {
     std::thread::sleep(Duration::from_millis(300));
     let stats = handle.stats_snapshot(0).unwrap();
     assert_eq!((stats.scrub_passes, stats.scrub_bytes), (0, 0));
-    assert!(handle.health().is_ok());
+    let health = handle.health();
+    assert!(health.is_ok(), "{health:?}");
     runtime.shutdown();
 }
 
