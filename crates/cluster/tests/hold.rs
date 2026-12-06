@@ -729,3 +729,201 @@ fn where_the_room_for_a_peer_is_zero_a_hold_passed_over_while_the_log_is_full_is
     assert_eq!(release(&mut g, p), at, "the log was released past the hold");
     assert!(g.now < window, "the test ran past the election timeout");
 }
+
+/// Asks replica `i` to release its log as far as `lsn` only, as a release
+/// up to its snapshot does, and returns where its log then starts.
+fn release_up_to(g: &mut Group, i: usize, lsn: u64) -> u64 {
+    g.call(i, |r, now, out| r.release(now, Lsn(lsn), out));
+    g.exchange();
+    g.replica(i).base().0
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_a_request_for_a_snapshot_more_than_an_election_timeout_after_the_last_keeps_the_log_again()
+ {
+    let (mut g, p, _, b) = with_a_peer_away(217, eight_and_two, 2);
+    // The primary's log starts at a snapshot of 1,000 bytes, and three
+    // batches follow it.
+    let at = g.replica(p).head().0;
+    release_to(&mut g, p, at);
+    g.commit_batches(3);
+    assert_eq!(g.replica(p).head().0, at + 3);
+    let chunks = |offset: u64| Body::SnapRequest {
+        snap_lsn: 0,
+        offset,
+    };
+    // The peer asks for the snapshot's first two windows of 64 bytes.
+    ask(&mut g, p, b, chunks(0));
+    ask(&mut g, p, b, chunks(64));
+    let moved = g.now;
+    let timeout = g.config(p).election_timeout;
+    // Twice it asks for nothing for longer than an election timeout, and
+    // a release up to the snapshot passes the hold over. Then it asks
+    // again: for the second window again, and then from the start.
+    for (case, offset) in [("the same window", 64), ("the snapshot from the start", 0)] {
+        g.run((timeout / MS) as usize + 100);
+        assert_eq!(release_up_to(&mut g, p, at), at);
+        ask(&mut g, p, b, chunks(offset));
+        let asked = g.now;
+        // For an election timeout, the log is not released past the
+        // snapshot.
+        while g.now + MS < asked + timeout {
+            let since = (g.now - asked) / MS;
+            assert_eq!(
+                release(&mut g, p),
+                at,
+                "{since} ms after the peer asked for {case} after an election timeout, the log was released past the snapshot"
+            );
+            g.run(100);
+        }
+    }
+    // More than an election timeout after its last request for the
+    // snapshot, a request for the batch after it keeps nothing, and the
+    // log is released past the snapshot.
+    g.run((timeout / MS) as usize + 100);
+    let first = at + 1;
+    let hash = g.replica(p).hash_at(Lsn(first)).unwrap();
+    ask(&mut g, p, b, Body::RepairRequest { first, hash });
+    assert!(
+        release(&mut g, p) > at,
+        "a request for a batch kept the log an election timeout after the last request for the snapshot"
+    );
+    assert!(g.now < moved + HOLD, "the test ran past the hold timeout");
+    assert_eq!(yielded(&g, p), 0, "a hold passed over was counted");
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_a_peer_that_asks_for_a_snapshot_from_the_start_again_and_again_has_its_hold_give_way_a_hold_timeout_after_it_first_asked()
+ {
+    let (mut g, p, _, b) = with_a_peer_away(218, eight_and_two, 2);
+    let at = g.replica(p).head().0;
+    release_to(&mut g, p, at);
+    g.commit_batches(3);
+    let from_the_start = || Body::SnapRequest {
+        snap_lsn: 0,
+        offset: 0,
+    };
+    ask(&mut g, p, b, from_the_start());
+    let first = g.now;
+    assert_eq!(release(&mut g, p), at);
+    // Each second, more than an election timeout after it last asked, it
+    // asks from the start again. A release while it has not passes the
+    // hold over, and each request keeps the log again, though it names
+    // nothing new.
+    let mut k = 1;
+    while g.now + 1_100 * MS < first + HOLD {
+        g.run(1_000);
+        assert_eq!(release_up_to(&mut g, p, at), at);
+        ask(&mut g, p, b, from_the_start());
+        k += 1;
+        assert_eq!(
+            release(&mut g, p),
+            at,
+            "after request {k}, the log was released past the snapshot"
+        );
+    }
+    assert!(k > 4, "the peer asked {k} times");
+    // A hold timeout after its first request, the hold gives way at the
+    // release that follows its next one, counted: across each election
+    // timeout it was passed over, it went on waiting for something new.
+    g.run(((first + HOLD).saturating_sub(g.now) / MS) as usize + 1);
+    ask(&mut g, p, b, from_the_start());
+    assert!(
+        release(&mut g, p) > at,
+        "a hold timeout after the peer first asked, the log is kept for it though it asked for nothing new"
+    );
+    assert_eq!(yielded(&g, p), 1);
+}
+
+/// Has replica `p` save a snapshot at its head, and peer `b`, whose hold
+/// lies below where the log now starts, ask for it. Checks that the log is
+/// kept after the newer snapshot.
+fn the_newer_snapshot_is_kept(g: &mut Group, p: usize, b: usize) {
+    let newer = g.replica(p).head().0;
+    g.nodes[p].store.save_snapshot(newer, &[0x5a; 1_000]);
+    g.call(p, |r, _, _| r.snapshot_saved(Lsn(newer)));
+    ask(
+        g,
+        p,
+        b,
+        Body::SnapRequest {
+            snap_lsn: 0,
+            offset: 0,
+        },
+    );
+    let window = g.now + g.config(p).election_timeout;
+    assert_eq!(
+        hold(g, p, b),
+        Some(newer),
+        "the hold is not after the newer snapshot"
+    );
+    g.commit_batches(1);
+    for _ in 0..4 {
+        release(g, p);
+    }
+    assert_eq!(
+        g.replica(p).base().0,
+        newer,
+        "the newer snapshot was outrun"
+    );
+    assert!(g.now < window, "the test ran past the election timeout");
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_a_request_for_a_newer_snapshot_after_a_release_passed_the_hold_over_and_past_it_keeps_the_log_after_the_newer_one()
+ {
+    // While the log is full. The primary's log starts at a snapshot, two
+    // batches follow it, and a newer snapshot is saved at the second, which
+    // the peer asks for.
+    let (mut g, p, s, b) = with_a_peer_away(219, eight_and_two, 2);
+    let start = g.replica(p).head().0;
+    release_to(&mut g, p, start);
+    g.commit_batches(2);
+    let at = start + 2;
+    g.nodes[p].store.save_snapshot(at, &[0x5a; 1_000]);
+    g.call(p, |r, _, _| r.snapshot_saved(Lsn(at)));
+    ask(
+        &mut g,
+        p,
+        b,
+        Body::SnapRequest {
+            snap_lsn: 0,
+            offset: 0,
+        },
+    );
+    let window = g.now + g.config(p).election_timeout;
+    // Four batches fill the log, and a release passes the hold over up to
+    // it; two more fill it again, and the next release passes it over and
+    // past it. The backup that is up releases its own log up to the
+    // snapshot, which no peer asked it for, so that it has room for them.
+    g.commit_batches(4);
+    assert_eq!(release(&mut g, p), at);
+    release_to(&mut g, s, at);
+    g.commit_batches(2);
+    assert_eq!(g.batches(p).len(), 6, "the log is full");
+    assert!(release(&mut g, p) > at);
+    assert!(g.now < window, "the test ran past the election timeout");
+    the_newer_snapshot_is_kept(&mut g, p, b);
+    assert_eq!(yielded(&g, p), 0, "a hold passed over was counted");
+    // More than an election timeout after the peer asked. Three batches
+    // follow the snapshot it asked for, and a release passes the hold over
+    // and past it.
+    let (mut g, p, _, b) = with_a_peer_away(220, eight_and_two, 2);
+    let at = g.replica(p).head().0;
+    release_to(&mut g, p, at);
+    g.commit_batches(3);
+    ask(
+        &mut g,
+        p,
+        b,
+        Body::SnapRequest {
+            snap_lsn: 0,
+            offset: 0,
+        },
+    );
+    let timeout = g.config(p).election_timeout;
+    g.run((timeout / MS) as usize + 100);
+    assert!(release(&mut g, p) > at);
+    the_newer_snapshot_is_kept(&mut g, p, b);
+    assert_eq!(yielded(&g, p), 0, "a hold passed over was counted");
+}
