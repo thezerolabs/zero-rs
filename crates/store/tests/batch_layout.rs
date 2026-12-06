@@ -775,9 +775,14 @@ fn two_copy_doubt_mark_validation_healing_full_set_and_union_over_62() {
     assert_eq!(disk.read_file(LOG, &batch_file(64)), Some(old_64));
     drop(store);
 
-    // Full 62-entry set at W2 on tail append 66: file 66 is emptied & synced.
+    // Full 62-entry set at W2 on tail append 66: remove the leftover 64.part
+    // first so zero room truly leaves all 62 entries uncopied at start; W2
+    // then fails with a full set and empties and syncs 66.frame.
+    disk.dir(LOG).remove(&part_file(64)).unwrap();
     disk.set_room(Some(0));
-    let (mut store, _, _) = start(&disk).unwrap();
+    let (mut store, _, stats) = start(&disk).unwrap();
+    assert_eq!(stats.in_doubt, 0);
+    assert!(stats.uncopied >= 62);
     disk.set_room(None);
     disk.fail_next_dir_syncs_in(LOG, 8);
     assert_eq!(
