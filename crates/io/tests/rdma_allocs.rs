@@ -3,11 +3,12 @@
 //! buffers and inline, polling, and posting each filled buffer again are
 //! counted for a thousand rounds over one connected pair of slots.
 //!
-//! The allocator counts every thread's allocations, so this file holds one
-//! test: another running beside it would be counted too. The device is found
-//! at run time, never by a name written here; where there is none, the test
-//! prints "skipped: no RDMA device" and passes, and with
-//! `ZR_RDMA_DEVICE=required` it fails instead.
+//! The allocator counts this test's own thread alone: the test harness's
+//! thread may allocate while the test runs, once it has started it. The
+//! counter is still one for the whole process, so this file holds this one
+//! test only. The device is found at run time, never by a name written here;
+//! where there is none, the test prints "skipped: no RDMA device" and passes,
+//! and with `ZR_RDMA_DEVICE=required` it fails instead.
 
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 
@@ -142,7 +143,7 @@ fn the_data_path_allocates_nothing_once_a_pair_is_made() {
     let bytes = [0x5Au8; LEN];
     let mut made = 0;
 
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     let posted = owner.post_receives(to);
     made += ALLOCATOR.stop();
     assert_eq!(posted, Ok(usize::from(shape.recv)));
@@ -150,7 +151,7 @@ fn the_data_path_allocates_nothing_once_a_pair_is_made() {
     let deadline = Instant::now() + Duration::from_secs(60);
     let (mut filled, mut freed) = (0, 0);
     for round in 0..ROUNDS {
-        ALLOCATOR.start();
+        ALLOCATOR.start_here();
         let sent = match owner.writer(from) {
             Some(mut writing) => {
                 writing.bytes_mut()[..LEN].copy_from_slice(&bytes);
@@ -165,7 +166,7 @@ fn the_data_path_allocates_nothing_once_a_pair_is_made() {
         let mut arrived = 0;
         while arrived < 2 {
             assert!(Instant::now() < deadline, "round {round} in time");
-            ALLOCATOR.start();
+            ALLOCATOR.start_here();
             let polled = match owner.poll() {
                 Ok(Some((_, Outcome::Filled(loan)))) => {
                     let len = loan.bytes().len();
