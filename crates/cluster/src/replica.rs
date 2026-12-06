@@ -296,6 +296,19 @@ enum Ask {
     Snapshot,
 }
 
+/// What a release does with a live hold.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Keep {
+    /// It releases nothing past the hold.
+    Hold,
+    /// It releases as it would without the hold, which stays live: where
+    /// the room for a peer is 0 and the log has no room for a pipeline
+    /// beside what it holds.
+    Pass,
+    /// The hold gives way.
+    Yield,
+}
+
 /// How far a peer's requests of each kind have come, by [`Ask`]: the
 /// position after which it asked for headers, the one before a batch it
 /// asked for, and the snapshot and the offset in it it asked from, each the
@@ -1318,11 +1331,13 @@ impl Replica {
     /// too once the batches after it reach
     /// [`Config::catch_up_room_in_force`] or their bytes reach
     /// [`Config::catch_up_bytes`], or, where that room is 0, once its peer
-    /// last asked for a snapshot an election timeout before or the log has
-    /// no room for a pipeline beside what it holds: past that, the log would
-    /// come to refuse what its primary takes, and the peer takes a newer
-    /// snapshot. A hold that gives way is counted where it kept the release
-    /// back.
+    /// last asked for a snapshot an election timeout before: past that, the
+    /// log would come to refuse what its primary takes, and the peer takes a
+    /// newer snapshot. Where that room is 0 and the log has no room for a
+    /// pipeline beside what it holds, a release passes the hold over and it
+    /// stays, to be kept again once the log has room, unless the release
+    /// passed its position. A hold that gives way is counted where it kept
+    /// the release back; one passed over is not.
     pub fn release(&mut self, now: Nanos, upto: Lsn, out: &mut Vec<Output>) {
         if self.status == Status::Stopped {
             return;
@@ -1349,15 +1364,22 @@ impl Replica {
             };
             if now >= heard.saturating_add(timeout) || need < self.log.base() {
                 self.slots[j] = Slot::Empty;
-            } else if now >= moved.saturating_add(timeout)
-                || !self.within_room(need, self.asked_for_snapshot(now, snapshot))
-            {
-                self.slots[j] = Slot::GaveWay { heard, marks };
-                if need < wanted {
-                    self.counters.holds_yielded += 1;
-                }
+                continue;
+            }
+            let keep = if now >= moved.saturating_add(timeout) {
+                Keep::Yield
             } else {
-                limit = limit.min(need);
+                self.keep(need, self.asked_for_snapshot(now, snapshot))
+            };
+            match keep {
+                Keep::Hold => limit = limit.min(need),
+                Keep::Pass => {}
+                Keep::Yield => {
+                    self.slots[j] = Slot::GaveWay { heard, marks };
+                    if need < wanted {
+                        self.counters.holds_yielded += 1;
+                    }
+                }
             }
         }
         if self.releasing || !self.room() {
@@ -1780,32 +1802,43 @@ impl Replica {
         self.cfg.fetch_window.saturating_mul(2).min(room / 4)
     }
 
-    /// Whether the log may keep what follows `pos` for a peer: while the
-    /// batches after it, and their bytes, are fewer than the room the log
-    /// has for a peer. Where that room is 0, for a peer that asked for a
-    /// snapshot within an election timeout (`snapshot`), while the log has
-    /// room for a pipeline of batches beside what it holds, whatever their
-    /// bytes: the snapshot is then not outrun as long as the log does not
-    /// need the room, as before there was a room (D372).
-    fn within_room(&self, pos: u64, snapshot: bool) -> bool {
+    /// What a release does with a hold of what follows `pos` for a peer. It
+    /// stands while the batches after `pos`, and their bytes, are fewer than
+    /// the room the log has for a peer, and gives way past them. Where that
+    /// room is 0, it stands for a peer that asked for a snapshot within an
+    /// election timeout (`snapshot`), whatever the bytes, while the log has
+    /// room for a pipeline of batches beside what it holds; a full log
+    /// passes it over, releasing as it would without it, and keeps it for
+    /// the next release. That is the hold of before there was a room
+    /// (D372): the snapshot is not outrun as long as the log does not need
+    /// the room. Otherwise it gives way.
+    fn keep(&self, pos: u64, snapshot: bool) -> Keep {
         match self.cfg.catch_up_room_in_force() {
-            0 => snapshot && self.log.len() + self.cfg.pipeline < self.cfg.max_batches,
-            room => {
-                self.log.len() - self.log.index_after(pos) < room
-                    && self.log.bytes_after(pos) < self.cfg.catch_up_bytes
+            0 if !snapshot => Keep::Yield,
+            0 if self.log.len() + self.cfg.pipeline < self.cfg.max_batches => Keep::Hold,
+            0 => Keep::Pass,
+            room if self.log.len() - self.log.index_after(pos) < room
+                && self.log.bytes_after(pos) < self.cfg.catch_up_bytes =>
+            {
+                Keep::Hold
             }
+            _ => Keep::Yield,
         }
     }
 
     /// Keeps the log after `pos` for `peer`, which asked for what follows
-    /// it in a request of kind `ask` that names `mark`, where that is within
-    /// the room: its slot becomes live there, or a live one is lowered to
-    /// it, or set to it for a batch. A request past its kind's mark is
+    /// it in a request of kind `ask` that names `mark`, where the log may
+    /// keep it: its slot becomes live there, or a live one is lowered to
+    /// it. A batch request sets it there where the room for a peer is above
+    /// 0, since the margin below it covers the batches of a window asked
+    /// for before it; where that room is 0 there is no margin, and an
+    /// earlier batch whose answer was lost is still needed, so it lowers
+    /// the slot as the others do. A request past its kind's mark is
     /// progress, and only such a request makes live again a slot that gave
     /// way: a peer that cannot use what it is sent asks for the same again
-    /// and again, and the log is not kept for it. Outside the room nothing
-    /// changes: a hold cannot bring back what is released, and none is made
-    /// that would give way at once.
+    /// and again, and the log is not kept for it. Where the hold would give
+    /// way at once nothing changes: a hold cannot bring back what is
+    /// released.
     fn hold_for(&mut self, now: Nanos, peer: u16, pos: u64, ask: Ask, mark: (u64, u64)) {
         let j = peer as usize;
         if peer == self.cfg.replica || j >= self.slots.len() {
@@ -1829,18 +1862,15 @@ impl Replica {
         } else {
             snapshot
         };
-        if !self.within_room(pos, self.asked_for_snapshot(now, snapshot)) {
+        if self.keep(pos, self.asked_for_snapshot(now, snapshot)) == Keep::Yield {
             return;
         }
+        let sets = ask == Ask::Batch && self.cfg.catch_up_room_in_force() > 0;
         marks[k] = marks[k].max(Some(mark));
         self.slots[j] = match (self.slots[j], live) {
             (Slot::GaveWay { .. }, _) if !progress => Slot::GaveWay { heard: now, marks },
             (_, Some((need, moved))) => Slot::Live {
-                need: if ask == Ask::Batch {
-                    pos
-                } else {
-                    need.min(pos)
-                },
+                need: if sets { pos } else { need.min(pos) },
                 heard: now,
                 moved: if progress { now } else { moved },
                 snapshot,
