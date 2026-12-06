@@ -268,6 +268,8 @@ fn a_scrub_rate_of_nought_reads_nothing_and_finds_nothing() {
         "{health:?}"
     );
     assert!(health.log_damage.is_empty(), "{health:?}");
+    // The follower read the log before the damage and none of it after.
+    assert!(health.followers.is_empty(), "{health:?}");
     runtime.shutdown();
 }
 
