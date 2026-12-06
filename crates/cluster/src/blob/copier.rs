@@ -3056,7 +3056,14 @@ impl BlobCopier {
             }
             task.recompute_offer_meta();
             if task.has_waiters() {
-                task.stat_state = StatState::PresentNeedsUpgrade;
+                let dominated = !permanent
+                    && matches!(
+                        task.stat_state,
+                        StatState::Absent { stat_seq, .. } if observed_seq < stat_seq
+                    );
+                if !dominated {
+                    task.stat_state = StatState::PresentNeedsUpgrade;
+                }
             } else {
                 need_remove = true;
             }
