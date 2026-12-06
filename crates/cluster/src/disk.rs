@@ -141,12 +141,14 @@ pub enum DiskDone {
 /// that a quorum committed.
 ///
 /// 1. Every batch whose Append, Replace or Overwrite the store reported
-///    [`DiskDone::Done`], that no Truncate or Release has taken out since,
-///    and that ends after the base of the superblock reported, is found at
-///    every start, intact or faulty. The store drops a batch only
-///    when its write was never reported done, and tells that from what it
-///    wrote before it reported it, never from damage: a batch that cannot
-///    be read is found faulty, not dropped.
+///    [`DiskDone::Done`], that ends after the base of the superblock
+///    reported, and that no Truncate or Release given since covers, is
+///    found at every start, intact or faulty. A Truncate or Release given
+///    and not yet reported done may have taken out some of the batches it
+///    covers and not others; those it took out are not found. Beyond that
+///    the store drops a batch only when its write was never reported done,
+///    and tells that from what it wrote before it reported it, never from
+///    damage: a batch that cannot be read is found faulty, not dropped.
 /// 2. The last batch is found by itself, at its own first position, whether
 ///    or not its header can be read. It is never merged into the batch
 ///    before it, as it would be if a run without headers at the end of the
