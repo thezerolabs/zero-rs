@@ -22,8 +22,8 @@ pub mod testing;
 pub use budget::{Budget, Charge, Refused};
 pub use carrier::{Carrier, Dispatch, Judged, SharedCredential};
 pub use check::{
-    ChangeRefusal, Changed, Check, CheckCtx, Checks, Ends, Grant, Lineup, Revoke, Slot, Taken,
-    Unrevoke, Verdict,
+    ChangeRefusal, Changed, Check, CheckCtx, Checks, Ends, Freshness, Grant, Hold, Lineup,
+    RetireKey, Revocation, Revoke, Slot, Taken, Unrevoke, Verdict,
 };
 pub use conn::{
     CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,

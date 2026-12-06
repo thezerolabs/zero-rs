@@ -10,6 +10,8 @@
 
 use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zr_core::{Nanos, Refusal, Timestamp};
 
@@ -149,6 +151,175 @@ impl Unrevoke {
     }
 }
 
+/// A revoke read back from the log the server keeps them in: the checks
+/// refuse the credential with `id` while their wall clock is before `end`,
+/// which the server worked out when the revoke was made (see
+/// [`Revocation::end`]). Sent to the checks of every edge core at the
+/// server's start, for each revoke still in force, and as each new one is
+/// applied, in the order of the log; the gateway of each core ends every
+/// subscription made under `id`, as for a [`Revoke`].
+///
+/// It is never turned down: the revoke is already in the log. A check
+/// whose table of revoked ids is full drops the entry that ends first, the
+/// one closest to running out anyway, to make room. An `end` that has
+/// passed holds nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Hold {
+    /// The id of the credential.
+    pub id: [u8; 16],
+    /// The first wall-clock time at which the id is no longer refused.
+    pub end: Timestamp,
+}
+
+impl Hold {
+    /// Refuses the credential with id `id` until `end`.
+    pub const fn new(id: [u8; 16], end: Timestamp) -> Hold {
+        Hold { id, end }
+    }
+}
+
+/// A key retired for good, read back from the log: a check that numbers
+/// its keys refuses every credential signed with the key `key` from then
+/// on, drops the key if it holds it, and turns down any later change that
+/// would hold it again under that id. Only the id is in the log, never the
+/// key itself. Never turned down.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct RetireKey {
+    /// The key's id, as the check numbers its keys.
+    pub key: u32,
+}
+
+impl RetireKey {
+    /// Retires the key with id `key`.
+    pub const fn new(key: u32) -> RetireKey {
+        RetireKey { key }
+    }
+}
+
+/// How long a check goes on taking a credential, for working out how long
+/// a revoke of it must be held: see [`Check::revocation`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Revocation {
+    /// The longest lifetime, in nanoseconds, the check takes a credential
+    /// for after it was issued, whatever its own expiry says; `None` if
+    /// the check sets no cap, and then a revoke is held until it is
+    /// withdrawn.
+    pub longest: Option<u64>,
+    /// The leeway, in nanoseconds, the check gives a credential's times.
+    pub leeway: u64,
+}
+
+impl Revocation {
+    /// A check that takes a credential for at most `longest` nanoseconds,
+    /// if that is given, with a leeway of `leeway` nanoseconds.
+    pub const fn new(longest: Option<u64>, leeway: u64) -> Revocation {
+        Revocation { longest, leeway }
+    }
+
+    /// The end of the [`Hold`] for a revoke made at `now` of a credential
+    /// that would have expired at `until`, given that the clocks of the
+    /// nodes differ by at most `skew` nanoseconds.
+    ///
+    /// The check takes a credential while its clock is before the
+    /// credential's expiry plus the leeway, and one that passed at `now`
+    /// for at most the longest lifetime plus twice the leeway after; so a
+    /// hold that lasts until `max(until + leeway, now + longest + 2 *
+    /// leeway)` outlasts every check that could still take it. The hold's
+    /// entry is dropped from the log's table by the time of a later
+    /// record, which is the clock of another node: adding `skew` keeps it
+    /// until every node's clock has passed that time. With no cap on
+    /// lifetimes the hold never ends by itself.
+    ///
+    /// # Errors
+    ///
+    /// [`ChangeRefusal::Passed`] if `until` plus the leeway is not later
+    /// than `now`: no check takes the credential any longer.
+    pub fn end(
+        &self,
+        until: Timestamp,
+        now: Timestamp,
+        skew: u64,
+    ) -> Result<Timestamp, ChangeRefusal> {
+        let expired = until.0.saturating_add(self.leeway);
+        if expired <= now.0 {
+            return Err(ChangeRefusal::Passed);
+        }
+        let Some(longest) = self.longest else {
+            return Ok(Timestamp(u64::MAX));
+        };
+        let passed = now
+            .0
+            .saturating_add(longest)
+            .saturating_add(self.leeway.saturating_mul(2));
+        Ok(Timestamp(expired.max(passed).saturating_add(skew)))
+    }
+
+    /// What two checks need held, together: the longer lifetime (none
+    /// capped if one is not) and the longer leeway.
+    pub fn and(self, other: Revocation) -> Revocation {
+        Revocation {
+            longest: self.longest.zip(other.longest).map(|(a, b)| a.max(b)),
+            leeway: self.leeway.max(other.leeway),
+        }
+    }
+}
+
+/// Whether this node's copy of the revokes is fresh enough to vouch for a
+/// credential: sent to the checks of every edge core at the server's
+/// start. A check that takes it refuses a credential it would verify with
+/// `Unavailable` and a retry hint of `retry_after_ms` while
+/// [`Freshness::fresh`] says no.
+///
+/// `until` is the time, on another monotonic clock, before which the copy
+/// is fresh: the node has applied every revoke the log held at some moment
+/// it heard of, and the bound after that moment has not yet passed. It
+/// only moves forward. `shift` turns the edge core's monotonic time into
+/// that clock's.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Freshness {
+    /// The time before which the copy of the revokes is fresh, on the
+    /// clock `shift` leads to.
+    pub until: Arc<AtomicU64>,
+    /// What to add to the edge core's monotonic time, modulo 2^64, to read
+    /// it on `until`'s clock.
+    pub shift: u64,
+    /// The retry hint of the refusal, in milliseconds.
+    pub retry_after_ms: u32,
+}
+
+impl Freshness {
+    /// A copy fresh before `until`, read on the edge core's clock plus
+    /// `shift`, refused with a hint of `retry_after_ms`.
+    pub fn new(until: Arc<AtomicU64>, shift: u64, retry_after_ms: u32) -> Freshness {
+        Freshness {
+            until,
+            shift,
+            retry_after_ms,
+        }
+    }
+
+    /// Whether the copy is fresh at `now`, the edge core's monotonic time:
+    /// one relaxed load and a compare. Relaxed is enough: `until` only
+    /// moves forward, so a load that sees an older value than the latest
+    /// can only say no where yes was due, refusing more, never less.
+    #[inline]
+    pub fn fresh(&self, now: Nanos) -> bool {
+        now.wrapping_add(self.shift) < self.until.load(Ordering::Relaxed)
+    }
+
+    /// The refusal of a credential while the copy is not fresh.
+    pub fn refusal(&self) -> Refusal {
+        Refusal::unavailable(
+            self.retry_after_ms,
+            "this node has not heard of the latest revokes: try again, or another node",
+        )
+    }
+}
+
 /// What a check did with a change sent to it while the server runs: see
 /// [`Check::change`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,6 +389,12 @@ pub enum ChangeRefusal {
         /// The key's id.
         key: u32,
     },
+    /// The change holds a key under the id `key`, which a [`RetireKey`]
+    /// retired for good. A new key takes a new id.
+    Retired {
+        /// The key's id.
+        key: u32,
+    },
     /// Another reason, in the check's words.
     Other(String),
 }
@@ -233,6 +410,10 @@ impl fmt::Display for ChangeRefusal {
             ChangeRefusal::Rebound { key } => write!(
                 f,
                 "key {key} is held with another secret: give the new secret a new id"
+            ),
+            ChangeRefusal::Retired { key } => write!(
+                f,
+                "key {key} was retired for good: give the new key a new id"
             ),
             ChangeRefusal::Other(reason) => f.write_str(reason),
         }
@@ -376,6 +557,17 @@ pub trait Check: Send + 'static {
         Changed::NotMine
     }
 
+    /// How long the check goes on taking a credential, for a server that
+    /// keeps revokes in its log: it holds each one until
+    /// [`Revocation::end`], worked out from the [`Revocation`] of all its
+    /// checks together. `None`, the default, for a check that takes no
+    /// [`Revoke`].
+    ///
+    /// A check that wraps another passes this on to it.
+    fn revocation(&self) -> Option<Revocation> {
+        None
+    }
+
     /// Whether the check still takes the credential a subscription was
     /// made under, as [`grant`](Check::grant) described it then. True by
     /// default.
@@ -493,6 +685,16 @@ impl Checks {
             }
         }
         taken
+    }
+
+    /// How long the checks together go on taking a credential: the
+    /// [`Revocation`] of each check that gives one, joined with
+    /// [`Revocation::and`]. `None` if no check gives one.
+    pub fn revocation(&self) -> Option<Revocation> {
+        self.checks
+            .iter()
+            .filter_map(|(_, check)| check.revocation())
+            .reduce(Revocation::and)
     }
 
     /// Whether every check still holds `grant`: see [`Check::holds`].

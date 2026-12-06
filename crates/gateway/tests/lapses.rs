@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use zero_rs_gateway::{
     Backend, ChangeRefusal, Changed, Check, CheckCtx, Checks, ConnInfo, ConnState, Dispatch, Ends,
-    Gateway, Grant, Kind, Limits, Message, Outbound, Reply, RequestId, Revoke, SharedCredential,
-    Slot, Verdict,
+    Gateway, Grant, Hold, Kind, Limits, Message, Outbound, Reply, RequestId, Revoke,
+    SharedCredential, Slot, Verdict,
 };
 use zr_core::{BlobRef, Lsn, PartitionId, Position, Refusal, RefusalCode, Timestamp};
 
@@ -418,6 +418,35 @@ fn a_revoke_ends_every_subscription_made_under_its_id_at_the_next_round() {
         .submit(Message::subscribe(6, "k").with_credential("ann/900/a"))
         .unwrap_err();
     assert_eq!(refused.code, RefusalCode::Unauthorized);
+}
+
+/// A revoke read back from the log ends the subscriptions made under its
+/// id as a revoke does, though no check here takes it.
+#[test]
+fn a_hold_ends_every_subscription_made_under_its_id_at_the_next_round() {
+    let (mut g, _) = gateway();
+    let mut c9 = ConnState::new(ConnInfo::memory(9));
+    let mut c7 = ConnState::new(ConnInfo::memory(7));
+    subscribe(&mut g, &mut c9, 1, "k", "ann/900/a");
+    subscribe(&mut g, &mut c9, 2, "k2", "bob/900/b");
+    subscribe(&mut g, &mut c7, 5, "k", "ann/900/a");
+
+    let taken = g.change(&Hold::new([b'a'; 16], Timestamp(5_000)));
+    assert_eq!(taken.applied, 0, "no check here takes a hold");
+    assert!(g.lapsing(), "with no time passing: at the next round");
+    let given = round(&mut g, &mut [&mut c9, &mut c7]);
+    let mut ended: Vec<(u64, RequestId)> = given
+        .iter()
+        .map(|(conn, out)| (*conn, out.request))
+        .collect();
+    ended.sort_unstable();
+    assert_eq!(ended, [(7, 5), (9, 1)]);
+    for (_, out) in &given {
+        let refused = refusal(out);
+        assert_eq!(refused.code, RefusalCode::Unauthorized);
+        assert!(refused.detail.contains("revoked"), "{}", refused.detail);
+    }
+    assert_eq!((c9.subscriptions(), c7.subscriptions()), (1, 0));
 }
 
 #[test]

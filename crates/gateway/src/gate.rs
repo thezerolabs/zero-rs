@@ -40,7 +40,7 @@ use zr_core::{BlobRef, IdemDomain, IdemKey, Nanos, PartitionId, Refusal, Refusal
 
 use crate::budget::{Budget, Charge};
 use crate::carrier::{Dispatch, SharedCredential};
-use crate::check::{CheckCtx, Checks, Ends, Grant, Revoke, Taken, Verdict};
+use crate::check::{CheckCtx, Checks, Ends, Grant, Hold, Revoke, Taken, Verdict};
 use crate::conn::{ConnInfo, VerifiedName};
 use crate::message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};
 
@@ -597,9 +597,10 @@ impl<B: Backend> Gateway<B> {
     /// what they did with it: see [`Checks::change`]. The checks are given
     /// the time of the round, as set by [`Gateway::set_time`].
     ///
-    /// A [`Revoke`] also ends every subscription the connections hold
-    /// under its id, whether or not a check applied it: they are found by
-    /// the id, and no check is asked about them. And the checks that
+    /// A [`Revoke`], or a [`Hold`] read back from the log, also ends every
+    /// subscription the connections hold under its id, whether or not a
+    /// check applied it: they are found by the id, and no check is asked
+    /// about them. And the checks that
     /// applied a change say which subscriptions they may no longer hold the
     /// grant of (see [`Ends`]): every check is asked, once for each of
     /// those, whether it still holds the grant (see [`Check::holds`]), and
@@ -613,10 +614,13 @@ impl<B: Backend> Gateway<B> {
     ///
     /// [`Check::holds`]: crate::Check::holds
     /// [`Revoke`]: crate::Revoke
+    /// [`Hold`]: crate::Hold
     pub fn change(&mut self, change: &dyn Any) -> Taken {
         let taken = self.checks.change(change, self.wall);
         if let Some(revoke) = change.downcast_ref::<Revoke>() {
             self.lapses.revoke(revoke.id);
+        } else if let Some(hold) = change.downcast_ref::<Hold>() {
+            self.lapses.revoke(hold.id);
         }
         let checks = &self.checks;
         match &taken.ends {
