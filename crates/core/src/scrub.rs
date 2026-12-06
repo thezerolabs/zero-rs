@@ -1,6 +1,9 @@
 //! Reading data at rest back on a schedule, to find damage while it can
 //! still be put right: a scrub.
 
+use crate::error::LogError;
+use crate::ids::Lsn;
+
 /// Reads a store's data at rest back, a bounded step at a time, and checks
 /// it against the store's own checksums.
 ///
@@ -62,4 +65,61 @@ pub struct ScrubDamage {
     pub expected: String,
     /// See [`ScrubDamage::expected`].
     pub found: String,
+}
+
+/// Damage the open of a log found and kept, rather than refuse to open, and
+/// the position a snapshot must reach to cover it
+/// ([`Log::damage_at_open`](crate::Log::damage_at_open)).
+///
+/// It lies among records that a start from a snapshot at
+/// [`OpenDamage::covered_by`] or past it never reads. Whoever opened the log
+/// decides: it goes on from such a snapshot and reports
+/// [`OpenDamage::damage`], or it refuses with [`OpenDamage::error`], the
+/// error of an open that keeps nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenDamage {
+    damage: ScrubDamage,
+    covered_by: Lsn,
+    lsn: Lsn,
+    detail: String,
+}
+
+impl OpenDamage {
+    /// `damage`, which a snapshot at `covered_by` or past it covers, and
+    /// the error an open that refuses it gives: [`LogError::Corrupt`] at
+    /// `lsn`, saying `detail`.
+    pub fn new(damage: ScrubDamage, covered_by: Lsn, lsn: Lsn, detail: String) -> OpenDamage {
+        OpenDamage {
+            damage,
+            covered_by,
+            lsn,
+            detail,
+        }
+    }
+
+    /// The damage, as a scrub of the log reports it.
+    pub fn damage(&self) -> &ScrubDamage {
+        &self.damage
+    }
+
+    /// The least position of a snapshot that covers the damage: a start
+    /// from it reads nothing the damage lies among.
+    pub fn covered_by(&self) -> Lsn {
+        self.covered_by
+    }
+
+    /// Whether a start from a snapshot at `snapshot` reads nothing the
+    /// damage lies among. A start with no snapshot reads from the first
+    /// record, as one from a snapshot at [`Lsn::ZERO`] does.
+    pub fn covered(&self, snapshot: Lsn) -> bool {
+        snapshot >= self.covered_by
+    }
+
+    /// The error an open of the log that keeps nothing gives.
+    pub fn error(&self) -> LogError {
+        LogError::Corrupt {
+            lsn: self.lsn,
+            detail: self.detail.clone(),
+        }
+    }
 }

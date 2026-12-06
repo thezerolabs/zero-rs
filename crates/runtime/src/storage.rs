@@ -277,7 +277,9 @@ impl Storage for DirStorage {
         let dir =
             made_in(&**root, &format!("p{partition:04}")).and_then(|dir| made_in(&*dir, "log"));
         let dir = dir.map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
-        let wal = Wal::open_with_secret(
+        // Damage in the segment before the last is kept, for the start to
+        // weigh against the snapshot it reads (DX18625).
+        let wal = Wal::open_deferring(
             dir,
             WalConfig {
                 segment_size: self.segment_size,

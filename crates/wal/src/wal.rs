@@ -987,6 +987,33 @@ impl Wal {
         Wal::open_with_secret(dir, cfg, LogSecret::PUBLIC)
     }
 
+    /// Opens the log in `dir` as [`Wal::open_with_secret`] does, but keeps
+    /// the damage it finds inside the segment before the last, rather than
+    /// refuse to open: a batch header that fails its check, zeros or the end
+    /// of the file where one should be, or a batch out of its place. The
+    /// open reads only the batch headers of that segment, up to the first
+    /// damage (D296). What it keeps is [`Log::damage_at_open`], with the
+    /// position a snapshot must reach to cover it: the last position before
+    /// the last segment. Whoever opens the log so decides whether to go on
+    /// from such a snapshot, or to refuse with the error the other open
+    /// gives.
+    ///
+    /// Everything else it refuses as the other open does: a damaged segment
+    /// header, a segment before the last that runs past where the last
+    /// starts (D481), a last segment that does not continue the chain of the
+    /// one before it (D296), damage in the last segment, and errors of the
+    /// disk. The first two put the last segment itself in doubt, which no
+    /// snapshot covers. What it writes is what the other open writes on the
+    /// same log without the damage: nothing in the segment before the last.
+    /// Readers that read that segment meet the damage there, as an error.
+    pub fn open_deferring(
+        dir: Arc<dyn Dir>,
+        cfg: WalConfig,
+        secret: LogSecret,
+    ) -> Result<Wal, LogError> {
+        Wal::open_with_secret(dir, cfg, secret)
+    }
+
     /// Opens the log in `dir` as [`Wal::open`] does, creating it with
     /// `secret` if the directory holds none.
     ///

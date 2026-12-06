@@ -22,7 +22,7 @@ pub use error::{CodecError, LogError, Refusal, RefusalCode, RefusalRow, SinkErro
 pub use ids::{IdemKey, Lsn, Nanos, PartitionId, Position, Timestamp, hash64, partition_of};
 pub use log::{Log, LogHalt, LogReader, Promise, Records, Release};
 pub use placement::NodeId;
-pub use scrub::{Scrub, ScrubDamage, ScrubStep};
+pub use scrub::{OpenDamage, Scrub, ScrubDamage, ScrubStep};
 pub use state::{
     FILTER_BITS_DEFAULT, FILTER_BITS_MAX, KERNEL_TABLES, KeyRange, NotLoaded, ReadSet, StateRead,
     StateWrite, TableId, TableKind, TableSpec, TablesRefused, check_tables, decode_tables,

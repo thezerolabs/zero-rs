@@ -2,7 +2,7 @@
 
 use crate::error::LogError;
 use crate::ids::Lsn;
-use crate::scrub::Scrub;
+use crate::scrub::{OpenDamage, Scrub};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -271,6 +271,16 @@ pub trait Log: Send + 'static {
     /// that writes the log running at shutdown can then only stop it
     /// between the calls it makes on the log.
     fn halt_handle(&self) -> Option<LogHalt> {
+        None
+    }
+
+    /// The damage the open found and kept, and the position a snapshot
+    /// must reach to cover it. Whoever opened the log goes on from a
+    /// snapshot that covers it and reports it, or refuses with
+    /// [`OpenDamage::error`], as an open that keeps nothing would have.
+    /// `None`, the default, for a log whose open kept none. A log that
+    /// wraps another gives what the other gives.
+    fn damage_at_open(&self) -> Option<OpenDamage> {
         None
     }
 }
