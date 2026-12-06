@@ -701,7 +701,7 @@ struct Pending {
 /// Encodes the batches of `group`, oldest first, as one record with the
 /// checkpoint of the last of them, laid out as a record of one batch is:
 /// the puts of every batch in order, then their deletes, less each delete of
-/// a key that a later batch of the group puts (DX48104).
+/// a key that a later batch of the group puts.
 ///
 /// Replayed, the record leaves every key as the batches applied one after
 /// another leave it. A key no batch touches is left alone. A key whose last
@@ -1414,7 +1414,7 @@ fn load_parts(
     Ok(state)
 }
 
-/// The parts of a commit that the tests time (DX48101).
+/// The parts of a commit that the tests time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// Everything that comes before the record is made, and the part a
@@ -1432,7 +1432,7 @@ enum Phase {
 }
 
 /// Times the parts of each commit in the tests of this crate, and is
-/// nothing otherwise (DX48101).
+/// nothing otherwise.
 #[derive(Default)]
 struct Marks {
     /// When the last part ended.
@@ -1849,11 +1849,10 @@ impl FileViewStore {
     }
 
     /// Takes the oldest batches that wait, as many as fit in one record of
-    /// `max_batch_bytes` (DX48108), and begins writing and syncing them as
+    /// `max_batch_bytes`, and begins writing and syncing them as
     /// one record. First comes what a commit does before its record: the
     /// move off a retired journal and the steps of a compaction, which read
-    /// the map, and which run here, with every record written applied
-    /// (DX48106).
+    /// the map, and which run here, with every record written applied.
     fn send_group(&mut self) -> Result<(), StoreError> {
         let limit = self.config.max_batch_bytes;
         // The payload of the group, before deletes are dropped: the fixed
@@ -1924,7 +1923,7 @@ impl FileViewStore {
 
     /// Applies the batches of the group whose write and sync are done, one
     /// at a time, each whole and with its checkpoint under one hold of the
-    /// write lock (DX48105).
+    /// write lock.
     fn apply_flying(&mut self) {
         for pending in self.flying.drain(..) {
             let mut state = write(&self.state);
@@ -1940,8 +1939,8 @@ impl FileViewStore {
         }
     }
 
-    /// Waits until every batch taken by `submit` is durable and applied
-    /// (DX48111). Called on the thread that submitted them.
+    /// Waits until every batch taken by `submit` is durable and applied.
+    /// Called on the thread that submitted them.
     fn drain(&mut self) -> Result<(), StoreError> {
         while !self.flying.is_empty() {
             self.poll_durable()?;
@@ -3414,7 +3413,7 @@ mod tests {
     /// load: steps of 1,024 records, each putting a value of 200 bytes under
     /// a key of 32, at random or in key order, while a reader looks keys up
     /// and scans pages of the view. Prints the ten longest commits and where
-    /// each spent its time (DX48101). It asserts nothing about time, only
+    /// each spent its time. It asserts nothing about time, only
     /// that the parts add up to no more than the whole.
     #[test]
     fn the_longest_commits_are_told_apart_by_where_they_spent_their_time() {
