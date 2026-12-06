@@ -166,147 +166,161 @@ mod imp {
         }
 
         fn poll_all(&mut self, repost_after_read: bool) {
-            while let Some((comp, outcome)) = self.owner.poll().expect("stand-in poll never fails")
-            {
-                match outcome {
-                    Outcome::Filled(filled) => {
-                        let id = WorkId::unpack(comp.wr_id());
-                        let idx = usize::from(id.slot);
-                        assert!(idx < 3, "loaned slot {idx} out of range");
-                        assert!(comp.is_success(), "non-success completion was lent");
-                        assert!(
-                            comp.byte_len() <= FRAGMENT,
-                            "completion byte_len {} exceeded FRAGMENT",
-                            comp.byte_len()
-                        );
-                        let posting = filled.posting();
-                        assert_eq!(
-                            self.open_posting[idx],
-                            Some(posting),
-                            "loaned buffer did not belong to the slot's current open posting"
-                        );
-                        assert_eq!(comp.qp_num(), posting.qp_num);
-                        assert_eq!(id.generation, posting.generation);
-                        assert!(id.buffer < FUZZ_SHAPE.recv);
-                        assert!(
-                            self.posted[idx].remove(&(
+            loop {
+                let mut sync_idx = None;
+                let mut should_end = false;
+                {
+                    let Some((comp, outcome)) =
+                        self.owner.poll().expect("stand-in poll never fails")
+                    else {
+                        break;
+                    };
+                    match outcome {
+                        Outcome::Filled(filled) => {
+                            let id = WorkId::unpack(comp.wr_id());
+                            let idx = usize::from(id.slot);
+                            assert!(idx < 3, "loaned slot {idx} out of range");
+                            assert!(comp.is_success(), "non-success completion was lent");
+                            assert!(
+                                comp.byte_len() <= FRAGMENT,
+                                "completion byte_len {} exceeded FRAGMENT",
+                                comp.byte_len()
+                            );
+                            let posting = filled.posting();
+                            assert_eq!(
+                                self.open_posting[idx],
+                                Some(posting),
+                                "loaned buffer did not belong to the slot's current open posting"
+                            );
+                            assert_eq!(comp.qp_num(), posting.qp_num);
+                            assert_eq!(id.generation, posting.generation);
+                            assert!(id.buffer < FUZZ_SHAPE.recv);
+                            assert!(
+                                self.posted[idx].remove(&(
+                                    posting.generation,
+                                    posting.qp_num,
+                                    id.buffer
+                                )),
+                                "buffer ({}, {}, {}) lent without being posted",
                                 posting.generation,
                                 posting.qp_num,
                                 id.buffer
-                            )),
-                            "buffer ({}, {}, {}) lent without being posted",
-                            posting.generation,
-                            posting.qp_num,
-                            id.buffer
-                        );
+                            );
 
-                        let bytes = filled.bytes();
-                        assert_eq!(bytes.len(), comp.byte_len() as usize);
-                        self.buffers_completed[idx] += 1;
-                        assert!(
-                            self.buffers_completed[idx] <= self.buffers_posted[idx],
-                            "completed receives exceeded buffers posted"
-                        );
-                        let immediate = filled.immediate();
-                        let was_ended = self.session_ended;
-                        let prev_credits = self.readers[idx].credits();
+                            let bytes = filled.bytes();
+                            assert_eq!(bytes.len(), comp.byte_len() as usize);
+                            self.buffers_completed[idx] += 1;
+                            assert!(
+                                self.buffers_completed[idx] <= self.buffers_posted[idx],
+                                "completed receives exceeded buffers posted"
+                            );
+                            let immediate = filled.immediate();
+                            let was_ended = self.session_ended;
+                            let prev_credits = self.readers[idx].credits();
 
-                        let use_in_place = self.reads_seen & 1 == 1;
-                        self.reads_seen += 1;
-                        let seal_arg = self
-                            .sealed
-                            .then_some(&mut self.open_seals[idx] as &mut dyn Seal);
-                        let result = if use_in_place {
-                            let mut copy = bytes.to_vec();
-                            self.readers[idx].read_in_place(&mut copy, immediate, seal_arg)
-                        } else {
-                            self.readers[idx].read(bytes, immediate, seal_arg)
-                        };
+                            let use_in_place = self.reads_seen & 1 == 1;
+                            self.reads_seen += 1;
+                            let seal_arg = self
+                                .sealed
+                                .then_some(&mut self.open_seals[idx] as &mut dyn Seal);
+                            let result = if use_in_place {
+                                let mut copy = bytes.to_vec();
+                                self.readers[idx].read_in_place(&mut copy, immediate, seal_arg)
+                            } else {
+                                self.readers[idx].read(bytes, immediate, seal_arg)
+                            };
 
-                        let mut failed = false;
-                        match result {
-                            Ok(parsed) => {
-                                assert!(
-                                    !was_ended,
-                                    "fragment accepted after session had already ended"
-                                );
-                                verify_accepted(
-                                    self.sealed,
-                                    self.session_low,
-                                    Lane::ALL[idx],
-                                    self.peer,
-                                    self.max_message,
-                                    bytes,
-                                    immediate,
-                                    &parsed,
-                                    &self.readers[idx],
-                                    &mut self.shadow_seals[idx],
-                                    &mut self.shadow_send[idx],
-                                    &mut self.shadow_stream[idx],
-                                    &mut self.shadow_delivered[idx],
-                                );
-                            }
-                            Err(err) => {
-                                assert_eq!(
-                                    self.readers[idx].credits(),
-                                    prev_credits,
-                                    "credits updated despite rejected fragment ({err})"
-                                );
-                                assert!(self.readers[idx].is_ended());
-                                if was_ended {
-                                    assert_eq!(err, FrameError::SessionEnded);
+                            let mut failed = false;
+                            match result {
+                                Ok(parsed) => {
+                                    assert!(
+                                        !was_ended,
+                                        "fragment accepted after session had already ended"
+                                    );
+                                    verify_accepted(
+                                        self.sealed,
+                                        self.session_low,
+                                        Lane::ALL[idx],
+                                        self.peer,
+                                        self.max_message,
+                                        bytes,
+                                        immediate,
+                                        &parsed,
+                                        &self.readers[idx],
+                                        &mut self.shadow_seals[idx],
+                                        &mut self.shadow_send[idx],
+                                        &mut self.shadow_stream[idx],
+                                        &mut self.shadow_delivered[idx],
+                                    );
                                 }
-                                failed = true;
+                                Err(err) => {
+                                    assert_eq!(
+                                        self.readers[idx].credits(),
+                                        prev_credits,
+                                        "credits updated despite rejected fragment ({err})"
+                                    );
+                                    assert!(self.readers[idx].is_ended());
+                                    if was_ended {
+                                        assert_eq!(err, FrameError::SessionEnded);
+                                    }
+                                    failed = true;
+                                }
+                            }
+
+                            if repost_after_read {
+                                if filled.repost().unwrap_or(false) {
+                                    self.buffers_posted[idx] += 1;
+                                    self.credits_reported[idx] += 1;
+                                    assert!(
+                                        self.credits_reported[idx] <= self.buffers_completed[idx],
+                                        "credits reported exceeded completed receives"
+                                    );
+                                    assert!(
+                                        self.credits_reported[idx] <= self.buffers_posted[idx],
+                                        "credits reported exceeded buffers posted"
+                                    );
+                                    self.posted[idx].insert((
+                                        posting.generation,
+                                        posting.qp_num,
+                                        id.buffer,
+                                    ));
+                                }
+                            } else {
+                                drop(filled);
+                            }
+
+                            if failed {
+                                should_end = true;
                             }
                         }
-
-                        if repost_after_read {
-                            if filled.repost().unwrap_or(false) {
-                                self.buffers_posted[idx] += 1;
-                                self.credits_reported[idx] += 1;
-                                assert!(
-                                    self.credits_reported[idx] <= self.buffers_completed[idx],
-                                    "credits reported exceeded completed receives"
-                                );
-                                assert!(
-                                    self.credits_reported[idx] <= self.buffers_posted[idx],
-                                    "credits reported exceeded buffers posted"
-                                );
-                                self.posted[idx].insert((
-                                    posting.generation,
-                                    posting.qp_num,
-                                    id.buffer,
-                                ));
+                        Outcome::Freed(_) => {
+                            let id = WorkId::unpack(comp.wr_id());
+                            let idx = usize::from(id.slot);
+                            if idx < 3 {
+                                sync_idx = Some(idx);
                             }
-                        } else {
-                            drop(filled);
                         }
-
-                        if failed {
-                            self.end_session();
-                        }
-                    }
-                    Outcome::Freed(_) => {
-                        let id = WorkId::unpack(comp.wr_id());
-                        let idx = usize::from(id.slot);
-                        if idx < 3 {
-                            self.sync_posted(idx);
-                        }
-                    }
-                    Outcome::Marker | Outcome::Stale => {
-                        let id = WorkId::unpack(comp.wr_id());
-                        let idx = usize::from(id.slot);
-                        if idx < 3
-                            && comp.is_success()
-                            && comp.byte_len() > FRAGMENT
-                            && self.open_posting[idx].is_some_and(|p| {
-                                p.generation == id.generation && p.qp_num == comp.qp_num()
-                            })
-                        {
-                            self.sync_posted(idx);
-                            self.end_session();
+                        Outcome::Marker | Outcome::Stale => {
+                            let id = WorkId::unpack(comp.wr_id());
+                            let idx = usize::from(id.slot);
+                            if idx < 3
+                                && comp.is_success()
+                                && comp.byte_len() > FRAGMENT
+                                && self.open_posting[idx].is_some_and(|p| {
+                                    p.generation == id.generation && p.qp_num == comp.qp_num()
+                                })
+                            {
+                                sync_idx = Some(idx);
+                                should_end = true;
+                            }
                         }
                     }
+                }
+                if let Some(idx) = sync_idx {
+                    self.sync_posted(idx);
+                }
+                if should_end {
+                    self.end_session();
                 }
             }
             for idx in 0..3 {
