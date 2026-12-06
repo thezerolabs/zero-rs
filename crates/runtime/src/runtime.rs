@@ -608,7 +608,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 // The copy that snapshots are taken from starts from what is
                 // on disk, never from the live partition: a copy of the live
                 // partition would claim a snapshot that does not exist.
-                let core = match &snapshot {
+                let mut core = match &snapshot {
                     Some((lsn, bytes)) => Core::restore(
                         app.clone(),
                         partition,
@@ -625,6 +625,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                         cfg.engine.idem_bytes,
                     ),
                 };
+                core.set_idem_legacy_max_records(cfg.engine.effective_idem_legacy_max_records());
                 part.replica = Some(Replica::new(core, reader()?, store, cfg.snapshot_every));
             }
             let newest = snapshot.as_ref().map_or(Lsn::ZERO, |(lsn, _)| *lsn);

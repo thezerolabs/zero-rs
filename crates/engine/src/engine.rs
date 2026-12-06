@@ -200,6 +200,31 @@ pub struct EngineConfig {
     /// timer past this is refused as too large before anything is written to
     /// the log.
     pub max_timer_bytes: usize,
+    /// Maximum age, in committed records, of legacy idempotency entries
+    /// (remembered from version-1 records or version-2 snapshots) while
+    /// [`EngineConfig::idem_scope`] is enabled. A legacy entry recorded at
+    /// `entry_lsn` expires once the partition reaches `applied` with
+    /// `applied - entry_lsn >= max`, so pre-scope keys do not answer every
+    /// caller indefinitely after scoping is turned on. Age is measured in log
+    /// positions rather than wall-clock time so live execution, replay,
+    /// snapshots, and backups agree deterministically. `Some(0)` expires all
+    /// legacy entries immediately when scoping is on; `None` retains them
+    /// until normal `idem_entries` or `idem_bytes` eviction. Ignored while
+    /// `idem_scope` is false. Defaults to `Some(65_536)`.
+    pub idem_legacy_max_records: Option<u64>,
+}
+
+impl EngineConfig {
+    /// The active maximum age in committed records for legacy idempotency
+    /// entries: [`EngineConfig::idem_legacy_max_records`] while
+    /// [`EngineConfig::idem_scope`] is enabled, and `None` otherwise.
+    pub fn effective_idem_legacy_max_records(&self) -> Option<u64> {
+        if self.idem_scope {
+            self.idem_legacy_max_records
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for EngineConfig {
@@ -235,6 +260,7 @@ impl Default for EngineConfig {
             max_subscriptions_per_key: 65_536,
             max_timers: 65_536,
             max_timer_bytes: 64 << 10,
+            idem_legacy_max_records: Some(65_536),
         }
     }
 }
@@ -1039,6 +1065,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 found: first,
             });
         }
+        core.set_idem_legacy_max_records(cfg.effective_idem_legacy_max_records());
         let mut failed = None;
         let replayed = log.replay(core.applied.next(), &mut |lsn, payload| {
             core.apply_record(lsn, payload).map_err(|e| {
@@ -1491,7 +1518,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// token back when there is no such command.
     fn repeat(&mut self, token: T, key: &[u8], place: Place, at: Point) -> Option<T> {
         let scope = (!self.scope.is_empty()).then_some(&self.scope[..]);
-        let Some(entry) = self.core.idem.get_at(place, key, scope) else {
+        let Some(entry) = self.core.idem.get_at(place, key, scope, self.core.applied) else {
             return Some(token);
         };
         let lsn = entry.lsn;
@@ -4525,6 +4552,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             _ => {
                 self.refuse_parked();
                 let mut core = core;
+                core.set_idem_legacy_max_records(self.cfg.effective_idem_legacy_max_records());
                 let version = core.take_tables();
                 // The copy holds the same entries of the system at the same
                 // position; what is watched, and not yet taken, stays.

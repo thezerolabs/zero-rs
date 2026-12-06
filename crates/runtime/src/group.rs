@@ -466,6 +466,7 @@ pub(crate) struct StandbyStart<A: App> {
     partition: PartitionId,
     idem_entries: usize,
     idem_bytes: usize,
+    idem_legacy_max_records: Option<u64>,
     every: u64,
     snapshots: Arc<dyn Dir>,
     keep: usize,
@@ -513,7 +514,7 @@ impl<A: App> StandbyStart<A> {
             None => Vec::new(),
         };
         let reader = committed_reader(&self.open, &self.point)?;
-        let core = match latest {
+        let mut core = match latest {
             Some((lsn, bytes)) => match current {
                 Some(standby) => standby.restore_core(lsn, &bytes)?,
                 None => Core::restore(
@@ -532,6 +533,7 @@ impl<A: App> StandbyStart<A> {
                 self.idem_bytes,
             ),
         };
+        core.set_idem_legacy_max_records(self.idem_legacy_max_records);
         if !self.app.tables().is_empty() && core.tables_version().is_none() {
             return Err(EngineError::Snapshot(
                 "the snapshot does not hold the partition's tables".to_string(),
@@ -1745,6 +1747,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     cfg.idem_entries,
                     cfg.idem_bytes,
                 )
+                .with_idem_legacy_max_records(cfg.effective_idem_legacy_max_records())
             }
             CopyOutcome::Failed(why) => {
                 panic!("the engine could not be built from its standby: {why}");
@@ -2677,6 +2680,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 partition,
                 idem_entries: cfg.engine.idem_entries,
                 idem_bytes: cfg.engine.idem_bytes,
+                idem_legacy_max_records: cfg.engine.effective_idem_legacy_max_records(),
                 every: cfg.snapshot_every,
                 snapshots: dir,
                 keep: dirs.keep_snapshots,

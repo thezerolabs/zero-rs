@@ -848,7 +848,9 @@ impl<A: App> History<A> {
         // every snapshot.
         let upto = (last.0 as usize).min(written.len());
         let (entries, bytes) = (self.cfg.idem_entries, self.cfg.idem_bytes);
-        let mut fresh = Core::new(self.app.clone(), self.cfg.partition, entries, bytes);
+        let legacy_max = self.cfg.effective_idem_legacy_max_records();
+        let mut fresh = Core::new(self.app.clone(), self.cfg.partition, entries, bytes)
+            .with_idem_legacy_max_records(legacy_max);
         let mut whole = true;
         for (i, record) in written[..upto].iter().enumerate() {
             let lsn = Lsn(i as u64 + 1);
@@ -905,7 +907,7 @@ impl<A: App> History<A> {
                     snapshot,
                 );
                 let mut core = match restored {
-                    Ok(core) => core,
+                    Ok(core) => core.with_idem_legacy_max_records(legacy_max),
                     Err(e) => {
                         bad.push((
                             Rule::Diverged,

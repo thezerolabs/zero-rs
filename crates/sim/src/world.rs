@@ -1188,7 +1188,7 @@ where
         engine.set_time(self.clock.wall());
 
         // The replica starts from what the engine was opened from.
-        let core = match &snapshot {
+        let mut core = match &snapshot {
             Some((lsn, bytes)) => Core::restore(
                 self.app.clone(),
                 cfg.partition,
@@ -1205,6 +1205,7 @@ where
                 cfg.idem_bytes,
             ),
         };
+        core.set_idem_legacy_max_records(cfg.effective_idem_legacy_max_records());
         let follower = engine.reader().map_err(SimError::Log)?;
         let replica = Replica::new(core, follower, store, self.cfg.snapshot_every);
         if let Err(e) = self.open_followers(&engine) {

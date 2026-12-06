@@ -202,6 +202,15 @@ pub(crate) struct IdemTable {
     bytes: usize,
     /// How many of the entries are legacy ones.
     legacy: usize,
+    /// Legacy entries recorded while age-out is configured: `(lsn, seq, place)`.
+    /// Empty and unallocated when `legacy_max_records` is `None` or no legacy
+    /// entry is held.
+    legacy_order: VecDeque<(Lsn, u64, Scoped)>,
+    /// Whether `legacy_order` is already sorted non-decreasing by `lsn`.
+    legacy_ordered: bool,
+    /// Maximum age of a legacy entry in committed records (`applied - lsn < max`).
+    /// `None` keeps legacy entries until normal count or byte eviction.
+    legacy_max_records: Option<u64>,
     max_entries: usize,
     max_bytes: usize,
     /// What files a routing key and a scope: `hash64`, or a hash the tests
@@ -226,6 +235,13 @@ fn same(entry: &Entry, routing: &[u8], scope: Option<&[u8]>) -> bool {
     entry.parts() == (scope, routing)
 }
 
+/// Whether a legacy entry recorded at `recorded` has reached or passed
+/// `max_records` committed records at partition position `current`.
+#[inline]
+fn legacy_expired(recorded: Lsn, current: Lsn, max_records: u64) -> bool {
+    current.0.saturating_sub(recorded.0) >= max_records
+}
+
 impl IdemTable {
     pub(crate) fn new(max_entries: usize, max_bytes: usize) -> IdemTable {
         IdemTable {
@@ -237,12 +253,96 @@ impl IdemTable {
             inserts: 0,
             bytes: 0,
             legacy: 0,
+            legacy_order: VecDeque::new(),
+            legacy_ordered: true,
+            legacy_max_records: None,
             max_entries,
             max_bytes,
             #[cfg(test)]
             hash: hash64,
             #[cfg(test)]
             names_hash: std::convert::identity,
+        }
+    }
+
+    /// Configured maximum age of a legacy entry in committed records, if any.
+    pub(crate) fn legacy_max_records(&self) -> Option<u64> {
+        self.legacy_max_records
+    }
+
+    /// Whether a legacy entry recorded at `recorded` is expired at `applied`.
+    #[inline]
+    fn is_legacy_expired(&self, recorded: Lsn, applied: Lsn) -> bool {
+        self.legacy_max_records
+            .is_some_and(|max| legacy_expired(recorded, applied, max))
+    }
+
+    /// Configures legacy entry age-out and immediately drops any legacy entries
+    /// already expired at `applied`.
+    pub(crate) fn set_legacy_max_records(&mut self, max_records: Option<u64>, applied: Lsn) {
+        let was_tracking = self.legacy_max_records.is_some();
+        self.legacy_max_records = max_records;
+        if max_records.is_none() || self.legacy == 0 {
+            self.legacy_order.clear();
+            self.legacy_ordered = true;
+            if max_records.is_none() || self.legacy_order.capacity() > 64 {
+                self.legacy_order.shrink_to_fit();
+            }
+            return;
+        }
+        if !was_tracking {
+            self.legacy_order.clear();
+            self.legacy_order.reserve(self.legacy);
+            self.legacy_ordered = true;
+            let mut prev = Lsn::ZERO;
+            let mut has_prev = false;
+            for &(seq, k) in &self.order {
+                if let Some(entry) = Self::find(&self.map, &self.waiting, seq, k)
+                    && entry.scope().is_none()
+                {
+                    if has_prev && entry.lsn < prev {
+                        self.legacy_ordered = false;
+                    }
+                    prev = entry.lsn;
+                    has_prev = true;
+                    self.legacy_order.push_back((entry.lsn, seq, k));
+                }
+            }
+        }
+        self.evict_legacy(applied);
+    }
+
+    /// Drops every legacy entry whose age at `current` has reached
+    /// `legacy_max_records`. Returns immediately when no legacy entry is held
+    /// or no bound is configured.
+    #[inline]
+    pub(crate) fn evict_legacy(&mut self, current: Lsn) {
+        if self.legacy == 0 {
+            return;
+        }
+        let Some(max) = self.legacy_max_records else {
+            return;
+        };
+        self.evict_legacy_slow(current, max);
+    }
+
+    #[cold]
+    fn evict_legacy_slow(&mut self, current: Lsn, max: u64) {
+        if !self.legacy_ordered {
+            self.legacy_order
+                .make_contiguous()
+                .sort_unstable_by_key(|&(lsn, seq, _)| (lsn, seq));
+            self.legacy_ordered = true;
+        }
+        while let Some(&(lsn, seq, k)) = self.legacy_order.front() {
+            if !legacy_expired(lsn, current, max) {
+                break;
+            }
+            self.legacy_order.pop_front();
+            self.take(seq, k);
+        }
+        if self.len() == 0 {
+            self.order.clear();
         }
     }
 
@@ -308,25 +408,40 @@ impl IdemTable {
     /// `key` with routing key `routing`: as [`IdemTable::get_at`] answers it.
     #[cfg(test)]
     pub(crate) fn get(&self, key: IdemKey, routing: &[u8], caller: &[u8]) -> Option<&Entry> {
+        self.get_at_lsn(key, routing, caller, Lsn::ZERO)
+    }
+
+    /// As [`IdemTable::get`], evaluating legacy entry age-out at `applied`.
+    #[cfg(test)]
+    fn get_at_lsn(
+        &self,
+        key: IdemKey,
+        routing: &[u8],
+        caller: &[u8],
+        applied: Lsn,
+    ) -> Option<&Entry> {
         self.get_at(
             self.place(key, routing, Some(caller)),
             routing,
             Some(caller),
+            applied,
         )
     }
 
     /// What answers a caller of scope `caller` that sends the command filed
-    /// at `place` with routing key `routing`: the command it sent with them,
-    /// or else one remembered from a record written before scopes, which
-    /// answers any caller. `None` if neither is remembered. `place` is the
-    /// one [`IdemTable::place`] gives for them. A caller whose scope was not
-    /// taken, `None`, can be answered only while the table holds no entry
-    /// for one scope, and then only by an entry for any caller.
+    /// at `place` with routing key `routing` when the partition has applied up
+    /// to `applied`: the command it sent with them, or else an unexpired one
+    /// remembered from a record written before scopes, which answers any
+    /// caller. `None` if neither is remembered. `place` is the one
+    /// [`IdemTable::place`] gives for them. A caller whose scope was not taken,
+    /// `None`, can be answered only while the table holds no entry for one
+    /// scope, and then only by an entry for any caller.
     pub(crate) fn get_at(
         &self,
         place: Place,
         routing: &[u8],
         caller: Option<&[u8]>,
+        applied: Lsn,
     ) -> Option<&Entry> {
         debug_assert_eq!(place, self.place(place.key, routing, caller));
         debug_assert!(caller.is_some() || self.legacy == self.len());
@@ -336,8 +451,11 @@ impl IdemTable {
         {
             return Some(entry);
         }
-        if self.legacy > 0 {
-            return self.exact(place.legacy(), routing, None);
+        if self.legacy > 0
+            && let Some(entry) = self.exact(place.legacy(), routing, None)
+            && !self.is_legacy_expired(entry.lsn, applied)
+        {
+            return Some(entry);
         }
         None
     }
@@ -381,7 +499,16 @@ impl IdemTable {
     /// Counts `entry` out, as it goes.
     fn uncount(&mut self, entry: &Entry) {
         self.bytes -= entry.size();
-        self.legacy -= usize::from(entry.scope().is_none());
+        if entry.scope().is_none() {
+            self.legacy -= 1;
+            if self.legacy == 0 && !self.legacy_order.is_empty() {
+                self.legacy_order.clear();
+                self.legacy_ordered = true;
+            }
+            if self.legacy == 0 && self.legacy_order.capacity() > 64 {
+                self.legacy_order.shrink_to_fit();
+            }
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -431,6 +558,12 @@ impl IdemTable {
             place.legacy()
         };
         debug_assert_eq!(k, self.place(key, routing, scope).scoped());
+        if scope.is_none() && self.legacy_max_records == Some(0) {
+            if let Some(seq) = self.exact(k, routing, scope).map(|e| e.seq) {
+                self.take(seq, k);
+            }
+            return;
+        }
         if routing.len() + scope.map_or(0, <[u8]>::len) + reply.len() > self.max_bytes {
             // A command that can never fit is not remembered, and nothing
             // else is forgotten to make room for it. An older reply for the
@@ -473,6 +606,16 @@ impl IdemTable {
             }
         }
         self.order.push_back((seq, k));
+        if scope.is_none() && self.legacy_max_records.is_some() {
+            if self
+                .legacy_order
+                .back()
+                .is_some_and(|&(prev, _, _)| prev > lsn)
+            {
+                self.legacy_ordered = false;
+            }
+            self.legacy_order.push_back((lsn, seq, k));
+        }
         while self.len() > self.max_entries || self.bytes > self.max_bytes {
             let Some((seq, k)) = self.order.pop_front() else {
                 break;
@@ -485,6 +628,14 @@ impl IdemTable {
             let (map, waiting) = (&self.map, &self.waiting);
             self.order
                 .retain(|&(seq, k)| Self::find(map, waiting, seq, k).is_some());
+        }
+        if self.legacy_max_records.is_some() && self.legacy_order.len() > 2 * self.legacy + 64 {
+            let (map, waiting) = (&self.map, &self.waiting);
+            self.legacy_order
+                .retain(|&(_, seq, k)| Self::find(map, waiting, seq, k).is_some());
+            if self.legacy_order.capacity() > 4 * self.legacy + 128 {
+                self.legacy_order.shrink_to(2 * self.legacy + 64);
+            }
         }
     }
 
@@ -870,6 +1021,33 @@ mod tests {
             t.legacy, legacy,
             "the table counts other legacy entries than it lists"
         );
+        if t.legacy_max_records.is_none() || t.legacy == 0 {
+            assert!(
+                t.legacy_order.is_empty(),
+                "legacy age-out queue retained entries when inactive or empty"
+            );
+        } else {
+            let tracked: std::collections::HashSet<(Lsn, u64, Scoped)> =
+                t.legacy_order.iter().copied().collect();
+            for (k, e) in t.entries() {
+                if e.scope().is_none() {
+                    let place = t.place(k, e.routing(), None).legacy();
+                    assert!(
+                        tracked.contains(&(e.lsn, e.seq, place)),
+                        "live legacy entry missing from legacy age-out queue"
+                    );
+                }
+            }
+            if t.legacy_ordered {
+                let mut prev = None;
+                for &(lsn, _, _) in &t.legacy_order {
+                    if let Some(before) = prev {
+                        assert!(before <= lsn, "legacy queue marked sorted out of order");
+                    }
+                    prev = Some(lsn);
+                }
+            }
+        }
         let mut places = std::collections::HashSet::new();
         for (k, e) in t.entries() {
             let place = t.place(k, e.routing(), e.scope()).scoped();
@@ -1571,7 +1749,9 @@ mod tests {
             for idem in 0..4u128 {
                 for routing in 0..8u64 {
                     let (k, r) = (IdemKey(idem), key(routing));
-                    let bare = t.get_at(t.place(k, &r, None), &r, None).map(|e| e.lsn);
+                    let bare = t
+                        .get_at(t.place(k, &r, None), &r, None, Lsn::ZERO)
+                        .map(|e| e.lsn);
                     found += usize::from(bare.is_some());
                     for caller in callers {
                         assert_eq!(t.get(k, &r, caller).map(|e| e.lsn), bare);
@@ -1607,5 +1787,176 @@ mod tests {
     fn a_restored_table_of_scoped_and_legacy_entries_goes_on_as_the_one_it_was_taken_from() {
         goes_on_as_restored_with(std::convert::identity, record_scoped);
         goes_on_as_restored_with(one_chain, record_scoped);
+    }
+
+    fn zero_place(_: &[u8]) -> u64 {
+        EVERY_CALLER
+    }
+
+    #[test]
+    fn legacy_entries_age_out_without_disturbing_scoped_entries() {
+        for mut t in both() {
+            t.set_legacy_max_records(Some(3), Lsn(0));
+            // A scoped entry older than the legacy entry must survive age-out.
+            t.insert(IdemKey(1), b"acct", Some(ALICE), Lsn(1), b"alice");
+            t.insert(IdemKey(1), b"acct", None, Lsn(2), b"legacy");
+            t.insert(IdemKey(2), b"acct", None, Lsn(3), b"legacy-2");
+            assert_eq!((t.len(), t.legacy), (3, 2));
+
+            // Before age 3: legacy entries still answer any caller.
+            t.evict_legacy(Lsn(4));
+            assert_eq!(t.legacy, 2);
+            assert_eq!(
+                t.get_at_lsn(IdemKey(1), b"acct", BOB, Lsn(4))
+                    .map(|e| e.lsn),
+                Some(Lsn(2))
+            );
+            // Lookup guard also filters an expired legacy entry even prior to a sweep.
+            assert!(t.get_at_lsn(IdemKey(1), b"acct", BOB, Lsn(5)).is_none());
+            // Alice still sees her own scoped entry.
+            assert_eq!(
+                t.get_at_lsn(IdemKey(1), b"acct", ALICE, Lsn(5))
+                    .map(|e| e.lsn),
+                Some(Lsn(1))
+            );
+
+            // At Lsn(5): entry at Lsn(2) reaches age 3 and is evicted; Lsn(3) remains.
+            t.evict_legacy(Lsn(5));
+            assert_eq!((t.len(), t.legacy), (2, 1));
+            assert!(t.get_at_lsn(IdemKey(1), b"acct", BOB, Lsn(5)).is_none());
+            assert_eq!(
+                t.get_at_lsn(IdemKey(2), b"acct", BOB, Lsn(5))
+                    .map(|e| e.lsn),
+                Some(Lsn(3))
+            );
+            consistent(&t);
+
+            // At Lsn(6): Lsn(3) expires too; legacy queue clears and Alice stays.
+            t.evict_legacy(Lsn(6));
+            assert_eq!((t.len(), t.legacy), (1, 0));
+            assert_eq!(
+                t.get_at_lsn(IdemKey(1), b"acct", ALICE, Lsn(6))
+                    .map(|e| e.lsn),
+                Some(Lsn(1))
+            );
+            assert!(t.get_at_lsn(IdemKey(2), b"acct", BOB, Lsn(6)).is_none());
+            consistent(&t);
+        }
+    }
+
+    #[test]
+    fn legacy_age_out_zero_expires_immediately_and_rejects_new_legacy_entries() {
+        for mut t in both() {
+            t.insert(IdemKey(1), b"acct", None, Lsn(5), b"old");
+            t.insert(IdemKey(1), b"acct", Some(ALICE), Lsn(6), b"alice");
+            t.set_legacy_max_records(Some(0), Lsn(6));
+            assert_eq!((t.len(), t.legacy), (1, 0));
+            assert!(t.get_at_lsn(IdemKey(1), b"acct", BOB, Lsn(6)).is_none());
+            assert_eq!(
+                t.get_at_lsn(IdemKey(1), b"acct", ALICE, Lsn(6))
+                    .map(|e| e.lsn),
+                Some(Lsn(6))
+            );
+            t.insert(IdemKey(2), b"acct", None, Lsn(7), b"ignored");
+            assert_eq!((t.len(), t.legacy), (1, 0));
+            assert!(t.get_at_lsn(IdemKey(2), b"acct", BOB, Lsn(7)).is_none());
+            consistent(&t);
+        }
+    }
+
+    #[test]
+    fn legacy_age_out_handles_out_of_order_lsns_overflow_and_zero_scope_hash_collision() {
+        let mut t = IdemTable::with_hash(16, 4096, zero_place);
+        // Legacy entry shares place (EVERY_CALLER = 0) with a scoped entry waiting behind it.
+        t.insert(IdemKey(1), b"acct", None, Lsn(10), b"old");
+        t.insert(IdemKey(1), b"acct", Some(ALICE), Lsn(11), b"alice");
+        // Out-of-order and near-max LSNs as a snapshot restore can provide.
+        t.insert(IdemKey(2), b"acct", None, Lsn(3), b"earliest");
+        t.insert(IdemKey(3), b"acct", None, Lsn(u64::MAX - 1), b"future");
+        t.set_legacy_max_records(Some(5), Lsn(12));
+        // Lsn(3) is expired (12 - 3 = 9 >= 5); Lsn(10) (age 2) and future Lsn stay.
+        assert!(t.get_at_lsn(IdemKey(2), b"acct", BOB, Lsn(12)).is_none());
+        assert_eq!(
+            t.get_at_lsn(IdemKey(1), b"acct", BOB, Lsn(12))
+                .map(|e| e.lsn),
+            Some(Lsn(10))
+        );
+        assert_eq!(
+            t.get_at_lsn(IdemKey(3), b"acct", BOB, Lsn(12))
+                .map(|e| e.lsn),
+            Some(Lsn(u64::MAX - 1))
+        );
+        consistent(&t);
+
+        // At Lsn(15), Lsn(10) expires and Alice's waiting scoped entry takes the place.
+        t.evict_legacy(Lsn(15));
+        assert!(t.get_at_lsn(IdemKey(1), b"acct", BOB, Lsn(15)).is_none());
+        assert_eq!(
+            t.get_at_lsn(IdemKey(1), b"acct", ALICE, Lsn(15))
+                .map(|e| e.lsn),
+            Some(Lsn(11))
+        );
+        assert_eq!(
+            t.get_at_lsn(IdemKey(3), b"acct", BOB, Lsn(u64::MAX))
+                .map(|e| e.lsn),
+            Some(Lsn(u64::MAX - 1))
+        );
+        consistent(&t);
+
+        // Turning tracking off drops the queue without forgetting live entries.
+        t.set_legacy_max_records(None, Lsn(15));
+        assert_eq!(t.legacy, 1);
+        assert_eq!(t.legacy_order.capacity(), 0);
+        consistent(&t);
+    }
+
+    #[test]
+    fn legacy_age_out_bounds_queue_on_overwrites_and_allocates_nothing_for_scoped_tables() {
+        let mut scoped_only = IdemTable::new(1024, 1 << 20);
+        scoped_only.set_legacy_max_records(Some(10), Lsn(0));
+        let compared = || COMPARED.with(Cell::get);
+        let start = compared();
+        for i in 1..=200u64 {
+            scoped_only.evict_legacy(Lsn(i));
+            scoped_only.insert(IdemKey(u128::from(i)), b"acct", Some(ALICE), Lsn(i), b"r");
+        }
+        assert_eq!(scoped_only.legacy_order.capacity(), 0);
+        assert_eq!(compared() - start, 0);
+        for i in 1..=200u64 {
+            assert!(
+                scoped_only
+                    .get_at_lsn(IdemKey(u128::from(i)), b"acct", ALICE, Lsn(200))
+                    .is_some()
+            );
+            assert!(
+                scoped_only
+                    .get_at_lsn(IdemKey(u128::from(i)), b"acct", BOB, Lsn(200))
+                    .is_none()
+            );
+        }
+        assert_eq!(compared() - start, 200);
+        consistent(&scoped_only);
+
+        let mut overwritten = IdemTable::new(16, 4096);
+        overwritten.set_legacy_max_records(Some(50), Lsn(0));
+        for i in 1..=500u64 {
+            overwritten.evict_legacy(Lsn(i));
+            overwritten.insert(IdemKey(7), b"acct", None, Lsn(i), b"r");
+        }
+        assert_eq!((overwritten.len(), overwritten.legacy), (1, 1));
+        assert!(
+            overwritten.legacy_order.len() <= 2 * overwritten.legacy + 64,
+            "legacy queue grew to {}",
+            overwritten.legacy_order.len()
+        );
+        assert_eq!(
+            overwritten
+                .get_at_lsn(IdemKey(7), b"acct", BOB, Lsn(500))
+                .map(|e| e.lsn),
+            Some(Lsn(500))
+        );
+        overwritten.evict_legacy(Lsn(550));
+        assert_eq!((overwritten.len(), overwritten.legacy), (0, 0));
+        consistent(&overwritten);
     }
 }

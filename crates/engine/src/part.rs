@@ -247,18 +247,43 @@ impl<A: App> Core<A> {
             self.idem_entries,
             self.idem_bytes,
         )
+        .with_idem_legacy_max_records(self.idem.legacy_max_records())
     }
 
     /// A partition like this one, rebuilt from a snapshot taken at `lsn`.
     pub(crate) fn restored(&self, lsn: Lsn, bytes: &[u8]) -> Result<Core<A>, EngineError> {
-        Core::restore(
+        let mut core = Core::restore(
             self.app.clone(),
             self.partition,
             self.idem_entries,
             self.idem_bytes,
             lsn,
             bytes,
-        )
+        )?;
+        core.set_idem_legacy_max_records(self.idem.legacy_max_records());
+        Ok(core)
+    }
+
+    /// Sets the maximum age, in committed records, for legacy idempotency
+    /// entries remembered from version-1 records or version-2 snapshots,
+    /// immediately dropping any already at or past that age at
+    /// [`Core::applied`]. `None` keeps legacy entries until normal count or
+    /// byte eviction.
+    pub fn set_idem_legacy_max_records(&mut self, max_records: Option<u64>) {
+        self.idem.set_legacy_max_records(max_records, self.applied);
+    }
+
+    /// Returns this partition with [`Core::set_idem_legacy_max_records`]
+    /// applied.
+    pub fn with_idem_legacy_max_records(mut self, max_records: Option<u64>) -> Core<A> {
+        self.set_idem_legacy_max_records(max_records);
+        self
+    }
+
+    /// The maximum age, in committed records, configured for legacy
+    /// idempotency entries, if any.
+    pub fn idem_legacy_max_records(&self) -> Option<u64> {
+        self.idem.legacy_max_records()
     }
 
     /// Whether the application panicked while it applied a record to this
@@ -510,6 +535,7 @@ impl<A: App> Core<A> {
                 }
             }
         }
+        self.idem.evict_legacy(lsn);
         if let Some((place, scope)) = idem {
             self.idem.insert_at(place, key, scope, lsn, reply);
         }
@@ -850,9 +876,10 @@ impl<A: App> Core<A> {
     /// snapshot installed from a peer.
     #[doc(hidden)]
     pub fn restore_replacing(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<Core<A>, EngineError> {
+        let max_records = self.idem.legacy_max_records();
         let existing = (!self.poisoned && lsn > self.applied && self.store.is_some())
             .then_some(&mut self.store);
-        Core::restore_with(
+        let mut core = Core::restore_with(
             self.app.clone(),
             self.partition,
             self.idem_entries,
@@ -860,7 +887,9 @@ impl<A: App> Core<A> {
             lsn,
             bytes,
             existing,
-        )
+        )?;
+        core.set_idem_legacy_max_records(max_records);
+        Ok(core)
     }
 
     fn restore_with(
@@ -1088,6 +1117,7 @@ impl<A: App> Core<A> {
             self.applied,
             &bytes,
         )?;
+        copy.set_idem_legacy_max_records(self.idem.legacy_max_records());
         copy.version = version;
         Ok(Some(copy))
     }

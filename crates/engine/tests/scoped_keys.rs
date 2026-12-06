@@ -921,3 +921,210 @@ fn a_snapshot_of_the_second_version_followed_by_records_of_the_second_version_ho
     }
     assert_eq!(log.payloads().len(), 2, "nothing more was recorded");
 }
+
+#[test]
+fn legacy_entries_answer_before_age_out_and_expire_deterministically_across_replay_and_snapshots() {
+    let cfg = EngineConfig {
+        idem_scope: true,
+        idem_legacy_max_records: Some(3),
+        ..EngineConfig::default()
+    };
+    let log = log_of(&[DEPOSIT_V1]);
+
+    // Open both from the version-1 log and from the version-2 snapshot:
+    // at Lsn(1), age is 0 (< 3), so any caller still receives the legacy reply.
+    let mut from_log = open_with(&log, None, cfg.clone());
+    let mut from_v2 = open_with(&log, Some((Lsn(1), SNAPSHOT_V2)), cfg.clone());
+    assert_eq!(snapshot(&from_log), SNAPSHOT_V2);
+    assert_eq!(snapshot(&from_v2), SNAPSHOT_V2);
+    assert_eq!(
+        deposit(&mut from_log, 1, BOB, 7),
+        vec![(1, duplicate(1, 5))]
+    );
+    assert_eq!(
+        deposit(&mut from_v2, 1, CAROL, 9),
+        vec![(1, duplicate(1, 5))]
+    );
+    drop(from_v2);
+
+    // Advance by two committed records (Lsn(2) scoped on another key, Lsn(3) bare):
+    // at Lsn(3), age is 2 (< 3), so the legacy entry still answers any caller
+    // and survives a version-3 snapshot round-trip.
+    let other_alice = Caller {
+        key: b"other",
+        principal: b"alice",
+        tenant: b"t1",
+    };
+    from_log.command(2, &other_alice, Some(IdemKey(99)), Command::Deposit(1));
+    assert_eq!(settle(&mut from_log), vec![(2, accepted(2, 1))]);
+    let snap_at_2 = snapshot(&from_log);
+    assert_eq!(snap_at_2[..8], *b"ZRSNAP\0\x03");
+    from_log.command(3, &other_alice, None, Command::Deposit(1));
+    assert_eq!(settle(&mut from_log), vec![(3, accepted(3, 2))]);
+    assert_eq!(
+        deposit(&mut from_log, 4, BOB, 7),
+        vec![(4, duplicate(1, 5))]
+    );
+    assert_eq!(log.payloads().len(), 3);
+
+    // One more record reaches Lsn(4): age is 4 - 1 = 3 >= 3, so the legacy
+    // entry ages out while Alice's scoped entry at Lsn(2) remains remembered.
+    from_log.command(5, &other_alice, None, Command::Deposit(1));
+    assert_eq!(settle(&mut from_log), vec![(5, accepted(4, 3))]);
+    assert_eq!(from_log.core().remembered(), 1);
+    let snap_at_4 = snapshot(&from_log);
+
+    // Full replay, replay from SNAPSHOT_V2, and replay from the intermediate
+    // version-3 snapshot must all produce the exact same snapshot bytes.
+    let replayed = open_with(&log, None, cfg.clone());
+    let via_v2 = open_with(&log, Some((Lsn(1), SNAPSHOT_V2)), cfg.clone());
+    let via_v3 = open_with(&log, Some((Lsn(2), &snap_at_2)), cfg.clone());
+    assert_eq!(snapshot(&replayed), snap_at_4);
+    assert_eq!(snapshot(&via_v2), snap_at_4);
+    assert_eq!(snapshot(&via_v3), snap_at_4);
+
+    // Once aged out, Bob submitting the same IdemKey on `acct` is decided as
+    // his own version-2 scoped record, and Carol is decided independently too.
+    assert_eq!(
+        deposit(&mut from_log, 6, BOB, 7),
+        vec![(6, accepted(5, 12))]
+    );
+    assert_eq!(log.payloads()[4][0], 2, "Bob writes a version-2 record");
+    assert_eq!(
+        deposit(&mut from_log, 7, BOB, 7),
+        vec![(7, duplicate(5, 12))]
+    );
+    assert_eq!(
+        deposit(&mut from_log, 8, CAROL, 4),
+        vec![(8, accepted(6, 16))]
+    );
+    assert_eq!(
+        deposit(&mut from_log, 9, CAROL, 4),
+        vec![(9, duplicate(6, 16))]
+    );
+    // Alice's earlier scoped entry on `other` was unaffected by legacy age-out.
+    from_log.command(10, &other_alice, Some(IdemKey(99)), Command::Deposit(100));
+    assert_eq!(settle(&mut from_log), vec![(10, duplicate(2, 1))]);
+
+    // A replica replaying the committed log with a larger (or disabled) legacy
+    // age-out bound never diverges in state or in Bob's and Carol's scoped replies.
+    let mut wider = open_with(
+        &log,
+        None,
+        EngineConfig {
+            idem_scope: true,
+            idem_legacy_max_records: None,
+            ..EngineConfig::default()
+        },
+    );
+    assert_eq!(wider.state().balance(b"acct"), 16);
+    assert_eq!(wider.state().balance(b"other"), 3);
+    assert_eq!(
+        deposit(&mut wider, 11, BOB, 7),
+        vec![(11, duplicate(5, 12))]
+    );
+    assert_eq!(
+        deposit(&mut wider, 12, CAROL, 4),
+        vec![(12, duplicate(6, 16))]
+    );
+}
+
+#[test]
+fn legacy_age_out_sweeps_restored_v2_snapshot_and_is_inactive_when_scoping_is_off() {
+    let records = [
+        keyed(1, None, b"acct", b"1", 1),
+        keyed(2, None, b"acct", b"2", 1),
+        keyed(3, None, b"acct", b"3", 1),
+        keyed(4, None, b"acct", b"4", 1),
+    ];
+    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let log = log_of(&refs);
+    let pre_upgrade_snap = snapshot_v2(
+        4,
+        NOW,
+        &[(b"acct", 4)],
+        &[
+            (1, b"acct", 1, b"1"),
+            (2, b"acct", 2, b"2"),
+            (3, b"acct", 3, b"3"),
+            (4, b"acct", 4, b"4"),
+        ],
+    );
+
+    // While `idem_scope` is false, `idem_legacy_max_records` does not age out entries.
+    let mut off = open_with(
+        &log,
+        Some((Lsn(4), &pre_upgrade_snap)),
+        EngineConfig {
+            idem_scope: false,
+            idem_legacy_max_records: Some(1),
+            ..EngineConfig::default()
+        },
+    );
+    assert_eq!(off.core().remembered(), 4);
+    assert_eq!(snapshot(&off), pre_upgrade_snap);
+    off.command(
+        1,
+        &caller(b"bob", b"t1"),
+        Some(IdemKey(1)),
+        Command::Deposit(9),
+    );
+    assert_eq!(settle(&mut off), vec![(1, duplicate(1, 1))]);
+
+    // With `idem_scope` on and bound 2, restoring the v2 snapshot at Lsn(4)
+    // immediately sweeps Lsn(1) and Lsn(2), matching full replay byte for byte.
+    let cfg = EngineConfig {
+        idem_scope: true,
+        idem_legacy_max_records: Some(2),
+        ..EngineConfig::default()
+    };
+    let restored = open_with(&log, Some((Lsn(4), &pre_upgrade_snap)), cfg.clone());
+    let replayed = open_with(&log, None, cfg);
+    assert_eq!(restored.core().remembered(), 2);
+    assert_eq!(snapshot(&restored), snapshot(&replayed));
+
+    // Bound `Some(0)` immediately clears all legacy entries even with no new records.
+    let mut zero = open_with(
+        &log,
+        Some((Lsn(4), &pre_upgrade_snap)),
+        EngineConfig {
+            idem_scope: true,
+            idem_legacy_max_records: Some(0),
+            ..EngineConfig::default()
+        },
+    );
+    assert_eq!(zero.core().remembered(), 0);
+    zero.command(
+        2,
+        &caller(b"bob", b"t1"),
+        Some(IdemKey(4)),
+        Command::Deposit(6),
+    );
+    assert_eq!(settle(&mut zero), vec![(2, accepted(5, 10))]);
+}
+
+#[test]
+fn legacy_age_out_preserves_older_scoped_entry_when_newer_legacy_entry_expires() {
+    let records = [
+        keyed(IDEM.0, Some(b"\x02t1alice"), b"acct", b"5", 5),
+        keyed(IDEM.0, None, b"acct", b"12", 7),
+        keyed(2, Some(b"\x02t1alice"), b"other", b"1", 1),
+        keyed(3, Some(b"\x02t1alice"), b"other", b"2", 1),
+    ];
+    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let log = log_of(&refs);
+    let cfg = EngineConfig {
+        idem_scope: true,
+        idem_legacy_max_records: Some(2),
+        ..EngineConfig::default()
+    };
+    // At Lsn(4), Bob's legacy entry at Lsn(2) has age 2 (expired), while
+    // Alice's older scoped entry at Lsn(1) remains valid for Alice only.
+    let mut e = open_with(&log, None, cfg.clone());
+    assert_eq!(e.core().remembered(), 3);
+    assert_eq!(deposit(&mut e, 1, ALICE, 99), vec![(1, duplicate(1, 5))]);
+    assert_eq!(deposit(&mut e, 2, CAROL, 3), vec![(2, accepted(5, 15))]);
+    let snap = snapshot(&e);
+    let copy = open_with(&log, Some((Lsn(5), &snap)), cfg);
+    assert_eq!(snapshot(&copy), snap);
+}
