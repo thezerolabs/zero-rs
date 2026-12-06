@@ -5,11 +5,9 @@
 
 use std::sync::Arc;
 
-use zero_rs_state::{
-    Estimate, KeyRange, Page, ReadError, ReaderSettings, Readers, Snapshot, TableId,
-};
+use zero_rs_state::{Estimate, Page, ReadError, ReaderSettings, Readers, Snapshot};
 use zr_base::alloc::Counting;
-use zr_core::Lsn;
+use zr_core::{KeyRange, Lsn, TableId};
 use zr_io::{Clock, SimClock};
 
 #[global_allocator]

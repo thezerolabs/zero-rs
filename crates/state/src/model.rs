@@ -28,12 +28,11 @@ use loom::sync::Arc;
 use loom::sync::atomic::{AtomicUsize, Ordering};
 use loom::thread;
 
-use zr_core::Lsn;
+use zr_core::{KeyRange, Lsn, TableId};
 use zr_io::SimClock;
 
 use crate::reader::{
-    Estimate, ExpiredReason, KeyRange, Page, ReadError, Reader, ReaderSettings, Readers, Snapshot,
-    TableId, View,
+    Estimate, ExpiredReason, Page, ReadError, Reader, ReaderSettings, Readers, Snapshot, View,
 };
 
 /// Runs `body` under every schedule within the bound on preemptions.

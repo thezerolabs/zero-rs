@@ -58,103 +58,14 @@
 //! through the trait [`Snapshot`].
 
 use std::fmt;
-use std::ops::Bound;
 use std::sync::PoisonError;
 use std::sync::TryLockError;
 use std::time::Duration;
 
-use zr_core::{Lsn, Nanos};
+use zr_core::{KeyRange, Lsn, Nanos, TableId};
 use zr_io::Clock;
 
 use crate::sync::{Arc, AtomicBool, AtomicU8, AtomicU64, Mutex, Ordering, RwLock};
-
-// ---- Names that stand in for those of the kernel's tables.
-//
-// The application declares its tables in the kernel, which names a table by
-// its id and a run of keys by a range. These two stand in for those names,
-// with the same shape, so that the readers can be built and proved on their
-// own; the kernel's take their place.
-
-/// The id of a table the application declared.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TableId(pub u16);
-
-impl fmt::Display for TableId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// The keys between two bounds of one table, in key order or in reverse.
-/// Keys are ordered as bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeyRange<'a> {
-    start: Bound<&'a [u8]>,
-    end: Bound<&'a [u8]>,
-    reverse: bool,
-}
-
-impl<'a> KeyRange<'a> {
-    /// The keys between two bounds.
-    pub fn new(start: Bound<&'a [u8]>, end: Bound<&'a [u8]>) -> KeyRange<'a> {
-        KeyRange {
-            start,
-            end,
-            reverse: false,
-        }
-    }
-
-    /// Every key of the table.
-    pub fn all() -> KeyRange<'a> {
-        KeyRange::new(Bound::Unbounded, Bound::Unbounded)
-    }
-
-    /// The keys from `from`, included, to `to`, not included.
-    pub fn between(from: &'a [u8], to: &'a [u8]) -> KeyRange<'a> {
-        KeyRange::new(Bound::Included(from), Bound::Excluded(to))
-    }
-
-    /// The keys from `from` on, `from` included.
-    pub fn starting_at(from: &'a [u8]) -> KeyRange<'a> {
-        KeyRange::new(Bound::Included(from), Bound::Unbounded)
-    }
-
-    /// The same keys, visited from the last to the first.
-    pub fn rev(mut self) -> KeyRange<'a> {
-        self.reverse = !self.reverse;
-        self
-    }
-
-    /// The lower bound.
-    pub fn start(&self) -> Bound<&'a [u8]> {
-        self.start
-    }
-
-    /// The upper bound.
-    pub fn end(&self) -> Bound<&'a [u8]> {
-        self.end
-    }
-
-    /// Whether the keys are visited from the last to the first.
-    pub fn is_reverse(&self) -> bool {
-        self.reverse
-    }
-
-    /// Whether `key` is between the bounds.
-    pub fn contains(&self, key: &[u8]) -> bool {
-        let above = match self.start {
-            Bound::Included(from) => key >= from,
-            Bound::Excluded(from) => key > from,
-            Bound::Unbounded => true,
-        };
-        let below = match self.end {
-            Bound::Included(to) => key <= to,
-            Bound::Excluded(to) => key < to,
-            Bound::Unbounded => true,
-        };
-        above && below
-    }
-}
 
 // ---- What a version tells its readers.
 

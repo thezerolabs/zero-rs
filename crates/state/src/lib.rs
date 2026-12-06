@@ -49,7 +49,7 @@ pub use mem::{
     DEVICE_RATE_ASSUMED, LOG_ROOM_FACTOR, MemStore, Watch, check_log_room, checkpoint_bound,
 };
 pub use reader::{
-    Behind, Estimate, Expired, ExpiredReason, KeyRange, Page, ReadError, Reader, ReaderSettings,
-    ReaderStats, Readers, Snapshot, TableId, View,
+    Behind, Estimate, Expired, ExpiredReason, Page, ReadError, Reader, ReaderSettings, ReaderStats,
+    Readers, Snapshot, View,
 };
 pub use version::Version;

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-use zero_rs_state::{ExpiredReason, KeyRange, Page, ReadError, View};
-use zr_core::Lsn;
+use zero_rs_state::{ExpiredReason, Page, ReadError, View};
+use zr_core::{KeyRange, Lsn};
 
 use crate::support::{AT, COUNTERS, EXPORT_HOLD, SCAN_HOLD, TABLE, VIEW_HOLD, World, key, value};
 
@@ -347,8 +347,8 @@ fn estimate_within_a_factor_of_two() {
         );
     }
     assert_eq!(
-        view.estimate(zero_rs_state::TableId(99), KeyRange::all()),
-        Err(ReadError::Table(zero_rs_state::TableId(99)))
+        view.estimate(TableId(99), KeyRange::all()),
+        Err(ReadError::Table(TableId(99)))
     );
 }
 

@@ -8,10 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use zero_rs_state::{
-    Estimate, KeyRange, Page, ReadError, Reader, ReaderSettings, Readers, Snapshot, TableId,
-};
-use zr_core::{Lsn, Nanos};
+use zero_rs_state::{Estimate, Page, ReadError, Reader, ReaderSettings, Readers, Snapshot};
+use zr_core::{KeyRange, Lsn, Nanos, TableId};
 use zr_io::{Clock, SimClock};
 
 /// The table every test reads.

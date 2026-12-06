@@ -24,10 +24,8 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
-use zero_rs_state::{
-    Estimate, KeyRange, Page, ReadError, Reader, ReaderSettings, Readers, Snapshot, TableId,
-};
-use zr_core::Lsn;
+use zero_rs_state::{Estimate, Page, ReadError, Reader, ReaderSettings, Readers, Snapshot};
+use zr_core::{KeyRange, Lsn, TableId};
 use zr_io::{Clock, SystemClock};
 
 /// A version that holds nothing.

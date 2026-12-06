@@ -7,8 +7,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use zero_rs_state::{ExpiredReason, KeyRange, Page, ReadError, View};
-use zr_core::Lsn;
+use zero_rs_state::{ExpiredReason, Page, ReadError, View};
+use zr_core::{KeyRange, Lsn};
 
 use crate::support::{AT, Gate, TABLE, VIEW_HOLD, World, key};
 
