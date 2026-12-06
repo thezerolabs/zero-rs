@@ -370,6 +370,13 @@ struct Sync {
     /// Batches of the source to fetch and append, in order, after the end
     /// of this log.
     want: VecDeque<BatchHeader>,
+    /// When the source last answered a request for headers, a batch or a
+    /// chunk of a snapshot.
+    answered: Option<Nanos>,
+    /// Since when, while this log is full or its disk behind, the source
+    /// was last asked for the headers after this log's head, which keeps
+    /// the source's log for it until it can fetch again.
+    renewed: Option<Nanos>,
 }
 
 /// Learning, while no sync shows it, where the batches of a run without
@@ -788,6 +795,10 @@ pub struct Replica {
     /// that the peer finds here the batches it has yet to fetch, the ones
     /// after a snapshot it is sent included.
     slots: Vec<Slot>,
+    /// For each peer, the snapshot last read for it and that snapshot's
+    /// length, which the first chunk read tells: a request at that length
+    /// asks for nothing more, as a peer that installs it asks.
+    snap_sent: Vec<Option<(u64, u64)>>,
     /// The snapshot being received.
     transfer: Option<Transfer>,
     counters: Counters,
@@ -899,6 +910,7 @@ impl Replica {
             snapshot: 0,
             releasing: false,
             slots: vec![Slot::Empty; n],
+            snap_sent: vec![None; n],
             transfer: None,
             counters: Counters::default(),
             cfg: config,
@@ -1862,6 +1874,14 @@ impl Replica {
     /// requests for headers and batches alone keep nothing there, and a
     /// request for a snapshot keeps the log again for an election timeout,
     /// though the slot's clock of progress runs on.
+    ///
+    /// A request for a snapshot at its length, which this replica knows
+    /// from the first chunk it read for the peer, is what the peer sends
+    /// while it installs the snapshot: it asks for nothing new, and yet a
+    /// live slot takes each as progress, since the install moves on where no
+    /// request shows it. Once the peer has asked for that snapshot below its
+    /// length again, its install having failed, none of its requests for
+    /// that snapshot is progress any more: it may still make a newer one's.
     fn hold_for(&mut self, now: Nanos, peer: u16, pos: u64, ask: Ask, mark: (u64, u64)) {
         let j = peer as usize;
         if peer == self.cfg.replica || j >= self.slots.len() {
@@ -1879,7 +1899,18 @@ impl Replica {
             } => (Some((need, moved)), marks, snapshot),
             Slot::GaveWay { marks, .. } => (None, marks, None),
         };
-        let progress = marks[k].is_none_or(|m| mark > m);
+        let mut mark = mark;
+        let (mut installs, mut again) = (false, false);
+        if ask == Ask::Snapshot
+            && let Some(Some((lsn, total))) = self.snap_sent.get(j).copied()
+            && lsn == mark.0
+        {
+            mark.1 = mark.1.min(total);
+            installs = mark.1 == total;
+            again = !installs && marks[k].is_some_and(|m| m.0 == lsn && m.1 >= total);
+        }
+        let progress = marks[k].is_none_or(|m| mark > m)
+            || (installs && live.is_some() && marks[k] == Some(mark));
         let snapshot = if ask == Ask::Snapshot {
             Some(now)
         } else {
@@ -1892,7 +1923,11 @@ impl Replica {
             return;
         }
         let sets = ask == Ask::Batch && self.cfg.catch_up_room_in_force() > 0;
-        marks[k] = marks[k].max(Some(mark));
+        marks[k] = if again {
+            Some((mark.0, u64::MAX))
+        } else {
+            marks[k].max(Some(mark))
+        };
         self.slots[j] = match (self.slots[j], live) {
             (Slot::GaveWay { .. }, _) if !progress => Slot::GaveWay { heard: now, marks },
             (_, Some((need, moved))) => Slot::Live {
@@ -3181,6 +3216,8 @@ impl Replica {
             shown_hash: hash,
             asked: None,
             want: VecDeque::new(),
+            answered: None,
+            renewed: None,
         }
     }
 
@@ -3195,6 +3232,9 @@ impl Replica {
         let window = self.cfg.fetch_window;
         let base = self.log.base();
         let base_known = self.log.base_hash().is_some();
+        let full = self.log.len() >= self.cfg.max_batches || !self.room();
+        let head = self.log.head();
+        let timeout = self.cfg.request_timeout;
         let Some(s) = self.sync.as_mut() else {
             return;
         };
@@ -3228,6 +3268,30 @@ impl Replica {
             s.asked = Some((after, now));
             let source = s.source;
             self.send(source, Body::HeadersRequest { after }, out);
+            return;
+        }
+        // Batches it wants have come, or are to be fetched, and this log
+        // cannot take them: it is full, or its disk is behind. Nothing is
+        // asked of the source meanwhile, which would take the peer for one
+        // that has gone and stop keeping its log for it. So each request
+        // timeout the source is asked for the headers after this log's head,
+        // which keeps its log there. The answer names a position that the
+        // source's headers were seen past, and is dropped as one not asked
+        // for. The requests name nothing new: the hold gives way a hold
+        // timeout after the last that did, counted, rather than ending
+        // uncounted for want of a word from the peer.
+        if s.asked.is_some() || s.want.is_empty() || !full {
+            s.renewed = None;
+            return;
+        }
+        match s.renewed {
+            Some(at) if now < at + timeout => {}
+            Some(_) => {
+                s.renewed = Some(now);
+                let source = s.source;
+                self.send(source, Body::HeadersRequest { after: head }, out);
+            }
+            None => s.renewed = Some(now),
         }
     }
 
@@ -3612,6 +3676,7 @@ impl Replica {
         let Some(s) = self.sync.as_mut() else {
             return;
         };
+        s.answered = Some(now);
         if s.asked.is_some_and(|(a, _)| a == after) {
             s.asked = None;
         }
@@ -3796,6 +3861,11 @@ impl Replica {
         frame: Option<Bytes>,
         out: &mut Vec<Output>,
     ) {
+        if let Some(s) = self.sync.as_mut()
+            && s.source == from
+        {
+            s.answered = Some(now);
+        }
         let Some(f) = self.fetch.get(&first) else {
             return;
         };
@@ -3810,6 +3880,33 @@ impl Replica {
         // (DX15136).
         let Some(frame) = frame else {
             if base >= first && f.hash == hash && !self.would_refuse(base) {
+                // A batch to append that a peer other than the source of the
+                // sync released, while that source has answered within the
+                // hold timeout: the source keeps its log for this replica,
+                // and the request went to the peer only because an answer
+                // was late. It goes to the source again at once, and the
+                // peer's snapshot is not wanted: it would cost a round the
+                // source can spare. Past the hold timeout the source may be
+                // gone, or silent toward this replica, and the peer's
+                // snapshot is taken as before.
+                let source = self.sync.as_ref().and_then(|s| {
+                    let recent = s
+                        .answered
+                        .is_some_and(|at| now < at.saturating_add(self.hold_timeout()));
+                    (s.source != from && recent).then_some(s.source)
+                });
+                if f.kind == Kind::Append
+                    && let Some(source) = source
+                {
+                    if f.peer == from
+                        && let Some(f) = self.fetch.get_mut(&first)
+                    {
+                        f.peer = source;
+                        f.at = now;
+                        self.send(source, Body::RepairRequest { first, hash }, out);
+                    }
+                    return;
+                }
                 let need = match f.kind {
                     Kind::Replace => self.log.starting(first).map(|e| e.last),
                     // The end of a batch that cannot be read is not known:
@@ -4387,6 +4484,22 @@ impl Replica {
             return;
         };
         if t.installing {
+            // The store syncs and checks the whole file, which can take
+            // longer than the source keeps its log for a silent peer: the
+            // source is asked at the snapshot's length each request timeout,
+            // which keeps its log after the base and reads nothing. Its
+            // answers, if any, are not taken while the install runs.
+            if let Some(id) = t.id
+                && t.asked.is_none_or(|(_, at)| now >= at + timeout)
+            {
+                t.asked = Some((id.total, now));
+                let to = t.source;
+                let body = Body::SnapRequest {
+                    snap_lsn: id.lsn,
+                    offset: id.total,
+                };
+                self.send(to, body, out);
+            }
             return;
         }
         if t.need <= base {
@@ -4474,6 +4587,11 @@ impl Replica {
         crc: u32,
         chunk: Bytes,
     ) {
+        if let Some(s) = self.sync.as_mut()
+            && s.source == from
+        {
+            s.answered = Some(now);
+        }
         let base = self.log.base();
         let chunk_bytes = self.cfg.snapshot_chunk as u64;
         let window = self.cfg.snapshot_window;
@@ -4572,6 +4690,15 @@ impl Replica {
         if let Some(pos) = self.hold_point(base, 0) {
             self.hold_for(now, from, pos, Ask::Snapshot, (lsn, offset));
         }
+        // A request at the snapshot's length, as the peer sends while it
+        // installs it, asks for nothing to be read.
+        if self
+            .snap_sent
+            .get(from as usize)
+            .is_some_and(|s| s.is_some_and(|(at, total)| at == lsn && offset >= total))
+        {
+            return;
+        }
         let chunk = self.cfg.snapshot_chunk as u64;
         let cap = self.cfg.fetch_window * self.cfg.replicas as usize;
         for k in 0..self.cfg.snapshot_window as u64 {
@@ -4619,6 +4746,9 @@ impl Replica {
         out: &mut Vec<Output>,
     ) {
         self.serving -= 1;
+        if let Some(sent) = self.snap_sent.get_mut(to as usize) {
+            *sent = (total > 0).then_some((lsn, total));
+        }
         if total == 0 {
             if lsn == self.snapshot {
                 // Gone from the store: replaced by a newer one, which the
