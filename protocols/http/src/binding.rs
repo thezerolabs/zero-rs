@@ -225,9 +225,11 @@ pub enum Filtered<'a> {
     Skip,
     /// Ends the stream: the push says the stream must not go on, as when
     /// what the caller may see has changed and the client has to ask
-    /// again. The stream sends an event with no data whose id counts the
-    /// push as had, so that a client that reconnects resumes after it, and
-    /// ends.
+    /// again. The stream sends an event with no data whose id, from
+    /// [`EventFilter::end_id`], counts the push as had, so that a client
+    /// that reconnects resumes after it, and ends. Where that id is empty
+    /// or too long to send, the event's id is empty, and the client
+    /// reconnects with none rather than meet the push again.
     End,
 }
 
@@ -250,6 +252,17 @@ pub trait EventFilter: Send {
     /// The default writes what [`event_id`] does.
     fn id(&self, at: &[Option<Position>], out: &mut Vec<u8>) {
         event_id(at, out);
+    }
+
+    /// Writes the id of the event that ends the stream, for a push
+    /// [`EventFilter::data`] said ends it, to `out` from `at`, as
+    /// [`EventFilter::id`] does. An id that would bring a client that
+    /// reconnects with it back before the push must not be written: one
+    /// that is empty or too long to send leaves the client with no id.
+    ///
+    /// The default writes what [`EventFilter::id`] does.
+    fn end_id(&self, at: &[Option<Position>], out: &mut Vec<u8>) {
+        self.id(at, out);
     }
 }
 

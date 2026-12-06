@@ -98,6 +98,20 @@ pub fn push_with_id(out: &mut Vec<u8>, id: &[u8], name: &str, data: &[u8]) {
     push_body(out, name, data);
 }
 
+/// Appends the event for one pushed item under the name `name`, as
+/// [`push_as`] does, with no id: a client keeps the id it had.
+pub fn push_without_id(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+    push_body(out, name, data);
+}
+
+/// Appends an event of an id alone, which a client takes as the id of the
+/// last event it had and dispatches nothing for. An empty `id` leaves the
+/// client with none.
+pub fn id_only(out: &mut Vec<u8>, id: &[u8]) {
+    field(out, b"id", id);
+    out.push(b'\n');
+}
+
 /// Appends the name and the data of the event for one pushed item: `data`
 /// as text under `name`, or in base64 under `name` with `-base64` after it.
 fn push_body(out: &mut Vec<u8>, name: &str, data: &[u8]) {

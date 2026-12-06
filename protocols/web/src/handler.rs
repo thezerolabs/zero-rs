@@ -39,23 +39,37 @@
 //! until the response is queued, the exchange is abandoned or the client
 //! goes away, and asks again before each step that waits, since what is
 //! kept grows with each reply. A step the budget has no room for is not
-//! carried out: the binding is told it was refused as overloaded, and
-//! answers as it does when the gateway turns a step down.
+//! carried out. Where it is the first, nothing has been done yet, and the
+//! request is answered as a whole: 413 where the share could never hold
+//! it, and otherwise 503 with a second to wait. A later step is the
+//! binding's to answer, as it does when the gateway turns a step down: it
+//! is told it was refused as too large or as overloaded, by the same rule.
+//! The events an event stream is pushed before its response begins are
+//! held to [`GatewayHandler::with_max_pending_events`] and charged the same
+//! way.
+//!
+//! A request whose head the framing layer shows first is checked against
+//! the origin policy and routed there, once: the binding found for it is
+//! kept for that stream until the request arrives whole, and used for it
+//! if the request is the one the head was, by a fingerprint of all of it
+//! but its body under a key of the handler's own. Anything else is checked
+//! and routed anew.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use zr_core::{Nanos, Position, Refusal, RefusalCode};
+use zr_core::{Lsn, Nanos, Position, Refusal, RefusalCode};
 use zr_gateway::{Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
 use zr_http::{
     EventStream, Filtered, HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, Lagging,
-    State, Step, Version, WsAction, WsSession, event_id,
+    MAX_EVENT_ID, State, Step, Version, WsAction, WsSession, event_id,
 };
 
-use crate::error::{error_body, error_response, refusal_name, refusal_response};
+use crate::error::{error_response, refusal_name, refusal_response};
 use crate::policy::OriginPolicy;
 use crate::router::Router;
 use crate::sse;
@@ -168,6 +182,9 @@ struct Origin {
     /// What the exchange has charged to the memory budget: the body and
     /// what the binding holds, while a step waits on the gateway.
     charge: Charge,
+    /// Whether a step has waited on the gateway: after that, a step the
+    /// budget cannot hold is the binding's to answer.
+    waited: bool,
 }
 
 /// The fields of a WebSocket opening handshake.
@@ -215,6 +232,7 @@ impl Origin {
             handshake,
             body: request.body.len(),
             charge: Charge::new(),
+            waited: false,
         }
     }
 }
@@ -319,14 +337,17 @@ fn end_subscription(
     true
 }
 
-/// What an event stream does with a refusal of one of its subscriptions:
-/// writes the event that tells of it into `data`, and returns that the
-/// stream ends, and the answer to the request if its response has not
-/// begun.
-fn refused_events(data: &mut Vec<u8>, refusal: &Refusal) -> (bool, Option<HttpResponse>) {
-    let body = error_body(refusal_name(refusal.code), &refusal.detail);
-    sse::event(data, None, "refused", body.as_bytes());
-    (true, Some(refusal_response(refusal)))
+/// Whether an event id may be sent: one that is empty or too long is not.
+fn sendable(id: &[u8]) -> bool {
+    !id.is_empty() && id.len() <= MAX_EVENT_ID
+}
+
+/// The floor `floors` names for `partition`, if any.
+fn floor_of(floors: &[Position], partition: u32) -> Option<Position> {
+    floors
+        .binary_search_by_key(&partition, |floor| floor.partition)
+        .ok()
+        .map(|at| floors[at])
 }
 
 /// An exchange that is waiting for the reply to a step of its binding.
@@ -343,8 +364,9 @@ struct Call {
 
 /// One subscription of an event stream.
 struct Feed {
-    /// The gateway request of its subscribe.
-    request: RequestId,
+    /// The gateway request of its subscribe. `None` while it waits to be
+    /// made again.
+    request: Option<RequestId>,
     subscription: Subscription,
     /// Whether its subscribe has been answered.
     answered: bool,
@@ -354,10 +376,45 @@ struct Feed {
     /// Whether the gateway holds it, so that the stream has to end it: not
     /// once it has fallen behind or been refused, which end it there.
     held: bool,
+    /// Whether it starts from now and is to be rewound to the floor of its
+    /// partition, once its first answer says which partition that is.
+    floor: bool,
+    /// The gateway request it had before, whose unsubscribe is on its way:
+    /// what still comes for it is dropped, and once it has ended the
+    /// subscription may be made again.
+    ending: Option<RequestId>,
+    /// Where it is to be made again after, if it is.
+    again: Option<Again>,
+}
+
+/// A subscription of an event stream that is to be made again after a
+/// position, under a new gateway request, once the one it had has ended.
+#[derive(Clone, Copy, Debug)]
+struct Again {
+    /// The position it resumes after.
+    after: Position,
+    /// Whether it was rewound to a floor: it is made again as soon as it
+    /// may be, as one that resumes. Otherwise it waits for the response to
+    /// begin.
+    rewind: bool,
+}
+
+/// What a reply for an event stream came to.
+struct Settled {
+    /// Whether an event other than a ping goes out, after which the
+    /// stream's next ping is counted from now.
+    fresh: bool,
+    /// Whether the stream ends.
+    over: bool,
+    /// The answer to the request, if the stream ends before its response
+    /// has begun.
+    failure: Option<HttpResponse>,
 }
 
 /// Subscriptions streamed as one response of server-sent events.
 struct Events {
+    /// The stream of the exchange.
+    exchange: u64,
     /// The subscriptions, in the order the binding gave them.
     feeds: Vec<Feed>,
     /// How far each subscription has got, beside `feeds`: the position its
@@ -369,8 +426,10 @@ struct Events {
     /// Whether the response has begun.
     started: bool,
     /// The events written before the response began, which go out with
-    /// its head.
+    /// its head: at most [`GatewayHandler::with_max_pending_events`] bytes.
     pending: Vec<u8>,
+    /// What `pending` has charged to the memory budget.
+    charge: Charge,
     /// What the binding asked the stream to send.
     stream: EventStream,
     /// When the next ping is due, for a stream that pings. `None` until
@@ -436,17 +495,15 @@ fn charge(
 
 /// Makes what an exchange has charged to the memory budget `bytes`. When
 /// that does not fit, the charge is left as it was, and the refusal is as
-/// too large, with no time to try again after, where the request's body
-/// alone is more than all the budget allows (of a connection's share, its
-/// ceiling), which no wait would make room for; and otherwise as
-/// overloaded, to be tried again in a second. What a binding keeps beyond
-/// the body is the server's to hold, so its want of room is never the
-/// request's size.
+/// too large, with no time to try again after, where `bytes` is more than
+/// all the budget allows (of a connection's share, its ceiling), which no
+/// wait would make room for; and otherwise as overloaded, to be tried again
+/// in a second.
 fn hold(origin: &mut Origin, bytes: usize, gateway: &dyn Dispatch) -> Result<(), Refusal> {
     let budget = gateway.budget();
     if origin.charge.hold(budget, bytes) {
         Ok(())
-    } else if budget.limit().is_some_and(|limit| origin.body > limit) {
+    } else if budget.limit().is_some_and(|limit| bytes > limit) {
         Err(Refusal {
             code: RefusalCode::TooLarge,
             retry_after_ms: 0,
@@ -461,6 +518,18 @@ fn hold(origin: &mut Origin, bytes: usize, gateway: &dyn Dispatch) -> Result<(),
             leader: None,
         })
     }
+}
+
+/// The answer to a request whose first step the memory budget cannot hold,
+/// as its binding gives it or else the HTTP layer's own. The request is the
+/// binding's by then, so the head it is shown says only how the request
+/// came: its version and whether it was early data.
+fn whole_refused(binding: &dyn HttpBinding, origin: &Origin, refusal: &Refusal) -> HttpResponse {
+    let mut head = HttpRequest::new(origin.version, "", "");
+    head.early = origin.early;
+    binding
+        .refused(&head, refusal)
+        .unwrap_or_else(|| refusal_response(refusal))
 }
 
 /// The refusal for a full table.
@@ -572,6 +641,82 @@ pub struct GatewayHandler {
     /// The most an event stream holds of the events pushed before its
     /// response begins, in bytes.
     max_pending_events: usize,
+    /// The binding found for each request whose head has been let in and
+    /// whose body has not arrived yet, by stream, with the fingerprint of
+    /// that head. At most [`WebLimits::max_exchanges`] of them.
+    admitted: BTreeMap<u64, Admitted>,
+    /// The key of the handler's fingerprints, its own.
+    key: u64,
+}
+
+/// A request whose head was let in, and the binding found for it.
+struct Admitted {
+    binding: Arc<dyn HttpBinding>,
+    /// The fingerprint of its head.
+    print: u64,
+}
+
+/// A fingerprint of all of `request` but its body, under `key`: two
+/// requests that differ anywhere else get the same one only by chance, and
+/// one that knows nothing of `key` cannot make them. It reads eight bytes
+/// at a step and allocates nothing.
+fn fingerprint(key: u64, request: &HttpRequest) -> u64 {
+    let mut h = Mix(key);
+    h.word(
+        match request.version {
+            Version::H1 => 1,
+            Version::H2 => 2,
+            Version::H3 => 3,
+        } | (u64::from(request.early) << 8),
+    );
+    for part in [
+        &request.method,
+        &request.scheme,
+        &request.authority,
+        &request.path,
+        &request.query,
+        &request.protocol,
+    ] {
+        h.bytes(part);
+    }
+    h.word(request.headers.len() as u64);
+    for (name, value) in request.headers.iter() {
+        h.bytes(name);
+        h.bytes(value);
+    }
+    h.finish()
+}
+
+/// The state of a [`fingerprint`].
+struct Mix(u64);
+
+impl Mix {
+    /// Takes in one word: a step that is one to one for each state.
+    fn word(&mut self, word: u64) {
+        self.0 = (self.0 ^ word)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(31);
+    }
+
+    /// Takes in `bytes`, after their length, so that where one part ends
+    /// and the next begins counts.
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.word(bytes.len() as u64);
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.word(u64::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let mut eight = [0u8; 8];
+            eight[..rest.len()].copy_from_slice(rest);
+            self.word(u64::from_le_bytes(eight));
+        }
+    }
+
+    fn finish(self) -> u64 {
+        let h = self.0;
+        (h ^ (h >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (h >> 32)
+    }
 }
 
 /// The origin policy of a handler that was given none.
@@ -600,6 +745,8 @@ impl GatewayHandler {
             ids: Vec::new(),
             filtered: Vec::new(),
             max_pending_events: MAX_PENDING_EVENTS,
+            admitted: BTreeMap::new(),
+            key: RandomState::new().hash_one(0x7a72_u64),
         }
     }
 
@@ -717,21 +864,31 @@ impl GatewayHandler {
                     return;
                 }
                 Step::Submit { mut message, state } => {
-                    let reserved = charge(&*binding, &state, &mut origin, gateway)
-                        .and_then(|()| self.reserve(stream));
-                    let asked = reserved.and_then(|request| {
-                        message.request = request;
-                        message.early |= origin.early;
-                        let subscription =
-                            (message.kind == Kind::Subscribe).then(|| Subscription::of(&message));
-                        match gateway.submit(message) {
-                            Ok(()) => Ok((request, subscription)),
-                            Err(refusal) => {
-                                self.requests.remove(&request);
-                                Err(refusal)
+                    let held = charge(&*binding, &state, &mut origin, gateway);
+                    if !origin.waited
+                        && let Err(refusal) = &held
+                    {
+                        out.push(HttpOut::Response {
+                            stream,
+                            response: whole_refused(&*binding, &origin, refusal),
+                        });
+                        return;
+                    }
+                    let asked = held
+                        .and_then(|()| self.reserve(stream))
+                        .and_then(|request| {
+                            message.request = request;
+                            message.early |= origin.early;
+                            let subscription = (message.kind == Kind::Subscribe)
+                                .then(|| Subscription::of(&message));
+                            match gateway.submit(message) {
+                                Ok(()) => Ok((request, subscription)),
+                                Err(refusal) => {
+                                    self.requests.remove(&request);
+                                    Err(refusal)
+                                }
                             }
-                        }
-                    });
+                        });
                     (state, asked)
                 }
                 Step::Judge { mut message, state } => {
@@ -749,19 +906,29 @@ impl GatewayHandler {
                     credential,
                     state,
                 } => {
-                    let reserved = charge(&*binding, &state, &mut origin, gateway)
-                        .and_then(|()| self.reserve(stream));
-                    let asked = reserved.and_then(|request| {
-                        let mut ask = Message::store_blob(request).with_credential(credential);
-                        ask.early = origin.early;
-                        match gateway.store_blob(ask, data) {
-                            Ok(()) => Ok((request, None)),
-                            Err(refusal) => {
-                                self.requests.remove(&request);
-                                Err(refusal)
+                    let held = charge(&*binding, &state, &mut origin, gateway);
+                    if !origin.waited
+                        && let Err(refusal) = &held
+                    {
+                        out.push(HttpOut::Response {
+                            stream,
+                            response: whole_refused(&*binding, &origin, refusal),
+                        });
+                        return;
+                    }
+                    let asked = held
+                        .and_then(|()| self.reserve(stream))
+                        .and_then(|request| {
+                            let mut ask = Message::store_blob(request).with_credential(credential);
+                            ask.early = origin.early;
+                            match gateway.store_blob(ask, data) {
+                                Ok(()) => Ok((request, None)),
+                                Err(refusal) => {
+                                    self.requests.remove(&request);
+                                    Err(refusal)
+                                }
                             }
-                        }
-                    });
+                        });
                     (state, asked)
                 }
                 Step::LoadBlob {
@@ -769,24 +936,35 @@ impl GatewayHandler {
                     credential,
                     state,
                 } => {
-                    let reserved = charge(&*binding, &state, &mut origin, gateway)
-                        .and_then(|()| self.reserve(stream));
-                    let asked = reserved.and_then(|request| {
-                        let mut ask = Message::load_blob(request).with_credential(credential);
-                        ask.early = origin.early;
-                        match gateway.load_blob(ask, blob) {
-                            Ok(()) => Ok((request, None)),
-                            Err(refusal) => {
-                                self.requests.remove(&request);
-                                Err(refusal)
+                    let held = charge(&*binding, &state, &mut origin, gateway);
+                    if !origin.waited
+                        && let Err(refusal) = &held
+                    {
+                        out.push(HttpOut::Response {
+                            stream,
+                            response: whole_refused(&*binding, &origin, refusal),
+                        });
+                        return;
+                    }
+                    let asked = held
+                        .and_then(|()| self.reserve(stream))
+                        .and_then(|request| {
+                            let mut ask = Message::load_blob(request).with_credential(credential);
+                            ask.early = origin.early;
+                            match gateway.load_blob(ask, blob) {
+                                Ok(()) => Ok((request, None)),
+                                Err(refusal) => {
+                                    self.requests.remove(&request);
+                                    Err(refusal)
+                                }
                             }
-                        }
-                    });
+                        });
                     (state, asked)
                 }
             };
             match asked {
                 Ok((request, subscription)) => {
+                    origin.waited = true;
                     let call = Call {
                         binding,
                         state,
@@ -832,6 +1010,7 @@ impl GatewayHandler {
         // after, if it does, until a push says otherwise.
         let mut at = Vec::with_capacity(messages.len());
         let mut refused = None;
+        let floors = !events.floors.is_empty();
         for mut message in messages {
             let asked = self.reserve(stream).and_then(|request| {
                 message.request = request;
@@ -841,11 +1020,14 @@ impl GatewayHandler {
                 match gateway.submit(message) {
                     Ok(()) => Ok((
                         Feed {
-                            request,
+                            request: Some(request),
                             subscription,
                             answered: false,
                             resuming: after.is_some(),
                             held: true,
+                            floor: floors && after.is_none(),
+                            ending: None,
+                            again: None,
                         },
                         after,
                     )),
@@ -878,11 +1060,13 @@ impl GatewayHandler {
         }
         let waiting = feeds.len();
         let mut events = Events {
+            exchange: stream,
             at,
             feeds,
             waiting,
             started: false,
             pending: Vec::new(),
+            charge: Charge::new(),
             stream: events,
             ping_at: None,
         };
@@ -905,34 +1089,134 @@ impl GatewayHandler {
     /// ends those the gateway still holds.
     fn end_feeds(&mut self, feeds: &[Feed], gateway: &mut dyn Dispatch) {
         for feed in feeds {
-            self.requests.remove(&feed.request);
+            if let Some(ending) = feed.ending {
+                self.requests.remove(&ending);
+            }
+            let Some(request) = feed.request else {
+                continue;
+            };
+            self.requests.remove(&request);
             if feed.held {
-                end_subscription(gateway, &feed.subscription, feed.request);
+                end_subscription(gateway, &feed.subscription, request);
             }
         }
     }
 
     /// Subscribes an event stream's subscription again from now on, under a
     /// new gateway request: one that fell behind, or whose position was
-    /// refused, as it resumed. A refusal leaves it as it was.
+    /// refused, as it resumed. A refusal leaves it with no request.
     fn subscribe_again(
         &mut self,
         stream: u64,
         feed: &mut Feed,
         gateway: &mut dyn Dispatch,
     ) -> Result<(), Refusal> {
-        self.requests.remove(&feed.request);
+        self.resubscribe(stream, feed, None, gateway)?;
+        feed.resuming = false;
+        Ok(())
+    }
+
+    /// Subscribes an event stream's subscription again under a new gateway
+    /// request, after `after` or from now on. A refusal leaves it with no
+    /// request.
+    fn resubscribe(
+        &mut self,
+        stream: u64,
+        feed: &mut Feed,
+        after: Option<Position>,
+        gateway: &mut dyn Dispatch,
+    ) -> Result<(), Refusal> {
+        if let Some(request) = feed.request.take() {
+            self.requests.remove(&request);
+        }
         let request = self.reserve(stream)?;
-        let message = Message::subscribe(request, feed.subscription.key.clone())
+        let mut message = Message::subscribe(request, feed.subscription.key.clone())
             .with_credential(feed.subscription.credential.clone());
+        message.after = after;
         if let Err(refusal) = gateway.submit(message) {
             self.requests.remove(&request);
             return Err(refusal);
         }
-        feed.request = request;
-        feed.resuming = false;
+        feed.request = Some(request);
         feed.held = true;
         Ok(())
+    }
+
+    /// Ends subscription `index` of an event stream for now, to be made
+    /// again after `after`: at once if it is rewound to a floor, else once
+    /// the response has begun, and either way not before the gateway has
+    /// ended it, so that it never holds two subscriptions of the stream at
+    /// once. If the unsubscribe is refused the subscription is let go of
+    /// there and then. An error is the refusal of a subscription that could
+    /// be made again at once.
+    fn pause(
+        &mut self,
+        events: &mut Events,
+        index: usize,
+        again: Again,
+        gateway: &mut dyn Dispatch,
+    ) -> Result<(), Refusal> {
+        let feed = &mut events.feeds[index];
+        if let Some(request) = feed.request.take() {
+            if feed.held && end_subscription(gateway, &feed.subscription, request) {
+                feed.ending = Some(request);
+            } else {
+                self.requests.remove(&request);
+            }
+        }
+        feed.held = false;
+        feed.again = Some(again);
+        events.at[index] = Some(again.after);
+        self.again(events, index, gateway)
+    }
+
+    /// Makes subscription `index` of an event stream again, if it waits to
+    /// be and may be now. An error is the refusal.
+    fn again(
+        &mut self,
+        events: &mut Events,
+        index: usize,
+        gateway: &mut dyn Dispatch,
+    ) -> Result<(), Refusal> {
+        let (stream, started) = (events.exchange, events.started);
+        let feed = &mut events.feeds[index];
+        let Some(again) = feed
+            .again
+            .filter(|again| feed.ending.is_none() && (again.rewind || started))
+        else {
+            return Ok(());
+        };
+        feed.again = None;
+        self.resubscribe(stream, feed, Some(again.after), gateway)?;
+        feed.resuming = again.rewind;
+        Ok(())
+    }
+
+    /// Rewinds subscription `index` of an event stream to the floor of its
+    /// partition, if it is to be rewound and `position`, its first answer,
+    /// is past that floor. Returns whether it was. An error is the refusal
+    /// of a subscription that could be made again at once.
+    fn rewind(
+        &mut self,
+        events: &mut Events,
+        index: usize,
+        position: Position,
+        gateway: &mut dyn Dispatch,
+    ) -> Result<bool, Refusal> {
+        if !std::mem::take(&mut events.feeds[index].floor) {
+            return Ok(false);
+        }
+        let Some(floor) = floor_of(&events.stream.floors, position.partition)
+            .filter(|floor| floor.lsn < position.lsn)
+        else {
+            return Ok(false);
+        };
+        let again = Again {
+            after: floor,
+            rewind: true,
+        };
+        self.pause(events, index, again, gateway)?;
+        Ok(true)
     }
 
     /// Answers a WebSocket opening handshake and, if it is accepted, starts
@@ -1013,14 +1297,44 @@ impl GatewayHandler {
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
-        let Some(index) = events.feeds.iter().position(|feed| feed.request == request) else {
-            self.exchanges.insert(stream, Exchange::Events(events));
-            return;
-        };
         // The events this reply makes, written into the handler's buffer,
         // which is kept from one push to the next.
         let mut data = std::mem::take(&mut self.scratch);
         data.clear();
+        if let Some(index) = events
+            .feeds
+            .iter()
+            .position(|feed| feed.ending == Some(request))
+        {
+            // A reply for the request a subscription had before it was
+            // ended for now. Only its end counts: the subscription may be
+            // made again.
+            let mut over = false;
+            if matches!(
+                reply,
+                Reply::Unsubscribed | Reply::Lagged { .. } | Reply::Refused(_)
+            ) {
+                self.requests.remove(&request);
+                events.feeds[index].ending = None;
+                over = self.again(&mut events, index, gateway).is_err();
+            }
+            let settled = Settled {
+                fresh: false,
+                over,
+                failure: None,
+            };
+            self.settle_events(events, data, settled, gateway, out);
+            return;
+        }
+        let Some(index) = events
+            .feeds
+            .iter()
+            .position(|feed| feed.request == Some(request))
+        else {
+            self.scratch = data;
+            self.exchanges.insert(stream, Exchange::Events(events));
+            return;
+        };
         // Whether an event other than a ping goes out, after which the
         // stream's next ping is counted from now.
         let mut fresh = false;
@@ -1030,41 +1344,36 @@ impl GatewayHandler {
         let mut failure = None;
         match reply {
             Reply::Subscribed { position } => {
-                // A subscription that resumes, or was pushed to already,
-                // has got as far as it says.
-                events.at[index].get_or_insert(position);
                 events.answered(index);
+                match self.rewind(&mut events, index, position, gateway) {
+                    // A subscription that resumes, or was pushed to
+                    // already, has got as far as it says.
+                    Ok(false) => {
+                        events.at[index].get_or_insert(position);
+                    }
+                    Ok(true) => {}
+                    Err(_) => over = true,
+                }
             }
             Reply::Push { position, body, .. } => {
                 // A push can come before the subscribe's answer, and
-                // answers it as well.
+                // answers it as well. One past the floor a subscription is
+                // rewound to comes again from there.
                 events.answered(index);
-                events.at[index] = Some(position);
-                events.feeds[index].resuming = false;
-                let mut filtered = std::mem::take(&mut self.filtered);
-                filtered.clear();
-                let sent = match &events.stream.filter {
-                    Some(filter) => filter.data(&body, &mut filtered),
-                    None => Filtered::Send(&body[..]),
-                };
-                if let Filtered::Send(sent) = sent {
-                    let mut id = std::mem::take(&mut self.ids);
-                    id.clear();
-                    match &events.stream.filter {
-                        Some(filter) => filter.id(&events.at, &mut id),
-                        None => event_id(&events.at, &mut id),
+                match self.rewind(&mut events, index, position, gateway) {
+                    Ok(false) => {
+                        (fresh, over) =
+                            self.push(&mut events, index, position, &body, &mut data, gateway);
                     }
-                    sse::push_with_id(&mut data, &id, &events.stream.name, sent);
-                    self.ids = id;
-                    fresh = true;
-                    over = events.stream.once;
+                    Ok(true) => {}
+                    Err(_) => over = true,
                 }
-                self.filtered = filtered;
             }
             Reply::Lagged { position, .. } => {
                 // The gateway has let the subscription go.
                 let feed = &mut events.feeds[index];
                 feed.held = false;
+                feed.floor = false;
                 match events.stream.lagging {
                     Lagging::Resume if feed.resuming => {
                         // It fell behind as it caught up: it goes on from
@@ -1077,7 +1386,10 @@ impl GatewayHandler {
                                 events.waiting += 1;
                             }
                             Ok(()) => {}
-                            Err(refusal) => (over, failure) = refused_events(&mut data, &refusal),
+                            Err(refusal) => {
+                                over = true;
+                                failure = Some(refusal_response(&refusal));
+                            }
                         }
                     }
                     Lagging::Resume => over = true,
@@ -1090,6 +1402,7 @@ impl GatewayHandler {
             Reply::Refused(refusal) => {
                 let feed = &mut events.feeds[index];
                 feed.held = false;
+                feed.floor = false;
                 let again = events.stream.lagging == Lagging::Resume
                     && feed.resuming
                     && refusal.code == RefusalCode::BadMessage;
@@ -1102,8 +1415,12 @@ impl GatewayHandler {
                     Some(refusal)
                 };
                 if let Some(refusal) = refusal {
+                    // No event tells of a refusal: a stream that has begun
+                    // ends, and the client that reconnects is given the
+                    // refusal as the status of its request.
                     events.answered(index);
-                    (over, failure) = refused_events(&mut data, &refusal);
+                    over = true;
+                    failure = Some(refusal_response(&refusal));
                 }
             }
             _ => {
@@ -1113,6 +1430,119 @@ impl GatewayHandler {
                 failure = Some(error_response(500, "internal", detail));
             }
         }
+        let settled = Settled {
+            fresh,
+            over,
+            failure,
+        };
+        self.settle_events(events, data, settled, gateway, out);
+    }
+
+    /// Writes the events for a push of subscription `index` of an event
+    /// stream at `position` into `data`. Returns whether an event other
+    /// than a ping was written, and whether the stream ends.
+    ///
+    /// Before the response begins, an event that would take what the stream
+    /// holds past [`GatewayHandler::with_max_pending_events`], or past what
+    /// the memory budget has room for, is not written: the subscription is
+    /// ended for now, to be made again after the record before the push once
+    /// the response has begun, and what it has still to catch up on waits in
+    /// the log.
+    fn push(
+        &mut self,
+        events: &mut Events,
+        index: usize,
+        position: Position,
+        body: &[u8],
+        data: &mut Vec<u8>,
+        gateway: &mut dyn Dispatch,
+    ) -> (bool, bool) {
+        events.at[index] = Some(position);
+        events.feeds[index].resuming = false;
+        let mut filtered = std::mem::take(&mut self.filtered);
+        filtered.clear();
+        let mut id = std::mem::take(&mut self.ids);
+        id.clear();
+        let sent = match &events.stream.filter {
+            Some(filter) => filter.data(body, &mut filtered),
+            None => Filtered::Send(body),
+        };
+        let written = match sent {
+            Filtered::Skip => None,
+            Filtered::Send(sent) => {
+                match &events.stream.filter {
+                    Some(filter) => filter.id(&events.at, &mut id),
+                    None => event_id(&events.at, &mut id),
+                }
+                if sendable(&id) {
+                    sse::push_with_id(data, &id, &events.stream.name, sent);
+                } else {
+                    sse::push_without_id(data, &events.stream.name, sent);
+                }
+                Some(events.stream.once)
+            }
+            Filtered::End => {
+                if let Some(filter) = &events.stream.filter {
+                    filter.end_id(&events.at, &mut id);
+                }
+                // An id the client cannot be given is sent empty, so that
+                // it reconnects with none rather than meet the push again.
+                if !sendable(&id) {
+                    id.clear();
+                }
+                sse::id_only(data, &id);
+                Some(true)
+            }
+        };
+        self.filtered = filtered;
+        self.ids = id;
+        let Some(ends) = written else {
+            return (false, false);
+        };
+        if events.started || ends {
+            return (true, ends);
+        }
+        let held = events.pending.len() + data.len();
+        if held <= self.max_pending_events && events.charge.hold(gateway.budget(), held) {
+            return (true, false);
+        }
+        data.clear();
+        // The items of the push's record that went out already go again:
+        // a subscription resumes only after a whole record.
+        let Some(lsn) = position.lsn.0.checked_sub(1) else {
+            return (false, true);
+        };
+        let again = Again {
+            after: Position {
+                partition: position.partition,
+                lsn: Lsn(lsn),
+            },
+            rewind: false,
+        };
+        let over = self.pause(events, index, again, gateway).is_err();
+        (false, over)
+    }
+
+    /// Sends what a reply for an event stream made and keeps the stream or,
+    /// if it is `over`, lets go of it. Before the response begins, events
+    /// wait for it, and it begins once no subscribe is left unanswered or
+    /// as the stream ends; a `failure` is then the answer to the request.
+    /// As it begins, the subscriptions ended for now are made again, and
+    /// the stream ends if one cannot be.
+    fn settle_events(
+        &mut self,
+        mut events: Events,
+        data: Vec<u8>,
+        settled: Settled,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        let stream = events.exchange;
+        let Settled {
+            mut fresh,
+            mut over,
+            failure,
+        } = settled;
         match failure {
             // Nothing has been sent yet, so the failure can still be an
             // ordinary response.
@@ -1133,8 +1563,15 @@ impl GatewayHandler {
                         events.started = true;
                         fresh = true;
                         let body = std::mem::take(&mut events.pending);
+                        events.charge.shrink(0);
                         let response = sse::response_head().body(body);
                         out.push(HttpOut::Head { stream, response });
+                        for index in 0..events.feeds.len() {
+                            if over {
+                                break;
+                            }
+                            over = self.again(&mut events, index, gateway).is_err();
+                        }
                     }
                 }
                 if over {
@@ -1381,37 +1818,23 @@ impl GatewayHandler {
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
+        // The binding found for the request's head, if this is the request
+        // whose head was let in on the stream.
+        let admitted = self.admitted(stream, &request);
         // A stream names one exchange. If a framing layer uses a name again,
         // the exchange that had it is over.
         if self.exchanges.contains_key(&stream) {
             self.stream_closed(stream, gateway);
         }
-        let connect = request.method.as_ref() == b"CONNECT" || !request.protocol.is_empty();
-        if connect && !request.wants_websocket() {
-            // A CONNECT to another host, or an extended CONNECT for a
-            // protocol other than WebSocket. No binding can serve either, so
-            // both are turned away here, with the status RFC 9220 section 3
-            // asks for.
-            let response = error_response(
-                501,
-                refusal_name(RefusalCode::Unsupported),
-                "CONNECT can open only a WebSocket here",
-            );
-            out.push(HttpOut::Response { stream, response });
-            return;
-        }
-        // A host the listener does not answer for, or a page of an origin it
-        // does not let in, is turned away before any binding sees the
-        // request.
-        self.add_to_tally(|t| &t.checked, 1);
-        if let Err(response) = self.policy().check(&request) {
-            out.push(HttpOut::Response { stream, response });
-            return;
-        }
-        let Some(binding) = self.router.route(&request).cloned() else {
-            let response = error_response(404, "notfound", "no such resource");
-            out.push(HttpOut::Response { stream, response });
-            return;
+        let binding = match admitted {
+            Some(binding) => binding,
+            None => match self.admit(&request) {
+                Ok(binding) => binding,
+                Err(response) => {
+                    out.push(HttpOut::Response { stream, response });
+                    return;
+                }
+            },
         };
         // The body is held from here on, for as long as the request is in
         // hand, by the charge the framing layer handed over with it where
@@ -1432,6 +1855,49 @@ impl GatewayHandler {
         let step = binding.start(request, &self.conn);
         self.advance(stream, binding, step, origin, gateway, out);
     }
+
+    /// Checks a request against the origin policy and finds its binding:
+    /// the binding, or the answer that turns the request away. A `CONNECT`
+    /// that does not ask for a WebSocket, a host the listener does not
+    /// answer for, a page of an origin it does not let in and a path no
+    /// binding serves are turned away before any binding sees the request.
+    fn admit(&self, request: &HttpRequest) -> Result<Arc<dyn HttpBinding>, HttpResponse> {
+        let connect = request.method.as_ref() == b"CONNECT" || !request.protocol.is_empty();
+        if connect && !request.wants_websocket() {
+            // A CONNECT to another host, or an extended CONNECT for a
+            // protocol other than WebSocket. No binding can serve either, so
+            // both are turned away here, with the status RFC 9220 section 3
+            // asks for.
+            return Err(error_response(
+                501,
+                refusal_name(RefusalCode::Unsupported),
+                "CONNECT can open only a WebSocket here",
+            ));
+        }
+        self.add_to_tally(|t| &t.checked, 1);
+        self.policy().check(request)?;
+        self.router
+            .route(request)
+            .cloned()
+            .ok_or_else(|| error_response(404, "notfound", "no such resource"))
+    }
+
+    /// Takes the binding found for the head let in on `stream`, if
+    /// `request` is that head's request: one whose fingerprint differs is
+    /// checked and routed anew.
+    fn admitted(&mut self, stream: u64, request: &HttpRequest) -> Option<Arc<dyn HttpBinding>> {
+        let admitted = self.admitted.remove(&stream)?;
+        (admitted.print == fingerprint(self.key, request)).then_some(admitted.binding)
+    }
+
+    /// The binding found for the head let in on `stream`, if `head` is that
+    /// head, without taking it.
+    fn admitted_for(&self, stream: u64, head: &HttpRequest) -> Option<&Arc<dyn HttpBinding>> {
+        self.admitted
+            .get(&stream)
+            .filter(|admitted| admitted.print == fingerprint(self.key, head))
+            .map(|admitted| &admitted.binding)
+    }
 }
 
 impl HttpHandler for GatewayHandler {
@@ -1440,23 +1906,25 @@ impl HttpHandler for GatewayHandler {
     /// does not let in, a path no binding serves, and whatever the binding
     /// makes of the head, which may have the gateway's checks judge the
     /// caller. A `CONNECT` is left to `request`.
+    ///
+    /// A head let in is checked and routed once: the binding found for it
+    /// is kept for its stream until the request arrives whole, and used for
+    /// it then if the request is the one the head was.
     fn head(
         &mut self,
-        _stream: u64,
+        stream: u64,
         head: &HttpRequest,
         gateway: &mut dyn Dispatch,
     ) -> Option<HttpResponse> {
+        self.admitted.remove(&stream);
         if head.method.as_ref() == b"CONNECT" || !head.protocol.is_empty() {
             return None;
         }
-        self.add_to_tally(|t| &t.checked, 1);
-        if let Err(response) = self.policy().check(head) {
-            return Some(response);
-        }
-        let Some(binding) = self.router.route(head) else {
-            return Some(error_response(404, "notfound", "no such resource"));
+        let binding = match self.admit(head) {
+            Ok(binding) => binding,
+            Err(response) => return Some(response),
         };
-        match binding.head(head, &self.conn) {
+        let judged = match binding.head(head, &self.conn) {
             Ok(None) => None,
             Err(response) => Some(response),
             Ok(Some(mut message)) => {
@@ -1470,16 +1938,24 @@ impl HttpHandler for GatewayHandler {
                     ),
                 }
             }
+        };
+        if judged.is_none() && self.admitted.len() < self.limits.max_exchanges {
+            let print = fingerprint(self.key, head);
+            self.admitted.insert(stream, Admitted { binding, print });
         }
+        judged
     }
 
     fn too_large(
         &mut self,
-        _stream: u64,
+        stream: u64,
         head: &HttpRequest,
         gateway: &mut dyn Dispatch,
     ) -> Option<HttpResponse> {
-        let binding = self.router.route(head)?;
+        let binding = match self.admitted(stream, head) {
+            Some(binding) => binding,
+            None => self.router.route(head)?.clone(),
+        };
         let mut message = binding.too_large(head)?;
         message.early |= head.early;
         let refusal = gateway.judge(message).err()?;
@@ -1490,9 +1966,9 @@ impl HttpHandler for GatewayHandler {
         )
     }
 
-    fn body_limit(&self, _stream: u64, head: &HttpRequest) -> usize {
-        self.router
-            .route(head)
+    fn body_limit(&self, stream: u64, head: &HttpRequest) -> usize {
+        self.admitted_for(stream, head)
+            .or_else(|| self.router.route(head))
             .and_then(|binding| binding.body_limit(head))
             .unwrap_or(self.limits.max_body)
     }
@@ -1566,6 +2042,7 @@ impl HttpHandler for GatewayHandler {
     }
 
     fn stream_closed(&mut self, stream: u64, gateway: &mut dyn Dispatch) {
+        self.admitted.remove(&stream);
         match self.exchanges.remove(&stream) {
             None => {}
             Some(Exchange::Call(call)) => {
