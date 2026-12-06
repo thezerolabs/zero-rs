@@ -4,8 +4,10 @@
 //! that copied every name made each append cost as much as the log was
 //! long (D387).
 //!
-//! The allocator counts every thread's allocations, so this file holds one
-//! test: another running beside it would be counted too.
+//! The allocator counts this test's own thread alone: the test harness's
+//! thread may allocate while the test runs, once it has started it. The
+//! counter is still one for the whole process, so this file holds this one
+//! test only.
 
 use zero_rs_io::{SimClock, SimDisk};
 use zr_base::alloc::Counting;
@@ -25,7 +27,7 @@ fn a_directory_sync_costs_what_changed_since_the_last_one_not_how_many_names_it_
 
     let name = format!("{:020}.batch", 10_000);
     let file = dir.create(&name).unwrap();
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     dir.sync().unwrap();
     let made = ALLOCATOR.stop();
     drop(file);
