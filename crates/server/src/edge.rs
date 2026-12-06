@@ -1875,7 +1875,8 @@ fn make_h3_carrier(
         info.clone(),
     )
     .with_tally(web.clone())
-    .with_policy(shared.policy(listener).clone());
+    .with_policy(shared.policy(listener).clone())
+    .with_min_share(shared.share.min(shared.config.memory_budget));
     Box::new(
         H3Carrier::new(handler, shared.config.h3.clone())
             .with_min_rate(shared.config.h3_min_rate)
@@ -1900,6 +1901,7 @@ fn make_carrier(
         )
         .with_tally(web.clone())
         .with_policy(shared.policy(listener).clone())
+        .with_min_share(shared.share.min(shared.config.memory_budget))
     };
     match choice {
         Choice::H1 => (

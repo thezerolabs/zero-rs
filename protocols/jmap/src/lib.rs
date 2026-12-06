@@ -35,7 +35,7 @@
 //! | any other `Rejected` | the error `invalidArguments`, with the body as its `description` |
 //! | `Refused` as overloaded, stopped, shutting down, rate limited or too early | the error `serverUnavailable` |
 //! | `Refused` as unauthorized or forbidden | the error `forbidden` |
-//! | `Refused` as too large | the error `requestTooLarge` |
+//! | `Refused` as too large | the error `requestTooLarge` for a method ending in `/get` or `/set`, and `serverFail` with the refusal's detail otherwise |
 //! | `Refused` as not found or unsupported | the error `unknownMethod` |
 //! | `Refused` as a bad message: the application could not decode the arguments | the error `invalidArguments` |
 //! | anything else | the error `serverFail` |
@@ -74,11 +74,12 @@
 //! HTTP layer charges that, with the body, to
 //! the connection's share of the server's memory budget. A call the budget
 //! has no room for is not made but answered `serverUnavailable`, or
-//! `requestTooLarge` where the connection's whole share could never hold
+//! `serverFail` where the connection's whole share could never hold
 //! what it needs, and the response still says what every other call came
 //! to, so a client knows which of its commands were carried out. Where the
-//! first call is the one, no call has been made, and the request is
-//! answered 413 or 503 as a whole.
+//! first call is the one, or the body itself is larger than the share, no
+//! call has been made, and the request is answered with the `limit` problem
+//! naming `maxSizeRequest` (status 400) or 503 as a whole.
 //!
 //! # Choices worth knowing
 //!
@@ -124,6 +125,10 @@
 //! * Of the limits in the Session object, the binding enforces
 //!   `maxSizeRequest`, `maxCallsInRequest` and `maxSizeUpload`. The others
 //!   are announced for the application and the server around it to keep.
+//!   When the connection's guaranteed least memory share is bounded, the
+//!   Session advertises `maxSizeRequest` no higher than half of that share,
+//!   so a request up to the advertised size has room for its body and every
+//!   call's name and id together and is not refused for its size.
 //! * An upload is held in memory whole until it is stored. A blob id is the
 //!   hash of the blob and its length, as the blob store names it; blobs are
 //!   not kept apart by account, and the account in an upload or a download
@@ -154,8 +159,10 @@
 //!   starts from now. A ping interval is kept between 5 and 300 seconds.
 //! * Because the binding reports `maxSizeRequest` as its body limit, an HTTP
 //!   layer that honours body limits answers a longer body with 413 before
-//!   the binding sees it. The `limit` problem is what a longer body gets
-//!   that is handed over all the same.
+//!   the binding sees it, except where the body exceeds the connection's
+//!   whole memory share, in which case the API endpoint returns the `limit`
+//!   problem naming `maxSizeRequest` (status 400). The same `limit` problem
+//!   is what a longer body gets that is handed over all the same.
 //! * The Session resource, the event source and downloads take no body. A
 //!   request to one of them with a body is told so with 413 once the body
 //!   shows itself, by its declared length or its first bytes, but only

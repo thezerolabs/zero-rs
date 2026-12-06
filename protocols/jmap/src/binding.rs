@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::vec;
 
 use bytes::Bytes;
@@ -101,11 +102,17 @@ pub struct JmapBinding {
     per_caller: Option<JsonObject>,
     /// The `state` of the Session object.
     state: String,
+    /// Whether `state` came from `JmapConfig::state` rather than the hash
+    /// of the Session object.
+    fixed_state: bool,
     /// The capabilities a request may name in `using`.
     capabilities: BTreeSet<String>,
     /// Methods whose kind is set rather than read off their name.
     methods: BTreeMap<String, MethodKind>,
     max_size_request: usize,
+    /// The `maxSizeRequest` advertised in `session`: `max_size_request`, or
+    /// less when capped to a guaranteed least connection share.
+    advertised_max_size_request: usize,
     max_calls_in_request: usize,
     max_depth: usize,
     max_size_upload: usize,
@@ -142,6 +149,9 @@ struct Exchange {
     request_id: Option<Bytes>,
     /// What the result references of the request may still read, in bytes.
     budget: usize,
+    /// Override for `sessionState` when a connection's share lowers the
+    /// advertised `maxSizeRequest` below the binding's prebuilt Session.
+    session_state: Option<String>,
     /// The bytes the responses hold: of each, its name and its id, and the
     /// whole of the reply its arguments are a part of, which stays in memory
     /// as long as a part does, or else the arguments' own bytes. The request
@@ -154,7 +164,11 @@ struct Exchange {
 /// What a request other than one to the API endpoint waits for.
 enum Ask {
     /// The caller's part of the Session object.
-    Session,
+    Session {
+        /// A lower `maxSizeRequest` for the connection's guaranteed least
+        /// share, if smaller than the prebuilt Session's.
+        max_size_request: Option<usize>,
+    },
     /// A blob to be stored for an upload.
     Upload {
         /// The account the URL names.
@@ -228,6 +242,7 @@ fn failure(id: String, error: &MethodError) -> Response {
 impl JmapBinding {
     /// A binding with the given settings.
     pub fn new(config: JmapConfig) -> JmapBinding {
+        let fixed_state = !config.state.is_empty();
         let (session, state) = session::build(&config, API_PATH);
         let per_caller = config
             .session_per_caller
@@ -241,14 +256,59 @@ impl JmapBinding {
             session: Bytes::from(session),
             per_caller,
             state,
+            fixed_state,
             capabilities,
             methods: config.methods,
             max_size_request: config.max_size_request,
+            advertised_max_size_request: config.max_size_request,
             max_calls_in_request: config.max_calls_in_request,
             max_depth: config.max_depth.clamp(LEAST_DEPTH, DEPTH_CEILING),
             max_size_upload: usize::try_from(config.max_size_upload).unwrap_or(usize::MAX),
             state_topic: config.state_topic,
             accounts: config.accounts.into_keys().collect(),
+        }
+    }
+
+    /// Caps the `maxSizeRequest` advertised in the Session object so that a
+    /// request up to the advertised size fits within a connection memory
+    /// share of `share` bytes alongside every call's method name and call
+    /// id. Calling this more than once keeps the smallest share given.
+    pub fn with_min_share(mut self, share: usize) -> JmapBinding {
+        let capped = advertised_for(self.advertised_max_size_request, share);
+        if capped < self.advertised_max_size_request {
+            let (session, state) =
+                session::with_max_size_request(&self.session, capped, self.fixed_state);
+            if self.per_caller.is_some() {
+                self.per_caller = match serde_json::from_str(&session) {
+                    Ok(Value::Object(object)) => Some(object),
+                    _ => Some(JsonObject::new()),
+                };
+            }
+            self.session = Bytes::from(session);
+            self.state = state;
+            self.advertised_max_size_request = capped;
+        }
+        self
+    }
+
+    /// A lower `maxSizeRequest` to advertise when `share` narrows it below
+    /// the prebuilt Session's value, or `None` when the prebuilt Session
+    /// already fits.
+    fn capped_max(&self, share: Option<usize>) -> Option<usize> {
+        let capped = advertised_for(self.advertised_max_size_request, share?);
+        (capped < self.advertised_max_size_request).then_some(capped)
+    }
+
+    /// The shared Session JSON bytes, rewritten with `max_size_request`
+    /// when a connection's least share is lower than the prebuilt one.
+    fn session_bytes(&self, max_size_request: Option<usize>) -> Bytes {
+        match max_size_request {
+            Some(max) => {
+                let (session, _) =
+                    session::with_max_size_request(&self.session, max, self.fixed_state);
+                Bytes::from(session)
+            }
+            None => self.session.clone(),
         }
     }
 
@@ -288,13 +348,13 @@ impl JmapBinding {
     /// since they may know it by its connection: by the query alone, or,
     /// when the application is asked for each caller's accounts, on the way
     /// to the application.
-    fn session(&self, request: &HttpRequest) -> Step {
+    fn session(&self, request: &HttpRequest, max_size_request: Option<usize>) -> Step {
         let method = request.method_str();
         if method != "GET" && method != "HEAD" {
             return Step::Respond(not_allowed("GET, HEAD"));
         }
         let message = session_query(request, bearer_token(&request.headers));
-        let state = Box::new(Ask::Session);
+        let state = Box::new(Ask::Session { max_size_request });
         if self.per_caller.is_none() {
             return Step::Judge { message, state };
         }
@@ -356,14 +416,27 @@ impl JmapBinding {
 
     /// The Session object for a caller, from the application's answer to
     /// [`SESSION_QUERY`].
-    fn caller_session(&self, reply: Reply) -> HttpResponse {
+    fn caller_session(&self, reply: Reply, max_size_request: Option<usize>) -> HttpResponse {
         let Some(base) = &self.per_caller else {
             return lost();
         };
         match reply {
             Reply::Answer { body, .. } => match caller_part(&body) {
                 Some(part) => {
-                    let mut session = base.clone();
+                    let mut session = match max_size_request {
+                        Some(max) => {
+                            let (text, _) = session::with_max_size_request(
+                                &self.session,
+                                max,
+                                self.fixed_state,
+                            );
+                            match serde_json::from_str(&text) {
+                                Ok(Value::Object(object)) => object,
+                                _ => base.clone(),
+                            }
+                        }
+                        None => base.clone(),
+                    };
                     session.extend(part);
                     session_response(Bytes::from(Value::Object(session).to_string()))
                 }
@@ -425,18 +498,22 @@ impl JmapBinding {
             // has every caller the checks let through served the Session
             // that is the same for everyone; so does a check that refuses
             // the caller as unsupported.
-            if matches!(ask, Ask::Session) && refusal.code == RefusalCode::Unsupported {
-                return session_response(self.session.clone());
+            if let Ask::Session { max_size_request } = ask
+                && refusal.code == RefusalCode::Unsupported
+            {
+                return session_response(self.session_bytes(max_size_request));
             }
             return refused(refusal);
         }
         match (ask, reply) {
             // A caller the checks let through, where the application is not
             // asked.
-            (Ask::Session, Reply::Signalled) if self.per_caller.is_none() => {
-                session_response(self.session.clone())
+            (Ask::Session { max_size_request }, Reply::Signalled) if self.per_caller.is_none() => {
+                session_response(self.session_bytes(max_size_request))
             }
-            (Ask::Session, reply) => self.caller_session(reply),
+            (Ask::Session { max_size_request }, reply) => {
+                self.caller_session(reply, max_size_request)
+            }
             (
                 Ask::Upload {
                     account,
@@ -484,14 +561,13 @@ impl JmapBinding {
 
     /// Reads a request to the API endpoint, whose caller the checks let
     /// through at its head, and makes its calls.
-    fn api(&self, http: HttpRequest) -> Step {
+    fn api(&self, http: HttpRequest, max_size_request: Option<usize>) -> Step {
         if http.early {
             return Step::Respond(too_early());
         }
         let body = &http.body;
         if body.len() > self.max_size_request {
-            let detail = "The request is larger than the server is willing to process.";
-            return Step::Respond(error::over_limit("maxSizeRequest", detail));
+            return Step::Respond(over_max_size_request());
         }
         let not_json = |detail: &str| Step::Respond(error::problem(400, error::NOT_JSON, detail));
         if !says_json(&http.headers) {
@@ -528,6 +604,9 @@ impl JmapBinding {
             let detail = "The request has more method calls than the server is willing to process.";
             return Step::Respond(error::over_limit("maxCallsInRequest", detail));
         }
+        let session_state = max_size_request
+            .filter(|_| !self.fixed_state)
+            .map(|max| session::with_max_size_request(&self.session, max, false).1);
         let exchange = Exchange {
             responses: Vec::with_capacity(request.calls.len()),
             calls: request.calls.into_iter(),
@@ -537,6 +616,7 @@ impl JmapBinding {
             credential: bearer_token(&http.headers),
             request_id: request_id(&http.headers),
             budget: self.max_size_request,
+            session_state,
             held: 0,
         };
         self.run(Box::new(exchange))
@@ -642,9 +722,14 @@ impl JmapBinding {
             body.extend_from_slice(ids);
         }
         body.extend_from_slice(SESSION_STATE);
-        json::quote(&mut body, &self.state);
+        json::quote(&mut body, self.state_of(exchange));
         body.push(b'}');
         body
+    }
+
+    /// The `sessionState` to write into `exchange`'s Response object.
+    fn state_of<'a>(&'a self, exchange: &'a Exchange) -> &'a str {
+        exchange.session_state.as_deref().unwrap_or(&self.state)
     }
 
     /// The length of what `response_body` writes, to the byte.
@@ -668,7 +753,7 @@ impl JmapBinding {
             + 1
             + ids
             + SESSION_STATE.len()
-            + json::quoted_len(&self.state)
+            + json::quoted_len(self.state_of(exchange))
             + 1
     }
 }
@@ -719,11 +804,25 @@ impl HttpBinding for JmapBinding {
         Some(refused(refusal))
     }
 
-    fn start(&self, request: HttpRequest, _conn: &ConnInfo) -> Step {
+    fn with_share(&self, share: usize) -> Option<Arc<dyn HttpBinding>> {
+        self.capped_max(Some(share))
+            .map(|_| Arc::new(self.clone().with_min_share(share)) as Arc<dyn HttpBinding>)
+    }
+
+    fn over_share(&self, head: &HttpRequest) -> Option<HttpResponse> {
+        matches!(self.route(head), Route::Api).then(over_max_size_request)
+    }
+
+    fn start(&self, request: HttpRequest, conn: &ConnInfo) -> Step {
+        self.start_in(request, conn, None)
+    }
+
+    fn start_in(&self, request: HttpRequest, _conn: &ConnInfo, share: Option<usize>) -> Step {
+        let capped = self.capped_max(share);
         match self.route(&request) {
             Route::Respond(response) => Step::Respond(response),
-            Route::Session => self.session(&request),
-            Route::Api => self.api(request),
+            Route::Session => self.session(&request, capped),
+            Route::Api => self.api(request, capped),
             Route::Events => self.events(&request),
             Route::Upload => self.upload(request),
             Route::Download => self.download(&request),
@@ -762,6 +861,20 @@ impl HttpBinding for JmapBinding {
         }
     }
 
+    fn resume_over_share(&self, state: State, refusal: Refusal) -> Step {
+        let state = match state.downcast::<Exchange>() {
+            Ok(mut exchange) => {
+                let Some((_, id)) = exchange.waiting.take() else {
+                    return Step::Respond(lost());
+                };
+                exchange.fail(id, &MethodError::new("serverFail", &refusal.detail));
+                return self.run(exchange);
+            }
+            Err(state) => state,
+        };
+        self.resume(state, Reply::Refused(refusal))
+    }
+
     /// What a request to the API endpoint holds while a call waits on the
     /// engine: its responses so far, and the name and id of each call still
     /// to be answered. Nothing else the binding waits with keeps more than a
@@ -769,6 +882,21 @@ impl HttpBinding for JmapBinding {
     fn held(&self, state: &State) -> usize {
         state.downcast_ref::<Exchange>().map_or(0, Exchange::holds)
     }
+}
+
+/// The largest `maxSizeRequest` advertised for a connection whose guaranteed
+/// least memory share is `share` bytes. Every call's method name and call id
+/// are held beside the request body, and unescaping JSON never lengthens
+/// UTF-8, so their total stays strictly below the body length; half the share
+/// leaves room for both together.
+fn advertised_for(limit: usize, share: usize) -> usize {
+    limit.min(share / 2)
+}
+
+/// The request-level RFC 8620 `limit` problem naming `maxSizeRequest`.
+fn over_max_size_request() -> HttpResponse {
+    let detail = "The request is larger than the server is willing to process.";
+    error::over_limit("maxSizeRequest", detail)
 }
 
 /// The answer to a request to the API endpoint that arrived as early data.
@@ -1105,7 +1233,7 @@ fn method_response(name: String, id: String, reply: Reply) -> Response {
                 None => MethodError::new("invalidArguments", String::from_utf8_lossy(&body)),
             }
         }
-        Reply::Refused(refusal) => MethodError::refused(refusal.code, &refusal.detail),
+        Reply::Refused(refusal) => MethodError::refused(&name, refusal.code, &refusal.detail),
         _ => MethodError::new(
             "serverFail",
             "the application gave a reply that answers no method call",
@@ -1153,6 +1281,7 @@ mod tests {
             credential: Bytes::new(),
             request_id: None,
             budget: 0,
+            session_state: None,
             held: 0,
         };
         // The buffer is made with the room the response needs and never
@@ -1571,6 +1700,19 @@ mod tests {
         assert_eq!(
             refused(RefusalCode::TooLarge, "the payload is over the limit"),
             "{\"type\":\"requestTooLarge\",\"description\":\"the payload is over the limit\"}"
+        );
+        let query = method_response(
+            "Foo/query".to_string(),
+            "c1".to_string(),
+            Reply::Refused(Refusal::new(
+                RefusalCode::TooLarge,
+                "the payload is over the limit",
+            )),
+        );
+        assert_eq!(query.name, "error");
+        assert_eq!(
+            String::from_utf8(query.arguments.to_vec()).unwrap(),
+            "{\"type\":\"serverFail\",\"description\":\"the payload is over the limit\"}"
         );
         assert_eq!(
             refused(RefusalCode::NotFound, ""),

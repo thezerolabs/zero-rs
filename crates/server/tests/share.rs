@@ -13,9 +13,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
 use zero_rs_server::{Protocol, Server};
 use zr_h2::hpack::{Decoder, Encoder};
-use zr_jmap::{JmapBinding, JmapConfig};
+use zr_jmap::{API_PATH, CORE_CAPABILITY, JmapBinding, JmapConfig, SESSION_PATH, UPLOAD_PATH};
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
 
@@ -60,11 +61,12 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// A response: its status and its header fields, names in lower case.
+/// A response: its status, header fields (names in lower case) and body.
 #[derive(Debug)]
 struct Response {
     status: u16,
     headers: Vec<(String, String)>,
+    body: Vec<u8>,
 }
 
 impl Response {
@@ -104,7 +106,11 @@ fn h1_response(reader: &mut impl BufRead) -> Response {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    Response { status, headers }
+    Response {
+        status,
+        headers,
+        body,
+    }
 }
 
 /// Starts an upload of `body` bytes over HTTP/1.1 and sends `sent` of them.
@@ -255,33 +261,174 @@ fn over_http1_a_body_that_fits_the_share_but_finds_no_room_while_it_arrives_is_a
     runtime.shutdown();
 }
 
-#[test]
-fn a_jmap_request_larger_than_the_share_is_answered_413_before_its_body_is_read() {
-    let runtime = runtime();
-    let server = Server::builder(&runtime)
+/// Asserts that `response` is the JMAP `limit` problem naming
+/// `maxSizeRequest` (status 400) with no retry headers.
+fn assert_jmap_limit(response: &Response) {
+    assert_eq!(response.status, 400, "{response:?}");
+    assert_eq!(
+        response.header("content-type"),
+        Some("application/problem+json"),
+        "{response:?}"
+    );
+    no_retry(response);
+    let body: Value = serde_json::from_slice(&response.body).expect("problem JSON");
+    assert_eq!(body["type"], "urn:ietf:params:jmap:error:limit", "{body}");
+    assert_eq!(body["limit"], "maxSizeRequest", "{body}");
+    assert_eq!(body["status"], 400, "{body}");
+    assert!(body["detail"].is_string(), "{body}");
+}
+
+/// The bytes `JmapBinding` keeps for the one call of `jmap_body`: its method
+/// name (`Foo/get`) and call id (`c0`).
+const JMAP_CALL_HELD: usize = "Foo/get".len() + "c0".len();
+
+/// A valid JMAP Request object of `Foo/get` with exact byte length `len`.
+fn jmap_body(len: usize) -> Vec<u8> {
+    let prefix = format!(
+        r#"{{"using":["{CORE_CAPABILITY}"],"methodCalls":[["Foo/get",{{"accountId":"A1","pad":""#
+    );
+    let suffix = r#""},"c0"]]}"#;
+    let pad = len - prefix.len() - suffix.len();
+    let body = format!("{prefix}{}{suffix}", "x".repeat(pad));
+    assert_eq!(body.len(), len);
+    body.into_bytes()
+}
+
+/// A server with one HTTP listener, JMAP mounted, a budget of 1 MiB and a
+/// share of `share` bytes for each connection.
+fn jmap_server(runtime: &Runtime<Ledger>, share: usize) -> (Server, SocketAddr) {
+    let server = Server::builder(runtime)
         .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
         .binding(Arc::new(JmapBinding::new(JmapConfig::default())))
         .configure(|c| {
             c.memory_budget = 1 << 20;
-            c.connection_share = Some(H1_SHARE);
+            c.connection_share = Some(share);
         })
         .start()
         .unwrap();
     let addr = server.addr(Protocol::Http).unwrap();
+    (server, addr)
+}
 
-    // Well within maxSizeRequest, and more than the connection may hold.
+#[test]
+fn a_jmap_request_larger_than_the_share_is_answered_limit_before_its_body_is_read() {
+    let runtime = runtime();
+    let (server, addr) = jmap_server(&runtime, H1_SHARE);
+
+    // Well within configured maxSizeRequest, and more than the connection
+    // may hold: declared length gets the RFC 8620 limit problem without
+    // reading the body.
     let mut stream = connect(addr);
     let head = format!(
-        "POST /jmap/api HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
+        "POST {API_PATH} HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
          content-length: {}\r\n\r\n",
+        H1_SHARE + 1
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    let refused = h1_response(&mut BufReader::new(&stream));
+    assert_jmap_limit(&refused);
+    assert_eq!(refused.header("connection"), Some("close"), "{refused:?}");
+    assert!(server.memory_refused().share >= 1);
+    drop(stream);
+
+    // Chunked with no length declared, one byte over the share.
+    let mut stream = connect(addr);
+    let head = format!(
+        "POST {API_PATH} HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
+         transfer-encoding: chunked\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream
+        .write_all(format!("{H1_SHARE:x}\r\n").as_bytes())
+        .unwrap();
+    stream.write_all(&vec![b' '; H1_SHARE]).unwrap();
+    stream.write_all(b"\r\n1\r\n \r\n0\r\n\r\n").unwrap();
+    let refused = h1_response(&mut BufReader::new(&stream));
+    assert_jmap_limit(&refused);
+    drop(stream);
+
+    // A JMAP upload over the share still returns 413 (not the API limit problem).
+    let mut stream = connect(addr);
+    let head = format!(
+        "POST {UPLOAD_PATH}A1/ HTTP/1.1\r\nhost: test\r\ncontent-length: {}\r\n\r\n",
         H1_SHARE + 1
     );
     stream.write_all(head.as_bytes()).unwrap();
     let refused = h1_response(&mut BufReader::new(&stream));
     assert_eq!(refused.status, 413, "{refused:?}");
     no_retry(&refused);
-
     drop(stream);
+
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http1_jmap_advertises_max_size_request_within_share_and_checks_first_call_boundary() {
+    let runtime = runtime();
+    let (server, addr) = jmap_server(&runtime, H1_SHARE);
+
+    let mut stream = connect(addr);
+    stream
+        .write_all(format!("GET {SESSION_PATH} HTTP/1.1\r\nhost: test\r\n\r\n").as_bytes())
+        .unwrap();
+    let session_resp = h1_response(&mut BufReader::new(&stream));
+    assert_eq!(session_resp.status, 200, "{session_resp:?}");
+    let session: Value = serde_json::from_slice(&session_resp.body).unwrap();
+    let advertised = session["capabilities"][CORE_CAPABILITY]["maxSizeRequest"]
+        .as_u64()
+        .unwrap() as usize;
+    assert!(advertised > 0 && advertised <= H1_SHARE, "{advertised}");
+    drop(stream);
+
+    // A request of exactly the advertised maxSizeRequest is accepted and
+    // carries the same sessionState.
+    let exact = jmap_body(advertised);
+    let mut stream = connect(addr);
+    let head = format!(
+        "POST {API_PATH} HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n",
+        exact.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&exact).unwrap();
+    let ok = h1_response(&mut BufReader::new(&stream));
+    assert_eq!(ok.status, 200, "{ok:?}");
+    let ok_json: Value = serde_json::from_slice(&ok.body).unwrap();
+    assert_eq!(ok_json["sessionState"], session["state"]);
+    drop(stream);
+
+    // Body + first call's held bytes == share succeeds; one byte more gets
+    // the RFC 8620 maxSizeRequest limit problem.
+    let fits = jmap_body(H1_SHARE - JMAP_CALL_HELD);
+    let mut stream = connect(addr);
+    let head = format!(
+        "POST {API_PATH} HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n",
+        fits.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&fits).unwrap();
+    assert_eq!(h1_response(&mut BufReader::new(&stream)).status, 200);
+    drop(stream);
+
+    let before = server.memory_refused().share;
+    let over = jmap_body(H1_SHARE - JMAP_CALL_HELD + 1);
+    let mut stream = connect(addr);
+    let head = format!(
+        "POST {API_PATH} HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n",
+        over.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&over).unwrap();
+    let refused = h1_response(&mut BufReader::new(&stream));
+    assert_jmap_limit(&refused);
+    assert!(server.memory_refused().share > before);
+    drop(stream);
+
+    wait_for("the budget to come back", || server.memory_held() == 0);
     server.shutdown();
     runtime.shutdown();
 }
@@ -376,6 +523,7 @@ impl H2 {
         let mut response = Response {
             status: 0,
             headers: Vec::new(),
+            body: Vec::new(),
         };
         loop {
             let mut head = [0u8; 9];
@@ -422,7 +570,12 @@ impl H2 {
                         return response;
                     }
                 }
-                DATA if on == stream && flags & END_STREAM != 0 => return response,
+                DATA if on == stream => {
+                    response.body.extend_from_slice(&payload);
+                    if flags & END_STREAM != 0 {
+                        return response;
+                    }
+                }
                 RST_STREAM if on == stream => panic!("stream {stream} was reset"),
                 GOAWAY => panic!("the server sent GOAWAY"),
                 _ => {}
@@ -593,6 +746,149 @@ fn over_http2_a_body_that_fits_the_share_while_the_share_is_busy_is_answered_503
     assert_eq!(stored.status, 201, "{stored:?}");
 
     drop(h2);
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+impl H2 {
+    /// Opens `stream` with arbitrary header fields and optional `END_STREAM`.
+    fn open(&mut self, stream: u32, fields: &[(&[u8], &[u8])], end: bool) {
+        let mut block = Vec::new();
+        self.encoder.encode(fields.iter().copied(), &mut block);
+        let flags = END_HEADERS | if end { END_STREAM } else { 0 };
+        frame(&mut self.io, HEADERS, flags, stream, &block);
+    }
+
+    /// Sends `bytes` on `stream` in frames of at most 16 KiB.
+    fn send_bytes(&mut self, stream: u32, bytes: &[u8], end: bool) {
+        let mut at = 0;
+        while bytes.len() - at > 16_384 {
+            self.data(stream, &bytes[at..at + 16_384], false);
+            at += 16_384;
+        }
+        self.data(stream, &bytes[at..], end);
+    }
+}
+
+#[test]
+fn over_http2_jmap_answers_limit_for_requests_over_the_share_and_accepts_advertised_size() {
+    let runtime = runtime();
+    let (server, addr) = jmap_server(&runtime, H2_SHARE);
+
+    // Declared length over the share: limit problem without reading body.
+    let mut h2 = H2::new(addr);
+    let over_len = (H2_SHARE + 1).to_string();
+    h2.open(
+        1,
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"http"),
+            (b":path", API_PATH.as_bytes()),
+            (b":authority", b"test"),
+            (b"content-type", b"application/json"),
+            (b"content-length", over_len.as_bytes()),
+        ],
+        false,
+    );
+    assert_jmap_limit(&h2.response(1));
+    assert!(server.memory_refused().share >= 1);
+    drop(h2);
+
+    // Undeclared length, one byte over the share while arriving.
+    let mut h2 = H2::new(addr);
+    h2.open(
+        1,
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"http"),
+            (b":path", API_PATH.as_bytes()),
+            (b":authority", b"test"),
+            (b"content-type", b"application/json"),
+        ],
+        false,
+    );
+    h2.body(1, H2_SHARE + 1, false);
+    assert_jmap_limit(&h2.response(1));
+    drop(h2);
+
+    // Session advertises maxSizeRequest within the share, and a request of
+    // exactly that size succeeds with the same sessionState.
+    let mut h2 = H2::new(addr);
+    h2.open(
+        1,
+        &[
+            (b":method", b"GET"),
+            (b":scheme", b"http"),
+            (b":path", SESSION_PATH.as_bytes()),
+            (b":authority", b"test"),
+        ],
+        true,
+    );
+    let session_resp = h2.response(1);
+    assert_eq!(session_resp.status, 200, "{session_resp:?}");
+    let session: Value = serde_json::from_slice(&session_resp.body).unwrap();
+    let advertised = session["capabilities"][CORE_CAPABILITY]["maxSizeRequest"]
+        .as_u64()
+        .unwrap() as usize;
+    assert!(advertised > 0 && advertised <= H2_SHARE, "{advertised}");
+    let exact = jmap_body(advertised);
+    h2.open(
+        3,
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"http"),
+            (b":path", API_PATH.as_bytes()),
+            (b":authority", b"test"),
+            (b"content-type", b"application/json"),
+        ],
+        false,
+    );
+    h2.send_bytes(3, &exact, true);
+    let ok = h2.response(3);
+    assert_eq!(ok.status, 200, "{ok:?}");
+    let ok_json: Value = serde_json::from_slice(&ok.body).unwrap();
+    assert_eq!(ok_json["sessionState"], session["state"]);
+    drop(h2);
+
+    // Body + first call's held bytes == share succeeds.
+    let mut h2 = H2::new(addr);
+    let fits = jmap_body(H2_SHARE - JMAP_CALL_HELD);
+    h2.open(
+        1,
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"http"),
+            (b":path", API_PATH.as_bytes()),
+            (b":authority", b"test"),
+            (b"content-type", b"application/json"),
+        ],
+        false,
+    );
+    h2.send_bytes(1, &fits, true);
+    assert_eq!(h2.response(1).status, 200);
+    drop(h2);
+
+    // Body + first call's held bytes == share + 1 gets the limit problem.
+    let before = server.memory_refused().share;
+    let mut h2 = H2::new(addr);
+    let over = jmap_body(H2_SHARE - JMAP_CALL_HELD + 1);
+    h2.open(
+        1,
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"http"),
+            (b":path", API_PATH.as_bytes()),
+            (b":authority", b"test"),
+            (b"content-type", b"application/json"),
+        ],
+        false,
+    );
+    h2.send_bytes(1, &over, true);
+    assert_jmap_limit(&h2.response(1));
+    assert!(server.memory_refused().share > before);
+    drop(h2);
+
     wait_for("the budget to come back", || server.memory_held() == 0);
     server.shutdown();
     runtime.shutdown();

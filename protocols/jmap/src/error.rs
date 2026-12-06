@@ -94,8 +94,12 @@ impl MethodError {
         }
     }
 
-    /// The error for a refusal by the gateway.
-    pub(crate) fn refused(code: RefusalCode, detail: &str) -> MethodError {
+    /// The error for a refusal by the gateway of a call to `method`.
+    ///
+    /// RFC 8620 defines `requestTooLarge` only for `/get` (section 5.1) and
+    /// `/set` (section 5.3); any other method refused as too large gets
+    /// `serverFail` with the refusal's detail.
+    pub(crate) fn refused(method: &str, code: RefusalCode, detail: &str) -> MethodError {
         let kind = match code {
             RefusalCode::Overloaded
             | RefusalCode::Stopped
@@ -106,7 +110,10 @@ impl MethodError {
             | RefusalCode::Unavailable
             | RefusalCode::Unknown => "serverUnavailable",
             RefusalCode::Unauthorized | RefusalCode::Forbidden => "forbidden",
-            RefusalCode::TooLarge => "requestTooLarge",
+            RefusalCode::TooLarge if method.ends_with("/get") || method.ends_with("/set") => {
+                "requestTooLarge"
+            }
+            RefusalCode::TooLarge => "serverFail",
             RefusalCode::NotFound | RefusalCode::Unsupported => "unknownMethod",
             // The application could not decode the arguments it was given.
             RefusalCode::BadMessage => "invalidArguments",
@@ -205,7 +212,7 @@ mod tests {
             RefusalCode::Unavailable,
             RefusalCode::Unknown,
         ] {
-            let error = MethodError::refused(code, "why");
+            let error = MethodError::refused("Foo/get", code, "why");
             assert_eq!(error, MethodError::new("serverUnavailable", "why"));
         }
     }
@@ -229,8 +236,46 @@ mod tests {
             (RefusalCode::Damaged, "serverFail"),
         ];
         for (code, kind) in expected {
-            let error = MethodError::refused(code, "why");
+            let error = MethodError::refused("Foo/get", code, "why");
             assert_eq!(error, MethodError::new(kind, "why"), "{code:?}");
+            let error = MethodError::refused("Foo/set", code, "why");
+            assert_eq!(error, MethodError::new(kind, "why"), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn too_large_is_request_too_large_only_for_get_and_set() {
+        for method in [
+            "Email/get",
+            "Email/set",
+            "a/b/get",
+            "a/b/set",
+            "/get",
+            "/set",
+        ] {
+            assert_eq!(
+                MethodError::refused(method, RefusalCode::TooLarge, "too many"),
+                MethodError::new("requestTooLarge", "too many"),
+                "{method}"
+            );
+        }
+        for method in [
+            "Foo/query",
+            "Foo/changes",
+            "Foo/queryChanges",
+            "Foo/copy",
+            "Foo/getAll",
+            "Foo/Get",
+            "Foo/Set",
+            "get",
+            "set",
+            "",
+        ] {
+            assert_eq!(
+                MethodError::refused(method, RefusalCode::TooLarge, "over limit"),
+                MethodError::new("serverFail", "over limit"),
+                "{method}"
+            );
         }
     }
 }

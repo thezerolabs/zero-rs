@@ -444,7 +444,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         );
         if length > limit as u64 {
             let stream = self.exchange.stream;
-            if let Some(response) = self.handler.too_large(stream, &request, gateway) {
+            if let Some(response) = self.handler.too_large(stream, &request, length, gateway) {
                 self.turn_down(response, true, conn, gateway, now);
                 return;
             }
@@ -524,11 +524,14 @@ impl<H: HttpHandler> H1Carrier<H> {
                     Err(reject) => {
                         if reject.status == 413 {
                             let (stream, head) = (self.exchange.stream, &incoming.request);
-                            if let Some(response) = self.handler.too_large(stream, head, gateway) {
+                            let bytes = (incoming.limit as u64).saturating_add(1);
+                            if let Some(response) =
+                                self.handler.too_large(stream, head, bytes, gateway)
+                            {
                                 self.turn_down(response, true, conn, gateway, now);
                                 return true;
                             }
-                            count_too_large(gateway.budget(), incoming.limit as u64 + 1);
+                            count_too_large(gateway.budget(), bytes);
                         }
                         self.reject(reject, self.exchange.head_only, gateway);
                         return true;

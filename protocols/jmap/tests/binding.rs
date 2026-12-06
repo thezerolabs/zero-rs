@@ -1206,6 +1206,33 @@ fn every_refusal_has_its_error() {
 }
 
 #[test]
+fn too_large_is_request_too_large_only_for_get_and_set() {
+    let body = r#"[
+        ["Foo/get", {"accountId": "A1"}, "c0"],
+        ["Foo/set", {"accountId": "A1"}, "c1"],
+        ["Foo/query", {"accountId": "A1"}, "c2"],
+        ["Foo/changes", {"accountId": "A1"}, "c3"],
+        ["Foo/queryChanges", {"accountId": "A1"}, "c4"],
+        ["Foo/copy", {"accountId": "A1"}, "c5"]
+    ]"#;
+    let outcome = exchange(&binding(), calls(body), |_| {
+        refused(RefusalCode::TooLarge, "too many items")
+    });
+    assert_eq!(outcome.messages.len(), 6);
+    assert_eq!(
+        outcome.responses(),
+        vec![
+            json!(["error", {"type": "requestTooLarge", "description": "too many items"}, "c0"]),
+            json!(["error", {"type": "requestTooLarge", "description": "too many items"}, "c1"]),
+            json!(["error", {"type": "serverFail", "description": "too many items"}, "c2"]),
+            json!(["error", {"type": "serverFail", "description": "too many items"}, "c3"]),
+            json!(["error", {"type": "serverFail", "description": "too many items"}, "c4"]),
+            json!(["error", {"type": "serverFail", "description": "too many items"}, "c5"]),
+        ]
+    );
+}
+
+#[test]
 fn a_rejection_with_a_type_is_the_error() {
     let body = r#"[["Foo/set", {"accountId": "A1"}, "c1"]]"#;
     for rejection in [

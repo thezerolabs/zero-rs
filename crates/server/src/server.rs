@@ -905,13 +905,23 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             edge_health.clone(),
         ));
         let plain: Arc<dyn HttpBinding> = Arc::new(PlainBinding::new(config.plain.clone()));
+        let least_share = config.share().min(config.memory_budget);
+        let bindings: Vec<Arc<dyn HttpBinding>> = self
+            .bindings
+            .iter()
+            .map(|binding| {
+                binding
+                    .with_share(least_share)
+                    .unwrap_or_else(|| binding.clone())
+            })
+            .collect();
         let router_with = |metrics: Option<&Arc<dyn HttpBinding>>,
                            admin: Option<&Arc<dyn HttpBinding>>| {
             let mut router = Router::new().mount(health.clone());
             for binding in metrics.into_iter().chain(admin) {
                 router = router.mount(binding.clone());
             }
-            for binding in &self.bindings {
+            for binding in &bindings {
                 router = router.mount(binding.clone());
             }
             Arc::new(router.mount(plain.clone()))

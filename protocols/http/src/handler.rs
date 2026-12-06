@@ -108,21 +108,26 @@ pub trait HttpHandler: Send {
     }
 
     /// The body of a request let through at its head is larger than the
-    /// limit on it: the length the head declares, or what has arrived of
-    /// it, is more than the framing layer takes. An answer takes the place
-    /// of the 413 the framing layer would send, and goes out as an answer
-    /// from [`HttpHandler::head`] does, with no more of the body read; a
-    /// caller the gateway's checks refuse is told so rather than told of a
-    /// limit. `None` lets the 413 go out. `head` has an empty body.
+    /// limit on it: `bytes` (the length the head declares, or what has
+    /// arrived of it) is more than the framing layer takes. An answer takes
+    /// the place of the 413 the framing layer would send, and goes out as an
+    /// answer from [`HttpHandler::head`] does, with no more of the body
+    /// read: a caller the gateway's checks refuse is told so rather than
+    /// told of a limit (with nothing counted on the budget), and a binding
+    /// may give its own answer when `bytes` is larger than the connection's
+    /// whole share of the memory budget (counting the refusal with
+    /// [`count_too_large`]). `None` lets the framing layer count the refusal
+    /// and send 413. `head` has an empty body.
     ///
     /// The default lets the 413 go out.
     fn too_large(
         &mut self,
         stream: u64,
         head: &HttpRequest,
+        bytes: u64,
         gateway: &mut dyn Dispatch,
     ) -> Option<HttpResponse> {
-        let _ = (stream, head, gateway);
+        let _ = (stream, head, bytes, gateway);
         None
     }
 

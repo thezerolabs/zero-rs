@@ -78,7 +78,10 @@ pub struct JmapConfig {
     pub max_concurrent_upload: u64,
     /// `maxSizeRequest`: the largest request to the API endpoint, in bytes.
     /// It is also what the result references of one request may read and
-    /// copy in total.
+    /// copy in total. When the connection's guaranteed least memory share
+    /// is smaller than twice this value, the Session advertises half that
+    /// share instead so requests up to the advertised size fit alongside
+    /// their call names and ids.
     pub max_size_request: usize,
     /// `maxConcurrentRequests`: API requests at once. Only announced.
     pub max_concurrent_requests: u64,

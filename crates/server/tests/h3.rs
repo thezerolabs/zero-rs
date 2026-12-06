@@ -1745,3 +1745,147 @@ fn eleven_http3_resets_close_nothing_under_the_default_limit_or_spread_beyond_th
         runtime.shutdown();
     }
 }
+
+#[test]
+fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_advertised_size() {
+    const SHARE: usize = 40_000;
+    const CALL_HELD: usize = "Foo/get".len() + "c0".len();
+    let jmap_body = |len: usize| {
+        let prefix = format!(
+            r#"{{"using":["{}"],"methodCalls":[["Foo/get",{{"accountId":"A1","pad":""#,
+            zr_jmap::CORE_CAPABILITY
+        );
+        let suffix = r#""},"c0"]]}"#;
+        let pad = len - prefix.len() - suffix.len();
+        let body = format!("{prefix}{}{suffix}", "x".repeat(pad));
+        assert_eq!(body.len(), len);
+        body.into_bytes()
+    };
+    let assert_limit = |response: &Response| {
+        assert_eq!(response.status, 400, "{response:?}");
+        assert_eq!(
+            response.header("content-type"),
+            Some("application/problem+json"),
+            "{response:?}"
+        );
+        assert_eq!(response.header("retry-after"), None, "{response:?}");
+        assert_eq!(response.header("zr-retry-after-ms"), None, "{response:?}");
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["type"], "urn:ietf:params:jmap:error:limit", "{body}");
+        assert_eq!(body["limit"], "maxSizeRequest", "{body}");
+        assert_eq!(body["status"], 400, "{body}");
+        assert!(body["detail"].is_string(), "{body}");
+    };
+
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .binding(Arc::new(zr_jmap::JmapBinding::new(
+            zr_jmap::JmapConfig::default(),
+        )))
+        .configure(|c| {
+            c.memory_budget = 1 << 20;
+            c.connection_share = Some(SHARE);
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http3).unwrap();
+    let mut h3 = H3::connect(addr);
+
+    // Declared length over the share: limit problem without reading body.
+    let over_len = (SHARE + 1).to_string();
+    let stream = h3.open_with(
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", zr_jmap::API_PATH.as_bytes()),
+            (b"content-type", b"application/json"),
+            (b"content-length", over_len.as_bytes()),
+        ],
+        b"",
+        false,
+    );
+    assert_limit(&h3.response(stream));
+    assert!(server.memory_refused().share >= 1);
+
+    // Undeclared length over the share while arriving.
+    let stream = h3.open_with(
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", zr_jmap::API_PATH.as_bytes()),
+            (b"content-type", b"application/json"),
+        ],
+        &vec![b' '; SHARE + 1],
+        false,
+    );
+    assert_limit(&h3.response(stream));
+
+    // Session advertises maxSizeRequest within the share, and a request of
+    // exactly that size succeeds with the same sessionState.
+    let session_resp = h3.request("GET", zr_jmap::SESSION_PATH, "");
+    assert_eq!(session_resp.status, 200, "{session_resp:?}");
+    let session: serde_json::Value = serde_json::from_slice(&session_resp.body).unwrap();
+    let advertised = session["capabilities"][zr_jmap::CORE_CAPABILITY]["maxSizeRequest"]
+        .as_u64()
+        .unwrap() as usize;
+    assert!(advertised > 0 && advertised <= SHARE, "{advertised}");
+    let exact = jmap_body(advertised);
+    let stream = h3.open_with(
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", zr_jmap::API_PATH.as_bytes()),
+            (b"content-type", b"application/json"),
+        ],
+        &exact,
+        true,
+    );
+    let ok = h3.response(stream);
+    assert_eq!(ok.status, 200, "{ok:?}");
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
+    assert_eq!(ok_json["sessionState"], session["state"]);
+    h3.until("budget back", |_| server.memory_held() == 0);
+
+    // Body + first call's held bytes == share succeeds; one byte more gets
+    // the limit problem.
+    let fits = jmap_body(SHARE - CALL_HELD);
+    let stream = h3.open_with(
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", zr_jmap::API_PATH.as_bytes()),
+            (b"content-type", b"application/json"),
+        ],
+        &fits,
+        true,
+    );
+    assert_eq!(h3.response(stream).status, 200);
+    h3.until("budget back", |_| server.memory_held() == 0);
+
+    let before = server.memory_refused().share;
+    let over = jmap_body(SHARE - CALL_HELD + 1);
+    let stream = h3.open_with(
+        &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", zr_jmap::API_PATH.as_bytes()),
+            (b"content-type", b"application/json"),
+        ],
+        &over,
+        true,
+    );
+    assert_limit(&h3.response(stream));
+    assert!(server.memory_refused().share > before);
+    h3.until("budget back", |_| server.memory_held() == 0);
+
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}

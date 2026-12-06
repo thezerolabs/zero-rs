@@ -712,6 +712,14 @@ fn said(name: &str, arguments: &Value) -> Said {
         2 => Said::Words("no such thing"),
         3 => {
             let (code, kind) = REFUSALS[rng.below(REFUSALS.len())];
+            let kind = if code == RefusalCode::TooLarge
+                && !name.ends_with("/get")
+                && !name.ends_with("/set")
+            {
+                "serverFail"
+            } else {
+                kind
+            };
             Said::Refusal(code, kind)
         }
         _ => Said::Object(any_object(&mut rng, 3)),

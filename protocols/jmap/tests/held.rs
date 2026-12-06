@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zero_rs_jmap::{JmapBinding, JmapConfig};
+use serde_json::Value;
+use zero_rs_jmap::{CORE_CAPABILITY, JmapBinding, JmapConfig, SESSION_PATH};
 use zr_core::{Lsn, Position};
 use zr_gateway::testing::Recorder;
 use zr_gateway::{Budget, Charge, ConnInfo, Outbound, Reply};
@@ -210,31 +211,61 @@ fn calls_the_budget_has_no_room_for_are_answered_server_unavailable() {
     assert_eq!(gateway.budget.used(), 0);
 }
 
+/// Asserts that `response` is the RFC 8620 `limit` problem naming
+/// `maxSizeRequest` (status 400) with no retry headers.
+fn assert_max_size_request_limit(response: &zr_http::HttpResponse) {
+    assert_eq!(response.status, 400, "{response:?}");
+    assert_eq!(
+        response.headers.get_str("content-type"),
+        Some("application/problem+json"),
+        "{response:?}"
+    );
+    assert_eq!(response.headers.get_str("retry-after"), None);
+    assert_eq!(response.headers.get_str("zr-retry-after-ms"), None);
+    let body: Value = serde_json::from_slice(&response.body).expect("problem JSON");
+    assert_eq!(body["type"], "urn:ietf:params:jmap:error:limit", "{body}");
+    assert_eq!(body["limit"], "maxSizeRequest", "{body}");
+    assert_eq!(body["status"], 400, "{body}");
+    assert!(body["detail"].is_string(), "{body}");
+}
+
 #[test]
-fn a_later_call_that_could_never_fit_the_share_is_answered_request_too_large() {
-    let request = api(3);
-    let body_len = request.body.len();
-    let reply = Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(1000)));
-    let one = reply.len() + "Foo/set".len() + "c0".len();
-    // A whole share with room for the body and one reply, not two: the
-    // third call could never be made, so it is not one to try again.
-    let (mut handler, mut gateway) = handler(body_len + one + one / 2);
-    let mut out = Vec::new();
-    handler.request(1, request, &mut gateway, &mut out);
-    assert!(answer(&mut handler, &mut gateway, &reply).is_empty());
-    let (status, text) = response(&answer(&mut handler, &mut gateway, &reply));
-    assert!(gateway.messages.is_empty(), "the third call is not made");
-    assert_eq!(status, 200);
-    assert!(text.contains(r#"["Foo/set",{"pad""#), "{text}");
-    assert!(
-        text.contains(r#""c1"],["error",{"type":"requestTooLarge""#),
-        "{text}"
-    );
-    assert!(
-        text.contains("the request is larger than its connection may hold"),
-        "{text}"
-    );
-    assert_eq!(gateway.budget.used(), 0);
+fn a_later_call_that_could_never_fit_the_share_is_answered_server_fail() {
+    for method in ["Foo/set", "Foo/get", "Foo/query"] {
+        let calls: Vec<String> = (0..3)
+            .map(|i| format!(r#"["{method}",{{"accountId":"A1"}},"c{i}"]"#))
+            .collect();
+        let body = format!(
+            r#"{{"using":["urn:ietf:params:jmap:core"],"methodCalls":[{}]}}"#,
+            calls.join(",")
+        );
+        let mut request = HttpRequest::new(Version::H2, "POST", "/jmap/api");
+        request.headers.push("content-type", "application/json");
+        request.body = Bytes::from(body);
+        let body_len = request.body.len();
+        let reply = Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(1000)));
+        let one = reply.len() + method.len() + "c0".len();
+        // A whole share with room for the body and one reply, not two: the
+        // third call could never be made, so it is answered serverFail even
+        // for /get and /set, not requestTooLarge.
+        let (mut handler, mut gateway) = handler(body_len + one + one / 2);
+        let mut out = Vec::new();
+        handler.request(1, request, &mut gateway, &mut out);
+        assert!(answer(&mut handler, &mut gateway, &reply).is_empty());
+        let (status, text) = response(&answer(&mut handler, &mut gateway, &reply));
+        assert!(gateway.messages.is_empty(), "the third call is not made");
+        assert_eq!(status, 200);
+        assert!(text.contains(&format!(r#"["{method}",{{"pad""#)), "{text}");
+        assert!(
+            text.contains(r#""c1"],["error",{"type":"serverFail""#),
+            "{method}: {text}"
+        );
+        assert!(
+            text.contains("the request is larger than its connection may hold"),
+            "{method}: {text}"
+        );
+        assert_eq!(gateway.budget.used(), 0);
+    }
 }
 
 /// The one response in `out`, whole.
@@ -265,17 +296,14 @@ fn a_request_whose_body_finds_no_room_is_answered_503_as_a_whole_with_a_retry() 
 }
 
 #[test]
-fn a_request_whose_body_is_larger_than_all_the_budget_is_answered_413_as_a_whole() {
+fn a_request_whose_body_is_larger_than_all_the_budget_is_answered_limit_as_a_whole() {
     let request = api(3);
     let body_len = request.body.len();
     let (mut handler, mut gateway) = handler(body_len - 1);
     let mut out = Vec::new();
     handler.request(1, request, &mut gateway, &mut out);
     assert!(gateway.messages.is_empty(), "no call is made");
-    let response = whole(&out);
-    assert_eq!(response.status, 413, "{response:?}");
-    assert_eq!(response.headers.get_str("retry-after"), None);
-    assert_eq!(response.headers.get_str("zr-retry-after-ms"), None);
+    assert_max_size_request_limit(whole(&out));
     assert_eq!(gateway.budget.used(), 0);
 }
 
@@ -297,19 +325,12 @@ fn a_request_whose_calls_could_never_fit_the_share_is_too_large_and_one_that_cou
     assert_eq!(g.messages.len(), 1, "the first call waits");
     assert_eq!(g.budget.used(), need);
 
-    // One byte less could never hold it: 413, with no time to try again.
+    // One byte less could never hold it: limit problem naming maxSizeRequest,
+    // with no time to try again.
     let (mut h, mut g) = handler(need - 1);
     let mut out = Vec::new();
     h.request(1, api(4), &mut g, &mut out);
-    let (status, _) = response(&out);
-    assert_eq!(status, 413, "{out:?}");
-    let HttpOut::Response {
-        response: whole, ..
-    } = &out[0]
-    else {
-        unreachable!()
-    };
-    assert_eq!(whole.headers.get_str("retry-after"), None);
+    assert_max_size_request_limit(whole(&out));
     assert!(g.messages.is_empty());
     assert_eq!(g.budget.used(), 0);
 
@@ -331,4 +352,161 @@ fn a_request_whose_calls_could_never_fit_the_share_is_too_large_and_one_that_cou
     assert_eq!(whole.headers.get_str("retry-after"), Some("1"));
     assert!(g.messages.is_empty());
     assert_eq!(g.budget.used(), 1);
+}
+
+/// Builds a `POST /jmap/api` request for `method` with a padded argument so
+/// that its body length is exactly `len` bytes.
+fn padded_request(method: &str, len: usize) -> HttpRequest {
+    let prefix = format!(
+        r#"{{"using":["{CORE_CAPABILITY}"],"methodCalls":[["{method}",{{"accountId":"A1","pad":""#
+    );
+    let suffix = r#""},"c0"]]}"#;
+    let pad = len
+        .checked_sub(prefix.len() + suffix.len())
+        .expect("len fits envelope");
+    let body = format!("{prefix}{}{suffix}", "x".repeat(pad));
+    assert_eq!(body.len(), len);
+    let mut request = HttpRequest::new(Version::H2, "POST", "/jmap/api");
+    request.headers.push("content-type", "application/json");
+    request.body = Bytes::from(body);
+    request
+}
+
+#[test]
+fn session_advertises_max_size_request_within_share_and_exact_size_fits() {
+    let share = 10_000;
+    let (mut h, mut g) = handler(share);
+    let mut out = Vec::new();
+    h.request(
+        1,
+        HttpRequest::new(Version::H2, "GET", SESSION_PATH),
+        &mut g,
+        &mut out,
+    );
+    let session_resp = whole(&out);
+    assert_eq!(session_resp.status, 200);
+    let session: Value = serde_json::from_slice(&session_resp.body).unwrap();
+    let advertised = session["capabilities"][CORE_CAPABILITY]["maxSizeRequest"]
+        .as_u64()
+        .unwrap() as usize;
+    assert!(
+        advertised > 0 && advertised <= share,
+        "advertised={advertised}"
+    );
+
+    // A normal request of exactly the advertised size fits and matches
+    // the advertised session state.
+    let mut out = Vec::new();
+    h.request(3, padded_request("Foo/get", advertised), &mut g, &mut out);
+    assert!(out.is_empty(), "the call is submitted: {out:?}");
+    let (status, text) = response(&answer(&mut h, &mut g, &Bytes::from_static(b"{}")));
+    assert_eq!(status, 200);
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reply["sessionState"], session["state"]);
+
+    // Even a request of the exact advertised size whose method name takes
+    // almost the whole body fits alongside its body.
+    let empty = format!(
+        r#"{{"using":["{CORE_CAPABILITY}"],"methodCalls":[["",{{"accountId":"A1"}},"c0"]]}}"#
+    );
+    let pad_name = "m".repeat(advertised - empty.len());
+    let body = format!(
+        r#"{{"using":["{CORE_CAPABILITY}"],"methodCalls":[["{pad_name}",{{"accountId":"A1"}},"c0"]]}}"#
+    );
+    assert_eq!(body.len(), advertised);
+    let mut request = HttpRequest::new(Version::H2, "POST", "/jmap/api");
+    request.headers.push("content-type", "application/json");
+    request.body = Bytes::from(body);
+    let mut out = Vec::new();
+    h.request(5, request, &mut g, &mut out);
+    assert!(out.is_empty(), "the long-name call is submitted: {out:?}");
+    let (status, _) = response(&answer(&mut h, &mut g, &Bytes::from_static(b"{}")));
+    assert_eq!(status, 200);
+    assert_eq!(g.budget.used(), 0);
+}
+
+#[test]
+fn session_advertises_max_size_request_within_least_share_when_shares_vary() {
+    let least = 4_000;
+    let large = 40_000;
+    for per_caller in [false, true] {
+        let config = JmapConfig {
+            session_per_caller: per_caller,
+            ..JmapConfig::default()
+        };
+        let router = Arc::new(Router::new().mount(Arc::new(JmapBinding::new(config))));
+        // This connection currently has a large share, while another
+        // connection under load or for another tenant may get only `least`.
+        let mut big =
+            GatewayHandler::new(router.clone(), WebLimits::default(), ConnInfo::memory(1))
+                .with_min_share(least);
+        let mut big_gw = Recorder::new();
+        big_gw.budget = Budget::new(large);
+        let mut out = Vec::new();
+        big.request(
+            1,
+            HttpRequest::new(Version::H2, "GET", SESSION_PATH),
+            &mut big_gw,
+            &mut out,
+        );
+        if per_caller {
+            out = answer(
+                &mut big,
+                &mut big_gw,
+                &Bytes::from_static(br#"{"username":"alice"}"#),
+            );
+        }
+        let session: Value = serde_json::from_slice(&whole(&out).body).unwrap();
+        let advertised = session["capabilities"][CORE_CAPABILITY]["maxSizeRequest"]
+            .as_u64()
+            .unwrap() as usize;
+        assert!(
+            advertised > 0 && advertised <= least,
+            "per_caller={per_caller} advertised={advertised}"
+        );
+
+        // Sending a request of the advertised size on a connection whose
+        // share is only `least` succeeds and carries the same sessionState.
+        let mut small = GatewayHandler::new(router, WebLimits::default(), ConnInfo::memory(2))
+            .with_min_share(least);
+        let mut small_gw = Recorder::new();
+        small_gw.budget = Budget::new(least);
+        let mut out = Vec::new();
+        small.request(
+            1,
+            padded_request("Foo/get", advertised),
+            &mut small_gw,
+            &mut out,
+        );
+        assert!(out.is_empty(), "fits least share: {out:?}");
+        let (status, text) = response(&answer(
+            &mut small,
+            &mut small_gw,
+            &Bytes::from_static(b"{}"),
+        ));
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reply["sessionState"], session["state"]);
+    }
+}
+
+#[test]
+fn with_min_share_keeps_the_smallest_share_given() {
+    let binding = JmapBinding::new(JmapConfig::default())
+        .with_min_share(20_000)
+        .with_min_share(40_000);
+    let Step::Judge { state, .. } = binding.start(
+        HttpRequest::new(Version::H2, "GET", SESSION_PATH),
+        &ConnInfo::memory(1),
+    ) else {
+        panic!("judges session");
+    };
+    let Step::Respond(resp) = binding.resume(state, Reply::Signalled) else {
+        panic!("responds with session");
+    };
+    let session: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(
+        session["capabilities"][CORE_CAPABILITY]["maxSizeRequest"],
+        10_000
+    );
 }

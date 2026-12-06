@@ -33,14 +33,56 @@ pub(crate) fn build(config: &JmapConfig, api_path: &str) -> (String, String) {
         Value::from(url(base, &config.event_source_url)),
     );
     let state = if config.state.is_empty() {
-        // Made from all the rest, so that it changes when any of it does.
-        let rest = Value::Object(session.clone()).to_string();
-        format!("{:016x}", hash64(rest.as_bytes()))
+        state_of(&session)
     } else {
         config.state.clone()
     };
     session.insert("state".to_string(), Value::from(state.as_str()));
     (Value::Object(session).to_string(), state)
+}
+
+/// Rewrites `maxSizeRequest` in a built Session object `session` to
+/// `max_size_request`, keeping its `state` when `fixed_state` is true and
+/// otherwise hashing the updated object just as [`build`] does.
+pub(crate) fn with_max_size_request(
+    session: &[u8],
+    max_size_request: usize,
+    fixed_state: bool,
+) -> (String, String) {
+    let mut object = match serde_json::from_slice(session) {
+        Ok(Value::Object(object)) => object,
+        _ => JsonObject::new(),
+    };
+    let previous = object.remove("state");
+    if let Some(core) = object
+        .get_mut("capabilities")
+        .and_then(Value::as_object_mut)
+        .and_then(|caps| caps.get_mut(CORE_CAPABILITY))
+        .and_then(Value::as_object_mut)
+    {
+        core.insert(
+            "maxSizeRequest".to_string(),
+            Value::from(wide(max_size_request).min(MAX_UNSIGNED)),
+        );
+    }
+    let state = if fixed_state {
+        previous
+            .as_ref()
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        state_of(&object)
+    };
+    object.insert("state".to_string(), Value::from(state.as_str()));
+    (Value::Object(object).to_string(), state)
+}
+
+/// The `state` made from all the other members of a Session object, so that
+/// it changes when any of them does.
+fn state_of(session: &JsonObject) -> String {
+    let rest = Value::Object(session.clone()).to_string();
+    format!("{:016x}", hash64(rest.as_bytes()))
 }
 
 /// A URL of the Session object: one that starts with a slash is a path on
@@ -445,5 +487,29 @@ mod tests {
         let session = session(&config);
         assert_eq!(session["username"], "a \"quoted\" name\n");
         assert_eq!(session["accounts"]["id\"1"]["name"], "back\\slash");
+    }
+
+    #[test]
+    fn rewriting_max_size_request_matches_building_with_it() {
+        for fixed in ["", "fixed-state"] {
+            let base = JmapConfig {
+                state: fixed.to_string(),
+                username: "alice".to_string(),
+                max_size_request: 10_000_000,
+                ..JmapConfig::default()
+            };
+            let (raw, _) = build(&base, "/jmap/api");
+            for capped in [0, 1, 20_000, usize::MAX] {
+                let rebuilt = with_max_size_request(raw.as_bytes(), capped, !fixed.is_empty());
+                let direct = build(
+                    &JmapConfig {
+                        max_size_request: capped,
+                        ..base.clone()
+                    },
+                    "/jmap/api",
+                );
+                assert_eq!(rebuilt, direct, "fixed={fixed:?} capped={capped}");
+            }
+        }
     }
 }

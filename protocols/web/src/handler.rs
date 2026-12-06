@@ -40,10 +40,12 @@
 //! goes away, and asks again before each step that waits, since what is
 //! kept grows with each reply. A step the budget has no room for is not
 //! carried out. Where it is the first, nothing has been done yet, and the
-//! request is answered as a whole: 413 where the share could never hold
+//! request is answered as a whole: as the binding gives via
+//! [`HttpBinding::over_share`] or else 413 where the share could never hold
 //! it, and otherwise 503 with a second to wait. A later step is the
-//! binding's to answer, as it does when the gateway turns a step down: it
-//! is told it was refused as too large or as overloaded, by the same rule.
+//! binding's to answer, as it does when the gateway turns a step down: via
+//! [`HttpBinding::resume_over_share`] where the share could never hold it,
+//! and otherwise refused as overloaded.
 //! The events an event stream is pushed before its response begins are
 //! held to [`GatewayHandler::with_max_pending_events`] and charged the same
 //! way.
@@ -63,10 +65,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use zr_core::{Lsn, Nanos, Position, Refusal, RefusalCode};
-use zr_gateway::{Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
+use zr_gateway::{Budget, Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
 use zr_http::{
     EventStream, Filtered, HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, Lagging,
-    MAX_EVENT_ID, State, Step, Version, WsAction, WsSession, event_id,
+    MAX_EVENT_ID, State, Step, Version, WsAction, WsSession, count_too_large, event_id,
 };
 
 use crate::error::{error_response, refusal_name, refusal_response};
@@ -173,6 +175,10 @@ struct Route {
 struct Origin {
     /// The HTTP version it arrived over.
     version: Version,
+    /// Its HTTP method.
+    method: Bytes,
+    /// Its path.
+    path: Bytes,
     /// Whether it arrived as early data.
     early: bool,
     /// The fields of a WebSocket opening handshake, if it asked for one.
@@ -228,6 +234,8 @@ impl Origin {
         });
         Origin {
             version: request.version,
+            method: request.method.clone(),
+            path: request.path.clone(),
             early: request.early,
             handshake,
             body: request.body.len(),
@@ -524,16 +532,34 @@ fn hold(origin: &mut Origin, bytes: usize, gateway: &dyn Dispatch) -> Result<(),
     }
 }
 
+/// The answer to a request refused as a whole before any step has waited:
+/// [`HttpBinding::over_share`] when the refusal is for exceeding the whole
+/// share, else [`HttpBinding::refused`] or the HTTP layer's own.
+fn whole_refused_for(
+    binding: &dyn HttpBinding,
+    head: &HttpRequest,
+    refusal: &Refusal,
+) -> HttpResponse {
+    if refusal.code == RefusalCode::TooLarge
+        && let Some(response) = binding.over_share(head)
+    {
+        return response;
+    }
+    binding
+        .refused(head, refusal)
+        .unwrap_or_else(|| refusal_response(refusal))
+}
+
 /// The answer to a request whose first step the memory budget cannot hold,
 /// as its binding gives it or else the HTTP layer's own. The request is the
-/// binding's by then, so the head it is shown says only how the request
-/// came: its version and whether it was early data.
+/// binding's by then, so the head it is shown carries its version, method,
+/// path and whether it was early data.
 fn whole_refused(binding: &dyn HttpBinding, origin: &Origin, refusal: &Refusal) -> HttpResponse {
     let mut head = HttpRequest::new(origin.version, "", "");
+    head.method = origin.method.clone();
+    head.path = origin.path.clone();
     head.early = origin.early;
-    binding
-        .refused(&head, refusal)
-        .unwrap_or_else(|| refusal_response(refusal))
+    whole_refused_for(binding, &head, refusal)
 }
 
 /// The refusal for a full table.
@@ -645,6 +671,9 @@ pub struct GatewayHandler {
     /// The most an event stream holds of the events pushed before its
     /// response begins, in bytes.
     max_pending_events: usize,
+    /// The guaranteed least memory share a connection may receive, when
+    /// connection shares vary by tenant or by load.
+    min_share: Option<usize>,
     /// The binding found for each request whose head has been let in and
     /// whose body has not arrived yet, by stream, with the fingerprint of
     /// that head. At most [`WebLimits::max_exchanges`] of them.
@@ -749,6 +778,7 @@ impl GatewayHandler {
             ids: Vec::new(),
             filtered: Vec::new(),
             max_pending_events: MAX_PENDING_EVENTS,
+            min_share: None,
             admitted: BTreeMap::new(),
             key: RandomState::new().hash_one(0x7a72_u64),
         }
@@ -776,6 +806,24 @@ impl GatewayHandler {
     pub fn with_max_pending_events(mut self, bytes: usize) -> GatewayHandler {
         self.max_pending_events = bytes;
         self
+    }
+
+    /// Sets the guaranteed least share of the memory budget, in bytes, that
+    /// a connection may receive when shares vary by tenant or by load.
+    /// Bindings that advertise a request size limit stay within the lesser
+    /// of this value and the connection's own budget limit.
+    pub fn with_min_share(mut self, bytes: usize) -> GatewayHandler {
+        self.min_share = Some(bytes);
+        self
+    }
+
+    /// The guaranteed least share for a request against `budget`.
+    fn least_share(&self, budget: &Budget) -> Option<usize> {
+        match (self.min_share, budget.limit()) {
+            (Some(min), Some(limit)) => Some(min.min(limit)),
+            (Some(min), None) => Some(min),
+            (None, limit) => limit,
+        }
     }
 
     /// The origin policy requests are checked against.
@@ -869,30 +917,34 @@ impl GatewayHandler {
                 }
                 Step::Submit { mut message, state } => {
                     let held = charge(&*binding, &state, &mut origin, gateway);
-                    if !origin.waited
-                        && let Err(refusal) = &held
-                    {
-                        out.push(HttpOut::Response {
-                            stream,
-                            response: whole_refused(&*binding, &origin, refusal),
-                        });
-                        return;
+                    if let Err(refusal) = held {
+                        if !origin.waited {
+                            out.push(HttpOut::Response {
+                                stream,
+                                response: whole_refused(&*binding, &origin, &refusal),
+                            });
+                            return;
+                        }
+                        if refusal.code == RefusalCode::TooLarge {
+                            step = binding.resume_over_share(state, refusal);
+                            continue;
+                        }
+                        step = binding.resume(state, Reply::Refused(refusal));
+                        continue;
                     }
-                    let asked = held
-                        .and_then(|()| self.reserve(stream))
-                        .and_then(|request| {
-                            message.request = request;
-                            message.early |= origin.early;
-                            let subscription = (message.kind == Kind::Subscribe)
-                                .then(|| Subscription::of(&message));
-                            match gateway.submit(message) {
-                                Ok(()) => Ok((request, subscription)),
-                                Err(refusal) => {
-                                    self.requests.remove(&request);
-                                    Err(refusal)
-                                }
+                    let asked = self.reserve(stream).and_then(|request| {
+                        message.request = request;
+                        message.early |= origin.early;
+                        let subscription =
+                            (message.kind == Kind::Subscribe).then(|| Subscription::of(&message));
+                        match gateway.submit(message) {
+                            Ok(()) => Ok((request, subscription)),
+                            Err(refusal) => {
+                                self.requests.remove(&request);
+                                Err(refusal)
                             }
-                        });
+                        }
+                    });
                     (state, asked)
                 }
                 Step::Judge { mut message, state } => {
@@ -911,28 +963,32 @@ impl GatewayHandler {
                     state,
                 } => {
                     let held = charge(&*binding, &state, &mut origin, gateway);
-                    if !origin.waited
-                        && let Err(refusal) = &held
-                    {
-                        out.push(HttpOut::Response {
-                            stream,
-                            response: whole_refused(&*binding, &origin, refusal),
-                        });
-                        return;
+                    if let Err(refusal) = held {
+                        if !origin.waited {
+                            out.push(HttpOut::Response {
+                                stream,
+                                response: whole_refused(&*binding, &origin, &refusal),
+                            });
+                            return;
+                        }
+                        if refusal.code == RefusalCode::TooLarge {
+                            step = binding.resume_over_share(state, refusal);
+                            continue;
+                        }
+                        step = binding.resume(state, Reply::Refused(refusal));
+                        continue;
                     }
-                    let asked = held
-                        .and_then(|()| self.reserve(stream))
-                        .and_then(|request| {
-                            let mut ask = Message::store_blob(request).with_credential(credential);
-                            ask.early = origin.early;
-                            match gateway.store_blob(ask, data) {
-                                Ok(()) => Ok((request, None)),
-                                Err(refusal) => {
-                                    self.requests.remove(&request);
-                                    Err(refusal)
-                                }
+                    let asked = self.reserve(stream).and_then(|request| {
+                        let mut ask = Message::store_blob(request).with_credential(credential);
+                        ask.early = origin.early;
+                        match gateway.store_blob(ask, data) {
+                            Ok(()) => Ok((request, None)),
+                            Err(refusal) => {
+                                self.requests.remove(&request);
+                                Err(refusal)
                             }
-                        });
+                        }
+                    });
                     (state, asked)
                 }
                 Step::LoadBlob {
@@ -941,28 +997,32 @@ impl GatewayHandler {
                     state,
                 } => {
                     let held = charge(&*binding, &state, &mut origin, gateway);
-                    if !origin.waited
-                        && let Err(refusal) = &held
-                    {
-                        out.push(HttpOut::Response {
-                            stream,
-                            response: whole_refused(&*binding, &origin, refusal),
-                        });
-                        return;
+                    if let Err(refusal) = held {
+                        if !origin.waited {
+                            out.push(HttpOut::Response {
+                                stream,
+                                response: whole_refused(&*binding, &origin, &refusal),
+                            });
+                            return;
+                        }
+                        if refusal.code == RefusalCode::TooLarge {
+                            step = binding.resume_over_share(state, refusal);
+                            continue;
+                        }
+                        step = binding.resume(state, Reply::Refused(refusal));
+                        continue;
                     }
-                    let asked = held
-                        .and_then(|()| self.reserve(stream))
-                        .and_then(|request| {
-                            let mut ask = Message::load_blob(request).with_credential(credential);
-                            ask.early = origin.early;
-                            match gateway.load_blob(ask, blob) {
-                                Ok(()) => Ok((request, None)),
-                                Err(refusal) => {
-                                    self.requests.remove(&request);
-                                    Err(refusal)
-                                }
+                    let asked = self.reserve(stream).and_then(|request| {
+                        let mut ask = Message::load_blob(request).with_credential(credential);
+                        ask.early = origin.early;
+                        match gateway.load_blob(ask, blob) {
+                            Ok(()) => Ok((request, None)),
+                            Err(refusal) => {
+                                self.requests.remove(&request);
+                                Err(refusal)
                             }
-                        });
+                        }
+                    });
                     (state, asked)
                 }
             };
@@ -1850,13 +1910,11 @@ impl GatewayHandler {
         if body > 0
             && let Err(refusal) = hold(&mut origin, body, gateway)
         {
-            let response = binding
-                .refused(&request, &refusal)
-                .unwrap_or_else(|| refusal_response(&refusal));
+            let response = whole_refused_for(&*binding, &request, &refusal);
             out.push(HttpOut::Response { stream, response });
             return;
         }
-        let step = binding.start(request, &self.conn);
+        let step = binding.start_in(request, &self.conn, self.least_share(gateway.budget()));
         self.advance(stream, binding, step, origin, gateway, out);
     }
 
@@ -1954,20 +2012,31 @@ impl HttpHandler for GatewayHandler {
         &mut self,
         stream: u64,
         head: &HttpRequest,
+        bytes: u64,
         gateway: &mut dyn Dispatch,
     ) -> Option<HttpResponse> {
         let binding = match self.admitted(stream, head) {
             Some(binding) => binding,
             None => self.router.route(head)?.clone(),
         };
-        let mut message = binding.too_large(head)?;
-        message.early |= head.early;
-        let refusal = gateway.judge(message).err()?;
-        Some(
-            binding
-                .refused(head, &refusal)
-                .unwrap_or_else(|| refusal_response(&refusal)),
-        )
+        if let Some(mut message) = binding.too_large(head) {
+            message.early |= head.early;
+            if let Err(refusal) = gateway.judge(message) {
+                return Some(
+                    binding
+                        .refused(head, &refusal)
+                        .unwrap_or_else(|| refusal_response(&refusal)),
+                );
+            }
+        }
+        let budget = gateway.budget();
+        if budget.limit().is_some_and(|share| bytes > share as u64)
+            && let Some(response) = binding.over_share(head)
+        {
+            count_too_large(budget, bytes);
+            return Some(response);
+        }
+        None
     }
 
     fn body_limit(&self, stream: u64, head: &HttpRequest) -> usize {

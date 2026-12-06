@@ -158,7 +158,10 @@ impl<H: HttpHandler> H2Carrier<H> {
                 );
                 if let Some(length) = content_length.filter(|&length| length > limit as u64) {
                     self.open_stream(id, stream);
-                    match self.handler.too_large(u64::from(id), &request, gateway) {
+                    match self
+                        .handler
+                        .too_large(u64::from(id), &request, length, gateway)
+                    {
                         Some(response) => self.answer_at_once(id, response, gateway),
                         None => {
                             count_too_large(gateway.budget(), length);
@@ -274,7 +277,10 @@ impl<H: HttpHandler> H2Carrier<H> {
                 }
                 if received > incoming.limit as u64 {
                     let head = &incoming.request;
-                    match self.handler.too_large(u64::from(id), head, gateway) {
+                    match self
+                        .handler
+                        .too_large(u64::from(id), head, received, gateway)
+                    {
                         Some(response) => self.answer_at_once(id, response, gateway),
                         None => {
                             count_too_large(gateway.budget(), received);

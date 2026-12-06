@@ -10,6 +10,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_core::{BlobRef, Nanos, Position, Refusal};
@@ -362,11 +363,57 @@ pub trait HttpBinding: Send + Sync + 'static {
         None
     }
 
+    /// Adapts this binding for a server whose guaranteed least connection
+    /// share of the memory budget is `share` bytes, when the binding
+    /// advertises a request size limit tied to it. `None` leaves the
+    /// binding as it is.
+    ///
+    /// The default is `None`.
+    fn with_share(&self, _share: usize) -> Option<Arc<dyn HttpBinding>> {
+        None
+    }
+
+    /// The answer to a request known before any of its steps runs to be
+    /// larger than its connection's whole share of the memory budget: its
+    /// body alone (declared at the head, while arriving, or handed over
+    /// whole), or its body together with what its first step holds. `None`
+    /// falls back to [`HttpBinding::refused`] or the HTTP layer's own 413.
+    ///
+    /// `head` carries at least the request's version, method, path and
+    /// early-data flag, with an empty body.
+    ///
+    /// The default is `None`.
+    fn over_share(&self, _head: &HttpRequest) -> Option<HttpResponse> {
+        None
+    }
+
     /// Starts an exchange.
     fn start(&self, request: HttpRequest, conn: &ConnInfo) -> Step;
 
+    /// Starts an exchange on a connection whose guaranteed least share of
+    /// the memory budget is `share` bytes, or `None` when the budget has no
+    /// limit. Bindings that advertise a request size limit stay within
+    /// `share` so that requests up to what they advertise are not refused
+    /// for their size.
+    ///
+    /// The default calls [`HttpBinding::start`].
+    fn start_in(&self, request: HttpRequest, conn: &ConnInfo, share: Option<usize>) -> Step {
+        let _ = share;
+        self.start(request, conn)
+    }
+
     /// Continues an exchange with the reply to what its last step asked for.
     fn resume(&self, state: State, reply: Reply) -> Step;
+
+    /// Continues an exchange whose next step, after an earlier step has
+    /// already waited on the gateway, could never fit its connection's
+    /// whole share of the memory budget.
+    ///
+    /// The default calls [`HttpBinding::resume`] with
+    /// `Reply::Refused(refusal)`.
+    fn resume_over_share(&self, state: State, refusal: Refusal) -> Step {
+        self.resume(state, Reply::Refused(refusal))
+    }
 
     /// The bytes `state` holds beyond the request's body, such as replies
     /// kept for a response still to come, while the exchange waits on the

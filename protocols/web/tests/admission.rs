@@ -95,7 +95,7 @@ fn a_request_turned_away_for_its_size_is_checked_and_routed_once() {
     let head = post("/x", b"");
     assert_eq!(c.handler.head(1, &head, &mut c.gateway), None);
     assert_eq!(c.handler.body_limit(1, &head), 100);
-    assert_eq!(c.handler.too_large(1, &head, &mut c.gateway), None);
+    assert_eq!(c.handler.too_large(1, &head, 101, &mut c.gateway), None);
     c.handler.stream_closed(1, &mut c.gateway);
     assert_eq!(c.counts(), (1, 1));
 

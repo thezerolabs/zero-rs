@@ -634,3 +634,69 @@ fn a_subscription_rewound_to_a_floor_the_log_no_longer_holds_goes_on_from_now_on
     );
     assert!(f.is_idle());
 }
+
+#[test]
+fn a_push_at_lsn_zero_that_does_not_fit_before_the_response_ends_the_stream() {
+    let mut f = capped(10);
+    f.gateway.budget = Budget::new(1 << 20);
+    assert!(f.request(1, get("/feeds/a,b?resume")).is_empty());
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::subscribe(1, "a"), Message::subscribe(2, "b")]
+    );
+
+    // A push at lsn 0 has no prior record to resume after: the stream ends
+    // with an empty head and unsubscribes both feeds.
+    let out = f.reply(1, fact('c', 0));
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(matches!(&out[0], HttpOut::Head { stream: 1, response } if response.body.is_empty()));
+    assert_eq!(out[1], HttpOut::End { stream: 1 });
+    assert_eq!(f.gateway.budget.used(), 0);
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(1, "a"), Message::unsubscribe(2, "b")]
+    );
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_push_refused_by_the_memory_budget_before_the_response_waits_in_the_log() {
+    // The pending-events cap allows many events, while the connection's
+    // memory budget fits only two (2 * 34 = 68 bytes).
+    let mut f = capped(1 << 20);
+    f.gateway.budget = Budget::new(2 * 34);
+    assert!(f.request(1, get("/feeds/a@0:10,b?resume")).is_empty());
+    f.gateway.take();
+
+    assert!(f.reply(1, fact('c', 11)).is_empty());
+    assert!(f.reply(1, fact('c', 12)).is_empty());
+    assert_eq!(f.gateway.budget.used(), 2 * 34);
+
+    // The third event is within the pending cap but overflows the budget:
+    // `a` is paused to resume after 0:12 once the head is out.
+    assert!(f.reply(1, fact('c', 13)).is_empty());
+    assert_eq!(f.gateway.budget.used(), 2 * 34);
+    assert!(f.gateway.budget.refused().full >= 1);
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(1, "a")]);
+    assert!(f.reply(1, Reply::Unsubscribed).is_empty());
+
+    let response = head(f.reply(2, Reply::Subscribed { position: at(1, 9) }), 1);
+    assert_eq!(
+        text(&response),
+        format!("{}{}", early_event('c', 11), early_event('c', 12))
+    );
+    assert_eq!(f.gateway.budget.used(), 0);
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::subscribe(3, "a").with_after(at(0, 12))]
+    );
+    assert_eq!(
+        events(f.reply(3, fact('c', 13)), 1),
+        (
+            "id: 0:13,1:9\nevent: push\ndata: c-13\n\n".to_string(),
+            false
+        )
+    );
+    f.closed(1);
+    assert!(f.is_idle());
+}
