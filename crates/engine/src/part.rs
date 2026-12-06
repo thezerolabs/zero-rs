@@ -330,7 +330,19 @@ impl<A: App> Core<A> {
         let scoped = match cur.take(MAGIC.len()) {
             Some(magic) if magic == MAGIC => true,
             Some(magic) if magic == MAGIC_V2 => false,
-            _ => return Err(bad("not a snapshot of this version")),
+            // The magic with another version in its last byte: a snapshot
+            // of a partition that this build does not read, named as the
+            // other formats name theirs.
+            Some(magic) if magic[..MAGIC.len() - 1] == MAGIC[..MAGIC.len() - 1] => {
+                return Err(EngineError::Snapshot(format!(
+                    "the partition's snapshot has format version {}; this code reads \
+                     versions {} and {}",
+                    magic[MAGIC.len() - 1],
+                    MAGIC_V2[MAGIC.len() - 1],
+                    MAGIC[MAGIC.len() - 1]
+                )));
+            }
+            _ => return Err(bad("not a partition's snapshot")),
         };
         if cur.u32() != Some(partition) {
             return Err(bad("taken of another partition"));
