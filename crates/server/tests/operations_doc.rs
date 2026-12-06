@@ -96,7 +96,7 @@ fn extract_health_json_keys(src: &str) -> BTreeSet<String> {
     let end = body
         .find("\n}")
         .expect("could not locate end of `health_json`");
-    let bytes = body[..end].as_bytes();
+    let bytes = &body.as_bytes()[..end];
     let mut keys = BTreeSet::new();
     let mut i = 0;
     while i + 2 < bytes.len() {
@@ -353,33 +353,32 @@ fn every_health_entry_and_field_is_documented() {
     // Compile-time check for every known `zr_runtime::Health` field plus source
     // extraction because `Health` is `#[non_exhaustive]`.
     let health = Health::default();
-    let Health {
-        partitions: _,
-        stopped: _,
-        followers: _,
-        missing_blobs: _,
-        last_missing: _,
-        sweep_error: _,
-        watch_error: _,
-        storage_not_local: _,
-        run_book: _,
-        blob_workers: _,
-        refused: _,
-        log_damage: _,
-        blob_damage: _,
-        last_blob_damage: _,
-        stalled: _,
-        left_running: _,
-        windows: _,
-        stuck_timers: _,
-        peers_refused: _,
-        unknown_messages: _,
-        unreadable_messages: _,
-        last_dropped: _,
-        follower_lag: _,
-        command_latency: _,
-        ..
-    } = &health;
+    let _ = (
+        &health.partitions,
+        &health.stopped,
+        &health.followers,
+        &health.missing_blobs,
+        &health.last_missing,
+        &health.sweep_error,
+        &health.watch_error,
+        &health.storage_not_local,
+        &health.run_book,
+        &health.blob_workers,
+        &health.refused,
+        &health.log_damage,
+        &health.blob_damage,
+        &health.last_blob_damage,
+        &health.stalled,
+        &health.left_running,
+        &health.windows,
+        &health.stuck_timers,
+        &health.peers_refused,
+        &health.unknown_messages,
+        &health.unreadable_messages,
+        &health.last_dropped,
+        &health.follower_lag,
+        &health.command_latency,
+    );
     let runtime_rs = read_workspace(root, "crates/runtime/src/runtime.rs");
     let health_fields = extract_pub_struct_fields(production_source(&runtime_rs), "Health");
     assert!(
@@ -428,12 +427,8 @@ fn every_health_entry_and_field_is_documented() {
     }
 
     for d in &health.last_dropped {
-        let DroppedMessage {
-            from: _,
-            version: _,
-            error: _,
-            ..
-        } = d;
+        let d: &DroppedMessage = d;
+        let _ = (&d.from, &d.version, &d.error);
     }
     let shared_rs = read_workspace(root, "crates/runtime/src/shared.rs");
     for field in extract_pub_struct_fields(production_source(&shared_rs), "DroppedMessage") {
@@ -834,35 +829,31 @@ fn every_in_process_stats_field_is_documented() {
         assert_backticked(&doc, field, "Latency field");
     }
 
-    let LinkStats {
-        sent: _,
-        received: _,
-        dropped: _,
-        stale: _,
-        connects: _,
-        failed: _,
-        refused: _,
-        refused_per_address: _,
-        abandoned: _,
-        misplaced: _,
-        taken_into_reserve: _,
-        inbound: _,
-        inbound_unproven: _,
-        versions_refused: _,
-        skipped: _,
-        ..
-    } = LinkStats::default();
+    let link = LinkStats::default();
+    let _ = (
+        link.sent,
+        link.received,
+        link.dropped,
+        link.stale,
+        link.connects,
+        link.failed,
+        link.refused,
+        link.refused_per_address,
+        link.abandoned,
+        link.misplaced,
+        link.taken_into_reserve,
+        link.inbound,
+        link.inbound_unproven,
+        link.versions_refused,
+        link.skipped,
+    );
     let links_rs = read_workspace(root, "crates/runtime/src/links.rs");
     for field in extract_pub_struct_fields(production_source(&links_rs), "LinkStats") {
         assert_backticked(&doc, &field, "LinkStats field");
     }
 
-    let TenantUse {
-        staged: _,
-        staged_bytes: _,
-        added_bytes: _,
-        ..
-    } = TenantUse::default();
+    let tenant = TenantUse::default();
+    let _ = (tenant.staged, tenant.staged_bytes, tenant.added_bytes);
     let store_rs = read_workspace(root, "crates/core/src/store.rs");
     for field in extract_pub_struct_fields(production_source(&store_rs), "TenantUse") {
         assert_backticked(&doc, &field, "TenantUse field");
