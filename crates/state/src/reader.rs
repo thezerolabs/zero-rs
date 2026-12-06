@@ -321,6 +321,12 @@ pub struct ReaderSettings {
     pub export_hold: Duration,
     /// The memory that the views of a partition may keep beyond the newest
     /// version: 256 MiB. Past it, the oldest are revoked first.
+    ///
+    /// The store in memory counts that memory as a bound, which under
+    /// writes to the same rows grows far above what a view keeps: a view
+    /// may then be revoked early, never late. Revoking early never lets the
+    /// views keep more than the budget. The runtime takes these settings
+    /// from its config's `readers`, where the budget can be raised.
     pub view_bytes: u64,
     /// How often the store looks for views past their time when it
     /// publishes nothing: every 10 ms.

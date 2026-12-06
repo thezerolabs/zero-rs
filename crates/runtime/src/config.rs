@@ -218,7 +218,9 @@ pub struct RuntimeConfig {
     /// partition's tables (see [`Handle::reader`](crate::Handle::reader)):
     /// how long a view may be kept, the memory the views may keep beyond
     /// the newest version, and how many versions may be held at once. The
-    /// times must be more than zero.
+    /// times must be more than zero. The store counts the memory the views
+    /// keep as a bound that may revoke a view early under writes to the
+    /// same rows; a larger `view_bytes` keeps such views longer.
     pub readers: ReaderSettings,
     /// For an application with tables: the rate, in bytes a second, at
     /// which the device that holds the snapshots writes, for the check that
