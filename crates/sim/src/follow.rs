@@ -13,7 +13,7 @@ use std::sync::Arc;
 use zr_core::record::RecordView;
 use zr_core::{
     App, LogReader, Lsn, PartitionId, Projection, Sink, SinkError, StoreError, Timestamp,
-    ViewBatch, ViewStore,
+    ViewBatch, ViewRead, ViewStore,
 };
 use zr_engine::{
     EngineError, Follower, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_scan,
@@ -384,8 +384,11 @@ fn needs(rule: Rule, name: &str, at: Lsn, first: Lsn, last: Lsn, bad: &mut Vec<(
 }
 
 /// What a fresh `projection` makes of the records written up to `upto`,
-/// each fact's changes applied in turn: the puts, then the removals.
-/// Nothing if a record cannot be read, which is pushed to `bad`.
+/// each fact's changes applied in turn: the puts, then the removals. Each
+/// fact is given to [`Projection::project_read`] with the view as replayed
+/// up to the fact before it, as the follower gives it the view after every
+/// fact before. Nothing if a record cannot be read or the projection
+/// fails, which is pushed to `bad`.
 fn replay<A: App>(
     app: &A,
     projection: &mut dyn Projection<A>,
@@ -421,7 +424,16 @@ fn replay<A: App>(
                 }
             };
             batch.clear();
-            projection.project(lsn, record.at, record.key, &fact, &mut batch);
+            let replayed = Replayed(&view);
+            if let Err(e) =
+                projection.project_read(&replayed, lsn, record.at, record.key, &fact, &mut batch)
+            {
+                bad.push((
+                    Rule::View,
+                    format!("the projection of {name} failed on replay at position {lsn}: {e}"),
+                ));
+                return None;
+            }
             for (key, value) in batch.puts.drain(..) {
                 view.insert(key, value);
             }
@@ -431,6 +443,15 @@ fn replay<A: App>(
         }
     }
     Some(view)
+}
+
+/// The view as replayed so far, as a projection reads it.
+struct Replayed<'a>(&'a BTreeMap<Vec<u8>, Vec<u8>>);
+
+impl ViewRead for Replayed<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.0.get(key).cloned())
+    }
 }
 
 /// The first key at which `got` differs from `want`, said in words.
