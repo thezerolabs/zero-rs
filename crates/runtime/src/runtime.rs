@@ -1374,6 +1374,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         last_missing,
         sweep_error,
         watch_error,
+        storage_not_local: None,
         blob_workers,
         refused,
         log_damage,
@@ -1437,6 +1438,16 @@ pub struct Health {
     /// left it running. While it is not, no stall is listed in
     /// [`stalled`](Health::stalled), so a runtime with one is not well.
     pub watch_error: Option<String>,
+    /// The type of the file system the storage is on, where its locks may
+    /// not keep out a runtime on another machine and the storage was
+    /// allowed on it all the same
+    /// ([`DirStorage::allow_not_local`](crate::DirStorage::allow_not_local)):
+    /// a warning that stands for as long as the runtime runs, that a
+    /// runtime on another machine may believe it holds the storage too.
+    ///
+    /// It does not make the runtime unhealthy: the start on it was asked
+    /// for, and nothing the runtime does while it runs changes it.
+    pub storage_not_local: Option<String>,
     /// The blob workers whose blob store panicked, or that a shutdown left
     /// running ([`Runtime::shutdown`]): the worker's number and what the
     /// panic said, or that it was left. A worker whose store panicked does

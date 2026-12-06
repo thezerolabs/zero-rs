@@ -1436,6 +1436,33 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Taken where it may not keep out another machine too, the lock is the
+    /// same lock: held against `lock` and against itself, and on a local
+    /// file system it names none.
+    #[test]
+    fn a_lock_taken_anywhere_is_the_one_lock_and_names_no_file_system_on_a_local_one() {
+        let root = temp_dir("lock-anywhere");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        let (held, kind) = dir.lock_anywhere("lock").unwrap();
+        assert!(held.is_some(), "a directory of the system takes the lock");
+        assert_eq!(kind, None, "{} is on a local file system", root.display());
+        match dir.lock("lock") {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}"),
+            Ok(_) => panic!("the lock was taken twice"),
+        }
+        match dir.lock_anywhere("lock") {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}"),
+            Ok(_) => panic!("the lock was taken twice"),
+        }
+        drop(held);
+        let taken = dir.lock("lock").unwrap();
+        assert!(dir.lock_anywhere("lock").is_err());
+        drop(taken);
+        assert!(dir.lock_anywhere("../lock").is_err());
+        drop(dir);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A lock belongs to the open file it was taken on, and is held while
     /// any handle of that open file is: a copy of the handle, such as a
     /// process forked without `exec` holds of each of its parent's, keeps

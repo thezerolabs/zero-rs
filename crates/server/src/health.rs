@@ -285,6 +285,7 @@ mod tests {
             last_missing: Vec::new(),
             sweep_error: None,
             watch_error: None,
+            storage_not_local: None,
             blob_workers: Vec::new(),
             refused: Vec::new(),
             log_damage: Vec::new(),
@@ -378,6 +379,27 @@ mod tests {
         );
     }
 
+    /// A storage allowed where its locks may not keep out another machine
+    /// is named in the body, a standing warning that leaves the server ok.
+    #[test]
+    fn a_storage_allowed_where_its_lock_may_not_keep_out_another_machine_is_named_in_the_body() {
+        let server = ServerHealth {
+            edges: 1,
+            ..ServerHealth::default()
+        };
+        let mut health = serving();
+        health.storage_not_local = Some("fuse".to_string());
+        assert!(health.is_ok());
+        let body = health_json(&health, &server);
+        assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
+        assert!(
+            body.contains(
+                ",\"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":\"fuse\",\"edges\":1,"
+            ),
+            "{body}"
+        );
+    }
+
     #[test]
     fn the_body_tells_of_the_partitions_and_of_the_servers_own_threads() {
         let server = ServerHealth {
@@ -389,7 +411,7 @@ mod tests {
             "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
-             \"scrub\":{\"log\":[],\"blobs\":0},\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
+             \"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":null,\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
     }
 
@@ -408,7 +430,7 @@ mod tests {
             "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
-             \"scrub\":{\"log\":[],\"blobs\":0},\"edges\":2,\"udp\":[],\
+             \"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":null,\"edges\":2,\"udp\":[],\
              \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
         );
         // A UDP socket whose reads fail does not stop a server, and neither

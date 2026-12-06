@@ -151,6 +151,22 @@ fn health_says_why_the_watch_of_stalls_is_not_running() {
     );
 }
 
+/// A storage allowed where its locks may not keep out another machine is
+/// told on a line of its own, and the server is well all the same.
+#[test]
+fn health_names_a_storage_allowed_where_its_lock_may_not_keep_out_another_machine() {
+    let body = r#"{"status":"ok","partitions":1,"stopped":[],"stalled":[],"left_running":0,"followers":[],"missing_blobs":0,"sweep_error":null,"watch_error":null,"blob_workers":[],"scrub":{"log":[],"blobs":0},"storage_not_local":"fuse","edges":1,"udp":[],"dead_edges":[]}"#;
+    let (addr, server) = answer_once(answer("200 OK", "application/json", body));
+    let output = zr_ctl(&["--addr", &addr, "health"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "ok: 1 partition\n\
+         \x20 the storage is on fuse, whose locks may not keep out a runtime on another machine\n"
+    );
+}
+
 #[test]
 fn health_with_json_writes_the_report_as_it_came() {
     let body = r#"{"status":"degraded","partitions":1,"stopped":[],"followers":[{"partition":0,"follower":"f","error":"e"}]}"#;

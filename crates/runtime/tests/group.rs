@@ -652,6 +652,77 @@ fn a_reminder_set_by_a_command_sent_after_a_replica_read_the_time_does_not_come_
     }
 }
 
+#[test]
+fn a_reminder_set_by_a_later_command_of_a_replicas_turn_does_not_come_early() {
+    // As on a single node: the replica reads the time again for a first
+    // command and is held there while the command that sets the reminder
+    // is sent, which the same turn takes.
+    let clock = HeldClock::new(SimClock::new(1_000_000_000));
+    let net = Net::new(1);
+    let mut cfg = GroupConfig::new(9, 0, 1);
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let node = Runtime::builder(Ledger)
+        .partitions(1)
+        .clock(Arc::new(clock.clone()))
+        .storage(DirStorage::new(disk().dir("node")))
+        .group(cfg, net.links(0))
+        .start()
+        .unwrap();
+    let nodes = vec![Some(node)];
+    assert_eq!(deposit(&nodes, "alice", 1, 1).1, 1);
+    let node = nodes[0].as_ref().unwrap();
+    assert_eq!(reminded(node, "alice"), 0);
+
+    clock.hold_next("zr-part-0");
+    assert!(clock.wait_held(PATIENCE), "the replica never read the time");
+    let first = node.handle().command("alice", Command::Touch);
+    clock.hold_next("zr-part-0");
+    clock.release();
+    assert!(
+        clock.wait_held(PATIENCE),
+        "the replica did not read the time again for the first command"
+    );
+    clock.sim().advance(5 * MS);
+    let sent = clock.sim().wall();
+    let set = node.handle().command(
+        "alice",
+        Command::Remind {
+            id: 1,
+            after: 30 * MS,
+            note: b"tea".to_vec(),
+        },
+    );
+    clock.release();
+    for (what, call) in [("touch", first), ("reminder", set)] {
+        match answered(call) {
+            Outcome::Accepted { .. } => {}
+            other => panic!("expected the {what} to be accepted, got {other:?}"),
+        }
+    }
+
+    clock.sim().advance(30 * MS - 1);
+    for _ in 0..2 {
+        assert_eq!(
+            reminded(node, "alice"),
+            0,
+            "the reminder came before its time: sent at {}, it came by {}, before {}",
+            sent.0,
+            clock.sim().wall().0,
+            sent.0 + 30 * MS
+        );
+    }
+    clock.sim().advance(1);
+    let deadline = Instant::now() + PATIENCE;
+    while reminded(node, "alice") == 0 {
+        assert!(Instant::now() < deadline, "the reminder never came");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
 /// How often the store of a node's one partition found no room at a start
 /// to copy the file of its last batch.
 fn uncopied(nodes: &[Option<Runtime<Ledger>>]) -> u64 {

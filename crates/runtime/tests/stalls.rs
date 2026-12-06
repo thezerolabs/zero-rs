@@ -435,6 +435,16 @@ fn start_with(
     change: impl FnOnce(&mut RuntimeConfig),
     sink: Option<SlowSink>,
 ) -> Result<Runtime<Ledger>, RuntimeError> {
+    start_on(DirStorage::new(root), group, change, sink)
+}
+
+/// As [`start_with`], on `storage`.
+fn start_on(
+    storage: DirStorage,
+    group: bool,
+    change: impl FnOnce(&mut RuntimeConfig),
+    sink: Option<SlowSink>,
+) -> Result<Runtime<Ledger>, RuntimeError> {
     let mut builder = Runtime::builder(Ledger)
         .partitions(1)
         .configure(|cfg| {
@@ -442,7 +452,7 @@ fn start_with(
             cfg.stall_after = STALL_AFTER;
             change(cfg);
         })
-        .storage(DirStorage::new(root));
+        .storage(storage);
     if let Some(sink) = sink {
         let mut sink = Some(sink);
         builder = builder.sink(move |_| Box::new(sink.take().expect("one partition")));
@@ -889,6 +899,10 @@ impl Dir for Remote {
             "the directory is on nfs, whose locks may not keep out a process on another machine",
         ))
     }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        Ok((self.0.lock(name)?, Some("nfs".to_string())))
+    }
 }
 
 /// A storage whose directory cannot hold its lock alone is refused at the
@@ -905,6 +919,70 @@ fn a_storage_whose_lock_may_not_keep_out_another_machine_is_refused() {
             Ok(_) => panic!("a runtime started on storage it cannot hold alone"),
         }
         assert_eq!(disk.dir("data").list().unwrap(), Vec::<String>::new());
+    }
+}
+
+/// A storage allowed where its directory's lock may not keep out another
+/// machine starts: the lock is taken all the same, so that a second runtime
+/// of this machine is refused, and the health names the file system for as
+/// long as the runtime runs, without making it unhealthy. Not allowed, as
+/// by default, it is refused, and the refusal names the setting. On a local
+/// file system, allowed or not, there is nothing to name.
+#[test]
+fn a_storage_allowed_where_its_lock_may_not_keep_out_another_machine_starts_and_says_so() {
+    for group in [false, true] {
+        let (path, root) = system_dir(if group {
+            "not-local-group"
+        } else {
+            "not-local"
+        });
+        let remote = || DirStorage::new(Arc::new(Remote(root.clone())));
+        assert!(!remote().allow_not_local, "allowed by default");
+        match start_on(remote(), group, |_| {}, None) {
+            Err(RuntimeError::StorageNotLocal(why)) => {
+                assert!(why.contains("nfs"), "{why}");
+                assert!(why.contains("allow_not_local"), "{why}");
+            }
+            Err(other) => panic!("expected the storage to be refused as not local, got {other}"),
+            Ok(_) => panic!("a runtime started on storage it cannot hold alone, not allowed to"),
+        }
+
+        let runtime = match start_on(remote().allow_not_local(true), group, |_| {}, None) {
+            Ok(runtime) => runtime,
+            Err(e) => panic!("the runtime did not start on a storage allowed there: {e}"),
+        };
+        let handle = runtime.handle();
+        assert_eq!(deposit(&handle, "a", 1), 1);
+        let health = handle.health();
+        assert_eq!(
+            health.storage_not_local.as_deref(),
+            Some("nfs"),
+            "{health:?}"
+        );
+        assert!(health.is_ok(), "{health:?}");
+        match start_on(remote().allow_not_local(true), group, |_| {}, None) {
+            Err(RuntimeError::StorageInUse(why)) => println!("refused: {why}"),
+            Err(other) => panic!("expected the storage to be in use, got {other}"),
+            Ok(_) => panic!("two runtimes of one machine hold one storage"),
+        }
+        assert_eq!(
+            handle.health().storage_not_local.as_deref(),
+            Some("nfs"),
+            "the warning stands"
+        );
+        runtime.shutdown();
+
+        for allow in [false, true] {
+            let storage = DirStorage::new(root.clone()).allow_not_local(allow);
+            let runtime = match start_on(storage, group, |_| {}, None) {
+                Ok(runtime) => runtime,
+                Err(e) => panic!("the runtime did not start on a local storage: {e}"),
+            };
+            let health = runtime.handle().health();
+            assert_eq!(health.storage_not_local, None, "{health:?}");
+            runtime.shutdown();
+        }
+        std::fs::remove_dir_all(&path).unwrap();
     }
 }
 

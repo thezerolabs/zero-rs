@@ -33,10 +33,11 @@ struct HoldState {
     /// The name of the thread to hold the next time it reads the wall-clock
     /// time.
     armed: Option<String>,
-    /// Whether a thread is held now.
-    holding: bool,
-    /// Whether the thread held, or the next one, may go on.
-    released: bool,
+    /// How many holds have begun.
+    begun: u64,
+    /// How many of them have been let go: a thread is held while this is
+    /// less than [`begun`](HoldState::begun).
+    released: u64,
 }
 
 impl Hold {
@@ -60,19 +61,19 @@ impl HeldClock {
     }
 
     /// Holds up the next thread named `thread` that reads the wall-clock
-    /// time, just after it has read it, until [`HeldClock::release`].
+    /// time, just after it has read it, until [`HeldClock::release`]. Armed
+    /// while a thread is held, it holds the next reading after the one held,
+    /// that thread's too, once that one is let go.
     pub fn hold_next(&self, thread: &str) {
-        let mut state = self.hold.state();
-        state.armed = Some(thread.to_string());
-        state.released = false;
+        self.hold.state().armed = Some(thread.to_string());
     }
 
-    /// Waits up to `patience` for a thread to be held. Returns whether one
-    /// is.
+    /// Waits up to `patience` for a thread to be held, one not let go yet.
+    /// Returns whether one is.
     pub fn wait_held(&self, patience: Duration) -> bool {
         let deadline = Instant::now() + patience;
         let mut state = self.hold.state();
-        while !state.holding {
+        while state.released == state.begun {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
@@ -88,10 +89,10 @@ impl HeldClock {
     }
 
     /// Lets the held thread go on, with the time it read before it was held.
+    /// A hold armed and not taken yet stays armed.
     pub fn release(&self) {
         let mut state = self.hold.state();
-        state.armed = None;
-        state.released = true;
+        state.released = state.begun;
         self.hold.changed.notify_all();
     }
 }
@@ -107,10 +108,11 @@ impl Clock for HeldClock {
         let me = thread::current();
         if state.armed.is_some() && state.armed.as_deref() == me.name() {
             state.armed = None;
-            state.holding = true;
+            state.begun += 1;
+            let hold = state.begun;
             self.hold.changed.notify_all();
             let deadline = Instant::now() + HELD_AT_MOST;
-            while !state.released {
+            while state.released < hold {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
@@ -122,7 +124,6 @@ impl Clock for HeldClock {
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
-            state.holding = false;
         }
         at
     }
@@ -161,6 +162,36 @@ mod tests {
                 .join()
                 .unwrap(),
             Timestamp(1_005)
+        );
+    }
+
+    #[test]
+    fn a_hold_armed_while_a_thread_is_held_holds_its_next_reading() {
+        let clock = HeldClock::new(SimClock::new(1_000));
+        clock.hold_next("reader");
+        let reader = {
+            let clock = clock.clone();
+            thread::Builder::new()
+                .name("reader".into())
+                .spawn(move || (clock.wall(), clock.wall(), clock.wall()))
+                .unwrap()
+        };
+        assert!(clock.wait_held(Duration::from_secs(20)), "nobody was held");
+        clock.sim().advance(5);
+        clock.hold_next("reader");
+        clock.release();
+        // Held again, at its second reading, which it made after the move.
+        assert!(clock.wait_held(Duration::from_secs(20)), "not held again");
+        clock.sim().advance(7);
+        clock.release();
+        // Not held a third time: it reads the time as it is.
+        assert_eq!(
+            reader.join().unwrap(),
+            (Timestamp(1_000), Timestamp(1_005), Timestamp(1_012))
+        );
+        assert!(
+            !clock.wait_held(Duration::from_millis(1)),
+            "held after release"
         );
     }
 }

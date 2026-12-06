@@ -29,12 +29,27 @@ pub trait Storage: Send + 'static {
     ///
     /// A storage that cannot be held alone, as one on a file system whose
     /// locks may not keep out a runtime on another machine, fails with
-    /// [`RuntimeError::StorageNotLocal`]: the runtime does not start on it.
+    /// [`RuntimeError::StorageNotLocal`]: the runtime does not start on it,
+    /// unless the storage was allowed on it, as
+    /// [`DirStorage::allow_not_local`] allows, and then says so in
+    /// [`Storage::not_local`].
     ///
     /// The default takes nothing: a storage that cannot be opened twice, as
     /// one in memory, has nothing to guard.
     fn lock(&mut self) -> Result<Option<DirLock>, RuntimeError> {
         Ok(None)
+    }
+
+    /// Once [`Storage::lock`] has taken the storage: the type of the file
+    /// system it was taken on, where that file system's locks may not keep
+    /// out a runtime on another machine and the storage was allowed on it
+    /// all the same. The runtime names it in its health for as long as it
+    /// runs ([`Health::storage_not_local`](crate::Health::storage_not_local)).
+    ///
+    /// The default is none: a storage that refuses such a file system, or
+    /// is not on one.
+    fn not_local(&self) -> Option<String> {
+        None
     }
 
     /// Checks that this storage was made for `partitions` partitions, and
@@ -112,6 +127,28 @@ pub struct DirStorage {
     pub segment_size: u64,
     /// How many snapshots are kept for each partition.
     pub keep_snapshots: usize,
+    /// Whether the runtime may start on this storage where its directory is
+    /// on a file system whose locks may not keep out a runtime on another
+    /// machine: one of a network (NFS, SMB, 9p, Ceph and the like) or one
+    /// in user space (FUSE), as a folder that Docker Desktop mounts into a
+    /// container, or a virtual machine's shared folder, is (virtiofs tells
+    /// itself as FUSE). Off by default: such a storage is refused with
+    /// [`RuntimeError::StorageNotLocal`].
+    ///
+    /// On, the runtime takes the lock all the same, which keeps out every
+    /// other runtime of this machine, and names the file system in its
+    /// health for as long as it runs
+    /// ([`Health::storage_not_local`](crate::Health::storage_not_local)).
+    /// The risk is the one the refusal keeps out: two machines, a virtual
+    /// machine and its host among them, may both believe they hold the
+    /// storage, and write over each other's files, losing what was
+    /// acknowledged. Turn it on only where no runtime on another machine
+    /// opens the directory.
+    pub allow_not_local: bool,
+    /// Once [`Storage::lock`] has taken the storage where
+    /// [`allow_not_local`](DirStorage::allow_not_local) let it: the type of
+    /// the file system.
+    not_local: Option<String>,
 }
 
 const PARTITIONS: &str = "partitions";
@@ -137,6 +174,8 @@ impl DirStorage {
             direct_root: None,
             segment_size: WalConfig::default().segment_size,
             keep_snapshots: zr_store::DEFAULT_KEEP,
+            allow_not_local: false,
+            not_local: None,
         }
     }
 
@@ -185,6 +224,15 @@ impl DirStorage {
     /// Sets the size of each log segment.
     pub fn segment_size(mut self, bytes: u64) -> DirStorage {
         self.segment_size = bytes;
+        self
+    }
+
+    /// Sets whether the runtime may start where the storage's directory is
+    /// on a file system whose locks may not keep out a runtime on another
+    /// machine. Read the risk in
+    /// [`allow_not_local`](DirStorage::allow_not_local) first.
+    pub fn allow_not_local(mut self, allow: bool) -> DirStorage {
+        self.allow_not_local = allow;
         self
     }
 
@@ -252,6 +300,10 @@ impl Storage for DirStorage {
             }
             Err(e) => Err(RuntimeError::Storage(StoreError::Io(e))),
         }
+    }
+
+    fn not_local(&self) -> Option<String> {
+        self.not_local.clone()
     }
 
     fn check_partitions(&mut self, partitions: u32) -> Result<(), StoreError> {

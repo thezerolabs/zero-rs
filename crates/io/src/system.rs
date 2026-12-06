@@ -340,6 +340,8 @@ mod tests {
             (0x5346_414f, "afs"),
             (0x7375_7245, "coda"),
             (0x0bd0_0bd0, "lustre"),
+            (0x786f_4256, "vboxsf"),
+            (0x1983_0326, "beegfs"),
         ];
         for (magic, name) in remote {
             assert_eq!(remote_by_magic(magic), Some(name), "{magic:#x}");

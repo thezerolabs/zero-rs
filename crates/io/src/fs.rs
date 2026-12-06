@@ -98,6 +98,20 @@ pub trait Dir: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Takes the lock as [`Dir::lock`] does, also where a lock of this
+    /// directory may not keep out a process on another machine, which
+    /// `lock` refuses: there it is taken all the same, and returned with the
+    /// type of the file system, so that the caller can say what it holds.
+    /// Such a lock keeps out the processes of this machine, but may not
+    /// keep out one on another, or be lost without a word while it is held.
+    ///
+    /// The default is `lock`'s, with no type: a directory that does not say
+    /// otherwise, as one that wraps another and passes on only `lock`,
+    /// refuses where `lock` refuses.
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        Ok((self.lock(name)?, None))
+    }
+
     /// The write unit of this directory's files ([`File::write_unit`]),
     /// known before any of them is opened, so that a store can lay out its
     /// files on it when it starts (D501). Every file of the directory, open
