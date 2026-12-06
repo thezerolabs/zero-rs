@@ -878,8 +878,20 @@ pub fn verify_batches(
     use crate::util::{ReplicaLogReport, StoreFinding};
 
     let mut report = ReplicaLogReport::default();
-    let mut names: Vec<(u64, String)> = dir
-        .list()?
+    let entries = dir.list()?;
+    for name in &entries {
+        if let Some(stem) = name.strip_suffix(".batch")
+            && stem.len() == 20
+            && stem.bytes().all(|b| b.is_ascii_digit())
+        {
+            report.findings.push(StoreFinding::new(
+                name,
+                0,
+                "legacy layout-1 batch file is unsupported (expected .frame)",
+            ));
+        }
+    }
+    let mut names: Vec<(u64, String)> = entries
         .into_iter()
         .filter_map(|name| batch_of(&name).map(|first| (first, name)))
         .collect();

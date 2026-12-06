@@ -742,6 +742,13 @@ impl Dir for CountedDir {
         Ok(CountedDir::over(self.inner.subdir(name)?, &self.tally))
     }
 
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        Ok(self
+            .inner
+            .open_subdir(name)?
+            .map(|dir| CountedDir::over(dir, &self.tally)))
+    }
+
     fn begin_sync(&self) -> Box<dyn Pending> {
         Box::new(CountedPending {
             inner: self.inner.begin_sync(),
@@ -858,6 +865,13 @@ impl Dir for ListedDir {
 
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
         Ok(ListedDir::over(self.inner.subdir(name)?, &self.tally))
+    }
+
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        Ok(self
+            .inner
+            .open_subdir(name)?
+            .map(|dir| ListedDir::over(dir, &self.tally)))
     }
 
     fn begin_sync(&self) -> Box<dyn Pending> {

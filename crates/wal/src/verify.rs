@@ -479,7 +479,7 @@ pub fn verify_wal(dir: &dyn Dir) -> io::Result<WalReport> {
             continue;
         }
 
-        let seal = Seal::new(header.format, header.secret);
+        let seal = Seal::of_segment(header.format, header.kind, header.secret, header.seq);
         let scan_limit = len.min(header.size);
         let mut offset = SEG_HEADER as u64;
         let mut next = header.first;
@@ -814,7 +814,7 @@ pub fn scan_copied_segment(
         }
     }
 
-    let seal = Seal::new(header.format, header.secret);
+    let seal = Seal::of_segment(header.format, header.kind, header.secret, header.seq);
     let mut buf = vec![0u8; STREAM_BUF];
     let mut counted = 0u64;
     let mut offset = SEG_HEADER as u64;

@@ -50,7 +50,10 @@ fn snapshot_dir(disk: &SimDisk, dir: &str) -> BTreeMap<String, Vec<u8>> {
 fn make_multi_segment_wal(disk: &SimDisk, clock: &SimClock, dir: &str, count: usize) {
     let mut wal = Wal::open_with_secret(
         disk.dir(dir),
-        WalConfig { segment_size: SEG },
+        WalConfig {
+            segment_size: SEG,
+            ..WalConfig::default()
+        },
         LogSecret::new(SECRET),
     )
     .unwrap();
@@ -94,7 +97,10 @@ fn clean_empty_wal_verifies() {
     let (disk, _) = sim(2);
     let mut wal = Wal::open_with_secret(
         disk.dir("wal"),
-        WalConfig { segment_size: SEG },
+        WalConfig {
+            segment_size: SEG,
+            ..WalConfig::default()
+        },
         LogSecret::new(SECRET),
     )
     .unwrap();
@@ -152,6 +158,7 @@ fn detects_wal_segment_header_and_batch_and_closed_and_tail_damage() {
         disk.dir("wal"),
         WalConfig {
             segment_size: SEG * 2,
+            ..WalConfig::default()
         },
         LogSecret::new(SECRET),
     )
@@ -282,8 +289,15 @@ fn detects_and_drops_prepared_segment_above_gap_safely() {
     assert!(drop_prepared_above_gap(&*dir).is_err());
 
     // WAL opens cleanly with every record intact.
-    let wal = Wal::open_with_secret(dir, WalConfig { segment_size: SEG }, LogSecret::new(SECRET))
-        .unwrap();
+    let wal = Wal::open_with_secret(
+        dir,
+        WalConfig {
+            segment_size: SEG,
+            ..WalConfig::default()
+        },
+        LogSecret::new(SECRET),
+    )
+    .unwrap();
     let mut reader: Box<dyn LogReader> = wal.reader().unwrap();
     let mut got = Vec::new();
     let mut at = wal.first();
