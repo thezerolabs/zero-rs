@@ -74,7 +74,7 @@ pub struct Core<A: App> {
     pub(crate) system: SystemTable,
     /// The system records applied since they were last taken, kept only
     /// once someone watches ([`Core::watch_system`]).
-    watched: Option<Vec<SystemApplied>>,
+    pub(crate) watched: Option<Vec<SystemApplied>>,
     idem_entries: usize,
     idem_bytes: usize,
     scratch: Vec<A::Fact>,

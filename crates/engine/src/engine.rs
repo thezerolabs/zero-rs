@@ -4181,6 +4181,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 self.refuse_parked();
                 let mut core = core;
                 let version = core.take_tables();
+                // The copy holds the same entries of the system at the same
+                // position; what is watched, and not yet taken, stays.
+                core.watched = self.core.watched.take();
                 self.core = core;
                 let t = self.tables.as_deref_mut().expect(TABLES);
                 t.table.clear(head);

@@ -2537,6 +2537,30 @@ fn many_breaking_commands_cost_one_rebuild() {
     rig.same_state();
 }
 
+/// The system records an engine watches are handed out across a breach
+/// that builds the engine again from a copy of its standby: the one
+/// written before the breach and not yet taken, and the one written after.
+#[test]
+fn the_system_records_watched_outlive_a_rebuild() {
+    let mut rig = Rig::new(small(), Mode::Warm);
+    rig.at(1);
+    rig.e.watch_system();
+    let end = Timestamp(1_000 * SECOND);
+    let before = rig.e.system(1, &[(b"before", end)]).expect("written");
+    rig.settle();
+    let t = rig.send(b"b", breaking(0));
+    rig.settle();
+    too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
+    assert_eq!(rig.e.stats().limit_rebuilds, 1);
+    let after = rig.e.system(1, &[(b"after", end)]).expect("written");
+    rig.settle();
+    let taken: Vec<Lsn> = std::iter::from_fn(|| rig.e.next_system())
+        .map(|s| s.lsn)
+        .collect();
+    assert_eq!(taken, [before, after]);
+    rig.same_state();
+}
+
 /// A breach outside the window refuses what is set aside `Overloaded`; one
 /// inside it keeps it set aside, and it is decided once its load comes in.
 #[test]
