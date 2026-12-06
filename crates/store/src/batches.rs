@@ -167,7 +167,9 @@ pub struct BootStats {
     pub remade: u64,
     /// Files of batches released before a crash, removed.
     pub leftovers: u64,
-    /// Superblocks that could not be trusted.
+    /// Superblocks that could not be trusted: damaged, or, on segments,
+    /// marked as recovering by the start beside a log whose last batch it
+    /// cannot show to be one batch.
     pub untrusted: u64,
     /// Files of batches found empty, removed: a cut empties each file
     /// before it removes it, so one found empty is a file whose removal a

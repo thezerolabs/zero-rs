@@ -832,6 +832,18 @@ impl SegmentStore {
         shape: Shape,
         stop: Option<u64>,
     ) -> io::Result<Option<Started>> {
+        Self::start_from(log, meta, shape, stop, false)
+    }
+
+    /// The start, which has marked the superblock as recovering itself if
+    /// `marked`.
+    fn start_from(
+        log: Arc<dyn Dir>,
+        meta: Arc<dyn Dir>,
+        shape: Shape,
+        stop: Option<u64>,
+        marked: bool,
+    ) -> io::Result<Option<Started>> {
         // The log's unit is fixed when it is made: where a write may rewrite
         // more, no append can keep out of the units of acknowledged batches,
         // and nothing is done.
@@ -846,7 +858,7 @@ impl SegmentStore {
             ));
         }
         let mut stats = BootStats::default();
-        let superblock = match Superblock::open(meta.clone()) {
+        let mut superblock = match Superblock::open(meta.clone()) {
             Ok(sb) => sb,
             Err(LogError::Io(e)) => return Err(e),
             Err(_) => {
@@ -940,6 +952,38 @@ impl SegmentStore {
                 .then_some((state.commit_lsn.0, state.commit_chain_hash)),
         };
         let classed = class_log_with(layout, n, &scans, &anchor).map_err(unsound)?;
+        // Where the units do not show the last batch to be one batch, the
+        // superblock is not reported, and the replica recovers. Left as it
+        // is on disk, it would be trusted again by a start after the first
+        // write of that recovery that closes the end of the log, beside a
+        // log that may lack a batch the replica acknowledged. So it is
+        // marked as recovering first, durably, before any step, as a
+        // replica that recovers writes it, and the start begins again from
+        // it: every start from here on reports the same.
+        if trusted && !state.recovering && !classed.shown {
+            if marked {
+                return Err(io::Error::other(
+                    "the superblock does not hold the state the start wrote",
+                ));
+            }
+            let recovering = SuperblockState {
+                cluster_id: state.cluster_id,
+                partition: state.partition,
+                commit_lsn: state.base,
+                commit_chain_hash: state.base_chain_hash,
+                base: state.base,
+                base_chain_hash: state.base_chain_hash,
+                recovering: true,
+                ..SuperblockState::default()
+            };
+            superblock.write(&recovering).map_err(log_io)?;
+            drop(superblock);
+            let again = Self::start_from(log, meta, shape, stop, true)?;
+            return Ok(again.map(|(store, boot, mut stats)| {
+                stats.untrusted += 1;
+                (store, boot, stats)
+            }));
+        }
 
         let mut disk = Disk {
             dir: log.clone(),
