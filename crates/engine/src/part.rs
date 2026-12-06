@@ -347,7 +347,7 @@ impl<A: App> Core<A> {
         if let Some(watched) = &mut self.watched {
             watched.push(SystemTable::applied(lsn, at, body));
         }
-        self.commit(lsn, at, b"", None, None, b"", &[], replay, None);
+        self.commit(lsn, at, b"", None, None, b"", &[], replay, None, None);
     }
 
     /// The one place a record changes the partition. A command with an
