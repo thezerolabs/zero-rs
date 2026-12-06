@@ -5,7 +5,7 @@
 //! no variable of the environment changes it, so a seed stays the run it
 //! was whatever the faults of the sweeps become.
 
-use zero_rs_sim::{ClusterConfig, ClusterPlan, NetFaults, run_cluster};
+use zero_rs_sim::{ClusterConfig, ClusterPlan, LogStore, NetFaults, run_cluster};
 use zr_cluster::QueryMode;
 use zr_io::Faults;
 
@@ -206,6 +206,27 @@ fn a_replica_that_installs_a_snapshot_over_batches_of_unknown_chain_hash_keeps_w
         ..ClusterPlan::default()
     };
     if let Err(failure) = run_cluster(reading_under_leases(23_010_118), &plan) {
+        panic!("{failure}");
+    }
+}
+
+/// The run that found a start refusing a log its damage left, on segments.
+/// The last batch of one segment of a replica's log had lost its header,
+/// and nothing after it in that segment could be read; the next segment
+/// had lost its own header, which says where it starts. A start dropped the
+/// units of that batch as it entered the next segment, then found the
+/// batch's position missing where no unit held them, and refused the log
+/// at every start from then on. A start now keeps those units as the
+/// batch's.
+#[test]
+fn a_replica_on_segments_whose_log_lost_a_segment_header_after_a_batch_without_its_own_starts() {
+    let mut cfg = chaos_group(3_000_636, 3);
+    cfg.store = LogStore::segments(3_000_636);
+    let plan = ClusterPlan {
+        steps: STEPS,
+        ..ClusterPlan::default()
+    };
+    if let Err(failure) = run_cluster(cfg, &plan) {
         panic!("{failure}");
     }
 }

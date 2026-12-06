@@ -2754,7 +2754,7 @@ impl Parts {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
+    use std::ops::{Range, RangeInclusive};
 
     use super::*;
     use zr_base::Rng;
@@ -4731,6 +4731,128 @@ mod tests {
             disk.crash();
             goes_on(&disk, &base, &format!("stop {stop}"));
         }
+    }
+
+    /// A disk on which `appended` batches of one record each were
+    /// appended, and a byte of each unit in `lost` was flipped, so that
+    /// none of them can be read. Its superblock can be trusted, and keeps
+    /// the commit point a view started with, 1. The frames appended.
+    fn lost_units(appended: u64, lost: &RangeInclusive<u64>) -> (SimDisk, Vec<Bytes>) {
+        let disk = formatted(17);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, appended, b"run");
+        assert_eq!(place(&store, 2), (1, 5, 1));
+        assert_eq!(
+            store.run(DiskOp::Superblock(viewed(&frames))),
+            DiskDone::Done
+        );
+        drop(store);
+        for unit in lost.clone() {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        (disk, frames)
+    }
+
+    /// The superblock of a view that started with the commit point at 1,
+    /// the first of `frames`.
+    fn viewed(frames: &[Bytes]) -> SuperblockState {
+        SuperblockState {
+            cluster_id: 9,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: check_batch(&frames[0]).unwrap().hash(),
+            ..SuperblockState::default()
+        }
+    }
+
+    #[test]
+    fn a_start_reports_no_superblock_where_the_end_of_the_log_may_hold_more_batches_than_it_finds()
+    {
+        // 2's frame is at unit 5, the mark at the head of its write at 4
+        // and the mark that covers it at 6; 3's frame at 8, its marks at 7
+        // and 9. Each case: how many batches were appended, the units
+        // lost, what each start finds, whether the log is open at its end,
+        // and whether the superblock is reported.
+        let (t, f) = (true, false);
+        let cases = [
+            // 2 and 3 are the log's last, and every mark after the one at
+            // the head of 2's write is lost: nothing says where 2 ends, or
+            // that 3 is there at all.
+            (3, 5..=9u64, vec![(1, t, t), (2, f, f)], t, f),
+            // The mark that covers 3 is left, with its copy of 3's header:
+            // 3 is found by itself, and the log ends with it.
+            (3, 5..=8, vec![(1, t, t), (2, f, f), (3, t, f)], f, t),
+            // 2 is the log's last, lost with the mark that covers it: the
+            // units it may take hold one frame.
+            (2, 5..=6, vec![(1, t, t), (2, f, f)], t, t),
+            // With the mark at the head of 2's write lost too, nothing
+            // after the mark that covers 1 says a frame was written there:
+            // a start cannot tell it from an append a crash cut short, and
+            // the log ends at 1.
+            (3, 4..=9, vec![(1, t, t)], f, t),
+        ];
+        for (appended, lost, found_then, open, reported) in cases.clone() {
+            let (disk, frames) = lost_units(appended, &lost);
+            for start in 0..2 {
+                let (store, found, _) = boot(&disk);
+                let what = format!("units {lost:?}, start {start}");
+                assert_eq!(found_as(&found), found_then, "{what}");
+                assert_eq!(store.open, open, "{what}");
+                let trusted = found.superblock.filter(|sb| !sb.recovering);
+                assert_eq!(trusted.is_some(), reported, "{what}");
+                if reported {
+                    assert_eq!(trusted, Some(viewed(&frames)), "{what}");
+                }
+            }
+        }
+        // A start stopped after any of its steps, and the start after it,
+        // report the same.
+        for stop in 0.. {
+            let (disk, _) = lost_units(3, &(5..=9));
+            let done = SegmentStore::start(disk.dir(LOG), disk.dir(META), shape(16), Some(stop))
+                .unwrap()
+                .is_some();
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            assert_eq!(found_as(&found), cases[0].2, "stopped after step {stop}");
+            assert!(
+                found.superblock.is_none_or(|sb| sb.recovering),
+                "stopped after step {stop}"
+            );
+            if done {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_superblock_a_start_did_not_report_is_not_trusted_again_once_the_end_of_the_log_is_written_over()
+     {
+        // As in the first case above: 2 and 3 were answered, and the end
+        // of the log may hold both. A start reports no superblock, and the
+        // replica recovers: the first write of its recovery is 2, from a
+        // peer, over the open end. The machine stops before the replica
+        // writes a superblock. The start after that must not trust the
+        // superblock it did not report before: the log it finds lacks 3,
+        // which the replica acknowledged.
+        let (disk, frames) = lost_units(3, &(5..=9));
+        let (mut store, found, _) = boot(&disk);
+        assert!(found.superblock.is_none_or(|sb| sb.recovering));
+        let op = DiskOp::Replace {
+            first: 2,
+            frame: frames[1].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert_eq!(found_as(&found)[..2], [(1, true, true), (2, true, true)]);
+        assert!(
+            found.superblock.is_none_or(|sb| sb.recovering),
+            "the start trusts the superblock beside {:?}",
+            found_as(&found)
+        );
     }
 
     #[test]

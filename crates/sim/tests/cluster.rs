@@ -2342,6 +2342,91 @@ fn a_backup_whose_log_ends_in_a_batch_that_lost_its_header_and_its_end_has_it_re
     }
 }
 
+/// A group of three on segments that hold several batches each, whose
+/// superblocks keep the commit point of a view's start only. With one
+/// backup cut off, the primary commits a batch that the other backup
+/// acknowledged; then both go down, and the backup's last two batches
+/// lose their headers, every copy of them, and the marks between them.
+/// From the mark at the head of the first one's write on, nothing in its
+/// log says where the last batch starts, or that it is there: its store
+/// finds one batch, open at its end, at the first one's position. Started
+/// again beside the other backup while the primary stays down, it does
+/// not vouch for its log: it recovers, and takes part in no view, at that
+/// start and at the next. Once the primary is back the group settles, and
+/// every replica holds the batch. Returns whether the seed put the two
+/// batches in one segment, where the marks between them can be lost.
+fn end_of_the_log_unsure(seed: u64) -> u64 {
+    let mut world = started(commit_kept_at_view_start(
+        seed,
+        calm_on_segments(seed, 3, 32).store,
+    ));
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 5);
+    settle(&mut world);
+    let (r, t) = ((p + 1) % 3, (p + 2) % 3);
+    world.isolate(t, true);
+    let last = commit_writes(&mut world, p, 1);
+    for _ in 0..20 {
+        world.advance(MS);
+    }
+    let hash = world
+        .replica(p)
+        .and_then(|q| q.hash_at(last))
+        .expect("the primary holds what it committed");
+    world.crash(p);
+    world.crash(r);
+    let files = world.batch_files(r);
+    assert!(files.len() >= 5, "seed {seed}: {files:?}");
+    let run = &files[files.len() - 2..];
+    let (marks, pairs) = marks_between(&world, r, run, 4096);
+    if pairs == 0 {
+        return 0;
+    }
+    lose_headers(&mut world, r, run, 0x01, seed);
+    for (seq, offset) in marks {
+        assert!(world.corrupt_segment(r, seq, offset, 0x01));
+    }
+    world.isolate(t, false);
+    for start in 0..2 {
+        world.restart(r);
+        for _ in 0..500 {
+            assert!(
+                world
+                    .replica(r)
+                    .is_some_and(|q| q.role() == Role::Recovering),
+                "seed {seed}: replica {r} took part beside a log it cannot vouch for, start {start}\n{}",
+                world.tail(40)
+            );
+            world.advance(MS);
+        }
+        world.crash(r);
+    }
+    world.restart(r);
+    world.restart(p);
+    settle(&mut world);
+    for i in 0..3 {
+        assert_eq!(
+            world.replica(i).and_then(|q| q.hash_at(last)),
+            Some(hash),
+            "seed {seed}: replica {i} lost the batch at {last}\n{}",
+            world.tail(40)
+        );
+    }
+    rules_kept(&mut world);
+    1
+}
+
+#[test]
+fn a_cluster_replica_whose_log_ends_in_batches_that_lost_their_headers_and_marks_recovers_and_the_batch_it_acknowledged_is_kept()
+ {
+    let made: u64 = each(soak_seeds(86_000_000, 8), end_of_the_log_unsure)
+        .iter()
+        .sum();
+    if !one_seed() {
+        assert!(made > 0, "no seed put the last two batches in one segment");
+    }
+}
+
 /// Whether replica `i`'s store has answered its write of the batch at
 /// `lsn`, so that it may acknowledge it.
 fn holds(world: &ClusterWorld, i: usize, lsn: Lsn) -> bool {
