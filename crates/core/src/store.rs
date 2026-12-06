@@ -177,6 +177,39 @@ pub trait Projection<A: App>: Send + 'static {
     /// May be called again with a fact it was given before, as the trait's
     /// documentation says, and must then ask for the same changes.
     fn project(&mut self, lsn: Lsn, at: Timestamp, key: &[u8], fact: &A::Fact, out: &mut ViewBatch);
+
+    /// As [`Projection::project`], with `view` to read: the view as it
+    /// stands after every fact before this one, the changes of those not
+    /// yet committed included.
+    ///
+    /// An error fails the batch the fact is in, whether this returns it or
+    /// a read of `view` met it and the projection let it go: none of the
+    /// batch's changes are committed, and its facts are given again.
+    ///
+    /// The default reads nothing and calls `project`. A projection that
+    /// wraps another must pass this call on to it, and not only `project`,
+    /// or the one inside never reads.
+    fn project_read(
+        &mut self,
+        view: &dyn ViewRead,
+        lsn: Lsn,
+        at: Timestamp,
+        key: &[u8],
+        fact: &A::Fact,
+        out: &mut ViewBatch,
+    ) -> Result<(), StoreError> {
+        let _ = view;
+        self.project(lsn, at, key, fact, out);
+        Ok(())
+    }
+}
+
+/// The view as a projection reads it while it projects
+/// ([`Projection::project_read`]): as it stands after every fact before the
+/// one being projected, whether or not their changes have been committed.
+pub trait ViewRead {
+    /// The value for `key`, if any.
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
 }
 
 /// The name of a stored blob: the SHA-256 of its content, and its length.

@@ -24,5 +24,5 @@ pub use placement::NodeId;
 pub use scrub::{Scrub, ScrubDamage, ScrubStep};
 pub use store::{
     BlobPin, BlobRef, BlobStore, BlobWriteId, Committed, Projection, Sink, SnapshotStore,
-    TenantUse, ViewBatch, ViewReader, ViewStore,
+    TenantUse, ViewBatch, ViewRead, ViewReader, ViewStore,
 };
