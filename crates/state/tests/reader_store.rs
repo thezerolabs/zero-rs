@@ -289,7 +289,7 @@ fn bound(rng: &mut Rng, keys: &mut Vec<Vec<u8>>) -> Bound<usize> {
     }
 }
 
-fn resolve<'a>(keys: &'a [Vec<u8>], bound: Bound<usize>) -> Bound<&'a [u8]> {
+fn resolve(keys: &[Vec<u8>], bound: Bound<usize>) -> Bound<&[u8]> {
     bound.map(|at| keys[at].as_slice())
 }
 

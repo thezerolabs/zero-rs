@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use zero_rs_state::{ExpiredReason, Page, ReadError, View};
-use zr_core::{KeyRange, Lsn};
+use zr_core::{KeyRange, Lsn, TableId};
 
 use crate::support::{AT, COUNTERS, EXPORT_HOLD, SCAN_HOLD, TABLE, VIEW_HOLD, World, key, value};
 

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use zr_base::Rng;
 use zr_core::{KeyRange, Lsn, Nanos, StateVersion, TableId, TableKind, TableSpec};
-use zr_io::SimClock;
+use zr_io::{Clock, SimClock};
 use zr_state::{Behind, Page, ReadError, Reader, ReaderSettings, Readers, TablesVersion, View};
 use zr_testkit::state::MapStore;
 
