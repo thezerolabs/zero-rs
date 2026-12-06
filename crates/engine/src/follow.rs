@@ -13,13 +13,14 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use zr_core::record::RecordView;
 use zr_core::{
-    App, Committed, LogError, LogReader, Lsn, PartitionId, Projection, Sink, SnapshotStore,
-    StoreError, Submitted, ViewBatch, ViewRead, ViewReader, ViewStore,
+    App, Committed, LogError, LogReader, Lsn, Nanos, PartitionId, Projection, Sink, SinkEvent,
+    SnapshotStore, StoreError, Submitted, ViewBatch, ViewRead, ViewReader, ViewStore,
 };
 
 use crate::error::EngineError;
@@ -75,6 +76,27 @@ pub trait Follower: Send {
     /// holds the log back.
     fn is_cut(&self) -> bool {
         false
+    }
+
+    /// Tells this follower the newest durable snapshot position on this node
+    /// for its partition ([`Lsn::ZERO`] when none is available).
+    fn set_snapshot(&mut self, lsn: Lsn) {
+        let _ = lsn;
+    }
+
+    /// Whether the follower driver may skip stepping this follower and omit
+    /// it from error retry wake-ups until its state, driver time, or log
+    /// start changes.
+    ///
+    /// Defaults to [`Follower::is_cut`].
+    fn is_dormant(&self) -> bool {
+        self.is_cut()
+    }
+
+    /// How long until a paused leader-only follower next polls
+    /// [`Sink::position`], if a poll is scheduled and not yet due.
+    fn poll_in(&self) -> Option<Duration> {
+        None
     }
 
     /// Whether work this follower handed over is still on its way, such as
@@ -1222,6 +1244,100 @@ fn same_error(e: &StoreError) -> StoreError {
     }
 }
 
+/// Lock-free handle shared between a partition's driver and its leader-only
+/// [`SinkFollower`]s.
+///
+/// Holds two atomics: the view this replica currently leads (`0` when not
+/// leading) and the driver's monotonic time in nanoseconds. Partition role
+/// changes update the view; the follower loop updates the time so idle
+/// partitions can sleep and simulated runs stay deterministic.
+#[derive(Clone, Debug)]
+pub struct SinkLead(Arc<LeadState>);
+
+#[derive(Debug)]
+struct LeadState {
+    view: AtomicU64,
+    now: AtomicU64,
+}
+
+impl Default for SinkLead {
+    fn default() -> SinkLead {
+        SinkLead::new()
+    }
+}
+
+impl SinkLead {
+    /// A handle that starts paused (`view == 0`) at time zero.
+    pub fn new() -> SinkLead {
+        SinkLead::leading(0)
+    }
+
+    /// A handle that starts leading `view` (`0` for paused) at time zero.
+    pub fn leading(view: u64) -> SinkLead {
+        SinkLead(Arc::new(LeadState {
+            view: AtomicU64::new(view),
+            now: AtomicU64::new(0),
+        }))
+    }
+
+    /// Sets the view this replica currently leads (`0` when not leading).
+    pub fn set_view(&self, view: u64) {
+        self.0.view.store(view, Ordering::Release);
+    }
+
+    /// The view this replica currently leads, or `0` when not leading.
+    pub fn view(&self) -> u64 {
+        self.0.view.load(Ordering::Acquire)
+    }
+
+    /// Advances the driver's monotonic time to at least `now` nanoseconds.
+    /// Time never moves backwards.
+    pub fn set_now(&self, now: Nanos) {
+        if now > self.0.now.load(Ordering::Relaxed) {
+            self.0.now.fetch_max(now, Ordering::Release);
+        }
+    }
+
+    /// The driver's monotonic time in nanoseconds.
+    pub fn now(&self) -> Nanos {
+        self.0.now.load(Ordering::Acquire)
+    }
+}
+
+struct Lead {
+    handle: SinkLead,
+    poll: Nanos,
+    /// Last non-zero view in which this follower read `Sink::position` and
+    /// took ownership of delivery, or `0` when paused.
+    seen_view: u64,
+    /// Driver timestamp of the last paused `Sink::position` poll, or the
+    /// timestamp when leadership dropped.
+    last_poll: Option<Nanos>,
+    /// Error from the last paused `Sink::position` poll, held until the next
+    /// poll interval succeeds or this replica leads again.
+    poll_error: Option<String>,
+}
+
+impl Lead {
+    fn poll_due(&self, now: Nanos) -> bool {
+        match self.last_poll {
+            None => true,
+            Some(last) => now.saturating_sub(last) >= self.poll,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum ReseedState {
+    #[default]
+    None,
+    /// `SinkEvent::ReseedRequired` returned `Ok(())` with `snapshot`.
+    Waiting { snapshot: Lsn },
+    /// `SinkEvent::ReseedRequired` returned `Err(_)`; stay dormant until a
+    /// new leader view takes over.
+    Refused,
+}
+
 /// Delivers records from the log to a sink.
 ///
 /// Delivery is at least once. The sink says where it had got to, records
@@ -1239,6 +1355,10 @@ pub struct SinkFollower {
     buf: Vec<u8>,
     ends: Vec<(Lsn, usize)>,
     cut: bool,
+    snapshot: Lsn,
+    reseed: ReseedState,
+    reseed_error: Option<String>,
+    lead: Option<Lead>,
 }
 
 impl SinkFollower {
@@ -1260,6 +1380,10 @@ impl SinkFollower {
             buf: Vec::new(),
             ends: Vec::new(),
             cut: false,
+            snapshot: Lsn::ZERO,
+            reseed: ReseedState::None,
+            reseed_error: None,
+            lead: None,
         }
     }
 
@@ -1270,15 +1394,84 @@ impl SinkFollower {
         self
     }
 
-    /// Cuts this sink after its lag passed its cap: it no longer holds the
-    /// log back and fails every later step until rebuilt or dropped.
+    /// Seeds the newest durable snapshot position reported in
+    /// [`SinkEvent::ReseedRequired`].
+    pub fn with_snapshot(mut self, lsn: Lsn) -> SinkFollower {
+        self.snapshot = lsn;
+        self
+    }
+
+    /// Updates the newest durable snapshot position reported in
+    /// [`SinkEvent::ReseedRequired`].
+    pub fn set_snapshot(&mut self, lsn: Lsn) {
+        self.snapshot = lsn;
+    }
+
+    /// Runs this follower in leader-only mode using `lead`.
+    ///
+    /// While `lead.view()` is `0`, nothing is delivered and no reseed event is
+    /// raised; every `poll` of `lead.now()`, [`Sink::position`] is queried to
+    /// advance the follower's settled position. When `lead.view()` changes to
+    /// a non-zero view this follower did not hold, it forgets its cached
+    /// cursor, re-reads [`Sink::position`], and resumes at the record after it.
+    pub fn leader_only(mut self, lead: SinkLead, poll: Duration) -> SinkFollower {
+        let poll = u64::try_from(poll.as_nanos()).unwrap_or(u64::MAX);
+        self.lead = Some(Lead {
+            handle: lead,
+            poll,
+            seen_view: 0,
+            last_poll: None,
+            poll_error: None,
+        });
+        self
+    }
+
+    /// Marks this follower as already having delivered
+    /// [`SinkEvent::ReseedRequired`] with `snapshot` (for example at startup),
+    /// so subsequent steps poll [`Sink::position`] without repeating the event
+    /// unless the log releases past `snapshot`.
+    pub fn awaiting_reseed(mut self, snapshot: Lsn) -> SinkFollower {
+        self.reseed = ReseedState::Waiting { snapshot };
+        self.reseed_error = None;
+        self
+    }
+
+    /// Cuts this sink after its lag passed its cap so it stops holding the log
+    /// back until it reseeds past the log's first retained position.
     pub fn cut(&mut self) {
         self.cut = true;
     }
 
-    /// Whether [`SinkFollower::cut`] has been called on this follower.
+    /// Whether this follower is currently cut from holding the log back.
     pub fn is_cut(&self) -> bool {
         self.cut
+    }
+
+    fn raise_reseed(&mut self, held: Lsn, first: Lsn) -> Result<bool, EngineError> {
+        let snapshot = self.snapshot;
+        let event = SinkEvent::ReseedRequired {
+            partition: self.partition,
+            held,
+            first,
+            snapshot,
+        };
+        match self.sink.event(&event) {
+            Ok(()) => {
+                self.reseed = ReseedState::Waiting { snapshot };
+                self.reseed_error = None;
+                Err(EngineError::Sink(format!(
+                    "sink {} awaiting reseed from position {held} (log starts at {first}, \
+                     snapshot {snapshot})",
+                    self.name
+                )))
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.reseed = ReseedState::Refused;
+                self.reseed_error = Some(msg.clone());
+                Err(EngineError::Sink(msg))
+            }
+        }
     }
 }
 
@@ -1288,26 +1481,153 @@ impl Follower for SinkFollower {
     }
 
     fn step(&mut self) -> Result<bool, EngineError> {
+        let mut recovered = false;
+        let mut polled_on_promote = false;
+        if let Some(lead) = &mut self.lead {
+            let view = lead.handle.view();
+            let now = lead.handle.now();
+            if view == 0 {
+                if lead.seen_view != 0 {
+                    lead.seen_view = 0;
+                    lead.last_poll = Some(now);
+                    lead.poll_error = None;
+                    return Ok(false);
+                }
+                if !lead.poll_due(now) {
+                    return match &lead.poll_error {
+                        Some(msg) => Err(EngineError::Sink(msg.clone())),
+                        None => Ok(false),
+                    };
+                }
+                lead.last_poll = Some(now);
+                return match self.sink.position(self.partition) {
+                    Ok(pos) => {
+                        lead.poll_error = None;
+                        let prev = self.at.unwrap_or(Lsn::ZERO);
+                        let next = self.at.map_or(pos, |cur| cur.max(pos));
+                        self.at = Some(next);
+                        if self.reader.first().is_none_or(|first| next.next() >= first) {
+                            if self.reseed != ReseedState::None {
+                                self.reseed = ReseedState::None;
+                                self.reseed_error = None;
+                            }
+                            if self.cut && next >= self.reader.last() {
+                                self.cut = false;
+                            }
+                        }
+                        Ok(next > prev)
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        lead.poll_error = Some(msg.clone());
+                        Err(EngineError::Sink(msg))
+                    }
+                };
+            }
+            if view != lead.seen_view {
+                let pos = self
+                    .sink
+                    .position(self.partition)
+                    .map_err(|e| EngineError::Sink(e.to_string()))?;
+                let prev = self.at;
+                lead.seen_view = view;
+                lead.last_poll = None;
+                lead.poll_error = None;
+                self.at = Some(pos);
+                if self.reseed == ReseedState::Refused {
+                    self.reseed = ReseedState::None;
+                    self.reseed_error = None;
+                }
+                if self.reader.first().is_none_or(|first| pos.next() >= first) {
+                    if self.reseed != ReseedState::None {
+                        self.reseed = ReseedState::None;
+                        self.reseed_error = None;
+                        self.cut = false;
+                        recovered = true;
+                    } else if self.cut && prev.is_none_or(|old| pos > old) {
+                        self.cut = false;
+                        recovered = true;
+                    }
+                }
+                polled_on_promote = true;
+            }
+        }
+
+        if self.reseed == ReseedState::Refused {
+            let msg = self.reseed_error.clone().unwrap_or_else(|| {
+                format!(
+                    "sink {} refused reseed at position {}",
+                    self.name,
+                    self.settled()
+                )
+            });
+            return Err(EngineError::Sink(msg));
+        }
+
+        if let ReseedState::Waiting { snapshot: notified } = self.reseed {
+            let pos = if polled_on_promote {
+                self.at.unwrap_or(Lsn::ZERO)
+            } else {
+                let pos = self
+                    .sink
+                    .position(self.partition)
+                    .map_err(|e| EngineError::Sink(e.to_string()))?;
+                self.at = Some(pos);
+                pos
+            };
+            if let Some(first) = self.reader.first()
+                && pos.next() < first
+            {
+                let stale = self.snapshot > notified
+                    && ((notified > Lsn::ZERO && notified.next() < first)
+                        || (notified == Lsn::ZERO && self.snapshot.next() >= first));
+                if stale {
+                    return self.raise_reseed(pos, first);
+                }
+                return Err(EngineError::Sink(format!(
+                    "sink {} awaiting reseed from position {pos} (log starts at {first})",
+                    self.name
+                )));
+            }
+            self.reseed = ReseedState::None;
+            self.reseed_error = None;
+            self.cut = false;
+            recovered = true;
+        }
+
+        let at = match self.at {
+            Some(at) => at,
+            None => {
+                let pos = self
+                    .sink
+                    .position(self.partition)
+                    .map_err(|e| EngineError::Sink(e.to_string()))?;
+                self.at = Some(pos);
+                if self.cut
+                    && pos > Lsn::ZERO
+                    && self.reader.first().is_none_or(|first| pos.next() >= first)
+                {
+                    self.cut = false;
+                    recovered = true;
+                }
+                pos
+            }
+        };
+
+        let from = at.next();
+        if let Some(first) = self.reader.first()
+            && from < first
+        {
+            return self.raise_reseed(at, first);
+        }
         if self.cut {
             return Err(EngineError::Sink(format!(
                 "sink {} stopped holding the log at position {}: lag exceeded cap; rebuild or \
                  drop it",
-                self.name,
-                self.settled()
+                self.name, at
             )));
         }
-        let at = match self.at {
-            Some(at) => at,
-            None => {
-                let at = self
-                    .sink
-                    .position(self.partition)
-                    .map_err(|e| EngineError::Sink(e.to_string()))?;
-                self.at = Some(at);
-                at
-            }
-        };
-        let from = at.next();
+
         self.buf.clear();
         self.ends.clear();
         let buf = &mut self.buf;
@@ -1316,7 +1636,7 @@ impl Follower for SinkFollower {
         // The reader's slices are only good inside the visit, so a batch is
         // copied out before it is delivered.
         let mut full = false;
-        let next = read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
+        let next = match read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
             if full {
                 return Ok(());
             }
@@ -1324,9 +1644,20 @@ impl Follower for SinkFollower {
             ends.push((lsn, buf.len()));
             full = buf.len() >= max_bytes;
             Ok(())
-        })?;
+        }) {
+            Ok(next) => next,
+            Err(EngineError::Log(LogError::OutOfRange(_))) => {
+                if let Some(first) = self.reader.first()
+                    && from < first
+                {
+                    return self.raise_reseed(at, first);
+                }
+                return Err(EngineError::Log(LogError::OutOfRange(from)));
+            }
+            Err(e) => return Err(e),
+        };
         if next == from || self.ends.is_empty() {
-            return Ok(false);
+            return Ok(recovered);
         }
         let mut batch = Vec::with_capacity(self.ends.len());
         let mut start = 0;
@@ -1368,6 +1699,44 @@ impl Follower for SinkFollower {
 
     fn is_cut(&self) -> bool {
         SinkFollower::is_cut(self)
+    }
+
+    fn set_snapshot(&mut self, lsn: Lsn) {
+        SinkFollower::set_snapshot(self, lsn);
+    }
+
+    fn is_dormant(&self) -> bool {
+        if let Some(lead) = &self.lead {
+            let view = lead.handle.view();
+            if view == 0 {
+                return lead.seen_view == 0 && !lead.poll_due(lead.handle.now());
+            }
+            if view != lead.seen_view {
+                return false;
+            }
+        }
+        match self.reseed {
+            ReseedState::Refused => true,
+            ReseedState::Waiting { .. } => false,
+            ReseedState::None => {
+                if !self.cut {
+                    return false;
+                }
+                let from = self.settled().next();
+                !self.reader.first().is_some_and(|first| from < first)
+            }
+        }
+    }
+
+    fn poll_in(&self) -> Option<Duration> {
+        let lead = self.lead.as_ref()?;
+        if lead.handle.view() != 0 || lead.seen_view != 0 {
+            return None;
+        }
+        let last = lead.last_poll?;
+        let elapsed = lead.handle.now().saturating_sub(last);
+        let left = lead.poll.saturating_sub(elapsed);
+        (left > 0).then(|| Duration::from_nanos(left))
     }
 }
 

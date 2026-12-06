@@ -54,7 +54,8 @@ pub use catchup::{
 pub use engine::{Caller, Durability, Engine, EngineConfig, EngineStats, Outcome};
 pub use error::{EngineError, POISONED};
 pub use follow::{
-    Follower, Replica, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_get, view_scan,
+    Follower, Replica, SharedView, SinkFollower, SinkLead, ViewFollower, view_checkpoint, view_get,
+    view_scan,
 };
 #[doc(hidden)]
 pub use load::{LoadJob, Residency};
