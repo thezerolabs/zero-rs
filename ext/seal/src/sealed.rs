@@ -56,6 +56,23 @@ use crate::nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};
 /// the operating system; read the [`nonce`](crate::nonce) module before
 /// seeding one any other way.
 ///
+/// # Seeds chosen by a test
+///
+/// `Sealed::new` takes the nonce seed from its caller, so that a test can
+/// repeat what it sealed byte for byte. A program that chose its own seed
+/// could repeat nonces under one key, so `new` is there for the tests of
+/// this crate and, with the `testing` feature, for the tests of others:
+#[cfg_attr(not(feature = "testing"), doc = "```compile_fail")]
+#[cfg_attr(feature = "testing", doc = "```")]
+/// use zero_rs_seal::nonce::NONCE_LEN;
+/// use zero_rs_seal::{KeyRing, Sealed};
+///
+/// // Without the `testing` feature, this does not compile.
+/// fn repeatable<A: zr_core::App>(app: A, keys: KeyRing) -> Sealed<A> {
+///     Sealed::new(app, keys, [0x5E; NONCE_LEN])
+/// }
+/// ```
+///
 /// # Panics
 ///
 /// [`encode_fact`](App::encode_fact) and

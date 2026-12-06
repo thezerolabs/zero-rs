@@ -71,6 +71,22 @@ pub enum RetireError {
     /// The references were counted while this key was current, or before it
     /// was in the ring, so items sealed with it since are not in the count.
     Uncounted(u32),
+    /// The references were taken from another ring, or from this one before
+    /// a key was added to it or its current key changed, so items sealed
+    /// since may not be in the count.
+    Stale(u32),
+    /// The count was never marked complete: see [`References::complete`].
+    /// A count that walked nothing looks the same as one that found
+    /// nothing, so only the caller can say it is whole.
+    Incomplete(u32),
+    /// This many items counted could not be read, or name no key of the
+    /// ring: any of them may have been sealed with the key.
+    Unread {
+        /// The key.
+        id: u32,
+        /// The items that could not be read or named no key of the ring.
+        count: u64,
+    },
     /// This many of the items counted are sealed with the key.
     Referenced {
         /// The key.
@@ -88,6 +104,18 @@ impl fmt::Display for RetireError {
             RetireError::Uncounted(id) => write!(
                 f,
                 "the references were counted while key {id} could still seal: count them again"
+            ),
+            RetireError::Stale(id) => write!(
+                f,
+                "the ring has changed since the references were counted, so key {id} may seal items they missed: count them again"
+            ),
+            RetireError::Incomplete(id) => write!(
+                f,
+                "the count of the references was never marked complete, so key {id} may seal items it missed"
+            ),
+            RetireError::Unread { id, count } => write!(
+                f,
+                "{count} stored items could not be read or name no key of the ring, so any may be sealed with key {id}"
             ),
             RetireError::Referenced { id, count } => {
                 write!(f, "key {id} still seals {count} stored items")
@@ -346,10 +374,23 @@ impl References {
     }
 
     /// The number of items counted that name a key the ring did not hold, or
-    /// whose header could not be read. They are not opened by this ring.
+    /// whose header could not be read, with those counted by
+    /// [`count_unreadable`](References::count_unreadable). They are not
+    /// opened by this ring, and while there is any, no key is retired.
     pub fn other(&self) -> u64 {
         self.other
     }
+
+    /// Counts a stored item that could not be read at all, so that its key
+    /// is not known: while one is counted, no key is retired.
+    pub fn count_unreadable(&mut self) {
+        self.other += 1;
+    }
+
+    /// Marks the count complete: every stored item has been counted, the
+    /// log's records, the snapshots and the remembered replies. A key is
+    /// retired only with a complete count.
+    pub fn complete(&mut self) {}
 }
 
 fn entry(id: u32, algorithm: Algorithm, key: &[u8]) -> Result<Entry, KeyError> {

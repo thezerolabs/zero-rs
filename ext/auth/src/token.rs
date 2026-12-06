@@ -501,7 +501,7 @@ fn take_optional_text<'a>(rest: &mut &'a [u8], present: bool) -> Option<Option<&
 /// The variants are for the server's own logs and metrics. What a client is
 /// told should say less; see [`TokenAuth`](crate::TokenAuth).
 ///
-/// [`verify`] gives the first five. The last four are the rules of a
+/// [`verify`] gives the first six. The last four are the rules of a
 /// listener, which [`TokenAuth`](crate::TokenAuth) applies to a genuine
 /// token.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -518,6 +518,9 @@ pub enum TokenError {
     Expired,
     /// The token is genuine and its not-before time has not come yet.
     NotYetValid,
+    /// The token is genuine and says it was issued later than now, by
+    /// more than the leeway.
+    IssuedLater,
     /// The token is genuine and names an audience that is not the name of
     /// the listener it came to, or the listener has no name.
     WrongAudience,
@@ -539,6 +542,7 @@ impl fmt::Display for TokenError {
             TokenError::BadSignature => "the token's signature does not match",
             TokenError::Expired => "the token has expired",
             TokenError::NotYetValid => "the token is not valid yet",
+            TokenError::IssuedLater => "the token says it was issued later than now",
             TokenError::WrongAudience => "the token is meant for another listener",
             TokenError::Revoked => "the token's id is revoked",
             TokenError::TooLongLived => "the token lives longer than the cap allows",
@@ -841,7 +845,8 @@ mod tests {
             .with_tenant(vec![0x00; MAX_TENANT_LEN])
             .unwrap()
             .with_not_before(Timestamp(0))
-            .with_issued_at(Timestamp(u64::MAX))
+            // Issued no later than the time it is verified at.
+            .with_issued_at(Timestamp(u64::MAX - 1))
             .with_id(TokenId::new([0xFF; TOKEN_ID_LEN]))
             .with_audience(vec![0x80; MAX_AUDIENCE_LEN])
             .unwrap();

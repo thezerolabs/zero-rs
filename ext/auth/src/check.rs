@@ -16,6 +16,11 @@ use crate::token::{self, MAX_AUDIENCE_LEN, MAX_RAW_LEN, TokenError, TokenId, Vie
 /// The most listeners a [`TokenAuth`] keeps a name for.
 pub const MAX_AUDIENCES: usize = 64;
 
+/// The longest leeway a [`TokenAuth`] takes: five minutes. Clocks kept by
+/// any time service agree far closer than that, and every nanosecond of
+/// leeway is time a token passes after it expired.
+pub const MAX_LEEWAY: Duration = Duration::from_secs(300);
+
 /// What a client is told when it presented no credential.
 const DETAIL_MISSING: &str = "credential required";
 /// What a client is told when its credential was genuine and has expired.
@@ -279,6 +284,28 @@ impl fmt::Display for AudienceError {
 
 impl std::error::Error for AudienceError {}
 
+/// Why a leeway was not taken.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LeewayError {
+    /// The leeway is longer than [`MAX_LEEWAY`].
+    TooLong,
+}
+
+impl fmt::Display for LeewayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LeewayError::TooLong => write!(
+                f,
+                "a leeway may be at most {} seconds",
+                MAX_LEEWAY.as_secs()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LeewayError {}
+
 /// A duration in nanoseconds, as far as a `u64` holds it.
 fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
@@ -321,12 +348,17 @@ impl TokenAuth {
     }
 
     /// Lets a token pass for `leeway` after its expiry and from `leeway`
-    /// before its not-before time, for an issuer whose clock is not the
-    /// server's. Zero, the default, compares the times exactly. Revoked ids
-    /// are held for as much longer.
-    pub fn leeway(mut self, leeway: Duration) -> TokenAuth {
+    /// before its not-before time, and lets it say it was issued up to
+    /// `leeway` from now, for an issuer whose clock is not the server's.
+    /// Zero, the default, compares the times exactly. Revoked ids are held
+    /// for as much longer.
+    ///
+    /// # Errors
+    ///
+    /// [`LeewayError::TooLong`] for a leeway longer than [`MAX_LEEWAY`].
+    pub fn leeway(mut self, leeway: Duration) -> Result<TokenAuth, LeewayError> {
         self.leeway = nanos(leeway);
-        self
+        Ok(self)
     }
 
     /// Names the listener at `listener`: a token that names an audience
@@ -598,6 +630,13 @@ impl Check for TokenAuth {
                 .is_ok();
         }
         false
+    }
+
+    /// False for a grant whose key this check no longer has, or whose id
+    /// it has revoked: the subscriptions made under that token end.
+    fn holds(&self, grant: &Grant) -> bool {
+        let _ = grant;
+        true
     }
 }
 

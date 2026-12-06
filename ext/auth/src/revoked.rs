@@ -23,6 +23,11 @@ pub enum RevokeError {
     /// None is dropped to make room, since a token it was dropped for would
     /// pass again.
     Full,
+    /// The time given as the token's expiry is not later than now. A
+    /// token that expired then could not pass anyway, so the time is
+    /// wrong: holding the id until then would hold it for nothing while
+    /// the token, if it lives longer, still passes.
+    Passed,
 }
 
 impl fmt::Display for RevokeError {
@@ -31,6 +36,10 @@ impl fmt::Display for RevokeError {
             RevokeError::Full => write!(
                 f,
                 "{MAX_REVOKED} token ids are revoked and none has run out: retire their key instead"
+            ),
+            RevokeError::Passed => write!(
+                f,
+                "the token's expiry has passed already: give the time it really expires"
             ),
         }
     }

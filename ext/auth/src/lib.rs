@@ -57,7 +57,7 @@ pub mod revoked;
 pub mod token;
 
 pub use acl::{Acl, AclError, Kinds, Names, Rule, Who};
-pub use check::{AudienceError, MAX_AUDIENCES, TokenAuth};
+pub use check::{AudienceError, LeewayError, MAX_AUDIENCES, MAX_LEEWAY, TokenAuth};
 pub use failures::{DEFAULT_FAILURE_LIMIT, DEFAULT_MAX_SOURCES, FailureLimit, MAX_SOURCES};
 pub use keys::{KeyError, Keys};
 pub use revoked::{MAX_REVOKED, RevokeError};

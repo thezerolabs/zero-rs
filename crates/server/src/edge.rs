@@ -2565,4 +2565,125 @@ mod tests {
         server.shutdown();
         runtime.shutdown();
     }
+
+    /// A change that [`Recording`] takes, by its number.
+    struct Numbered(u32);
+
+    /// Passes every message, and keeps in its edge's place the numbers of
+    /// the [`Numbered`] changes it took, in the order it took them.
+    struct Recording {
+        edge: usize,
+        taken: Arc<std::sync::Mutex<Vec<Vec<u32>>>>,
+    }
+
+    impl zr_gateway::Check for Recording {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        fn check(
+            &mut self,
+            _message: &mut zr_gateway::Message,
+            _ctx: &zr_gateway::CheckCtx<'_>,
+        ) -> zr_gateway::Verdict {
+            zr_gateway::Verdict::Pass
+        }
+
+        fn change(&mut self, change: &dyn Any, _wall: zr_core::Timestamp) -> bool {
+            match change.downcast_ref::<Numbered>() {
+                Some(Numbered(n)) => {
+                    self.taken.lock().unwrap()[self.edge].push(*n);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    /// Runs `test` against a server with two edges, each with a
+    /// [`Recording`] check, and what those checks took.
+    fn recording(test: impl FnOnce(&crate::Server, &std::sync::Mutex<Vec<Vec<u32>>>)) {
+        let taken = Arc::new(std::sync::Mutex::new(vec![Vec::new(); 2]));
+        let runtime = zr_runtime::Runtime::builder(zr_testkit::Ledger)
+            .memory()
+            .partitions(1)
+            .start()
+            .unwrap();
+        let given = taken.clone();
+        let server = crate::Server::builder(&runtime)
+            .configure(|config| config.edges = 2)
+            .checks(move |edge| {
+                let check = Recording {
+                    edge,
+                    taken: given.clone(),
+                };
+                Checks::new().with(zr_gateway::Slot::Custom, Box::new(check))
+            })
+            .listen(Protocol::Native, "127.0.0.1:0".parse().unwrap())
+            .start()
+            .unwrap();
+        test(&server, &taken);
+        server.shutdown();
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn two_changes_sent_at_once_reach_every_edge_in_one_order() {
+        recording(|server, taken| {
+            let (paused, at_pause) = std::sync::mpsc::channel();
+            let (go, wait_for_go) = std::sync::mpsc::channel::<()>();
+            // The first change stops after the first edge has it and before
+            // the second does, until it is told to go on.
+            server.faults().between_puts.set(move || {
+                paused.send(()).unwrap();
+                let _ = wait_for_go.recv_timeout(Duration::from_secs(10));
+            });
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| server.change_checks(Numbered(1)));
+                at_pause.recv().unwrap();
+                let second = scope.spawn(|| server.change_checks(Numbered(2)));
+                // The second change is given a second to reach the edges
+                // while the first waits, which it could do only out of
+                // order.
+                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                while !second.is_finished() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                go.send(()).unwrap();
+                first.join().unwrap().expect("the first change is applied");
+                second
+                    .join()
+                    .unwrap()
+                    .expect("the second change is applied");
+            });
+            let taken = taken.lock().unwrap();
+            assert_eq!(
+                taken[0], taken[1],
+                "every edge took the changes in one order"
+            );
+            assert_eq!(taken[0], [1, 2]);
+        });
+    }
+
+    #[test]
+    fn an_edge_applies_no_change_older_than_one_it_has_applied() {
+        recording(|server, taken| {
+            let (done, acks) = std::sync::mpsc::channel();
+            let change = |seq: u64, n: u32| Change {
+                seq,
+                what: Arc::new(Numbered(n)),
+                done: done.clone(),
+            };
+            // Put in the wrong order, which the server itself never does.
+            assert!(server.inbox(0).put(change(1_000_002, 2)));
+            assert!(server.inbox(0).put(change(1_000_001, 1)));
+            let wait = Duration::from_secs(10);
+            let answers = [
+                acks.recv_timeout(wait).unwrap(),
+                acks.recv_timeout(wait).unwrap(),
+            ];
+            assert_eq!(answers, [(0, 1), (0, 0)], "the older change is not applied");
+            assert_eq!(taken.lock().unwrap()[0], [2]);
+        });
+    }
 }

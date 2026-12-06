@@ -98,15 +98,13 @@ fn the_grant_is_the_tokens_expiry_with_the_leeway_and_its_id() {
     let keys = Keys::new(1, &[0x11; 32]).unwrap();
     let mut auth = TokenAuth::new(keys.clone())
         .leeway(Duration::from_secs(30))
+        .unwrap()
         .allow_anonymous(true);
     assert_eq!(auth.grant(), None, "nothing has passed yet");
     assert_eq!(send(&mut auth, &token(&keys, 7)), Verdict::Pass);
     assert_eq!(
         auth.grant(),
-        Some(Grant::new(
-            Timestamp(NOW.0 + HOUR + 30 * SECOND),
-            Some([7; 16])
-        )),
+        Some(Grant::new(Timestamp(NOW.0 + HOUR + 30 * SECOND), Some([7; 16])).with_key(1)),
         "refused from the first time the check would refuse it"
     );
     // A token with no id, where none is required.
@@ -115,9 +113,36 @@ fn the_grant_is_the_tokens_expiry_with_the_leeway_and_its_id() {
     assert_eq!(send(&mut lenient, &bare), Verdict::Pass);
     assert_eq!(
         lenient.grant(),
-        Some(Grant::new(Timestamp(NOW.0 + 5), None))
+        Some(Grant::new(Timestamp(NOW.0 + 5), None).with_key(1))
     );
     // An anonymous message is granted nothing that runs out.
     assert_eq!(send(&mut auth, ""), Verdict::Pass);
     assert_eq!(auth.grant(), None);
+}
+
+#[test]
+fn a_grant_is_held_while_its_key_is_kept_and_its_id_is_not_revoked() {
+    let old = Keys::new(1, &[0x11; 32]).unwrap();
+    let new = Keys::new(2, &[0x22; 32]).unwrap();
+    let mut both = old.clone();
+    both.add(2, &[0x22; 32]).unwrap();
+    let mut auth = TokenAuth::new(both);
+    assert_eq!(send(&mut auth, &token(&old, 7)), Verdict::Pass);
+    let under_old = auth.grant().unwrap();
+    assert_eq!(under_old.key, Some(1), "the grant names the key");
+    assert_eq!(send(&mut auth, &token(&new, 8)), Verdict::Pass);
+    let under_new = auth.grant().unwrap();
+    assert_eq!(under_new.key, Some(2));
+    assert!(auth.holds(&under_old) && auth.holds(&under_new));
+
+    // The key that signed the first token is removed: its grant is not
+    // held any more, and the subscriptions made under it end.
+    assert!(auth.change(&new, NOW));
+    assert!(!auth.holds(&under_old), "its key is gone");
+    assert!(auth.holds(&under_new));
+    // The second token's id is revoked: its grant is not held either.
+    assert!(auth.change(&Revoke::new([8; 16], Timestamp(NOW.0 + HOUR)), NOW));
+    assert!(!auth.holds(&under_new), "its id is revoked");
+    // A grant that names neither a key nor an id is held whatever changes.
+    assert!(auth.holds(&Grant::new(Timestamp(NOW.0 + HOUR), None)));
 }

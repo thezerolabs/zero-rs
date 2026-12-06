@@ -135,6 +135,54 @@ impl Check for Fixed {
     }
 }
 
+/// Passes a credential `<name>/<key>` as `<name>` while it holds the key
+/// numbered `<key>`, and grants it that key, with no expiry and no id. It
+/// takes a list of key numbers as a change: the keys it holds from then on.
+struct Keyed {
+    keys: Vec<u32>,
+    last: Option<Grant>,
+}
+
+impl Check for Keyed {
+    fn name(&self) -> &'static str {
+        "keyed"
+    }
+
+    fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+        let text = std::str::from_utf8(&message.credential).unwrap();
+        let (name, key) = text.split_once('/').unwrap();
+        let key: u32 = key.parse().unwrap();
+        if !self.keys.contains(&key) {
+            return Verdict::Refuse(Refusal::new(RefusalCode::Unauthorized, "no such key"));
+        }
+        message.principal = Bytes::copy_from_slice(name.as_bytes());
+        self.last = Some(Grant::new(Timestamp(u64::MAX), None).with_key(key));
+        Verdict::Pass
+    }
+
+    fn credential_only(&self) -> bool {
+        true
+    }
+
+    fn grant(&self) -> Option<Grant> {
+        self.last
+    }
+
+    fn change(&mut self, change: &dyn Any, _wall: Timestamp) -> bool {
+        match change.downcast_ref::<Vec<u32>>() {
+            Some(keys) => {
+                self.keys.clone_from(keys);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn holds(&self, grant: &Grant) -> bool {
+        grant.key.is_none_or(|key| self.keys.contains(&key))
+    }
+}
+
 /// A gateway with an [`Expiring`] check, at the wall-clock time 100, and
 /// the count of what the check was shown.
 fn gateway() -> (Gateway<Fake>, Arc<AtomicUsize>) {
@@ -313,6 +361,55 @@ fn a_revoke_ends_every_subscription_made_under_its_id_at_the_next_round() {
     let refused = g
         .conn(&mut c7)
         .submit(Message::subscribe(6, "k").with_credential("ann/900/a"))
+        .unwrap_err();
+    assert_eq!(refused.code, RefusalCode::Unauthorized);
+}
+
+#[test]
+fn a_change_after_which_a_check_no_longer_holds_a_grant_ends_its_subscriptions_at_the_next_round() {
+    let keyed = Keyed {
+        keys: vec![1, 2],
+        last: None,
+    };
+    let checks = Checks::new().with(Slot::Authenticate, Box::new(keyed));
+    let mut g = Gateway::new(Fake::default(), checks, Limits::default());
+    g.set_time(1, Timestamp(100));
+    let mut c9 = ConnState::new(ConnInfo::memory(9));
+    let mut c7 = ConnState::new(ConnInfo::memory(7));
+    subscribe(&mut g, &mut c9, 1, "k1", "ann/1");
+    subscribe(&mut g, &mut c9, 2, "k2", "bob/2");
+    subscribe(&mut g, &mut c7, 5, "k1", "ann/1");
+    assert!(!g.lapsing());
+    // A change no check applies leaves every subscription as it was.
+    assert_eq!(g.change(&"a change no check knows"), 0);
+    assert!(!g.lapsing());
+
+    // Key 1 is removed.
+    assert_eq!(g.change(&vec![2u32]), 1);
+    assert!(g.lapsing(), "with no time passing: at the next round");
+    let given = round(&mut g, &mut [&mut c9, &mut c7]);
+    let mut ended: Vec<(u64, RequestId)> = given
+        .iter()
+        .map(|(conn, out)| (*conn, out.request))
+        .collect();
+    ended.sort_unstable();
+    assert_eq!(ended, [(7, 5), (9, 1)]);
+    for (_, out) in &given {
+        let refused = refusal(out);
+        assert_eq!(refused.code, RefusalCode::Unauthorized);
+        assert!(
+            refused.detail.contains("no longer accepted"),
+            "{}",
+            refused.detail
+        );
+    }
+    assert_eq!((c9.subscriptions(), c7.subscriptions()), (1, 0));
+    assert_eq!(g.backend().dropped.len(), 2, "the partitions are told");
+    assert!(!g.lapsing(), "what has ended is not named again");
+    // The check refuses the key from now on.
+    let refused = g
+        .conn(&mut c7)
+        .submit(Message::subscribe(6, "k").with_credential("ann/1"))
         .unwrap_err();
     assert_eq!(refused.code, RefusalCode::Unauthorized);
 }

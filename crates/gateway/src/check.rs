@@ -53,12 +53,16 @@ pub struct CheckCtx<'a> {
 }
 
 /// What a check knows of the credential a message passed under: the time
-/// from which it is no longer taken, and its id if it has one.
+/// from which it is no longer taken, its id if it has one, and the id of
+/// the key it was signed with if it was signed.
 ///
 /// A subscription keeps the grant of the subscribe that made it, and ends
 /// with a refusal at the first round of its edge core at or after
-/// `expires`, or once a [`Revoke`] of its id reaches that core: see
-/// [`Gateway::lapsed`](crate::Gateway::lapsed). A grant holds no allocation.
+/// `expires`, once a [`Revoke`] of its id reaches that core, or once a
+/// change the checks of that core applied leaves a check that no longer
+/// [`holds`](Check::holds) it, as when the key it was signed with is
+/// removed: see [`Gateway::lapsed`](crate::Gateway::lapsed). A grant holds
+/// no allocation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Grant {
@@ -66,19 +70,35 @@ pub struct Grant {
     pub expires: Timestamp,
     /// The credential's id, which a [`Revoke`] names.
     pub id: Option<[u8; 16]>,
+    /// The id of the key the credential was signed with, as the check that
+    /// verified it numbers its keys.
+    pub key: Option<u32>,
 }
 
 impl Grant {
-    /// A credential refused from `expires` on, with the id `id`.
+    /// A credential refused from `expires` on, with the id `id`, signed
+    /// with no key the grant names.
     pub const fn new(expires: Timestamp, id: Option<[u8; 16]>) -> Grant {
-        Grant { expires, id }
+        Grant {
+            expires,
+            id,
+            key: None,
+        }
     }
 
-    /// Two grants as one: the earlier expiry, and the first id there is.
+    /// The same grant, for a credential signed with the key `key`.
+    pub const fn with_key(mut self, key: u32) -> Grant {
+        self.key = Some(key);
+        self
+    }
+
+    /// Two grants as one: the earlier expiry, and the first id and the
+    /// first key there are.
     fn and(self, later: Grant) -> Grant {
         Grant {
             expires: self.expires.min(later.expires),
             id: self.id.or(later.id),
+            key: self.key.or(later.key),
         }
     }
 }
@@ -213,6 +233,24 @@ pub trait Check: Send + 'static {
         let _ = (change, wall);
         false
     }
+
+    /// Whether the check still takes the credential a subscription was
+    /// made under, as [`grant`](Check::grant) described it then. True by
+    /// default.
+    ///
+    /// After a change that some check of the edge core applied, the
+    /// gateway asks this of every check for each grant its subscriptions
+    /// hold, once for the change and never for a message, and ends with a
+    /// refusal each subscription whose grant a check no longer holds: a
+    /// token check, for one, holds no grant whose key it no longer has or
+    /// whose id it has revoked. The question is about the check's own
+    /// state, so it must be cheap: no allocation and no lock.
+    ///
+    /// A check that wraps another passes this on to it.
+    fn holds(&self, grant: &Grant) -> bool {
+        let _ = grant;
+        true
+    }
 }
 
 /// What the checks of one edge core are, as each of them is told by
@@ -302,6 +340,11 @@ impl Checks {
             applied += usize::from(check.change(change, wall));
         }
         applied
+    }
+
+    /// Whether every check still holds `grant`: see [`Check::holds`].
+    pub fn holds(&self, grant: &Grant) -> bool {
+        self.checks.iter().all(|(_, check)| check.holds(grant))
     }
 
     /// What the checks know, together, of the credential of the message

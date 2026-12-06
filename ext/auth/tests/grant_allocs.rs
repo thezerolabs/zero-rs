@@ -35,7 +35,7 @@ fn asking_for_a_grant_allocates_nothing() {
     };
     let mut message = Message::subscribe(1, "key").with_credential(token);
     assert_eq!(checks.run(&mut message, &ctx), Verdict::Pass);
-    let want = Some(Grant::new(expires, Some([0xAB; 16])));
+    let want = Some(Grant::new(expires, Some([0xAB; 16])).with_key(1));
     assert_eq!(checks.grant(), want);
 
     let mut granted = 0u64;

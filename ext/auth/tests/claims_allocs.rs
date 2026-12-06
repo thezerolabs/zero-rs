@@ -89,6 +89,7 @@ fn the_new_claims_add_no_allocation_to_a_check() {
         .unwrap()
         .max_lifetime(Some(Duration::from_secs(7_200)))
         .leeway(Duration::from_secs(30))
+        .unwrap()
         .failure_limit(None);
     for i in 0..1_000u64 {
         let mut id = [0u8; 16];

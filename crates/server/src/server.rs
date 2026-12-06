@@ -80,6 +80,10 @@ pub(crate) struct Shared {
     pub(crate) recheck: Box<[Option<Arc<ClientCerts>>]>,
     /// The changes sent to each edge's checks, by edge.
     pub(crate) inboxes: Box<[CachePadded<Inbox>]>,
+    /// The number of the last change sent to the checks. Held while a
+    /// change is put into every edge's inbox, so that changes reach the
+    /// edges in one order, the order of their numbers.
+    pub(crate) changes: Mutex<u64>,
     /// What a test of this crate has switched on.
     #[cfg(test)]
     pub(crate) faults: Faults,
@@ -107,6 +111,37 @@ pub(crate) struct Faults {
     /// How many times the edges took the lock on the changes sent to their
     /// checks.
     pub(crate) change_locks: std::sync::atomic::AtomicU64,
+    /// Runs once, in [`Server::change_checks`], after a change is put into
+    /// the first edge's inbox and before it is put into the next.
+    pub(crate) between_puts: Hook,
+}
+
+/// Something a test runs once at a set point.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Hook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl fmt::Debug for Hook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Hook")
+    }
+}
+
+#[cfg(test)]
+impl Hook {
+    /// Sets what runs, the next time the point is reached.
+    pub(crate) fn set(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    /// Runs what was set, if anything was, and forgets it.
+    fn run(&self) {
+        let hook = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 /// What became of a change sent to the checks of every edge: see
@@ -174,6 +209,9 @@ const CHANGE_WAIT: Duration = Duration::from_secs(5);
 
 /// A change on its way to the checks of one edge.
 pub(crate) struct Change {
+    /// The number of the change: each one sent has a higher number than
+    /// the one before. An edge applies none older than one it has applied.
+    pub(crate) seq: u64,
     /// The change, shared by every edge it is sent to.
     pub(crate) what: Arc<dyn Any + Send + Sync>,
     /// Where the edge says how many of its checks applied it, with its
@@ -199,7 +237,7 @@ struct Queue {
 
 impl Inbox {
     /// Puts `change` in, unless the edge has ended, and says which.
-    fn put(&self, change: Change) -> bool {
+    pub(crate) fn put(&self, change: Change) -> bool {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if queue.closed {
             return false;
@@ -704,6 +742,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             inboxes: (0..config.edges)
                 .map(|_| CachePadded::new(Inbox::default()))
                 .collect(),
+            changes: Mutex::new(0),
             #[cfg(test)]
             faults: Faults::default(),
             config,
@@ -1067,6 +1106,13 @@ impl Server {
         &self.certificates
     }
 
+    /// The inbox of the edge `edge`, for a test that puts a change there
+    /// itself.
+    #[cfg(test)]
+    pub(crate) fn inbox(&self, edge: usize) -> &Inbox {
+        &self.shared.inboxes[edge]
+    }
+
     /// What each edge thread has counted, as it last published it: by edge,
     /// in the order of their threads. These are the figures `/metrics`
     /// shows for the edges.
@@ -1104,8 +1150,22 @@ impl Server {
         let inboxes = &self.shared.inboxes;
         let (done, acks) = mpsc::channel();
         let mut sent = vec![false; inboxes.len()];
+        let seq = {
+            let mut last = self
+                .shared
+                .changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *last += 1;
+            *last
+        };
         for (index, inbox) in inboxes.iter().enumerate() {
+            #[cfg(test)]
+            if index > 0 {
+                self.shared.faults.between_puts.run();
+            }
             let change = Change {
+                seq,
                 what: what.clone(),
                 done: done.clone(),
             };
