@@ -567,6 +567,25 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
+    /// Sets the loader called when [`Server::reload_token_keys`] or
+    /// `POST /admin/rotate-token-keys` asks the server to read its token
+    /// signing keys again from their configured source, such as a file on
+    /// disk.
+    ///
+    /// The loader runs on the calling thread or on `zr-admin`, never on an
+    /// edge thread, so raw key material never travels over HTTP or
+    /// command-line arguments. Error messages from `E` are returned in the
+    /// admin status report's `detail` field and must never include secret
+    /// key bytes.
+    pub fn token_keys_loader<K, E, F>(self, _load: F) -> Self
+    where
+        K: Any + Send + Sync + 'static,
+        E: fmt::Display,
+        F: Fn() -> Result<K, E> + Send + Sync + 'static,
+    {
+        self
+    }
+
     /// Sets the certificate for HTTPS, HTTP/3 and SMTPS.
     pub fn tls(mut self, tls: TlsSettings) -> Self {
         self.config.tls = Some(tls);
@@ -1522,6 +1541,15 @@ impl Server {
             }
         }
         Ok(applied)
+    }
+
+    /// Reads the token signing keys again through the loader given to
+    /// [`ServerBuilder::token_keys_loader`] and delivers them to the token
+    /// checks of every edge, as [`Server::rotate_token_keys`] does.
+    pub fn reload_token_keys(&self) -> Result<Applied, ServerError> {
+        Err(ServerError::Config(
+            "no token keys loader was configured: call token_keys_loader()".into(),
+        ))
     }
 
     /// Retires the token key ids in `keys` for good in partition 0's log

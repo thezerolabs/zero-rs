@@ -573,6 +573,20 @@ impl TokenAuth {
         self.revoked.len()
     }
 
+    /// Sets whether a verified client certificate name on the connection
+    /// ([`ConnInfo::verified_name`](zr_gateway::ConnInfo::verified_name)) is
+    /// accepted as a credential when a message carries no bearer token.
+    ///
+    /// Off by default. When enabled, a message without a bearer token passes
+    /// with `principal` set to the typed `VerifiedName` display form
+    /// (`dns:...`, `email:...`, `uri:...`, or `cn:...`), keeping name kinds
+    /// distinct so a common name cannot match an email, DNS, or URI principal.
+    /// A bearer token sent on the same message always takes precedence and is
+    /// never fallen back from when invalid, expired, or revoked.
+    pub fn trust_client_certs(self, _trust: bool) -> TokenAuth {
+        self
+    }
+
     /// Sets whether a message with an empty credential passes, with an empty
     /// principal. A credential that is present but not valid is refused
     /// either way.

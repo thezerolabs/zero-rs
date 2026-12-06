@@ -372,3 +372,131 @@ fn a_command_line_it_does_not_understand_is_refused_with_the_usage() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(text(&output.stdout).contains("usage: zr-ctl"));
 }
+
+#[test]
+fn token_admin_subcommands_validate_arguments_before_connecting() {
+    let valid_hex = "0123456789abcdef0123456789abcdef";
+    for args in [
+        &["rotate-token-keys", "extra"][..],
+        &["retire-token-keys"][..],
+        &["retire-token-keys", "notanumber"][..],
+        &["retire-token-keys", "4294967296"][..],
+        &["revoke-token"][..],
+        &["revoke-token", valid_hex][..],
+        &["revoke-token", "short", "--until-ns", "10"][..],
+        &[
+            "revoke-token",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "--until-ns",
+            "10",
+        ][..],
+        &["revoke-token", valid_hex, "--until-ns", "notanumber"][..],
+        &["unrevoke-token"][..],
+        &["unrevoke-token", "0x0123456789abcdef0123456789abcdef"][..],
+        &["unrevoke-token", valid_hex, "--until-ns", "10"][..],
+        &["health", "--until-ns", "10"][..],
+        &["--client-crls", "/tmp/c.pem", "rotate-token-keys"][..],
+    ] {
+        let output = zr_ctl(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            text(&output.stderr).contains("usage: zr-ctl"),
+            "{args:?}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn token_admin_subcommands_send_expected_requests_and_exit_codes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        // 1. POST /admin/revoke-token -> 202 {"job":7}
+        let (mut s1, _) = listener.accept().unwrap();
+        let h1 = read_head(&mut s1);
+        let len: usize = h1
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().unwrap())
+            })
+            .unwrap();
+        let mut body = vec![0u8; len];
+        s1.read_exact(&mut body).unwrap();
+        s1.write_all(answer("202 Accepted", "application/json", r#"{"job":7}"#).as_bytes())
+            .unwrap();
+        // 2. GET /admin/revoke-token?id=7 -> pending
+        let (mut s2, _) = listener.accept().unwrap();
+        let h2 = read_head(&mut s2);
+        s2.write_all(
+            answer(
+                "200 OK",
+                "application/json",
+                r#"{"job":7,"asked":7,"begun":7,"done":6,"result":"pending","detail":""}"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        // 3. GET /admin/revoke-token?id=7 -> applied
+        let (mut s3, _) = listener.accept().unwrap();
+        let h3 = read_head(&mut s3);
+        s3.write_all(
+            answer(
+                "200 OK",
+                "application/json",
+                r#"{"job":7,"asked":7,"begun":7,"done":7,"result":"applied","edges":2,"checks":2,"dead":0,"detail":""}"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        (h1, String::from_utf8(body).unwrap(), h2, h3)
+    });
+
+    let tok_path = std::env::temp_dir().join(format!("zr-ctl-test-tok-{}.txt", std::process::id()));
+    std::fs::write(&tok_path, "test-operator-token-0123456789\n").unwrap();
+    let tok_str = tok_path.to_str().unwrap();
+    let output = zr_ctl(&[
+        "--addr",
+        &addr,
+        "--token-file",
+        tok_str,
+        "revoke-token",
+        "0123456789ABCDEF0123456789abcdef",
+        "--until-ns",
+        "123456789",
+    ]);
+    let _ = std::fs::remove_file(&tok_path);
+    let (h1, b1, h2, h3) = server.join().unwrap();
+    assert!(
+        h1.starts_with("POST /admin/revoke-token HTTP/1.1\r\n"),
+        "{h1}"
+    );
+    assert!(
+        h1.to_ascii_lowercase().contains("x-zr-admin: 1\r\n"),
+        "{h1}"
+    );
+    assert!(
+        h1.contains("authorization: Bearer test-operator-token-0123456789\r\n"),
+        "{h1}"
+    );
+    assert!(
+        h1.to_ascii_lowercase()
+            .contains("content-type: application/json\r\n"),
+        "{h1}"
+    );
+    assert_eq!(
+        b1,
+        r#"{"id":"0123456789abcdef0123456789abcdef","until_ns":123456789}"#
+    );
+    assert!(
+        h2.starts_with("GET /admin/revoke-token?id=7 HTTP/1.1\r\n"),
+        "{h2}"
+    );
+    assert!(
+        h3.starts_with("GET /admin/revoke-token?id=7 HTTP/1.1\r\n"),
+        "{h3}"
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(text(&output.stdout).contains("job 7"), "{output:?}");
+}

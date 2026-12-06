@@ -299,4 +299,24 @@ mod tests {
         assert!(!shown.to_lowercase().contains("a1a1"));
         assert!(!shown.contains("161"));
     }
+
+    #[test]
+    fn a_dropped_copy_of_keys_leaves_the_original_working() {
+        let mut keys = Keys::new(1, &A).unwrap();
+        keys.rotate(2, &B).unwrap();
+        let probe = b"verify probe";
+        let tag_before = hmac::sign(keys.get(1).unwrap(), probe);
+        for _ in 0..3 {
+            let copy = keys.clone();
+            assert_eq!(
+                hmac::sign(copy.get(2).unwrap(), probe).as_ref(),
+                hmac::sign(keys.get(2).unwrap(), probe).as_ref()
+            );
+            drop(copy);
+        }
+        assert_eq!(
+            hmac::sign(keys.get(1).unwrap(), probe).as_ref(),
+            tag_before.as_ref()
+        );
+    }
 }

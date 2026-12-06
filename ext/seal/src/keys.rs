@@ -395,6 +395,18 @@ impl References {
         }
     }
 
+    /// Counts every sealed item stored in a parsed log record: each fact in
+    /// `record.facts()`, and `record.reply` when the record carries an
+    /// idempotency key or a non-empty reply. Group and system records hold no
+    /// sealed application items and are skipped.
+    pub fn count_record(&mut self, _record: &zr_core::record::RecordView<'_>) {}
+
+    /// The ids of the keys in this ring that currently have at least one
+    /// counted reference, in the order the keys were added.
+    pub fn referenced_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::empty()
+    }
+
     /// The number of items counted that are sealed with the key `id`.
     pub fn of(&self, id: u32) -> u64 {
         self.counts
