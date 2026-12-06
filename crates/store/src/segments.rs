@@ -1416,6 +1416,13 @@ impl SegmentStore {
         }
     }
 
+    /// Starts one piece of un-park work (one write of at most 64 KiB, one
+    /// sync, or one file removal), or returns `None` when nothing parked
+    /// can move back to the segments.
+    pub fn begin_tidy(&mut self) -> Option<Pending> {
+        None
+    }
+
     /// Takes the next step of `pending`: makes the step issued durable and
     /// issues the one after it. Returns its report once the last is
     /// durable. After a report of [`DiskDone::Failed`] the store has
@@ -6470,6 +6477,361 @@ mod tests {
             );
             assert!(store.stopped());
         }
+    }
+
+    /// Runs `store.begin_tidy()` pieces until none remain and returns how
+    /// many pieces ran.
+    fn drain_tidy(store: &mut SegmentStore) -> usize {
+        let mut pieces = 0;
+        while let Some(mut pending) = store.begin_tidy() {
+            loop {
+                if let Some(done) = store.step(&mut pending) {
+                    assert_eq!(done, DiskDone::Done, "tidy piece {pieces}");
+                    break;
+                }
+                if pending.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            pieces += 1;
+        }
+        pieces
+    }
+
+    /// Parked batches stay parked while a gap, a parent mismatch, or damage
+    /// blocks them, and move back into the segments once filled or repaired,
+    /// without double-counting client appends.
+    #[test]
+    fn parked_batches_move_back_entry_by_entry_once_they_chain_onto_the_segments() {
+        let disk = formatted(1701);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 6, b"drain");
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 2, last: 3 }),
+            DiskDone::Done
+        );
+        assert!(store.begin_tidy().is_none());
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 2,
+                frame: frames[1].clone(),
+            }),
+            DiskDone::Done
+        );
+        assert!(store.begin_tidy().is_none());
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 3,
+                frame: frames[2].clone(),
+            }),
+            DiskDone::Done
+        );
+        let appended_before = store.stats().appended;
+        let pieces = drain_tidy(&mut store);
+        assert!(pieces > 0);
+        assert_eq!(store.stats().appended, appended_before);
+        for first in 4..=6 {
+            assert_eq!(parked_bytes(&disk, first), None, "copy {first} left");
+        }
+        let found = agrees(&disk, 12, &store);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+
+        // A faulty parked batch blocks the run behind it until repaired, and
+        // a non-chaining parked batch never moves back.
+        let disk = formatted(1702);
+        let (mut store, _, _) = boot(&disk);
+        let seg = append(&mut store, 2, b"head");
+        drop(store);
+        let h2 = check_batch(&seg[1]).unwrap().hash();
+        let (three, h3) = frame(3, h2, b"three");
+        let (four, _) = frame(4, h3, b"four");
+        let bh3 = check_batch(&three).unwrap();
+        park_raw(&disk, 3, &park::entry_for(Some(&bh3), b"corrupt"));
+        park_at(&disk, 4, Some(&four));
+        disk.crash();
+        let (mut store, _, _) = boot(&disk);
+        assert!(store.begin_tidy().is_none());
+        assert_eq!(
+            store.run(DiskOp::Replace {
+                first: 3,
+                frame: three.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert!(drain_tidy(&mut store) > 0);
+        let mut all = seg;
+        all.extend([three, four]);
+        assert_eq!(report(&agrees(&disk, 16, &store)), want(&all));
+
+        let disk = formatted(1703);
+        let (mut store, _, _) = boot(&disk);
+        let seg = append(&mut store, 2, b"head");
+        drop(store);
+        let h2 = check_batch(&seg[1]).unwrap().hash();
+        let (wrong, _) = frame(3, h2 ^ 1, b"wrong");
+        park_at(&disk, 3, Some(&wrong));
+        disk.crash();
+        let (mut store, _, _) = boot(&disk);
+        assert!(store.begin_tidy().is_none());
+        assert!(parked_bytes(&disk, 3).is_some());
+    }
+
+    /// Appends do no un-park work even while parked entries can go back, a
+    /// parked batch larger than 64 KiB moves in write pieces of at most
+    /// 64 KiB interleaved with park appends, and readers see every batch
+    /// throughout every piece.
+    #[test]
+    fn appends_do_no_unpark_work_and_large_unpark_writes_split_into_64_kib_pieces() {
+        let disk = formatted(1704);
+        let (mut store, _, _) = boot_n(&disk, 64);
+        let first_two = append(&mut store, 2, b"small");
+        let h2 = check_batch(&first_two[1]).unwrap().hash();
+        let (big, h3) = frame(3, h2, &[0xabu8; 140_000]);
+        let (four, h4) = frame(4, h3, b"four");
+        let (five, h5) = frame(5, h4, b"five");
+        let (six, _) = frame(6, h5, b"six");
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 3,
+                frame: big.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 4,
+                frame: four.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 2, last: 2 }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 2,
+                frame: first_two[1].clone(),
+            }),
+            DiskDone::Done
+        );
+        // Appending 5 goes to the park with no un-park work.
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 5,
+                frame: five.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert!(parked_bytes(&disk, 3).is_some());
+        assert!(parked_bytes(&disk, 4).is_some());
+        assert!(parked_bytes(&disk, 5).is_some());
+        // One piece of 3 starts, then Append 6 goes to the park without
+        // finishing 3.
+        let mut p0 = store.begin_tidy().unwrap();
+        while store.step(&mut p0).is_none() {
+            if p0.waiting() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(parked_bytes(&disk, 3).is_some());
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 6,
+                frame: six.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert!(parked_bytes(&disk, 3).is_some());
+        assert!(parked_bytes(&disk, 6).is_some());
+
+        let mut all = first_two;
+        all.extend([big, four, five, six]);
+        let expected = records_of(&all);
+        let mut reader = store.reader();
+        let mut pieces_for_3 = 1usize;
+        let mut total_pieces = 1usize;
+        while let Some(mut pending) = store.begin_tidy() {
+            let had_3 = parked_bytes(&disk, 3).is_some();
+            loop {
+                if let Some(done) = store.step(&mut pending) {
+                    assert_eq!(done, DiskDone::Done, "piece {total_pieces}");
+                    break;
+                }
+                if pending.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            total_pieces += 1;
+            if had_3 {
+                pieces_for_3 += 1;
+            }
+            assert_eq!(
+                read(&mut reader, 1, 10).unwrap(),
+                (expected.clone(), 7),
+                "reader at piece {total_pieces}"
+            );
+        }
+        // 140 KiB batch + head mark takes >= 3 write pieces of <= 64 KiB,
+        // plus frame sync, cover mark write, cover mark sync, and empty,
+        // sync, and unlink before the file disappears from disk.
+        assert!(
+            pieces_for_3 >= 9,
+            "expected chunked pieces for 140 KiB entry, got {pieces_for_3}"
+        );
+        for first in 3..=6 {
+            assert_eq!(parked_bytes(&disk, first), None);
+        }
+        assert_eq!(report(&agrees(&disk, 64, &store)), want(&all));
+    }
+
+    /// A crash after every single piece of an un-park run (across segments,
+    /// over a hidden open tail, or on a failed park directory sync) always
+    /// reports every batch whole and exactly once.
+    #[test]
+    fn a_crash_at_every_piece_of_an_unpark_run_keeps_every_batch_whole_and_once() {
+        let setup = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 5, b"unpark");
+            assert_eq!(
+                store.run(DiskOp::Remove { first: 2, last: 2 }),
+                DiskDone::Done
+            );
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 2,
+                    frame: frames[1].clone(),
+                }),
+                DiskDone::Done
+            );
+            drop(store);
+            disk.crash();
+            (disk, frames)
+        };
+        for stop in 0.. {
+            let (disk, frames) = setup(1705);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let mut ran = 0usize;
+            let mut drained = false;
+            while ran < stop {
+                let Some(mut pending) = store.begin_tidy() else {
+                    drained = true;
+                    break;
+                };
+                loop {
+                    if let Some(done) = store.step(&mut pending) {
+                        assert_eq!(done, DiskDone::Done, "stop {stop} piece {ran}");
+                        break;
+                    }
+                    if pending.waiting() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                ran += 1;
+            }
+            if ran == stop && store.begin_tidy().is_none() {
+                drained = true;
+            }
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot_n(&disk, 12);
+            assert_eq!(report(&found), want(&frames), "stop {stop}");
+            assert!(found.batches.iter().all(|b| b.intact), "stop {stop}");
+            if drained {
+                for first in 3..=5 {
+                    assert_eq!(parked_bytes(&disk, first), None, "stop {stop}");
+                }
+                break;
+            }
+        }
+        // Hidden open tail at 2 with whole parked 2 and 3: tidy closes the
+        // open tail and moves both out of the park.
+        let disk = formatted(1706);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 2, b"open");
+        let h2 = check_batch(&frames[1]).unwrap().hash();
+        let (three, _) = frame(3, h2, b"three");
+        let (_, a2, u2) = place(&store, 2);
+        drop(store);
+        for unit in [a2, a2 + u2] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        park_at(&disk, 2, Some(&frames[1]));
+        park_at(&disk, 3, Some(&three));
+        disk.crash();
+        let (mut store, _, _) = boot_n(&disk, 12);
+        assert!(drain_tidy(&mut store) > 0);
+        assert_eq!(parked_bytes(&disk, 2), None);
+        assert_eq!(parked_bytes(&disk, 3), None);
+        let mut wanted = frames;
+        wanted.push(three);
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&wanted));
+
+        // Failed park directory sync when unlinking an un-parked copy.
+        let (disk, frames) = setup(1707);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        disk.fail_next_dir_syncs_in(PARKED, 1);
+        let mut saw_fail = false;
+        while let Some(mut pending) = store.begin_tidy() {
+            let done = loop {
+                if let Some(d) = store.step(&mut pending) {
+                    break d;
+                }
+                if pending.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            if done == DiskDone::Failed {
+                saw_fail = true;
+                break;
+            }
+        }
+        assert!(saw_fail && store.stopped());
+        drop(store);
+        disk.crash();
+        let (_, b1, _) = boot_n(&disk, 12);
+        assert_eq!(report(&b1), want(&frames));
+        assert!(b1.batches.iter().all(|b| b.intact));
+        disk.crash();
+        let (_, b2, _) = boot_n(&disk, 12);
+        assert_eq!(report(&b2), want(&frames));
+        assert!(b2.batches.iter().all(|b| b.intact));
+    }
+
+    /// With no segments left after releasing through `base`, un-park moves
+    /// the park's front entry only when it starts at `base + 1` and chains
+    /// onto the superblock's `base_chain_hash`.
+    #[test]
+    fn an_unpark_with_no_segments_left_checks_the_base_and_its_chain_hash() {
+        let setup = |seed: u64, first: u64, flip_parent: bool| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 4, b"released");
+            let h4 = check_batch(&frames[3]).unwrap().hash();
+            release(&mut store, &frames, 4);
+            drop(store);
+            let parent = if flip_parent { h4 ^ 1 } else { h4 };
+            let (entry, _) = frame(first, parent, b"after");
+            park_at(&disk, first, Some(&entry));
+            disk.crash();
+            (disk, entry)
+        };
+        // Position past base + 1 cannot go back.
+        let (disk, _) = setup(1708, 6, false);
+        let (mut store, _, _) = boot(&disk);
+        assert!(store.begin_tidy().is_none());
+        // Position base + 1 with wrong parent hash cannot go back.
+        let (disk, _) = setup(1709, 5, true);
+        let (mut store, _, _) = boot(&disk);
+        assert!(store.begin_tidy().is_none());
+        // Position base + 1 chaining onto base_chain_hash goes back cleanly.
+        let (disk, five) = setup(1710, 5, false);
+        let (mut store, _, _) = boot(&disk);
+        assert!(drain_tidy(&mut store) > 0);
+        assert_eq!(parked_bytes(&disk, 5), None);
+        assert_eq!(report(&agrees(&disk, 16, &store)), want(&[five]));
     }
 
     #[test]
