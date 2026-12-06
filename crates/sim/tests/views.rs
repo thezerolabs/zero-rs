@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use common::*;
 use zero_rs_sim::{Followers, VIEW_DIR};
-use zr_core::{App, Projection, StoreError, Timestamp, ViewBatch, ViewStore};
-use zr_engine::{Follower, view_checkpoint, view_scan};
+use zr_core::{App, Projection, StoreError, Timestamp, ViewBatch, ViewRead, ViewStore};
+use zr_engine::{Follower, view_checkpoint, view_get, view_scan};
 use zr_io::Dir;
 use zr_store::{FileViewStore, ViewConfig};
 use zr_testkit::ledger::Fact;
@@ -457,4 +457,81 @@ fn the_log_is_kept_for_a_view_that_lags_behind_the_snapshots() {
     pad(&mut world, 12);
     assert!(world.first_held().unwrap() > checkpoint.next());
     check(&mut world);
+}
+
+/// Counts the facts of each account under `count/<account>`, reading the
+/// count through the view as it projects. A memo is a deposit and a
+/// padding, two facts of one record, so the second changes the key the
+/// first did and reads what the first put.
+struct Counts;
+
+/// A view with nothing in it.
+struct Nothing;
+
+impl ViewRead for Nothing {
+    fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+}
+
+impl Projection<Ledger> for Counts {
+    fn name(&self) -> &str {
+        "counts"
+    }
+
+    /// Without its view, every count starts again from nothing.
+    fn project(&mut self, lsn: Lsn, at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        let _ = self.project_read(&Nothing, lsn, at, key, fact, out);
+    }
+
+    fn project_read(
+        &mut self,
+        view: &dyn ViewRead,
+        _lsn: Lsn,
+        _at: Timestamp,
+        key: &[u8],
+        _fact: &Fact,
+        out: &mut ViewBatch,
+    ) -> Result<(), StoreError> {
+        let key = format!("count/{}", String::from_utf8_lossy(key));
+        let now = match view.get(key.as_bytes())? {
+            Some(value) => String::from_utf8_lossy(&value)
+                .parse::<u64>()
+                .expect("a count is a number"),
+            None => 0,
+        };
+        out.put(key, (now + 1).to_string());
+        Ok(())
+    }
+}
+
+#[test]
+fn a_projection_that_reads_its_view_is_replayed_by_the_check_as_the_engine_projects_it() {
+    each(seeds(33_000, 4), |seed| {
+        let followers = Followers::new().view(|| Box::new(Counts), honest);
+        let mut world = match World::with_followers(Ledger, cfg(seed), followers) {
+            Ok(world) => world,
+            Err(e) => panic!("seed {seed}: the world could not be made: {e}"),
+        };
+        // Each settle lets the view take a step over several records, each
+        // with two facts of one account.
+        for round in 0..3u8 {
+            for account in ACCOUNTS {
+                world.command(account, None, Command::Memo(vec![round; 8]));
+            }
+            world.settle();
+        }
+        let checked = world.check();
+        let checked = ok(&world, checked);
+        assert_eq!(checked.views, 1, "seed {seed}: the view was compared");
+        let view = world.view(0).expect("the view runs");
+        for account in ACCOUNTS {
+            let key = format!("count/{}", String::from_utf8_lossy(account));
+            assert_eq!(
+                view_get(view, key.as_bytes()).expect("the view reads"),
+                Some(b"6".to_vec()),
+                "seed {seed}: {key}"
+            );
+        }
+    });
 }

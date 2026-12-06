@@ -634,7 +634,7 @@ fn a_record_whose_changes_alone_pass_the_cap_is_committed_in_a_step_of_its_own()
 }
 
 #[test]
-fn a_record_left_to_the_next_step_at_the_cap_is_projected_again_there_and_counted_once() {
+fn a_record_left_to_the_next_step_at_the_cap_is_projected_once_and_its_changes_taken_there() {
     let log = MemLog::new();
     let mut e = open(&log);
     // Each record holds two facts, a deposit and 3 KiB of padding, and its
@@ -656,11 +656,11 @@ fn a_record_left_to_the_next_step_at_the_cap_is_projected_again_there_and_counte
     let checkpoints: Vec<u64> = commits.iter().map(|c| c.checkpoint.0).collect();
     assert_eq!(checkpoints, [1, 2, 3]);
     // The second and the third record are each projected in the step that
-    // leaves them out and again in the next.
+    // leaves them out, and the next step takes their changes as they are.
     let seen: Vec<u64> = seen.lock().unwrap().iter().map(|lsn| lsn.0).collect();
-    assert_eq!(seen, [1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+    assert_eq!(seen, [1, 1, 2, 2, 3, 3]);
     // Each fact counts once: the second fact of a record reads the count
-    // the first left, and the changes of a record left out are dropped.
+    // the first left, and a record left out keeps the count it read.
     assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 6);
     for lsn in 1..=3 {
         let value = view_get(&store, &entry(b"a", lsn)).unwrap();
@@ -670,6 +670,75 @@ fn a_record_left_to_the_next_step_at_the_cap_is_projected_again_there_and_counte
             "the entry of record {lsn}"
         );
     }
+}
+
+#[test]
+fn when_every_step_stops_at_the_cap_each_record_is_projected_exactly_once() {
+    const RECORDS: u64 = 12;
+    let log = MemLog::new();
+    let mut e = open(&log);
+    // Each record's changes come to 3 MiB, so every step takes one record
+    // and leaves out the next.
+    run(&mut e, b"a", (0..RECORDS).map(|_| Command::Pad(3 << 10)));
+    assert_eq!(e.durable(), Lsn(RECORDS));
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let store = recorded(&commits);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tally = Tally { seen: seen.clone() };
+    let mut f = follower(&log, Box::new(tally), &store);
+    catch_up(&mut f);
+
+    let commits = commits.lock().unwrap();
+    let checkpoints: Vec<u64> = commits.iter().map(|c| c.checkpoint.0).collect();
+    assert_eq!(checkpoints, (1..=RECORDS).collect::<Vec<_>>());
+    let seen: Vec<u64> = seen.lock().unwrap().iter().map(|lsn| lsn.0).collect();
+    assert_eq!(
+        seen,
+        (1..=RECORDS).collect::<Vec<_>>(),
+        "each record is projected exactly once"
+    );
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), RECORDS);
+}
+
+#[test]
+fn a_record_left_out_at_the_cap_is_projected_again_if_anything_else_commits_to_the_view_meanwhile()
+{
+    let log = MemLog::new();
+    let mut e = open(&log);
+    // Records of two facts and 3 MiB of changes each, as above.
+    run(
+        &mut e,
+        b"a",
+        (0..3).map(|_| Command::Memo(vec![7; 3 << 10])),
+    );
+    assert_eq!(e.durable(), Lsn(3));
+    // The follower's store, and a clone of it that writes to the same
+    // entries from outside the follower.
+    let beside = MemViewStore::new();
+    let store = SharedView::new(Box::new(beside.clone()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tally = Tally { seen: seen.clone() };
+    let mut f = follower(&log, Box::new(tally), &store);
+
+    // The first step takes the first record and leaves out the second,
+    // whose changes rest on the count of 2 it left.
+    assert!(f.step().unwrap());
+    assert_eq!(view_checkpoint(&store), Lsn(1));
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 2);
+    // Something else commits to the view: it sets the count to 10 and
+    // moves the checkpoint.
+    let mut outside = beside;
+    let mut batch = ViewBatch::new();
+    batch.put(count_key(b"a"), "10");
+    outside.commit(&batch, Lsn(2)).unwrap();
+    catch_up(&mut f);
+
+    // The second record is projected again, against the count of 10; the
+    // third, left out by the next step, is taken as it was projected.
+    let seen: Vec<u64> = seen.lock().unwrap().iter().map(|lsn| lsn.0).collect();
+    assert_eq!(seen, [1, 1, 2, 2, 2, 2, 3, 3]);
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 14);
+    assert_eq!(view_checkpoint(&store), Lsn(3));
 }
 
 #[test]
