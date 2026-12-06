@@ -30,6 +30,11 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   when a partition stops and when the runtime shuts down.
   - A request that cannot be answered normally is refused: `Stopped`,
     `ShuttingDown`, or `Internal` when the application panicked.
+  - A command that was carried out but whose reply is longer than a native
+    client takes is answered `Withheld`, with its position and the reply's
+    length, never `TooLarge`, which would say nothing was done. A client
+    that does not read `Withheld` is refused `Internal`, whose outcome is
+    unknown. Sent again with its idempotency key, it gets the same answer.
   - A subscription gets `Subscribed`, then pushes, then one final notice:
     `Unsubscribed`, `Lagged` or a refusal.
   - An unsubscribe is a request like any other and counts against the

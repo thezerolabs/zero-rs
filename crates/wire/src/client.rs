@@ -413,14 +413,17 @@ impl ClientCodec {
         }
     }
 
-    /// The capabilities this side names: it reads `NotLeader`, takes the
-    /// batches a server gathers if its limits allow them, and names what
-    /// its caller asked for.
+    /// The capabilities this side names: it reads `NotLeader` and the reply
+    /// `Withheld`, takes the batches a server gathers if its limits allow
+    /// them, and names what its caller asked for.
     fn own_capabilities(&self) -> u32 {
         let limits = &self.config_limits;
         let batches = limits.max_batch_frame >= frame::CAP_BATCHES_BYTES
             && limits.max_batch.min(frame::MAX_BATCH) >= frame::CAP_BATCHES_ENTRIES;
-        frame::CAP_NOT_LEADER | self.asked | if batches { frame::CAP_BATCHES } else { 0 }
+        frame::CAP_NOT_LEADER
+            | frame::CAP_WITHHELD
+            | self.asked
+            | if batches { frame::CAP_BATCHES } else { 0 }
     }
 
     /// Whether [`CAP_PROMISE`](frame::CAP_PROMISE) is in use, so that a

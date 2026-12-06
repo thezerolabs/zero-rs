@@ -312,6 +312,10 @@ pub fn seeds() -> Vec<Vec<u8>> {
             },
             body: Bytes::from_static(b"abc"),
         },
+        Reply::Withheld {
+            position,
+            len: 70_000,
+        },
     ];
     let mut seeds = Vec::new();
     for message in [&command, &query, &subscribe] {

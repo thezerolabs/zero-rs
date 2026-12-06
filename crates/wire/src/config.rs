@@ -27,14 +27,19 @@ pub struct WireConfig {
     pub max_frame: usize,
     /// The largest `STORE_BLOB` frame accepted, as the value of its length
     /// field: the type byte, the request id, the credential with its length
-    /// and the blob. A larger frame is dealt with as one larger than
-    /// `max_frame` is. Never taken to be less than 1024.
+    /// and the blob. The first larger frame on a connection, up to twice as
+    /// large, is discarded and its request refused with the code
+    /// `TooLarge`; a larger one, or a second, ends the connection with a
+    /// `GOAWAY`. Never taken to be less than 1024.
     ///
     /// The larger of this and `max_frame` is also the largest `OUTBOUND`
     /// frame the carrier sends, unless the client takes less: what it said
     /// in its hello, or, with no hello, what a client of zero-rs 0.2 takes.
     /// A reply that would need a larger one is replaced by a refusal with
-    /// the code `TooLarge`.
+    /// the code `TooLarge`, unless it is the reply to a command carried
+    /// out: that is replaced by the reply `Withheld` for a client that
+    /// named [`CAP_WITHHELD`](crate::frame::CAP_WITHHELD), and by a refusal
+    /// with the code `Internal` for any other.
     pub max_blob_frame: usize,
     /// The largest `MESSAGE_BATCH` frame accepted, as the value of its
     /// length field. A larger frame ends the connection with a `GOAWAY`.

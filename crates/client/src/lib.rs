@@ -131,6 +131,12 @@
 //! [`Client::set_max_queued_bytes`]), and bytes read ahead of the caller
 //! ([`Client::set_max_read_ahead`]).
 //!
+//! The client tells the server the largest frame it takes
+//! ([`ClientConfig::limits`]). A command the server carried out whose
+//! reply is longer is answered with [`Reply::Withheld`]: the command's
+//! position and the length of the reply, which is not sent. Sending the
+//! command again with the same idempotency key gets the same answer.
+//!
 //! # Errors
 //!
 //! | What happened | [`io::ErrorKind`] | The connection afterwards |
@@ -1328,7 +1334,8 @@ impl Client {
     /// once, and the replies to the others come through
     /// [`recv`](Client::recv).
     ///
-    /// Otherwise each reply is `Accepted`, `Rejected` or a refusal, and the
+    /// Otherwise each reply is `Accepted`, `Withheld`, `Rejected` or a
+    /// refusal, and the
     /// replies are returned in the order of the commands, whatever order
     /// they came in.
     ///

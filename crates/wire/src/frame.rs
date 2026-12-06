@@ -17,7 +17,7 @@
 use std::fmt;
 
 use bytes::Bytes;
-use zr_core::record::{get_var, put_var};
+use zr_core::record::{VarRefusal, get_var, put_var, read_var};
 use zr_core::{BlobRef, Refusal, RefusalCode, RoutingHash};
 use zr_gateway::{Message, Outbound, Reply, RequestId, codec};
 
@@ -138,7 +138,7 @@ pub const CAP_PROMISE: u32 = 8;
 pub const CAP_WITHHELD: u32 = 32;
 
 /// The capabilities this crate has.
-pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER;
+pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER | CAP_WITHHELD;
 
 /// Every capability this crate knows: [`CAPABILITIES`] and
 /// [`CAP_PROMISE`].
@@ -198,10 +198,16 @@ pub const DEFAULT_MAX_BLOB_FRAME: usize = (64 << 20) + MAX_BLOB_CREDENTIAL + 64;
 /// one.
 pub const LEGACY_MAX_OUTBOUND: usize = (16 << 20) + MAX_BLOB_CREDENTIAL + 64;
 
-/// How many times its limit a `MESSAGE` or a `STORE_BLOB` may be and still
-/// be refused alone, by a decoder that takes such frames: see
-/// [`FrameDecoder`].
+/// How many times its limit a `MESSAGE` may be and still be refused alone,
+/// by a decoder that takes such frames: see [`FrameDecoder`].
 pub const OVERSIZE_FACTOR: usize = 4;
+
+/// How many times its limit the first `STORE_BLOB` over it on a
+/// connection may be and still be refused alone, by a decoder that takes
+/// such frames. A longer one, or a second over its limit, is an error: a
+/// blob's limit is large, and passing over many times it is a cost the
+/// server bears once per connection at most. See [`FrameDecoder`].
+pub const BLOB_OVERSIZE_FACTOR: usize = 2;
 
 /// How many bytes of the head of a frame that is too large a decoder keeps:
 /// enough for the request id of a message or of a blob to store.
@@ -519,9 +525,18 @@ impl ServerHello {
         let mut at = 5;
         while at < body.len() {
             let cut = || FrameError::bad_body(NAME, "a field is cut short");
-            let (id, used) = get_var(&body[at..]).ok_or_else(cut)?;
+            let refused = |why: VarRefusal| match why {
+                VarRefusal::EndsFirst => cut(),
+                VarRefusal::NotShortest => {
+                    FrameError::bad_body(NAME, "a field's id or length is not in its shortest form")
+                }
+                VarRefusal::Past64 => {
+                    FrameError::bad_body(NAME, "a field's id or length is past 64 bits")
+                }
+            };
+            let (id, used) = read_var(&body[at..]).map_err(refused)?;
             at += used;
-            let (len, used) = get_var(&body[at..]).ok_or_else(cut)?;
+            let (len, used) = read_var(&body[at..]).map_err(refused)?;
             at += used;
             if len > (body.len() - at) as u64 {
                 return Err(cut());
@@ -658,6 +673,9 @@ pub struct FrameDecoder {
     /// Whether a `MESSAGE` or `STORE_BLOB` that is too large is discarded
     /// rather than an error.
     oversize: bool,
+    /// Whether a `STORE_BLOB` that is too large has been discarded: a
+    /// second is an error.
+    blob_passed_over: bool,
     header: [u8; HEADER_LEN],
     /// How many header bytes have been gathered.
     have: usize,
@@ -676,6 +694,7 @@ impl FrameDecoder {
             direction,
             limits,
             oversize: false,
+            blob_passed_over: false,
             header: [0; HEADER_LEN],
             have: 0,
             need: 0,
@@ -685,11 +704,12 @@ impl FrameDecoder {
         }
     }
 
-    /// The same decoder, except that a `MESSAGE` or a `STORE_BLOB` longer
-    /// than its limit, but no longer than [`OVERSIZE_FACTOR`] times it, is
-    /// discarded as it arrives and returned as [`Item::Oversize`] by
-    /// [`decode_item`](Self::decode_item), so that the request can be
-    /// refused alone.
+    /// The same decoder, except that a `MESSAGE` longer than its limit, but
+    /// no longer than [`OVERSIZE_FACTOR`] times it, and the first
+    /// `STORE_BLOB` longer than its limit, but no longer than
+    /// [`BLOB_OVERSIZE_FACTOR`] times it, are discarded as they arrive and
+    /// returned as [`Item::Oversize`] by [`decode_item`](Self::decode_item),
+    /// so that the request can be refused alone.
     pub(crate) fn taking_oversize(mut self) -> FrameDecoder {
         self.oversize = true;
         self
@@ -734,10 +754,12 @@ impl FrameDecoder {
     /// Whether a frame of `kind` with length `len`, over its limit `max`, is
     /// discarded rather than an error.
     fn takes_oversize(&self, kind: u8, len: usize, max: usize) -> bool {
-        self.oversize
-            && self.direction == Direction::ToServer
-            && matches!(kind, MESSAGE | STORE_BLOB)
-            && len <= max.saturating_mul(OVERSIZE_FACTOR)
+        let factor = match kind {
+            MESSAGE => OVERSIZE_FACTOR,
+            STORE_BLOB if !self.blob_passed_over => BLOB_OVERSIZE_FACTOR,
+            _ => return false,
+        };
+        self.oversize && self.direction == Direction::ToServer && len <= max.saturating_mul(factor)
     }
 
     /// Discards what has arrived of the frame being skipped, and returns it
@@ -793,6 +815,9 @@ impl FrameDecoder {
                 .ok_or(FrameError::UnknownType(kind))?;
             if len > max && !self.takes_oversize(kind, len, max) {
                 return Err(FrameError::TooLarge { kind, len, max });
+            }
+            if len > max && kind == STORE_BLOB {
+                self.blob_passed_over = true;
             }
             if len > max || is_skippable(kind) {
                 // Discarded as it arrives: a frame that is too large, or of
@@ -1140,12 +1165,14 @@ impl Entries {
     ) -> Result<Entries, FrameError> {
         let mut at = from;
         for i in 0..count {
-            let Some((len, used)) = get_var(&body[at..]) else {
-                return Err(FrameError::bad_body(
-                    name,
-                    format!("entry {i} of {count} is missing its length"),
-                ));
-            };
+            let (len, used) = read_var(&body[at..]).map_err(|why| {
+                let what = match why {
+                    VarRefusal::EndsFirst => "is missing its length",
+                    VarRefusal::NotShortest => "has a length not in its shortest form",
+                    VarRefusal::Past64 => "has a length past 64 bits",
+                };
+                FrameError::bad_body(name, format!("entry {i} of {count} {what}"))
+            })?;
             at += used;
             if len == 0 || len > max as u64 {
                 return Err(FrameError::bad_body(

@@ -133,7 +133,20 @@ pub enum VarRefusal {
 /// refuses says why.
 #[inline]
 pub fn read_var(input: &[u8]) -> Result<(u64, usize), VarRefusal> {
-    get_var(input).ok_or(VarRefusal::EndsFirst)
+    get_var(input).ok_or_else(|| var_refusal(input))
+}
+
+/// Why [`get_var`] refused the front of `input`.
+#[cold]
+fn var_refusal(input: &[u8]) -> VarRefusal {
+    match input.iter().take(10).position(|b| b & 0x80 == 0) {
+        None if input.len() < 10 => VarRefusal::EndsFirst,
+        // A last byte of zero after the first.
+        Some(i) if i < 9 || input[9] == 0 => VarRefusal::NotShortest,
+        // A tenth byte above one, or ten bytes that each say more
+        // follows.
+        _ => VarRefusal::Past64,
+    }
 }
 
 /// Reads a fact count or a fact length in the one form [`RecordWriter`]
@@ -498,7 +511,7 @@ impl<'a> RecordView<'a> {
 
 /// Takes from the front of `p` a length as a `var` and that many bytes.
 fn take_bytes<'a>(p: &mut &'a [u8]) -> Result<&'a [u8], CodecError> {
-    let (len, used) = get_var(p).ok_or_else(|| var_refused(p))?;
+    let (len, used) = read_var(p).map_err(var_refused)?;
     take(p, used, len)
 }
 
@@ -523,18 +536,14 @@ fn truncated() -> CodecError {
     CodecError::new("truncated record")
 }
 
-/// Why [`get_var`] refused the front of `input`: it ends first, or the
-/// length there is in a longer form than its shortest, or it is past 64
-/// bits.
-fn var_refused(input: &[u8]) -> CodecError {
-    match input.iter().take(10).position(|b| b & 0x80 == 0) {
-        None if input.len() < 10 => truncated(),
-        // A last byte of zero after the first.
-        Some(i) if i < 9 || input[9] == 0 => {
+/// The error for a length of a record that [`read_var`] refused.
+fn var_refused(why: VarRefusal) -> CodecError {
+    match why {
+        VarRefusal::EndsFirst => truncated(),
+        VarRefusal::NotShortest => {
             CodecError::new("a length in the record not in its shortest form")
         }
-        // A tenth byte above one.
-        _ => CodecError::new("a length in the record past 64 bits"),
+        VarRefusal::Past64 => CodecError::new("a length in the record past 64 bits"),
     }
 }
 

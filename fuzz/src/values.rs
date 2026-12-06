@@ -220,9 +220,9 @@ pub fn blob(input: &mut Input<'_>) -> BlobRef {
     }
 }
 
-/// A reply of any of the eleven kinds.
+/// A reply of any of the twelve kinds.
 pub fn reply(input: &mut Input<'_>) -> Reply {
-    match input.byte() % 11 {
+    match input.byte() % 12 {
         0 => Reply::Accepted {
             position: position(input),
             body: bytes(input),
@@ -250,6 +250,10 @@ pub fn reply(input: &mut Input<'_>) -> Reply {
         9 => Reply::Blob {
             blob: blob(input),
             body: bytes(input),
+        },
+        10 => Reply::Withheld {
+            position: position(input),
+            len: input.u64(),
         },
         _ => Reply::Refused(refusal(input)),
     }

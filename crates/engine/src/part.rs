@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zr_base::crc32c;
-use zr_core::record::{RecordView, get_var, put_var};
+use zr_core::record::{RecordView, VarRefusal, put_var, read_var};
 use zr_core::{
     App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, ReadSet, StateStore, StateVersion,
     StateWrite, TableId, TableSpec, Timer, TimerOps, Timestamp, check_tables, hash64, limits,
@@ -1314,13 +1314,9 @@ impl<'a> Cur<'a> {
     /// first, or it is in a longer form than its shortest, or it is past 64
     /// bits. They are told apart as a record's lengths are.
     fn var(&mut self) -> Result<u64, &'static str> {
-        match get_var(self.0) {
-            Some((v, used)) => {
-                self.0 = &self.0[used..];
-                Ok(v)
-            }
-            None => Err(var_refused(self.0)),
-        }
+        let (v, used) = read_var(self.0).map_err(var_refused)?;
+        self.0 = &self.0[used..];
+        Ok(v)
     }
 
     fn bytes(&mut self) -> Result<&'a [u8], &'static str> {
@@ -1332,13 +1328,11 @@ impl<'a> Cur<'a> {
 /// Why a snapshot is refused when it ends before what it says it holds.
 const ENDS_EARLY: &str = "ends early";
 
-/// Why [`get_var`] refused the front of `input`.
-fn var_refused(input: &[u8]) -> &'static str {
-    match input.iter().take(10).position(|b| b & 0x80 == 0) {
-        None if input.len() < 10 => ENDS_EARLY,
-        // A last byte of zero after the first.
-        Some(i) if i < 9 || input[9] == 0 => "holds a count or a length not in its shortest form",
-        // A tenth byte above one, or ten bytes that each say more follows.
-        _ => "holds a count or a length past 64 bits",
+/// Why a snapshot is refused whose count or length [`read_var`] refused.
+fn var_refused(why: VarRefusal) -> &'static str {
+    match why {
+        VarRefusal::EndsFirst => ENDS_EARLY,
+        VarRefusal::NotShortest => "holds a count or a length not in its shortest form",
+        VarRefusal::Past64 => "holds a count or a length past 64 bits",
     }
 }

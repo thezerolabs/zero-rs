@@ -152,10 +152,12 @@ struct Sub {
 /// A frame of a type of the class a receiver may skip is skipped. A message
 /// of a kind, or with a flag that must be understood, that this version
 /// does not know is refused with the code `BadMessage`, alone or in a
-/// batch, if its request id can be read. A `MESSAGE` or `STORE_BLOB` longer
-/// than its limit, up to [`frame::OVERSIZE_FACTOR`] times it, is discarded
-/// as it arrives and refused with the code `TooLarge`. Anything else that
-/// is not the protocol ends the connection with a `GOAWAY`.
+/// batch, if its request id can be read. A `MESSAGE` longer than its
+/// limit, up to [`frame::OVERSIZE_FACTOR`] times it, and the first
+/// `STORE_BLOB` on the connection longer than its limit, up to
+/// [`frame::BLOB_OVERSIZE_FACTOR`] times it, are discarded as they arrive
+/// and refused with the code `TooLarge`. Anything else that is not the
+/// protocol ends the connection with a `GOAWAY`.
 ///
 /// # Batches
 ///
@@ -184,6 +186,10 @@ pub struct WireCarrier {
     batching: bool,
     /// The client reads the refusal code `NotLeader` (D360).
     reads_not_leader: bool,
+    /// Both sides named [`CAP_WITHHELD`](frame::CAP_WITHHELD): the reply
+    /// to a command carried out that does not fit a frame the client
+    /// takes is sent as the reply `Withheld`.
+    reads_withheld: bool,
     /// Both sides named [`CAP_PROMISE`](frame::CAP_PROMISE): a message's
     /// promise is read from it, and a reply that names a position is sent
     /// wrapped with where its partition stood.
@@ -262,6 +268,7 @@ impl WireCarrier {
             batch_entries: BATCH_ENTRIES.min(limits.max_batch),
             batching: false,
             reads_not_leader: false,
+            reads_withheld: false,
             promises: false,
             withheld: 0,
             version: 1,
@@ -331,9 +338,12 @@ impl WireCarrier {
     /// How many replies the connection was handed that its client cannot
     /// read, each sent as a refusal with the code `Internal` in its place:
     /// a reply of a tag, or a refusal of a code, that only a client naming
-    /// [`CAP_PROMISE`](frame::CAP_PROMISE) is sent. A server sends none to
-    /// a client that did not name it, so any counted here is a fault of the
-    /// server's.
+    /// [`CAP_PROMISE`](frame::CAP_PROMISE) is sent, or the reply
+    /// `Withheld`, which only a client naming
+    /// [`CAP_WITHHELD`](frame::CAP_WITHHELD) is sent. A server sends none
+    /// to a client that did not name it, so any counted here is a fault of
+    /// the server's. The carrier's own `Withheld`, sent in place of a reply
+    /// that does not fit, is not counted.
     pub fn withheld(&self) -> u64 {
         self.withheld
     }
@@ -811,6 +821,7 @@ impl WireCarrier {
         self.version = hello.version.min(crate::VERSION);
         self.batching = both & frame::CAP_BATCHES != 0;
         self.reads_not_leader = both & frame::CAP_NOT_LEADER != 0;
+        self.reads_withheld = both & frame::CAP_WITHHELD != 0;
         self.promises = both & frame::CAP_PROMISE != 0;
         // The client takes no longer frame than it said, and every frame
         // limit is at least the floor, which a refusal always fits. Where
@@ -1036,19 +1047,17 @@ impl WireCarrier {
         });
     }
 
-    /// Queues a reply as a frame. A reply too large for a frame goes out as
-    /// a refusal that says so, since the client is waiting for an answer:
+    /// Queues a reply as a frame. A reply too large for a frame goes out in
+    /// another form, since the client is waiting for an answer: the refusal
     /// `TooLarge`, which says nothing was done, for anything but a command
-    /// that was carried out, and `Internal`, whose outcome is not known, for
-    /// one that was, so that a client does not take it to be safe to send
-    /// again.
+    /// that was carried out; for one that was, the reply `Withheld`, which
+    /// says so, to a client that reads it, and the refusal `Internal`,
+    /// whose outcome is not known, to any other, so that no client takes it
+    /// to be safe to send again.
     fn queue(&mut self, outbound: &Outbound) {
-        // A client that did not name the promise capability is never sent
-        // a tag or a refusal code that only such a client reads.
-        let withheld = match self.promises {
-            true => None,
-            false => self.withhold(outbound),
-        };
+        // A client is never sent a tag or a refusal code it did not say it
+        // reads.
+        let withheld = self.withhold(outbound);
         let outbound = withheld.as_ref().unwrap_or(outbound);
         // A client that has not said it reads every refusal code this
         // version sends is sent what a client from before reads (D360).
@@ -1060,42 +1069,58 @@ impl WireCarrier {
         let max = self.max_out;
         let at = self.out.len();
         if let Err(error) = frame::put_outbound_as(&mut self.out, outbound, max, self.promises) {
-            let refusal = match outbound.reply {
-                Reply::Accepted { .. } => Refusal::new(
-                    RefusalCode::Internal,
-                    format!(
-                        "the command was carried out, but its reply does not fit a frame the \
-                         client takes: {error}"
-                    ),
+            let replaced = match &outbound.reply {
+                Reply::Accepted { position, body } if self.reads_withheld => Outbound {
+                    request: outbound.request,
+                    reply: Reply::Withheld {
+                        position: *position,
+                        len: body.len() as u64,
+                    },
+                    promised: outbound.promised,
+                },
+                Reply::Accepted { .. } => Outbound::new(
+                    outbound.request,
+                    Reply::Refused(Refusal::new(
+                        RefusalCode::Internal,
+                        format!(
+                            "the command was carried out, but its reply does not fit a frame \
+                             the client takes: {error}"
+                        ),
+                    )),
                 ),
-                _ => Refusal::new(
-                    RefusalCode::TooLarge,
-                    format!("the reply does not fit a frame: {error}"),
+                _ => Outbound::new(
+                    outbound.request,
+                    Reply::Refused(Refusal::new(
+                        RefusalCode::TooLarge,
+                        format!("the reply does not fit a frame: {error}"),
+                    )),
                 ),
-            };
-            let refused = Outbound {
-                request: outbound.request,
-                reply: Reply::Refused(refusal),
-                promised: None,
             };
             // This always fits: a frame limit is never below what a refusal
-            // of this size needs.
-            let _ = frame::put_outbound(&mut self.out, &refused, max);
+            // of this size, or the reply `Withheld` with where its partition
+            // stood, needs.
+            let _ = frame::put_outbound_as(&mut self.out, &replaced, max, self.promises);
         }
         self.join(at);
     }
 
-    /// The refusal sent in place of a reply that only a client naming
-    /// [`CAP_PROMISE`](frame::CAP_PROMISE) reads, counted, or `None` for
-    /// any other reply. Its outcome is given as not known: the request may
-    /// have been carried out.
+    /// The refusal sent in place of a reply the client did not say it
+    /// reads, counted, or `None` for any other reply: one that only a
+    /// client naming [`CAP_PROMISE`](frame::CAP_PROMISE) reads, or the
+    /// reply `Withheld`, which only a client naming
+    /// [`CAP_WITHHELD`](frame::CAP_WITHHELD) reads. Its outcome is given as
+    /// not known: the request may have been carried out.
     fn withhold(&mut self, outbound: &Outbound) -> Option<Outbound> {
         let unreadable = match &outbound.reply {
-            Reply::Durable { .. } | Reply::Boundaries { .. } => true,
-            Reply::Refused(refusal) => matches!(
-                refusal.code,
-                RefusalCode::PositionLost | RefusalCode::NotCaughtUp
-            ),
+            Reply::Durable { .. } | Reply::Boundaries { .. } => !self.promises,
+            Reply::Refused(refusal) => {
+                !self.promises
+                    && matches!(
+                        refusal.code,
+                        RefusalCode::PositionLost | RefusalCode::NotCaughtUp
+                    )
+            }
+            Reply::Withheld { .. } => !self.reads_withheld,
             _ => false,
         };
         if !unreadable {

@@ -215,6 +215,7 @@ name it. Bits a side does not know are ignored.
 | 2 (value 4) | | Reserved for the partition-affine connections. |
 | 3 (value 8) | `CAP_PROMISE` | The client reads which promise an answer reached: it may send message flag bits 4 and 5 and the kinds 6 and 7 (section 5), and it is sent reply tags 14 to 16 (section 6) and refusal codes 14 and 15 (section 6.2). Reserved: no server of this version names it. |
 | 4 (value 16) | | Reserved for the numbered pushes. |
+| 5 (value 32) | `CAP_WITHHELD` | The client reads reply tag 17, `Withheld` (section 6), which the server sends in place of the reply to a command it carried out when that reply is longer than the client takes (section 8.2). |
 
 A reserved number is held for an addition to this version that is not in
 use yet. No server of this version names a reserved bit, so nothing it
@@ -338,6 +339,7 @@ The body of an `OUTBOUND`, and each entry of an `OUTBOUND_BATCH`:
 | 14 | `Promised` | `var` incarnation, `var` durable_through, `u8` inner tag, then the inner tag's fields after its request id | what the inner tag answers, with the server's incarnation and its durable point when it was sent. Reserved, with `CAP_PROMISE` |
 | 15 | `Durable` | `var` incarnation, `position` | a wait durable: the position is durable in that incarnation. Reserved, with `CAP_PROMISE` |
 | 16 | `Boundaries` | `var` count, then for each: `var` incarnation, `u64` boundary | a boundaries request: each incarnation after the one asked for, with the last sequence number it kept. Reserved, with `CAP_PROMISE` |
+| 17 | `Withheld` | `position`, `u64` length | a command that was carried out, at that position of the log, whose reply, of that many bytes, is longer than the client takes and is not sent. The same command sent again with the same idempotency key gets the same answer and is not carried out again. With `CAP_WITHHELD` |
 
 Nothing follows the fields of a tag, except after a refusal code the reader
 does not know (section 6.2).
@@ -346,10 +348,11 @@ A reply of a tag the client does not know, whose request id can be read, is
 taken as a refusal with the code `Unknown` for that request: the server did
 something with the request, and the client cannot tell what. A server sends
 a tag above 11 only to a client that has said it reads it: tags 14 to 16
-only where `CAP_PROMISE` is in use.
+only where `CAP_PROMISE` is in use, and tag 17 only where `CAP_WITHHELD`
+is.
 
 Where `CAP_PROMISE` is in use, every reply that names a position (tags 1,
-3, 5, 7 and 8, and the tags the numbered pushes add) comes as `Promised`,
+3, 5, 7, 8 and 17, and the tags the numbered pushes add) comes as `Promised`,
 and in no other form. The request id is the wrapper's, and the inner reply
 carries none of its own. The answer reached the stronger promise, durable,
 if its position's sequence number is at or below durable_through, and the
@@ -381,7 +384,7 @@ server gave it.
 | 9 | `NotFound` | the thing named does not exist | no |
 | 10 | `Unsupported` | not supported here | no |
 | 11 | `ShuttingDown` | the server is shutting down, or is closing a connection that was idle for its idle timeout or on which a frame arrived below its minimum rate (section 8.3) | yes, for a command that was already on its way to the log |
-| 12 | `Internal` | a fault inside the server, such as a handler that panicked; also, in place of the reply to a command that was carried out, when that reply is longer than the client takes (section 8.2) | yes: the outcome is not known |
+| 12 | `Internal` | a fault inside the server, such as a handler that panicked; also, to a client that does not read `Withheld`, in place of the reply to a command that was carried out, when that reply is longer than the client takes (section 8.2) | yes: the outcome is not known |
 | 13 | `NotLeader` | the replica is not the primary of its partition's group; one more field follows the detail: a `var` hint, 0 for none, n + 1 for replica n | yes: the outcome is not known |
 | 14 | `PositionLost` | a position of an earlier incarnation, above that incarnation's boundary, names no record any more; two more fields follow the detail: `var` the position's incarnation, `u64` that incarnation's boundary. Never in answer to a command. Reserved, with `CAP_PROMISE` | no |
 | 15 | `NotCaughtUp` | a position of an incarnation the server has not reached; try again after the hint; one more field follows the detail: `var` the server's incarnation. Reserved, with `CAP_PROMISE` | no |
@@ -540,13 +543,16 @@ message or a blob that does not fit its frames.
 A client learns the server's limits from its hello and holds what it sends
 to them. What happens to a frame over its limit:
 
-* A `MESSAGE` or a `STORE_BLOB` over its limit by up to four times it is
-  read and thrown away as it arrives, and its request is refused with
+* A `MESSAGE` over its limit by up to four times it, and the first
+  `STORE_BLOB` on the connection over its limit by up to twice it, is read
+  and thrown away as it arrives, and its request is refused with
   `TooLarge`. The connection goes on. Its request id is read from its first
   12 bytes; if it cannot be, the connection ends.
-* Anything longer, and a `LOAD_BLOB`, `PING` or `MESSAGE_BATCH` over its
-  limit, or a frame of a skippable type over `max_frame`, is a protocol
-  error.
+* Anything longer, a second `STORE_BLOB` over its limit, and a
+  `LOAD_BLOB`, `PING` or `MESSAGE_BATCH` over its limit, or a frame of a
+  skippable type over `max_frame`, is a protocol error, found from the
+  frame's header alone. A blob's limit is large, so a server reads past at
+  most one blob's worth of what it refuses on a connection.
 
 ### 8.2 What a server sends
 
@@ -554,9 +560,11 @@ The largest `OUTBOUND` the server sends is the larger of its `max_frame`
 and its `max_blob_frame`, lowered to the largest frame the client takes:
 what the client said in its hello, never taken to be less than 1024, or,
 with no hello, 16 MiB and 65,599 bytes. A reply that would be longer is
-replaced by a refusal: `Internal` in place of the reply to a command that
-was carried out, whose outcome the client then takes as not known, and
-`TooLarge` in place of any other. A push that would be longer
+replaced. In place of the reply to a command that was carried out, a
+client that reads `Withheld` is sent `Withheld`, with the command's
+position and the length of the reply, and any other client the refusal
+`Internal`, whose outcome it then takes as not known. In place of any
+other reply, the refusal `TooLarge`. A push that would be longer
 ends the connection with a `GOAWAY` of the code `TooLarge`, since dropping
 it would leave a gap the client could not see.
 
@@ -635,7 +643,9 @@ A short list for a client written from this document:
    outcome is not known; skip a frame of a type from `0x80` to `0xFF` you do
    not know; give up on any other frame you do not know.
 5. Take a refusal code you do not know as one that may pass later, and skip
-   what follows its detail.
+   what follows its detail. Name `CAP_WITHHELD` and take `Withheld` as a
+   command carried out whose reply you cannot be sent; send it again with
+   its idempotency key only to have the same answer.
 6. Send a `PING` when you have sent nothing for a while, well within the
    server's idle timeout (field 11 of its hello, 60 seconds if it sends
    none); a missing `PONG` says the server or the path to it has gone. Keep to the server's `max_in_flight` and the server answers

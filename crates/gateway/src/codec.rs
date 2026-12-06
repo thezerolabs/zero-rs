@@ -76,7 +76,7 @@
 //! reads every form: a client is sent the wrapped one only if it asked.
 
 use bytes::Bytes;
-use zr_core::record::{get_var, put_var};
+use zr_core::record::{VarRefusal, get_var, put_var, read_var};
 use zr_core::{BlobRef, CodecError, IdemKey, Lsn, Position, Promise, Refusal, RefusalCode};
 
 use crate::message::{Kind, Message, Outbound, Promised, Reply};
@@ -442,7 +442,13 @@ impl<'a> Reader<'a> {
     }
 
     fn var(&mut self) -> Result<u64, CodecError> {
-        let (v, used) = get_var(&self.src[self.at..]).ok_or_else(Self::short)?;
+        let (v, used) = read_var(&self.src[self.at..]).map_err(|why| match why {
+            VarRefusal::EndsFirst => Self::short(),
+            VarRefusal::NotShortest => {
+                CodecError::new("message holds an integer not in its shortest form")
+            }
+            VarRefusal::Past64 => CodecError::new("message holds an integer past 64 bits"),
+        })?;
         self.at += used;
         Ok(v)
     }

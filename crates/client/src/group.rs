@@ -264,7 +264,7 @@ impl GroupClient {
     }
 
     /// Sends a command with an idempotency key of the client's making, and
-    /// waits for its reply: `Accepted`, `Rejected` or a refusal.
+    /// waits for its reply: `Accepted`, `Withheld`, `Rejected` or a refusal.
     pub fn command(
         &mut self,
         name: impl Into<Bytes>,

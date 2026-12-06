@@ -99,9 +99,10 @@
 //! `HELLO` ([`frame::ServerHello`]): its version, its capabilities, its
 //! limits, the number of partitions and its idle timeout, and, on a
 //! listener its operator lets tell it, how keys are placed on the
-//! partitions ([`zr_core::RoutingHash`]). Each side then speaks the lower of the two versions, and a
-//! capability is in use when both named it: [`frame::CAP_BATCHES`] and
-//! [`frame::CAP_NOT_LEADER`]. A server of version 1 answers the hello with a
+//! partitions ([`zr_core::RoutingHash`]). Each side then speaks the lower
+//! of the two versions, and a capability is in use when both named it:
+//! [`frame::CAP_BATCHES`], [`frame::CAP_NOT_LEADER`] and
+//! [`frame::CAP_WITHHELD`]. A server of version 1 answers the hello with a
 //! `PONG`, as it answers any ping; the connection then speaks version 1. A
 //! client that sends no hello speaks version 1, and a server sends it
 //! nothing that version 1 does not have.
@@ -220,14 +221,20 @@
 //! * A subscribe beyond the number of subscriptions the server allows on
 //!   one connection (1024 unless set otherwise) is answered with `Refused`
 //!   and the code `RateLimited`.
-//! * A `MESSAGE` or `STORE_BLOB` longer than its limit, by up to four times
-//!   it, is read and thrown away, and its request is answered with
-//!   `Refused` and the code `TooLarge`. A longer one is a protocol error.
+//! * A `MESSAGE` longer than its limit, by up to four times it, is read and
+//!   thrown away, and its request is answered with `Refused` and the code
+//!   `TooLarge`; so is the first `STORE_BLOB` on a connection longer than
+//!   its limit, by up to twice it. A longer one, or a second such blob, is
+//!   a protocol error.
 //! * A reply too large for an `OUTBOUND` frame is replaced by `Refused` with
-//!   the code `TooLarge`. The largest `OUTBOUND` frame is the server's limit
-//!   or the client's, whichever is lower: what the client said in its
-//!   hello, or, with no hello, 16 MiB plus 65,599 bytes, what a zero-rs 0.2
-//!   client takes.
+//!   the code `TooLarge`, unless it is the reply to a command carried out:
+//!   that is replaced by `Withheld`, with the command's position and the
+//!   reply's length, for a client that named [`frame::CAP_WITHHELD`], and by
+//!   `Refused` with the code `Internal` for any other, so that no client
+//!   takes it to be safe to send again. The largest `OUTBOUND` frame is the
+//!   server's limit or the client's, whichever is lower: what the client
+//!   said in its hello, or, with no hello, 16 MiB plus 65,599 bytes, what a
+//!   zero-rs 0.2 client takes.
 //! * While more output than the server allows is waiting for the client to
 //!   take it (4 MiB unless set otherwise), the server reads no further
 //!   requests. Replies to requests are never dropped. If a push leaves more
