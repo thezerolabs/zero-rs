@@ -1019,6 +1019,78 @@ fn a_second_runtime_of_this_process_is_kept_out_where_the_lock_file_does_not_kee
     }
 }
 
+/// An application's own directory over a directory of the system, which
+/// passes on every call the trait requires of it, and only those.
+struct AppDir(Arc<dyn Dir>);
+
+impl Dir for AppDir {
+    fn write_unit(&self) -> usize {
+        self.0.write_unit()
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.0.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.0.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.0.open(name)
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.0.create(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.0.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.0.subdir(name)
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.0.begin_prepare(name, len)
+    }
+}
+
+/// A runtime on an application's own directory, written to what the trait
+/// requires, holds the storage's lock through it: a second runtime, on that
+/// directory or on the one under it, is refused while the first runs, and
+/// one starts there once it has shut down.
+#[test]
+fn a_runtime_on_an_applications_own_directory_holds_the_storage_through_it() {
+    for group in [false, true] {
+        let (path, root) = system_dir(if group { "app-group" } else { "app" });
+        let app = || -> Arc<dyn Dir> { Arc::new(AppDir(root.clone())) };
+        let runtime = start(app(), group);
+        assert_eq!(deposit(&runtime.handle(), "a", 1), 1);
+        for second in [app(), root.clone()] {
+            match start_with(second, group, |_| {}, None) {
+                Err(RuntimeError::StorageInUse(why)) => println!("refused: {why}"),
+                Err(other) => panic!("expected the storage to be in use, got {other}"),
+                Ok(_) => panic!("two runtimes hold one storage on an application's own directory"),
+            }
+        }
+        runtime.shutdown();
+        let again = start(app(), group);
+        assert_eq!(deposit(&again.handle(), "b", 2), 1);
+        again.shutdown();
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+}
+
 /// A thread a shutdown left running holds the storage until it ends: no
 /// runtime opens it meanwhile, and one does once it has ended.
 #[test]
