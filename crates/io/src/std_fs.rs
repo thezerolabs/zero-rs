@@ -104,6 +104,20 @@ pub struct StdOptions {
     /// for, and every one that was on its way while it was made; so does a
     /// full sync of one of the files that fails (D407). Off by default.
     pub shared_full_flush: bool,
+    /// How many asynchronous write-and-syncs each file can have in flight
+    /// at once, 1 to [`MAX_WRITES_IN_FLIGHT`] ([`File::writes_in_flight`]);
+    /// [`StdDir::open`] refuses anything else. Only files on io_uring carry
+    /// more than 1: each opens itself again by its name, through a
+    /// descriptor of its directory, once for each write in flight past the
+    /// first, at its first asynchronous write, and writes and syncs each
+    /// through a description of its own. A file that cannot carries 1, and
+    /// is counted ([`StdStats::in_flight_refused`]). Without io_uring each
+    /// carries 1: the directory's helper thread runs a file's writes and
+    /// syncs one after another. [`Dir::writes_in_flight`] tries it first,
+    /// and says why not. 1 by default.
+    ///
+    /// [`MAX_WRITES_IN_FLIGHT`]: crate::MAX_WRITES_IN_FLIGHT
+    pub writes_in_flight: usize,
 }
 
 impl Default for StdOptions {
@@ -114,8 +128,23 @@ impl Default for StdOptions {
             ring: RingSetup::default(),
             direct_io: false,
             shared_full_flush: false,
+            writes_in_flight: 1,
         }
     }
+}
+
+/// Fails unless `k` is a number of writes in flight a file can carry.
+fn check_writes_in_flight(k: usize) -> io::Result<()> {
+    if (1..=crate::MAX_WRITES_IN_FLIGHT).contains(&k) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "writes_in_flight is {k}; a file carries 1 to {} writes in flight",
+            crate::MAX_WRITES_IN_FLIGHT
+        ),
+    ))
 }
 
 thread_local! {
@@ -234,6 +263,15 @@ pub struct StdStats {
     /// The io_uring instances whose kernel refused to keep their threads
     /// where their thread asked: those run where the thread may.
     pub ring_workers_refused: u64,
+    /// The most asynchronous write-and-syncs through io_uring that one file
+    /// had in flight at once, counted as each began
+    /// ([`File::writes_in_flight`]).
+    pub most_writes_in_flight: u64,
+    /// Files asked to carry more than one asynchronous write-and-sync at
+    /// once ([`StdOptions::writes_in_flight`]) that carry one: opened again
+    /// by their name, at their first asynchronous write, they were not
+    /// there, or another file was.
+    pub in_flight_refused: u64,
 }
 
 /// The counts behind [`StdStats`], shared by a directory, the directories
@@ -255,6 +293,8 @@ pub(crate) struct Counters {
     pub(crate) shared_flush_gather_timeouts: AtomicU64,
     pub(crate) ring_workers_kept: AtomicU64,
     pub(crate) ring_workers_refused: AtomicU64,
+    pub(crate) most_writes_in_flight: AtomicU64,
+    pub(crate) in_flight_refused: AtomicU64,
 }
 
 impl Counters {
@@ -275,6 +315,8 @@ impl Counters {
             shared_flush_gather_timeouts: self.shared_flush_gather_timeouts.load(Relaxed),
             ring_workers_kept: self.ring_workers_kept.load(Relaxed),
             ring_workers_refused: self.ring_workers_refused.load(Relaxed),
+            most_writes_in_flight: self.most_writes_in_flight.load(Relaxed),
+            in_flight_refused: self.in_flight_refused.load(Relaxed),
         }
     }
 }
@@ -353,6 +395,11 @@ pub struct StdDir {
     /// The write unit of its files but for their direct writes: 4 KiB, the
     /// page size and the device's physical block, the largest (D501).
     unit: usize,
+    /// The directory, open as one, through which its files that carry more
+    /// than one write in flight open themselves again by their names: made
+    /// at the first such file, `None` inside if it could not be.
+    #[cfg(target_os = "linux")]
+    dir_fd: std::sync::OnceLock<Option<Arc<fs::File>>>,
 }
 
 /// The thread that prepares a directory's files, one after another.
@@ -498,6 +545,7 @@ impl StdDir {
         opts: StdOptions,
         sync: impl FnMut(&Path) -> io::Result<()>,
     ) -> io::Result<Arc<StdDir>> {
+        check_writes_in_flight(opts.writes_in_flight)?;
         let path = path.to_path_buf();
         fs::create_dir_all(&path)?;
         sync_levels_without_a_file(&path, sync)?;
@@ -534,6 +582,8 @@ impl StdDir {
             preparer: Mutex::new(None),
             syncer: Arc::default(),
             unit,
+            #[cfg(target_os = "linux")]
+            dir_fd: std::sync::OnceLock::new(),
         }
     }
 
@@ -611,10 +661,10 @@ impl StdDir {
         self.counters.snapshot()
     }
 
-    /// The file `file`, open at `path`, as this directory's options have it.
-    /// Each can be read past the page cache where its file system says how
-    /// ([`File::read_direct`]), whatever the options.
-    fn wrap(&self, file: fs::File, path: PathBuf) -> io::Result<Box<dyn File>> {
+    /// The file `file`, open at `path` as `name`, as this directory's
+    /// options have it. Each can be read past the page cache where its file
+    /// system says how ([`File::read_direct`]), whatever the options.
+    fn wrap(&self, file: fs::File, path: PathBuf, name: &str) -> io::Result<Box<dyn File>> {
         let reader = DirectReader::new(path.clone(), self.unit);
         #[cfg(target_os = "linux")]
         if self.uring {
@@ -627,9 +677,17 @@ impl StdDir {
                 self.unit,
             );
             uring.read_direct_with(reader);
+            if self.opts.writes_in_flight > 1 {
+                match self.reopen(name) {
+                    Some(reopen) => uring.carry_with(reopen),
+                    None => {
+                        self.counters.in_flight_refused.fetch_add(1, Relaxed);
+                    }
+                }
+            }
             return Ok(Box::new(uring));
         }
-        let _ = path;
+        let _ = (path, name);
         let mut plain = StdFile::new(
             file,
             self.opts.sync,
@@ -640,6 +698,18 @@ impl StdDir {
         );
         plain.direct_read = Some(reader);
         Ok(Box::new(plain))
+    }
+
+    /// How the file `name` of this directory opens itself again for each
+    /// write in flight past the first: through the directory's descriptor,
+    /// opened at the first such file. `None` where it cannot be opened.
+    #[cfg(target_os = "linux")]
+    fn reopen(&self, name: &str) -> Option<crate::uring::Reopen> {
+        let dir = self
+            .dir_fd
+            .get_or_init(|| crate::uring::open_dir(&self.path).ok().map(Arc::new))
+            .clone()?;
+        crate::uring::Reopen::new(dir, name, self.opts.writes_in_flight)
     }
 }
 
@@ -776,7 +846,7 @@ impl Dir for StdDir {
         check_name(name)?;
         let path = self.path.join(name);
         let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
-        self.wrap(file, path)
+        self.wrap(file, path, name)
     }
 
     fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
@@ -787,7 +857,7 @@ impl Dir for StdDir {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        self.wrap(file, path)
+        self.wrap(file, path, name)
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
@@ -860,6 +930,43 @@ impl Dir for StdDir {
         crate::uring::try_direct(&self.path, self.unit)?;
         let opts = StdOptions {
             direct_io: true,
+            ..self.opts
+        };
+        Ok(Arc::new(StdDir::new(
+            self.path.clone(),
+            opts,
+            self.uring,
+            self.counters.clone(),
+            self.flush.clone(),
+            self.unit,
+        )))
+    }
+
+    /// The same directory, its files able to have `k` asynchronous
+    /// write-and-syncs in flight at once ([`StdOptions::writes_in_flight`]),
+    /// for more than 1 once a file of its own, opened again `k - 1` times
+    /// by its name as such a file opens itself, has been written and synced
+    /// through each description. It shares this one's counts and keeps its
+    /// other options. Its subdirectories are asked the same.
+    ///
+    /// More than 1 is refused without io_uring: the directory's helper
+    /// thread runs a file's writes and syncs one after another, and the
+    /// syncs of two would share the file's description.
+    fn writes_in_flight(&self, k: usize) -> io::Result<Arc<dyn Dir>> {
+        check_writes_in_flight(k)?;
+        if k > 1 && !self.uring {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "without io_uring, a file's writes and syncs run one after another on its \
+                 directory's helper thread",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if k > 1 {
+            crate::uring::try_writes_in_flight(&self.path, k)?;
+        }
+        let opts = StdOptions {
+            writes_in_flight: k,
             ..self.opts
         };
         Ok(Arc::new(StdDir::new(
@@ -2425,5 +2532,110 @@ mod tests {
             drop((f, dir));
             fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    #[test]
+    fn writes_in_flight_are_refused_out_of_their_bounds_and_beyond_one_without_io_uring() {
+        let root = temp_dir("in-flight-refused");
+        for k in [0, crate::MAX_WRITES_IN_FLIGHT + 1] {
+            let asked = StdOptions {
+                writes_in_flight: k,
+                ..opts()
+            };
+            let refused = StdDir::open(&root, asked).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{k}");
+            assert!(
+                refused.to_string().contains("writes_in_flight"),
+                "{refused}"
+            );
+        }
+        let plain = StdOptions {
+            uring: false,
+            ..opts()
+        };
+        let dir = StdDir::open(&root, plain).unwrap();
+        for k in [0, crate::MAX_WRITES_IN_FLIGHT + 1] {
+            let refused = dir.writes_in_flight(k).err().unwrap();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{k}");
+        }
+        let refused = dir.writes_in_flight(2).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            refused.to_string(),
+            "without io_uring, a file's writes and syncs run one after another on its \
+             directory's helper thread"
+        );
+        assert!(dir.writes_in_flight(1).is_ok());
+        // Asked of the options without io_uring, each file carries one.
+        let asked = StdOptions {
+            writes_in_flight: 4,
+            ..plain
+        };
+        let dir = StdDir::open(&root, asked).unwrap();
+        let mut file = dir.create("log").unwrap();
+        assert_eq!(file.writes_in_flight(), 1);
+        file.begin_write_sync(0, vec![1; 512]).unwrap();
+        let busy = file.begin_write_sync(512, vec![2; 512]).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        wait(&mut *file).1.unwrap();
+        assert_eq!(
+            dir.stats().most_writes_in_flight,
+            0,
+            "counted on io_uring only"
+        );
+        drop((file, dir));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_files_of_a_directory_asked_for_writes_in_flight_and_of_its_subdirectories_carry_them() {
+        let root = temp_dir("in-flight");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        if !dir.uses_uring() {
+            assert!(
+                std::env::var_os("ZR_EXPECT_URING").is_none(),
+                "io_uring was expected, and is not available"
+            );
+            println!("skipped: io_uring is not available here");
+            fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+        let four = dir.writes_in_flight(4).unwrap();
+        assert_eq!(
+            dir.list().unwrap(),
+            Vec::<String>::new(),
+            "the trial's file is gone"
+        );
+        let below = four.subdir("below").unwrap();
+        for at in [&four, &below] {
+            let mut file = at.create("log").unwrap();
+            assert_eq!(file.writes_in_flight(), 4);
+            for i in 0..4u8 {
+                file.begin_write_sync(u64::from(i) * 4096, vec![i; 4096])
+                    .unwrap();
+            }
+            let busy = file.begin_write_sync(4 * 4096, vec![4; 4096]).unwrap_err();
+            assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+            for i in 0..4u8 {
+                let (buf, result) = wait(&mut *file);
+                result.unwrap();
+                assert_eq!(buf[0], i, "outcomes in the order begun");
+            }
+            assert_eq!(file.writes_in_flight(), 4, "each opened itself again");
+        }
+        let stats = dir.stats();
+        assert_eq!(stats.most_writes_in_flight, 4);
+        assert_eq!(stats.in_flight_refused, 0);
+        // A file opened again by its name for more, after the trial: the
+        // directory of a subdirectory's file is its own.
+        let mut again = below.open("log").unwrap();
+        again.begin_write_sync(0, vec![9; 4096]).unwrap();
+        again.begin_write_sync(4096, vec![9; 4096]).unwrap();
+        wait(&mut *again).1.unwrap();
+        wait(&mut *again).1.unwrap();
+        assert_eq!(dir.stats().in_flight_refused, 0);
+        drop((again, below, four, dir));
+        fs::remove_dir_all(&root).unwrap();
     }
 }

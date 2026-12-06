@@ -26,13 +26,22 @@
 //! bell, whichever comes first, so it can last as long as the thread has
 //! nothing else to do (D406). Without a bell, a wait lasts 10 µs at most,
 //! since nothing else would end it.
+//!
+//! A file asked to carry several writes in flight at once ([`Reopen`]) has
+//! a slot for each, and opens itself again by its name for each slot past
+//! the first, when its ring is made: each slot writes and syncs through an
+//! open file description of its own, since a writeback error is reported
+//! once per description, to whichever of its syncs comes first. The
+//! completions of the slots come in any order, and their outcomes are
+//! given in the order the writes were begun.
 
 use std::cell::OnceCell;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -52,9 +61,30 @@ const SYNC: u64 = 2;
 /// The completion of the poll that watches the thread's bell.
 const BELL: u64 = 3;
 
-/// The size of a ring's submission queue: a write and its sync, with room
-/// to spare.
+/// The `user_data` of an entry of kind `kind` (`WRITE` or `SYNC`) of the
+/// write in slot `slot`: the slot above the low byte, so that the entries
+/// of slot 0 carry their kind alone, and none is taken for `BELL`.
+const fn tag(slot: usize, kind: u64) -> u64 {
+    ((slot as u64) << 8) | kind
+}
+
+/// The slot and the kind an entry's `user_data` names ([`tag`]).
+const fn untag(data: u64) -> (usize, u64) {
+    ((data >> 8) as usize, data & 0xff)
+}
+
+/// The least size of a ring's submission queue: a write and its sync, with
+/// room to spare.
 const ENTRIES: u32 = 8;
+
+/// The size of the submission queue of a ring for a file with `slots`
+/// writes in flight: a write and a sync for each, and the bell's poll,
+/// rounded up to a power of two, and [`ENTRIES`] at least; 64 for the most
+/// writes in flight. The kernel makes the completion queue twice as large,
+/// room for every completion owed and the bell's.
+fn entries(slots: usize) -> u32 {
+    ((2 * slots + 2).next_power_of_two() as u32).max(ENTRIES)
+}
 
 /// The least memory kept for direct writes, so that it is seldom made again.
 const STAGING: usize = 256 << 10;
@@ -86,11 +116,12 @@ pub(crate) fn available() -> bool {
     IoUring::new(ENTRIES).is_ok()
 }
 
-/// Makes a ring set up as `setup` asks or, where the kernel refuses that as
-/// unknown (`EINVAL`), as each level below it in turn. `refuses` plays a
-/// kernel that refuses a level, for tests.
+/// Makes a ring of `entries` set up as `setup` asks or, where the kernel
+/// refuses that as unknown (`EINVAL`), as each level below it in turn.
+/// `refuses` plays a kernel that refuses a level, for tests.
 fn build_ring(
     setup: RingSetup,
+    entries: u32,
     refuses: &dyn Fn(RingSetup) -> bool,
 ) -> io::Result<(IoUring, RingSetup)> {
     let mut level = setup;
@@ -108,7 +139,7 @@ fn build_ring(
             if level >= RingSetup::Deferred {
                 builder.setup_defer_taskrun();
             }
-            builder.build(ENTRIES)
+            builder.build(entries)
         };
         match made {
             Ok(ring) => return Ok((ring, level)),
@@ -241,6 +272,109 @@ fn write_direct_block(file: &fs::File, path: &Path, unit: usize) -> io::Result<(
     direct.file.sync_data()
 }
 
+/// How a file that carries more than one write in flight opens itself
+/// again, once for each slot past the first: by its name, through a
+/// descriptor of its directory, which finds it wherever the directory is
+/// moved to.
+pub(crate) struct Reopen {
+    /// Its directory, open as one ([`open_dir`]).
+    dir: Arc<fs::File>,
+    /// Its name there.
+    name: CString,
+    /// How many writes in flight it is asked to carry, more than 1.
+    slots: usize,
+}
+
+impl Reopen {
+    /// How the file `name` of the directory open as `dir` opens itself
+    /// again to carry `slots` writes in flight. `None` for a name the
+    /// system cannot take, and for 1, which needs nothing.
+    pub(crate) fn new(dir: Arc<fs::File>, name: &str, slots: usize) -> Option<Reopen> {
+        let name = CString::new(name).ok()?;
+        (slots > 1).then_some(Reopen { dir, name, slots })
+    }
+}
+
+/// The directory at `path`, open as one, to open its files by their names
+/// through.
+pub(crate) fn open_dir(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)
+}
+
+/// Opens the file `name` of the directory `dir` once more, with the access
+/// `flags` ask for, as an open file description of its own, never creating
+/// it, and checks that it is `file`: of the same device, with the same
+/// inode. A description made with `dup` would not do: it would share the
+/// file's, and with it what the file's syncs have been told of writeback
+/// errors.
+fn open_again(dir: &fs::File, name: &CStr, flags: i32, file: &fs::File) -> io::Result<fs::File> {
+    // SAFETY: the name ends in a NUL and lives across the call, and the
+    // directory's descriptor stays open for as long as `dir` is borrowed.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a descriptor that nothing else owns.
+    let again = unsafe { fs::File::from_raw_fd(fd) };
+    let (was, is) = (file.metadata()?, again.metadata()?);
+    if (was.dev(), was.ino()) != (is.dev(), is.ino()) {
+        return Err(io::Error::other(format!(
+            "{} names another file now",
+            name.to_string_lossy()
+        )));
+    }
+    Ok(again)
+}
+
+/// The name of the file [`try_writes_in_flight`] makes and removes.
+const IN_FLIGHT_PROBE: &str = ".in-flight-probe";
+
+/// Finds by trying whether the files of the directory at `path` can carry
+/// `slots` writes in flight: makes a file there, opens it again `slots - 1`
+/// times by its name through a descriptor of the directory, as such a file
+/// does at its first asynchronous write, each checked to be the same file,
+/// writes and syncs a byte through each description, and removes the file.
+/// The error says why not.
+pub(crate) fn try_writes_in_flight(path: &Path, slots: usize) -> io::Result<()> {
+    let probe = path.join(IN_FLIGHT_PROBE);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)?;
+    let tried = write_through_each(path, &file, slots);
+    drop(file);
+    let removed = fs::remove_file(&probe);
+    tried.and(removed)
+}
+
+/// Opens `file`, the probe of the directory at `path`, again `slots - 1`
+/// times by its name, and writes and syncs a byte through each description,
+/// its own included ([`try_writes_in_flight`]).
+fn write_through_each(path: &Path, file: &fs::File, slots: usize) -> io::Result<()> {
+    let dir = open_dir(path)?;
+    let name = CString::new(IN_FLIGHT_PROBE)?;
+    let mut all = Vec::with_capacity(slots);
+    for _ in 1..slots {
+        let again = open_again(&dir, &name, libc::O_RDWR, file).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("a file opened again by its name, for a write in flight, failed: {e}"),
+            )
+        })?;
+        all.push(again);
+    }
+    for (at, description) in std::iter::once(file).chain(&all).enumerate() {
+        description.write_all_at(&[1], at as u64)?;
+        description.sync_data()?;
+    }
+    Ok(())
+}
+
 struct InFlight {
     buf: IoBuf,
     /// Where in `buf` the bytes to write start: those before it are not
@@ -262,6 +396,9 @@ struct InFlight {
     /// `buf` where it is on the alignment, otherwise from a copy in the
     /// staging memory.
     direct: bool,
+    /// What became of it, once its completions are all in and nothing is
+    /// left to write: given when every write begun before it has been.
+    outcome: Option<io::Result<()>>,
 }
 
 impl InFlight {
@@ -325,12 +462,30 @@ pub(crate) struct UringFile {
     /// Whether the bell rang since the last wait ended.
     bell_rang: bool,
     /// Whether the file opened for direct writes is registered with the
-    /// ring, at index 0.
+    /// ring, at index 0, and its descriptions for the other slots after it,
+    /// each at the index of its slot.
     fixed_file: bool,
-    /// Whether the staging memory is registered with the ring, at index 0.
+    /// Whether the staging memory of slot 0 is registered with the ring, at
+    /// index 0. Only that of a file that carries one write at a time is:
+    /// registering memory again, as a slot's grows, while the writes of
+    /// other slots are in flight could wait for them.
     fixed_buf: bool,
-    /// The memory a direct write is made from: the buffer is copied into it.
+    /// The memory a direct write of slot 0 is made from: the buffer is
+    /// copied into it.
     staging: Option<AlignedBuf>,
+    /// The same for each slot past the first, made at its first use.
+    others_staging: Vec<Option<AlignedBuf>>,
+    /// How the file opens itself again for each write in flight past the
+    /// first, until its first asynchronous write does that
+    /// ([`UringFile::carry`]).
+    reopen: Option<Reopen>,
+    /// The file opened again, a description of its own for each slot past
+    /// the first: slot `j` writes and syncs through `others[j - 1]`, slot 0
+    /// through `file`.
+    others: Vec<fs::File>,
+    /// The same for direct writes: slot `j` writes past the page cache
+    /// through `direct_others[j - 1]`, slot 0 through `direct`'s file.
+    direct_others: Vec<fs::File>,
     /// Where the file is, to open it for direct writes; `None` if they were
     /// not asked for.
     direct_path: Option<PathBuf>,
@@ -342,7 +497,15 @@ pub(crate) struct UringFile {
     counters: Arc<Counters>,
     /// Its write unit, its directory's (D501).
     unit: usize,
-    in_flight: Option<InFlight>,
+    /// The writes in flight, a slot each, as many slots as the file
+    /// carries: one until its first asynchronous write opens it again for
+    /// more ([`UringFile::carry`]). Made then, and never again.
+    slots: Vec<Option<InFlight>>,
+    /// The slot of the oldest write in flight, and how many are: they hold
+    /// the slots from `head` on, in the order they were begun, wrapping
+    /// round, and each leaves its slot when its outcome is given.
+    head: usize,
+    count: usize,
     /// The submission queue may hold entries the kernel never took. They
     /// must never run, so the ring takes nothing more.
     spoiled: bool,
@@ -368,6 +531,13 @@ pub(crate) struct UringFile {
     /// room for completions (`EBUSY`); the kernel takes nothing then.
     #[cfg(test)]
     refuse: std::collections::VecDeque<i32>,
+    /// Tests only: the slot whose completions are held back as they come,
+    /// in `held`, until [`UringFile::release`], as if the kernel were slow
+    /// to finish its write.
+    #[cfg(test)]
+    hold: Option<usize>,
+    #[cfg(test)]
+    held: Vec<(u64, i32)>,
 }
 
 impl UringFile {
@@ -392,12 +562,18 @@ impl UringFile {
             fixed_file: false,
             fixed_buf: false,
             staging: None,
+            others_staging: Vec::new(),
+            reopen: None,
+            others: Vec::new(),
+            direct_others: Vec::new(),
             direct_path,
             direct: OnceCell::new(),
             direct_read: None,
             counters,
             unit,
-            in_flight: None,
+            slots: vec![None],
+            head: 0,
+            count: 0,
             spoiled: false,
             #[cfg(test)]
             take_at_most: None,
@@ -409,6 +585,64 @@ impl UringFile {
             fed: std::collections::VecDeque::new(),
             #[cfg(test)]
             refuse: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            hold: None,
+            #[cfg(test)]
+            held: Vec::new(),
+        }
+    }
+
+    /// Has the file carry `reopen.slots` writes in flight, if it can open
+    /// itself again for them at its first asynchronous write.
+    pub(crate) fn carry_with(&mut self, reopen: Reopen) {
+        self.reopen = Some(reopen);
+    }
+
+    /// Opens the file again for each slot past the first, by its name in
+    /// its directory, each description checked to be this file: for writes
+    /// through the page cache and, where the file writes past it, for those
+    /// too. The file then has a slot for each write in flight it was asked
+    /// to carry; or, if an open fails, keeps its one, closes every
+    /// description made, and is counted. Called once, before the file's
+    /// first asynchronous write, with nothing in flight.
+    fn carry(&mut self, reopen: Reopen) {
+        let direct = self.direct().is_some();
+        let more = reopen.slots - 1;
+        let mut others = Vec::with_capacity(more);
+        let mut direct_others = Vec::with_capacity(if direct { more } else { 0 });
+        let file = &self.file;
+        let opened = (0..more).try_for_each(|_| {
+            others.push(open_again(&reopen.dir, &reopen.name, libc::O_RDWR, file)?);
+            if direct {
+                let flags = libc::O_WRONLY | libc::O_DIRECT;
+                direct_others.push(open_again(&reopen.dir, &reopen.name, flags, file)?);
+            }
+            io::Result::Ok(())
+        });
+        if opened.is_err() {
+            self.counters.in_flight_refused.fetch_add(1, Relaxed);
+            return;
+        }
+        self.others = others;
+        self.direct_others = direct_others;
+        self.others_staging.resize_with(more, || None);
+        self.slots.resize_with(reopen.slots, || None);
+    }
+
+    /// The description slot `slot` writes and syncs through the page cache
+    /// with.
+    fn description(&self, slot: usize) -> &fs::File {
+        match slot {
+            0 => &self.file,
+            _ => &self.others[slot - 1],
+        }
+    }
+
+    /// The staging memory of slot `slot`.
+    fn staging_of(&mut self, slot: usize) -> &mut Option<AlignedBuf> {
+        match slot {
+            0 => &mut self.staging,
+            _ => &mut self.others_staging[slot - 1],
         }
     }
 
@@ -445,12 +679,17 @@ impl UringFile {
 
     /// Makes sure that the calling thread has a ring of its own, with the
     /// file opened for direct writes, and the staging memory, registered
-    /// with it where the kernel takes them.
+    /// with it where the kernel takes them. The first time, the file opens
+    /// itself again for the writes in flight it is to carry.
     fn own_ring(&mut self) -> io::Result<()> {
+        if let Some(reopen) = self.reopen.take() {
+            self.carry(reopen);
+        }
         let me = std::thread::current().id();
         if self.owner.is_some_and(|owner| owner != me) {
             // The ring belongs to the thread that made it. Nothing is in
-            // flight, so it can go, and this thread gets one of its own.
+            // flight (a write is begun on another thread only with none),
+            // so it can go, and this thread gets one of its own.
             self.ring = None;
             self.got = None;
             self.owner = None;
@@ -461,7 +700,8 @@ impl UringFile {
         if self.ring.is_some() {
             return Ok(());
         }
-        let (ring, got) = build_ring(self.setup, &|_| false)?;
+        let entries = entries(self.slots.len());
+        let (ring, got) = build_ring(self.setup, entries, &|_| false)?;
         self.ring = Some(ring);
         self.got = Some(got);
         self.owner = Some(me);
@@ -474,7 +714,7 @@ impl UringFile {
             } else {
                 // Whatever the kernel did not take must never run: the
                 // ring is made again, without the bell.
-                let (ring, got) = build_ring(self.setup, &|_| false)?;
+                let (ring, got) = build_ring(self.setup, entries, &|_| false)?;
                 self.ring = Some(ring);
                 self.got = Some(got);
             }
@@ -485,8 +725,12 @@ impl UringFile {
         self.keep_workers();
         if let Some(fd) = self.direct().map(|d| d.file.as_raw_fd()) {
             // A registered file saves the kernel looking it up for each
-            // write. Without it, each write names the descriptor.
-            self.fixed_file = self.ring().submitter().register_files(&[fd]).is_ok();
+            // write. Without it, each write names the descriptor. Each
+            // slot's is at the index of the slot.
+            let fds: Vec<RawFd> = std::iter::once(fd)
+                .chain(self.direct_others.iter().map(AsRawFd::as_raw_fd))
+                .collect();
+            self.fixed_file = self.ring().submitter().register_files(&fds).is_ok();
         }
         self.fixed_buf = self.register_staging();
         Ok(())
@@ -534,10 +778,15 @@ impl UringFile {
         queued && matches!(self.ring().submit(), Ok(1))
     }
 
-    /// Registers the staging memory with the ring, if there is any. Returns
-    /// whether the kernel took it: it may not, short of memory it may lock,
-    /// and then each write names its memory.
+    /// Registers the staging memory of slot 0 with the ring, if there is
+    /// any and the file carries one write at a time. Returns whether the
+    /// kernel took it: it may not, short of memory it may lock, and then
+    /// each write names its memory, as each does where the file carries
+    /// more.
     fn register_staging(&self) -> bool {
+        if self.slots.len() > 1 {
+            return false;
+        }
         let (Some(staging), Some(ring)) = (self.staging.as_ref(), self.ring.as_ref()) else {
             return false;
         };
@@ -551,20 +800,30 @@ impl UringFile {
         unsafe { ring.submitter().register_buffers(&[iov]) }.is_ok()
     }
 
-    /// Makes sure the staging memory holds `len` bytes, aligned as the file
-    /// asks. Called with nothing in flight.
-    fn stage(&mut self, len: usize, align: usize) {
-        if self.staging.as_ref().is_some_and(|s| s.len() >= len) {
+    /// Makes sure the staging memory of slot `slot` holds `len` bytes,
+    /// aligned as the file asks. Called with nothing in flight in the slot.
+    /// Only slot 0's memory is ever registered, and only where it is the
+    /// file's one slot, so that nothing in flight uses what is registered
+    /// again here.
+    fn stage(&mut self, slot: usize, len: usize, align: usize) {
+        if self
+            .staging_of(slot)
+            .as_ref()
+            .is_some_and(|s| s.len() >= len)
+        {
             return;
         }
-        if std::mem::take(&mut self.fixed_buf)
+        if slot == 0
+            && std::mem::take(&mut self.fixed_buf)
             && self.ring().submitter().unregister_buffers().is_err()
         {
             // The kernel still has it, so it is not let go of.
             std::mem::forget(self.staging.take());
         }
-        self.staging = Some(AlignedBuf::new(len.max(STAGING).next_power_of_two(), align));
-        self.fixed_buf = self.register_staging();
+        *self.staging_of(slot) = Some(AlignedBuf::new(len.max(STAGING).next_power_of_two(), align));
+        if slot == 0 {
+            self.fixed_buf = self.register_staging();
+        }
     }
 
     /// The ring. It exists from the first asynchronous write on, and nothing
@@ -575,19 +834,21 @@ impl UringFile {
             .expect("the ring is made before the first submission")
     }
 
-    /// Queues a write of what is left of the buffer, linked to a data sync,
-    /// and hands both to the kernel; again, a few times, if it refuses them
-    /// whole for want of resources ([`UringFile::submit_queued`]).
+    /// Queues a write of what is left of the buffer of slot `slot`, linked
+    /// to a data sync, both through the slot's description, and hands them
+    /// to the kernel; again, a few times, if it refuses them whole for want
+    /// of resources ([`UringFile::submit_queued`]).
     ///
-    /// On an error nothing is in flight. What the kernel did not take stays
-    /// in the queue and must never run, so the ring takes nothing more. If
-    /// the kernel takes the write but not the sync, the write is in flight
-    /// and comes back as a failure: without its sync it is not durable.
-    fn submit_pair(&mut self) -> io::Result<()> {
-        let op = self
-            .in_flight
+    /// On an error nothing of the slot's is in flight. What the kernel did
+    /// not take stays in the queue and must never run, so the ring takes
+    /// nothing more. If the kernel takes the write but not the sync, the
+    /// write is in flight and comes back as a failure: without its sync it
+    /// is not durable.
+    fn submit_pair(&mut self, slot: usize) -> io::Result<()> {
+        let fd = types::Fd(self.description(slot).as_raw_fd());
+        let op = self.slots[slot]
             .as_mut()
-            .expect("called with an operation in flight");
+            .expect("called with a write in the slot");
         // Until the kernel takes them, no completion is to be waited for.
         op.write_done = true;
         op.sync_done = true;
@@ -599,21 +860,21 @@ impl UringFile {
         }
         let rest = &op.data()[op.written..];
         let len = rest.len().min(1 << 30) as u32;
-        let fd = types::Fd(self.file.as_raw_fd());
         let write = opcode::Write::new(fd, rest.as_ptr(), len)
             .offset(op.offset + op.written as u64)
             .build()
             .flags(squeue::Flags::IO_LINK)
-            .user_data(WRITE);
+            .user_data(tag(slot, WRITE));
         let sync = opcode::Fsync::new(fd)
             .flags(types::FsyncFlags::DATASYNC)
             .build()
-            .user_data(SYNC);
+            .user_data(tag(slot, SYNC));
         // SAFETY: the write reads from `op.buf`, a heap allocation owned by
-        // `self.in_flight` that is neither freed nor changed until both
+        // `self.slots` that is neither freed nor changed until both
         // completions have been collected (`poll_write_sync` and `drop` see
         // to that, and leak the buffer if they cannot), and the file
-        // descriptor stays open for as long as `self`.
+        // descriptor, `self.file` or one of `self.others`, stays open for as
+        // long as `self`.
         //
         // The queue is empty unless a submission failed, and it has room for
         // four. Both entries go in or the ring is given up: a write queued
@@ -637,10 +898,9 @@ impl UringFile {
                 return Err(e);
             }
         };
-        let op = self
-            .in_flight
+        let op = self.slots[slot]
             .as_mut()
-            .expect("called with an operation in flight");
+            .expect("called with a write in the slot");
         match taken {
             0 => {
                 self.spoiled = true;
@@ -664,21 +924,27 @@ impl UringFile {
         }
     }
 
-    /// Copies the buffer into the staging memory and hands the kernel one
-    /// write of it, past the page cache, that is its own sync (`RWF_DSYNC`);
-    /// again, a few times, if it refuses it for want of resources.
+    /// Copies the buffer of slot `slot` into the slot's staging memory, if
+    /// it is off the alignment, and hands the kernel one write of it, past
+    /// the page cache, through the slot's description, that is its own sync
+    /// (`RWF_DSYNC`); again, a few times, if it refuses it for want of
+    /// resources.
     ///
-    /// On an error nothing is in flight. What the kernel did not take stays
-    /// in the queue and must never run, so the ring takes nothing more.
-    fn submit_direct(&mut self) -> io::Result<()> {
+    /// On an error nothing of the slot's is in flight. What the kernel did
+    /// not take stays in the queue and must never run, so the ring takes
+    /// nothing more.
+    fn submit_direct(&mut self, slot: usize) -> io::Result<()> {
         let (fd, align) = {
             let direct = self.direct().expect("a direct write has a direct file");
-            (direct.file.as_raw_fd(), mem_align(direct))
+            let fd = match slot {
+                0 => direct.file.as_raw_fd(),
+                _ => self.direct_others[slot - 1].as_raw_fd(),
+            };
+            (fd, mem_align(direct))
         };
-        let op = self
-            .in_flight
+        let op = self.slots[slot]
             .as_mut()
-            .expect("called with an operation in flight");
+            .expect("called with a write in the slot");
         // Until the kernel takes it, no completion is to be waited for, and
         // the write is its own sync.
         op.write_done = true;
@@ -698,17 +964,24 @@ impl UringFile {
         let ptr = if in_place {
             op.data().as_ptr()
         } else {
-            self.stage(len, align);
-            let (Some(staging), Some(op)) = (self.staging.as_mut(), self.in_flight.as_ref()) else {
-                unreachable!("staged, with an operation in flight");
+            self.stage(slot, len, align);
+            let staging = match slot {
+                0 => self.staging.as_mut(),
+                _ => self.others_staging[slot - 1].as_mut(),
+            };
+            let (Some(staging), Some(op)) = (staging, self.slots[slot].as_ref()) else {
+                unreachable!("staged, with a write in the slot");
             };
             staging.as_mut_slice()[..len].copy_from_slice(op.data());
             self.counters.direct_staged.fetch_add(1, Relaxed);
             staging.as_ptr()
         };
         let len32 = len as u32;
+        // Only slot 0 has memory registered ([`UringFile::register_staging`]),
+        // and a registered file at the index of its slot.
+        let fixed = types::Fixed(slot as u32);
         let entry = match (self.fixed_buf && !in_place, self.fixed_file) {
-            (true, true) => opcode::WriteFixed::new(types::Fixed(0), ptr, len32, 0)
+            (true, true) => opcode::WriteFixed::new(fixed, ptr, len32, 0)
                 .offset(offset)
                 .rw_flags(DSYNC)
                 .build(),
@@ -716,7 +989,7 @@ impl UringFile {
                 .offset(offset)
                 .rw_flags(DSYNC)
                 .build(),
-            (false, true) => opcode::Write::new(types::Fixed(0), ptr, len32)
+            (false, true) => opcode::Write::new(fixed, ptr, len32)
                 .offset(offset)
                 .rw_flags(DSYNC)
                 .build(),
@@ -725,18 +998,18 @@ impl UringFile {
                 .rw_flags(DSYNC)
                 .build(),
         }
-        .user_data(WRITE);
-        // SAFETY: the write reads either the operation's buffer, a heap
-        // allocation owned by `self.in_flight`, or the staging memory, owned
-        // by `self.staging`, and neither is changed nor let go of until its
-        // completion is collected: `stage` runs only with nothing in flight,
-        // and where the completion is not collected, because
-        // `poll_write_sync` is called on a thread other than the ring's or
-        // because `abandon` (which `drop` calls) cannot drain the ring, both
-        // the operation's buffer and, for a direct write, the staging memory
-        // are leaked, never freed, and the file takes no more writes; the
-        // file it writes to, registered or not, stays open for as long as
-        // the ring.
+        .user_data(tag(slot, WRITE));
+        // SAFETY: the write reads either the slot's buffer, a heap
+        // allocation owned by `self.slots`, or the slot's staging memory,
+        // owned by `self.staging` or `self.others_staging`, and neither is
+        // changed nor let go of until its completion is collected: `stage`
+        // runs only with nothing in flight in the slot, and where the
+        // completion is not collected, because `poll_write_sync` is called
+        // on a thread other than the ring's or because `abandon` (which
+        // `drop` calls) cannot drain the ring, both the slot's buffer and,
+        // for a direct write, its staging memory are leaked, never freed,
+        // and the file takes no more writes; the file it writes to,
+        // registered or not, stays open for as long as the ring.
         let queued = unsafe {
             let mut sq = self.ring().submission();
             sq.is_empty() && sq.push(&entry).is_ok()
@@ -760,10 +1033,9 @@ impl UringFile {
             self.spoiled = true;
             return Err(io::Error::other("io_uring did not take the write"));
         }
-        let op = self
-            .in_flight
+        let op = self.slots[slot]
             .as_mut()
-            .expect("called with an operation in flight");
+            .expect("called with a write in the slot");
         op.write_done = false;
         Ok(())
     }
@@ -853,10 +1125,9 @@ impl UringFile {
                     .enter::<libc::sigset_t>(0, 0, EnterFlags::GETEVENTS.bits(), None)
             };
         }
-        let mut op = self.in_flight.as_mut();
         for cqe in ring.completion() {
-            let res = cqe.result();
-            if cqe.user_data() == BELL {
+            let (data, res) = (cqe.user_data(), cqe.result());
+            if data == BELL {
                 // The bell rang, or its poll ended; either way the thread
                 // has something to look at.
                 self.bell_rang = true;
@@ -865,20 +1136,41 @@ impl UringFile {
                 }
                 continue;
             }
-            let Some(op) = op.as_deref_mut() else {
+            let (slot, _) = untag(data);
+            if !self.slots.get(slot).is_some_and(Option::is_some) {
                 continue;
-            };
+            }
             #[cfg(test)]
-            let res = match self
-                .fed
-                .iter()
-                .position(|(kind, _)| *kind == cqe.user_data())
-            {
+            let res = match self.fed.iter().position(|(fed, _)| *fed == data) {
                 Some(at) => self.fed.remove(at).map_or(res, |(_, fed)| fed),
                 None => res,
             };
-            op.completed(cqe.user_data(), res);
+            #[cfg(test)]
+            if self.hold == Some(slot) {
+                self.held.push((data, res));
+                continue;
+            }
+            route(&mut self.slots, data, res);
         }
+    }
+
+    /// Tests only: hands the slot held back its completions, as they came,
+    /// and holds none back from now on.
+    #[cfg(test)]
+    fn release(&mut self) {
+        self.hold = None;
+        for (data, res) in std::mem::take(&mut self.held) {
+            route(&mut self.slots, data, res);
+        }
+    }
+}
+
+/// Hands the write of the slot that `data`, an entry's `user_data`, names
+/// what the kernel reported of the entry, `res`.
+fn route(slots: &mut [Option<InFlight>], data: u64, res: i32) {
+    let (slot, kind) = untag(data);
+    if let Some(op) = slots.get_mut(slot).and_then(Option::as_mut) {
+        op.completed(kind, res);
     }
 }
 
@@ -939,7 +1231,10 @@ impl File for UringFile {
         from: usize,
         pad: usize,
     ) -> io::Result<()> {
-        if self.in_flight.is_some() {
+        // Every slot is taken; or writes are in flight on the ring of
+        // another thread, which alone can collect them, and whose ring is
+        // not to go from under them.
+        if self.count == self.slots.len() || (self.count > 0 && !self.on_owner()) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         if from > buf.len() || pad > buf.len() - from {
@@ -949,8 +1244,12 @@ impl File for UringFile {
             ));
         }
         self.own_ring()?;
+        // The slot after the newest write in flight: free, since the
+        // writes in flight hold the slots from the oldest's on, and fewer
+        // than all of them.
+        let slot = (self.head + self.count) % self.slots.len();
         let direct = self.goes_direct(offset, buf.len() - from);
-        self.in_flight = Some(InFlight {
+        self.slots[slot] = Some(InFlight {
             buf,
             from,
             offset,
@@ -961,16 +1260,22 @@ impl File for UringFile {
             error: None,
             last_write: 0,
             direct,
+            outcome: None,
         });
         let submitted = if direct {
-            self.submit_direct()
+            self.submit_direct(slot)
         } else {
-            self.submit_pair()
+            self.submit_pair(slot)
         };
         if let Err(e) = submitted {
-            self.abandon();
+            // The kernel took nothing of it, so its buffer can go.
+            self.slots[slot] = None;
             return Err(e);
         }
+        self.count += 1;
+        self.counters
+            .most_writes_in_flight
+            .fetch_max(self.count as u64, Relaxed);
         let way = if direct {
             &self.counters.direct_writes
         } else {
@@ -984,19 +1289,18 @@ impl File for UringFile {
     }
 
     fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
-        self.in_flight.as_ref()?;
+        if self.count == 0 {
+            return None;
+        }
         if !self.on_owner() {
             // The completion may never come to this thread, so rather than
-            // wait for it forever the write fails. The kernel may still be
-            // using the buffer, and for a direct write the staging memory
-            // it may have been copied to, so both are left to it, as
-            // `abandon` leaves them, and the ring takes nothing more.
-            let op = self.in_flight.take()?;
-            std::mem::forget(op.buf);
-            if op.direct {
-                std::mem::forget(self.staging.take());
-                self.fixed_buf = false;
-            }
+            // wait for it forever the oldest write fails, and each after it
+            // at the polls to come. The kernel may still be using the
+            // buffer, and for a direct write the staging memory it may have
+            // been copied to, so both are left to it, as `abandon` leaves
+            // them, and the ring takes nothing more.
+            let (slot, op) = self.take_oldest();
+            self.leak(slot, op);
             self.spoiled = true;
             return Some((
                 IoBuf::new(),
@@ -1006,55 +1310,19 @@ impl File for UringFile {
             ));
         }
         self.collect();
-        let op = self.in_flight.as_mut()?;
-        if !(op.write_done && op.sync_done) {
+        // Every write whose completions are in is settled, the later ones
+        // too, so that one that came up short goes on at once; but only the
+        // oldest's outcome is given.
+        for n in 0..self.count {
+            self.settle((self.head + n) % self.slots.len());
+        }
+        let oldest = self.slots[self.head].as_ref();
+        if !oldest.is_some_and(|op| op.outcome.is_some()) {
             return None;
         }
-        if op.direct {
-            let op = self.in_flight.take()?;
-            let result = match op.error {
-                Some(e) => Err(e),
-                None if op.last_write == op.data().len() => Ok(()),
-                // A direct write is made whole or not at all: one cut short
-                // is not finished, and the log stops (D404).
-                None => Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "a direct write was cut short",
-                )),
-            };
-            return Some((op.buf, result));
-        }
-        if op.error.is_none() {
-            op.written += op.last_write;
-            let stalled = op.last_write == 0;
-            op.last_write = 0;
-            if op.written < op.data().len() {
-                // A short write: the linked sync was cancelled. Write the
-                // rest, with a new sync behind it.
-                if stalled {
-                    op.error = Some(io::ErrorKind::WriteZero.into());
-                } else if let Err(e) = self.submit_pair() {
-                    return Some((self.abandon(), Err(e)));
-                } else {
-                    return None;
-                }
-            } else if op.sync_cancelled {
-                // The write was whole, so the sync was not cancelled on its
-                // account, and no sync has run since the last of the bytes
-                // went out: they are not durable. The write fails and
-                // nothing is synced again, as after a sync that failed
-                // (DX11302).
-                op.error = Some(io::Error::other(
-                    "the sync behind a write that was whole was cancelled",
-                ));
-            }
-        }
-        let op = self.in_flight.take()?;
-        let result = match op.error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        };
-        Some((op.buf, result))
+        let (_, op) = self.take_oldest();
+        let outcome = op.outcome.expect("looked at above");
+        Some((op.buf, outcome))
     }
 
     fn wait_write_sync(&mut self, timeout: Duration) {
@@ -1062,7 +1330,16 @@ impl File for UringFile {
     }
 
     fn wait_ends_on_bell(&self) -> bool {
-        self.in_flight.is_some() && self.bell_armed && self.can_wait_in_ring()
+        self.count > 0 && self.bell_armed && self.can_wait_in_ring()
+    }
+
+    /// As many as it was asked to carry until its first asynchronous write;
+    /// from then on, as many as it has slots, one where it could not open
+    /// itself again for more.
+    fn writes_in_flight(&self) -> usize {
+        self.reopen
+            .as_ref()
+            .map_or(self.slots.len(), |reopen| reopen.slots)
     }
 
     fn direct_align(&self) -> usize {
@@ -1147,7 +1424,10 @@ impl UringFile {
         if std::mem::take(&mut self.bell_rang) {
             return;
         }
-        let Some(op) = self.in_flight.as_ref() else {
+        // What is waited for is the oldest write, whose outcome is given
+        // first: a wait for its completions ends as soon as as many have
+        // come, of any slot's, and the caller polls.
+        let Some(op) = self.slots[self.head].as_ref() else {
             return;
         };
         let owed = usize::from(!op.write_done) + usize::from(!op.sync_done);
@@ -1180,16 +1460,104 @@ impl UringFile {
         }
     }
 
-    /// Blocks until the kernel holds no reference to the buffer in flight.
+    /// Settles the write of slot `slot` once its completions are all in: its
+    /// outcome, or, for a write through the page cache that came up short,
+    /// the rest written with a new sync behind it.
+    fn settle(&mut self, slot: usize) {
+        let Some(op) = self.slots[slot].as_mut() else {
+            return;
+        };
+        if op.outcome.is_some() || !(op.write_done && op.sync_done) {
+            return;
+        }
+        if op.direct {
+            op.outcome = Some(match op.error.take() {
+                Some(e) => Err(e),
+                None if op.last_write == op.data().len() => Ok(()),
+                // A direct write is made whole or not at all: one cut short
+                // is not finished, and the log stops (D404).
+                None => Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "a direct write was cut short",
+                )),
+            });
+            return;
+        }
+        if op.error.is_none() {
+            op.written += op.last_write;
+            let stalled = op.last_write == 0;
+            op.last_write = 0;
+            if op.written < op.data().len() {
+                // A short write: the linked sync was cancelled. Write the
+                // rest, with a new sync behind it.
+                if stalled {
+                    op.error = Some(io::ErrorKind::WriteZero.into());
+                } else {
+                    // On an error nothing of the slot's is in flight.
+                    if let Err(e) = self.submit_pair(slot) {
+                        let op = self.slots[slot].as_mut().expect("written again above");
+                        op.outcome = Some(Err(e));
+                    }
+                    return;
+                }
+            } else if op.sync_cancelled {
+                // The write was whole, so the sync was not cancelled on its
+                // account, and no sync has run since the last of the bytes
+                // went out: they are not durable. The write fails and
+                // nothing is synced again, as after a sync that failed
+                // (DX11302).
+                op.error = Some(io::Error::other(
+                    "the sync behind a write that was whole was cancelled",
+                ));
+            }
+        }
+        op.outcome = Some(match op.error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        });
+    }
+
+    /// Takes the oldest write in flight out of its slot, and the slot after
+    /// it becomes the oldest's. Called with a write in flight.
+    fn take_oldest(&mut self) -> (usize, InFlight) {
+        let slot = self.head;
+        let op = self.slots[slot]
+            .take()
+            .expect("the oldest write in flight is in its slot");
+        self.head = (slot + 1) % self.slots.len();
+        self.count -= 1;
+        (slot, op)
+    }
+
+    /// Leaves the buffer of `op`, the write of slot `slot`, to the kernel,
+    /// which may still read it, and for a direct write the slot's staging
+    /// memory too: neither is ever freed.
+    fn leak(&mut self, slot: usize, op: InFlight) {
+        std::mem::forget(op.buf);
+        if op.direct {
+            std::mem::forget(self.staging_of(slot).take());
+            if slot == 0 {
+                self.fixed_buf = false;
+            }
+        }
+    }
+
+    /// Blocks until the kernel holds no reference to a buffer in flight.
     /// Returns whether that was achieved. It hands the kernel nothing: what
     /// the kernel has not taken by now must never run.
     fn drain(&mut self) -> bool {
+        // The completions of a slot held back have come, so the kernel is
+        // done with them.
+        #[cfg(test)]
+        self.release();
         loop {
             self.collect();
-            let Some(op) = self.in_flight.as_ref() else {
-                return true;
-            };
-            if op.write_done && op.sync_done {
+            if self
+                .slots
+                .iter()
+                .flatten()
+                .all(|op| op.write_done && op.sync_done)
+            {
                 return true;
             }
             // The kernel finishes completions for the ring's own thread.
@@ -1214,32 +1582,26 @@ impl UringFile {
         }
     }
 
-    /// Gives up on the operation in flight and returns its buffer, once the
-    /// kernel is done with it. If that cannot be established the buffer is
-    /// leaked, because freeing memory the kernel may still read is worse.
-    fn abandon(&mut self) -> IoBuf {
+    /// Gives up on every write in flight, and lets their buffers go once
+    /// the kernel is done with them. If that cannot be established each is
+    /// leaked, with the staging memory of a direct write, because freeing
+    /// memory the kernel may still read is worse.
+    fn abandon(&mut self) {
         let drained = self.drain();
-        match self.in_flight.take() {
-            Some(op) if drained => op.buf,
-            Some(op) => {
-                std::mem::forget(op.buf);
-                if op.direct {
-                    // The kernel may still read the staging memory too.
-                    std::mem::forget(self.staging.take());
-                    self.fixed_buf = false;
-                }
+        while self.count > 0 {
+            let (slot, op) = self.take_oldest();
+            if !drained {
+                self.leak(slot, op);
                 self.spoiled = true;
-                IoBuf::new()
             }
-            None => IoBuf::new(),
         }
     }
 }
 
 impl Drop for UringFile {
     fn drop(&mut self) {
-        if self.in_flight.is_some() {
-            drop(self.abandon());
+        if self.count > 0 {
+            self.abandon();
         }
     }
 }
@@ -1247,8 +1609,33 @@ impl Drop for UringFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MAX_WRITES_IN_FLIGHT;
     use crate::std_fs::StdStats;
     use std::time::{Duration, Instant};
+
+    /// A ring of a file with one write in flight, as [`super::build_ring`]
+    /// makes it.
+    fn build_ring(
+        setup: RingSetup,
+        refuses: &dyn Fn(RingSetup) -> bool,
+    ) -> io::Result<(IoUring, RingSetup)> {
+        super::build_ring(setup, entries(1), refuses)
+    }
+
+    /// As [`file_under`], the file asked to carry `slots` writes in flight,
+    /// opening itself again by its name through its directory, as the files
+    /// of a directory asked for them do.
+    fn carrying(
+        base: &Path,
+        tag: &str,
+        direct: bool,
+        slots: usize,
+    ) -> Option<(PathBuf, UringFile)> {
+        let (dir, mut f) = file_under(base, tag, direct)?;
+        let at = Arc::new(open_dir(&dir).unwrap());
+        f.carry_with(Reopen::new(at, "log", slots).unwrap());
+        Some((dir, f))
+    }
 
     /// A file of its own in a directory of its own, or `None` where this
     /// process may not use io_uring and nobody said it would.
@@ -2245,6 +2632,289 @@ mod tests {
             "a write whose sync never ran is not durable"
         );
         drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whether every write `f` has in flight but the oldest is settled.
+    fn later_settled(f: &UringFile) -> bool {
+        (1..f.count).all(|n| {
+            let slot = (f.head + n) % f.slots.len();
+            f.slots[slot]
+                .as_ref()
+                .is_some_and(|op| op.outcome.is_some())
+        })
+    }
+
+    #[test]
+    fn writes_in_flight_at_once_each_with_its_sync_come_back_in_the_order_begun() {
+        for k in [2, 4, MAX_WRITES_IN_FLIGHT] {
+            let Some((dir, mut f)) = carrying(&std::env::temp_dir(), &format!("k{k}"), false, k)
+            else {
+                return;
+            };
+            assert_eq!(f.writes_in_flight(), k, "asked for, before the first write");
+            let total = 4 * k as u8;
+            let mut next = 0u8;
+            for _ in 0..k {
+                f.begin_write_sync(u64::from(next) * 4096, vec![next + 1; 4096])
+                    .unwrap();
+                next += 1;
+            }
+            assert_eq!(f.writes_in_flight(), k);
+            assert_eq!(f.others.len(), k - 1, "a description for each slot");
+            assert_eq!(
+                f.begin_write_sync(u64::from(next) * 4096, vec![0; 4096])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock,
+                "every slot is taken"
+            );
+            let entries = f.ring.as_ref().unwrap().params().sq_entries();
+            assert_eq!(entries, super::entries(k));
+            assert!(entries as usize >= 2 * k + 1);
+            // Each outcome as it comes back, in the order begun, and a write
+            // begun on the slot it leaves.
+            for back in 0..total {
+                let (mut buf, result) = wait_back(&mut f);
+                result.unwrap();
+                assert!(buf == vec![back + 1; 4096], "outcome {back} out of order");
+                if next < total {
+                    buf.fill(next + 1);
+                    f.begin_write_sync(u64::from(next) * 4096, buf).unwrap();
+                    next += 1;
+                }
+            }
+            let stats = f.counters.snapshot();
+            assert_eq!(stats.most_writes_in_flight, k as u64);
+            assert_eq!(stats.paired_writes, u64::from(total));
+            assert_eq!(stats.in_flight_refused, 0);
+            let want: Vec<u8> = (0..total).flat_map(|i| vec![i + 1; 4096]).collect();
+            assert_reads(&f, &want);
+            drop(f);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn each_slot_writes_and_syncs_through_an_open_file_description_of_its_own() {
+        let Some((dir, mut f)) = carrying(&std::env::temp_dir(), "descriptions", false, 2) else {
+            return;
+        };
+        f.begin_write_sync(0, vec![1; 4096]).unwrap();
+        wait_back(&mut f).1.unwrap();
+        let (a, b) = (f.description(0), f.description(1));
+        assert_ne!(a.as_raw_fd(), b.as_raw_fd());
+        let (ma, mb) = (a.metadata().unwrap(), b.metadata().unwrap());
+        assert_eq!((ma.dev(), ma.ino()), (mb.dev(), mb.ino()), "the same file");
+        // SAFETY: `lseek` changes or reads the position of a description
+        // that stays open across the call.
+        let seek = |fd: RawFd, to: i64| unsafe { libc::lseek(fd, to, libc::SEEK_SET) };
+        // SAFETY: as above.
+        let at = |fd: RawFd| unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+        assert_eq!(seek(a.as_raw_fd(), 0), 0);
+        assert_eq!(seek(b.as_raw_fd(), 1234), 1234);
+        assert_eq!(
+            at(a.as_raw_fd()),
+            0,
+            "a seek on one slot's description moved the other's"
+        );
+        assert_eq!(at(b.as_raw_fd()), 1234);
+        // The check can fail: a description made with `dup` is the file's
+        // own, and a seek on either moves both.
+        let dup = a.try_clone().unwrap();
+        assert_eq!(seek(dup.as_raw_fd(), 777), 777);
+        assert_eq!(at(a.as_raw_fd()), 777, "the control did not share");
+        drop(dup);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_later_write_done_first_waits_for_the_outcome_of_every_one_begun_before_it() {
+        let Some((dir, mut f)) = carrying(&std::env::temp_dir(), "held", false, 3) else {
+            return;
+        };
+        f.hold = Some(0);
+        for i in 0..3u8 {
+            f.begin_write_sync(u64::from(i) * 4096, vec![i + 1; 4096])
+                .unwrap();
+        }
+        // The second and third are done, the first's completions held back.
+        let start = Instant::now();
+        while !later_settled(&f) {
+            assert!(
+                f.poll_write_sync().is_none(),
+                "an outcome before the oldest's"
+            );
+            assert!(start.elapsed() < Duration::from_secs(10), "never done");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            f.poll_write_sync().is_none(),
+            "an outcome before the oldest's"
+        );
+        assert_eq!(
+            f.begin_write_sync(3 * 4096, vec![4; 4096])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock,
+            "a slot frees only when its outcome is given, in order"
+        );
+        f.release();
+        for i in 0..3u8 {
+            let (buf, result) = wait_back(&mut f);
+            result.unwrap();
+            assert_eq!(buf[0], i + 1, "outcomes in the order begun");
+        }
+        assert_eq!(f.count, 0);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_between_two_that_succeed_is_reported_in_its_place() {
+        let Some((dir, mut f)) = carrying(&std::env::temp_dir(), "middle", false, 3) else {
+            return;
+        };
+        f.fed.push_back((tag(1, WRITE), -libc::EIO));
+        f.fed.push_back((tag(1, SYNC), -libc::ECANCELED));
+        for i in 0..3u8 {
+            f.begin_write_sync(u64::from(i) * 4096, vec![i + 1; 4096])
+                .unwrap();
+        }
+        let (first, second, third) = (wait_back(&mut f), wait_back(&mut f), wait_back(&mut f));
+        assert_eq!(first.0[0], 1);
+        first.1.unwrap();
+        assert_eq!(second.0[0], 2);
+        assert_eq!(second.1.unwrap_err().raw_os_error(), Some(libc::EIO));
+        assert_eq!(third.0[0], 3);
+        third.1.unwrap();
+        assert!(f.fed.is_empty(), "both results were fed");
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_later_write_that_came_up_short_goes_on_before_the_oldest_is_done() {
+        let Some((dir, mut f)) = carrying(&std::env::temp_dir(), "short-later", false, 2) else {
+            return;
+        };
+        f.hold = Some(0);
+        f.fed.push_back((tag(1, WRITE), 1000));
+        f.fed.push_back((tag(1, SYNC), -libc::ECANCELED));
+        f.begin_write_sync(0, vec![1; 4096]).unwrap();
+        f.begin_write_sync(4096, vec![2; 4096]).unwrap();
+        assert_eq!(f.pushed, 4);
+        let start = Instant::now();
+        while f.pushed < 6 {
+            assert!(
+                f.poll_write_sync().is_none(),
+                "an outcome before the oldest's"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the rest never went"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(f.fed.is_empty(), "both results were fed");
+        f.release();
+        for i in 0..2u8 {
+            let (buf, result) = wait_back(&mut f);
+            result.unwrap();
+            assert_eq!(buf[0], i + 1);
+        }
+        assert_eq!(
+            f.pushed, 6,
+            "the rest went out once, with a sync of its own"
+        );
+        let want: Vec<u8> = [vec![1; 4096], vec![2; 4096]].concat();
+        assert_reads(&f, &want);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_its_name_no_longer_names_carries_one_write_and_is_counted() {
+        for replaced in [false, true] {
+            let tag = if replaced { "replaced" } else { "moved" };
+            let Some((dir, mut f)) = carrying(&std::env::temp_dir(), tag, false, 2) else {
+                return;
+            };
+            fs::rename(dir.join("log"), dir.join("moved")).unwrap();
+            if replaced {
+                fs::write(dir.join("log"), b"another").unwrap();
+            }
+            f.begin_write_sync(0, vec![1; 4096]).unwrap();
+            assert_eq!(f.writes_in_flight(), 1, "{tag}");
+            assert!(
+                f.others.is_empty(),
+                "{tag}: every description made is closed"
+            );
+            assert_eq!(
+                f.begin_write_sync(4096, vec![2; 4096]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            wait_back(&mut f).1.unwrap();
+            assert_eq!(f.counters.snapshot().in_flight_refused, 1, "{tag}");
+            assert_eq!(f.ring.as_ref().unwrap().params().sq_entries(), ENTRIES);
+            drop(f);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn direct_writes_in_flight_at_once_each_go_through_a_description_and_memory_of_their_own() {
+        let base = std::env::temp_dir();
+        let Some((dir, mut f)) = carrying(&base, "direct-slots", true, 2) else {
+            return;
+        };
+        let Some(align) = f.direct().map(|d| d.align) else {
+            assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
+            return;
+        };
+        // From memory off the alignment, so that each is copied, into the
+        // staging memory of its own slot, while the other is in flight.
+        let mut one = vec![0; align + 1];
+        one[1..].fill(1);
+        let mut two = vec![0; align + 1];
+        two[1..].fill(2);
+        f.begin_write_sync_from(0, one, 1, 0).unwrap();
+        f.begin_write_sync_from(align as u64, two, 1, 0).unwrap();
+        assert_eq!(
+            f.direct_others.len(),
+            1,
+            "a direct description for the second slot"
+        );
+        for description in [&f.direct().unwrap().file, &f.direct_others[0]] {
+            // SAFETY: `fcntl` reads the flags of a descriptor open across
+            // the call.
+            let flags = unsafe { libc::fcntl(description.as_raw_fd(), libc::F_GETFL) };
+            assert!(
+                flags >= 0 && flags & libc::O_DIRECT != 0,
+                "opened past the page cache"
+            );
+        }
+        assert!(f.staging.is_some() && f.others_staging[0].is_some());
+        for i in 0..2u8 {
+            let (buf, result) = wait_back(&mut f);
+            result.unwrap();
+            assert_eq!(buf[1], i + 1);
+        }
+        assert!(
+            !f.fixed_buf,
+            "memory is registered only for a file of one slot"
+        );
+        let stats = f.counters.snapshot();
+        assert_eq!((stats.direct_writes, stats.direct_staged), (2, 2));
+        assert_eq!(stats.most_writes_in_flight, 2);
+        drop(f);
+        let mut back = vec![0u8; 2 * align];
+        fs::File::open(dir.join("log"))
+            .unwrap()
+            .read_exact_at(&mut back, 0)
+            .unwrap();
+        assert!(back == [vec![1; align], vec![2; align]].concat());
         fs::remove_dir_all(dir).unwrap();
     }
 }

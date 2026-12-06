@@ -42,7 +42,7 @@ mod uring;
 pub use aligned::{AlignedBuf, AlignedPool};
 pub use bell::Doorbell;
 pub use clock::{Clock, SimClock, SystemClock};
-pub use fs::{Dir, DirLock, File, IoBuf, Pending, Ready, check_name};
+pub use fs::{Dir, DirLock, File, IoBuf, MAX_WRITES_IN_FLIGHT, Pending, Ready, check_name};
 pub use sim::{Faults, SimDisk, SimStats};
 pub use std_fs::{
     Resubmits, RingSetup, StdDir, StdOptions, StdStats, SyncMode, keep_ring_workers_on, resubmits,

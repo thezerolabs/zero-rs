@@ -8,6 +8,10 @@ use std::time::Duration;
 /// so the same allocation is used for every write.
 pub type IoBuf = Vec<u8>;
 
+/// The most asynchronous write-and-syncs a file can have in flight at once
+/// ([`File::writes_in_flight`], [`Dir::writes_in_flight`]).
+pub const MAX_WRITES_IN_FLIGHT: usize = 16;
+
 /// A flat directory of files.
 ///
 /// Changes to the directory itself (creating, removing, renaming and
@@ -81,6 +85,22 @@ pub trait Dir: Send + Sync + 'static {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this directory's files cannot be written past the page cache",
+        ))
+    }
+
+    /// This directory as one whose files can each have `k` asynchronous
+    /// write-and-syncs in flight at once, 1 to [`MAX_WRITES_IN_FLIGHT`]
+    /// ([`File::writes_in_flight`]), found by trying where it takes more
+    /// than 1. Otherwise the error says why not.
+    ///
+    /// The default fails with [`io::ErrorKind::Unsupported`], for a
+    /// directory that does not say.
+    fn writes_in_flight(&self, k: usize) -> io::Result<Arc<dyn Dir>> {
+        let _ = k;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this directory does not say whether its files can have several writes in flight at \
+             once",
         ))
     }
 
@@ -228,8 +248,9 @@ pub trait File: Send {
     fn set_len(&mut self, len: u64) -> io::Result<()>;
 
     /// Starts writing `buf` at `offset` and then syncing the file, without
-    /// waiting for either. Only one such operation may be in flight for a
-    /// file; a second call before the first is collected fails with
+    /// waiting for either. As many such operations may be in flight for a
+    /// file as [`File::writes_in_flight`] says, one by default; a call past
+    /// that, before the oldest is collected, fails with
     /// [`io::ErrorKind::WouldBlock`] and drops nothing.
     fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()>;
 
@@ -258,18 +279,36 @@ pub trait File: Send {
         self.begin_write_sync(offset, buf)
     }
 
-    /// The outcome of the operation in flight: `None` while it is pending,
-    /// then once the buffer together with the result. Success means the data
-    /// is durable.
+    /// The outcome of the oldest operation in flight: `None` while it is
+    /// pending, then once the buffer together with the result. Success means
+    /// the data is durable. Outcomes come in the order the operations were
+    /// begun: a later one's waits until every earlier one's has been given,
+    /// however soon it is done, so that a later failure never overtakes an
+    /// earlier success.
     fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)>;
 
-    /// Waits until the operation in flight may have finished, or until
+    /// Waits until an operation in flight may have finished, or until
     /// `timeout` has passed. It may return early, and says nothing of the
     /// outcome: [`File::poll_write_sync`] does. The default parks the thread
     /// for `timeout` or until it is unparked, which suits a file that unparks
     /// the thread that began the operation when the operation is done.
     fn wait_write_sync(&mut self, timeout: Duration) {
         std::thread::park_timeout(timeout);
+    }
+
+    /// How many asynchronous write-and-syncs ([`File::begin_write_sync`])
+    /// this file can have in flight at once, at most
+    /// [`MAX_WRITES_IN_FLIGHT`]. 1 by default.
+    ///
+    /// A file that carries more than 1 writes and syncs each through an
+    /// open file description of its own, made at its first asynchronous
+    /// write: a writeback error is reported once per description, and so
+    /// reaches the sync of every write in flight that it may concern. Until
+    /// that write the file says what it was asked to carry; if a
+    /// description cannot be made then, it carries 1 from that write on,
+    /// and says so.
+    fn writes_in_flight(&self) -> usize {
+        1
     }
 
     /// Whether [`File::wait_write_sync`], called now on this thread, ends

@@ -1244,6 +1244,7 @@ fn std_options(args: &Args) -> StdOptions {
         },
         direct_io: args.switch("direct-io", false),
         shared_full_flush: args.switch("shared-flush", false),
+        writes_in_flight: 1,
     }
 }
 
