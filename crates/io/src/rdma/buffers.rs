@@ -474,7 +474,8 @@ struct Slot<V: Verbs> {
     free: Vec<u16>,
     /// The last generation made.
     made: u32,
-    /// A destroy failed: the slot is never used again.
+    /// A destroy failed: the slot makes no more pairs
+    /// ([`Refused::DeadSlot`]).
     dead: bool,
 }
 
@@ -683,9 +684,9 @@ impl<V: Verbs> Owner<V> {
     /// the completion queue for two generations of its pairs. Returns its
     /// number. Refused with [`Refused::BadShape`] for a shape without
     /// receive or send buffers or with as many as the reserved numbers, with
-    /// `ENOSPC` past the last slot number, and with [`Refused::NoRoom`] when
-    /// the queue, sized for `max_peers` peers of [`Shape::LANES`], has no
-    /// room left for it.
+    /// [`Refused::NoSlot`] past the last slot number, and with
+    /// [`Refused::NoRoom`] when the queue, sized for `max_peers` peers of
+    /// [`Shape::LANES`], has no room left for it.
     pub fn add_slot(&mut self, shape: Shape) -> Result<u16, Refused> {
         if shape.recv == 0 || shape.send == 0 || shape.buffers() >= usize::from(SEND_MARKER) {
             return Err(Refused::BadShape {
@@ -697,7 +698,7 @@ impl<V: Verbs> Owner<V> {
         let slot = u16::try_from(self.slots.len())
             .ok()
             .filter(|slot| *slot < u16::MAX)
-            .ok_or(Refused::Failed(Failed::new("a slot", libc::ENOSPC)))?;
+            .ok_or(Refused::NoSlot { most: u16::MAX })?;
         let needed = 2 * shape.requests();
         let left = self.entries - self.reserved;
         if needed > left {
@@ -766,11 +767,13 @@ impl<V: Verbs> Owner<V> {
 
     /// Makes the slot's next pair, of the next generation, which takes
     /// posts. The slot's previous pair must have been closed. Refused with
-    /// `EBUSY` while the slot holds an open pair or two closed ones, and
-    /// with [`Refused::NoRoom`] while the completions that a pair destroyed
-    /// at its bound may still have queued leave too little of the slot's
-    /// room in the completion queue: until a poll empties the queue, or they
-    /// are polled.
+    /// [`Refused::DeadSlot`] once a destroy of one of its pairs has failed,
+    /// with [`Refused::SlotBusy`] while it holds an open pair or two closed
+    /// ones, with [`Refused::NoGeneration`] once it has made the pair of its
+    /// last generation, and with [`Refused::NoRoom`] while the completions
+    /// that a pair destroyed at its bound may still have queued leave too
+    /// little of the slot's room in the completion queue: until a poll
+    /// empties the queue, or they are polled.
     pub fn create_pair(&mut self, slot: u16) -> Result<Posting, Refused> {
         let pd = self
             .pd
@@ -782,17 +785,19 @@ impl<V: Verbs> Owner<V> {
             .expect("the completion queue lives as long as its owner");
         let entry = &mut self.slots[usize::from(slot)];
         if entry.dead {
-            return Err(Refused::Failed(Failed::new("a pair", libc::EIO)));
+            return Err(Refused::DeadSlot { slot });
         }
         // The completion queue has room for two generations of each slot:
         // the one that takes posts and one being drained.
-        if entry.open_pair().is_some() || entry.pairs.len() >= 2 {
-            return Err(Refused::Failed(Failed::new("a pair", libc::EBUSY)));
+        let open = entry.open_pair().map(|pair| pair.posting.generation);
+        if open.is_some() || entry.pairs.len() >= 2 {
+            let closed = entry.pairs.iter().filter(|pair| !pair.open).count() as u32;
+            return Err(Refused::SlotBusy { slot, open, closed });
         }
-        let generation = entry
-            .made
-            .checked_add(1)
-            .ok_or(Refused::Failed(Failed::new("a pair", libc::ENOSPC)))?;
+        let generation = entry.made.checked_add(1).ok_or(Refused::NoGeneration {
+            slot,
+            last: entry.made,
+        })?;
         // The slot's room is two generations' requests; each pair it holds
         // takes one, and a pair destroyed at its bound what it may still
         // have queued. A pair's completions never outnumber its requests.
@@ -1907,8 +1912,8 @@ mod tests {
     };
     use super::{
         BOUND, Drained, FRAGMENT, NO_BUFFER, OTHER_SENDS, Outcome, Owner, Peer, Posting,
-        RECV_MARKER, SEND_MARKER, SelfTestFailed, Shape, State, WorkId, check_memlock, cq_entries,
-        memlock_needed_kib, parse_memlock, self_test,
+        RECV_MARKER, SEND_MARKER, SelfTestFailed, Shape, Slot, State, WorkId, check_memlock,
+        cq_entries, memlock_needed_kib, parse_memlock, self_test,
     };
 
     /// `IBV_PORT_DOWN`, the state of a port with no link.
@@ -2688,15 +2693,39 @@ mod tests {
         assert_eq!(fake.world().cq_entries, 2 * 372);
         // Two generations of a slot at most: a third waits for a destroy.
         let first = owner.create_pair(slot).expect("a pair");
+        let busy = owner.create_pair(slot);
+        assert_eq!(
+            busy,
+            Err(Refused::SlotBusy {
+                slot,
+                open: Some(1),
+                closed: 0
+            }),
+            "not beside an open pair"
+        );
+        assert_eq!(
+            busy.expect_err("refused").to_string(),
+            "slot 0's pair of generation 1 is open, and is closed before the next is made"
+        );
         owner.close(slot);
         let second = owner
             .create_pair(slot)
             .expect("a second while the first drains");
         owner.close(slot);
+        let busy = owner.create_pair(slot);
         assert_eq!(
-            owner.create_pair(slot),
-            Err(Refused::Failed(Failed::new("a pair", libc::EBUSY))),
+            busy,
+            Err(Refused::SlotBusy {
+                slot,
+                open: None,
+                closed: 2
+            }),
             "no third"
+        );
+        assert_eq!(
+            busy.expect_err("refused").to_string(),
+            "slot 0 holds 2 closed pairs, the most the completion queue has room for while they \
+             drain"
         );
         let now = Instant::now();
         let (_, drained) = hand_over_and_drain(&mut owner, first, now);
@@ -3513,9 +3542,16 @@ mod tests {
         assert_eq!((stats.destroy_failed, stats.held_out), (1, 4));
         assert_eq!(stats.past_bound_recv, 0, "held out, not freed");
         assert!((0..4).all(|buffer| owner.state(slot, buffer) == State::HeldOut));
-        assert!(
-            owner.create_pair(slot).is_err(),
+        let dead = owner.create_pair(slot);
+        assert_eq!(
+            dead,
+            Err(Refused::DeadSlot { slot }),
             "the slot is not used again"
+        );
+        assert_eq!(
+            dead.expect_err("refused").to_string(),
+            "slot 0 makes no more pairs: a destroy of one of its pairs failed, and its buffers \
+             are kept out of use"
         );
         assert_eq!(owner.post_receives(slot), Ok(0));
         let stats = owner.stop();
@@ -3957,6 +3993,61 @@ mod tests {
                 needed: 2 * SMALL.requests(),
                 left: 0,
             })
+        );
+    }
+
+    #[test]
+    fn a_slot_past_the_last_slot_number_is_refused_with_the_most_an_owner_holds() {
+        let (_fake, mut owner, first) = owner(SMALL);
+        assert_eq!(first, 0);
+        // Slots with no regions stand in for the others: the numbers run
+        // out before the completion queue's room is asked about.
+        let filler = || Slot {
+            pairs: Vec::new(),
+            gone: Vec::new(),
+            shape: SMALL,
+            recv: None,
+            send: None,
+            states: Vec::new(),
+            free: Vec::new(),
+            made: 0,
+            dead: false,
+        };
+        owner.slots.resize_with(usize::from(u16::MAX) - 1, filler);
+        assert_eq!(owner.add_slot(SMALL), Ok(u16::MAX - 1), "the last number");
+        let refused = owner.add_slot(SMALL);
+        assert_eq!(refused, Err(Refused::NoSlot { most: u16::MAX }));
+        assert_eq!(
+            refused.expect_err("refused").to_string(),
+            "an owner holds at most 65535 slots, and this one has them all"
+        );
+        assert_eq!(owner.slots.len(), usize::from(u16::MAX));
+        // The stand-ins go before the teardown, which reaches each slot by
+        // its index: under Miri each index borrows the whole table, so a
+        // walk of 65,535 slots would take hours. The two slots with regions
+        // stay, and are torn down.
+        owner.slots.drain(1..usize::from(u16::MAX - 1));
+        assert_eq!(owner.slots.len(), 2);
+    }
+
+    #[test]
+    fn a_slot_that_made_the_pair_of_its_last_generation_makes_no_more() {
+        let (_fake, mut owner, slot) = owner(SMALL);
+        owner.slots[usize::from(slot)].made = u32::MAX - 1;
+        let last = owner.create_pair(slot).expect("the last generation's pair");
+        assert_eq!(last.generation, u32::MAX);
+        owner.close(slot);
+        let refused = owner.create_pair(slot);
+        assert_eq!(
+            refused,
+            Err(Refused::NoGeneration {
+                slot,
+                last: u32::MAX
+            })
+        );
+        assert_eq!(
+            refused.expect_err("refused").to_string(),
+            "slot 0 has made the pair of its last generation, 4294967295"
         );
     }
 

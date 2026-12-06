@@ -124,6 +124,36 @@ pub enum Refused {
         /// The most buffers a slot holds.
         most: u32,
     },
+    /// The owner has made as many slots as a slot's number allows: it
+    /// holds at most `most`.
+    NoSlot {
+        /// The most slots an owner holds.
+        most: u16,
+    },
+    /// A destroy of one of the slot's pairs failed, so its buffers are kept
+    /// out of use and it makes no more pairs.
+    DeadSlot {
+        /// The slot.
+        slot: u16,
+    },
+    /// The slot holds an open pair, which is closed before the next is
+    /// made, or two closed pairs, the most the completion queue has room
+    /// for while they drain.
+    SlotBusy {
+        /// The slot.
+        slot: u16,
+        /// The generation of its open pair, if it has one.
+        open: Option<u32>,
+        /// Its closed pairs, not yet destroyed.
+        closed: u32,
+    },
+    /// The slot has made the pair of its last generation.
+    NoGeneration {
+        /// The slot.
+        slot: u16,
+        /// Its last generation, the one made.
+        last: u32,
+    },
 }
 
 impl From<Failed> for Refused {
@@ -151,6 +181,33 @@ impl fmt::Display for Refused {
                 f,
                 "a slot holds at most {most} buffers, and this shape has {}",
                 u32::from(*recv) + u32::from(*send)
+            ),
+            Self::NoSlot { most } => write!(
+                f,
+                "an owner holds at most {most} slots, and this one has them all"
+            ),
+            Self::DeadSlot { slot } => write!(
+                f,
+                "slot {slot} makes no more pairs: a destroy of one of its pairs failed, and its \
+                 buffers are kept out of use"
+            ),
+            Self::SlotBusy {
+                slot,
+                open: Some(generation),
+                ..
+            } => write!(
+                f,
+                "slot {slot}'s pair of generation {generation} is open, and is closed before the \
+                 next is made"
+            ),
+            Self::SlotBusy { slot, closed, .. } => write!(
+                f,
+                "slot {slot} holds {closed} closed pairs, the most the completion queue has room \
+                 for while they drain"
+            ),
+            Self::NoGeneration { slot, last } => write!(
+                f,
+                "slot {slot} has made the pair of its last generation, {last}"
             ),
         }
     }
