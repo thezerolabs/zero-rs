@@ -5128,6 +5128,383 @@ mod tests {
         ));
     }
 
+    /// A removal whose range contains the first position of no batch in the
+    /// segments or in the park answers done from memory with no write and
+    /// no sync.
+    #[test]
+    fn a_removal_where_no_batch_starts_in_segments_or_park_does_no_write_and_no_sync() {
+        let disk = formatted(1670);
+        let (mut store, _, _) = boot(&disk);
+        let first = append(&mut store, 1, b"one");
+        let parent = check_batch(&first[0]).unwrap().hash();
+        let (two, _) = batch(2, parent, &[&b"two"[..], &b"three"[..]]);
+        let op = DiskOp::Append {
+            first: 2,
+            frame: two.clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        let (six, _) = frame(6, 0x6, b"six");
+        park_at(&disk, 6, Some(&six));
+        disk.crash();
+        let (mut store, _, _) = boot(&disk);
+        store.track_held();
+        let _ = store.take_held();
+        let before = disk.stats();
+        for (lo, hi) in [(3, 3), (4, 5), (7, 9), (5, 3)] {
+            let op = DiskOp::Remove {
+                first: lo,
+                last: hi,
+            };
+            assert_eq!(store.run(op), DiskDone::Done, "{lo}..={hi}");
+        }
+        let after = disk.stats();
+        assert_eq!(
+            (after.writes, after.syncs, after.dir_syncs),
+            (before.writes, before.syncs, before.dir_syncs)
+        );
+        assert_eq!(store.stats().removed, 0);
+        let held = store.take_held();
+        assert!(held.contains(&Held::Between { first: 7, last: 9 }));
+        assert_eq!(
+            store.run(DiskOp::Read { first: 2 }),
+            DiskDone::Read(Some(two))
+        );
+        assert_eq!(
+            store.run(DiskOp::Read { first: 6 }),
+            DiskDone::Read(Some(six))
+        );
+    }
+
+    /// A removal in the middle parks every batch after it (whole, faulty
+    /// with a header known from a mark's copy, and without a header) before
+    /// cutting the segments, so every stop after every step keeps every
+    /// batch outside the range and leaves each removed batch whole or gone.
+    #[test]
+    fn a_removal_in_the_middle_parks_every_batch_after_it_at_every_stop() {
+        let setup = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 7, b"middle");
+            let (s5, a5, _) = place(&store, 5);
+            let (s6, a6, u6) = place(&store, 6);
+            drop(store);
+            // Corrupt batch 5's frame header, keeping its covering mark's copy.
+            assert!(disk.corrupt(LOG, &segment_file(s5), a5 * UNIT + 8, 0x01));
+            // Corrupt batch 6's frame and covering mark, leaving it headerless.
+            for unit in [a6, a6 + u6] {
+                assert!(disk.corrupt(LOG, &segment_file(s6), unit * UNIT + 8, 0x01));
+            }
+            disk.crash();
+            (disk, frames)
+        };
+        let (check_disk, check_frames) = setup(1671);
+        let (_, init, _) = boot_n(&check_disk, 12);
+        assert_eq!(
+            found_as(&init),
+            vec![
+                (1, true, true),
+                (2, true, true),
+                (3, true, true),
+                (4, true, true),
+                (5, true, false),
+                (6, false, false),
+                (7, true, true),
+            ]
+        );
+        let h5 = check_batch(&check_frames[4]).unwrap();
+        for stop in 0.. {
+            let (disk, frames) = setup(1672);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let mut pending = store.begin(DiskOp::Remove { first: 2, last: 3 });
+            let mut finished = false;
+            for _ in 0..stop {
+                if let Some(done) = store.step(&mut pending) {
+                    assert_eq!(done, DiskDone::Done, "stop {stop}");
+                    finished = true;
+                    break;
+                }
+                if pending.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            drop(store);
+            disk.crash();
+            let (mut after, found, _) = boot_n(&disk, 12);
+            let kept: Vec<(u64, bool, bool)> = found_as(&found)
+                .into_iter()
+                .filter(|(first, _, _)| !matches!(first, 2 | 3))
+                .collect();
+            assert_eq!(
+                kept,
+                vec![
+                    (1, true, true),
+                    (4, true, true),
+                    (5, true, false),
+                    (6, false, false),
+                    (7, true, true),
+                ],
+                "stop {stop}"
+            );
+            let f5 = found.batches.iter().find(|b| b.first == 5).unwrap();
+            assert_eq!(f5.header, Some(h5), "stop {stop}");
+            for b in found.batches.iter().filter(|b| matches!(b.first, 2 | 3)) {
+                assert!(b.intact, "stop {stop}: partial removed batch {}", b.first);
+                assert_eq!(
+                    b.header.map(|h| h.hash()),
+                    Some(check_batch(&frames[b.first as usize - 1]).unwrap().hash()),
+                    "stop {stop}"
+                );
+            }
+            if finished {
+                assert_eq!(found_as(&found), kept, "final stop {stop}");
+                assert_eq!(after.run(DiskOp::Read { first: 2 }), DiskDone::Read(None));
+                assert_eq!(after.run(DiskOp::Read { first: 3 }), DiskDone::Read(None));
+                assert_eq!(
+                    after.run(DiskOp::Read { first: 4 }),
+                    DiskDone::Read(Some(frames[3].clone()))
+                );
+                assert_eq!(
+                    after.run(DiskOp::Read { first: 7 }),
+                    DiskDone::Read(Some(frames[6].clone()))
+                );
+                break;
+            }
+        }
+        // Tail removal with nothing after it cuts without parking, and
+        // park-only removal empties lowest first and leaves neighbours intact.
+        let disk = formatted(1673);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 5, b"tail");
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 4, last: 5 }),
+            DiskDone::Done
+        );
+        assert_eq!(store.stats().removed, 2);
+        drop(store);
+        let (seven, _) = frame(7, 0x7, b"seven");
+        let (eight, _) = frame(8, 0x8, b"eight");
+        let (nine, _) = frame(9, 0x9, b"nine");
+        let (eleven, _) = frame(11, 0xb, b"eleven");
+        for (at, bytes) in [(7, &seven), (8, &eight), (9, &nine), (11, &eleven)] {
+            park_at(&disk, at, Some(bytes));
+        }
+        disk.crash();
+        let (mut store, _, _) = boot(&disk);
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 8, last: 10 }),
+            DiskDone::Done
+        );
+        assert_eq!(store.stats().removed, 2);
+        assert_eq!(parked_bytes(&disk, 8), None);
+        assert_eq!(parked_bytes(&disk, 9), None);
+        assert_eq!(
+            store.run(DiskOp::Read { first: 3 }),
+            DiskDone::Read(Some(frames[2].clone()))
+        );
+        assert_eq!(
+            store.run(DiskOp::Read { first: 7 }),
+            DiskDone::Read(Some(seven))
+        );
+        assert_eq!(
+            store.run(DiskOp::Read { first: 11 }),
+            DiskDone::Read(Some(eleven))
+        );
+    }
+
+    /// A removal whose range includes the start of a headerless run that
+    /// extends past `last` removes the whole run and keeps every later
+    /// readable batch.
+    #[test]
+    fn a_removal_over_a_run_without_a_header_past_last_takes_the_run_whole() {
+        let disk = formatted(1674);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 5, b"run");
+        drop(store);
+        for unit in 5..=9 {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        disk.crash();
+        let (mut store, found, _) = boot(&disk);
+        assert_eq!(
+            found_as(&found),
+            vec![
+                (1, true, true),
+                (2, false, false),
+                (4, true, true),
+                (5, true, true),
+            ]
+        );
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 2, last: 2 }),
+            DiskDone::Done
+        );
+        assert_eq!(store.run(DiskOp::Read { first: 2 }), DiskDone::Read(None));
+        assert_eq!(store.run(DiskOp::Read { first: 3 }), DiskDone::Read(None));
+        assert_eq!(
+            store.run(DiskOp::Read { first: 4 }),
+            DiskDone::Read(Some(frames[3].clone()))
+        );
+        drop(store);
+        disk.crash();
+        let (_, after, _) = boot(&disk);
+        assert_eq!(
+            report(&after),
+            want(&[frames[0].clone(), frames[3].clone(), frames[4].clone()])
+        );
+    }
+
+    /// A removal left in doubt by a failed write, file sync, or directory
+    /// sync in either the segments or the park never brings a batch back
+    /// once a start did not find it.
+    #[test]
+    fn a_removal_left_in_doubt_by_a_failed_sync_never_brings_a_batch_back() {
+        for seed in 1675..1683 {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            append(&mut store, 5, b"seg");
+            drop(store);
+            let (seven, _) = frame(7, 0x7, b"seven");
+            let (eight, _) = frame(8, 0x8, b"eight");
+            let (ten, _) = frame(10, 0xa, b"ten");
+            park_at(&disk, 7, Some(&seven));
+            park_at(&disk, 8, Some(&eight));
+            park_at(&disk, 10, Some(&ten));
+            disk.crash();
+            let (mut store, _, _) = boot_n(&disk, 12);
+            match seed % 4 {
+                0 => disk.fail_next_dir_syncs_in(PARKED, 1),
+                1 => disk.fail_next_syncs_in(PARKED, 1),
+                2 => disk.fail_next_dir_syncs_in(LOG, 1),
+                _ => disk.fail_next_syncs_in(LOG, 1),
+            }
+            let _ = store.run(DiskOp::Remove { first: 2, last: 8 });
+            drop(store);
+            disk.crash();
+            let (_, first_boot, _) = boot_n(&disk, 12);
+            let seen: BTreeSet<u64> = first_boot.batches.iter().map(|b| b.first).collect();
+            assert!(seen.contains(&1) && seen.contains(&10), "seed {seed}");
+            disk.crash();
+            let (_, second_boot, _) = boot_n(&disk, 12);
+            let again: BTreeSet<u64> = second_boot.batches.iter().map(|b| b.first).collect();
+            assert_eq!(again, seen, "seed {seed}: a removed batch came back");
+        }
+        // Park-only removal with a failed park directory sync after emptying.
+        for seed in 1683..1691 {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 2, b"seg");
+            drop(store);
+            for at in [5, 6, 8] {
+                let (f, _) = frame(at, at, b"parked");
+                park_at(&disk, at, Some(&f));
+            }
+            disk.crash();
+            let (mut store, _, _) = boot(&disk);
+            disk.fail_next_dir_syncs_in(PARKED, 1);
+            assert_eq!(
+                store.run(DiskOp::Remove { first: 5, last: 6 }),
+                DiskDone::Failed
+            );
+            assert!(store.stopped());
+            drop(store);
+            disk.crash();
+            let (_, first_boot, _) = boot(&disk);
+            let seen: Vec<u64> = first_boot.batches.iter().map(|b| b.first).collect();
+            assert_eq!(seen, vec![1, 2, 8], "seed {seed}");
+            disk.crash();
+            let (_, second_boot, _) = boot(&disk);
+            let again: Vec<u64> = second_boot.batches.iter().map(|b| b.first).collect();
+            assert_eq!(again, seen, "seed {seed}");
+        }
+    }
+
+    /// Throughout every step of a removal in the middle, readers find every
+    /// kept batch in the segments or the park and never in neither.
+    #[test]
+    fn a_reader_during_a_removal_in_the_middle_always_finds_every_kept_batch() {
+        let disk = formatted(1692);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 6, b"reader");
+        let expected = records_of(&frames);
+        let mut primed_low = store.reader();
+        let mut primed_high = store.reader();
+        assert_eq!(
+            read(&mut primed_low, 1, 1).unwrap(),
+            (expected[..1].to_vec(), 2)
+        );
+        assert_eq!(
+            read(&mut primed_high, 5, 1).unwrap(),
+            (expected[4..5].to_vec(), 6)
+        );
+        let mut pending = store.begin(DiskOp::Remove { first: 2, last: 3 });
+        let check = |r: &mut SegmentReader, step: usize| {
+            for pos in [1usize, 4, 5, 6] {
+                let got = read(r, pos as u64, 1).unwrap_or_else(|e| {
+                    panic!("step {step}, pos {pos}: {e:?}");
+                });
+                assert_eq!(
+                    got,
+                    (expected[pos - 1..pos].to_vec(), pos as u64 + 1),
+                    "step {step}, pos {pos}"
+                );
+            }
+        };
+        for step in 0.. {
+            check(&mut primed_low, step);
+            check(&mut primed_high, step);
+            let mut fresh = store.reader();
+            check(&mut fresh, step);
+            if let Some(done) = store.step(&mut pending) {
+                assert_eq!(done, DiskDone::Done);
+                break;
+            }
+            if pending.waiting() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        check(&mut primed_low, usize::MAX);
+        check(&mut primed_high, usize::MAX);
+    }
+
+    /// A removal in the middle whose cut would leave a headerless batch
+    /// open before the gap is refused with nothing written and the store
+    /// kept running.
+    #[test]
+    fn a_removal_in_the_middle_that_would_leave_an_open_headerless_end_is_refused() {
+        let disk = formatted(1693);
+        let (mut store, _, _) = boot_n(&disk, 24);
+        append(&mut store, 4, b"open");
+        let (_, a2, u2) = place(&store, 2);
+        let (_, a3, u3) = place(&store, 3);
+        drop(store);
+        for unit in [a2, a2 + u2, a3, a3 + u3] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        disk.crash();
+        let (mut store, found, _) = boot_n(&disk, 24);
+        assert_eq!(
+            found_as(&found),
+            vec![
+                (1, true, true),
+                (2, false, false),
+                (3, false, false),
+                (4, true, true),
+            ]
+        );
+        let before = disk.stats();
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 3, last: 3 }),
+            DiskDone::Refused
+        );
+        assert!(!store.stopped());
+        let after = disk.stats();
+        assert_eq!(
+            (after.writes, after.syncs, after.dir_syncs),
+            (before.writes, before.syncs, before.dir_syncs)
+        );
+    }
+
     #[test]
     fn a_whole_frame_written_where_another_batch_lies_is_damage_and_not_a_log_a_crash_cannot_leave()
     {
