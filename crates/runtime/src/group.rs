@@ -2008,6 +2008,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         pins: None,
         sweep_error: Mutex::new(None),
         watch_error: Mutex::new(None),
+        storage_not_local: storage.not_local(),
         views: view_stores,
         shutdown: AtomicBool::new(false),
         workers_stop: AtomicBool::new(false),

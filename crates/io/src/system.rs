@@ -54,9 +54,16 @@ fn free_of(name: &CString) -> io::Result<u64> {
 
 /// The type of the file system that holds `path`, where it is one whose
 /// locks may not keep out a process on another machine: one of a network,
-/// or one in user space, which may stand for one. A lock such a file
-/// system takes may be kept only by this machine's kernel, or be lost and
-/// taken again by the server without a word to the process that held it.
+/// a virtual machine's shared folder, or one in user space, which may stand
+/// for either. A lock such a file system takes may be kept only by this
+/// machine's kernel, or be lost and taken again by the server without a
+/// word to the process that held it.
+///
+/// The types are a list of those to refuse, and any other is taken as
+/// local, on purpose: a local file system the list does not know (ZFS,
+/// bcachefs, one newer than the list) is never refused. Neither is a
+/// cluster file system whose locks hold across its machines (GFS2, OCFS2,
+/// GPFS).
 pub(crate) fn remote_file_system(path: &Path) -> io::Result<Option<&'static str>> {
     let name = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL in it"))?;
@@ -121,6 +128,8 @@ fn remote_by_magic(magic: u64) -> Option<&'static str> {
         0x7375_7245 => "coda",
         0x0bd0_0bd0 => "lustre",
         0x564c => "ncp",
+        0x786f_4256 => "vboxsf",
+        0x1983_0326 => "beegfs",
         _ => return None,
     })
 }

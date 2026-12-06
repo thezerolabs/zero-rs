@@ -89,7 +89,8 @@ pub trait Dir: Send + Sync + 'static {
     /// until what this returns is dropped. Fails with
     /// [`io::ErrorKind::WouldBlock`] while it is held, by this process or
     /// another, and with [`io::ErrorKind::Unsupported`] where a lock of this
-    /// directory may not keep out a process on another machine.
+    /// directory may not keep out a process on another machine
+    /// ([`Dir::lock_anywhere`] takes it there all the same).
     ///
     /// The default takes none and returns `None`: a directory that cannot
     /// be locked excludes nothing.

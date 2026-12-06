@@ -630,6 +630,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             pins,
             sweep_error: Mutex::new(None),
             watch_error: Mutex::new(None),
+            storage_not_local: storage.not_local(),
             views: view_stores,
             shutdown: AtomicBool::new(false),
             workers_stop: AtomicBool::new(false),
@@ -1374,7 +1375,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         last_missing,
         sweep_error,
         watch_error,
-        storage_not_local: None,
+        storage_not_local: shared.storage_not_local.clone(),
         blob_workers,
         refused,
         log_damage,
@@ -1441,7 +1442,7 @@ pub struct Health {
     /// The type of the file system the storage is on, where its locks may
     /// not keep out a runtime on another machine and the storage was
     /// allowed on it all the same
-    /// ([`DirStorage::allow_not_local`](crate::DirStorage::allow_not_local)):
+    /// ([`DirStorage::allow_not_local`](crate::DirStorage::allow_not_local())):
     /// a warning that stands for as long as the runtime runs, that a
     /// runtime on another machine may believe it holds the storage too.
     ///

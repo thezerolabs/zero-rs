@@ -880,11 +880,19 @@ impl Dir for StdDir {
     /// kernel lets it go when the last is closed, as when the process ends.
     ///
     /// A directory on a file system whose locks may not keep out a process
-    /// on another machine, one of a network (NFS, SMB, 9p, Ceph and the
-    /// like) or one in user space (FUSE), is refused with
+    /// on another machine, one of a network (NFS, SMB, 9p, Ceph, BeeGFS and
+    /// the like), a virtual machine's shared folder (vboxsf) or one in user
+    /// space (FUSE, which virtiofs reports), is refused with
     /// [`io::ErrorKind::Unsupported`], before the file is opened: such a
-    /// lock may be kept only by this machine's kernel, or be lost and
-    /// taken by another while the holder goes on writing.
+    /// lock may be kept only by this machine's kernel, or be lost and taken
+    /// by another while the holder goes on writing.
+    /// [`lock_anywhere`](Dir::lock_anywhere) takes it there all the same.
+    ///
+    /// The file system is told by its type, from a list of those to refuse:
+    /// a type not on it is taken as local, on purpose, so that a local file
+    /// system the list does not know (ZFS, bcachefs, one newer than the
+    /// list) is never refused. A cluster file system whose locks hold
+    /// across its machines (GFS2, OCFS2, GPFS) is not on it either.
     fn lock(&self, name: &str) -> io::Result<Option<crate::fs::DirLock>> {
         check_name(name)?;
         if let Some(kind) = crate::system::remote_file_system(&self.path)? {
@@ -896,6 +904,25 @@ impl Dir for StdDir {
                 ),
             ));
         }
+        self.flock(name)
+    }
+
+    /// The lock as [`lock`](Dir::lock) takes it, also on a file system
+    /// `lock` refuses, whose type it then names.
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> io::Result<(Option<crate::fs::DirLock>, Option<String>)> {
+        check_name(name)?;
+        let kind = crate::system::remote_file_system(&self.path)?;
+        Ok((self.flock(name)?, kind.map(str::to_string)))
+    }
+}
+
+impl StdDir {
+    /// The exclusive `flock` of the file `name`, created empty if it is not
+    /// there, without waiting ([`Dir::lock`]).
+    fn flock(&self, name: &str) -> io::Result<Option<crate::fs::DirLock>> {
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)

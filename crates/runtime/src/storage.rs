@@ -31,8 +31,8 @@ pub trait Storage: Send + 'static {
     /// locks may not keep out a runtime on another machine, fails with
     /// [`RuntimeError::StorageNotLocal`]: the runtime does not start on it,
     /// unless the storage was allowed on it, as
-    /// [`DirStorage::allow_not_local`] allows, and then says so in
-    /// [`Storage::not_local`].
+    /// [`DirStorage::allow_not_local`](DirStorage::allow_not_local()) allows,
+    /// and then says so in [`Storage::not_local`].
     ///
     /// The default takes nothing: a storage that cannot be opened twice, as
     /// one in memory, has nothing to guard.
@@ -146,8 +146,7 @@ pub struct DirStorage {
     /// opens the directory.
     pub allow_not_local: bool,
     /// Once [`Storage::lock`] has taken the storage where
-    /// [`allow_not_local`](DirStorage::allow_not_local) let it: the type of
-    /// the file system.
+    /// `allow_not_local` let it: the type of the file system.
     not_local: Option<String>,
 }
 
@@ -229,8 +228,7 @@ impl DirStorage {
 
     /// Sets whether the runtime may start where the storage's directory is
     /// on a file system whose locks may not keep out a runtime on another
-    /// machine. Read the risk in
-    /// [`allow_not_local`](DirStorage::allow_not_local) first.
+    /// machine. The field of the same name says the risk: read it first.
     pub fn allow_not_local(mut self, allow: bool) -> DirStorage {
         self.allow_not_local = allow;
         self
@@ -286,9 +284,20 @@ impl Storage for DirStorage {
     /// one of a simulated disk cannot. A directory that says its locks may
     /// not keep out another machine ([`std::io::ErrorKind::Unsupported`]),
     /// as a directory of the operating system on a network file system
-    /// does, is refused ([`RuntimeError::StorageNotLocal`]).
+    /// does, is refused ([`RuntimeError::StorageNotLocal`]), unless
+    /// `allow_not_local` is on: then the lock is taken there all the same
+    /// ([`Dir::lock_anywhere`]), and the type of the file system is kept
+    /// for [`Storage::not_local`].
     fn lock(&mut self) -> Result<Option<DirLock>, RuntimeError> {
-        match self.root.lock(LOCK) {
+        let taken = if self.allow_not_local {
+            self.root.lock_anywhere(LOCK).map(|(lock, kind)| {
+                self.not_local = kind;
+                lock
+            })
+        } else {
+            self.root.lock(LOCK)
+        };
+        match taken {
             Ok(lock) => Ok(lock),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 Err(RuntimeError::StorageInUse(format!(
@@ -296,7 +305,14 @@ impl Storage for DirStorage {
                 )))
             }
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                Err(RuntimeError::StorageNotLocal(e.to_string()))
+                Err(RuntimeError::StorageNotLocal(if self.allow_not_local {
+                    format!("{e}; the directory takes no lock there, allowed or not")
+                } else {
+                    format!(
+                        "{e}; DirStorage::allow_not_local starts on it all the same, where no \
+                         runtime on another machine opens it"
+                    )
+                }))
             }
             Err(e) => Err(RuntimeError::Storage(StoreError::Io(e))),
         }

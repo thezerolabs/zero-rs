@@ -547,6 +547,10 @@ pub(crate) struct Shared<A: App> {
     pub(crate) sweep_error: Mutex<Option<String>>,
     /// Why the watch of stalls is not running, once it is not.
     pub(crate) watch_error: Mutex<Option<String>>,
+    /// The type of the file system the storage was allowed on, though its
+    /// locks may not keep out a runtime on another machine
+    /// ([`Storage::not_local`](crate::Storage::not_local)).
+    pub(crate) storage_not_local: Option<String>,
     pub(crate) views: Vec<(String, Vec<SharedView>)>,
     /// Partitions stop taking requests and wind down.
     pub(crate) shutdown: AtomicBool,

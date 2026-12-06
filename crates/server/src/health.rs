@@ -209,7 +209,14 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
     }
     out.push_str("],\"blobs\":");
     out.push_str(&health.blob_damage.to_string());
-    out.push_str("},\"edges\":");
+    // A storage allowed where its locks may not keep out another machine:
+    // a warning that stands while the runtime runs, and leaves it ok.
+    out.push_str("},\"storage_not_local\":");
+    match &health.storage_not_local {
+        Some(kind) => json_string(&mut out, kind),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"edges\":");
     out.push_str(&server.edges.to_string());
     out.push_str(",\"udp\":[");
     for (i, (edge, listener, error)) in server.udp.iter().enumerate() {

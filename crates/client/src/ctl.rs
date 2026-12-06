@@ -598,8 +598,9 @@ fn health(options: &Options, link: &Link) -> Result<(String, i32), String> {
 
 /// Says what a health report holds: one line for the whole, one for each
 /// partition stopped or stalled, each follower failing and each blob worker
-/// out of service, one for the watch of stalls if it is not running, and
-/// one for the threads a shutdown left running, if any are.
+/// out of service, one for the watch of stalls if it is not running, one
+/// for the threads a shutdown left running, if any are, and one for a
+/// storage allowed where its locks may not keep out another machine.
 /// A blob worker is given by number only, as the report gives it: whether
 /// its store panicked or a shutdown left it, the runtime's own health says.
 fn describe(report: &Json, status: &str, out: &mut String) {
@@ -672,6 +673,13 @@ fn describe(report: &Json, status: &str, out: &mut String) {
         let _ = writeln!(
             out,
             "  {left} {threads} left running at shutdown still {hold} the storage"
+        );
+    }
+    if let Some(kind) = report.get("storage_not_local").and_then(Json::as_str) {
+        let _ = writeln!(
+            out,
+            "  the storage is on {}, whose locks may not keep out a runtime on another machine",
+            one_line(kind)
         );
     }
 }

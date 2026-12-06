@@ -64,7 +64,9 @@ pub enum RuntimeError {
     StorageInUse(String),
     /// The storage's directory is on a file system whose locks may not keep
     /// out a runtime on another machine: one of a network, or one in user
-    /// space. A runtime takes no storage it cannot hold alone.
+    /// space. A runtime takes no storage it cannot hold alone, unless the
+    /// storage was allowed on it
+    /// ([`DirStorage::allow_not_local`](crate::DirStorage::allow_not_local())).
     StorageNotLocal(String),
 }
 
