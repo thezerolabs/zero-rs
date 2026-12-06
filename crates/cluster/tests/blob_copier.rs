@@ -105,10 +105,10 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (slot, chunk) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
-            *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -1646,10 +1646,12 @@ fn absent_requires_quorum_of_whole_replicas_and_not_whole_never_votes_absent() {
     );
 
     // Heal node 2 (whole): {0, 2} = 2 whole replicas -> Absent + NotFound.
+    // Wait slightly past 2 * pause (300ms) for the round-trip after backoff,
+    // while staying below load_timeout (400ms).
     sim.events.clear();
     sim.heal_both_ways(0, 2);
     sim.load(0, 2, missing).unwrap();
-    sim.run_for(300_000_000);
+    sim.run_for(350_000_000);
     assert!(sim.events.contains(&Event::Absent {
         node: 0,
         blob: missing,
@@ -2767,7 +2769,6 @@ fn run_chaos_seed(seed: u64) -> Vec<Event> {
 
     let mut offered_meta: BTreeMap<(u16, u64), (BlobRef, Vec<u8>, u64)> = BTreeMap::new();
     let mut held_blobs: BTreeMap<Key, (BlobRef, Vec<u8>, u64)> = BTreeMap::new();
-    let mut next_offer_id = 1u64;
     let mut next_load_id = 1u64;
     let mut checked_events = 0usize;
     let mut restart_seq = 1u64;
@@ -2785,8 +2786,7 @@ fn run_chaos_seed(seed: u64) -> Vec<Event> {
         } else {
             1_000_000 + round * 1_000
         };
-        let oid = next_offer_id;
-        next_offer_id += 1;
+        let oid = round + 1;
         if let Ok((blob, _)) = sim.offer(uploader, oid, &bytes, expires) {
             offered_meta.insert((uploader, oid), (blob, bytes, expires));
         }
