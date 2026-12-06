@@ -604,7 +604,7 @@ mod linux {
             ))
         ));
         // The storage lock must already be released so an immediate restart succeeds.
-        let restarted = Runtime::builder(RecordingApp { seen: seen.clone() })
+        let restarted = Runtime::builder(RecordingApp { seen })
             .dir(&root)
             .configure(|cfg| {
                 cfg.partitions = 2;

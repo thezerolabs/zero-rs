@@ -454,7 +454,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                             let _ = zr_io::Doorbell::install();
                         }
                         let opened = catch_unwind(AssertUnwindSafe(|| {
-                            let (engine, rx, meta) = open_partition_state(
+                            let OpenedPart { engine, rx, meta } = open_partition_state(
                                 &mut *moved_storage,
                                 partition,
                                 app_for_part,
@@ -494,7 +494,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                                 PartInit::Run { shared, tables } => {
                                     let part =
                                         Partition::new(partition, shared.clone(), engine, rx)
-                                            .with_tables(tables);
+                                            .with_tables(tables.map(|t| *t));
                                     part.run();
                                     // The log is dropped with the partition: no write
                                     // of it is outstanding any more, whatever the
@@ -533,7 +533,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     }
                 }
             } else {
-                let (engine, rx, meta) = open_partition_state(
+                let OpenedPart { engine, rx, meta } = open_partition_state(
                     &mut *storage,
                     partition,
                     app.clone(),
@@ -782,7 +782,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             for ((tx, handle), tables) in waiting.0.drain(..).zip(part_tables) {
                 let _ = tx.send(PartInit::Run {
                     shared: shared.clone(),
-                    tables,
+                    tables: tables.map(Box::new),
                 });
                 runtime.partitions.push(handle);
             }
@@ -933,8 +933,15 @@ enum PartInit<A: App> {
     Reader(std_mpsc::SyncSender<Result<Box<dyn LogReader>, LogError>>),
     Run {
         shared: Arc<Shared<A>>,
-        tables: Option<PartitionTables<A>>,
+        tables: Option<Box<PartitionTables<A>>>,
     },
+}
+
+/// One single-node partition opened before its followers and `Shared` exist.
+struct OpenedPart<A: App, H: Hooks<A>> {
+    engine: Engine<A, Stamped<A>, H>,
+    rx: mpsc::Receiver<Request<A>>,
+    meta: OpenedPartMeta<A>,
 }
 
 /// Pinned partition threads waiting for `Shared`. Dropping the guard on any
@@ -961,14 +968,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     swept: Timestamp,
     pins: Option<&BlobPins>,
     request_queue: usize,
-) -> Result<
-    (
-        Engine<A, Stamped<A>, H>,
-        mpsc::Receiver<Request<A>>,
-        OpenedPartMeta<A>,
-    ),
-    RuntimeError,
-> {
+) -> Result<OpenedPart<A, H>, RuntimeError> {
     let failed = |error| RuntimeError::Partition { partition, error };
     let log = storage.log(partition)?;
     // Taken before the engine has the log: a shutdown that leaves the
@@ -1033,7 +1033,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         residency: engine.residency(),
         tables_version: engine.tables_version(),
     };
-    Ok((engine, rx, meta))
+    Ok(OpenedPart { engine, rx, meta })
 }
 
 /// Offers huge pages (where `huge_pages` is set) and touches, on the calling

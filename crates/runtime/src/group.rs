@@ -2315,16 +2315,21 @@ struct LocalGroupOpened<A: App> {
 type LocalGroupOpenResult<A> =
     Result<Result<LocalGroupOpened<A>, RuntimeError>, Box<dyn Any + Send>>;
 
+/// Startup payload handed to a waiting pinned replica partition thread.
 type GroupStartMsg<A> = (
     Arc<Shared<A>>,
     Arc<DiskQueue>,
     Option<Box<PartitionTables<A>>>,
 );
 
+/// Channel sender handing `Shared`, the disk queue, and table handles to a
+/// waiting replica partition thread.
+type GroupStartSender<A> = std_mpsc::SyncSender<GroupStartMsg<A>>;
+
 /// Pinned replica partition threads waiting for `Shared` and their disk queue.
 /// Dropping the guard on an early error closes every channel and joins every
 /// thread so no thread holds the storage lock after `start` returns.
-struct WaitingGroupParts<A: App>(VecDeque<(std_mpsc::SyncSender<GroupStartMsg<A>>, Thread)>);
+struct WaitingGroupParts<A: App>(VecDeque<(GroupStartSender<A>, Thread)>);
 
 impl<A: App> Drop for WaitingGroupParts<A> {
     fn drop(&mut self) {
