@@ -626,3 +626,106 @@ fn where_the_room_for_a_peer_is_zero_a_snapshot_it_asks_for_is_kept_while_a_pipe
         g.nodes[b].installed
     );
 }
+
+/// Has replica `i` save a snapshot at `lsn`, its head, and release its log
+/// up to it.
+fn release_to(g: &mut Group, i: usize, lsn: u64) {
+    snapshot_and_release(g, &[i], lsn, 1_000);
+    for _ in 0..16 {
+        if g.replica(i).base().0 == lsn {
+            break;
+        }
+        g.call(i, |r, now, out| r.release(now, Lsn(lsn), out));
+        g.exchange();
+    }
+    assert_eq!(g.replica(i).base().0, lsn);
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_a_later_request_of_a_fetch_window_releases_no_batch_whose_answer_was_lost()
+ {
+    let (mut g, p, _, b) = with_a_peer_away(215, eight_and_two, 2);
+    // The primary's log starts at a snapshot, and three batches follow it.
+    let at = g.replica(p).head().0;
+    release_to(&mut g, p, at);
+    g.commit_batches(3);
+    assert_eq!(g.replica(p).head().0, at + 3);
+    // The peer asks for the snapshot, and then for the batches after it, a
+    // window at a time: the answer to the first is lost, and a later
+    // request of the same window comes.
+    ask(
+        &mut g,
+        p,
+        b,
+        Body::SnapRequest {
+            snap_lsn: 0,
+            offset: 0,
+        },
+    );
+    let asked = g.now;
+    assert_eq!(hold(&g, p, b), Some(at));
+    for first in [at + 1, at + 3] {
+        let hash = g.replica(p).hash_at(Lsn(first)).unwrap();
+        ask(&mut g, p, b, Body::RepairRequest { first, hash });
+    }
+    // Within an election timeout of its request for the snapshot, the log
+    // is not released past the snapshot: the peer still needs the first
+    // batch after it.
+    let window = g.config(p).election_timeout;
+    while g.now + MS < asked + window {
+        let since = (g.now - asked) / MS;
+        assert_eq!(
+            release(&mut g, p),
+            at,
+            "{since} ms after the request for the snapshot, a batch the peer still needs was released"
+        );
+        assert_eq!(hold(&g, p, b), Some(at), "{since} ms after it");
+        g.run(100);
+    }
+    // After it, the log is released, as it was before there was a room.
+    g.run(((asked + window).saturating_sub(g.now) / MS) as usize + 1);
+    assert!(
+        release(&mut g, p) > at,
+        "the log is kept past an election timeout"
+    );
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_a_hold_passed_over_while_the_log_is_full_is_kept_again_once_it_has_room()
+ {
+    let (mut g, p, _, b) = with_a_peer_away(216, eight_and_two, 2);
+    // The primary's log starts at a snapshot, two batches follow it, and a
+    // newer snapshot is saved at the second.
+    let start = g.replica(p).head().0;
+    release_to(&mut g, p, start);
+    g.commit_batches(2);
+    let at = start + 2;
+    assert_eq!(g.replica(p).head().0, at);
+    g.nodes[p].store.save_snapshot(at, &[0x5a; 1_000]);
+    g.call(p, |r, _, _| r.snapshot_saved(Lsn(at)));
+    // The peer asks for it, and the log is kept after it.
+    ask(
+        &mut g,
+        p,
+        b,
+        Body::SnapRequest {
+            snap_lsn: 0,
+            offset: 0,
+        },
+    );
+    let window = g.now + g.config(p).election_timeout;
+    assert_eq!(hold(&g, p, b), Some(at));
+    // Four more batches fill the log: six, beside a pipeline of two, leave
+    // no room in eight. The release passes the hold over, and releases the
+    // two batches before it.
+    g.commit_batches(4);
+    assert_eq!(g.replica(p).head().0, at + 4);
+    assert_eq!(g.batches(p).len(), 6, "the log is full");
+    assert!(g.now < window, "the test ran past the election timeout");
+    assert_eq!(release(&mut g, p), at);
+    // The log has room again, and the hold is kept again, though the peer
+    // has asked for nothing new.
+    assert_eq!(hold(&g, p, b), Some(at), "the hold did not come back");
+    assert_eq!(release(&mut g, p), at, "the log was released past the hold");
+    assert!(g.now < window, "the test ran past the election timeout");
+}
