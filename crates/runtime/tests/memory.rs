@@ -272,4 +272,434 @@ mod linux {
             "{health:?}"
         );
     }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Seen {
+        thread: std::thread::ThreadId,
+        name: Option<String>,
+        allowed: Option<zr_io::thread::CoreSet>,
+    }
+
+    fn here() -> Seen {
+        let current = std::thread::current();
+        Seen {
+            thread: current.id(),
+            name: current.name().map(str::to_string),
+            allowed: zr_io::thread::allowed_cores(),
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorded {
+        log: Mutex<Vec<(zr_core::PartitionId, Seen)>>,
+        snapshots: Mutex<Vec<(zr_core::PartitionId, Seen)>>,
+        init: Mutex<Vec<(zr_core::PartitionId, Seen)>>,
+        decide: Mutex<Vec<(zr_core::PartitionId, Seen)>>,
+    }
+
+    struct RecordingApp {
+        seen: std::sync::Arc<Recorded>,
+    }
+
+    impl zr_core::App for RecordingApp {
+        type Command = ();
+        type Query = ();
+        type Fact = ();
+        type Reply = ();
+        type Answer = ();
+        type Rejection = ();
+        type State = ();
+
+        fn init(&self, partition: zr_core::PartitionId) {
+            self.seen.init.lock().unwrap().push((partition, here()));
+        }
+
+        fn decide(
+            &self,
+            _state: &(),
+            _command: &(),
+            ctx: &zr_core::DecideCtx<'_>,
+            _facts: &mut Vec<()>,
+        ) -> Result<(), ()> {
+            self.seen
+                .decide
+                .lock()
+                .unwrap()
+                .push((ctx.partition, here()));
+            Ok(())
+        }
+
+        fn apply(&self, _state: &mut (), _fact: &(), _ctx: &mut zr_core::ApplyCtx<'_>) {}
+
+        fn query(&self, _state: &(), _query: &(), _ctx: &zr_core::QueryCtx<'_>) {}
+
+        fn encode_fact(&self, _fact: &(), _out: &mut Vec<u8>) {}
+
+        fn decode_fact(&self, _bytes: &[u8]) -> Result<(), zr_core::CodecError> {
+            Ok(())
+        }
+
+        fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+
+        fn decode_reply(&self, _bytes: &[u8]) -> Result<(), zr_core::CodecError> {
+            Ok(())
+        }
+    }
+
+    struct RecordingStorage {
+        inner: zero_rs_runtime::DirStorage,
+        seen: std::sync::Arc<Recorded>,
+        fail_log: Option<zr_core::PartitionId>,
+    }
+
+    impl zero_rs_runtime::Storage for RecordingStorage {
+        fn lock(
+            &mut self,
+        ) -> Result<Option<zero_rs_runtime::DirLock>, zero_rs_runtime::RuntimeError> {
+            self.inner.lock()
+        }
+
+        fn not_local(&self) -> Option<String> {
+            self.inner.not_local()
+        }
+
+        fn check_partitions(&mut self, partitions: u32) -> Result<(), zr_core::StoreError> {
+            self.inner.check_partitions(partitions)
+        }
+
+        fn check_routing(
+            &mut self,
+            partitions: u32,
+            given: Option<zr_core::RoutingSeed>,
+        ) -> Result<zr_core::RoutingSeed, zr_core::StoreError> {
+            self.inner.check_routing(partitions, given)
+        }
+
+        fn log(
+            &mut self,
+            partition: zr_core::PartitionId,
+        ) -> Result<Box<dyn zr_core::Log>, zero_rs_runtime::RuntimeError> {
+            self.seen.log.lock().unwrap().push((partition, here()));
+            if self.fail_log == Some(partition) {
+                return Err(zero_rs_runtime::RuntimeError::Storage(
+                    zr_core::StoreError::Invalid(format!("injected failure on {partition}")),
+                ));
+            }
+            self.inner.log(partition)
+        }
+
+        fn snapshots(
+            &mut self,
+            partition: zr_core::PartitionId,
+        ) -> Result<Option<Box<dyn zr_core::SnapshotStore>>, zero_rs_runtime::RuntimeError>
+        {
+            self.seen
+                .snapshots
+                .lock()
+                .unwrap()
+                .push((partition, here()));
+            self.inner.snapshots(partition)
+        }
+
+        fn replica(
+            &mut self,
+            partition: zr_core::PartitionId,
+        ) -> Result<zero_rs_runtime::ReplicaDirs, zero_rs_runtime::RuntimeError> {
+            self.inner.replica(partition)
+        }
+    }
+
+    struct SoloLinks;
+
+    impl zero_rs_runtime::PeerLinks for SoloLinks {
+        fn start(
+            &self,
+            _inbound: std::sync::Arc<dyn zero_rs_runtime::Inbound>,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+            Ok(())
+        }
+        fn send(&self, _to: u16, _version: u16, _message: bytes::Bytes) -> bool {
+            false
+        }
+        fn stop(&self) {}
+    }
+
+    fn send_unit_all_partitions(runtime: &Runtime<RecordingApp>, partitions: u32) {
+        let handle = runtime.handle();
+        let mut hit = vec![false; partitions as usize];
+        for k in 0..4096 {
+            if hit.iter().all(|seen| *seen) {
+                break;
+            }
+            let key = format!("k{k}");
+            let part = handle.partition_of(key.as_bytes()) as usize;
+            if hit[part] {
+                continue;
+            }
+            let deadline = std::time::Instant::now() + ANSWER;
+            loop {
+                match handle.command(key.clone(), ()).wait_timeout(ANSWER) {
+                    Ok(Outcome::Accepted { .. }) => {
+                        hit[part] = true;
+                        break;
+                    }
+                    Ok(Outcome::Refused(refusal))
+                        if refusal.code == zr_core::RefusalCode::NotLeader
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(other) => panic!("partition {part} command was not accepted: {other:?}"),
+                    Err(_) => panic!("partition {part} command timed out"),
+                }
+            }
+        }
+        assert!(
+            hit.iter().all(|seen| *seen),
+            "did not reach all partitions: {hit:?}"
+        );
+    }
+
+    #[test]
+    fn local_memory_opens_each_partition_on_its_own_pinned_thread() {
+        let _one = one_at_a_time();
+        let allowed = allowed_here();
+        let Some(&first) = allowed
+            .iter()
+            .rev()
+            .find(|core| allowed.contains(&(*core + 1)))
+        else {
+            println!("skipped: this needs two processors in a row, and there is {allowed:?}");
+            return;
+        };
+        let starter = here();
+        let seen = std::sync::Arc::new(Recorded::default());
+        let runtime = Runtime::builder(RecordingApp { seen: seen.clone() })
+            .storage(RecordingStorage {
+                inner: zero_rs_runtime::DirStorage::memory(),
+                seen: seen.clone(),
+                fail_log: None,
+            })
+            .configure(|cfg| {
+                cfg.partitions = 2;
+                cfg.pin_from = Some(first);
+                cfg.local_memory = true;
+            })
+            .start()
+            .unwrap();
+        assert_eq!(allowed_here(), allowed);
+        send_unit_all_partitions(&runtime, 2);
+        let health = runtime.health();
+        runtime.shutdown();
+        if may_refuse("local_memory").is_none() {
+            assert!(
+                !health
+                    .refused
+                    .iter()
+                    .any(|(setting, _)| *setting == "local_memory"),
+                "{health:?}"
+            );
+        }
+        let logs = seen.log.lock().unwrap();
+        let snaps = seen.snapshots.lock().unwrap();
+        let inits = seen.init.lock().unwrap();
+        let decides = seen.decide.lock().unwrap();
+        for p in 0..2u32 {
+            let core = zr_io::thread::CoreSet::one(first + p as usize);
+            let expected_name = Some(format!("zr-part-{p}"));
+            let decide = decides
+                .iter()
+                .find(|(part, _)| *part == p)
+                .map(|(_, s)| s)
+                .expect("command decided on partition");
+            assert_eq!(decide.name, expected_name);
+            assert_eq!(decide.allowed, Some(core));
+            assert_ne!(decide.thread, starter.thread);
+
+            let log_seen = &logs.iter().find(|(part, _)| *part == p).unwrap().1;
+            let snap_seen = &snaps.iter().find(|(part, _)| *part == p).unwrap().1;
+            let part_inits: Vec<&Seen> = inits
+                .iter()
+                .filter(|(part, _)| *part == p)
+                .map(|(_, s)| s)
+                .collect();
+            assert_eq!(
+                log_seen, decide,
+                "partition {p} log opened off its pinned thread"
+            );
+            assert_eq!(
+                snap_seen, decide,
+                "partition {p} snapshots opened off its pinned thread"
+            );
+            assert_eq!(
+                part_inits[0], decide,
+                "partition {p} live state initialized off its pinned thread"
+            );
+            if let Some(standby_init) = part_inits.get(1) {
+                assert_eq!(
+                    standby_init.thread, starter.thread,
+                    "partition {p} standby should initialize on the starting thread"
+                );
+            }
+        }
+
+        // Without local_memory, opening stays on the starting thread.
+        let frugal_seen = std::sync::Arc::new(Recorded::default());
+        let frugal = Runtime::builder(RecordingApp {
+            seen: frugal_seen.clone(),
+        })
+        .storage(RecordingStorage {
+            inner: zero_rs_runtime::DirStorage::memory(),
+            seen: frugal_seen.clone(),
+            fail_log: None,
+        })
+        .partitions(2)
+        .start()
+        .unwrap();
+        frugal.shutdown();
+        for (p, s) in frugal_seen.log.lock().unwrap().iter() {
+            assert_eq!(s.thread, starter.thread, "frugal partition {p} log");
+        }
+        for (p, s) in frugal_seen.init.lock().unwrap().iter() {
+            assert_eq!(s.thread, starter.thread, "frugal partition {p} init");
+        }
+    }
+
+    #[test]
+    fn local_memory_failure_on_later_partition_joins_earlier_threads_and_releases_lock() {
+        let _one = one_at_a_time();
+        let allowed = allowed_here();
+        let Some(&first) = allowed
+            .iter()
+            .rev()
+            .find(|core| allowed.contains(&(*core + 1)))
+        else {
+            println!("skipped: this needs two processors in a row, and there is {allowed:?}");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("zr-local-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seen = std::sync::Arc::new(Recorded::default());
+        let failed = Runtime::builder(RecordingApp { seen: seen.clone() })
+            .storage(RecordingStorage {
+                inner: zero_rs_runtime::DirStorage::open(&root).unwrap(),
+                seen: seen.clone(),
+                fail_log: Some(1),
+            })
+            .configure(|cfg| {
+                cfg.partitions = 2;
+                cfg.pin_from = Some(first);
+                cfg.local_memory = true;
+            })
+            .start();
+        assert!(matches!(
+            failed,
+            Err(zero_rs_runtime::RuntimeError::Storage(
+                zr_core::StoreError::Invalid(_)
+            ))
+        ));
+        // The storage lock must already be released so an immediate restart succeeds.
+        let restarted = Runtime::builder(RecordingApp { seen: seen.clone() })
+            .dir(&root)
+            .configure(|cfg| {
+                cfg.partitions = 2;
+                cfg.pin_from = Some(first);
+                cfg.local_memory = true;
+            })
+            .start()
+            .unwrap();
+        restarted.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_memory_on_a_group_replica_opens_on_its_own_pinned_thread_without_refusal() {
+        let _one = one_at_a_time();
+        let allowed = allowed_here();
+        let Some(&first) = allowed
+            .iter()
+            .rev()
+            .find(|core| allowed.contains(&(*core + 1)))
+        else {
+            println!("skipped: this needs two processors in a row, and there is {allowed:?}");
+            return;
+        };
+        let seed = zr_core::RoutingSeed::from_bytes([11; 16]);
+        let mut group = zero_rs_runtime::GroupConfig::new(42, 0, 1, seed);
+        group.new_group = true;
+        let starter = here();
+        let seen = std::sync::Arc::new(Recorded::default());
+        let hook_cores: std::sync::Arc<Mutex<Vec<Vec<usize>>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let record_hook = hook_cores.clone();
+        let runtime = Runtime::builder(RecordingApp { seen: seen.clone() })
+            .memory()
+            .hooks(move |_| {
+                let cores = std::thread::spawn(allowed_here).join().unwrap();
+                record_hook.lock().unwrap().push(cores);
+            })
+            .group(group.clone(), std::sync::Arc::new(SoloLinks))
+            .configure(|cfg| {
+                cfg.partitions = 2;
+                cfg.pin_from = Some(first);
+                cfg.local_memory = true;
+                cfg.snapshot_every = 0;
+            })
+            .start()
+            .unwrap();
+        assert_eq!(allowed_here(), allowed);
+        send_unit_all_partitions(&runtime, 2);
+        let health = runtime.health();
+        runtime.shutdown();
+        assert!(health.is_ok(), "{health:?}");
+        if may_refuse("local_memory").is_none() {
+            assert!(
+                !health
+                    .refused
+                    .iter()
+                    .any(|(setting, _)| *setting == "local_memory"),
+                "{health:?}"
+            );
+        }
+        for cores in hook_cores.lock().unwrap().iter() {
+            assert_eq!(cores, &allowed, "hook thread inherited a single-core pin");
+        }
+        let inits = seen.init.lock().unwrap();
+        let decides = seen.decide.lock().unwrap();
+        for p in 0..2u32 {
+            let core = zr_io::thread::CoreSet::one(first + p as usize);
+            let decide = &decides.iter().find(|(part, _)| *part == p).unwrap().1;
+            let init = &inits.iter().find(|(part, _)| *part == p).unwrap().1;
+            assert_eq!(decide.name, Some(format!("zr-part-{p}")));
+            assert_eq!(decide.allowed, Some(core));
+            assert_ne!(decide.thread, starter.thread);
+            assert_eq!(
+                init, decide,
+                "replica partition {p} init ran off its pinned thread"
+            );
+        }
+
+        // Without pin_from, a group replica reports local_memory refused as not pinned.
+        let unpinned = Runtime::builder(Ledger)
+            .memory()
+            .group(group, std::sync::Arc::new(SoloLinks))
+            .configure(|cfg| {
+                cfg.partitions = 1;
+                cfg.local_memory = true;
+            })
+            .start()
+            .unwrap();
+        let health = unpinned.health();
+        unpinned.shutdown();
+        assert!(
+            health
+                .refused
+                .iter()
+                .any(|(setting, why)| *setting == "local_memory" && why.contains("not pinned")),
+            "{health:?}"
+        );
+    }
 }
