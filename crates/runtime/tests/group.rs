@@ -795,6 +795,92 @@ fn a_node_whose_superblock_is_gone_is_never_formatted_as_a_new_group() {
     }
 }
 
+/// Where the replica of partition 0 keeps a directory of `name`, as the
+/// simulated disk names it.
+fn replica_path(name: &str) -> String {
+    format!("node/p0000/replica/{name}")
+}
+
+/// Every write of the superblock makes an empty file, its mark (D516). A
+/// node whose superblock directory refuses one is refused at its start,
+/// with an error that names the superblock, rather than start and stop its
+/// replica at the first write of the superblock, which may come long after.
+/// Once the directory takes files again, the node starts and has what it
+/// had.
+#[test]
+fn a_node_whose_superblock_directory_refuses_an_empty_file_is_refused_at_its_start_naming_it() {
+    let disk = disk();
+    let mut cfg = GroupConfig::new(7, 0, 1);
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let net = Net::new(1);
+    let nodes = vec![Some(
+        start(&disk, cfg.clone(), net.links(0), |_| {}).unwrap(),
+    )];
+    assert_eq!(deposit(&nodes, "ivy", 1, 4).1, 4);
+    for node in nodes {
+        node.unwrap().shutdown();
+    }
+
+    disk.fail_next_creates_in(&replica_path("meta"), 1_000);
+    for _ in 0..2 {
+        let net = Net::new(1);
+        match start(&disk, cfg.clone(), net.links(0), |_| {}) {
+            Err(e) => {
+                let text = e.to_string();
+                assert!(text.contains("superblock"), "{text}");
+                assert!(text.contains("empty file"), "{text}");
+            }
+            Ok(_) => panic!("a node started in a directory that refuses an empty file"),
+        }
+    }
+
+    disk.fail_next_creates_in(&replica_path("meta"), 0);
+    let net = Net::new(1);
+    let nodes = vec![Some(start(&disk, cfg, net.links(0), |_| {}).unwrap())];
+    assert_eq!(balance(&nodes, "ivy").1, 4);
+    assert_eq!(deposit(&nodes, "ivy", 2, 3).1, 7);
+}
+
+/// A directory of the replica that starts refusing files after the start
+/// stops the replica at the first write that needs one. Health says which
+/// write failed and the error the store had, not only that a write failed.
+#[test]
+fn a_replica_stopped_by_a_failed_write_says_in_health_which_write_failed_and_how() {
+    let disk = disk();
+    let mut cfg = GroupConfig::new(7, 0, 1);
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let net = Net::new(1);
+    let nodes = vec![Some(start(&disk, cfg, net.links(0), |_| {}).unwrap())];
+    assert_eq!(deposit(&nodes, "jem", 1, 4).1, 4);
+
+    disk.fail_next_creates_in(&replica_path("batches"), 1_000);
+    let node = nodes[0].as_ref().expect("the node");
+    let outcome = node
+        .handle()
+        .command_once("jem", IdemKey(2), Command::Deposit(3))
+        .wait();
+    assert!(
+        !matches!(outcome, Outcome::Accepted { .. }),
+        "a deposit whose batch cannot be written was accepted: {outcome:?}"
+    );
+    let deadline = Instant::now() + PATIENCE;
+    let reason = loop {
+        if let Some((_, reason)) = node.health().stopped.first() {
+            break reason.clone();
+        }
+        assert!(Instant::now() < deadline, "the replica did not stop");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(reason.starts_with("the replica stopped: "), "{reason}");
+    assert!(reason.contains("the append of a batch"), "{reason}");
+    assert!(reason.contains("simulated create failure"), "{reason}");
+    for node in nodes {
+        node.unwrap().shutdown();
+    }
+}
+
 #[test]
 fn a_group_is_refused_without_hooks_to_clone_with_a_blob_store_or_with_a_settings_mistake() {
     let net = Net::new(3);

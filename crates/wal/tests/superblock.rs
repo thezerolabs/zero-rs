@@ -569,6 +569,65 @@ fn an_open_after_a_write_whose_sync_failed_makes_the_file_anew_or_is_refused_unt
     }
 }
 
+/// A first making of the file, with none there or one laid out otherwise,
+/// needs room for it. On a full disk the open is refused, with an error of a
+/// full disk that names the superblock, and gives out nothing; the file it
+/// found stays as it was, and the mark is left, so that the next open makes
+/// the file too. Where there is no file, no error says that a write of it
+/// failed. Once there is room, the next open makes the file and goes on.
+#[test]
+fn a_first_making_of_the_superblock_on_a_full_disk_is_refused_until_there_is_room() {
+    for start in [None, Some(Start::SideBySide), Some(Start::OnAnotherUnit)] {
+        let (disk, given) = match start {
+            None => (sim(14), (0, SuperblockState::default())),
+            Some(start) => {
+                let (disk, given, _) = build(start, 14);
+                (disk, given)
+            }
+        };
+        let before = start.map(|_| file(&disk));
+        disk.set_room(Some(0));
+        for _ in 0..2 {
+            match open(&disk) {
+                Err(LogError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{start:?}: {e}");
+                    let text = e.to_string();
+                    assert!(text.contains("superblock"), "{start:?}: {e}");
+                    assert!(text.contains("no room for it"), "{start:?}: {e}");
+                    if start.is_none() {
+                        assert!(text.contains("it must be made"), "{start:?}: {e}");
+                        assert!(!text.contains("did not end"), "{start:?}: {e}");
+                    }
+                }
+                Err(e) => panic!("{start:?}: refused for another reason: {e}"),
+                Ok(sb) => panic!("{start:?}: opened on a full disk at {:?}", held(&sb)),
+            }
+            match &before {
+                Some(before) => {
+                    assert_eq!(&file(&disk), before, "{start:?}");
+                    assert_eq!(
+                        names(&disk),
+                        [SUPERBLOCK_NAME, SUPERBLOCK_MARK_NAME],
+                        "{start:?}"
+                    );
+                }
+                None => assert_eq!(names(&disk), [SUPERBLOCK_MARK_NAME], "{start:?}"),
+            }
+        }
+        // Room is made.
+        disk.set_room(None);
+        let mut sb = open(&disk).unwrap_or_else(|e| panic!("{start:?}: {e}"));
+        assert_eq!(held(&sb), given, "{start:?}");
+        assert_eq!(file(&disk).len(), 2 * UNIT, "{start:?}");
+        assert_eq!(names(&disk), [SUPERBLOCK_NAME], "{start:?}");
+        let next = sb.write(&state(4)).unwrap();
+        assert_eq!(next, given.0 + 1, "{start:?}");
+        drop(sb);
+        disk.crash();
+        assert_eq!(held(&open(&disk).unwrap()), (next, state(4)), "{start:?}");
+    }
+}
+
 /// An open that makes the file, with none there or one laid out otherwise,
 /// and whose sync of the directory fails, leaves the rename in doubt: the
 /// disk may never hold it, though the cache shows the file on the unit. The
