@@ -17,6 +17,7 @@
 //! input that never returns.
 
 use std::cell::Cell;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use zr_base::alloc::Counting;
@@ -26,9 +27,16 @@ use zr_base::alloc::Counting;
 #[global_allocator]
 static ALLOCATOR: Counting = Counting::new();
 
-/// Runs `f` and counts the allocations it makes.
+/// Runs `f` and counts the allocations it makes on the calling thread, where
+/// every target does its work: libFuzzer's own threads and, in the
+/// library's tests, the test harness and the other tests do not enter the
+/// count. The allocator keeps one count, so one count runs at a time, and a
+/// count asked for on another thread meanwhile waits for it; `f` must not
+/// ask for a count itself.
 pub fn counted<R>(f: impl FnOnce() -> R) -> (R, u64) {
-    ALLOCATOR.start();
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    ALLOCATOR.start_here();
     let result = f();
     (result, ALLOCATOR.stop())
 }
@@ -204,7 +212,6 @@ fn thread_cpu_nanos() -> Option<u64> {
 /// figures are printed, so that a short run shows how the use grows.
 pub fn note(what: &'static str, used: u64, units: u64) {
     use std::collections::HashMap;
-    use std::sync::Mutex;
     static MOST: Mutex<Option<HashMap<(&'static str, u32), u64>>> = Mutex::new(None);
     if !stats_wanted() {
         return;
