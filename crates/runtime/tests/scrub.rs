@@ -225,12 +225,20 @@ fn a_runtime_whose_logs_have_no_scrubber_runs_as_before_and_counts_no_scrub() {
     runtime.shutdown();
 }
 
+/// A scrub at a rate of nought reads nothing, so it finds no damage, though
+/// there is some. The copy that snapshots are taken from reads the log too,
+/// and finds damage it reads, rightly: it is waited for to read the whole log
+/// before the damage is made, and reads none of it again.
 #[test]
 fn a_scrub_rate_of_nought_reads_nothing_and_finds_nothing() {
     let disk = disk();
+    let reads = Arc::new(Reads::default());
     let runtime = Runtime::builder(Ledger)
         .partitions(1)
-        .storage(DirStorage::new(disk.dir("node")).segment_size(SEGMENT))
+        .storage(Watched {
+            inner: DirStorage::new(disk.dir("node")).segment_size(SEGMENT),
+            reads: reads.clone(),
+        })
         .configure(|cfg| {
             cfg.scrub_interval = Duration::from_millis(1);
             cfg.scrub_rate = 0;
@@ -239,17 +247,27 @@ fn a_scrub_rate_of_nought_reads_nothing_and_finds_nothing() {
         .unwrap();
     let handle = runtime.handle();
     fill(&handle, &disk, 5);
+    assert!(reads.written() > Lsn::ZERO);
+    wait_for("the readers to read the whole log", LONG, || {
+        reads.furthest() >= reads.written()
+    });
     assert!(disk.corrupt(
         "node/p0000/log",
         &segments(&disk)[0],
         SEG_HEADER + FRAME_HEADER + 1,
         0x40
     ));
+    // Hundreds of the scrub's intervals: no wait for an event, but the time
+    // in which one that should not come would.
     std::thread::sleep(Duration::from_millis(300));
     let stats = handle.stats_snapshot(0).unwrap();
-    assert_eq!((stats.scrub_passes, stats.scrub_bytes), (0, 0));
     let health = handle.health();
-    assert!(health.is_ok(), "{health:?}");
+    assert_eq!(
+        (stats.scrub_passes, stats.scrub_bytes, stats.scrub_damage),
+        (0, 0, 0),
+        "{health:?}"
+    );
+    assert!(health.log_damage.is_empty(), "{health:?}");
     runtime.shutdown();
 }
 
@@ -293,6 +311,10 @@ impl Reads {
 
     fn furthest(&self) -> Lsn {
         Lsn(self.furthest.load(Ordering::SeqCst))
+    }
+
+    fn written(&self) -> Lsn {
+        Lsn(self.written.load(Ordering::SeqCst))
     }
 }
 
@@ -453,8 +475,9 @@ impl LogReader for WatchedReader {
 }
 
 /// The copy that snapshots are taken from reads the log too. Held behind
-/// the damage until it is made, it reads it after: what the scrub at a rate
-/// of nought does is the same.
+/// the damage until it is made, it reads it after and reports it, rightly,
+/// as its own error: the scrub at a rate of nought still reads nothing and
+/// finds nothing.
 #[test]
 fn a_scrub_rate_of_nought_reads_nothing_and_finds_nothing_while_a_follower_reads_behind_the_damage()
 {
@@ -488,9 +511,19 @@ fn a_scrub_rate_of_nought_reads_nothing_and_finds_nothing_while_a_follower_reads
     // has done what it does after it.
     wait_for("two reads", LONG, || reads.returned() >= 2);
     let stats = handle.stats_snapshot(0).unwrap();
-    assert_eq!((stats.scrub_passes, stats.scrub_bytes), (0, 0));
     let health = handle.health();
-    assert!(health.is_ok(), "{health:?}");
+    assert_eq!(
+        (stats.scrub_passes, stats.scrub_bytes, stats.scrub_damage),
+        (0, 0, 0),
+        "{health:?}"
+    );
+    assert!(health.log_damage.is_empty(), "{health:?}");
+    assert!(
+        health.followers.iter().any(|(partition, name, error)| {
+            *partition == 0 && name == "snapshots" && error.contains("checksum")
+        }),
+        "{health:?}"
+    );
     runtime.shutdown();
 }
 
