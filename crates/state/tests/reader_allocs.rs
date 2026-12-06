@@ -1,13 +1,17 @@
-//! What taking a view and reading through it allocate: nothing.
+//! What taking a view and reading through it allocate: nothing, over a
+//! version of the test's own and over the kernel's versions of the store in
+//! memory.
 //!
 //! This binary counts allocations through its global allocator, so it holds
 //! a single test: another running beside it would move the count.
 
 use std::sync::Arc;
 
-use zero_rs_state::{Estimate, Page, ReadError, ReaderSettings, Readers, Snapshot};
+use zero_rs_state::{
+    Estimate, MemStore, Page, ReadError, ReaderSettings, Readers, Snapshot, TablesVersion,
+};
 use zr_base::alloc::Counting;
-use zr_core::{KeyRange, Lsn, TableId};
+use zr_core::{KeyRange, Lsn, StateStore, TableId, TableSpec};
 use zr_io::{Clock, SimClock};
 
 #[global_allocator]
@@ -162,4 +166,51 @@ fn taking_a_view_and_reading_through_it_allocates_nothing() {
     let allocations = ALLOCATOR.stop();
     assert_eq!(allocations, 0, "taking views and reading allocated");
     assert_eq!(readers.stats().handed_back, 4);
+
+    // The same through the kernel's versions of the store in memory, made
+    // before the count starts: the publisher makes one for each version.
+    let counts = TableId(2);
+    let tables = [
+        TableSpec::records(table, "items"),
+        TableSpec::counters(counts, "counts", 2),
+    ];
+    let kinds = TablesVersion::kinds(&tables);
+    let mut store = MemStore::new(&tables);
+    let mut lsn = 0;
+    let versions: Vec<Arc<dyn Snapshot>> = (1..=4u64)
+        .map(|round| {
+            for n in 0..64u64 {
+                lsn += 1;
+                let write = store.record(Lsn(lsn)).expect("a new position");
+                let key = format!("key{n:04}").into_bytes();
+                write.put(table, &key, format!("value{n:04}@{round}").as_bytes());
+                write.add(counts, &key, &[1, n as i128]);
+            }
+            let version = store.publish().expect("the store changed");
+            Arc::new(TablesVersion::new(version, kinds.clone())) as Arc<dyn Snapshot>
+        })
+        .collect();
+    let readers = Readers::new(ReaderSettings::default(), Arc::new(clock.clone()));
+    let reader = readers.reader();
+    assert!(readers.publish(versions[0].clone(), clock.now()).is_ok());
+    let view = reader.view().unwrap();
+    assert!(view.get(table, key, &mut out).unwrap());
+    assert_eq!(scan_all(&view, &mut page, &mut cursor), 64);
+    drop(view);
+
+    ALLOCATOR.start();
+    for (round, version) in versions[1..].iter().enumerate() {
+        assert!(readers.publish(version.clone(), clock.now()).is_ok());
+        let view = reader.view().unwrap();
+        let again = reader.view().unwrap();
+        let clone = again.clone();
+        assert!(view.get(table, key, &mut out).unwrap());
+        assert!(clone.count(counts, key, &mut lanes).unwrap());
+        assert_eq!(lanes, [round as i128 + 2, 7 * (round as i128 + 2)]);
+        assert_eq!(scan_all(&again, &mut page, &mut cursor), 64);
+        assert_eq!(clone.estimate(table, KeyRange::all()).unwrap().rows, 64);
+        drop((view, again, clone));
+    }
+    let allocations = ALLOCATOR.stop();
+    assert_eq!(allocations, 0, "reading the kernel's versions allocated");
 }

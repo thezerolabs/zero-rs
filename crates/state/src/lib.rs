@@ -50,6 +50,6 @@ pub use mem::{
 };
 pub use reader::{
     Behind, Estimate, Expired, ExpiredReason, Page, ReadError, Reader, ReaderSettings, ReaderStats,
-    Readers, Snapshot, View,
+    Readers, Snapshot, TablesVersion, View,
 };
 pub use version::Version;

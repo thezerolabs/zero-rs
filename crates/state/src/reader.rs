@@ -55,14 +55,29 @@
 //! be published at the next step), and [`Readers::housekeep`] at each of its
 //! turns, which looks at the slots only after a publish and at most once
 //! every `view_check` otherwise. A version tells the readers what they need
-//! through the trait [`Snapshot`].
+//! through the trait [`Snapshot`]; [`TablesVersion`] is the one for the
+//! kernel's versions.
+//!
+//! # Waiting for a position
+//!
+//! [`Reader::wait`] gives a view once the store has published the position
+//! asked for, or tells the reader it is [`Behind`] when its time is up. A
+//! reader that waits wakes the thread that publishes, named by
+//! [`Readers::set_publisher`], and while [`Readers::waiting`] says so the
+//! store publishes sooner. The wait blocks the reader's own thread: the
+//! store looks at one atomic count when it publishes, and wakes the readers
+//! only when there are some.
 
 use std::fmt;
+use std::ops::Bound;
 use std::sync::PoisonError;
 use std::sync::TryLockError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use zr_core::{KeyRange, Lsn, Nanos, TableId};
+use zr_core::{
+    KeyRange, Lsn, Nanos, NotLoaded, StateVersion, StoreError, TableId, TableKind, TableSpec,
+    counter_lanes,
+};
 use zr_io::Clock;
 
 use crate::sync::{Arc, AtomicBool, AtomicU8, AtomicU64, Mutex, Ordering, RwLock};
@@ -263,6 +278,9 @@ pub enum ReadError {
     Overloaded,
     /// The store has no table of this id and kind.
     Table(TableId),
+    /// The store could not read what was asked: its disk failed or its data
+    /// is damaged. The text says why.
+    Failed(String),
 }
 
 impl fmt::Display for ReadError {
@@ -278,6 +296,7 @@ impl fmt::Display for ReadError {
             }
             ReadError::Overloaded => f.write_str("every slot of the reader holds a version"),
             ReadError::Table(table) => write!(f, "no table {} of this kind", table.0),
+            ReadError::Failed(why) => write!(f, "the store could not read: {why}"),
         }
     }
 }
@@ -654,6 +673,16 @@ struct Shared {
     dirty: AtomicBool,
     last_scan: AtomicU64,
     closed: AtomicBool,
+    /// The position of the newest version, 0 before the first.
+    newest_position: AtomicU64,
+    /// The readers waiting for a position, the room they wait in, and the
+    /// thread that publishes, which a reader that starts to wait wakes. The
+    /// wait blocks a thread, so its lock is the standard library's, never a
+    /// model's: the models do not wait.
+    waiting: AtomicU64,
+    room: std::sync::Mutex<()>,
+    moved: std::sync::Condvar,
+    publisher: std::sync::OnceLock<std::thread::Thread>,
     scans: AtomicU64,
     revoked_time: AtomicU64,
     revoked_budget: AtomicU64,
@@ -681,6 +710,46 @@ impl Shared {
             Kind::Fresh => &self.newest,
             Kind::Checkpoint | Kind::Export => &self.checkpoint,
         }
+    }
+
+    /// Wakes every reader waiting for a position.
+    fn wake(&self) {
+        let _room = self.room.lock().unwrap_or_else(PoisonError::into_inner);
+        self.moved.notify_all();
+    }
+
+    /// Waits until the newest version's position is `at` or later, the
+    /// store closes, or `timeout` has passed.
+    fn wait_for(&self, at: Lsn, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        let deadline = Instant::now().checked_add(timeout);
+        let mut room = self.room.lock().unwrap_or_else(PoisonError::into_inner);
+        // Counted before the position is looked at, and the store looks at
+        // the count after it moves the position, both in one total order:
+        // either this sees the position, or the store sees the count and
+        // takes the room, which this holds until it waits.
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        if let Some(publisher) = self.publisher.get() {
+            publisher.unpark();
+        }
+        while self.newest_position.load(Ordering::SeqCst) < at.0
+            && !self.closed.load(Ordering::SeqCst)
+        {
+            let left = deadline.map_or(Duration::from_secs(3_600), |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                break;
+            }
+            room = self
+                .moved
+                .wait_timeout(room, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Revokes `hold` if `due` says so, asked once of the hold as it looks,
@@ -741,6 +810,11 @@ impl Readers {
                 dirty: AtomicBool::new(false),
                 last_scan: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
+                newest_position: AtomicU64::new(0),
+                waiting: AtomicU64::new(0),
+                room: std::sync::Mutex::new(()),
+                moved: std::sync::Condvar::new(),
+                publisher: std::sync::OnceLock::new(),
                 scans: AtomicU64::new(0),
                 revoked_time: AtomicU64::new(0),
                 revoked_budget: AtomicU64::new(0),
@@ -778,9 +852,10 @@ impl Readers {
         };
         let generation = s.generations.fetch_add(1, Ordering::Relaxed) + 1;
         let replaced = version.replaced();
+        let position = version.position();
         let published = Published {
             generation,
-            position: version.position(),
+            position,
             replaced,
             version,
         };
@@ -788,9 +863,13 @@ impl Readers {
         s.generation(kind).store(generation, Ordering::Release);
         if kind == Kind::Fresh {
             s.newest_replaced.store(replaced, Ordering::Relaxed);
+            s.newest_position.store(position.0, Ordering::SeqCst);
         }
         drop(cell);
         drop(old);
+        if kind == Kind::Fresh && s.waiting.load(Ordering::SeqCst) > 0 {
+            s.wake();
+        }
         s.dirty.store(true, Ordering::Relaxed);
         self.housekeep(now);
         Ok(())
@@ -870,8 +949,44 @@ impl Readers {
         revoked
     }
 
+    /// Whether a reader waits for a position the store has not published:
+    /// the store publishes sooner while one does.
+    pub fn waiting(&self) -> bool {
+        self.shared.waiting.load(Ordering::SeqCst) > 0
+    }
+
+    /// Names the thread that publishes. A reader that starts to wait for a
+    /// position wakes it, so that it publishes sooner. Only the first thread
+    /// named is kept.
+    pub fn set_publisher(&self, thread: std::thread::Thread) {
+        let _ = self.shared.publisher.set(thread);
+    }
+
+    /// How long until the housekeeping step should look at the slots again
+    /// though nothing is published: what is left of `view_check` since it
+    /// last looked, while a hold that is not revoked lives. `None` while
+    /// none does: the store may then sleep until it next publishes. It
+    /// looks at every slot, so the store asks it before it sleeps, not at
+    /// each turn.
+    pub fn next_check(&self) -> Option<Duration> {
+        let s = &*self.shared;
+        let held = s.holds.iter().any(|hold| {
+            let word = hold.word.load(Ordering::Relaxed);
+            word & LIVE != 0 && word & MARK == 0
+        });
+        if !held {
+            return None;
+        }
+        let due = s
+            .last_scan
+            .load(Ordering::Relaxed)
+            .saturating_add(s.view_check);
+        Some(Duration::from_nanos(due.saturating_sub(s.clock.now())))
+    }
+
     /// Revokes every view and lets go of the store's versions. Every later
-    /// call and every later view is told [`ExpiredReason::Closed`].
+    /// call and every later view is told [`ExpiredReason::Closed`], and a
+    /// reader waiting for a position is woken.
     pub fn close(&self) {
         let s = &*self.shared;
         s.closed.store(true, Ordering::SeqCst);
@@ -894,6 +1009,7 @@ impl Readers {
             .take();
         drop(newest);
         drop(checkpoint);
+        s.wake();
     }
 
     /// The readers' counters, read at once.
@@ -973,6 +1089,29 @@ impl Reader {
         } else {
             Kind::Checkpoint
         })
+    }
+
+    /// A view of the newest version once its position is `at` or later: at
+    /// once if it is, else as soon as the store publishes one, waiting up to
+    /// `timeout` (250 ms is the usual). A screen that follows its own write
+    /// waits for the position its command's `Accepted` carried. Past the
+    /// timeout it is told [`ReadError::Behind`], with the newest position
+    /// published.
+    ///
+    /// While a reader waits the store publishes sooner. The wait blocks the
+    /// calling thread, which is never the partition's.
+    pub fn wait(&self, at: Lsn, timeout: Duration) -> Result<View, ReadError> {
+        let s = &*self.shared;
+        if s.newest_position.load(Ordering::SeqCst) < at.0 {
+            s.wait_for(at, timeout);
+        }
+        let view = self.view()?;
+        if view.position() < at {
+            return Err(ReadError::Behind(Behind {
+                reached: view.position(),
+            }));
+        }
+        Ok(view)
     }
 
     fn take(&self, kind: Kind) -> Result<View, ReadError> {
@@ -1055,12 +1194,7 @@ impl Reader {
     /// The position of the newest version published, or zero before the
     /// first.
     pub fn newest(&self) -> Lsn {
-        self.shared
-            .newest
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map_or(Lsn::ZERO, |published| published.position)
+        Lsn(self.shared.newest_position.load(Ordering::SeqCst))
     }
 
     /// The readers' counters, read at once.
@@ -1235,6 +1369,232 @@ impl fmt::Debug for View {
             .field("position", &self.position)
             .field("deadline", &self.deadline)
             .finish()
+    }
+}
+
+// ---- The kernel's versions.
+
+/// A version of a partition's tables that the kernel's store published, as
+/// its readers read it: what the runtime and the simulator publish to their
+/// [`Readers`].
+///
+/// Reads come from the version as it stands in memory: a record is copied
+/// once into the caller's buffer, a counter not at all, and a scan reads
+/// the range once a page. `splits` and `estimate` walk the range, since the
+/// kernel's versions keep no counts by key. These versions do not say how
+/// many bytes they stopped sharing, so `replaced` is zero and the readers'
+/// memory budget never revokes them: their time does.
+pub struct TablesVersion {
+    version: std::sync::Arc<dyn StateVersion>,
+    kinds: std::sync::Arc<[(TableId, TableKind)]>,
+}
+
+impl TablesVersion {
+    /// The kinds of the tables an application declares, made once and given
+    /// to each of its versions.
+    pub fn kinds(tables: &[TableSpec]) -> std::sync::Arc<[(TableId, TableKind)]> {
+        tables.iter().map(|spec| (spec.id, spec.kind)).collect()
+    }
+
+    /// `version`, whose tables are of `kinds`.
+    pub fn new(
+        version: std::sync::Arc<dyn StateVersion>,
+        kinds: std::sync::Arc<[(TableId, TableKind)]>,
+    ) -> TablesVersion {
+        TablesVersion { version, kinds }
+    }
+
+    /// The kind of `table`, if the application declared it.
+    fn kind(&self, table: TableId) -> Result<TableKind, ReadError> {
+        self.kinds
+            .iter()
+            .find(|(id, _)| *id == table)
+            .map(|(_, kind)| *kind)
+            .ok_or(ReadError::Table(table))
+    }
+
+    /// Visits every entry of `range` in key order.
+    fn walk(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<(), ReadError> {
+        let forward = KeyRange::new(range.start(), range.end());
+        if is_empty(&forward) {
+            return Ok(());
+        }
+        self.version
+            .range(table, forward, usize::MAX, visit)
+            .map(drop)
+            .map_err(failed)
+    }
+}
+
+impl fmt::Debug for TablesVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TablesVersion")
+            .field("position", &self.version.position())
+            .finish()
+    }
+}
+
+/// What a reader is told of a read the store could not make.
+fn failed(error: StoreError) -> ReadError {
+    ReadError::Failed(error.to_string())
+}
+
+/// Whether the bounds of `range` leave no key between them.
+fn is_empty(range: &KeyRange<'_>) -> bool {
+    match (range.start(), range.end()) {
+        (Bound::Included(from), Bound::Included(to)) => from > to,
+        (
+            Bound::Included(from) | Bound::Excluded(from),
+            Bound::Included(to) | Bound::Excluded(to),
+        ) => from >= to,
+        _ => false,
+    }
+}
+
+/// `range` without the keys up to `after` and `after` itself, in the
+/// range's order. A key before the range leaves it whole.
+fn past<'a>(range: KeyRange<'a>, after: &'a [u8]) -> KeyRange<'a> {
+    let (mut start, mut end) = (range.start(), range.end());
+    if range.is_reverse() {
+        if let Bound::Unbounded = end {
+            end = Bound::Excluded(after);
+        } else if let Bound::Included(to) | Bound::Excluded(to) = end
+            && after <= to
+        {
+            end = Bound::Excluded(after);
+        }
+        KeyRange::new(start, end).rev()
+    } else {
+        if let Bound::Unbounded = start {
+            start = Bound::Excluded(after);
+        } else if let Bound::Included(from) | Bound::Excluded(from) = start
+            && after >= from
+        {
+            start = Bound::Excluded(after);
+        }
+        KeyRange::new(start, end)
+    }
+}
+
+impl Snapshot for TablesVersion {
+    fn position(&self) -> Lsn {
+        self.version.position()
+    }
+
+    fn replaced(&self) -> u64 {
+        0
+    }
+
+    fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, ReadError> {
+        if self.kind(table)? != TableKind::Records {
+            return Err(ReadError::Table(table));
+        }
+        out.clear();
+        match self.version.get_in_memory(table, key) {
+            Ok(Some(value)) => {
+                out.extend_from_slice(value);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(NotLoaded) => self.version.get(table, key, out).map_err(failed),
+        }
+    }
+
+    fn count(&self, table: TableId, key: &[u8], lanes: &mut [i128]) -> Result<bool, ReadError> {
+        let TableKind::Counters { .. } = self.kind(table)? else {
+            return Err(ReadError::Table(table));
+        };
+        match self.version.get_in_memory(table, key) {
+            Ok(Some(bytes)) => {
+                counter_lanes(bytes, lanes);
+                Ok(true)
+            }
+            Ok(None) => {
+                lanes.fill(0);
+                Ok(false)
+            }
+            Err(NotLoaded) => {
+                let mut bytes = Vec::new();
+                let found = self.version.get(table, key, &mut bytes).map_err(failed)?;
+                counter_lanes(&bytes, lanes);
+                Ok(found)
+            }
+        }
+    }
+
+    fn scan(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        after: Option<&[u8]>,
+        page: &mut Page,
+    ) -> Result<bool, ReadError> {
+        self.kind(table)?;
+        let range = match after {
+            Some(after) => past(range, after),
+            None => range,
+        };
+        if is_empty(&range) {
+            return Ok(true);
+        }
+        // The version's range cannot be stopped once it runs, so it is asked
+        // for no more records than the page has room for; past the page's
+        // bytes the rest are passed over, and the range is not at its end.
+        let room = page.max_records.saturating_sub(page.len());
+        let mut full = false;
+        let done = self
+            .version
+            .range(table, range, room, &mut |key, value| {
+                if !full && !page.push(key, value) {
+                    full = true;
+                }
+            })
+            .map_err(failed)?;
+        Ok(done && !full)
+    }
+
+    fn splits(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        parts: usize,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), ReadError> {
+        self.kind(table)?;
+        out.clear();
+        let parts = parts.max(1) as u128;
+        let mut rows: u128 = 0;
+        self.walk(table, range, &mut |_, _| rows += 1)?;
+        // The first key of each part after the first: the key at index
+        // `part * rows / parts`, once for each index.
+        let mut part: u128 = 1;
+        let mut index: u128 = 0;
+        self.walk(table, range, &mut |key, _| {
+            if part < parts && part * rows / parts == index {
+                if index > 0 {
+                    out.push(key.to_vec());
+                }
+                while part < parts && part * rows / parts <= index {
+                    part += 1;
+                }
+            }
+            index += 1;
+        })
+    }
+
+    fn estimate(&self, table: TableId, range: KeyRange<'_>) -> Result<Estimate, ReadError> {
+        self.kind(table)?;
+        let mut estimate = Estimate::default();
+        self.walk(table, range, &mut |key, value| {
+            estimate.rows += 1;
+            estimate.bytes += (key.len() + value.len()) as u64;
+        })?;
+        Ok(estimate)
     }
 }
 
