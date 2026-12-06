@@ -64,8 +64,7 @@ limits() {
     fuzz_h1_diff) echo 16384 60 2048 512 ;;
     fuzz_hcodec_diff) echo 4096 30 2048 256 ;;
     fuzz_cluster_message | fuzz_seal_envelope) echo 65536 30 2048 256 ;;
-    fuzz_quic_group) echo 2048 30 2048 128 ;;
-    fuzz_auth_token) echo 1024 30 2048 128 ;;
+    fuzz_quic_group | fuzz_auth_token) echo 2048 30 2048 128 ;;
     *) echo 32768 60 2048 512 ;;
   esac
 }
