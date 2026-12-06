@@ -358,14 +358,18 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// puts back is kept.
 ///
 /// The projection is given each fact through [`Projection::project_read`],
-/// with the view as it stands after every fact before it: the changes the
-/// step has gathered, over the store as committed. A read that fails fails
-/// the step as an error of the log does, whether or not the projection
-/// passed the error on: the step's changes are dropped, the follower keeps
-/// its place, and the next step is given the same records.
+/// with the view as it stands after every fact before it: the changes of
+/// the facts before it in its record and those the step has gathered from
+/// the records before, over the store as committed. A read that fails
+/// fails the step as an error of the log does, whether or not the
+/// projection passed the error on: the step's changes are dropped, the
+/// follower keeps its place, and the next step is given the same records.
 ///
-/// A step takes at most 1,024 records, and no more once their changes come
-/// to 4 MiB. Its checkpoint is the last record it took.
+/// A step takes at most 1,024 records, whose changes come to at most
+/// 4 MiB: a record that would take them past that is left to the next
+/// step, which projects it again, and a record whose changes alone pass it
+/// goes in a step of its own. A step's checkpoint is the last record it
+/// took.
 pub struct ViewFollower<A: App> {
     app: Arc<A>,
     name: String,
@@ -378,21 +382,24 @@ pub struct ViewFollower<A: App> {
     stored: Lsn,
     /// The changes of one fact.
     fact: ViewBatch,
-    /// The last change to each key in the records read so far: a value to
+    /// The changes of the record being projected, in the order the facts
+    /// asked for them: a value to put, or none to remove the key. They join
+    /// `changes` once the record is taken.
+    record: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The last change to each key in the records taken so far: a value to
     /// put, or none to remove the key.
     changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// The changes, as the store is given them.
     batch: ViewBatch,
     /// The most records a step takes.
     max: usize,
-    /// The bytes of changes after which a step takes no more records. They
-    /// are counted as the facts ask for them, as the map view counts a
-    /// batch: 8 bytes and the key and the value for a put, 4 bytes and the
-    /// key for a removal, and a key changed twice counts twice. A step's
-    /// batch is thus at most this and the changes of the last record it
-    /// took. The first record of a step is always taken, so one whose
-    /// changes alone pass this is committed all the same, in a step that
-    /// stops after it.
+    /// The most bytes of changes a step takes. They are counted as the
+    /// facts ask for them, as the map view counts a batch: 8 bytes and the
+    /// key and the value for a put, 4 bytes and the key for a removal, and
+    /// a key changed twice counts twice, so the batch the store is given is
+    /// no larger. A record that would take a step past this is left to the
+    /// next step, unless it is the step's first: a record whose changes
+    /// alone pass this is committed all the same, in a step of its own.
     max_bytes: usize,
     /// The most records the next step reads from the log: `max`, or, after
     /// a step that stopped at `max_bytes`, twice the records that step
@@ -424,6 +431,7 @@ impl<A: App> ViewFollower<A> {
             at,
             stored: at,
             fact: ViewBatch::new(),
+            record: Vec::new(),
             changes: BTreeMap::new(),
             batch: ViewBatch::new(),
             max: 1024,
@@ -450,6 +458,7 @@ impl<A: App> Follower for ViewFollower<A> {
         let app = &self.app;
         let projection = &mut self.projection;
         let one = &mut self.fact;
+        let record = &mut self.record;
         let changes = &mut self.changes;
         let store = &self.store;
         let max_bytes = self.max_bytes;
@@ -465,6 +474,9 @@ impl<A: App> Follower for ViewFollower<A> {
             }
             let view =
                 RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
+            // The record's changes are held apart until it is known to fit.
+            record.clear();
+            let mut asked = 0usize;
             for bytes in view.facts() {
                 let fact = app
                     .decode_fact(bytes)
@@ -474,6 +486,7 @@ impl<A: App> Follower for ViewFollower<A> {
                 // those of the facts before it.
                 one.clear();
                 let step = StepRead {
+                    record: record.as_slice(),
                     changes: &*changes,
                     store,
                     failed: RefCell::new(None),
@@ -487,13 +500,24 @@ impl<A: App> Follower for ViewFollower<A> {
                 }
                 done?;
                 for (key, value) in one.puts.drain(..) {
-                    gathered = gathered.saturating_add(8 + key.len() + value.len());
-                    changes.insert(key, Some(value));
+                    asked = asked.saturating_add(8 + key.len() + value.len());
+                    record.push((key, Some(value)));
                 }
                 for key in one.deletes.drain(..) {
-                    gathered = gathered.saturating_add(4 + key.len());
-                    changes.insert(key, None);
+                    asked = asked.saturating_add(4 + key.len());
+                    record.push((key, None));
                 }
+            }
+            // A record that would take the step past the bound is left to
+            // the next step, unless it is the first: then it goes alone.
+            if taken > 0 && gathered.saturating_add(asked) > max_bytes {
+                record.clear();
+                full = true;
+                return Ok(());
+            }
+            gathered = gathered.saturating_add(asked);
+            for (key, change) in record.drain(..) {
+                changes.insert(key, change);
             }
             taken += 1;
             last_taken = lsn;
@@ -539,10 +563,12 @@ impl<A: App> Follower for ViewFollower<A> {
 }
 
 /// The view as a projection reads it in a step of its follower: the changes
-/// the step has gathered from the facts before, over the store as
-/// committed. It is made on the stack for each fact, and costs nothing
-/// until it is read.
+/// of the facts before in the same record, over those the step has taken
+/// from the records before, over the store as committed. It is made on the
+/// stack for each fact, and costs nothing until it is read.
 struct StepRead<'a> {
+    /// The changes of the record so far, in order: the last for a key wins.
+    record: &'a [(Vec<u8>, Option<Vec<u8>>)],
     changes: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     store: &'a SharedView,
     /// The first error a read of the store met. It fails the step.
@@ -553,6 +579,10 @@ impl ViewRead for StepRead<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         // A change the step holds is newer than anything committed: a put
         // gives its value, and a removal says that the key is not there.
+        // The record's own changes are searched from the newest.
+        if let Some((_, change)) = self.record.iter().rev().find(|(k, _)| k.as_slice() == key) {
+            return Ok(change.clone());
+        }
         if let Some(change) = self.changes.get(key) {
             return Ok(change.clone());
         }
