@@ -59,7 +59,9 @@ mod imp {
         open_posting: [Option<Posting>; 3],
         posted: [BTreeSet<(u32, u32, u16)>; 3],
         buffers_posted: [u64; 3],
+        buffers_completed: [u64; 3],
         credits_reported: [u64; 3],
+        reads_seen: u64,
         readers: [Reader; 3],
         open_seals: [RecordingSeal; 3],
         shadow_seals: [RecordingSeal; 3],
@@ -127,7 +129,9 @@ mod imp {
                 open_posting,
                 posted,
                 buffers_posted,
+                buffers_completed: [0; 3],
                 credits_reported: [0; 3],
+                reads_seen: 0,
                 readers,
                 open_seals,
                 shadow_seals,
@@ -144,6 +148,11 @@ mod imp {
             for reader in &mut self.readers {
                 reader.end();
             }
+        }
+
+        fn is_live_posted(&self, slot: u16, generation: u32, qp_num: u32, buffer: u16) -> bool {
+            let idx = usize::from(slot);
+            idx < 3 && self.posted[idx].contains(&(generation, qp_num, buffer))
         }
 
         fn sync_posted(&mut self, idx: usize) {
@@ -193,14 +202,26 @@ mod imp {
 
                         let bytes = filled.bytes();
                         assert_eq!(bytes.len(), comp.byte_len() as usize);
+                        self.buffers_completed[idx] += 1;
+                        assert!(
+                            self.buffers_completed[idx] <= self.buffers_posted[idx],
+                            "completed receives exceeded buffers posted"
+                        );
                         let immediate = filled.immediate();
                         let was_ended = self.session_ended;
                         let prev_credits = self.readers[idx].credits();
 
+                        let use_in_place = self.reads_seen & 1 == 1;
+                        self.reads_seen += 1;
                         let seal_arg = self
                             .sealed
                             .then_some(&mut self.open_seals[idx] as &mut dyn Seal);
-                        let result = self.readers[idx].read(bytes, immediate, seal_arg);
+                        let result = if use_in_place {
+                            let mut copy = bytes.to_vec();
+                            self.readers[idx].read_in_place(&mut copy, immediate, seal_arg)
+                        } else {
+                            self.readers[idx].read(bytes, immediate, seal_arg)
+                        };
 
                         let mut failed = false;
                         match result {
@@ -244,6 +265,10 @@ mod imp {
                                 self.buffers_posted[idx] += 1;
                                 self.credits_reported[idx] += 1;
                                 assert!(
+                                    self.credits_reported[idx] <= self.buffers_completed[idx],
+                                    "credits reported exceeded completed receives"
+                                );
+                                assert!(
                                     self.credits_reported[idx] <= self.buffers_posted[idx],
                                     "credits reported exceeded buffers posted"
                                 );
@@ -285,6 +310,8 @@ mod imp {
                 }
             }
             for idx in 0..3 {
+                assert!(self.credits_reported[idx] <= self.buffers_completed[idx]);
+                assert!(self.buffers_completed[idx] <= self.buffers_posted[idx]);
                 assert!(self.credits_reported[idx] <= self.buffers_posted[idx]);
                 assert!(self.readers[idx].credits() <= CREDIT_MASK);
             }
@@ -442,6 +469,7 @@ mod imp {
         let seed = u64::from(input.u32());
 
         let mut h = Harness::new(sealed, session_low, PEER, max_message, seed, interleave);
+        let mut buf = [0u8; 2048];
 
         for _ in 0..MAX_STEPS {
             if input.is_empty() {
@@ -470,18 +498,35 @@ mod imp {
                     let override_wr_id = wrong_gen.then(|| input.u64());
                     let payload = input.piece();
 
-                    if let Some(posting) = h.open_posting[idx] {
-                        let _ = h.fabric.inject_receive(
-                            posting.qp_num,
-                            payload,
-                            ReceiveSpec {
-                                byte_len,
-                                immediate,
-                                status,
-                                override_wr_id,
-                                override_qp_num,
-                            },
-                        );
+                    if let Some(posting) = h.open_posting[idx]
+                        && let Some(front_wr_id) = h.fabric.front_recv_wr_id(posting.qp_num)
+                    {
+                        let eff_wr_id = override_wr_id.unwrap_or(front_wr_id);
+                        let eff_qp = override_qp_num.unwrap_or(posting.qp_num);
+                        let eff_id = WorkId::unpack(eff_wr_id);
+                        // Do not forge a completion aliasing a different live posted
+                        // receive buffer that the stand-in has not dequeued.
+                        let aliases_other_live = (eff_wr_id != front_wr_id
+                            || eff_qp != posting.qp_num)
+                            && h.is_live_posted(
+                                eff_id.slot,
+                                eff_id.generation,
+                                eff_qp,
+                                eff_id.buffer,
+                            );
+                        if !aliases_other_live {
+                            let _ = h.fabric.inject_receive(
+                                posting.qp_num,
+                                payload,
+                                ReceiveSpec {
+                                    byte_len,
+                                    immediate,
+                                    status,
+                                    override_wr_id,
+                                    override_qp_num,
+                                },
+                            );
+                        }
                     }
                     h.poll_all(repost);
                 }
@@ -494,22 +539,26 @@ mod imp {
                     let receive = input.bool();
                     let byte_len = input.u32();
                     let immediate = input.bool().then(|| input.u32());
-                    h.fabric.inject_completion(
-                        h.owner.cq(),
-                        CompletionSpec {
-                            wr_id: WorkId {
-                                generation,
-                                slot,
-                                buffer,
-                            }
-                            .pack(),
-                            status,
-                            qp_num,
-                            receive,
-                            byte_len,
-                            immediate,
-                        },
-                    );
+                    // Only inject synthetic completions that do not falsely complete a
+                    // receive buffer still held posted inside the stand-in.
+                    if !h.is_live_posted(slot, generation, qp_num, buffer) {
+                        h.fabric.inject_completion(
+                            h.owner.cq(),
+                            CompletionSpec {
+                                wr_id: WorkId {
+                                    generation,
+                                    slot,
+                                    buffer,
+                                }
+                                .pack(),
+                                status,
+                                qp_num,
+                                receive,
+                                byte_len,
+                                immediate,
+                            },
+                        );
+                    }
                     h.poll_all(repost);
                 }
                 OP_REOPEN_PAIR => {
@@ -529,7 +578,6 @@ mod imp {
                     if h.writers[idx].is_closed() {
                         continue;
                     }
-                    let mut buf = vec![0u8; 2048];
                     let seal_arg = h.sealed.then_some(&mut h.send_seals[idx] as &mut dyn Seal);
 
                     let written = match kind {
@@ -745,7 +793,7 @@ mod imp {
             for lane in Lane::ALL {
                 let mut w = Writer::new(SESSION_LOW, lane, sealed);
                 let mut seal = RecordingSeal::unrecorded(TEST_KEY ^ lane.as_u8() as u64, EPOCH_LEN);
-                let mut buf = vec![0u8; 128];
+                let mut buf = [0u8; 128];
 
                 let wp = w
                     .write_probe(
@@ -826,14 +874,21 @@ mod imp {
         }
 
         // 2. Empty (0 B) and short (1..=47 B) SENDs under every kind of immediate value.
+        let short_fill = [0x55u8; 47];
         for sealed in [false, true] {
             for kind in Kind::ALL {
                 for len in [0usize, 1, 15, 31, 32, 33, 47] {
                     let mut s = Script::new();
                     seed_header(&mut s, sealed, false, 1024, len as u32);
                     let imm = Immediate::new(kind, 1).pack();
-                    let short = vec![0x55u8; len];
-                    push_inject_receive(&mut s, Lane::Protocol, true, Some(imm), None, &short);
+                    push_inject_receive(
+                        &mut s,
+                        Lane::Protocol,
+                        true,
+                        Some(imm),
+                        None,
+                        &short_fill[..len],
+                    );
                     out.push(s.build());
                 }
             }
@@ -847,7 +902,7 @@ mod imp {
             let mut seal = RecordingSeal::unrecorded(TEST_KEY, EPOCH_LEN);
             let msg = make_peer_message(PEER, 32, 0x77);
             let mut cursor = Cursor::default();
-            let mut buf = vec![0u8; 128];
+            let mut buf = [0u8; 128];
             let wr = w
                 .write_data(
                     core::slice::from_ref(&msg),
@@ -874,7 +929,7 @@ mod imp {
             seed_header(&mut s, sealed, false, 1024, 15);
             let mut w = Writer::new(SESSION_LOW, Lane::Control, sealed);
             let mut seal = RecordingSeal::unrecorded(TEST_KEY ^ 1, EPOCH_LEN);
-            let mut buf = vec![0u8; 64];
+            let mut buf = [0u8; 64];
             let wr = w
                 .write_credit_only(&mut buf, 4, sealed.then_some(&mut seal as &mut dyn Seal))
                 .expect("credit only");
@@ -1020,5 +1075,53 @@ mod tests {
         run(&[0]);
         run(&[1]);
         run(&[0xff; 64]);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn forged_completion_matching_live_posted_buffer_does_not_panic() {
+        use crate::input::Script;
+        use zr_io::rdma::buffers::WorkId;
+
+        // Mutate the last seed's injected qp_num from 99 to live pair numbers (1 and 4).
+        let mut last = seeds().pop().expect("seed corpus non-empty");
+        let needle = 99u32.to_le_bytes();
+        let pos = last
+            .windows(4)
+            .position(|w| w == needle)
+            .expect("seed contains qp_num 99");
+        for live_qp in [1u32, 4] {
+            last[pos..pos + 4].copy_from_slice(&live_qp.to_le_bytes());
+            run(&last);
+        }
+
+        // Direct OP_INJECT_COMPLETION matching live posted (gen=1, slot=0, buf=0, qp=1) with repost.
+        let mut s = Script::new();
+        s.byte(0).u16(1024).u32(1);
+        s.byte(1) // OP_INJECT_COMPLETION
+            .byte(0)
+            .byte(1) // repost = true
+            .u32(1) // generation 1
+            .u16(0) // slot 0
+            .u16(0) // buffer 0
+            .u32(1) // qp_num 1
+            .byte(0) // status = success
+            .byte(1) // receive = true
+            .u32(32)
+            .byte(0);
+        // OP_INJECT_RECEIVE overriding wr_id to live buffer 1 while buffer 0 is at the front.
+        let buf1 = WorkId {
+            generation: 1,
+            slot: 0,
+            buffer: 1,
+        }
+        .pack();
+        s.byte(0) // OP_INJECT_RECEIVE
+            .byte(0)
+            .byte(1) // repost = true
+            .byte(16) // wrong_gen = true
+            .u64(buf1)
+            .piece(&[0u8; 32]);
+        run(&s.build());
     }
 }

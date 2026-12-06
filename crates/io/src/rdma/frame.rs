@@ -435,6 +435,18 @@ impl SendCounter {
         Ok(number)
     }
 
+    /// Checks that the counter is open and has at least one number left without
+    /// consuming it.
+    fn ensure_open(&self) -> Result<(), CounterClosed> {
+        if self.closed {
+            return Err(CounterClosed::SessionEnded);
+        }
+        if self.next.is_none() {
+            return Err(CounterClosed::Exhausted);
+        }
+        Ok(())
+    }
+
     /// Marks the session ended after a failed post. No further numbers can be drawn.
     pub fn fail_post(&mut self) {
         self.closed = true;
@@ -727,13 +739,16 @@ impl Writer {
         if cursor.message >= messages.len() {
             return Err(WriteError::NoData);
         }
-        // Validate the current message before drawing a SEND number.
+        // Validate the current message and counter state before copying bytes or drawing a number.
         let first = messages[cursor.message].as_ref();
         validate_message(first)?;
-        let first_framed = MESSAGE_LEN_PREFIX + first.len();
+        let first_framed = MESSAGE_LEN_PREFIX
+            .checked_add(first.len())
+            .ok_or(WriteError::MessageTooLarge)?;
         if cursor.offset >= first_framed {
             return Err(WriteError::BadCursor);
         }
+        self.counter.ensure_open()?;
 
         let cap = available - overhead;
         let payload_buf = &mut buf[HEADER_LEN..HEADER_LEN + cap];
@@ -745,7 +760,9 @@ impl Writer {
             let msg = messages[temp.message].as_ref();
             validate_message(msg)?;
             let len_bytes = (msg.len() as u32).to_le_bytes();
-            let framed_len = MESSAGE_LEN_PREFIX + msg.len();
+            let framed_len = MESSAGE_LEN_PREFIX
+                .checked_add(msg.len())
+                .ok_or(WriteError::MessageTooLarge)?;
             if temp.offset >= framed_len {
                 return Err(WriteError::BadCursor);
             }
@@ -1266,7 +1283,7 @@ impl Reader {
 
     /// Creates a reader expecting `start` as its next SEND number, for tests.
     #[cfg(test)]
-    const fn starting_at(
+    fn starting_at(
         session_low: u32,
         lane: Lane,
         sealed: bool,
@@ -1894,7 +1911,7 @@ mod tests {
     fn no_key_and_nonce_pair_repeats() {
         let mut writer = Writer::new(0x0102_0304, Lane::Protocol, true);
         let mut seal = RecordingSeal::new(0x55aa_55aa, 64);
-        let mut buf = vec![0u8; 256];
+        let mut buf = [0u8; 256];
         let msg = message_from(2, 32, 0x77);
         let messages = [msg];
 
@@ -2059,7 +2076,7 @@ mod tests {
 
         // Case 1: Sealed session given an unsealed fragment with a valid CRC (>= 48 B).
         let mut unsealed_writer = Writer::new(SESSION, Lane::Protocol, false);
-        let mut buf = vec![0u8; 256];
+        let mut buf = [0u8; 256];
         let mut cursor = Cursor::default();
         let w = unsealed_writer
             .write_data(core::slice::from_ref(&msg), &mut cursor, &mut buf, 9, None)
@@ -2154,7 +2171,7 @@ mod tests {
         let mut sw = Writer::new(SESSION, Lane::Protocol, true);
         let mut send_seal = RecordingSeal::new(0x1234, 64);
         let mut recv_seal = RecordingSeal::new(0x1234, 64);
-        let mut buf = vec![0u8; 256];
+        let mut buf = [0u8; 256];
         let wc = sw
             .write_credit_only(&mut buf, 12, Some(&mut send_seal))
             .unwrap();
@@ -2403,7 +2420,7 @@ mod tests {
             let mut rs = RecordingSeal::new(0x3141, 4);
 
             // Force splits inside both the 4-byte length prefix and message body.
-            let msgs = vec![
+            let msgs = [
                 message_from(9, 15, 0x01),
                 message_from(9, 16, 0x02),
                 message_from(9, 97, 0x03),

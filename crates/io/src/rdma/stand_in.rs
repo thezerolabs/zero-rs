@@ -30,12 +30,13 @@
 //!   pair still uses its protection domain and panicking if a registered
 //!   [`Region`] is dropped without being deregistered first.
 //!
-//! # `unsafe` blocks in this module
+//! # `unsafe` code in this module
 //!
 //! Compiled only under `feature = "rdma-stand-in"`:
-//! 1. `copy_from_send_span`: copies bytes out of a [`SendRequest`]'s span during
-//!    `post_send` while its borrow holds.
-//! 2. `write_to_recv_span`: copies delivered bytes into a posted
+//! 1. `copy_from_send_span` (`unsafe fn`, called once in `StandIn::post_send`):
+//!    copies bytes out of a [`SendRequest`]'s span while its borrow holds.
+//! 2. `write_to_recv_span` (`unsafe fn`, called once in
+//!    `FabricInner::write_into_held_recv`): copies delivered bytes into a posted
 //!    [`RecvRequest`]'s span inside a live `Access::LocalWrite` region before
 //!    emitting its completion.
 //!
@@ -98,21 +99,31 @@ struct PostedSpan(Span);
 unsafe impl Send for PostedSpan {}
 
 /// Copies `span.len` bytes out of a [`SendRequest`]'s span during `post_send`.
-fn copy_from_send_span(span: Span) -> Vec<u8> {
+///
+/// # Safety
+///
+/// `span.at` must be valid for reads of `span.len` initialized bytes for the
+/// duration of this call, with no concurrent mutable access.
+unsafe fn copy_from_send_span(span: Span) -> Vec<u8> {
     let len = span.len as usize;
     let mut out = vec![0u8; len];
     if len > 0 {
-        // SAFETY: `span.at` points to `len` initialized bytes that remain valid
-        // for the duration of `post_send`, guaranteed by `SendRequest`'s
-        // lifetime borrow of either a registered send buffer or an inline
-        // slice. `out` is a freshly allocated, disjoint heap buffer.
+        // SAFETY: The caller guarantees `span.at` is readable for `len`
+        // initialized bytes for this call, and `out` is a freshly allocated,
+        // disjoint heap buffer.
         unsafe { ptr::copy_nonoverlapping(span.at.as_ptr(), out.as_mut_ptr(), len) };
     }
     out
 }
 
-/// Writes `data` into a verified posted receive [`Span`].
-fn write_to_recv_span(span: PostedSpan, data: &[u8]) {
+/// Writes `data` into a verified posted receive `Span`.
+///
+/// # Safety
+///
+/// `span.0.at` must point to at least `span.0.len` bytes inside a live
+/// registered `Access::LocalWrite` region whose buffer is currently posted,
+/// with no concurrent shared or mutable reference on the owner side.
+unsafe fn write_to_recv_span(span: PostedSpan, data: &[u8]) {
     assert!(
         data.len() <= span.0.len as usize,
         "cannot write {} bytes into posted receive buffer of {} bytes",
@@ -120,12 +131,18 @@ fn write_to_recv_span(span: PostedSpan, data: &[u8]) {
         span.0.len
     );
     if !data.is_empty() {
+        let src_start = data.as_ptr().addr();
+        let src_end = src_start + data.len();
+        let dst_start = span.0.at.addr().get();
+        let dst_end = dst_start + data.len();
+        assert!(
+            src_end <= dst_start || dst_end <= src_start,
+            "source [{src_start:#x}..{src_end:#x}) overlaps destination [{dst_start:#x}..{dst_end:#x})"
+        );
         // SAFETY: The caller verified under the fabric mutex that `span.0` lies
-        // inside a live registered `Access::LocalWrite` region and corresponds
-        // to a receive buffer that is currently posted (never completed,
-        // flushed, or destroyed), so no shared or mutable slice to these bytes
-        // exists on the owner side. `data` is a separate buffer owned by the
-        // fabric or caller, so the two ranges do not overlap.
+        // inside a live registered `Access::LocalWrite` region and is currently
+        // posted with no aliasing references, and the check above guarantees
+        // `data` and `span.0.at` do not overlap.
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), span.0.at.as_ptr(), data.len()) };
     }
 }
@@ -527,9 +544,7 @@ struct RegionEntry {
 }
 
 struct ContextEntry {
-    name: String,
     device_index: usize,
-    closed: bool,
     async_events: VecDeque<AsyncEvent>,
 }
 
@@ -717,13 +732,14 @@ struct FabricInner {
     cqs: Vec<CqEntry>,
     qps: Vec<QpEntry>,
     regions: BTreeMap<u32, RegionEntry>,
-    next_lkey: u32,
+    next_lkey: Option<u32>,
     /// Currently posted receive buffer address ranges `(start, end)` to reject
     /// double-posting and verify every write hits a posted buffer.
     posted_ranges: BTreeSet<(usize, usize)>,
-    /// Regions held alive after a refused or failed deregistration so their
-    /// memory stays mapped until the fabric itself drops.
-    kept_regions: Vec<Region>,
+    /// Memory backing regions whose deregistration was refused or failed, held
+    /// directly without `Region`'s `Arc` back-reference so dropping the fabric
+    /// leaves no reference cycle.
+    kept_memories: Vec<Memory>,
     /// Queue pairs held alive after a failed destroy.
     kept_qps: Vec<Qp>,
 }
@@ -745,9 +761,9 @@ impl FabricInner {
             cqs: Vec::new(),
             qps: Vec::new(),
             regions: BTreeMap::new(),
-            next_lkey: 1,
+            next_lkey: Some(1),
             posted_ranges: BTreeSet::new(),
-            kept_regions: Vec::new(),
+            kept_memories: Vec::new(),
             kept_qps: Vec::new(),
         }
     }
@@ -839,7 +855,11 @@ impl FabricInner {
             .expect("cannot write bytes into a zero-byte receive marker");
         let _ = self.verify_span(pd_id, posted.0, true);
         self.remove_posted_range(posted.0);
-        write_to_recv_span(posted, data);
+        // SAFETY: `verify_span` confirmed `posted.0` lies in a live registered
+        // `Access::LocalWrite` region (whose `Region::drop` clears `registered`
+        // before freeing `Memory`), and `remove_posted_range` confirmed the
+        // buffer was posted and not yet completed, flushed, or destroyed.
+        unsafe { write_to_recv_span(posted, data) };
     }
 
     fn advance_inbound(&mut self, to_qp: u32) {
@@ -874,7 +894,10 @@ impl FabricInner {
     }
 
     fn deliver_raw_now(&mut self, qp_num: u32, bytes: &[u8], spec: ReceiveSpec) -> bool {
-        let Some(qp) = self.qps.get_mut(qp_num as usize - 1) else {
+        let Some(qp) = qp_num
+            .checked_sub(1)
+            .and_then(|i| self.qps.get_mut(i as usize))
+        else {
             return false;
         };
         if qp.destroyed || qp.recv.front().is_none_or(|r| r.span.is_none()) {
@@ -924,7 +947,7 @@ impl FabricInner {
                 (peer, from.cq_id)
             };
 
-            let Some(to) = self.qps.get(to_qp as usize - 1) else {
+            let Some(to) = to_qp.checked_sub(1).and_then(|i| self.qps.get(i as usize)) else {
                 break;
             };
             if to.destroyed || to.state == IBV_QPS_ERR {
@@ -1063,8 +1086,8 @@ impl FabricInner {
             if !is_err {
                 continue;
             }
-            let recv_items: Vec<HeldRecv> = self.qps[idx].recv.drain(..).collect();
-            let send_items: Vec<PendingSend> = self.qps[idx].send.drain(..).collect();
+            let recv_items = core::mem::take(&mut self.qps[idx].recv);
+            let send_items = core::mem::take(&mut self.qps[idx].send);
             if recv_items.is_empty() && send_items.is_empty() {
                 continue;
             }
@@ -1108,7 +1131,9 @@ impl FabricInner {
 
             if hold {
                 let held = &mut self.qps[idx].held_flushes;
-                held.extend(markers);
+                for comp in markers.into_iter().rev() {
+                    held.push_front(comp);
+                }
                 held.extend(data_flushes);
             } else {
                 let cq = &mut self.cqs[cq_id as usize - 1];
@@ -1313,7 +1338,9 @@ impl Fabric {
     /// Puts `qp_num` into the error state and queues flushes according to [`Faults`].
     pub fn fail_qp(&self, qp_num: u32) {
         let mut inner = self.lock();
-        if let Some(qp) = inner.qps.get_mut(qp_num as usize - 1)
+        if let Some(qp) = qp_num
+            .checked_sub(1)
+            .and_then(|i| inner.qps.get_mut(i as usize))
             && !qp.destroyed
         {
             qp.state = IBV_QPS_ERR;
@@ -1341,6 +1368,22 @@ impl Fabric {
         self.lock().cqs[cq.id as usize - 1].push_injected(comp);
     }
 
+    /// Returns the `wr_id` of the oldest posted data receive buffer on `qp_num`,
+    /// or `None` if `qp_num` is invalid, destroyed, empty, or starts with a marker.
+    pub fn front_recv_wr_id(&self, qp_num: u32) -> Option<u64> {
+        let inner = self.lock();
+        let qp = qp_num
+            .checked_sub(1)
+            .and_then(|i| inner.qps.get(i as usize))?;
+        if qp.destroyed {
+            return None;
+        }
+        qp.recv
+            .front()
+            .filter(|r| r.span.is_some())
+            .map(|r| r.wr_id)
+    }
+
     /// Immediately writes `bytes` into the oldest posted receive buffer of
     /// `qp_num` and emits its completion according to `spec`.
     ///
@@ -1363,11 +1406,15 @@ impl Fabric {
     /// Releases previously held flush completions for `qp_num` into its completion queue.
     pub fn release_flushes(&self, qp_num: u32) -> usize {
         let mut inner = self.lock();
-        let cq_id = inner.qps[qp_num as usize - 1].cq_id;
-        let held: Vec<Completion> = inner.qps[qp_num as usize - 1]
-            .held_flushes
-            .drain(..)
-            .collect();
+        let Some(idx) = qp_num
+            .checked_sub(1)
+            .map(|i| i as usize)
+            .filter(|&i| i < inner.qps.len())
+        else {
+            return 0;
+        };
+        let cq_id = inner.qps[idx].cq_id;
+        let held = core::mem::take(&mut inner.qps[idx].held_flushes);
         let count = held.len();
         let cq = &mut inner.cqs[cq_id as usize - 1];
         for comp in held {
@@ -1474,6 +1521,9 @@ impl Drop for Region {
                     .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = inner.regions.get_mut(&self.lkey) {
+                    entry.registered = false;
+                }
                 inner.events.push(Event::UnmapBeforeDeregister(self.lkey));
                 inner.faults.strict_unmap
             };
@@ -1499,7 +1549,6 @@ pub struct Channel {
 pub struct Cq {
     id: u32,
     ctx_id: u32,
-    channel_id: u32,
 }
 
 /// A simulated reliable-connected queue pair.
@@ -1534,7 +1583,7 @@ impl Verbs for StandIn {
         let Some(idx) = inner.devices.iter().position(|d| d.name == device) else {
             return Err(Refused::Failed(Failed::new(
                 "ibv_open_device",
-                libc::ENOENT,
+                libc::ENODEV,
             )));
         };
         if let Some(bad) = inner.devices[idx].bad_context {
@@ -1543,9 +1592,7 @@ impl Verbs for StandIn {
             return Err(Refused::Unavailable(why));
         }
         inner.contexts.push(ContextEntry {
-            name: device.to_owned(),
             device_index: idx,
-            closed: false,
             async_events: VecDeque::new(),
         });
         Ok(Context {
@@ -1623,8 +1670,11 @@ impl Verbs for StandIn {
         access: Access,
     ) -> Result<Region, (Memory, Failed)> {
         let mut inner = self.lock();
-        let lkey = inner.next_lkey;
-        inner.next_lkey += 1;
+        let Some(lkey) = inner.next_lkey else {
+            return Err((memory, Failed::new("ibv_reg_mr", libc::ENOMEM)));
+        };
+        // Never wrap to 0, which is reserved as the inline SEND sentinel.
+        inner.next_lkey = lkey.checked_add(1);
         inner.regions.insert(
             lkey,
             RegionEntry {
@@ -1679,7 +1729,6 @@ impl Verbs for StandIn {
         Ok(Cq {
             id: inner.cqs.len() as u32,
             ctx_id: context.id,
-            channel_id: channel.id,
         })
     }
 
@@ -1793,6 +1842,13 @@ impl Verbs for StandIn {
             );
             let is_marker = request.span().is_none();
             if fails_at == Some(recv_len) || recv_len == room || (is_marker && marker_fails) {
+                if index > 0 {
+                    if inner.qps[qp.qp_num as usize - 1].state == IBV_QPS_ERR {
+                        inner.flush_error_qps();
+                    } else {
+                        inner.advance_inbound(qp.qp_num);
+                    }
+                }
                 return Err(PostFailed {
                     posted: index,
                     failed: Failed::new("ibv_post_recv", libc::ENOMEM),
@@ -1881,7 +1937,11 @@ impl Verbs for StandIn {
                     } else {
                         let _ = inner.verify_span(qp.pd_id, span, false);
                     }
-                    Some(copy_from_send_span(span))
+                    // SAFETY: `span` is borrowed by `request` for the duration
+                    // of `post_send` (either an inline slice or a verified span
+                    // inside a live registered region) and holds `span.len`
+                    // initialized bytes with no concurrent mutable access.
+                    Some(unsafe { copy_from_send_span(span) })
                 }
             };
             let entry = &mut inner.qps[qp.qp_num as usize - 1];
@@ -1961,9 +2021,9 @@ impl Verbs for StandIn {
         let keep_stale = inner.faults.keep_destroyed_completions;
         let entry = &mut inner.qps[qp_num as usize - 1];
         entry.destroyed = true;
-        let leftover_recv: Vec<HeldRecv> = entry.recv.drain(..).collect();
-        let leftover_send: Vec<PendingSend> = entry.send.drain(..).collect();
-        let held_flushes: Vec<Completion> = entry.held_flushes.drain(..).collect();
+        let leftover_recv = core::mem::take(&mut entry.recv);
+        let leftover_send = core::mem::take(&mut entry.send);
+        let held_flushes = core::mem::take(&mut entry.held_flushes);
         entry.pending_raw.clear();
 
         if keep_stale {
@@ -2041,13 +2101,17 @@ impl Verbs for StandIn {
         {
             inner.events.push(Event::RefusedInUse("ibv_dereg_mr"));
             region.kept = true;
-            inner.kept_regions.push(region);
+            if let Some(memory) = region.memory.take() {
+                inner.kept_memories.push(memory);
+            }
             return Err(Kept::InUse);
         }
         if inner.faults.dereg_fails {
             inner.events.push(Event::RefusedFailed("ibv_dereg_mr"));
             region.kept = true;
-            inner.kept_regions.push(region);
+            if let Some(memory) = region.memory.take() {
+                inner.kept_memories.push(memory);
+            }
             return Err(Kept::Failed(Failed::new("ibv_dereg_mr", libc::EBUSY)));
         }
         if let Some(entry) = inner.regions.get_mut(&region.lkey) {
@@ -2098,7 +2162,6 @@ impl Verbs for StandIn {
             inner.events.push(Event::RefusedInUse("ibv_close_device"));
             return Err(Kept::InUse);
         }
-        inner.contexts[context.id as usize - 1].closed = true;
         inner.events.push(Event::Close(context.name));
         Ok(())
     }
@@ -3274,5 +3337,168 @@ mod tests {
                 Err(Refused::Unavailable(Unavailable::LayoutCheck(_)))
             ));
         }
+    }
+
+    #[test]
+    fn dropping_an_unregistered_region_prevents_subsequent_writes() {
+        let fabric = Fabric::new(201);
+        fabric.with_faults(|f| f.strict_unmap = false);
+        let v = fabric.stand_in();
+        let ctx = v.open("sim0").unwrap();
+        let pd = v.alloc_pd(&ctx).unwrap();
+        let ch = v.create_channel(&ctx).unwrap();
+        let cq = v.create_cq(&ctx, &ch, 16).unwrap();
+        let qp = v
+            .create_qp(
+                &pd,
+                &cq,
+                Depths {
+                    send: 2,
+                    recv: 2,
+                    inline: 64,
+                },
+            )
+            .unwrap();
+        let mem = v.memory(FRAGMENT as usize).unwrap();
+        let Ok(reg) = v.register(&pd, mem, Access::LocalWrite) else {
+            panic!("register failed");
+        };
+        let req = RecvRequest::buffer(1, &reg, 0, FRAGMENT);
+        v.post_recv(&qp, &[req]).unwrap();
+        assert_eq!(fabric.mapped_regions(), 1);
+
+        // Drop the region without deregistering while a receive is still posted into it.
+        drop(reg);
+        assert_eq!(fabric.mapped_regions(), 0);
+        assert!(fabric.events().contains(&Event::UnmapBeforeDeregister(1)));
+
+        // Delivering into that receive must panic at verify_span before writing freed memory.
+        let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = fabric.inject_receive(v.qp_num(&qp), &[0xAB; 16], ReceiveSpec::default());
+        }))
+        .is_err();
+        assert!(panicked);
+
+        v.destroy_qp(qp).unwrap();
+        v.destroy_cq(cq).unwrap();
+        v.destroy_channel(ch).unwrap();
+        v.dealloc_pd(pd).unwrap();
+        v.close(ctx).unwrap();
+    }
+
+    #[test]
+    fn zero_qp_num_does_not_underflow() {
+        let fabric = Fabric::new(202);
+        assert_eq!(
+            fabric.stand_in().open("missing").err(),
+            Some(Refused::Failed(Failed::new(
+                "ibv_open_device",
+                libc::ENODEV
+            )))
+        );
+        assert!(!fabric.inject_receive(0, &[1, 2, 3], ReceiveSpec::default()));
+        assert_eq!(fabric.front_recv_wr_id(0), None);
+        assert_eq!(fabric.release_flushes(0), 0);
+        fabric.fail_qp(0);
+
+        let mut owner = Owner::open(fabric.stand_in(), "sim0", 1).unwrap();
+        let slot = owner.add_slot(SMALL).unwrap();
+        let pair = owner.create_pair(slot).unwrap();
+        owner
+            .connect(
+                slot,
+                1,
+                10,
+                Peer {
+                    qp_num: 0,
+                    psn: 20,
+                    mtu: MTU_1024,
+                    route: Route::Lid(1),
+                },
+            )
+            .unwrap();
+        owner.post_small(slot, &[0x55; 16], Some(7)).unwrap();
+        assert_eq!(fabric.qp_held(pair.qp_num).1, 1);
+    }
+
+    #[test]
+    fn partial_post_recv_failure_advances_waiting_inbound_send() {
+        let fabric = Fabric::new(203);
+        let v = fabric.stand_in();
+        let ctx = v.open("sim0").unwrap();
+        let pd = v.alloc_pd(&ctx).unwrap();
+        let ch = v.create_channel(&ctx).unwrap();
+        let cq = v.create_cq(&ctx, &ch, 16).unwrap();
+        let qp = v
+            .create_qp(
+                &pd,
+                &cq,
+                Depths {
+                    send: 2,
+                    recv: 4,
+                    inline: 64,
+                },
+            )
+            .unwrap();
+        let qp_num = v.qp_num(&qp);
+        let mem = v.memory(2 * FRAGMENT as usize).unwrap();
+        let Ok(reg) = v.register(&pd, mem, Access::LocalWrite) else {
+            panic!("register failed");
+        };
+
+        // Queue an inbound send before any receive is posted (waits in RNR).
+        fabric.queue_inbound(
+            qp_num,
+            vec![0xCD; 24],
+            ReceiveSpec {
+                immediate: Some(42),
+                ..ReceiveSpec::default()
+            },
+        );
+        let mut out = [Completion::EMPTY; 4];
+        assert_eq!(v.poll(&cq, &mut out).unwrap(), 0);
+
+        // Fail at the second receive in a 2-request batch: the first still advances inbound.
+        fabric.with_faults(|f| f.recv_fails_at = Some(1));
+        let r0 = RecvRequest::buffer(10, &reg, 0, FRAGMENT);
+        let r1 = RecvRequest::buffer(11, &reg, FRAGMENT as usize, FRAGMENT);
+        let err = v.post_recv(&qp, &[r0, r1]).unwrap_err();
+        assert_eq!(err.posted, 1);
+        assert_eq!(v.poll(&cq, &mut out).unwrap(), 1);
+        assert_eq!(out[0].wr_id(), 10);
+        assert_eq!(out[0].byte_len(), 24);
+        assert_eq!(out[0].immediate(), Some(42));
+
+        v.destroy_qp(qp).unwrap();
+        v.destroy_cq(cq).unwrap();
+        v.destroy_channel(ch).unwrap();
+        let _mem = v.deregister(reg).unwrap();
+        v.dealloc_pd(pd).unwrap();
+        v.close(ctx).unwrap();
+    }
+
+    #[test]
+    fn held_flushes_keep_later_markers_ahead_of_data_flushes() {
+        let fabric = Fabric::new(204);
+        fabric.with_faults(|f| {
+            f.hold_flushes = true;
+            f.marker_ahead_of_flush = true;
+        });
+        let mut owner = Owner::open(fabric.stand_in(), "sim0", 1).unwrap();
+        let slot = owner.add_slot(SMALL).unwrap();
+        let pair = owner.create_pair(slot).unwrap();
+        owner.post_receives(slot).unwrap();
+        owner.close(slot);
+        let handed = Instant::now();
+        owner.hand_over(slot, pair.generation, handed).unwrap();
+        fabric.with_faults(|f| f.hold_flushes = false);
+        assert_eq!(fabric.release_flushes(pair.qp_num), 6);
+
+        let (_, first) = owner.poll().unwrap().unwrap();
+        let (_, second) = owner.poll().unwrap().unwrap();
+        assert!(matches!(first, Outcome::Marker));
+        assert!(matches!(second, Outcome::Marker));
+        assert_eq!(owner.drain(handed).destroyed, 1);
+        assert_eq!(owner.stats().past_bound_recv, 4);
     }
 }
