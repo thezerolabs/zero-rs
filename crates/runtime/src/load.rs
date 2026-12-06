@@ -24,6 +24,7 @@
 //! after the slot, and runs their housekeeping at each of its steps; while
 //! a view is held it wakes for that at least every `view_check`.
 
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::thread::Thread;
@@ -31,10 +32,12 @@ use std::time::{Duration, Instant};
 
 use zr_base::{SmallBytes, mpsc, spsc};
 use zr_core::{App, Hooks, Lsn, PartitionId, ReadSet, StateVersion, TableId, TableKind};
-use zr_engine::{Core, Engine, EngineStats, LoadJob, Replica};
+use zr_engine::{Core, Engine, EngineConfig, EngineStats, LoadJob, Member, Replica, Residency};
 use zr_io::Clock;
 use zr_state::{ReaderSettings, Readers, TablesVersion};
 
+use crate::config::RuntimeConfig;
+use crate::held::{Lease, Thread as HeldThread};
 use crate::partition::panic_text;
 use crate::shared::Shared;
 
@@ -97,7 +100,11 @@ pub(crate) struct TablesShared<A: App> {
     /// The edges' hints, for the loader.
     hints: mpsc::Sender<(TableId, SmallBytes)>,
     /// Which keys the engine's table holds, for the edges.
-    residency: Arc<zr_engine::Residency>,
+    residency: Arc<Residency>,
+    /// The generation of the engine currently running for this partition, or
+    /// 0 while none is live (on a backup, during a view change, or once
+    /// stopped). Guards hints, follower version queueing, and in-flight loads.
+    engine_gen: AtomicU64,
     /// The loader's thread and the follower's, for whoever hands them work.
     loader: OnceLock<Thread>,
     follower: OnceLock<Thread>,
@@ -150,6 +157,12 @@ impl<A: App> TablesShared<A> {
         lock(&self.slot).clone()
     }
 
+    /// The residency tags shared with the edges and every engine built for
+    /// this partition.
+    pub(crate) fn residency(&self) -> Arc<Residency> {
+        Arc::clone(&self.residency)
+    }
+
     /// Waits up to `timeout` for a version at `at` or later to be
     /// published, and returns the newest version then, whatever its
     /// position. While it waits, versions are published at most every
@@ -186,6 +199,9 @@ impl<A: App> TablesShared<A> {
     /// before the command's turn. On the edge's thread; `reads` is the
     /// edge's own, kept between commands.
     pub(crate) fn hint(&self, app: &A, command: &A::Command, key: &[u8], reads: &mut ReadSet) {
+        if self.engine_gen.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         reads.clear();
         // A hint costs time, never correctness: one that panics names
         // nothing, and the edge goes on.
@@ -219,14 +235,25 @@ pub(crate) struct PartitionTables<A: App> {
     shared: Arc<TablesShared<A>>,
     versions: spsc::Consumer<Arc<dyn StateVersion>>,
     retired: spsc::Producer<Arc<dyn StateVersion>>,
-    jobs: spsc::Producer<LoadJob>,
-    done: spsc::Consumer<LoadJob>,
+    jobs: spsc::Producer<(u64, LoadJob)>,
+    done: spsc::Consumer<(u64, LoadJob)>,
     spare: spsc::Producer<LoadJob>,
     /// What a full queue did not take, handed on first at the next turn.
     /// Reserved at start; the queues are sized so that they stay empty.
-    held_jobs: Vec<LoadJob>,
+    held_jobs: Vec<(u64, LoadJob)>,
     held_spare: Vec<LoadJob>,
     held_retired: Vec<Arc<dyn StateVersion>>,
+    /// The generation of the active engine (0 while no engine is mounted).
+    engine_gen: u64,
+    /// The highest generation ever issued on this partition.
+    next_gen: u64,
+    /// Whether this side asks the follower for copies after a limit breach
+    /// (true on a single node; false in a group, where `Member::wants_core`
+    /// handles both promotions and rebuilds).
+    copies: bool,
+    /// Whether jobs were pushed back to `spare` during `before` or `on_leave`
+    /// and the loader should be woken in `after`.
+    wake_loader: bool,
     /// The position a copy of the standby was asked for at.
     copy_asked: Option<Lsn>,
     /// Whether the engine wants a copy that could not be asked for yet: the
@@ -244,8 +271,8 @@ impl<A: App> PartitionTables<A> {
     pub(crate) fn has_news(&self) -> bool {
         !self.versions.is_empty()
             || !self.done.is_empty()
-            || self.shared.copy_given.load(Ordering::Acquire)
-            || self.copy_unasked
+            || (self.copies
+                && (self.shared.copy_given.load(Ordering::Acquire) || self.copy_unasked))
     }
 
     /// Writes what health reads of the tables when the engine's counters
@@ -278,6 +305,82 @@ impl<A: App> PartitionTables<A> {
         }
     }
 
+    /// Retires any version the engine already let go of, before another turn
+    /// overwrites its retired slot.
+    pub(crate) fn retire_from<T: Clone + PartialEq, H: Hooks<A>>(
+        &mut self,
+        engine: &mut Engine<A, T, H>,
+    ) {
+        if let Some(old) = engine.retired() {
+            self.retire(old);
+        }
+    }
+
+    fn return_job(&mut self, job: LoadJob) {
+        match self.spare.push(job) {
+            Ok(()) => self.wake_loader = true,
+            Err(job) => self.held_spare.push(job),
+        }
+    }
+
+    /// Gives a newly promoted engine a fresh generation so late loads from
+    /// earlier engines are discarded instead of handed into its pool.
+    pub(crate) fn on_promote(&mut self) {
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        self.engine_gen = self.next_gen;
+        self.shared
+            .engine_gen
+            .store(self.engine_gen, Ordering::Release);
+        if self.asked {
+            self.asked = false;
+            self.shared.asked.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Clears the active engine generation once the replica's engine has left
+    /// its view or stopped, returning its hints and unsent loads to the loader
+    /// thread and its versions to the follower thread.
+    pub(crate) fn on_leave<T: Clone + PartialEq, H: Hooks<A>>(
+        &mut self,
+        member: &mut Member<A, T, H>,
+    ) {
+        if self.engine_gen == 0 {
+            return;
+        }
+        self.engine_gen = 0;
+        self.shared.engine_gen.store(0, Ordering::Release);
+        self.shared.residency.clear();
+        while let Some(version) = member.take_retired() {
+            self.retire(version);
+        }
+        while let Some(job) = member.take_spent() {
+            self.return_job(job);
+        }
+        while let Some((_, job)) = self.held_jobs.pop() {
+            self.return_job(job);
+        }
+        if self.asked {
+            self.asked = false;
+            self.shared.asked.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Marks the partition inactive once it stops or winds down so edges stop
+    /// hinting, the follower stops queueing versions, and the loader drops
+    /// in-flight jobs for it.
+    pub(crate) fn deactivate(&mut self) {
+        if self.engine_gen == 0 {
+            return;
+        }
+        self.engine_gen = 0;
+        self.shared.engine_gen.store(0, Ordering::Release);
+        self.shared.residency.clear();
+        if self.asked {
+            self.asked = false;
+            self.shared.asked.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// Before the engine's turn: hands it the versions and the loads that
     /// came in, and a copy of the standby it waits for. Returns whether
     /// there were any.
@@ -285,18 +388,64 @@ impl<A: App> PartitionTables<A> {
         &mut self,
         engine: &mut Engine<A, T, H>,
     ) -> bool {
+        self.before_with(Some(engine))
+    }
+
+    /// Drains any straggler versions or loads while the partition is stopped
+    /// with no live engine.
+    pub(crate) fn drain_stopped(&mut self) {
+        let _ = self.before_with::<(), ()>(None);
+        let _ = self.after_with::<(), ()>(None, false);
+    }
+
+    /// Before a group partition's turn: hands incoming versions and matching
+    /// loads to `engine`, or drains stragglers back to the follower and loader
+    /// threads while no engine is mounted.
+    pub(crate) fn before_group<T: Clone + PartialEq, H: Hooks<A>>(
+        &mut self,
+        engine: Option<&mut Engine<A, T, H>>,
+    ) -> bool {
+        self.before_with(engine)
+    }
+
+    fn before_with<T: Clone + PartialEq, H: Hooks<A>>(
+        &mut self,
+        mut engine: Option<&mut Engine<A, T, H>>,
+    ) -> bool {
         let mut worked = false;
         while let Some(version) = self.versions.pop() {
-            if let Some(old) = engine.take_version(version) {
-                self.retire(old);
+            if let Some(engine) = engine.as_deref_mut() {
+                if let Some(old) = engine.take_version(version) {
+                    self.retire(old);
+                }
+            } else {
+                self.retire(version);
             }
             worked = true;
         }
-        while let Some(job) = self.done.pop() {
-            engine.loaded(job);
+        while let Some((generation, job)) = self.done.pop() {
+            if job.is_hint() {
+                if let Some(engine) = engine.as_deref_mut() {
+                    engine.loaded(job);
+                } else {
+                    self.return_job(job);
+                }
+            } else if generation == self.engine_gen
+                && let Some(engine) = engine.as_deref_mut()
+            {
+                engine.loaded(job);
+            } else {
+                // Returned late from an earlier engine: send back so the
+                // loader thread drops it off the partition thread.
+                self.return_job(job);
+            }
             worked = true;
         }
-        if self.copy_asked.is_some() && self.shared.copy_given.load(Ordering::Acquire) {
+        if self.copies
+            && self.copy_asked.is_some()
+            && self.shared.copy_given.load(Ordering::Acquire)
+            && let Some(engine) = engine
+        {
             let given = try_lock(&self.shared.copying).and_then(|mut copying| copying.given.take());
             if let Some(given) = given {
                 self.shared.copy_given.store(false, Ordering::Release);
@@ -322,7 +471,28 @@ impl<A: App> PartitionTables<A> {
         engine: &mut Engine<A, T, H>,
         parked: bool,
     ) -> bool {
-        if let Some(old) = engine.retired() {
+        self.after_with(Some(engine), parked)
+    }
+
+    /// After a group partition's turn: drains retired versions, returned hints
+    /// and stale jobs, and hands on any loads asked by `engine`. Returns
+    /// whether anything was handed to the loader.
+    pub(crate) fn after_group<T: Clone + PartialEq, H: Hooks<A>>(
+        &mut self,
+        engine: Option<&mut Engine<A, T, H>>,
+        parked: bool,
+    ) -> bool {
+        self.after_with(engine, parked)
+    }
+
+    fn after_with<T: Clone + PartialEq, H: Hooks<A>>(
+        &mut self,
+        mut engine: Option<&mut Engine<A, T, H>>,
+        parked: bool,
+    ) -> bool {
+        if let Some(engine) = engine.as_deref_mut()
+            && let Some(old) = engine.retired()
+        {
             self.retire(old);
         }
         while let Some(version) = self.held_retired.pop() {
@@ -332,7 +502,11 @@ impl<A: App> PartitionTables<A> {
             }
         }
         let mut handed = false;
-        while let Some(job) = self.held_spare.pop().or_else(|| engine.spent()) {
+        while let Some(job) = self
+            .held_spare
+            .pop()
+            .or_else(|| engine.as_deref_mut().and_then(Engine::spent))
+        {
             match self.spare.push(job) {
                 Ok(()) => handed = true,
                 Err(job) => {
@@ -341,38 +515,56 @@ impl<A: App> PartitionTables<A> {
                 }
             }
         }
-        while let Some(job) = self.held_jobs.pop().or_else(|| engine.next_load()) {
-            match self.jobs.push(job) {
-                Ok(()) => handed = true,
-                Err(job) => {
-                    self.held_jobs.push(job);
-                    break;
+        if let Some(engine) = engine.as_deref_mut()
+            && self.engine_gen != 0
+        {
+            let generation = self.engine_gen;
+            while let Some(item) = self
+                .held_jobs
+                .pop()
+                .or_else(|| engine.next_load().map(|job| (generation, job)))
+            {
+                if item.0 != generation {
+                    self.return_job(item.1);
+                    continue;
+                }
+                match self.jobs.push(item) {
+                    Ok(()) => handed = true,
+                    Err(item) => {
+                        self.held_jobs.push(item);
+                        break;
+                    }
                 }
             }
         }
-        if handed && let Some(loader) = self.shared.loader.get() {
+        let wake_loader = handed || std::mem::take(&mut self.wake_loader);
+        if wake_loader && let Some(loader) = self.shared.loader.get() {
             loader.unpark();
         }
         let mut wake_follower = false;
+        let parked = parked && self.engine_gen != 0;
         if parked != self.asked {
             self.asked = parked;
             self.shared.asked.store(parked, Ordering::Relaxed);
             wake_follower |= parked;
         }
-        self.copy_unasked = false;
-        if let Some(at) = engine.wants_state()
-            && self.copy_asked != Some(at)
-        {
-            match try_lock(&self.shared.copying) {
-                Some(mut copying) => {
-                    copying.asked = Some(at);
-                    copying.given = None;
-                    self.shared.copy_given.store(false, Ordering::Release);
-                    self.copy_asked = Some(at);
-                    wake_follower = true;
+        if self.copies {
+            self.copy_unasked = false;
+            if let Some(engine) = engine.as_deref()
+                && let Some(at) = engine.wants_state()
+                && self.copy_asked != Some(at)
+            {
+                match try_lock(&self.shared.copying) {
+                    Some(mut copying) => {
+                        copying.asked = Some(at);
+                        copying.given = None;
+                        self.shared.copy_given.store(false, Ordering::Release);
+                        self.copy_asked = Some(at);
+                        wake_follower = true;
+                    }
+                    // Asked again at the next turn, which comes at once.
+                    None => self.copy_unasked = true,
                 }
-                // Asked again at the next turn, which comes at once.
-                None => self.copy_unasked = true,
             }
         }
         if wake_follower && let Some(follower) = self.shared.follower.get() {
@@ -427,6 +619,70 @@ impl Bound {
 }
 
 impl<A: App> FollowerTables<A> {
+    /// Stages `version` for the loader's slot and the readers if it is newer
+    /// than what is already slotted or staged. Used when the standby's store
+    /// published outside [`FollowerTables::step`] (after duplicating a copy or
+    /// restoring an installed snapshot).
+    pub(crate) fn note_version(&mut self, version: Arc<dyn StateVersion>) {
+        if version.position() > self.slotted
+            && self
+                .unslotted
+                .as_ref()
+                .is_none_or(|held| held.position() < version.position())
+        {
+            self.unslotted = Some(version);
+        }
+    }
+
+    /// Tries to put the staged version in the loader's slot without waiting.
+    fn try_slot(&mut self) -> bool {
+        let Some(version) = self.unslotted.take() else {
+            return false;
+        };
+        match try_lock(&self.shared.slot) {
+            Some(mut slot) => {
+                *slot = version.clone();
+                drop(slot);
+                self.slotted = version.position();
+                self.shared.moved.notify_all();
+                self.unread = Some(version.clone());
+                // Only queue versions for the partition thread while an engine
+                // is mounted. One not queued yet is dropped here, on this
+                // thread.
+                if self.shared.engine_gen.load(Ordering::Acquire) != 0 {
+                    self.unsent = Some(version);
+                } else {
+                    self.unsent = None;
+                }
+                true
+            }
+            None => {
+                self.unslotted = Some(version);
+                false
+            }
+        }
+    }
+
+    /// Stages `version` and tries to place it in the loader's slot right away,
+    /// without blocking, so a newly promoted or rebuilt engine's first loads
+    /// see it immediately.
+    pub(crate) fn slot_or_note(&mut self, version: Arc<dyn StateVersion>) {
+        self.note_version(version);
+        let _ = self.try_slot();
+    }
+
+    /// Drains retired versions and runs reader housekeeping when the standby
+    /// is gone, so held views still expire on time and retired versions drop.
+    pub(crate) fn housekeep(&mut self) -> bool {
+        let mut progress = false;
+        while self.retired.pop().is_some() {
+            progress = true;
+        }
+        self.unsent = None;
+        self.shared.readers.housekeep(self.shared.clock.now());
+        progress
+    }
+
     /// One step, after the standby's: drops what the engine let go of,
     /// answers a copy the engine asks for, and publishes a version if one
     /// is due. Returns whether anything happened, and the note for health
@@ -470,26 +726,12 @@ impl<A: App> FollowerTables<A> {
             if since < self.gap {
                 self.shared.published_early.fetch_add(1, Ordering::Relaxed);
             }
-            if version.position() > self.slotted {
-                self.unslotted = Some(version);
-            }
+            self.note_version(version);
         }
-        if let Some(version) = self.unslotted.take() {
-            match try_lock(&self.shared.slot) {
-                Some(mut slot) => {
-                    *slot = version.clone();
-                    drop(slot);
-                    self.slotted = version.position();
-                    self.shared.moved.notify_all();
-                    self.unread = Some(version.clone());
-                    // One not queued yet is dropped here, on this thread.
-                    self.unsent = Some(version);
-                    progress = true;
-                }
-                None => self.unslotted = Some(version),
-            }
-        }
-        if let Some(version) = self.unsent.take() {
+        progress |= self.try_slot();
+        if self.shared.engine_gen.load(Ordering::Acquire) == 0 {
+            self.unsent = None;
+        } else if let Some(version) = self.unsent.take() {
             match self.versions.push(version) {
                 Ok(()) => {
                     shared.parts[self.partition as usize].wake();
@@ -544,6 +786,7 @@ impl<A: App> FollowerTables<A> {
             // The standby gets there: the engine decides nothing meanwhile.
             return false;
         }
+        let mut staged = None;
         let given = if applied > at {
             Err(format!(
                 "the standby is at {}, past the position {} the engine asked for",
@@ -559,15 +802,7 @@ impl<A: App> FollowerTables<A> {
                     // again: it goes to the loader's slot here, or the
                     // engine built from the copy would read below R until
                     // the standby next wrote.
-                    if let Some(version) = core.tables_version()
-                        && version.position() > self.slotted
-                        && self
-                            .unslotted
-                            .as_ref()
-                            .is_none_or(|held| held.position() < version.position())
-                    {
-                        self.unslotted = Some(version);
-                    }
+                    staged = core.tables_version();
                     Ok(core)
                 }
                 Ok(Ok(None)) => Err("the standby holds no version at its position".to_string()),
@@ -581,6 +816,9 @@ impl<A: App> FollowerTables<A> {
         copying.asked = None;
         copying.given = Some(given);
         drop(copying);
+        if let Some(version) = staged {
+            self.note_version(version);
+        }
         self.shared.copy_given.store(true, Ordering::Release);
         shared.parts[self.partition as usize].wake();
         true
@@ -615,12 +853,15 @@ impl<A: App> FollowerTables<A> {
 pub(crate) struct LoaderPart<A: App> {
     shared: Arc<TablesShared<A>>,
     partition: PartitionId,
-    jobs: spsc::Consumer<LoadJob>,
-    done: spsc::Producer<LoadJob>,
+    jobs: spsc::Consumer<(u64, LoadJob)>,
+    done: spsc::Producer<(u64, LoadJob)>,
     spare: spsc::Consumer<LoadJob>,
     hints: mpsc::Receiver<(TableId, SmallBytes)>,
     /// Hint jobs free to be asked.
     pool: Vec<LoadJob>,
+    /// A completed job that found `done` full (possible briefly across rapid
+    /// view changes while stale loads drain). Never silently dropped.
+    unsent: Option<(u64, LoadJob)>,
     /// Whether it panicked; then it runs nothing more.
     broken: bool,
 }
@@ -642,31 +883,111 @@ impl<A: App> LoaderPart<A> {
     /// Runs what the partition asked for and what the edges hinted.
     /// Returns whether there was anything.
     fn round(&mut self, shared: &Shared<A>) -> bool {
+        let mut worked = false;
+        let mut pushed = false;
         while let Some(job) = self.spare.pop() {
-            self.pool.push(job);
+            if job.is_hint() {
+                self.pool.push(job);
+            }
+            // Non-hint jobs returned here belong to dropped engines and are
+            // freed on this thread rather than on the partition thread.
+            worked = true;
+        }
+        if let Some((generation, job)) = self.unsent.take() {
+            let live = self.shared.engine_gen.load(Ordering::Acquire);
+            if job.is_hint() {
+                if live == 0 {
+                    self.pool.push(job);
+                    worked = true;
+                } else {
+                    match self.done.push((0, job)) {
+                        Ok(()) => {
+                            worked = true;
+                            pushed = true;
+                        }
+                        Err(item) => {
+                            self.unsent = Some(item);
+                            shared.parts[self.partition as usize].wake();
+                            return worked;
+                        }
+                    }
+                }
+            } else if generation != live {
+                worked = true;
+            } else {
+                match self.done.push((generation, job)) {
+                    Ok(()) => {
+                        worked = true;
+                        pushed = true;
+                    }
+                    Err(item) => {
+                        self.unsent = Some(item);
+                        shared.parts[self.partition as usize].wake();
+                        return worked;
+                    }
+                }
+            }
         }
         if self.jobs.is_empty() && self.hints.is_empty() {
-            return false;
+            if pushed {
+                shared.parts[self.partition as usize].wake();
+            }
+            return worked;
         }
         let mut version = self.shared.newest();
-        let mut worked = false;
-        while let Some(mut job) = self.jobs.pop() {
-            self.read(&mut job, &mut version);
-            // The queue holds every load and every hint there is.
-            let _ = self.done.push(job);
-            worked = true;
-        }
-        while let Some((table, key)) = self.hints.pop() {
-            let Some(mut job) = self.pool.pop() else {
-                self.shared.hints_dropped.fetch_add(1, Ordering::Relaxed);
+        while let Some((generation, mut job)) = self.jobs.pop() {
+            if generation != self.shared.engine_gen.load(Ordering::Acquire) {
+                worked = true;
                 continue;
-            };
-            job.rehint(table, &key);
+            }
             self.read(&mut job, &mut version);
-            let _ = self.done.push(job);
-            worked = true;
+            if generation != self.shared.engine_gen.load(Ordering::Acquire) {
+                worked = true;
+                continue;
+            }
+            match self.done.push((generation, job)) {
+                Ok(()) => {
+                    worked = true;
+                    pushed = true;
+                }
+                Err(item) => {
+                    self.unsent = Some(item);
+                    pushed = true;
+                    break;
+                }
+            }
         }
-        if worked {
+        if self.unsent.is_none() {
+            while let Some((table, key)) = self.hints.pop() {
+                if self.shared.engine_gen.load(Ordering::Acquire) == 0 {
+                    worked = true;
+                    continue;
+                }
+                let Some(mut job) = self.pool.pop() else {
+                    self.shared.hints_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                job.rehint(table, &key);
+                self.read(&mut job, &mut version);
+                if self.shared.engine_gen.load(Ordering::Acquire) == 0 {
+                    self.pool.push(job);
+                    worked = true;
+                    continue;
+                }
+                match self.done.push((0, job)) {
+                    Ok(()) => {
+                        worked = true;
+                        pushed = true;
+                    }
+                    Err(item) => {
+                        self.unsent = Some(item);
+                        pushed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if pushed {
             shared.parts[self.partition as usize].wake();
         }
         worked
@@ -675,18 +996,22 @@ impl<A: App> LoaderPart<A> {
 
 /// The body of a loader thread: runs the loads of its partitions until the
 /// runtime's workers stop.
-pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<LoaderPart<A>>) {
+fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<LoaderPart<A>>) {
     for part in &parts {
         let _ = part.shared.loader.set(std::thread::current());
     }
     while !shared.workers_stop.load(Ordering::SeqCst) {
         let mut worked = false;
+        let mut waiting = false;
         for part in &mut parts {
             if part.broken {
                 continue;
             }
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| part.round(&shared))) {
-                Ok(moved) => worked |= moved,
+                Ok(moved) => {
+                    worked |= moved;
+                    waiting |= part.unsent.is_some();
+                }
                 Err(payload) => {
                     // The loads it held never come back: their requests
                     // are refused once `load_wait_ms` has passed.
@@ -701,9 +1026,33 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<LoaderPart<A>>)
             }
         }
         if !worked {
-            std::thread::park_timeout(LOADER_IDLE);
+            std::thread::park_timeout(if waiting { RETRY } else { LOADER_IDLE });
         }
     }
+}
+
+/// Spawns the loader threads for `loader_parts`, dividing partitions across
+/// them in the same order `runtime::loaded` reports on shutdown.
+pub(crate) fn spawn<A: App>(
+    lease: &Lease,
+    shared: &Arc<Shared<A>>,
+    loader_parts: Vec<LoaderPart<A>>,
+    workers: &mut Vec<HeldThread>,
+) -> io::Result<()> {
+    if loader_parts.is_empty() {
+        return Ok(());
+    }
+    let count = shared.cfg.loaders.clamp(1, loader_parts.len());
+    let mut groups: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
+    for (at, part) in loader_parts.into_iter().enumerate() {
+        groups[at % count].push(part);
+    }
+    for (at, group) in groups.into_iter().enumerate() {
+        let shared = shared.clone();
+        let handle = lease.spawn(&format!("zr-load-{at}"), None, move || run(shared, group))?;
+        workers.push(handle);
+    }
+    Ok(())
 }
 
 /// What one partition's threads are each given.
@@ -729,6 +1078,28 @@ pub(crate) struct TablesConfig {
     pub(crate) clock: Arc<dyn Clock>,
 }
 
+impl TablesConfig {
+    /// Derives the table-linking settings from the runtime configuration and
+    /// application table declarations.
+    pub(crate) fn new<A: App>(
+        cfg: &RuntimeConfig,
+        app: &A,
+        clock: &Arc<dyn Clock>,
+    ) -> TablesConfig {
+        TablesConfig {
+            loads_max: cfg.engine.loads_max,
+            publish_gap: cfg.publish_gap,
+            publish_floor: cfg.publish_floor,
+            readers: cfg.readers.clone(),
+            snapshot_every: cfg.snapshot_every,
+            device_rate: cfg.device_rate,
+            records_rate: cfg.records_rate,
+            kinds: TablesVersion::kinds(app.tables()),
+            clock: clock.clone(),
+        }
+    }
+}
+
 /// Links an engine's tables to the other threads, its loader's slot seeded
 /// with the version the engine was built with. `None` for an application
 /// with no tables; an error if the engine was built with no version.
@@ -743,8 +1114,39 @@ pub(crate) fn link<A: App, T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
             "the engine of an application with tables was built with no version of its store",
         ));
     };
+    Some(Ok(link_parts(residency, head, partition, cfg, 1, true)))
+}
+
+/// Links a group replica's standby tables to the follower, loader, readers and
+/// partition thread before any primary engine has been promoted.
+pub(crate) fn link_standby<A: App>(
+    standby: &Replica<A>,
+    partition: PartitionId,
+    engine_cfg: &EngineConfig,
+    cfg: &TablesConfig,
+) -> Result<Link<A>, &'static str> {
+    let Some(head) = standby.core().tables_version() else {
+        return Err(
+            "the standby of an application with tables was built with no version of its store",
+        );
+    };
+    let residency = Arc::new(Residency::for_config(
+        standby.core().app().tables(),
+        engine_cfg.state_table_bytes,
+    ));
+    Ok(link_parts(residency, head, partition, cfg, 0, false))
+}
+
+fn link_parts<A: App>(
+    residency: Arc<Residency>,
+    head: Arc<dyn StateVersion>,
+    partition: PartitionId,
+    cfg: &TablesConfig,
+    engine_gen: u64,
+    copies: bool,
+) -> Link<A> {
     let slotted = head.position();
-    // The readers start from the version the engine was built with.
+    // The readers start from the initial version the engine or standby holds.
     let readers = Readers::new(cfg.readers.clone(), cfg.clock.clone());
     let first = Arc::new(TablesVersion::new(head.clone(), cfg.kinds.clone()));
     let _ = readers.publish(first, cfg.clock.now());
@@ -753,7 +1155,7 @@ pub(crate) fn link<A: App, T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
     let loads = cfg.loads_max.max(1);
     let (jobs_tx, jobs_rx) = spsc::channel(loads);
     let (done_tx, done_rx) = spsc::channel(loads + HINTS);
-    let (spare_tx, spare_rx) = spsc::channel(HINTS);
+    let (spare_tx, spare_rx) = spsc::channel(loads + HINTS);
     let (hints_tx, hints_rx) = mpsc::channel(HINT_QUEUE);
     let shared = Arc::new(TablesShared {
         slot: Mutex::new(head),
@@ -762,6 +1164,7 @@ pub(crate) fn link<A: App, T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         asked: AtomicBool::new(false),
         hints: hints_tx,
         residency,
+        engine_gen: AtomicU64::new(engine_gen),
         loader: OnceLock::new(),
         follower: OnceLock::new(),
         copying: Mutex::new(Copying {
@@ -778,7 +1181,7 @@ pub(crate) fn link<A: App, T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
         kinds: cfg.kinds.clone(),
         clock: cfg.clock.clone(),
     });
-    Some(Ok(Link {
+    Link {
         partition: PartitionTables {
             shared: shared.clone(),
             versions: versions_rx,
@@ -789,6 +1192,10 @@ pub(crate) fn link<A: App, T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
             held_jobs: Vec::with_capacity(loads),
             held_spare: Vec::with_capacity(HINTS),
             held_retired: Vec::with_capacity(RETIRED),
+            engine_gen,
+            next_gen: engine_gen,
+            copies,
+            wake_loader: false,
             copy_asked: None,
             copy_unasked: false,
             asked: false,
@@ -822,10 +1229,11 @@ pub(crate) fn link<A: App, T: Clone + Eq + std::hash::Hash, H: Hooks<A>>(
             spare: spare_rx,
             hints: hints_rx,
             pool: (0..HINTS).map(|_| LoadJob::hint(TableId(0), &[])).collect(),
+            unsent: None,
             broken: false,
         },
         shared,
-    }))
+    }
 }
 
 #[cfg(test)]

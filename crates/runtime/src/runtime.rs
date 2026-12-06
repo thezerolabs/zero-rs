@@ -273,7 +273,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         cfg.check_profile(zr_io::thread::can_pin(), group.is_some())?;
         cfg.check_stall()?;
         cfg.check_follower_caps()?;
-        cfg.check_tables(!app.tables().is_empty(), group.is_some())?;
+        cfg.check_tables(!app.tables().is_empty())?;
         // Before anything is opened: a partition pinned where its thread
         // cannot run refuses the start. Where nothing can be pinned, the
         // partitions run unpinned and health says so.
@@ -419,17 +419,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut queues = Vec::new();
         // For an application with tables, what each partition's threads
         // share and the ends each is given.
-        let link_cfg = TablesConfig {
-            loads_max: cfg.engine.loads_max,
-            publish_gap: cfg.publish_gap,
-            publish_floor: cfg.publish_floor,
-            readers: cfg.readers.clone(),
-            snapshot_every: cfg.snapshot_every,
-            device_rate: cfg.device_rate,
-            records_rate: cfg.records_rate,
-            kinds: zr_state::TablesVersion::kinds(app.tables()),
-            clock: clock.clone(),
-        };
+        let link_cfg = TablesConfig::new(&cfg, &*app, &clock);
         let mut tables_shared = Vec::new();
         let mut part_tables = Vec::new();
         let mut loader_parts = Vec::new();
@@ -752,23 +742,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // The loaders of an application with tables: each serves the
         // partitions whose number leaves its own when divided by how many
         // there are.
-        if !loader_parts.is_empty() {
-            let count = shared.cfg.loaders.clamp(1, loader_parts.len());
-            let mut groups: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
-            for (at, part) in loader_parts.into_iter().enumerate() {
-                groups[at % count].push(part);
-            }
-            for (at, group) in groups.into_iter().enumerate() {
-                let shared = shared.clone();
-                let handle = runtime
-                    .lease
-                    .spawn(&format!("zr-load-{at}"), None, move || {
-                        load::run(shared, group)
-                    })
-                    .map_err(thread)?;
-                runtime.workers.push(handle);
-            }
-        }
+        load::spawn(&runtime.lease, &shared, loader_parts, &mut runtime.workers).map_err(thread)?;
         for (index, blobs) in blob_stores.into_iter().enumerate() {
             let shared = shared.clone();
             let handle = runtime

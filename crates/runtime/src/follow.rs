@@ -639,7 +639,14 @@ impl<A: App> PartFollowers<A> {
         if installed <= self.restarted {
             return Ok(false);
         }
-        self.replica = Some(begin.start()?);
+        let standby = begin.restart(&mut self.replica)?;
+        if let (Some(tables), Some(version)) = (&mut self.tables, standby.core().tables_version()) {
+            // Restoring published the store at the installed snapshot's
+            // position and cleared its dirty flag: stage that version so the
+            // loader slot and readers move up without waiting for new writes.
+            tables.note_version(version);
+        }
+        self.replica = Some(standby);
         self.restarted = installed;
         // The new standby watches nothing yet: the feed is handed the
         // whole set again.
@@ -786,13 +793,17 @@ impl<A: App> PartFollowers<A> {
             if self.partition == 0 && shared.parts[0].group.get().is_some() {
                 progress |= self.feed_system(shared);
             }
-            if let (Some(tables), Some(replica)) = (&mut self.tables, &self.replica) {
-                // The versions the standby publishes, and the copy the engine
-                // asks for after a breach.
-                let (moved, note) = tables.step(shared, replica, now);
-                progress |= moved;
-                if let Some(note) = note {
-                    self.set_note(shared, CHECKPOINTS, note);
+            if let Some(tables) = &mut self.tables {
+                if let Some(replica) = &self.replica {
+                    // The versions the standby publishes, and the copy the engine
+                    // asks for after a breach.
+                    let (moved, note) = tables.step(shared, replica, now);
+                    progress |= moved;
+                    if let Some(note) = note {
+                        self.set_note(shared, CHECKPOINTS, note);
+                    }
+                } else {
+                    progress |= tables.housekeep();
                 }
             }
             if let (Some(replica), Some(inbox)) = (
@@ -804,6 +815,8 @@ impl<A: App> PartFollowers<A> {
                 // log go and which it can send a peer (D366).
                 shared.parts[self.partition as usize].wake();
             }
+        } else if let Some(tables) = &mut self.tables {
+            progress |= tables.housekeep();
         }
         if self.waits.len() != self.others.len() {
             self.waits.resize(self.others.len(), Backoff::default());
@@ -1048,7 +1061,8 @@ impl<A: App> PartFollowers<A> {
             // a copy of the standby.
             let partition = self.partition;
             let standby = self.replica.as_mut();
-            match guarded(|| group::answer_copy(shared, partition, standby)) {
+            let tables = self.tables.as_mut();
+            match guarded(|| group::answer_copy(shared, partition, standby, tables)) {
                 Ok(moved) => progress |= moved,
                 Err(text) => self.replica_panicked(shared, now, text),
             }

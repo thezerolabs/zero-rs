@@ -519,20 +519,13 @@ impl RuntimeConfig {
     /// Checks the settings an application with tables needs, before
     /// anything is opened: snapshots, since its standby saves the store
     /// with them and a new engine starts from a copy of the standby at the
-    /// head; at least one loader; a floor no longer than the gap. A replica
-    /// of a group cannot run one yet: the group's partitions do not hand
-    /// their engines versions and loads.
-    pub(crate) fn check_tables(&self, tables: bool, grouped: bool) -> Result<(), RuntimeError> {
+    /// head; at least one loader; a floor no longer than the gap; and reader
+    /// hold and check durations above zero.
+    pub(crate) fn check_tables(&self, tables: bool) -> Result<(), RuntimeError> {
         if !tables {
             return Ok(());
         }
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
-        if grouped {
-            return bad(
-                "a replica of a group cannot run an application with tables yet: its partitions \
-                 do not hand their engines the versions and the loads of the tables",
-            );
-        }
         if self.snapshot_every == 0 {
             return bad(
                 "an application with tables needs snapshots, which save its store: \
@@ -1026,33 +1019,28 @@ mod tests {
         }
     }
 
-    /// An application with tables is refused at start by a replica of a
-    /// group, and where it lacks snapshots, a loader, publish settings that
-    /// agree or readers' times above zero, each refusal saying why; one with
-    /// no tables is not checked.
+    /// An application with tables is allowed with valid defaults and refused
+    /// where it lacks snapshots, a loader, publish settings that agree or
+    /// readers' times above zero, each refusal saying why; one with no tables
+    /// is not checked.
     #[test]
-    fn an_application_with_tables_is_refused_in_a_group_and_without_what_it_needs() {
+    fn an_application_with_tables_is_refused_without_what_it_needs() {
         let cfg = RuntimeConfig::default();
-        cfg.check_tables(true, false).unwrap();
-        cfg.check_tables(false, true).unwrap();
-        let why = |cfg: &RuntimeConfig, grouped: bool| match cfg.check_tables(true, grouped) {
+        cfg.check_tables(true).unwrap();
+        cfg.check_tables(false).unwrap();
+        let why = |cfg: &RuntimeConfig| match cfg.check_tables(true) {
             Err(RuntimeError::Config(why)) => why,
             other => panic!("{other:?}"),
         };
-        let said = why(&cfg, true);
-        assert!(
-            said.contains("a replica of a group cannot run an application with tables yet"),
-            "{said}"
-        );
         let mut other = cfg.clone();
         other.snapshot_every = 0;
-        assert!(why(&other, false).contains("snapshot_every is 0"));
+        assert!(why(&other).contains("snapshot_every is 0"));
         let mut other = cfg.clone();
         other.loaders = 0;
-        assert!(why(&other, false).contains("loaders is 0"));
+        assert!(why(&other).contains("loaders is 0"));
         let mut other = cfg.clone();
         other.publish_floor = other.publish_gap + Duration::from_millis(1);
-        assert!(why(&other, false).contains("publish_floor at most publish_gap"));
+        assert!(why(&other).contains("publish_floor at most publish_gap"));
         for zero in 0..4 {
             let mut other = cfg.clone();
             *[
@@ -1061,7 +1049,7 @@ mod tests {
                 &mut other.readers.export_hold,
                 &mut other.readers.view_check,
             ][zero] = Duration::ZERO;
-            assert!(why(&other, false).contains("view_check must be more than zero"));
+            assert!(why(&other).contains("view_check must be more than zero"));
         }
     }
 

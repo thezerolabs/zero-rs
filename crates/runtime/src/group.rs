@@ -84,6 +84,7 @@ use crate::error::RuntimeError;
 use crate::follow::{self, FollowerLagTable, PartFollowers};
 use crate::held::Lease;
 use crate::links::{Inbound, KeyPlacement, PeerLinks};
+use crate::load::{self, FollowerTables, PartitionTables, TablesConfig, TablesShared};
 use crate::partition::guarded;
 use crate::request::{Request, Stamped, Token};
 use crate::runtime::{MakeSink, MakeView, Runtime, check_sink_caps, reaches};
@@ -200,13 +201,24 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// What the follower produced for a primary that asked for a copy of its
+/// standby.
+enum CopyOutcome<A: App> {
+    /// A copy at the requested position.
+    Core(Box<Core<A>>),
+    /// No copy (snapshots off, or the standby moved past the requested
+    /// position): an application without tables replays the whole log.
+    None,
+    /// An application with tables could not be copied at the head, so its
+    /// engine cannot start without violating the head-only rule (DX28066).
+    Failed(String),
+}
+
 /// A copy of the standby, for the primary to build its engine from.
 struct Copied<A: App> {
     /// Where the primary asked for it.
     at: Lsn,
-    /// The copy, if the standby could be copied there. Without one the
-    /// engine is built from an empty partition and the whole log.
-    core: Option<Core<A>>,
+    outcome: CopyOutcome<A>,
 }
 
 struct Copying<A: App> {
@@ -403,6 +415,30 @@ impl<A: App> StandbyStart<A> {
     /// empty partition if there is none, fed what the group committed
     /// (D340).
     pub(crate) fn start(&self) -> Result<Standby<A>, EngineError> {
+        self.open_with(None)
+    }
+
+    /// Starts the standby again from the newest snapshot after the replica
+    /// installed one from a peer, reusing `current`'s table store when the
+    /// snapshot is past it so reader memory accounting stays exact across the
+    /// install.
+    pub(crate) fn restart(
+        &self,
+        current: &mut Option<Standby<A>>,
+    ) -> Result<Standby<A>, EngineError> {
+        let res = self.open_with(current.as_mut());
+        if res.is_err()
+            && !self.app.tables().is_empty()
+            && current
+                .as_ref()
+                .is_some_and(|standby| standby.core().tables_version().is_none())
+        {
+            *current = None;
+        }
+        res
+    }
+
+    fn open_with(&self, current: Option<&mut Standby<A>>) -> Result<Standby<A>, EngineError> {
         let mut store = FileSnapshotStore::open(self.snapshots.clone(), self.keep)?;
         let latest = store.latest()?;
         // The snapshots kept before the one restored, newest first.
@@ -414,14 +450,17 @@ impl<A: App> StandbyStart<A> {
             None => Vec::new(),
         };
         let core = match latest {
-            Some((lsn, bytes)) => Core::restore(
-                self.app.clone(),
-                self.partition,
-                self.idem_entries,
-                self.idem_bytes,
-                lsn,
-                &bytes,
-            )?,
+            Some((lsn, bytes)) => match current {
+                Some(standby) => standby.restore_core(lsn, &bytes)?,
+                None => Core::restore(
+                    self.app.clone(),
+                    self.partition,
+                    self.idem_entries,
+                    self.idem_bytes,
+                    lsn,
+                    &bytes,
+                )?,
+            },
             None => Core::new(
                 self.app.clone(),
                 self.partition,
@@ -429,6 +468,11 @@ impl<A: App> StandbyStart<A> {
                 self.idem_bytes,
             ),
         };
+        if !self.app.tables().is_empty() && core.tables_version().is_none() {
+            return Err(EngineError::Snapshot(
+                "the snapshot does not hold the partition's tables".to_string(),
+            ));
+        }
         let reader = committed_reader(&self.open, &self.point)?;
         let mut standby = Standby::new(core, reader, Box::new(store), self.every);
         // The snapshot kept before the one restored lets the log go up to it
@@ -1115,6 +1159,9 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// Partition 0's side of the system records ([`crate::system`]);
     /// `None` on every other partition.
     system: Option<SystemSide>,
+    /// For an application with tables: the ends of the queues to the standby
+    /// and the loader.
+    tables: Option<PartitionTables<A>>,
 }
 
 /// Why a system record written by a primary that left its view is not
@@ -1196,7 +1243,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             fence(Ordering::SeqCst);
             let waiting = (self.can_accept() && !self.rx.is_empty())
                 || self.inbox.has_any()
-                || (self.system.is_some() && shared.system.has_news());
+                || (self.system.is_some() && shared.system.has_news())
+                || self.tables.as_ref().is_some_and(PartitionTables::has_news);
             if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
                 me.sleeps.parked.fetch_add(1, Ordering::Relaxed);
                 std::thread::park_timeout(wait);
@@ -1227,6 +1275,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.peers.clear();
             lock(&self.inbox.disk).clear();
             let _ = self.inbox.take_answer();
+            if let Some(tables) = &mut self.tables {
+                tables.drain_stopped();
+            }
             let (mut refused, mut embedded) = (false, 0);
             while let Some(request) = self.rx.pop() {
                 embedded += usize::from(from_embedding(&request));
@@ -1299,6 +1350,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.read_time();
         self.count_taken(delivered, refused);
         let mut worked = false;
+        if let Some(tables) = &mut self.tables {
+            // Hand incoming versions and loads to the engine (or drain
+            // stragglers while no engine is mounted) before any tick runs.
+            worked |= tables.before_group(self.member.engine_mut());
+        }
         while let Some((done, _)) = self.dones.pop_front() {
             self.replica.disk_done(now, done, &mut self.out);
             self.after();
@@ -1351,10 +1407,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.after();
         }
         worked |= taken > 0 || wrote;
-        if worked {
+        if worked || self.tables.is_some() {
             // Before anything is handed out, so that whoever has an answer
             // reads counters that count its request.
             self.publish();
+        }
+        if let Some(tables) = &mut self.tables {
+            let parked = self.member.engine().is_some() && self.published.parked > 0;
+            if tables.after_group(self.member.engine_mut(), parked) {
+                worked = true;
+            }
         }
         if self.release() {
             self.publish();
@@ -1527,6 +1589,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         if self.member.engine().is_none() {
             self.catch_up = None;
+            if let Some(tables) = &mut self.tables {
+                tables.on_leave(&mut self.member);
+            }
         }
         if let Some(at) = self.member.wants_core(&self.replica) {
             self.want_core(at);
@@ -1555,9 +1620,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         if self.member.wants_core(&self.replica) != Some(copied.at) {
             return;
         }
-        let core = match copied.core {
-            Some(core) => core,
-            None => {
+        let core = match copied.outcome {
+            CopyOutcome::Core(core) => *core,
+            CopyOutcome::None => {
+                if !self.shared.app.tables().is_empty() {
+                    // An application with tables starts only from a copy of
+                    // its standby at the head (DX28066).
+                    self.retry_at = Some(Instant::now() + BUILD_RETRY);
+                    return;
+                }
                 let cfg = &self.shared.cfg.engine;
                 Core::new(
                     self.shared.app.clone(),
@@ -1566,18 +1637,38 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     cfg.idem_bytes,
                 )
             }
+            CopyOutcome::Failed(why) => {
+                panic!("the engine could not be built from its standby: {why}");
+            }
         };
+        if let (Some(tables), Some(engine)) = (&mut self.tables, self.member.engine_mut()) {
+            tables.retire_from(engine);
+        }
+        let had_engine = self.member.engine().is_some();
         let hooks = (self.clone_hooks)(&self.hooks);
         match self.member.promote(&self.replica, core, hooks) {
             Ok(true) => {
+                if let Some(tables) = &mut self.tables {
+                    tables.on_promote();
+                }
                 let point = self.member.point().clone();
                 let readers = (0..CATCH_UP_READERS)
                     .filter_map(|_| committed_reader(&self.open, &point).ok())
                     .collect();
                 self.catch_up = Some(CatchUpFollower::new(readers));
+                if self.tables.is_some() {
+                    // Take the copy's initial version before this turn's
+                    // intake so the first command can read directly from memory.
+                    self.after();
+                }
                 self.publish();
             }
-            Ok(false) => {}
+            Ok(false) => {
+                if had_engine && self.tables.is_some() {
+                    self.after();
+                    self.publish();
+                }
+            }
             // A batch it replays is damaged and being repaired, for one.
             Err(_) => self.retry_at = Some(Instant::now() + BUILD_RETRY),
         }
@@ -1844,6 +1935,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         };
         let stats = engine.stats();
         if stats != self.published {
+            if let Some(tables) = &mut self.tables {
+                tables.note_health(engine, &stats, &self.published);
+            }
             self.shared.parts[self.id as usize].stats.store(&stats);
             self.published = stats;
         }
@@ -1892,6 +1986,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             .take()
             .filter(|_| self.member.taken() == self.taken);
         let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(tables) = &mut self.tables {
+                tables.deactivate();
+            }
             self.member.halt(reason.clone());
             if let Some((edge, conn, request, arrived)) = lost {
                 let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
@@ -1941,6 +2038,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         me.stopped.store(true, Ordering::SeqCst);
         self.reported_stop = true;
+        guarded(|| {
+            if let Some(tables) = &mut self.tables {
+                tables.deactivate();
+            }
+        });
         // Nothing that the group has not committed is acknowledged: the
         // engine refuses it.
         guarded(|| self.member.halt(reason.clone()));
@@ -2067,6 +2169,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.refuse_system(&shutting_down());
         }));
         self.publish();
+        if let Some(tables) = &mut self.tables {
+            tables.deactivate();
+        }
         self.disk.stop();
         self.wake_edges();
     }
@@ -2122,6 +2227,11 @@ struct Opened<A: App, H: Hooks<A>> {
     lag: Arc<FollowerLagTable>,
     /// The position of the snapshot the standby started from.
     newest: Lsn,
+    /// What this partition's engine, standby, loader, edges and readers share,
+    /// when the application declares tables.
+    tables_shared: Option<Arc<TablesShared<A>>>,
+    /// The partition thread's ends of the table queues.
+    part_tables: Option<PartitionTables<A>>,
 }
 
 /// Opens every partition as a replica of its group and starts the threads.
@@ -2174,6 +2284,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             rc.max_batches, cfg.snapshot_every
         )));
     }
+    let link_cfg = (!app.tables().is_empty()).then(|| TablesConfig::new(&cfg, &*app, &clock));
+    let mut loader_parts = Vec::new();
     let mut opened = Vec::new();
     let mut seen_sinks = BTreeSet::new();
     let mut view_stores: Vec<(String, Vec<SharedView>)> =
@@ -2234,7 +2346,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             partition,
             ..cfg.engine.clone()
         };
-        let member = Member::new(engine_cfg, point.clone(), open.clone());
+        let mut member = Member::new(engine_cfg, point.clone(), open.clone());
         let mut part = PartFollowers::new(partition, CatchUpFollower::new(Vec::new()));
         let mut newest = Lsn::ZERO;
         if let Some(dir) = snapshots {
@@ -2254,6 +2366,23 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             part.replica = Some(standby);
             part.restart = Some(begin);
         }
+        let (tables_shared, part_tables) = if let Some(link_cfg) = &link_cfg {
+            let Some(standby) = part.replica.as_ref() else {
+                return Err(RuntimeError::Config(
+                    "an application with tables needs a snapshot store: its standby saves the \
+                     store of its tables with the snapshots"
+                        .to_string(),
+                ));
+            };
+            let link = load::link_standby(standby, partition, &cfg.engine, link_cfg)
+                .map_err(|why| RuntimeError::Config(why.to_string()))?;
+            member.set_residency(link.shared.residency());
+            part.tables = Some(link.follower);
+            loader_parts.push(link.loader);
+            (Some(link.shared), Some(link.partition))
+        } else {
+            (None, None)
+        };
         // A view or a sink starts only where the log still reaches back
         // to: its replica's log holds the batches after its base (D366).
         let first = replica.base().next();
@@ -2317,6 +2446,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             followers: part,
             lag,
             newest,
+            tables_shared,
+            part_tables,
         });
     }
     check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
@@ -2324,7 +2455,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
     let mut parts = Vec::new();
     let mut queues = Vec::new();
     let mut inboxes = Vec::new();
-    for o in &opened {
+    for o in &mut opened {
         let (tx, rx) = mpsc::channel(cfg.request_queue);
         let part = PartShared::new(tx, Stall::new());
         let inbox = Arc::new(GroupInbox::new(
@@ -2337,6 +2468,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         inbox.saved(o.newest);
         let _ = part.group.set(inbox.clone());
         let _ = part.follower_lag.set(o.lag.clone());
+        if let Some(tables) = o.tables_shared.take() {
+            let _ = part.tables.set(tables);
+        }
         parts.push(part);
         queues.push(rx);
         inboxes.push(inbox);
@@ -2418,6 +2552,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             reported_stop: false,
             published: EngineStats::default(),
             system: (id == 0).then(SystemSide::default),
+            tables: o.part_tables,
         };
         let core = shared.cfg.pin_from.map(|first| first + partition);
         let handle = runtime
@@ -2444,6 +2579,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             .map_err(thread)?;
         runtime.workers.push(handle);
     }
+    load::spawn(&runtime.lease, &shared, loader_parts, &mut runtime.workers).map_err(thread)?;
     let inbound = Arc::new(GroupInbound {
         shared: shared.clone(),
         cluster_id: group.cluster_id,
@@ -2461,6 +2597,7 @@ pub(crate) fn answer_copy<A: App>(
     shared: &Shared<A>,
     partition: PartitionId,
     standby: Option<&mut Standby<A>>,
+    tables: Option<&mut FollowerTables<A>>,
 ) -> bool {
     let part = &shared.parts[partition as usize];
     let Some(inbox) = part.group.get() else {
@@ -2469,9 +2606,13 @@ pub(crate) fn answer_copy<A: App>(
     let Some(at) = lock(&inbox.copying).asked else {
         return false;
     };
+    let has_tables = !shared.app.tables().is_empty();
     let mut moved = false;
-    let core = match standby {
-        None => None,
+    let outcome = match standby {
+        None if has_tables => CopyOutcome::Failed(
+            "the standby of an application with tables is no longer running".to_string(),
+        ),
+        None => CopyOutcome::None,
         Some(standby) => {
             for _ in 0..COPY_STEPS {
                 if standby.core().applied() >= at {
@@ -2494,15 +2635,34 @@ pub(crate) fn answer_copy<A: App>(
                 return moved;
             }
             if applied == at {
-                standby.core().duplicate().ok().flatten()
+                match standby.core().duplicate() {
+                    Ok(Some(core)) => {
+                        // Duplicating published the standby's store at `at`
+                        // and cleared its dirty flag: place that version in
+                        // the loader's slot before waking the partition so
+                        // the engine's first loads never read below R.
+                        if let (Some(tables), Some(version)) = (tables, core.tables_version()) {
+                            tables.slot_or_note(version);
+                        }
+                        CopyOutcome::Core(Box::new(core))
+                    }
+                    Ok(None) if has_tables => CopyOutcome::Failed(
+                        "an application with tables must support snapshots so its standby can be \
+                         copied at the head"
+                            .to_string(),
+                    ),
+                    Ok(None) => CopyOutcome::None,
+                    Err(e) if has_tables => CopyOutcome::Failed(e.to_string()),
+                    Err(_) => CopyOutcome::None,
+                }
             } else {
                 // Asked for before the standby got where it is: the
                 // partition has asked again since, or will not want it.
-                None
+                CopyOutcome::None
             }
         }
     };
-    inbox.answer(Copied { at, core });
+    inbox.answer(Copied { at, outcome });
     part.wake();
     true
 }
