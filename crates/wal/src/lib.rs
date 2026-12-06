@@ -193,11 +193,13 @@
 //!
 //! # The superblock
 //!
-//! [`Superblock`] keeps, in a file of its own, what a replica of the
+//! [`Superblock`] keeps, in two files of its own, what a replica of the
 //! replicated cluster has to remember besides its log: its view, the view
-//! it last voted in, and how far it knows the log to be committed. A log on
-//! its own does not write it, so its appends write nothing more than the
-//! batches (D299).
+//! it last voted in, and how far it knows the log to be committed. Each
+//! file holds one copy of 12,288 bytes, format version 4, rounded up with
+//! zeros to the write unit of its directory, and the copies are written in
+//! turn. A log on its own does not write it, so its appends write nothing
+//! more than the batches (D299).
 //!
 //! # A replica's log in segments
 //!
@@ -265,5 +267,8 @@ pub mod segments {
 pub use batch::{BatchError, BatchHeader, check_batch, encode_batch};
 pub use format::LogSecret;
 pub use reader::{BatchInfo, WalReader};
-pub use superblock::{SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, Superblock, SuperblockState};
+pub use superblock::{
+    GROUP_AREA_MAX, SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, StoreKind,
+    Superblock, SuperblockState,
+};
 pub use wal::{Wal, WalConfig};

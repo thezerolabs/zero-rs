@@ -1,34 +1,60 @@
 //! The superblock: what a replica of the replicated cluster has to remember
-//! across a crash besides its log, kept in two copies.
+//! across a crash besides its log, kept in two files of one copy each.
 
+use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 
-use zr_base::crc32c;
+use zr_base::crc::{crc32c, crc32c_append};
 use zr_core::{LogError, Lsn};
-use zr_io::{Dir, File, MAX_WRITE_UNIT, check_write_unit};
+use zr_io::{Dir, File, check_write_unit};
 
-/// The name of the superblock's file in its directory.
+/// The name of the file that holds the copies of even generations.
 pub const SUPERBLOCK_NAME: &str = "superblock";
-/// The name the file is made under, and renamed from once it is durable.
+/// The name of the file that holds the copies of odd generations.
+pub const SUPERBLOCK_TWIN_NAME: &str = "superblock.1";
+/// The name a file is made under, and renamed from once it is durable.
 const NEW_NAME: &str = "superblock.new";
 /// The name of the mark: an empty file that a write makes before it writes
-/// a copy and removes once the copy's sync has succeeded, never synced
-/// itself. An open that finds it makes the file anew (D516).
+/// a copy and removes once its last sync has succeeded, never synced
+/// itself. An open that finds it makes both files anew (D516).
 pub const SUPERBLOCK_MARK_NAME: &str = "superblock.unsynced";
-/// The size of one copy: one sector, so that a crash leaves each copy as it
-/// was or as it was written, never a mixture. Each copy starts a unit of
-/// its own, so that no write of one shares a sector or a block with the
-/// other (D515).
-const COPY: usize = 512;
-const MAGIC: [u8; 8] = *b"ZRSUP\0\0\x01";
-/// The magic of a copy that records a released log: format version 2.
-const MAGIC_RELEASED: [u8; 8] = *b"ZRSUP\0\0\x02";
-/// The magic of a copy written by a replica that is recovering: format
-/// version 3.
-const MAGIC_RECOVERING: [u8; 8] = *b"ZRSUP\0\0\x03";
-/// Where the checksum of a copy lies.
-const CRC_AT: usize = COPY - 4;
+/// The file of each copy: a copy of generation `g` is in `NAMES[g % 2]`.
+const NAMES: [&str; 2] = [SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME];
+
+/// A physical block of the disk.
+const BLOCK: usize = 4096;
+/// The length of a copy: three blocks.
+const COPY: usize = 3 * BLOCK;
+/// The lengths of a file that holds a whole copy: the copy rounded up to a
+/// write unit, of 4 KiB to 64 KiB.
+const LENGTHS: [u64; 4] = [COPY as u64, 16_384, 32_768, 65_536];
+/// The first seven bytes of a copy of every version.
+const PREFIX: [u8; 7] = *b"ZRSUP\0\0";
+/// The version this build reads and writes, in byte 7.
+const VERSION: u8 = 4;
+/// Where the checksum lies.
+const CRC_AT: usize = 4092;
+/// Where the group area begins: blocks 1 and 2.
+const AREA_AT: usize = BLOCK;
+/// The longest group area a copy holds.
+pub const GROUP_AREA_MAX: usize = COPY - AREA_AT;
+/// Where the length of the group area lies.
+const AREA_LEN_AT: usize = 80;
+/// Where the incarnation lies: a field placed, with no code in this build.
+const INCARNATION_AT: usize = 84;
+/// Where the time the incarnation was decided lies, in milliseconds since
+/// the Unix epoch: a field placed, with no code in this build.
+const INCARNATION_TIME_AT: usize = 88;
+/// The area for later fields that a build must understand to start.
+const UNDERSTOOD_AT: usize = 96;
+/// The area for later fields that a build carries without understanding
+/// them, up to the checksum.
+const CARRIED_AT: usize = 2048;
+const CARRIED_LEN: usize = CRC_AT - CARRIED_AT;
+/// The units a file of formats 1 to 3 was laid out on: its second copy
+/// starts at half its length, a power of two in this range.
+const OLD_UNITS: std::ops::RangeInclusive<u64> = 512..=65_536;
 
 /// What the superblock records. A superblock that was never written holds
 /// zeros throughout.
@@ -62,10 +88,33 @@ pub struct SuperblockState {
 }
 
 impl SuperblockState {
-    /// Whether the state records a released log, which only format
-    /// version 2 can hold.
-    fn released(&self) -> bool {
-        self.base != Lsn::ZERO || self.base_chain_hash != 0
+    /// The fields a replica relies on: all but the commit point, which a
+    /// write of one copy may change.
+    fn relied(&self) -> SuperblockState {
+        SuperblockState {
+            commit_lsn: Lsn::ZERO,
+            commit_chain_hash: 0,
+            ..*self
+        }
+    }
+}
+
+/// Which store the log directory holds, as the superblock records it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum StoreKind {
+    /// A log of batch files: byte 0.
+    #[default]
+    BatchFiles,
+    /// A log in segments: byte 1.
+    Segments,
+}
+
+impl StoreKind {
+    fn byte(self) -> u8 {
+        match self {
+            StoreKind::BatchFiles => 0,
+            StoreKind::Segments => 1,
+        }
     }
 }
 
@@ -79,71 +128,159 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(x)
 }
 
-/// The bytes of the copy of `state` at `generation`.
-fn encode(generation: u64, state: &SuperblockState) -> [u8; COPY] {
-    let mut b = [0u8; COPY];
-    b[0..8].copy_from_slice(if state.recovering {
-        &MAGIC_RECOVERING
-    } else if state.released() {
-        &MAGIC_RELEASED
-    } else {
-        &MAGIC
-    });
+/// The checksum of a file of a copy: every byte of it but the checksum's
+/// own, the zeros past the copy included.
+fn checksum(b: &[u8]) -> u32 {
+    crc32c_append(crc32c(&b[..CRC_AT]), &b[AREA_AT..])
+}
+
+/// The length of each file in a directory of write unit `unit`: the copy
+/// rounded up to it. Fails as [`check_write_unit`] does for a unit that is
+/// not a power of two or is larger than 64 KiB.
+fn file_len(unit: usize) -> io::Result<usize> {
+    Ok(COPY.next_multiple_of(check_write_unit(unit)?))
+}
+
+/// The bytes of a file of `len` bytes, one of [`LENGTHS`], holding a copy
+/// of version 4 and then zeros.
+fn encode(
+    generation: u64,
+    state: &SuperblockState,
+    store: StoreKind,
+    carried: &[u8],
+    area: &[u8],
+    len: usize,
+) -> Vec<u8> {
+    let mut b = vec![0u8; len];
+    b[..7].copy_from_slice(&PREFIX);
+    b[7] = VERSION;
     b[8..16].copy_from_slice(&generation.to_le_bytes());
     b[16..24].copy_from_slice(&state.cluster_id.to_le_bytes());
     b[24..28].copy_from_slice(&state.partition.to_le_bytes());
+    b[28] = store.byte();
+    b[29] = u8::from(state.recovering);
     b[32..40].copy_from_slice(&state.view.to_le_bytes());
     b[40..48].copy_from_slice(&state.voted_view.to_le_bytes());
     b[48..56].copy_from_slice(&state.commit_lsn.0.to_le_bytes());
     b[56..64].copy_from_slice(&state.commit_chain_hash.to_le_bytes());
-    if state.released() || state.recovering {
-        b[64..72].copy_from_slice(&state.base.0.to_le_bytes());
-        b[72..80].copy_from_slice(&state.base_chain_hash.to_le_bytes());
-    }
-    let crc = crc32c(&b[..CRC_AT]);
-    b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
+    b[64..72].copy_from_slice(&state.base.0.to_le_bytes());
+    b[72..80].copy_from_slice(&state.base_chain_hash.to_le_bytes());
+    // An area is never longer than `GROUP_AREA_MAX`, which fits.
+    b[AREA_LEN_AT..AREA_LEN_AT + 4].copy_from_slice(&(area.len() as u32).to_le_bytes());
+    b[CARRIED_AT..CRC_AT].copy_from_slice(carried);
+    b[AREA_AT..AREA_AT + area.len()].copy_from_slice(area);
+    let crc = checksum(&b);
+    b[CRC_AT..AREA_AT].copy_from_slice(&crc.to_le_bytes());
     b
 }
 
-/// The generation and state a copy holds, if it is whole and in its place:
-/// the copy of generation `g` is copy `g % 2`, and one found in the other
-/// place was not written there.
-fn decode(b: &[u8], slot: u64) -> Option<(u64, SuperblockState)> {
-    let (released, recovering) = match b[0..8].try_into() {
-        Ok(MAGIC) => (false, false),
-        Ok(MAGIC_RELEASED) => (true, false),
-        Ok(MAGIC_RECOVERING) => (true, true),
-        _ => return None,
-    };
-    if crc32c(&b[..CRC_AT]) != u32_at(b, CRC_AT) {
-        return None;
+/// What a whole copy holds that this build reads, once it has passed
+/// [`not_understood`].
+struct Taken {
+    generation: u64,
+    state: SuperblockState,
+    store: StoreKind,
+    carried: Vec<u8>,
+    area: Vec<u8>,
+}
+
+fn decode(b: &[u8]) -> Taken {
+    let len = u32_at(b, AREA_LEN_AT) as usize;
+    Taken {
+        generation: u64_at(b, 8),
+        state: SuperblockState {
+            cluster_id: u64_at(b, 16),
+            partition: u32_at(b, 24),
+            view: u64_at(b, 32),
+            voted_view: u64_at(b, 40),
+            commit_lsn: Lsn(u64_at(b, 48)),
+            commit_chain_hash: u64_at(b, 56),
+            base: Lsn(u64_at(b, 64)),
+            base_chain_hash: u64_at(b, 72),
+            recovering: b[29] & 1 == 1,
+        },
+        store: if b[28] == 1 {
+            StoreKind::Segments
+        } else {
+            StoreKind::BatchFiles
+        },
+        carried: b[CARRIED_AT..CRC_AT].to_vec(),
+        area: b[AREA_AT..AREA_AT + len].to_vec(),
     }
-    // Bytes the copy's version does not give a meaning to.
-    let known = if released { 80 } else { 64 };
-    if b[28..32].iter().chain(&b[known..CRC_AT]).any(|x| *x != 0) {
-        return None;
+}
+
+/// Why a whole copy holds something this build does not understand, if it
+/// does: a field placed with no code here yet, a byte that is zero by rule
+/// and is not, or a byte of the area that must be understood. With `area`,
+/// the caller reads a group area; without, it refuses one.
+fn not_understood(b: &[u8], area: bool) -> Option<String> {
+    let len = u32_at(b, AREA_LEN_AT) as usize;
+    if b[28] > 1 {
+        return Some(format!("its store's byte is {}", b[28]));
     }
-    let generation = u64_at(b, 8);
-    if generation % 2 != slot {
-        return None;
+    if b[29] & !1 != 0 {
+        return Some(format!("its state byte is {:#04x}", b[29]));
     }
-    let state = SuperblockState {
-        cluster_id: u64_at(b, 16),
-        partition: u32_at(b, 24),
-        view: u64_at(b, 32),
-        voted_view: u64_at(b, 40),
-        commit_lsn: Lsn(u64_at(b, 48)),
-        commit_chain_hash: u64_at(b, 56),
-        base: Lsn(if released { u64_at(b, 64) } else { 0 }),
-        base_chain_hash: if released { u64_at(b, 72) } else { 0 },
-        recovering,
-    };
-    // A version 2 copy records a release; one that records none is not
-    // one this code writes.
-    if !recovering && released != state.released() {
-        return None;
+    if b[30] != 0 || b[31] != 0 {
+        return Some(format!("its bytes 30 and 31 are {} and {}", b[30], b[31]));
     }
-    Some((generation, state))
+    if len > GROUP_AREA_MAX {
+        return Some(format!(
+            "its group area is {len} bytes long, more than {GROUP_AREA_MAX}"
+        ));
+    }
+    if len > 0 && !area {
+        return Some(format!(
+            "it holds a group area of {len} bytes, which this open does not read"
+        ));
+    }
+    let incarnation = u32_at(b, INCARNATION_AT);
+    if incarnation != 0 {
+        return Some(format!("its incarnation is {incarnation}"));
+    }
+    let decided = u64_at(b, INCARNATION_TIME_AT);
+    if decided != 0 {
+        return Some(format!("its incarnation_at is {decided}"));
+    }
+    if let Some(at) = (UNDERSTOOD_AT..CARRIED_AT).find(|at| b[*at] != 0) {
+        return Some(format!(
+            "its byte {at}, in the area that must be understood, is set"
+        ));
+    }
+    if let Some(at) = (AREA_AT + len..b.len()).find(|at| b[*at] != 0) {
+        return Some(format!("its byte {at}, past its group area, is set"));
+    }
+    None
+}
+
+/// The format, 1 to 3, whose magic the eight bytes `b` are, if they are
+/// one.
+fn old_magic(b: &[u8; 8]) -> Option<u8> {
+    (b[..7] == PREFIX && (1..=3).contains(&b[7])).then_some(b[7])
+}
+
+/// The format, 1 to 3, of `superblock` when it is a file of those
+/// formats: its first eight bytes are the magic of one; or they are not
+/// the magic of format 4 or later, the file is two units of a power of two
+/// from 512 bytes to 64 KiB long, and the eight bytes at half its length
+/// are. A copy need not be whole: the magic is enough to say what wrote the
+/// file.
+fn old_format(file: &dyn File, len: u64) -> io::Result<Option<u8>> {
+    if len < 8 {
+        return Ok(None);
+    }
+    let mut head = [0u8; 8];
+    read_exact(file, 0, &mut head)?;
+    if let Some(format) = old_magic(&head) {
+        return Ok(Some(format));
+    }
+    let half = len / 2;
+    let newer = head[..7] == PREFIX && head[7] >= VERSION;
+    if newer || !len.is_multiple_of(2) || !half.is_power_of_two() || !OLD_UNITS.contains(&half) {
+        return Ok(None);
+    }
+    read_exact(file, half, &mut head)?;
+    Ok(old_magic(&head))
 }
 
 fn corrupt(detail: impl Into<String>) -> LogError {
@@ -151,6 +288,10 @@ fn corrupt(detail: impl Into<String>) -> LogError {
         lsn: Lsn::ZERO,
         detail: detail.into(),
     }
+}
+
+fn refused(kind: io::ErrorKind, detail: String) -> LogError {
+    LogError::Io(io::Error::new(kind, detail))
 }
 
 /// Removes `name` from `dir`, if it is there.
@@ -191,33 +332,62 @@ fn no_room(e: &io::Error) -> bool {
     )
 }
 
-/// Makes the superblock's file anew, holding `bytes`, and returns it. It is
-/// made under another name and renamed over the file once it is durable, so
-/// that a crash at any point leaves the file as it was or as it is made, and
-/// no sector of the file it replaces is written over (D516).
-fn replace(dir: &dyn Dir, bytes: &[u8]) -> io::Result<Box<dyn File>> {
-    // Left by a crash or a failure while the file was being made.
+/// The error of an open that must make a file of the superblock and found
+/// no room: it names the superblock and says to make room.
+fn full(e: io::Error, marked: bool) -> LogError {
+    let why = if marked {
+        "a write or a making of it did not end in a good sync, so it must be made anew before it \
+         is given out"
+    } else {
+        "it must be made"
+    };
+    LogError::Io(io::Error::new(
+        e.kind(),
+        format!(
+            "the superblock cannot be opened: {why}, and the disk has no room for it ({e}); \
+             make room and start again"
+        ),
+    ))
+}
+
+/// Makes the file `name` anew, holding `bytes`, and returns it. It is made
+/// under another name and renamed over `name` once it is durable, and the
+/// directory is then synced, so that a crash at any point leaves the file
+/// as it was or as it is made, and no block of the file it replaces is
+/// written over (D516).
+fn replace(dir: &dyn Dir, name: &str, bytes: &[u8]) -> io::Result<Box<dyn File>> {
+    // Left by a crash or a failure while a file was being made.
     remove_if_there(dir, NEW_NAME)?;
     let mut file = dir.create(NEW_NAME)?;
     file.write_at(0, bytes)?;
     file.sync()?;
-    dir.rename(NEW_NAME, SUPERBLOCK_NAME)?;
+    dir.rename(NEW_NAME, name)?;
     dir.sync()?;
     Ok(file)
 }
 
-/// The bytes of the superblock's file on `unit`: each copy of `copies` at
-/// the start of a unit of its own, and zeros after it.
-fn lay_out(unit: usize, copies: [&[u8]; 2]) -> Vec<u8> {
-    let mut bytes = vec![0u8; 2 * unit];
-    for (slot, copy) in copies.into_iter().enumerate() {
-        bytes[slot * unit..slot * unit + COPY].copy_from_slice(copy);
-    }
-    bytes
+/// [`replace`] for an open: a disk with no room fails it with [`full`],
+/// after removing what was made, at best.
+fn remake_file(
+    dir: &dyn Dir,
+    name: &str,
+    bytes: &[u8],
+    marked: bool,
+) -> Result<Box<dyn File>, LogError> {
+    replace(dir, name, bytes).map_err(|e| {
+        if no_room(&e) {
+            // Best effort: the room what was made holds. A file left is
+            // removed before the next one is made.
+            let _ = dir.remove(NEW_NAME);
+            full(e, marked)
+        } else {
+            LogError::Io(e)
+        }
+    })
 }
 
-/// Fills `buf` from `file` at `at`.
-fn read_exact_at(file: &mut dyn File, at: u64, buf: &mut [u8]) -> io::Result<()> {
+/// Reads `buf.len()` bytes of `file` at `at`.
+fn read_exact(file: &dyn File, at: u64, buf: &mut [u8]) -> io::Result<()> {
     let mut got = 0;
     while got < buf.len() {
         let n = file.read_at(at + got as u64, &mut buf[got..])?;
@@ -229,251 +399,612 @@ fn read_exact_at(file: &mut dyn File, at: u64, buf: &mut [u8]) -> io::Result<()>
     Ok(())
 }
 
-/// Whether the 8 bytes of `file` at `at` are the magic of a copy, of any
-/// state.
-fn copy_at(file: &mut dyn File, at: u64) -> io::Result<bool> {
-    let mut b = [0u8; 8];
-    read_exact_at(file, at, &mut b)?;
-    Ok([MAGIC, MAGIC_RELEASED, MAGIC_RECOVERING].contains(&b))
+/// What a file of the superblock holds.
+enum Found {
+    /// No file of that name.
+    Missing,
+    /// A file that holds no copy: empty, short, of another length, or
+    /// damaged.
+    NoCopy { len: u64 },
+    /// A whole copy of version 4: the whole file, as read.
+    Whole(Vec<u8>),
+    /// A `superblock` of formats 1 to 3, of that format.
+    Old(u8),
+    /// A copy of a later version, of that version.
+    Later(u8),
 }
 
-/// A [`SuperblockState`] kept in a file of two copies of 512 bytes each,
-/// written in turn, for the replicated cluster. A log on its own does not
-/// use it: its clean close is the `closed` file (D201).
+impl Found {
+    /// Whether a write to the file must make it anew: it is missing, or not
+    /// `len` bytes long, the length of a file in its directory.
+    fn fresh(&self, len: usize) -> bool {
+        match self {
+            Found::Missing => true,
+            Found::NoCopy { len: found } => *found != len as u64,
+            Found::Whole(b) => b.len() != len,
+            Found::Old(_) | Found::Later(_) => false,
+        }
+    }
+}
+
+/// Reads the file of copy `copy`. A read that fails is an error, never "no
+/// copy".
+fn read(dir: &dyn Dir, copy: usize) -> io::Result<(Option<Box<dyn File>>, Found)> {
+    let name = NAMES[copy];
+    if !dir.exists(name)? {
+        return Ok((None, Found::Missing));
+    }
+    let file = dir.open(name)?;
+    let len = file.len()?;
+    // First, before the length is looked at: what a build of formats 1 to
+    // 3 wrote is refused as such, whatever its length.
+    let old = if copy == 0 {
+        old_format(&*file, len)?
+    } else {
+        None
+    };
+    let found = if let Some(format) = old {
+        Found::Old(format)
+    } else if len >= BLOCK as u64 && len.is_multiple_of(BLOCK as u64) {
+        let mut b = vec![0u8; BLOCK];
+        read_exact(&*file, 0, &mut b)?;
+        if b[..7] != PREFIX {
+            Found::NoCopy { len }
+        } else if b[7] == VERSION && LENGTHS.contains(&len) {
+            b.resize(len as usize, 0);
+            read_exact(&*file, BLOCK as u64, &mut b[BLOCK..])?;
+            // A copy found in the other file was not written there.
+            let placed = u64_at(&b, 8) % 2 == copy as u64;
+            if placed && checksum(&b) == u32_at(&b, CRC_AT) {
+                Found::Whole(b)
+            } else {
+                Found::NoCopy { len }
+            }
+        } else if b[7] > VERSION {
+            // Whole by the rule every version keeps: the checksum at 4092
+            // matches every other byte of the file. One flipped bit of the
+            // version byte is damage, and fails it.
+            let mut crc = crc32c(&b[..CRC_AT]);
+            let mut chunk = vec![0u8; 16 * BLOCK];
+            let mut at = BLOCK as u64;
+            while at < len {
+                let n = (len - at).min(chunk.len() as u64) as usize;
+                read_exact(&*file, at, &mut chunk[..n])?;
+                crc = crc32c_append(crc, &chunk[..n]);
+                at += n as u64;
+            }
+            if crc == u32_at(&b, CRC_AT) {
+                Found::Later(b[7])
+            } else {
+                Found::NoCopy { len }
+            }
+        } else {
+            Found::NoCopy { len }
+        }
+    } else {
+        Found::NoCopy { len }
+    };
+    Ok((Some(file), found))
+}
+
+/// The refusal of what file `copy` holds, if it holds something this build
+/// does not read.
+fn refusal(found: &Found, copy: usize, area: bool) -> Option<LogError> {
+    let unsupported = |detail| Some(refused(io::ErrorKind::Unsupported, detail));
+    match found {
+        Found::Old(format) => unsupported(format!(
+            "the superblock is of format {format}, which this build does not read: \
+             remove the replica's directory, then start the replica without new_group, \
+             so that it recovers from its peers"
+        )),
+        Found::Later(version) => unsupported(format!(
+            "the superblock's file {} holds a copy of version {version}, which this build \
+             does not read: run a build that reads it",
+            NAMES[copy]
+        )),
+        Found::Whole(b) => not_understood(b, area).and_then(|why| {
+            unsupported(format!(
+                "the copy of the superblock in {} at generation {} holds what this build does \
+                 not understand: {why}; run a build that reads it",
+                NAMES[copy],
+                u64_at(b, 8)
+            ))
+        }),
+        Found::Missing | Found::NoCopy { .. } => None,
+    }
+}
+
+/// One call of a write: each step makes exactly one.
+enum Step {
+    /// Make the mark, unless it is there: first of every write.
+    Mark,
+    /// Remove the mark: last of every write, once its last sync succeeded.
+    Unmark,
+    /// Create `superblock.new`, the file of a copy being made anew. None is
+    /// there: every open removes one a crash or a failure left, and a write
+    /// that fails stops the superblock.
+    CreateNew(usize),
+    /// Write a copy, whole, at the start of its file, then zeros to its end.
+    Write(usize, Vec<u8>),
+    /// Sync the file of a copy.
+    Sync(usize),
+    /// Rename `superblock.new` over the file of a copy, once it is durable.
+    Rename(usize),
+    /// Sync the directory: after a file was made, and first of an open.
+    SyncDir,
+}
+
+/// A write begun: the steps left, and what the superblock holds once the
+/// last of them is done.
+struct Plan {
+    steps: VecDeque<Step>,
+    generation: u64,
+    state: SuperblockState,
+    store: StoreKind,
+    /// The group area written, or `None` for the one held.
+    area: Option<Vec<u8>>,
+}
+
+/// How an open treats what it finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    /// Refuse a group area, and make a superblock only where none is.
+    Plain,
+    /// Take a group area, and make a superblock only where none is.
+    WithArea,
+    /// Refuse a group area, and make a superblock wherever no copy is
+    /// whole.
+    Remake,
+}
+
+/// A [`SuperblockState`] kept in two files of one copy each, written in
+/// turn, for the replicated cluster. A log on its own does not use it: its
+/// clean close is the `closed` file (D201).
 ///
-/// Each write is numbered by a generation, one more than the last, and goes
-/// to copy `g % 2` of generation `g`. It never touches the copy written
-/// before it, so a write that a crash tears, that fails part of the way, or
-/// whose sync fails leaves that copy as it was. Opening takes the copy that
-/// is whole and has the higher generation: the last write whose sync
-/// succeeded, or a later one that reached the disk all the same. When
-/// neither copy is whole, opening reports it, and does not guess (D300).
+/// Each write is numbered by a generation, one more than the last, and the
+/// copy of generation `g` is the file [`SUPERBLOCK_NAME`] when `g` is even
+/// and [`SUPERBLOCK_TWIN_NAME`] when it is odd. A write that changes a field
+/// a replica relies on goes to both copies in turn, the older first, each
+/// synced before the next is written; so does every write while the other
+/// copy is not known to be whole. A write of the commit point alone goes to
+/// the older copy only. So every whole copy holds every relied-on field at
+/// its last relied-on value or a newer one, and a write that a crash tears,
+/// that fails part of the way or whose sync fails leaves a whole copy that
+/// a replica may act on.
 ///
-/// The file is two units long, of the write unit of its directory: copy 0
-/// starts the first unit and copy 1 the second, and the rest of each unit
-/// is zero. A crash that tears a write of one copy, even one that leaves
-/// whole sectors or blocks as noise, so reaches only the unit of that copy
-/// (D515). A file whose units are of another size, a power of two from 512
-/// bytes to 64 KiB, or one of 1024 bytes, its two copies side by side,
-/// stops the open as unsupported when a copy's magic starts either half,
-/// and is left as it is: no release holds one.
+/// Every write makes the mark, the empty file [`SUPERBLOCK_MARK_NAME`],
+/// before its first call, and removes it after its last sync. Opening takes
+/// the whole copy of the highest generation and never writes over it. With
+/// no mark, it writes the other copy only when that one is not whole or
+/// lacks what the copy taken holds but the commit point: a field relied
+/// on, the store's byte, the group area or the carried bytes; with the
+/// mark, it makes both files anew (D516). When neither
+/// copy is whole, opening reports it, and does not guess (D300).
 ///
-/// Each copy, all integers little-endian:
+/// Each file is one copy of 12,288 bytes, rounded up with zeros to the write
+/// unit of its directory: 12,288, 16,384, 32,768 or 65,536 bytes long. A
+/// write writes the whole file; a file that holds a whole copy keeps its
+/// length until a write comes to it. All integers little-endian:
 ///
 /// | bytes | content |
 /// |---|---|
-/// | 0..8 | magic `ZRSUP\0\0` and format version 1, 2 for a released log, or 3 for a replica that is recovering |
-/// | 8..16 | generation |
+/// | 0..8 | magic `ZRSUP\0\0` and format version 4 |
+/// | 8..16 | generation: even in `superblock`, odd in `superblock.1` |
 /// | 16..24 | cluster |
 /// | 24..28 | partition |
-/// | 28..32 | zero |
+/// | 28 | the store: 0 batch files, 1 segments |
+/// | 29 | the state: bit 0, recovering; bit 1, `exposed`; the others zero |
+/// | 30 | `q_rec` |
+/// | 31 | zero |
 /// | 32..40 | view |
 /// | 40..48 | the highest view voted in |
 /// | 48..56 | the highest position known to be committed |
 /// | 56..64 | the chain hash at that position |
-/// | 64..72 | versions 2 and 3: the last position released (zero in version 1) |
-/// | 72..80 | versions 2 and 3: the chain hash at that position (zero in version 1) |
-/// | 80..508 | zero |
-/// | 508..512 | CRC-32C of bytes 0..508 |
+/// | 64..72 | the last position released (0 when nothing was released) |
+/// | 72..80 | the chain hash at that position (0 when nothing was released) |
+/// | 80..84 | L, the length of the group area, 0 to 8,192 |
+/// | 84..88 | `incarnation` |
+/// | 88..96 | `incarnation_at`: when the incarnation was decided, in milliseconds since the Unix epoch |
+/// | 96..2048 | for later fields that a build must understand: zero when absent |
+/// | 2048..4092 | for later fields that a build carries unchanged: zero when absent |
+/// | 4092..4096 | CRC-32C of every other byte of the file: 0..4092, then 4096 to its end |
+/// | 4096..4096+L | the group area, which the wal does not read |
+/// | 4096+L..the end of the file | zero |
 ///
-/// A state that records no release is written as version 1, exactly as
-/// before releases existed, so that a replica that never released keeps a
-/// superblock any earlier version reads. One that records a release is
-/// written as version 2, which an earlier version refuses rather than
-/// misreads as a log that starts at position 1. One of a replica that is
-/// recovering is written as version 3, which an earlier version refuses
-/// rather than takes for views the replica vouches for.
+/// A copy is whole when its file is of one of those four lengths, its magic
+/// says version 4, its checksum matches, and its generation is of its file's
+/// parity. A whole copy that holds anything this build does not
+/// understand, in either file, stops the open with [`LogError::Io`] of kind
+/// [`io::ErrorKind::Unsupported`] before anything is written: a store's
+/// byte above 1, a state bit other than bit 0, bytes 30 and 31, the
+/// incarnation, `incarnation_at`, a byte of 96..2048, a group area longer
+/// than 8,192 bytes or
+/// a byte past it, and, under [`Superblock::open`], any group area. So
+/// does a file of formats 1 to 3, in any layout they had, and a copy
+/// of a later version: one whose magic says a version above 4 and whose
+/// checksum at 4092 matches every other byte of its file, whose length is
+/// a multiple of 4,096. Bytes 2048..4092 are carried: every write writes
+/// back the ones the copy taken held.
 pub struct Superblock {
-    files: Box<Files>,
-    /// The unit the file is laid out on: at most [`MAX_WRITE_UNIT`].
-    unit: u32,
+    inner: Box<Inner>,
     generation: u64,
     state: SuperblockState,
+    store: StoreKind,
+    /// The store's byte for the next write.
+    next_store: StoreKind,
+    /// Whether both copies are known to be whole: the copy a write of one
+    /// copy leaves as it is holds the relied-on fields held.
+    both_whole: bool,
+    trusted: bool,
     /// One of the two copies was not whole when the superblock was opened.
     damaged_copy: bool,
     /// A write or a sync failed: nothing more is written.
     stopped: bool,
 }
 
-/// The superblock's file and its directory, in which a write makes and
-/// removes the mark. Boxed, so that a store that holds a superblock is no
+/// The superblock's directory and files, what a write carries over, and
+/// the write begun. Boxed, so that a store that holds a superblock is no
 /// larger for it.
-struct Files {
+struct Inner {
     dir: Arc<dyn Dir>,
-    file: Box<dyn File>,
+    /// The file of each copy, while it is there.
+    files: [Option<Box<dyn File>>; 2],
+    /// Whether a write to each file must make it anew: it is missing, not
+    /// `len` bytes long, or `superblock.1` after an open at generation 0,
+    /// whose name a failed directory sync may have left in doubt.
+    fresh: [bool; 2],
+    /// The length of a file in `dir`: a copy rounded up to its write unit.
+    len: usize,
+    /// Bytes 2048..4092, as the copy taken held them.
+    carried: Vec<u8>,
+    area: Vec<u8>,
+    plan: Option<Plan>,
 }
 
 impl Superblock {
     /// Opens the superblock in `dir`, making it if there is none. A new
     /// superblock is at generation 0, and its state is all zeros.
     ///
-    /// No open writes over a copy: a write over the copy it takes, cut short
-    /// by a crash, could leave the only copy of the newest generation as
-    /// noise, and a write over the other could take the only copy on the
-    /// disk when the one taken was read from the cache after a sync that
-    /// failed (D516).
+    /// Both files are read before anything is written. A read that fails
+    /// fails the open with [`LogError::Io`], and nothing is made or written.
+    /// When no copy is whole and `superblock` is there, the open fails with
+    /// [`LogError::Corrupt`]. When no copy is whole and `superblock` is not
+    /// there, it is made: with the mark made first, under another name, at
+    /// generation 0, renamed once it is durable, the directory synced, and
+    /// the mark then removed, so that a crash leaves it at generation 0 or
+    /// not there at all.
     ///
-    /// A file laid out on another unit than the write unit of `dir`, or with
-    /// its copies side by side, stops the open with [`LogError::Io`] of kind
-    /// [`io::ErrorKind::Unsupported`] when a copy's magic starts either half,
-    /// and nothing is written: no release holds one. One with no such magic
-    /// holds no copy, and is reported as two damaged copies.
+    /// No open writes over the copy it takes, of generation `t`: a write
+    /// over it, cut short by a crash, could leave the only copy of the
+    /// newest generation as noise (D516).
     ///
-    /// A file with no mark beside it is not written. The open syncs it and
-    /// takes the newer whole copy:
-    /// with no mark, each copy written since the last crash was synced, or
-    /// is synced now. A `superblock.new` that a crash left is removed, and an
-    /// empty one is made and removed: every write makes an empty file, the
-    /// mark, so a directory that refuses one is found at the start, and the
-    /// open is refused with an error that names the superblock, as it is
-    /// when the mark cannot be made.
+    /// With no mark beside the files, each copy written since the last crash
+    /// was synced, and every file made since then ended in a good sync of
+    /// the directory. The open makes and removes an empty `superblock.new`,
+    /// so that a directory that refuses an empty file, which every write
+    /// makes as its mark, is found at the start, then syncs the directory
+    /// and the file of the copy taken. When the other copy is not whole, or
+    /// does not hold all that the copy taken holds but the commit point and
+    /// its hash (every field a replica relies on, the store's byte, the
+    /// group area and the carried bytes), the open writes the copy taken's
+    /// state at `t + 1` over it, under a mark of its own, made in place of
+    /// the empty file; otherwise it writes nothing.
     ///
-    /// Otherwise the mark is made, if it is not there, and the file is made
-    /// again under another name, both copies as they were read, whole or not,
-    /// each at the start of a unit of the directory's write unit, renamed over
-    /// the old one once it is durable, so that a crash at any step leaves one
-    /// of the two whole, and then the mark is removed: a making whose sync of
-    /// the directory fails leaves the mark, and the next open makes the file
-    /// again. So it is with a mark, which says that a write began and its sync
-    /// did not succeed, so that the copy it wrote may be in the cache and not
-    /// on the disk; and with no superblock, made new. When the file cannot
-    /// be made for want of room, the open is refused with the error of a full
-    /// disk, which names the superblock, and leaves the mark: it never gives
-    /// out a copy the disk may not hold, and once there is room the next open
-    /// makes the file.
+    /// With the mark, a write began and its last sync did not succeed: the
+    /// copy it wrote may be in the cache and not on the disk, and after a
+    /// sync of the directory that failed, so may the name of a file. The
+    /// open then writes over neither file. It makes the file of the copy
+    /// taken anew, holding the bytes read, then the other anew, holding the
+    /// copy taken's state at `t + 1`, each under another name, synced,
+    /// renamed over the file and the directory synced, and then removes the
+    /// mark. At generation 0 it makes `superblock` anew and nothing more; any
+    /// `superblock.1` already there is left as it is, and the first write
+    /// makes it anew so that its name is durable before `superblock` is
+    /// written over.
     ///
-    /// An open that finds the file of a length it does not read, or neither
-    /// copy whole, reports it and writes nothing.
+    /// Every failure fails the open and leaves the mark, and the next open
+    /// makes the files again. An open that must make a file and finds no
+    /// room is refused with the error of a full disk, which names the
+    /// superblock: it never gives out a copy the disk may not hold, and once
+    /// there is room the next open makes the file. An open in a directory
+    /// that refuses an empty file is refused with an error that names the
+    /// superblock. An open whose write would pass generation `u64::MAX`
+    /// writes nothing over the other copy. No open writes a file for its
+    /// length alone: the next write to it makes it anew at the length of a
+    /// file in `dir`. A directory whose write unit is not a power of two, or
+    /// is larger than 64 KiB, fails the open, and nothing is written.
+    ///
+    /// A copy that holds a group area stops this open: see
+    /// [`Superblock::open_with_area`].
     pub fn open(dir: Arc<dyn Dir>) -> Result<Superblock, LogError> {
-        let unit = check_write_unit(dir.write_unit())?.max(COPY);
-        let (found, bytes) = if dir.exists(SUPERBLOCK_NAME)? {
-            let mut file = dir.open(SUPERBLOCK_NAME)?;
-            let len = file.len()?;
-            let half = len / 2;
-            if !len.is_multiple_of(2)
-                || !half.is_power_of_two()
-                || !(COPY as u64..=MAX_WRITE_UNIT as u64).contains(&half)
-            {
-                return Err(corrupt(format!(
-                    "the superblock is {len} bytes long, not two units of a power of two from \
-                     {COPY} to {MAX_WRITE_UNIT} bytes"
-                )));
+        Superblock::start(dir, Opening::Plain)
+    }
+
+    /// Opens the superblock in `dir` as [`Superblock::open`] does, taking
+    /// the group area of the copy taken, which [`Superblock::area`] hands up.
+    pub fn open_with_area(dir: Arc<dyn Dir>) -> Result<Superblock, LogError> {
+        Superblock::start(dir, Opening::WithArea)
+    }
+
+    /// Opens the superblock in `dir` as [`Superblock::open`] does, but makes
+    /// it again at generation 0 when no copy is whole, though `superblock`
+    /// is there. A whole copy is taken, never made over, and what this build
+    /// does not understand is refused as by an open.
+    pub fn remake(dir: Arc<dyn Dir>) -> Result<Superblock, LogError> {
+        Superblock::start(dir, Opening::Remake)
+    }
+
+    /// Makes the superblock of a new replica in `dir`, holding `state` and
+    /// `store` at generations 1 and 2, so that generation 0 always means a
+    /// superblock made again. The superblock is trusted.
+    ///
+    /// Fails with [`LogError::Io`] of kind [`io::ErrorKind::AlreadyExists`],
+    /// and writes nothing, when `dir` is [formatted](Superblock::formatted).
+    /// The mark is made first; then `superblock.1`, and `superblock` under
+    /// another name, renamed once it is durable; then the directory is
+    /// synced and the mark removed. So a crash leaves `dir` not formatted,
+    /// or formatted with a whole copy of `state`, and a format that fails
+    /// leaves the mark, so that the next open makes the files again.
+    pub fn format(
+        dir: Arc<dyn Dir>,
+        state: &SuperblockState,
+        store: StoreKind,
+    ) -> Result<Superblock, LogError> {
+        if Superblock::formatted(&*dir)? {
+            return Err(refused(
+                io::ErrorKind::AlreadyExists,
+                "the superblock is already formatted".to_string(),
+            ));
+        }
+        let len = file_len(dir.write_unit())?;
+        // The mark first: a format whose sync of the directory fails leaves
+        // it, and the next open makes the files again rather than take a
+        // name the disk may never hold.
+        mark(&*dir)?;
+        // Left by a format or a make that a crash cut short. Not formatted,
+        // `superblock.1` holds no whole copy.
+        for name in [NEW_NAME, SUPERBLOCK_TWIN_NAME] {
+            if dir.exists(name)? {
+                dir.remove(name)?;
             }
-            // No release holds a superblock laid out otherwise: only
-            // builds made before this layout did, and the file is left as
-            // it is. One with no copy's magic at the start of either half
-            // holds no copy and is read as before.
-            if len != 2 * unit as u64 && (copy_at(&mut *file, 0)? || copy_at(&mut *file, half)?) {
-                let laid = if len == 2 * COPY as u64 {
-                    "with its copies side by side".to_string()
-                } else {
-                    format!("on units of {half} bytes")
-                };
-                return Err(LogError::Io(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "the superblock is laid out {laid}, not on the {unit} bytes of its \
-                         directory's unit, which this build does not read: remove the replica's \
-                         directory, then start the replica without new_group, so that it \
-                         recovers from its peers"
-                    ),
-                )));
-            }
-            let mut bytes = vec![0u8; len as usize];
-            read_exact_at(&mut *file, 0, &mut bytes)?;
-            (Some(file), Some(bytes))
-        } else {
-            (None, None)
-        };
-        let new = encode(0, &SuperblockState::default());
-        let zeros = [0u8; COPY];
-        let copies: [&[u8]; 2] = match &bytes {
-            Some(bytes) => {
-                let half = bytes.len() / 2;
-                [&bytes[..COPY], &bytes[half..half + COPY]]
-            }
-            None => [&new, &zeros],
-        };
-        let whole: Vec<(u64, SuperblockState)> = [0, 1]
-            .into_iter()
-            .filter_map(|slot| decode(copies[slot as usize], slot))
-            .collect();
-        let damaged_copy = whole.len() < 2;
-        let (generation, state) = whole
-            .into_iter()
-            .max_by_key(|(generation, _)| *generation)
-            .ok_or_else(|| corrupt("both copies of the superblock are damaged"))?;
-        let marked = dir.exists(SUPERBLOCK_MARK_NAME)?;
-        let file = match found {
-            Some(mut file) if !marked => {
-                // Left by a making that a crash cut short, which took the
-                // mark with it.
-                if dir.exists(NEW_NAME)? {
-                    dir.remove(NEW_NAME)?;
-                }
-                // Every write makes an empty file, the mark: a directory
-                // that refuses one is found here, at the start. The file
-                // made to find it is the one a making uses, which the next
-                // open removes if a crash leaves it.
-                dir.create(NEW_NAME).map_err(refuses_empty)?;
-                dir.remove(NEW_NAME)?;
-                file.sync()?;
-                file
-            }
-            _ => {
-                // The mark first: a making whose sync of the directory
-                // fails leaves it, and the next open makes the file again
-                // rather than take a name the disk may never hold.
-                if !marked {
-                    mark(&*dir).map_err(refuses_empty)?;
-                }
-                match replace(&*dir, &lay_out(unit, copies)) {
-                    Ok(file) => {
-                        remove_if_there(&*dir, SUPERBLOCK_MARK_NAME)?;
-                        file
-                    }
-                    Err(e) if no_room(&e) => {
-                        // Best effort: the room what was made holds. A file
-                        // left is removed before the next one is made.
-                        let _ = dir.remove(NEW_NAME);
-                        // A mark with no file beside it was left by a
-                        // making refused before this one: nothing of it was
-                        // ever given out.
-                        let why = if marked && bytes.is_some() {
-                            "a write or a making of it did not end in a good sync, so it must \
-                             be made anew before it is given out"
-                        } else {
-                            "it must be made"
-                        };
-                        return Err(LogError::Io(io::Error::new(
-                            e.kind(),
-                            format!(
-                                "the superblock cannot be opened: {why}, and the disk has no \
-                                 room for it ({e}); make room and start again"
-                            ),
-                        )));
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        };
+        }
+        let carried = vec![0u8; CARRIED_LEN];
+        let mut twin = dir.create(SUPERBLOCK_TWIN_NAME)?;
+        twin.write_at(0, &encode(1, state, store, &carried, &[], len))?;
+        twin.sync()?;
+        let mut new = dir.create(NEW_NAME)?;
+        new.write_at(0, &encode(2, state, store, &carried, &[], len))?;
+        new.sync()?;
+        drop(new);
+        dir.rename(NEW_NAME, SUPERBLOCK_NAME)?;
+        dir.sync()?;
+        remove_if_there(&*dir, SUPERBLOCK_MARK_NAME)?;
+        let first = dir.open(SUPERBLOCK_NAME)?;
         Ok(Superblock {
-            files: Box::new(Files { dir, file }),
-            unit: unit as u32,
-            generation,
-            state,
-            damaged_copy,
+            inner: Box::new(Inner {
+                dir,
+                files: [Some(first), Some(twin)],
+                fresh: [false, false],
+                len,
+                carried,
+                area: Vec::new(),
+                plan: None,
+            }),
+            generation: 2,
+            state: *state,
+            store,
+            next_store: store,
+            both_whole: true,
+            trusted: true,
+            damaged_copy: false,
             stopped: false,
         })
     }
 
+    /// Whether `dir` holds a superblock that a replica may have relied on:
+    /// `superblock` is there, whatever it holds, or `superblock.1` holds a
+    /// whole copy of version 4 or one of a later version.
+    pub fn formatted(dir: &dyn Dir) -> Result<bool, LogError> {
+        if dir.exists(SUPERBLOCK_NAME)? {
+            return Ok(true);
+        }
+        let (_, found) = read(dir, 1)?;
+        Ok(matches!(found, Found::Whole(_) | Found::Later(_)))
+    }
+
+    fn start(dir: Arc<dyn Dir>, opening: Opening) -> Result<Superblock, LogError> {
+        let len = file_len(dir.write_unit())?;
+        let (first, first_found) = read(&*dir, 0)?;
+        let (twin, twin_found) = read(&*dir, 1)?;
+        let found = [first_found, twin_found];
+        // Every refusal, in either file, comes before anything is written:
+        // writing over a copy this build does not understand would lose what
+        // a later build relied on.
+        for (copy, f) in found.iter().enumerate() {
+            if let Some(e) = refusal(f, copy, opening == Opening::WithArea) {
+                return Err(e);
+            }
+        }
+        let mut fresh = [found[0].fresh(len), found[1].fresh(len)];
+        let first_missing = matches!(found[0], Found::Missing);
+        let whole = found.map(|f| match f {
+            Found::Whole(b) => Some(b),
+            _ => None,
+        });
+        let marked = dir.exists(SUPERBLOCK_MARK_NAME)?;
+        // The copy taken, the file it is in, and the other copy, if whole.
+        let (t_copy, t_bytes, other) = match whole {
+            [Some(a), Some(b)] if u64_at(&b, 8) > u64_at(&a, 8) => (1, b, Some(a)),
+            [Some(a), b] => (0, a, b),
+            [None, Some(b)] => (1, b, None),
+            [None, None] => {
+                if opening == Opening::Remake || first_missing {
+                    drop(first);
+                    drop(twin);
+                    return Superblock::make(dir, len, marked);
+                }
+                return Err(corrupt("both copies of the superblock are damaged"));
+            }
+        };
+        let held = decode(&t_bytes);
+        let t = held.generation;
+        // At generation 0 an open leaves any `superblock.1` alone even with
+        // the mark, so a damaged twin left by a failed directory sync may have
+        // a name only in the cache. Force the first write to make it anew and
+        // sync the directory before writing over `superblock`.
+        let mut twin = twin;
+        if t == 0 {
+            twin = None;
+            fresh[1] = true;
+        }
+        // Whether the other copy holds all that a write of one copy leaves
+        // in it as the copy taken holds it: every field relied on, the
+        // store's byte, the group area and the carried bytes.
+        let other_holds = other.as_ref().is_some_and(|b| {
+            let o = decode(b);
+            o.state.relied() == held.state.relied()
+                && o.store == held.store
+                && o.area == held.area
+                && o.carried == held.carried
+        });
+        let mut sb = Superblock {
+            inner: Box::new(Inner {
+                dir,
+                files: [first, twin],
+                fresh,
+                len,
+                carried: held.carried,
+                area: held.area,
+                plan: None,
+            }),
+            generation: t,
+            state: held.state,
+            store: held.store,
+            next_store: held.store,
+            both_whole: false,
+            trusted: t > 0,
+            damaged_copy: other.is_none(),
+            stopped: false,
+        };
+        if marked {
+            sb.make_both(t_copy, &t_bytes)?;
+            return Ok(sb);
+        }
+        let dir = Arc::clone(&sb.inner.dir);
+        // Left by a making that a crash cut short, which took the mark with
+        // it.
+        if dir.exists(NEW_NAME)? {
+            dir.remove(NEW_NAME)?;
+        }
+        // The copy taken's state written over the other, which lacks it.
+        let next = t.checked_add(1).filter(|_| t > 0 && !other_holds);
+        // Every write makes an empty file, the mark: a directory that
+        // refuses one is found here, at the start.
+        if next.is_some() {
+            // The mark of the write over the other copy is that empty file.
+            mark(&*dir).map_err(refuses_empty)?;
+        } else {
+            // The file made to find it is the one a making uses, which the
+            // next open removes if a crash leaves it.
+            dir.create(NEW_NAME).map_err(refuses_empty)?;
+            dir.remove(NEW_NAME)?;
+        }
+        // With no mark, every name is on the disk and every copy synced
+        // since the last crash; the syncs again make sure of the copy taken
+        // before the other is written over.
+        let mut steps = VecDeque::from([Step::SyncDir, Step::Sync(t_copy)]);
+        if let Some(next) = next {
+            sb.plan_copy(&mut steps, next, sb.copy_of(next, &sb.state, None));
+            steps.push_back(Step::Unmark);
+        }
+        sb.inner.plan = Some(Plan {
+            steps,
+            generation: next.unwrap_or(t),
+            state: sb.state,
+            store: sb.store,
+            area: None,
+        });
+        while sb.inner.plan.is_some() {
+            sb.write_step()?;
+        }
+        sb.both_whole = other_holds || next.is_some();
+        Ok(sb)
+    }
+
+    /// The open with the mark: makes the file of the copy taken anew,
+    /// holding `t_bytes` as read, then, above generation 0 and below the
+    /// last, the other anew, holding the state taken at the next
+    /// generation; then removes the mark. Every failure leaves the mark.
+    fn make_both(&mut self, t_copy: usize, t_bytes: &[u8]) -> Result<(), LogError> {
+        let dir = Arc::clone(&self.inner.dir);
+        self.inner.files[t_copy] = Some(remake_file(&*dir, NAMES[t_copy], t_bytes, true)?);
+        self.inner.fresh[t_copy] = t_bytes.len() != self.inner.len;
+        if let Some(next) = self
+            .generation
+            .checked_add(1)
+            .filter(|_| self.generation > 0)
+        {
+            let other = 1 - t_copy;
+            let bytes = self.copy_of(next, &self.state, None);
+            self.inner.files[other] = Some(remake_file(&*dir, NAMES[other], &bytes, true)?);
+            self.inner.fresh[other] = false;
+            self.generation = next;
+            self.both_whole = true;
+        }
+        remove_if_there(&*dir, SUPERBLOCK_MARK_NAME)?;
+        Ok(())
+    }
+
+    /// Makes the superblock at generation 0, in a file of `len` bytes: the
+    /// mark first, unless it is there, then the file under another name,
+    /// renamed once it is durable, the directory synced, and then the mark
+    /// removed. The twin, which holds no whole copy, is left as it is: the
+    /// first write makes it anew before writing over `superblock`.
+    fn make(dir: Arc<dyn Dir>, len: usize, marked: bool) -> Result<Superblock, LogError> {
+        // The mark first: a making whose sync of the directory fails leaves
+        // it, and the next open makes the file again rather than take a
+        // name the disk may never hold.
+        if !marked {
+            mark(&*dir).map_err(refuses_empty)?;
+        }
+        let carried = vec![0u8; CARRIED_LEN];
+        let state = SuperblockState::default();
+        let bytes = encode(0, &state, StoreKind::BatchFiles, &carried, &[], len);
+        // A mark with no whole file beside it was left by a making refused
+        // before this one: nothing of it was ever given out.
+        let first = remake_file(&*dir, SUPERBLOCK_NAME, &bytes, false)?;
+        remove_if_there(&*dir, SUPERBLOCK_MARK_NAME)?;
+        Ok(Superblock {
+            inner: Box::new(Inner {
+                dir,
+                files: [Some(first), None],
+                fresh: [false, true],
+                len,
+                carried,
+                area: Vec::new(),
+                plan: None,
+            }),
+            generation: 0,
+            state,
+            store: StoreKind::BatchFiles,
+            next_store: StoreKind::BatchFiles,
+            both_whole: false,
+            trusted: false,
+            damaged_copy: true,
+            stopped: false,
+        })
+    }
+
+    /// Whether the open took a whole copy of a generation above 0, so a
+    /// state at least as new as the last one a replica relied on. A
+    /// superblock made at generation 0 is not trusted; one formatted is.
+    pub fn trusted(&self) -> bool {
+        self.trusted
+    }
+
     /// Whether one of the two copies was not whole when the superblock was
-    /// opened. A new superblock, whose second copy is zeros, says yes.
-    ///
-    /// The copy that was not whole may be a write that a crash cut short, or
-    /// a newer generation damaged since, and the two cannot be told apart
-    /// (D300). A replica of the replicated cluster does not trust a state
-    /// that may be older than the last it acted on (D310).
+    /// opened. A superblock made at generation 0 says yes. The open wrote
+    /// that copy again.
     pub fn damaged_copy(&self) -> bool {
         self.damaged_copy
     }
@@ -489,50 +1020,224 @@ impl Superblock {
         &self.state
     }
 
-    /// Records `state` as the next generation, over the older copy, and
-    /// syncs it. Returns the generation.
+    /// The store the copy taken, or the last write, says the directory
+    /// holds.
+    pub fn store(&self) -> StoreKind {
+        self.store
+    }
+
+    /// Sets the store's byte for the next write, which then goes to both
+    /// copies.
+    pub fn set_store(&mut self, kind: StoreKind) {
+        self.next_store = kind;
+    }
+
+    /// The group area held: the one the copy taken held, or the last one
+    /// written. Only [`Superblock::open_with_area`] takes one from the disk.
+    pub fn area(&self) -> &[u8] {
+        &self.inner.area
+    }
+
+    /// Records `state` as the next generation, and syncs it. Returns the
+    /// generation of the last copy written: one more than the one held for a
+    /// write of the commit point alone, two more for one of both copies. The
+    /// steps are those of [`Superblock::begin_write`] given no area, made in
+    /// a row.
     ///
-    /// The write makes the mark first, writes the whole unit of the copy,
-    /// syncs the file, and removes the mark; neither change to the
-    /// directory is synced. A mark left, by a failure or by a process that
-    /// stopped, makes the next open make the file anew, so that a copy the
-    /// cache holds and the disk may not is made durable before it is given
-    /// out (D516). A mark a crash brings back costs that open the same.
-    ///
-    /// After any of these steps fails, the state is not written again and
-    /// its sync is not tried again: every later write fails with
+    /// After a write or a sync fails nothing more is written, and above all
+    /// the sync is not tried again: every later write fails with
     /// [`LogError::Stopped`]. The state written may or may not be on the
     /// disk; opening the superblock again tells.
     ///
-    /// A superblock opened at generation `u64::MAX` takes no write, and each
-    /// fails with [`LogError::Corrupt`]: no number of writes reaches that
-    /// generation, so the copy was not written by a superblock, and the next
-    /// generation would have been 0, which an open passes over (D473).
+    /// A write whose generation would pass `u64::MAX` fails with
+    /// [`LogError::Corrupt`] and writes nothing: no number of writes reaches
+    /// that generation, so the copy was not written by a superblock (D473).
     pub fn write(&mut self, state: &SuperblockState) -> Result<u64, LogError> {
+        self.begin_write(state, None)?;
+        loop {
+            if let Some(generation) = self.write_step()? {
+                return Ok(generation);
+            }
+        }
+    }
+
+    /// Begins a write of `state` as the next generation, which
+    /// [`Superblock::write_step`] makes one call at a time. Makes no call
+    /// itself.
+    ///
+    /// The write goes to the older copy alone when it changes nothing but
+    /// the commit point and its hash, the state is not marked as recovering,
+    /// no area is given, the store's byte is unchanged, and both copies are
+    /// known to be whole. Every other write goes to both copies in turn, the
+    /// older first. Given `area`, the write writes it as the group area; given
+    /// none, it writes the area held. Each copy is written whole, with zeros
+    /// to the end of its file, the length of a file in the directory. A file
+    /// of a copy that is missing, of another length, or `superblock.1` after
+    /// an open at generation 0 is made anew under another name, written,
+    /// synced and renamed over its name, and then the directory is synced; any
+    /// other is written in place.
+    ///
+    /// The write makes the mark first, and removes it last, once its last
+    /// sync has succeeded; neither change to the directory is synced, and
+    /// the two copies of a write of both share one mark. A mark left, by a
+    /// failure or by a process that stopped, makes the next open make both
+    /// files anew, so that a copy the cache holds and the disk may not is
+    /// made durable before it is given out (D516). A mark a crash brings
+    /// back costs that open the same.
+    ///
+    /// Fails with [`LogError::Stopped`] after a failed step; with
+    /// [`LogError::Io`] of kind [`io::ErrorKind::InvalidInput`] for an area
+    /// longer than [`GROUP_AREA_MAX`] or while another write is begun; and
+    /// with [`LogError::Corrupt`] when a generation would pass `u64::MAX`.
+    /// None of these stops the superblock.
+    pub fn begin_write(
+        &mut self,
+        state: &SuperblockState,
+        area: Option<&[u8]>,
+    ) -> Result<(), LogError> {
         if self.stopped {
             return Err(LogError::Stopped);
         }
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| corrupt("the superblock is at its last generation"))?;
-        let unit = self.unit as usize;
-        let at = (generation % 2) * unit as u64;
-        // The whole unit, so that the write covers no sector of it in part.
-        let mut page = vec![0u8; unit];
-        page[..COPY].copy_from_slice(&encode(generation, state));
-        let Files { dir, file } = &mut *self.files;
-        if let Err(e) = mark(&**dir)
-            .and_then(|()| file.write_at(at, &page))
-            .and_then(|()| file.sync())
-            .and_then(|()| remove_if_there(&**dir, SUPERBLOCK_MARK_NAME))
+        if self.inner.plan.is_some() {
+            return Err(refused(
+                io::ErrorKind::InvalidInput,
+                "a write of the superblock is already begun".to_string(),
+            ));
+        }
+        if let Some(a) = area
+            && a.len() > GROUP_AREA_MAX
         {
+            return Err(refused(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a group area of {} bytes is longer than the {GROUP_AREA_MAX} a copy holds",
+                    a.len()
+                ),
+            ));
+        }
+        let one = self.both_whole
+            && area.is_none()
+            && !state.recovering
+            && self.next_store == self.store
+            && state.relied() == self.state.relied();
+        let last = self
+            .generation
+            .checked_add(if one { 1 } else { 2 })
+            .ok_or_else(|| corrupt("the superblock is at its last generation"))?;
+        // The two copies of a write of both share one mark.
+        let mut steps = VecDeque::from([Step::Mark]);
+        for generation in self.generation + 1..=last {
+            let bytes = self.copy_of(generation, state, area);
+            self.plan_copy(&mut steps, generation, bytes);
+        }
+        steps.push_back(Step::Unmark);
+        self.inner.plan = Some(Plan {
+            steps,
+            generation: last,
+            state: *state,
+            store: self.next_store,
+            area: area.map(<[u8]>::to_vec),
+        });
+        Ok(())
+    }
+
+    /// Makes the next call of the write begun: one write, sync, creation,
+    /// removal, rename or directory sync. Returns the generation written once the
+    /// last call is done, and `None` before.
+    ///
+    /// The state held changes only when the last call succeeds. A call that
+    /// fails stops the superblock, as in [`Superblock::write`]. Fails with
+    /// [`LogError::Io`] of kind [`io::ErrorKind::InvalidInput`] when no
+    /// write is begun.
+    pub fn write_step(&mut self) -> Result<Option<u64>, LogError> {
+        if self.stopped {
+            return Err(LogError::Stopped);
+        }
+        let Some(step) = self.inner.plan.as_mut().and_then(|p| p.steps.pop_front()) else {
+            return Err(refused(
+                io::ErrorKind::InvalidInput,
+                "no write of the superblock is begun".to_string(),
+            ));
+        };
+        if let Err(e) = self.call(step) {
             self.stopped = true;
+            self.inner.plan = None;
             return Err(LogError::Io(e));
         }
-        self.generation = generation;
-        self.state = *state;
-        Ok(generation)
+        match self.inner.plan.take_if(|p| p.steps.is_empty()) {
+            Some(done) => {
+                self.generation = done.generation;
+                self.state = done.state;
+                self.store = done.store;
+                if let Some(area) = done.area {
+                    self.inner.area = area;
+                }
+                self.both_whole = true;
+                Ok(Some(done.generation))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The bytes of the copy of `state` at `generation`, with the store's
+    /// byte of the next write, the carried area held, and `area` or the
+    /// group area held.
+    fn copy_of(&self, generation: u64, state: &SuperblockState, area: Option<&[u8]>) -> Vec<u8> {
+        encode(
+            generation,
+            state,
+            self.next_store,
+            &self.inner.carried,
+            area.unwrap_or(&self.inner.area),
+            self.inner.len,
+        )
+    }
+
+    /// Adds the steps that write `bytes`, the file of the copy of
+    /// `generation`. A file that is missing, not of the directory's length,
+    /// or `superblock.1` after an open at generation 0 is made anew, as
+    /// [`replace`] makes it: under another name, written, synced, renamed over
+    /// its name, and the directory synced. Any other is written in place, and
+    /// synced.
+    fn plan_copy(&self, steps: &mut VecDeque<Step>, generation: u64, bytes: Vec<u8>) {
+        let copy = (generation % 2) as usize;
+        if self.inner.fresh[copy] {
+            steps.push_back(Step::CreateNew(copy));
+            steps.push_back(Step::Write(copy, bytes));
+            steps.push_back(Step::Sync(copy));
+            steps.push_back(Step::Rename(copy));
+            steps.push_back(Step::SyncDir);
+        } else {
+            steps.push_back(Step::Write(copy, bytes));
+            steps.push_back(Step::Sync(copy));
+        }
+    }
+
+    fn call(&mut self, step: Step) -> io::Result<()> {
+        match step {
+            Step::Mark => mark(&*self.inner.dir),
+            Step::Unmark => remove_if_there(&*self.inner.dir, SUPERBLOCK_MARK_NAME),
+            Step::CreateNew(copy) => {
+                // The file as it was is left until the rename: a write that
+                // stops before it never reaches a block of it.
+                self.inner.files[copy] = Some(self.inner.dir.create(NEW_NAME)?);
+                Ok(())
+            }
+            Step::Write(copy, bytes) => self.file(copy)?.write_at(0, &bytes),
+            Step::Sync(copy) => self.file(copy)?.sync(),
+            Step::Rename(copy) => {
+                self.inner.dir.rename(NEW_NAME, NAMES[copy])?;
+                self.inner.fresh[copy] = false;
+                Ok(())
+            }
+            Step::SyncDir => self.inner.dir.sync(),
+        }
+    }
+
+    fn file(&mut self, copy: usize) -> io::Result<&mut (dyn File + 'static)> {
+        self.inner.files[copy]
+            .as_deref_mut()
+            .ok_or_else(|| io::Error::other(format!("the file {} is not open", NAMES[copy])))
     }
 }
 
@@ -540,126 +1245,28 @@ impl Superblock {
 mod tests {
     use super::*;
 
-    fn state() -> SuperblockState {
-        SuperblockState {
+    #[test]
+    fn a_flip_of_any_bit_of_a_copy_fails_its_checksum() {
+        let state = SuperblockState {
             cluster_id: 0x0c1a_57e4,
             partition: 7,
             view: 12,
             voted_view: 13,
             commit_lsn: Lsn(1001),
             commit_chain_hash: 0xfeed_f00d_dead_beef,
-            base: Lsn::ZERO,
-            base_chain_hash: 0,
-            recovering: false,
-        }
-    }
-
-    fn released() -> SuperblockState {
-        SuperblockState {
-            base: Lsn(640),
-            base_chain_hash: 0x0bad_cafe_0123_4567,
-            ..state()
-        }
-    }
-
-    #[test]
-    fn a_copy_is_laid_out_as_documented() {
-        let b = encode(5, &state());
-        assert_eq!(&b[0..8], b"ZRSUP\0\0\x01");
-        assert_eq!(u64_at(&b, 8), 5);
-        assert_eq!(u64_at(&b, 16), 0x0c1a_57e4);
-        assert_eq!(u32_at(&b, 24), 7);
-        assert!(b[28..32].iter().all(|x| *x == 0));
-        assert_eq!(u64_at(&b, 32), 12);
-        assert_eq!(u64_at(&b, 40), 13);
-        assert_eq!(u64_at(&b, 48), 1001);
-        assert_eq!(u64_at(&b, 56), 0xfeed_f00d_dead_beef);
-        assert!(b[64..508].iter().all(|x| *x == 0));
-        assert_eq!(u32_at(&b, 508), crc32c(&b[..508]));
-        assert_eq!(decode(&b, 1), Some((5, state())));
-    }
-
-    #[test]
-    fn a_copy_with_any_bit_flipped_is_refused() {
-        let b = encode(4, &state());
-        assert_eq!(decode(&b, 0), Some((4, state())));
-        for i in 0..COPY {
-            for bit in 0..8 {
-                let mut damaged = b;
-                damaged[i] ^= 1 << bit;
-                assert_eq!(decode(&damaged, 0), None, "byte {i} bit {bit}");
-            }
-        }
-        assert_eq!(decode(&[0u8; COPY], 0), None);
-    }
-
-    #[test]
-    fn a_copy_in_the_place_of_the_other_generation_is_refused() {
-        assert_eq!(decode(&encode(4, &state()), 1), None);
-        assert_eq!(decode(&encode(5, &state()), 0), None);
-    }
-
-    #[test]
-    fn a_copy_with_bytes_set_that_this_version_does_not_know_is_refused() {
-        for at in (28..32).chain(64..508) {
-            let mut b = encode(2, &state());
-            b[at] = 1;
-            let crc = crc32c(&b[..CRC_AT]);
-            b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
-            assert_eq!(decode(&b, 0), None, "byte {at}");
-        }
-    }
-
-    #[test]
-    fn a_copy_of_a_released_log_is_laid_out_as_version_2_and_reads_back() {
-        let b = encode(7, &released());
-        assert_eq!(&b[0..8], b"ZRSUP\0\0\x02");
-        assert_eq!(u64_at(&b, 48), 1001);
-        assert_eq!(u64_at(&b, 64), 640);
-        assert_eq!(u64_at(&b, 72), 0x0bad_cafe_0123_4567);
-        assert!(b[80..508].iter().all(|x| *x == 0));
-        assert_eq!(decode(&b, 1), Some((7, released())));
-        // A state without a release keeps version 1, byte for byte.
-        assert_eq!(&encode(7, &state())[0..8], b"ZRSUP\0\0\x01");
-    }
-
-    #[test]
-    fn a_copy_of_a_recovering_replica_is_laid_out_as_version_3_and_reads_back() {
-        for base in [Lsn::ZERO, Lsn(640)] {
-            let recovering = SuperblockState {
-                recovering: true,
-                base,
-                ..released()
-            };
-            let b = encode(9, &recovering);
-            assert_eq!(&b[0..8], b"ZRSUP\0\0\x03");
-            assert_eq!(u64_at(&b, 64), base.0);
-            assert_eq!(u64_at(&b, 72), 0x0bad_cafe_0123_4567);
-            assert!(b[80..508].iter().all(|x| *x == 0));
-            assert_eq!(decode(&b, 1), Some((9, recovering)));
-            for at in (28..32).chain(80..508) {
-                let mut b = b;
-                b[at] = 1;
-                let crc = crc32c(&b[..CRC_AT]);
-                b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
-                assert_eq!(decode(&b, 1), None, "byte {at}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_version_2_copy_that_records_no_release_or_sets_unknown_bytes_is_refused() {
-        let mut b = encode(2, &state());
-        b[0..8].copy_from_slice(b"ZRSUP\0\0\x02");
-        let crc = crc32c(&b[..CRC_AT]);
-        b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
-        assert_eq!(decode(&b, 0), None);
-        for at in (28..32).chain(80..508) {
-            let mut b = encode(2, &released());
-            b[at] = 1;
-            let crc = crc32c(&b[..CRC_AT]);
-            b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
-            assert_eq!(decode(&b, 0), None, "byte {at}");
+            base: Lsn(900),
+            base_chain_hash: 0x0dd_ba11,
+            recovering: true,
+        };
+        // The carried area set, and a group area of the greatest length.
+        let carried: Vec<u8> = (0..CARRIED_LEN).map(|i| i as u8 ^ 0x5a).collect();
+        let area: Vec<u8> = (0..GROUP_AREA_MAX).map(|i| (i * 7) as u8).collect();
+        let mut b = encode(5, &state, StoreKind::Segments, &carried, &area, COPY);
+        assert_eq!(checksum(&b), u32_at(&b, CRC_AT));
+        for bit in 0..COPY * 8 {
+            b[bit / 8] ^= 1 << (bit % 8);
+            assert_ne!(checksum(&b), u32_at(&b, CRC_AT), "bit {bit}");
+            b[bit / 8] ^= 1 << (bit % 8);
         }
     }
 }
