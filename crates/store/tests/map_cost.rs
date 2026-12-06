@@ -22,8 +22,9 @@
 //! `ZR_MAP_COST_ROUND` turns the order of the windows, so that rounds of a
 //! measurement can take each window in each place.
 //!
-//! The allocator counts for the whole process, so every test here takes one
-//! lock first.
+//! The allocator counts the measuring thread's own allocations alone, but its
+//! counter is one for the whole process, and a test running beside a
+//! measurement would slow it, so every test here takes one lock first.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
@@ -382,7 +383,7 @@ fn put<M: Layout>(map: &mut M, order: Order, next: &mut u64, batches: u64, way: 
             batch.sort_by(|(a, _), (b, _)| a.cmp(b));
             window.sorting += start.elapsed();
         }
-        ALLOCATOR.start();
+        ALLOCATOR.start_here();
         let start = Instant::now();
         match way {
             Way::Copied | Way::Sorted => {
@@ -577,7 +578,7 @@ fn a_put_with_the_head_in_the_node_and_one_allocation_with_keys_in_order() {
 
 #[test]
 fn each_layout_orders_keys_as_their_bytes_do() {
-    // Its allocations would be counted by a measurement running beside it.
+    // It would slow a measurement running beside it.
     let _serial = serial();
     // Keys shorter than the head, keys that end in zeros, keys whose heads
     // are equal, and keys that differ only past the head.
