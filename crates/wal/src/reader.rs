@@ -281,4 +281,11 @@ impl LogReader for WalReader {
     fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
         self.shared.release_before(lsn)
     }
+
+    /// As the log gives it: a release takes a segment out of the list
+    /// before it touches its file.
+    fn first(&self) -> Option<Lsn> {
+        let first = self.shared.segments().first().map(|s| s.first);
+        Some(first.unwrap_or_else(|| self.last().next()))
+    }
 }

@@ -2939,7 +2939,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     key: job.key.clone(),
                     refusal: Refusal::damaged(
                         damaged,
-                        "the log cannot read back a record this subscription needs",
+                        "the log cannot read back or decode a record this subscription needs",
                     ),
                 },
             );

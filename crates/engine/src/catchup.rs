@@ -85,11 +85,15 @@ pub enum CaughtUp {
     /// Every item of the part was handed to the subscriber.
     Done,
     /// The log no longer holds a record the part needed (D48), or could not
-    /// read it for another reason than damage, such as an I/O error.
+    /// read it for another reason than damage, such as an I/O error, which
+    /// may pass.
     Released,
-    /// The log holds a record the part needed and cannot read it back: it
-    /// is damaged at this position. The subscriber is told so, as it is not
-    /// told that its history was released.
+    /// The log holds a record the part needed and cannot give it: it cannot
+    /// read it back, as at a batch that fails its checksum, or it read it
+    /// back whole and the record cannot be decoded. Either is there for good
+    /// at this position. The subscriber is told so, as it is not told that
+    /// its history was released, which would have it resume into the same
+    /// record again.
     Damaged(Lsn),
     /// The follower stopped before the end: the engine asked it to, or the
     /// subscriber had gone.
@@ -481,6 +485,13 @@ impl<T> CatchUpFollower<T> {
         self.damage.take()
     }
 
+    /// The position of the first record the log still holds, if its readers
+    /// can tell: for the driver to learn when the log has let go of the
+    /// damage it showed.
+    pub fn first(&self) -> Option<Lsn> {
+        self.readers.first().and_then(|r| r.reader.first())
+    }
+
     /// Gives up every part it is working on, for the driver to call after a
     /// panic in [`CatchUpFollower::step`]: of the application, which
     /// publishes the facts it reads, or of what delivers the items. What the
@@ -712,13 +723,21 @@ impl<T> CatchUpFollower<T> {
         }
         match result {
             Ok(_) => last.is_some(),
+            // A read that took records before the one it failed at ends no
+            // part: each hands out what it took first, and the next read
+            // starts at that record and fails there at once, as a read that
+            // the log's own reader stops at damage does.
+            Err(_) if last.is_some() => true,
             Err(error) => {
                 let failed = failed_at(&error);
                 // Damage is not a history let go: resuming from the same
                 // position meets it again, so the subscriber is told what
-                // it is, and the driver shows it in health.
+                // it is, and the driver shows it in health. A record that
+                // cannot be decoded is damage too: its checksum passed, so
+                // it reads back the same each time.
                 let how = match &error {
-                    EngineError::Log(LogError::Corrupt { lsn, .. }) => CaughtUp::Damaged(*lsn),
+                    EngineError::Log(LogError::Corrupt { lsn, .. })
+                    | EngineError::Record { lsn, .. } => CaughtUp::Damaged(*lsn),
                     _ => CaughtUp::Released,
                 };
                 let mut over: Vec<usize> = cohort

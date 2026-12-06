@@ -53,8 +53,9 @@ pub enum RefusalCode {
     /// to a client that reads promises.
     NotCaughtUp = 15,
     /// The log is damaged where a subscription that resumed from a position
-    /// was to be caught up from: a record it needed cannot be read back.
-    /// [`Refusal::boundary`] names the position where the damage was met.
+    /// was to be caught up from: a record it needed cannot be read back, or
+    /// was read back whole and cannot be decoded. [`Refusal::boundary`]
+    /// names the position where the damage was met.
     /// It ends the subscription, after every item read before the damage;
     /// it is never the answer to a command. Unlike `Lagged`, it does not
     /// say that the history was released: subscribing again after a
@@ -277,8 +278,8 @@ impl Refusal {
         }
     }
 
-    /// The end of a subscription whose history the log could not read back
-    /// at `at`, with `detail` saying what was wrong there.
+    /// The end of a subscription whose history the log could not read back,
+    /// or decode, at `at`, with `detail` saying what was wrong there.
     pub fn damaged(at: Lsn, detail: impl Into<String>) -> Refusal {
         Refusal {
             boundary: Some(at),

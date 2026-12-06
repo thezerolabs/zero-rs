@@ -117,6 +117,9 @@ pub(crate) struct PartFollowers<A: App> {
     /// Subscriptions catching up. They do not hold the log back: one whose
     /// history is released before it is read lags (D275).
     catch_up: CatchUpFollower<Token<A>>,
+    /// While health holds a note of damage that a catch-up met: the highest
+    /// position of the damage it noted since the note was put up.
+    damage_at: Option<Lsn>,
     /// Edges given an item of a catch-up, to wake.
     touched: Vec<u32>,
     /// When the copy that snapshots are taken from is tried again after a
@@ -152,6 +155,7 @@ impl<A: App> PartFollowers<A> {
             restarted: Lsn::ZERO,
             retry_at: None,
             catch_up,
+            damage_at: None,
             touched: Vec::new(),
             replica_wait: Backoff::default(),
             waits: Vec::new(),
@@ -192,12 +196,14 @@ impl<A: App> PartFollowers<A> {
             Ok(moved) => {
                 progress |= moved;
                 // A subscription whose history the log cannot read back
-                // ended with that damage. The entry stays until another
-                // replaces it, as a panic's does: nothing here learns when
-                // a snapshot lets the damaged segment go, and a later
-                // catch-up that reads elsewhere says nothing of it.
-                if let Some((_, damage)) = self.catch_up.take_damage() {
+                // ended with that damage. The entry stays until the log no
+                // longer holds where the damage is, or another replaces
+                // it: a later catch-up that reads elsewhere says nothing of
+                // it.
+                if let Some((at, damage)) = self.catch_up.take_damage() {
+                    self.damage_at = Some(self.damage_at.map_or(at, |was| was.max(at)));
                     self.set_note(shared, CATCH_UP, Some(damage));
+                    self.damage_passed(shared);
                 }
             }
             Err(text) => {
@@ -208,6 +214,7 @@ impl<A: App> PartFollowers<A> {
                 // that waits on it is answered (DX11212). Nothing tries them
                 // again, so health keeps the entry.
                 self.catch_up.abandon();
+                self.damage_at = None;
                 self.set_note(shared, CATCH_UP, Some(format!("panicked: {text}")));
                 progress = true;
             }
@@ -474,6 +481,23 @@ impl<A: App> PartFollowers<A> {
         self.note(shared, "log release", &result);
         if result.is_ok() {
             self.released = upto;
+            self.damage_passed(shared);
+        }
+    }
+
+    /// Takes down the note of damage a catch-up met once the log no longer
+    /// holds the position of any damage it noted: what a catch-up could
+    /// meet there is gone, and a resume from before it lags instead. Only
+    /// a release moves where the log starts. The position kept is where
+    /// the damage was met; for a batch that runs past where the next
+    /// segment starts it is that start, so the note goes once the segment
+    /// after the damaged one goes too.
+    fn damage_passed(&mut self, shared: &Shared<A>) {
+        if let Some(at) = self.damage_at
+            && self.catch_up.first().is_some_and(|first| first > at)
+        {
+            self.damage_at = None;
+            self.set_note(shared, CATCH_UP, None);
         }
     }
 
