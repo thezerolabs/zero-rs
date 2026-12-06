@@ -11,7 +11,7 @@
 mod support;
 
 use bytes::Bytes;
-use support::{CLUSTER, Group, Store};
+use support::{CLUSTER, Group, MS, Store};
 use zero_rs_cluster::{Body, Config, DiskOp, Message, Role};
 use zr_core::{Lsn, Records};
 use zr_wal::SuperblockState;
@@ -1056,6 +1056,7 @@ fn a_snapshot_a_peer_names_past_the_position_it_released_to_and_inside_a_run_wit
         g.call(i, |r, _, _| r.snapshot_saved(Lsn(4)));
     }
     let p = g.primary().unwrap();
+    let q = peers.iter().copied().find(|&i| i != p).unwrap();
     g.cut(b, p, true);
     g.start(b);
     assert_eq!(g.replica(b).hash_at(Lsn(4)), None);
@@ -1076,10 +1077,31 @@ fn a_snapshot_a_peer_names_past_the_position_it_released_to_and_inside_a_run_wit
     assert!(g.replica(b).counters().transfers_restarted > 0);
     assert_eq!(g.replica(b).faulty(), 2);
 
+    // The backup keeps asking the peer it hears for what it cannot use, and
+    // makes no progress. For a hold timeout more, four tries at the
+    // back-off's cap of sixteen request timeouts, it goes on asking; by then
+    // what that peer keeps of its log for it has given way, counted.
+    let config = g.config(q);
+    let hold = (64 * config.request_timeout).max(config.election_timeout);
+    g.sent.clear();
+    g.recording = true;
+    g.run((hold / MS) as usize);
+    g.recording = false;
+    assert!(
+        g.sent
+            .iter()
+            .any(|(from, to, ..)| (*from as usize, *to as usize) == (b, q)),
+        "the backup stopped asking"
+    );
+
     // The peers release up to their snapshot, and it hears the primary
     // again; once they released past the run, their snapshot at 5 takes the
     // place of both.
     release_on(&mut g, &peers, 4);
+    assert!(
+        g.replica(q).counters().holds_yielded > 0,
+        "the hold did not give way"
+    );
     g.run(5_000);
     g.cut(b, p, false);
     release_on(&mut g, &peers, 5);

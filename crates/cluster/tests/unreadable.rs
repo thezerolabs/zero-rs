@@ -19,7 +19,7 @@
 
 mod support;
 
-use support::{CLUSTER, Group};
+use support::{CLUSTER, Group, MS};
 use zero_rs_cluster::{Body, DiskOp, Message, Role};
 use zr_core::Lsn;
 
@@ -752,10 +752,19 @@ fn a_batch_that_cannot_be_read_and_that_every_peer_has_released_gives_way_to_a_s
     // others take more batches than a replica keeps at hand for its peers,
     // save a snapshot at the end of them and release their logs behind it.
     g.isolate(y, true);
+    let isolated = g.now;
     let kept = 2 * g.config(p).pipeline + 64;
     g.commit_batches(kept + 1);
     assert!(g.run_until(2_000, |g| g.settled_among(&[p, z])));
     let end = g.replica(p).head();
+    // What the two kept of their logs for the backup ends a hold timeout
+    // after they last heard from it at the latest: four tries at the
+    // back-off's cap of sixteen request timeouts, and at least an election
+    // timeout. Once that has passed, they release their logs within the
+    // steps `release_on` gives them.
+    let config = g.config(p);
+    let hold = (64 * config.request_timeout).max(config.election_timeout);
+    g.run(((isolated + hold).saturating_sub(g.now) / MS) as usize);
     release_on(&mut g, &[p, z], end.0);
     g.isolate(y, false);
     // Whoever it asks next no longer holds the batch, and says where its
