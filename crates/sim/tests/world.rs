@@ -173,6 +173,9 @@ fn a_start_after_the_newest_snapshot_rotted_behind_a_released_log_takes_the_one_
 fn a_start_with_no_whole_snapshot_behind_a_released_log_halts_and_names_the_damage_and_the_records()
 {
     let (mut world, older, newest, first) = released(8);
+    // Pruning older snapshots removes them without syncing the directory;
+    // sync it so the crash does not bring a pruned snapshot back.
+    world.disk().dir(SNAP_DIR).sync().unwrap();
     assert_eq!(world.snapshots().damage_newest(), Some(newest));
     assert_eq!(world.snapshots().damage_newest(), Some(older));
     for _ in 0..2 {
