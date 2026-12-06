@@ -8,7 +8,7 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use zr_base::{CachePadded, mpsc};
-use zr_core::{App, PartitionId, Refusal, RefusalCode, partition_of};
+use zr_core::{App, LogHalt, PartitionId, Refusal, RefusalCode, partition_of};
 use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
 
@@ -72,6 +72,12 @@ pub(crate) struct PartShared<A: App> {
     /// makes no other of its disk. A stop it reports from then on is told
     /// after the note that it was left, not over it.
     pub(crate) left: AtomicBool,
+    /// Halts the partition's own log, where it can be halted from another
+    /// thread: a shutdown that leaves the partition's thread running halts
+    /// it, so that the thread, once the call it is held in returns, begins
+    /// nothing more on the disk, even within the turn that call was in.
+    /// Unset for a replica of a group, whose disk thread reads `left`.
+    pub(crate) halt: OnceLock<LogHalt>,
     /// The submissions of the log's rings entered again, and the time paused
     /// for them in nanoseconds, as the thread that writes the log last
     /// published them. Written when they change, which is rare.
@@ -98,6 +104,7 @@ impl<A: App> PartShared<A> {
             scrub: ScrubCounts::default(),
             stall: Stall::new(),
             left: AtomicBool::new(false),
+            halt: OnceLock::new(),
             resubmits: AtomicU64::new(0),
             resubmit_pause: AtomicU64::new(0),
         }

@@ -127,6 +127,9 @@ pub struct Release {
 /// * After a write or a sync fails, the log is stopped. Every later append
 ///   fails with [`LogError::Stopped`]. The sync is never retried, because a
 ///   retry can report success for data that was lost.
+/// * A log that gives a [`LogHalt`] is stopped the same way when it is
+///   halted, from any thread, except that what it had begun goes on to its
+///   end.
 /// * Opening a log cuts off a torn tail: a last batch that is incomplete or
 ///   fails its checksum. Damage anywhere else is an error.
 pub trait Log: Send + 'static {
@@ -251,7 +254,9 @@ pub trait Log: Send + 'static {
     }
 
     /// A handle that halts this log from another thread, if it can be
-    /// halted so. The default is `None`.
+    /// halted so. The default is `None`: a runtime that leaves the thread
+    /// that writes the log running at shutdown can then only stop it
+    /// between the calls it makes on the log.
     fn halt_handle(&self) -> Option<LogHalt> {
         None
     }

@@ -60,9 +60,10 @@ pub(crate) struct Shared {
     /// The highest sequence number of a segment whose header is durable.
     pub headed: AtomicU64,
     /// Whether the writer has stopped, after a write or a sync of the log
-    /// failed. Nothing of a log that has stopped is written or synced
-    /// before it is opened again, by a release either (DX11323).
-    pub halted: AtomicBool,
+    /// failed, or was halted from another thread through a [`LogHalt`].
+    /// Nothing of a log that has stopped is written or synced before it is
+    /// opened again, by a release either (DX11323).
+    pub halted: Arc<AtomicBool>,
     /// The segments in use, oldest first. The last one is being written.
     segments: Mutex<Vec<SegInfo>>,
     /// Held by a release from its start to its end, so that there is one at
@@ -1196,7 +1197,7 @@ impl Wal {
             // the one a new log's first segment was just given, whether or
             // not the first append writes it again.
             headed: AtomicU64::new(active.seq),
-            halted: AtomicBool::new(false),
+            halted: Arc::new(AtomicBool::new(false)),
             segments: Mutex::new(valid),
             release_stopped: Mutex::new(false),
         });
@@ -1261,7 +1262,16 @@ impl Wal {
         WalReader::new(self.shared.clone())
     }
 
+    /// Whether the log was halted, from this thread or another: it begins
+    /// nothing more on the disk.
+    fn halted(&self) -> bool {
+        self.shared.halted.load(Ordering::Acquire)
+    }
+
     fn prepare_spare(&mut self) {
+        if self.halted() {
+            return;
+        }
         let name = segment_name(self.active.seq + 1);
         self.spare = Spare::Preparing(self.shared.dir.begin_prepare(&name, self.cfg.segment_size));
     }
@@ -1280,7 +1290,8 @@ impl Wal {
     /// prepared, the log rolls onto it and the batch is written. Until then
     /// the batch stays in flight and the caller's thread is free (D202). A
     /// preparation that fails is tried once more; a second failure is the
-    /// error.
+    /// error. A log halted meanwhile begins neither the segment nor the
+    /// batch: the append fails with [`LogError::Stopped`].
     fn roll_on(&mut self) -> Result<(), LogError> {
         loop {
             self.poll_spare();
@@ -1288,6 +1299,9 @@ impl Wal {
                 Some(rolling) => rolling.retried,
                 None => return Ok(()),
             };
+            if self.halted() {
+                return Err(LogError::Stopped);
+            }
             match std::mem::replace(&mut self.spare, Spare::None) {
                 Spare::Ready => break,
                 Spare::Preparing(p) => {
@@ -1351,7 +1365,7 @@ impl Wal {
     }
 
     fn append(&mut self, view: u64, records: &Records) -> Result<(), LogError> {
-        if self.stopped || self.closed {
+        if self.stopped || self.closed || self.halted() {
             return Err(LogError::Stopped);
         }
         if self.in_flight.is_some() {
@@ -1635,7 +1649,7 @@ impl Log for Wal {
     /// instead of wiping and preparing them again (D201). Everything
     /// appended is durable already, and nothing more is appended.
     fn close(&mut self) -> Result<(), LogError> {
-        if self.stopped || self.closed {
+        if self.stopped || self.closed || self.halted() {
             return Err(LogError::Stopped);
         }
         if self.in_flight.is_some() {
@@ -1676,8 +1690,11 @@ impl Log for Wal {
         Some(Box::new(crate::scrub::WalScrub::new(self.shared.clone())))
     }
 
+    /// Halts the log as a failed write or sync stops it: what is in
+    /// flight goes on to its end, and nothing more is begun on the disk,
+    /// by a release either.
     fn halt_handle(&self) -> Option<LogHalt> {
-        Some(LogHalt::new(Arc::new(AtomicBool::new(false))))
+        Some(LogHalt::new(self.shared.halted.clone()))
     }
 }
 

@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zr_core::{Log, LogError, LogReader, Lsn, Records};
+use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, Records};
 
 /// Every record the engine has handed to the log, in order. Record `n` is at
 /// index `n - 1`. Shared between the tap and the history.
@@ -100,5 +100,9 @@ impl Log for Tap {
 
     fn close(&mut self) -> Result<(), LogError> {
         self.inner.close()
+    }
+
+    fn halt_handle(&self) -> Option<LogHalt> {
+        self.inner.halt_handle()
     }
 }

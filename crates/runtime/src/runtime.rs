@@ -379,6 +379,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut engines = Vec::new();
         let mut followers = Vec::new();
         let mut senders = Vec::new();
+        let mut halts = Vec::new();
         let mut queues = Vec::new();
         let mut view_stores: Vec<(String, Vec<SharedView>)> =
             views.iter().map(|_| (String::new(), Vec::new())).collect();
@@ -397,6 +398,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             // log, its engine and its queue are made.
             let placing = Placing::start(&cfg, partition, &mut notes);
             let log = storage.log(partition)?;
+            // Taken before the engine has the log: a shutdown that leaves
+            // the partition's thread running halts it.
+            halts.push(log.halt_handle());
             // Views and sinks have to start from where the log still
             // reaches back to.
             let first = log.first();
@@ -517,6 +521,11 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         }
 
         let parts: Vec<PartShared<A>> = senders.into_iter().map(PartShared::new).collect();
+        for (part, halt) in parts.iter().zip(halts) {
+            if let Some(halt) = halt {
+                let _ = part.halt.set(halt);
+            }
+        }
         // Each blob worker has a handle of its own onto the store, as many
         // as the store gives, up to `blob_workers`.
         let mut blob_stores: Vec<Box<dyn BlobStore>> = blobs.into_iter().collect();
@@ -876,10 +885,16 @@ impl<A: App> Runtime<A> {
     ///   still land, and nothing that waits for it is acknowledged.
     /// - The thread that writes a partition's log (the partition's own, or
     ///   a replica's disk thread) starts no other operation on it: a
-    ///   partition left gives up as its call returns, and a replica's disk
-    ///   thread ends the operation it is in and runs none of those queued
-    ///   behind it. Another thread left (a follower, a blob worker) may
-    ///   still write its own files: a view's, a snapshot, a blob.
+    ///   partition's own log is halted
+    ///   ([`Log::halt_handle`](zr_core::Log::halt_handle)), so that the
+    ///   partition, once the call it is held in returns (the disk's or the
+    ///   application's, a hook say), writes nothing more, not even a batch
+    ///   it had built; and a replica's disk thread ends the operation it is
+    ///   in and runs none of those queued behind it. A log of a
+    ///   [`Storage`] of your own that gives no halt handle is stopped only
+    ///   between the calls the partition makes on it. Another thread left
+    ///   (a follower, a blob worker) may still write its own files: a
+    ///   view's, a snapshot, a blob.
     /// - It may still call the application's code as it ends: hooks, the
     ///   ends of subscriptions, sinks, views, and an edge's
     ///   [`Notify`](crate::Notify).
@@ -981,12 +996,16 @@ fn partition_thread(name: &str) -> Option<(usize, &'static str)> {
 
 /// Leaves a thread running that has not ended by the shutdown's deadline,
 /// and says so in health. The thread of a partition, or its disk thread, is
-/// told first that it is left: the call it is in is the last it makes of
-/// the disk. One that ended meanwhile is joined, and not told of.
+/// told first that it is left, and a partition's own log is halted: the
+/// call it is in is the last it makes of the disk. One that ended meanwhile
+/// is joined, and not told of.
 fn leave<A: App>(shared: &Shared<A>, thread: Thread) {
     let name = thread.name();
     if let Some(part) = partition_thread(&name).and_then(|(p, _)| shared.parts.get(p)) {
         part.left.store(true, Ordering::SeqCst);
+        if let Some(halt) = part.halt.get() {
+            halt.halt();
+        }
     }
     if thread.leave() {
         report_left(shared, &name);
