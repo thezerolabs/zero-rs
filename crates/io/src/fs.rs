@@ -649,6 +649,12 @@ mod tests {
         fn write_unit(&self) -> usize {
             crate::MIN_WRITE_UNIT
         }
+        fn lock(&self, _: &str) -> io::Result<Option<DirLock>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn lock_anywhere(&self, _: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
     #[test]

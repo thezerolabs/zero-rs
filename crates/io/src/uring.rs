@@ -1717,7 +1717,7 @@ impl crate::fs::Pending for DirSync {
 impl Drop for DirSync {
     fn drop(&mut self) {
         if !self.told {
-            let _ = self.poll();
+            let _ = crate::fs::Pending::poll(self);
         }
         // A sync never seen to end may not have looked the directory's
         // descriptor up yet: it is left open rather than closed under the
