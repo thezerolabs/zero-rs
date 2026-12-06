@@ -105,6 +105,20 @@ pub fn batch_len(records: &Records) -> usize {
     format::frame_len(records)
 }
 
+/// Encodes `header` in the standalone batch header format, with no padding.
+pub fn encode_batch_header(header: &BatchHeader) -> [u8; BATCH_HEADER] {
+    let raw = format::FrameHeader {
+        first: header.first,
+        count: header.count,
+        view: header.view,
+        parent: header.parent,
+        body_len: header.body_len,
+        body_crc: header.body_crc,
+        pad: 0,
+    };
+    format::encode_frame_header(seal(), &raw)
+}
+
 /// Reads the header at the start of `bytes`: its magic, its checksum and
 /// the rules of the format. The body is not looked at.
 pub fn decode_batch_header(bytes: &[u8]) -> Result<BatchHeader, BatchError> {

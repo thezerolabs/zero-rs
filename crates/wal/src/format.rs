@@ -528,21 +528,36 @@ pub(crate) fn encode_frame(
     let body_len = (body_end - start - FRAME_HEADER) as u32;
     let body_crc = crc32c(&out[start + FRAME_HEADER..body_end]);
     out.resize(body_end + pad, 0);
-    let h = &mut out[start..start + FRAME_HEADER];
+    let header = FrameHeader {
+        first,
+        count,
+        view,
+        parent,
+        body_len,
+        body_crc,
+        pad: pad as u32,
+    };
+    out[start..start + FRAME_HEADER].copy_from_slice(&encode_frame_header(seal, &header));
+    batch_chain_hash(parent, view, first.0, count, body_crc)
+}
+
+/// Encodes `header` sealed under `seal`.
+pub(crate) fn encode_frame_header(seal: Seal, header: &FrameHeader) -> [u8; FRAME_HEADER] {
+    let mut h = [0u8; FRAME_HEADER];
     h[0..4].copy_from_slice(&seal.format.frame_magic());
-    h[4..8].copy_from_slice(&count.to_le_bytes());
-    h[8..16].copy_from_slice(&first.0.to_le_bytes());
-    h[16..24].copy_from_slice(&view.to_le_bytes());
-    h[24..32].copy_from_slice(&parent.to_le_bytes());
-    h[32..36].copy_from_slice(&body_len.to_le_bytes());
-    h[36..40].copy_from_slice(&body_crc.to_le_bytes());
+    h[4..8].copy_from_slice(&header.count.to_le_bytes());
+    h[8..16].copy_from_slice(&header.first.0.to_le_bytes());
+    h[16..24].copy_from_slice(&header.view.to_le_bytes());
+    h[24..32].copy_from_slice(&header.parent.to_le_bytes());
+    h[32..36].copy_from_slice(&header.body_len.to_le_bytes());
+    h[36..40].copy_from_slice(&header.body_crc.to_le_bytes());
     // Bytes 40..44 are flags: the length of the padding, in the high half.
-    h[40..44].copy_from_slice(&((pad as u32) << PAD_SHIFT).to_le_bytes());
+    h[40..44].copy_from_slice(&(header.pad << PAD_SHIFT).to_le_bytes());
     // Nothing is written under a seal whose secret is not known.
     let check = seal.check(&h[..44]);
     debug_assert!(check.is_some());
     h[44..48].copy_from_slice(&check.unwrap_or(0).to_le_bytes());
-    batch_chain_hash(parent, view, first.0, count, body_crc)
+    h
 }
 
 /// The size of the batch that would hold `records`.

@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::io;
 
 use zr_io::Dir;
-use zr_wal::batch::{BatchHeader, check_batch, decode_batch_header};
+use zr_wal::batch::{
+    BATCH_HEADER, BatchHeader, check_batch, decode_batch_header, encode_batch_header,
+};
 
 use super::{Io, unsound};
 use crate::batches::files::{Record, record_for, record_of};
@@ -24,7 +26,7 @@ pub(super) const NO_HEADER: [u8; SECTOR] = [0x5a; SECTOR];
 
 /// The bytes of the file of a parked batch: its persist record, then
 /// `frame`; or, for a batch whose header is lost, the record that says so,
-/// alone. Only tests park a batch yet.
+/// alone. Only tests call this shorthand.
 #[cfg(test)]
 pub(super) fn entry(frame: Option<&[u8]>) -> Vec<u8> {
     match frame {
@@ -35,6 +37,38 @@ pub(super) fn entry(frame: Option<&[u8]>) -> Vec<u8> {
         }
         None => NO_HEADER.to_vec(),
     }
+}
+
+/// The bytes of a parked file for a batch moved from the segments: where its
+/// header is known (from the frame or from a mark's copy), its encoded
+/// header as the persist record followed by `frame`; otherwise the pattern
+/// record alone.
+pub(super) fn entry_for(header: Option<&BatchHeader>, frame: &[u8]) -> Vec<u8> {
+    match header {
+        Some(header) => {
+            let mut bytes = Vec::with_capacity(SECTOR + frame.len());
+            let mut sector = [0u8; SECTOR];
+            sector[..BATCH_HEADER].copy_from_slice(&encode_batch_header(header));
+            bytes.extend_from_slice(&sector);
+            bytes.extend_from_slice(frame);
+            bytes
+        }
+        None => NO_HEADER.to_vec(),
+    }
+}
+
+/// Steps that remove `firsts` from the park: each emptied and synced in the
+/// order given, then all unlinked and the park directory synced once.
+pub(super) fn remove_ios(firsts: Vec<u64>) -> Vec<Io> {
+    if firsts.is_empty() {
+        return Vec::new();
+    }
+    let mut ios = Vec::with_capacity(firsts.len() + 1);
+    for &first in &firsts {
+        ios.push(Io::ParkEmpty { first });
+    }
+    ios.push(Io::ParkUnlink { firsts });
+    ios
 }
 
 /// The frame a file of the park holds, after its persist record.

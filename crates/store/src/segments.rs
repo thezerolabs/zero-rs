@@ -353,9 +353,14 @@ enum Io {
     /// Whatever is being prepared has come to an end. A preparation that
     /// failed fails it.
     Quiet,
+    /// A new file of the park for the batch at `first` written at `at`,
+    /// then a sync of the file.
+    ParkCreate { first: u64, at: u64, bytes: Vec<u8> },
     /// One write to the park's file of the batch at `first`, then a sync
     /// of the file.
     ParkWrite { first: u64, at: u64, bytes: Vec<u8> },
+    /// One sync of the park directory.
+    ParkSync,
     /// The park's file of the batch at `first` emptied, then a sync of the
     /// file.
     ParkEmpty { first: u64 },
@@ -537,7 +542,14 @@ impl Disk {
                 }
             }
             Io::Quiet => Ok(()),
+            Io::ParkCreate { first, at, bytes } => {
+                let mut file = self.park.create(&batch_file(*first))?;
+                file.write_at(*at, bytes)?;
+                self.parked.insert(*first, file);
+                Ok(())
+            }
             Io::ParkWrite { first, at, bytes } => self.parked(*first)?.write_at(*at, bytes),
+            Io::ParkSync => Ok(()),
             Io::ParkEmpty { first } => self.parked(*first)?.set_len(0),
             Io::ParkUnlink { firsts } => {
                 for first in firsts {
@@ -598,11 +610,13 @@ impl Disk {
                     Spare::None | Spare::Ready(_) => Ok(true),
                 }
             }
-            Io::ParkWrite { first, .. } | Io::ParkEmpty { first } => {
+            Io::ParkCreate { first, .. }
+            | Io::ParkWrite { first, .. }
+            | Io::ParkEmpty { first } => {
                 self.parked(*first)?.sync()?;
                 Ok(true)
             }
-            Io::ParkUnlink { .. } | Io::ParkRename { .. } => {
+            Io::ParkSync | Io::ParkUnlink { .. } | Io::ParkRename { .. } => {
                 self.park.sync()?;
                 Ok(true)
             }
@@ -671,12 +685,32 @@ struct Cleared {
     tail: Option<u32>,
 }
 
+/// Follow-up work planned only once the current list of steps is durable.
+enum Then {
+    None,
+    /// Publishes `parked` to readers before cutting the segments after
+    /// `after`, subtracts `kept_from_segs` from the removal counter (since
+    /// those batches moved to the park), and then removes `remove_park`.
+    CutAfterPark {
+        after: u64,
+        parked: Vec<(u64, park::Parked)>,
+        kept_from_segs: u64,
+        remove_park: Vec<u64>,
+    },
+    /// Drops `firsts` from the park index, empties them in order, and
+    /// unlinks them.
+    RemovePark {
+        firsts: Vec<u64>,
+    },
+}
+
 enum Job {
     Steps {
         ios: Vec<Io>,
         /// The step issued and not yet durable.
         at: usize,
         after: After,
+        then: Then,
     },
     Read {
         first: u64,
@@ -1542,15 +1576,21 @@ impl SegmentStore {
     }
 
     fn job(&mut self, op: DiskOp) -> io::Result<Job> {
-        let (ios, after) = match op {
-            DiskOp::Append { first, frame } => self.plan_append(first, &frame)?,
+        let (ios, after, then) = match op {
+            DiskOp::Append { first, frame } => {
+                let (ios, after) = self.plan_append(first, &frame)?;
+                (ios, after, Then::None)
+            }
             // A repair is of the batch that is there: one shown to be
             // another cannot be carried out.
-            DiskOp::Replace { first, frame } => self
-                .plan_repair(first, &frame, false)?
-                .ok_or_else(|| refuse("a repair that does not fit the batch it is for"))?,
+            DiskOp::Replace { first, frame } => {
+                let (ios, after) = self
+                    .plan_repair(first, &frame, false)?
+                    .ok_or_else(|| refuse("a repair that does not fit the batch it is for"))?;
+                (ios, after, Then::None)
+            }
             DiskOp::Overwrite { first, frame } => match self.plan_repair(first, &frame, true)? {
-                Some(plan) => plan,
+                Some((ios, after)) => (ios, after, Then::None),
                 // The batch found there is shown to be another one:
                 // nothing is written, and the store goes on.
                 None => {
@@ -1565,14 +1605,20 @@ impl SegmentStore {
             }
             DiskOp::Truncate { after } => {
                 self.held.push(Held::Above { after });
-                (self.plan_cut(after), After::Nothing)
+                (self.plan_cut(after), After::Nothing, Then::None)
             }
-            DiskOp::Remove { .. } => return Err(refuse("a removal of a range of batches")),
+            DiskOp::Remove { first, last } => match self.plan_remove(first, last)? {
+                Some(plan) => plan,
+                None => {
+                    self.stats.refused += 1;
+                    return Ok(Job::Unfit);
+                }
+            },
             DiskOp::Release { upto } => {
                 self.held.push(Held::Below { upto });
                 let (ios, hidden, _) = self.release(upto);
                 self.stats.released += hidden;
-                (ios, After::Nothing)
+                (ios, After::Nothing, Then::None)
             }
             DiskOp::Read { first } => return Ok(Job::Read { first }),
             DiskOp::Superblock(state) => {
@@ -1591,10 +1637,248 @@ impl SegmentStore {
                 });
             }
         };
+        self.steps_job(ios, after, then)
+    }
+
+    /// Starts a list of steps and its follow-up, issuing the first real I/O
+    /// step immediately so a caller sees it in flight right after `begin`.
+    fn steps_job(&mut self, mut ios: Vec<Io>, mut after: After, mut then: Then) -> io::Result<Job> {
+        while ios.is_empty() && !matches!(then, Then::None) {
+            self.finish(after);
+            match self.continue_with(then)? {
+                Some((more, more_after, more_then)) => {
+                    ios = more;
+                    after = more_after;
+                    then = more_then;
+                }
+                None => {
+                    after = After::Nothing;
+                    then = Then::None;
+                    break;
+                }
+            }
+        }
         if let Some(first) = ios.first() {
             self.disk.issue(first)?;
         }
-        Ok(Job::Steps { ios, at: 0, after })
+        Ok(Job::Steps {
+            ios,
+            at: 0,
+            after,
+            then,
+        })
+    }
+
+    /// Plans the next stage once the current list of steps is durable.
+    fn continue_with(&mut self, then: Then) -> io::Result<Option<(Vec<Io>, After, Then)>> {
+        match then {
+            Then::None => Ok(None),
+            Then::CutAfterPark {
+                after,
+                parked,
+                kept_from_segs,
+                remove_park,
+            } => {
+                // Publish parked batches before shrinking the segments' index,
+                // so a reader always finds each kept batch in one or both.
+                for (first, entry) in parked {
+                    self.park.entries.insert(first, entry);
+                }
+                self.publish_park();
+                let ios = self.plan_cut(after);
+                self.stats.removed = self.stats.removed.saturating_sub(kept_from_segs);
+                let next = if remove_park.is_empty() {
+                    Then::None
+                } else {
+                    Then::RemovePark {
+                        firsts: remove_park,
+                    }
+                };
+                Ok(Some((ios, After::Nothing, next)))
+            }
+            Then::RemovePark { firsts } => {
+                self.drop_park(&firsts);
+                Ok(Some((park::remove_ios(firsts), After::Nothing, Then::None)))
+            }
+        }
+    }
+
+    /// Removes `firsts` from the in-memory park index before their files are
+    /// emptied, and counts them as removed.
+    fn drop_park(&mut self, firsts: &[u64]) {
+        for first in firsts {
+            self.park.entries.remove(first);
+        }
+        self.publish_park();
+        self.stats.removed += firsts.len() as u64;
+    }
+
+    /// The last unreleased batch in the segments strictly before `(si, bi)`.
+    fn batch_before(&self, si: usize, bi: usize) -> Option<Batch> {
+        let before = match bi.checked_sub(1) {
+            Some(prev) => Some(self.segs[si].batches[prev]),
+            None => self.segs[..si]
+                .iter()
+                .rev()
+                .find_map(|seg| seg.batches.last().copied()),
+        };
+        before.filter(|b| b.first > self.base)
+    }
+
+    /// Reads `batch` from segment `seq` and encodes its file for the park.
+    fn read_for_park(&self, seq: u64, batch: Batch) -> io::Result<(Vec<u8>, park::Parked)> {
+        let Some(header) = batch.header else {
+            return Ok((
+                park::NO_HEADER.to_vec(),
+                park::Parked {
+                    header: None,
+                    intact: false,
+                },
+            ));
+        };
+        let shape = self.disk.shape;
+        let file = self.disk.dir.open(&segment_file(seq))?;
+        let mut raw = vec![0u8; batch.units as usize * shape.unit()];
+        if !raw.is_empty() && read_full(&*file, shape.at(batch.at), &mut raw)? {
+            let extracted = replica_frame_batch(&raw, shape.layout);
+            if let Some(frame) = &extracted
+                && check_batch(frame).is_ok_and(|bh| bh == header)
+            {
+                return Ok((
+                    park::entry_for(Some(&header), frame),
+                    park::Parked {
+                        header: Some(header),
+                        intact: true,
+                    },
+                ));
+            }
+            let damaged = extracted.unwrap_or(raw);
+            let payload = if check_batch(&damaged).is_ok_and(|bh| bh.first.0 == batch.first) {
+                &[][..]
+            } else {
+                &damaged[..]
+            };
+            return Ok((
+                park::entry_for(Some(&header), payload),
+                park::Parked {
+                    header: Some(header),
+                    intact: false,
+                },
+            ));
+        }
+        Ok((
+            park::entry_for(Some(&header), &[]),
+            park::Parked {
+                header: Some(header),
+                intact: false,
+            },
+        ))
+    }
+
+    /// Plans writing `tail` into the park and syncing each file and the park
+    /// directory. Skips any batch already held in the park with a header.
+    fn park_tail(&self, tail: &[(u64, Batch)]) -> io::Result<(Vec<Io>, Vec<(u64, park::Parked)>)> {
+        let mut ios = Vec::with_capacity(tail.len() + 1);
+        let mut parked = Vec::with_capacity(tail.len());
+        for &(seq, batch) in tail {
+            if self
+                .park
+                .entries
+                .get(&batch.first)
+                .is_some_and(|p| p.header.is_some())
+            {
+                continue;
+            }
+            let (bytes, entry) = self.read_for_park(seq, batch)?;
+            ios.push(Io::ParkCreate {
+                first: batch.first,
+                at: 0,
+                bytes,
+            });
+            parked.push((batch.first, entry));
+        }
+        if !ios.is_empty() {
+            ios.push(Io::ParkSync);
+        }
+        Ok((ios, parked))
+    }
+
+    /// Removes every batch starting in `first..=last`, each whole. Entries
+    /// in the segments after the range are parked durably before the cut,
+    /// and every park file removed is emptied and synced lowest first before
+    /// its name goes. Returns `None` without writing if cutting before a
+    /// headerless batch in the middle would leave a headerless batch open.
+    fn plan_remove(&mut self, first: u64, last: u64) -> io::Result<Option<(Vec<Io>, After, Then)>> {
+        if first > last {
+            self.held.push(Held::Between { first, last });
+            return Ok(Some((Vec::new(), After::Nothing, Then::None)));
+        }
+        let seg_first = self.segs.iter().enumerate().find_map(|(si, seg)| {
+            seg.batches
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.first > self.base && (first..=last).contains(&b.first))
+                .map(|(bi, _)| (si, bi))
+        });
+        let park_e: Vec<u64> = self
+            .park
+            .entries
+            .range(first..=last)
+            .map(|(&at, _)| at)
+            .collect();
+        let Some((si, bi)) = seg_first else {
+            self.held.push(Held::Between { first, last });
+            if park_e.is_empty() {
+                return Ok(Some((Vec::new(), After::Nothing, Then::None)));
+            }
+            self.drop_park(&park_e);
+            return Ok(Some((park::remove_ios(park_e), After::Nothing, Then::None)));
+        };
+        let cut = self.segs[si].batches[bi];
+        let mut tail = Vec::new();
+        for (sj, seg) in self.segs.iter().enumerate().skip(si) {
+            let start = if sj == si { bi + 1 } else { 0 };
+            for &batch in &seg.batches[start..] {
+                if batch.first > last {
+                    tail.push((seg.seq, batch));
+                }
+            }
+        }
+        if tail.is_empty() {
+            self.held.push(Held::Between { first, last });
+            let hidden_dup = self.open
+                && self
+                    .segs
+                    .last()
+                    .and_then(|seg| seg.batches.last())
+                    .is_some_and(|b| park_e.contains(&b.first));
+            let ios = self.plan_cut(cut.first.saturating_sub(1));
+            if hidden_dup {
+                self.stats.removed = self.stats.removed.saturating_sub(1);
+            }
+            let then = if park_e.is_empty() {
+                Then::None
+            } else {
+                Then::RemovePark { firsts: park_e }
+            };
+            return Ok(Some((ios, After::Nothing, then)));
+        }
+        if cut.header.is_none()
+            && self
+                .batch_before(si, bi)
+                .is_some_and(|before| before.header.is_none())
+        {
+            return Ok(None);
+        }
+        self.held.push(Held::Between { first, last });
+        let (ios, parked) = self.park_tail(&tail)?;
+        let then = Then::CutAfterPark {
+            after: cut.first.saturating_sub(1),
+            parked,
+            kept_from_segs: tail.len() as u64,
+            remove_park: park_e,
+        };
+        Ok(Some((ios, After::Nothing, then)))
     }
 
     /// An append: the mark that ends the segment if the frame
@@ -2389,7 +2673,12 @@ impl SegmentStore {
         match &mut pending.job {
             Job::Failed => Ok(Some(DiskDone::Failed)),
             Job::Unfit => Ok(Some(DiskDone::Refused)),
-            Job::Steps { ios, at, after } => {
+            Job::Steps {
+                ios,
+                at,
+                after,
+                then,
+            } => {
                 if let Some(io) = ios.get(*at) {
                     if !self.disk.settle(io)? {
                         pending.waiting = true;
@@ -2401,9 +2690,25 @@ impl SegmentStore {
                         return Ok(None);
                     }
                 }
-                let after = std::mem::replace(after, After::Nothing);
-                self.finish(after);
-                Ok(Some(DiskDone::Done))
+                let mut done_after = std::mem::replace(after, After::Nothing);
+                let mut next_then = std::mem::replace(then, Then::None);
+                loop {
+                    self.finish(done_after);
+                    let Some((more, more_after, more_then)) = self.continue_with(next_then)? else {
+                        self.disk.parked.clear();
+                        return Ok(Some(DiskDone::Done));
+                    };
+                    if let Some(first) = more.first() {
+                        self.disk.issue(first)?;
+                        *ios = more;
+                        *at = 0;
+                        *after = more_after;
+                        *then = more_then;
+                        return Ok(None);
+                    }
+                    done_after = more_after;
+                    next_then = more_then;
+                }
             }
             Job::Read { first } => {
                 let first = *first;
