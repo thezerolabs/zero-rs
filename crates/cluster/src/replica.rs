@@ -3496,6 +3496,19 @@ impl Replica {
                     self.fetch.remove(&first);
                     return;
                 }
+                // The batch is the one of that chain hash, and it names its
+                // parent. Where the log holds another chain hash before it,
+                // the base's after an install, it is of another history than
+                // what the log holds there, and so are the batches after
+                // it: they go, as an install cuts after its base where the
+                // next header names another parent, and nothing is written.
+                // Never at or below the commit point, where it would be an
+                // anomaly.
+                if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
+                    self.fetch.remove(&first);
+                    self.truncate(first - 1, out);
+                    return;
+                }
                 if !self.room() {
                     return;
                 }
