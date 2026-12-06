@@ -70,6 +70,15 @@ pub struct Store {
     /// The first position of every batch that was to be written over
     /// another and did not take its place: nothing was written.
     pub refused: Vec<u64>,
+    /// The first position of a batch found without its header that the
+    /// store cannot show to be one batch at its own first position, as a
+    /// store that tells where a batch starts only by its header and the
+    /// marks that copy it cannot where what it finds at the end of the log
+    /// may hold more than one. While that batch is the last of the log and
+    /// its header cannot be read, a start reports no superblock, and marks
+    /// the one held as recovering before any step, so that no later start
+    /// trusts it, once the end of the log is written over either.
+    pub unshown: Option<u64>,
 }
 
 impl Store {
@@ -100,10 +109,25 @@ impl Store {
                 !joins
             });
         }
+        let shown = self.unshown.is_none_or(|at| {
+            batches
+                .last()
+                .is_none_or(|b| b.first != at || b.header.is_some())
+        });
         Boot {
-            superblock: self.superblock,
+            superblock: self.superblock.filter(|_| shown),
             batches,
         }
+    }
+
+    /// Takes the batches from `first` on for one run that lost its headers
+    /// and the marks between them: the store finds one batch at `first`,
+    /// without a header and open at its end, and cannot show it to be one
+    /// batch.
+    pub fn lose_the_end_from(&mut self, first: u64) {
+        self.damage_header(first);
+        let _ = self.batches.split_off(&(first + 1));
+        self.unshown = Some(first);
     }
 
     fn complete(&mut self) -> Option<DiskDone> {
@@ -324,8 +348,26 @@ impl Group {
 
     /// Starts replica `i` from its disk, if it can.
     pub fn try_start(&mut self, i: usize) -> Result<(), zero_rs_cluster::BootError> {
-        let boot = self.nodes[i].store.boot();
-        self.nodes[i].store.pending.clear();
+        let store = &mut self.nodes[i].store;
+        let boot = store.boot();
+        store.pending.clear();
+        // A start that withholds a superblock it could trust marks it as
+        // recovering first, as the segment store does: it then says only
+        // where the log starts.
+        if boot.superblock.is_none()
+            && let Some(sb) = store.superblock.filter(|sb| !sb.recovering)
+        {
+            store.superblock = Some(SuperblockState {
+                cluster_id: sb.cluster_id,
+                partition: sb.partition,
+                commit_lsn: sb.base,
+                commit_chain_hash: sb.base_chain_hash,
+                base: sb.base,
+                base_chain_hash: sb.base_chain_hash,
+                recovering: true,
+                ..SuperblockState::default()
+            });
+        }
         let mut out = Vec::new();
         let r = Replica::new(self.config(i), boot, self.now, &mut out)?;
         self.nodes[i].replica = Some(r);

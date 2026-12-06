@@ -772,18 +772,21 @@ fn an_offer_not_whole_that_arrives_after_the_whole_one_its_sender_made_since_hol
     assert!(g.nodes[p].store.truncated.is_empty());
 }
 
-/// A replica whose store reports the last batches of its log, their
-/// headers gone, as one batch without a header at the first of them, open
-/// at its end, beside a superblock it trusts: the report of a store that
-/// tells where a batch starts only by its header, as the segment store
-/// gives it today, against the second rule of the contract on `Found` (the
-/// last batch is reported by itself, at its own first position). The last
-/// of those batches was committed with this replica's acknowledgement; the
-/// primary is down, and the only other member up holds all but that one.
-/// Whatever view starts, and every replica once the group settles, holds
-/// the committed batch. While the store reports so, the replica's log
-/// seems to end where the run starts, a view starts from the peer's log,
-/// and this fails.
+/// A replica whose store finds the last batches of its log, their headers
+/// and the marks between them gone, as one batch without a header at the
+/// first of them, open at its end: the report of a store that tells where
+/// a batch starts only by its header and the marks that copy it, as the
+/// segment store does. It cannot show that batch to be one batch at its own
+/// first position (the second rule of the contract on `Found`), so it
+/// reports no superblock beside it (the third), and marks the one it holds
+/// as recovering before any step. The last of those batches was committed
+/// with this replica's acknowledgement; the primary is down, and the only
+/// other member up holds all but that one. The replica does not vouch for
+/// its log and takes part in no view change until it has followed a
+/// primary, so no view starts without the primary; once it is back, every
+/// replica holds the committed batch. Beside a superblock it trusted, the
+/// replica's log would seem to end where the run starts, and a view would
+/// start from the peer's log without the batch.
 #[test]
 fn a_batch_committed_with_a_replica_whose_store_reports_its_last_batches_without_headers_as_one_is_never_lost()
  {
@@ -821,7 +824,7 @@ fn a_batch_committed_with_a_replica_whose_store_reports_its_last_batches_without
             }
             tail.push((last.0 - 1, last, hash));
         }
-        let (x, y, z) = (tail[0].0, tail[1].0, tail[2].0);
+        let (x, z) = (tail[0].0, tail[2].0);
         let (_, z_last, z_hash) = tail[2];
         assert_eq!(g.replica(r).hash_at(z_last), Some(z_hash), "seed {seed}");
         for i in 0..3 {
@@ -835,11 +838,18 @@ fn a_batch_committed_with_a_replica_whose_store_reports_its_last_batches_without
         );
         // The three are reported as one batch at the first, without a
         // header: the store finds no start of a batch after it.
-        g.nodes[r].store.damage_header(x);
-        g.nodes[r].store.batches.remove(&y);
-        g.nodes[r].store.batches.remove(&z);
+        g.nodes[r].store.lose_the_end_from(x);
         // The primary stays down.
         g.start(r);
+        assert_eq!(
+            g.nodes[r].store.boot().superblock,
+            None,
+            "seed {seed}: the store reports no superblock beside an end it cannot show"
+        );
+        assert!(
+            g.nodes[r].store.superblock.is_some_and(|sb| sb.recovering),
+            "seed {seed}: the superblock it held is marked as recovering"
+        );
         g.start(t);
         g.sent.clear();
         g.recording = true;
@@ -855,6 +865,10 @@ fn a_batch_committed_with_a_replica_whose_store_reports_its_last_batches_without
                 offers(&g, t)
             );
         }
+        assert!(
+            !started,
+            "seed {seed}: a view started without the primary, though one of the two up does not vouch for its log"
+        );
         g.start(p);
         assert!(
             g.run_until(30_000, |g| g.settled()),
