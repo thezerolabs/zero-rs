@@ -5,13 +5,16 @@
 //! in between or not (D509). So does one after a crash that left the unit
 //! the torn batch was going into as noise (D510). A crash while it writes
 //! the last batch again, which leaves a block of that write as noise, loses
-//! no acknowledged record: the open kept a copy first (D511).
+//! no acknowledged record: the open kept a copy first (D511). In a log of
+//! format 1, whose batches are not padded, a crash that leaves a block of
+//! that write as noise can leave a log the next open refuses, but never one
+//! it cuts short quietly.
 
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zr_base::Rng;
+use zr_base::{Rng, crc32c};
 use zr_core::{Log, LogError, Lsn, Records};
 use zr_io::{Dir, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 
@@ -778,4 +781,216 @@ fn a_block_of_the_zeros_after_a_torn_batch_left_as_noise_never_makes_the_next_op
         failed.len(),
         &failed[..failed.len().min(8)]
     );
+}
+
+/// A record that a batch of one record of it takes three units of 4 KiB,
+/// its header and padding included.
+const LONG: usize = 10_000;
+
+/// Sets `range` of the file `name` to zeros, on the medium as well as in the
+/// cache.
+fn zero(disk: &SimDisk, name: &str, range: std::ops::Range<u64>) {
+    let bytes = disk.read_file("wal", name).unwrap();
+    for i in range.filter(|i| bytes[*i as usize] != 0) {
+        assert!(disk.corrupt("wal", name, i, bytes[i as usize]));
+    }
+}
+
+/// Leaves `range` of the file `name` as noise, on the medium as well as in
+/// the cache.
+fn scramble(disk: &SimDisk, name: &str, range: std::ops::Range<u64>, seed: u64) {
+    let mut rng = Rng::new(seed);
+    for i in range {
+        assert!(disk.corrupt("wal", name, i, rng.below(255) as u8 + 1));
+    }
+}
+
+/// How the last batch of [`torn_long_log`] was torn.
+#[derive(Clone, Copy, Debug)]
+enum Long {
+    /// Its header whole, and all of it written but a sector of the unit
+    /// after the header's: its body fails its checksum, and what it left
+    /// reaches two units past the header's.
+    SectorLost,
+    /// The unit of its header left as noise, the units after it written.
+    HeaderUnitAsNoise,
+}
+
+/// A log of two acknowledged batches of one record of [`LONG`] bytes, and a
+/// third torn by a crash as `how` says. Returns the disk and the records
+/// acknowledged.
+fn torn_long_log(how: Long) -> (SimDisk, Vec<Vec<u8>>) {
+    let (disk, mut model, name, at) = crashed_log(3, 3, LONG);
+    model.pop();
+    // The header starts the unit the record starts in, and the record ends
+    // two units past it.
+    let unit = at - at % BLOCK;
+    let bytes = disk.read_file("wal", &name).unwrap();
+    assert_eq!(&bytes[unit as usize..unit as usize + 3], b"ZRB");
+    let end = at + LONG as u64;
+    assert!(end > unit + 2 * BLOCK && end <= unit + 3 * BLOCK);
+    match how {
+        Long::SectorLost => zero(&disk, &name, unit + BLOCK..unit + BLOCK + 512),
+        Long::HeaderUnitAsNoise => scramble(&disk, &name, unit..unit + BLOCK, 3),
+    }
+    (disk, model)
+}
+
+/// An open after a crash that tore the last batch past the unit of its
+/// header writes zeros over what the batch left, as far as where zeros had
+/// to start after it, before the header steps of D509, and syncs them. A
+/// write of the open that fails part way, after any number of its bytes,
+/// then never leaves a header a write stopped inside of with the rest of
+/// the torn batch still after it, which the next open would refuse (D132):
+/// the next open reads the log as it was, with every acknowledged record, a
+/// crash in between or not.
+#[test]
+fn a_write_at_open_that_fails_part_way_after_a_long_torn_batch_leaves_a_log_the_next_open_reads() {
+    let faults = Faults {
+        crash_scramble: (1, 2),
+        ..Faults::default()
+    };
+    let mut failed = Vec::new();
+    let mut cases = 0;
+    for how in [Long::SectorLost, Long::HeaderUnitAsNoise] {
+        let (disk, model) = torn_long_log(how);
+        let (wal, writes) = open_cut(&disk, None);
+        let mut wal = wal.unwrap_or_else(|e| panic!("{how:?}: the open failed: {e}"));
+        holds(&mut wal, &model).unwrap();
+        assert!(writes > 0, "{how:?}: the open made no write");
+        for write in 0..writes {
+            for take in takes(SEGMENT as usize) {
+                for crash in [false, true] {
+                    cases += 1;
+                    let (disk, _) = torn_long_log(how);
+                    disk.set_faults(faults.clone());
+                    let _ = open_cut(&disk, Some((write, take)));
+                    if crash {
+                        disk.crash();
+                    }
+                    disk.set_faults(Faults::default());
+                    let (wal, _) = open_cut(&disk, None);
+                    let result = match wal {
+                        Ok(mut wal) => holds(&mut wal, &model),
+                        Err(e) => Err(format!("the open failed: {e}")),
+                    };
+                    if let Err(e) = result {
+                        failed.push(format!(
+                            "{how:?}, write {write}, {take} bytes, crash {crash}: {e}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {cases} failed, the first: {:?}",
+        failed.len(),
+        &failed[..failed.len().min(8)]
+    );
+}
+
+/// Segment 1 of a log of format 1, as zero-rs 0.2 wrote one, of [`SEGMENT`]
+/// bytes, holding a batch of one record for each of `records`, from
+/// position 1 on, one after the other with no padding. Returns its bytes
+/// and where each batch starts.
+fn old_segment(records: &[Vec<u8>]) -> (Vec<u8>, Vec<u64>) {
+    let mut b = vec![0u8; SEGMENT as usize];
+    b[0..8].copy_from_slice(b"ZRWAL\0\0\x01");
+    b[8..16].copy_from_slice(&1u64.to_le_bytes());
+    b[16..24].copy_from_slice(&1u64.to_le_bytes());
+    b[24..32].copy_from_slice(&SEGMENT.to_le_bytes());
+    let crc = crc32c(&b[..60]);
+    b[60..64].copy_from_slice(&crc.to_le_bytes());
+    let mut at = 64;
+    let mut starts = Vec::new();
+    for (i, record) in records.iter().enumerate() {
+        let mut body = (record.len() as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(record);
+        let h = &mut b[at..at + 32];
+        h[0..4].copy_from_slice(b"ZRB1");
+        h[4..8].copy_from_slice(&1u32.to_le_bytes());
+        h[8..16].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        h[16..20].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        h[20..24].copy_from_slice(&crc32c(&body).to_le_bytes());
+        let crc = crc32c(&h[..28]);
+        h[28..32].copy_from_slice(&crc.to_le_bytes());
+        b[at + 32..at + 32 + body.len()].copy_from_slice(&body);
+        starts.push(at as u64);
+        at += 32 + body.len();
+    }
+    (b, starts)
+}
+
+/// In a log of format 1, as zero-rs 0.2 wrote one, batches are not padded,
+/// and where zeros had to start after a torn batch need not be on a unit.
+/// The first write of the open after the crash reaches from the start of
+/// the unit of the last whole batch to the end of the unit where those
+/// zeros start, the torn batch's header kept, and a crash in the middle of
+/// it can leave any block of it as noise. Where that is the block where the
+/// zeros start, the next open refuses the log ("batch body fails its
+/// checksum"), though it lost nothing; so it does where it is the block of
+/// the torn header, since noise there is the end of the log only in a log
+/// whose batches end on the unit (D510). It never cuts the log short
+/// quietly, and every other block costs nothing: the copy the open kept
+/// puts back what was acknowledged (D511), and the rest of the torn batch
+/// is cut off.
+#[test]
+fn a_block_left_as_noise_while_an_open_settles_a_log_of_format_1_is_refused_or_costs_nothing() {
+    // A whole batch, and a torn one whose header starts a sector, whole,
+    // with a sector of its body lost and where zeros had to start after it
+    // in the middle of the block two blocks past the header's.
+    let records = [vec![1u8; 5020], vec![2u8; 10_000]];
+    let model = records[..1].to_vec();
+    let name = "0000000001.seg";
+    let mut failed = Vec::new();
+    for block in 0..SEGMENT / BLOCK {
+        let (mut bytes, starts) = old_segment(&records);
+        let header = starts[1];
+        let zeros_from = header + 32 + 4 + 10_000;
+        assert_eq!((header, zeros_from), (5120, 15_156));
+        bytes[2 * BLOCK as usize..2 * BLOCK as usize + 512].fill(0);
+        let disk = SimDisk::new(block, SimClock::new(0));
+        let dir = disk.dir("wal");
+        let mut file = dir.create(name).unwrap();
+        file.write_at(0, &bytes).unwrap();
+        file.sync().unwrap();
+        drop(file);
+        dir.sync().unwrap();
+        // The open after the crash that tore the batch, stopped by a crash
+        // that leaves the block as noise.
+        let (wal, plan) = open_planned(
+            &disk,
+            Plan {
+                noise: Some((name.to_string(), block * BLOCK)),
+                ..Plan::default()
+            },
+        );
+        if wal.is_ok() || plan.lock().unwrap().noise.is_some() {
+            failed.push(format!("block {block}: the open did not write it"));
+            continue;
+        }
+        disk.crash();
+        let refused = [header / BLOCK, zeros_from / BLOCK].contains(&block);
+        match (refused, Wal::open(disk.dir("wal"), config())) {
+            (false, Ok(mut wal)) => {
+                if let Err(e) = holds(&mut wal, &model) {
+                    failed.push(format!("block {block}: the open took a log of {e}"));
+                }
+            }
+            (true, Err(LogError::Corrupt { detail, .. })) => {
+                let why = "batch body fails its checksum";
+                if block == zeros_from / BLOCK && !detail.contains(why) {
+                    failed.push(format!("block {block}: refused for {detail}"));
+                }
+            }
+            (true, Ok(wal)) => failed.push(format!(
+                "block {block}: the log opened, ending at {:?}",
+                wal.last()
+            )),
+            (_, Err(e)) => failed.push(format!("block {block}: the open failed: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
 }
