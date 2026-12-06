@@ -253,7 +253,7 @@ impl<A: App> Slot<A> {
         self.settled = self.settled.max(follower.settled());
         match result {
             Ok(progress) => {
-                self.busy = progress;
+                self.busy = progress || follower.in_flight();
                 self.failed = false;
                 None
             }

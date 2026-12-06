@@ -550,6 +550,65 @@ impl<A: App> PartFollowers<A> {
     }
 }
 
+/// A rest in a follower whose write is in flight that returned sooner than
+/// this did nothing to wait: the store cannot wait for its write.
+const QUICK: Duration = Duration::from_micros(1);
+
+/// Rests the thread for `timeout` at most, in the first follower whose write
+/// is in flight among those the next round steps, until its write may have
+/// landed: the store that writes it wakes the thread when it does. Returns
+/// false, having not rested, if no such follower is found.
+///
+/// `quick` says whether the last rest in a follower returned at once, and
+/// the round after it did nothing: then the thread does not rest in a
+/// follower again, as it would spin, but sleeps for the idle time at most,
+/// as it does when idle, and is woken as it is then.
+fn rest_in_flight<A: App>(
+    parts: &mut [PartFollowers<A>],
+    shared: &Shared<A>,
+    now: Instant,
+    stopping: bool,
+    timeout: Duration,
+    quick: &mut bool,
+) -> bool {
+    for part in parts.iter_mut() {
+        if part.left_at_shutdown(shared)
+            || part.broken.waits(now)
+            || (!stopping && part.retry_at.is_some_and(|at| now < at))
+        {
+            continue;
+        }
+        let waits = &part.waits;
+        let Some(at) = part.others.iter().enumerate().position(|(at, follower)| {
+            !waits.get(at).is_some_and(|wait| wait.waits(now)) && follower.in_flight()
+        }) else {
+            continue;
+        };
+        if std::mem::take(quick) {
+            std::thread::park_timeout(timeout.min(shared.cfg.follower_idle));
+            return true;
+        }
+        let follower = &mut part.others[at];
+        let began = Instant::now();
+        let waited = guarded(|| follower.wait(timeout));
+        *quick = began.elapsed() < QUICK;
+        if let Err(text) = waited {
+            // As a step that panics: the follower keeps its place, and is
+            // stepped again once it has waited.
+            let settled = follower.settled();
+            let name = follower.name().to_string();
+            if part.waits.len() <= at {
+                part.waits.resize(at + 1, Backoff::default());
+            }
+            part.waits[at].panicked(now, settled);
+            part.set_note(shared, &name, Some(format!("panicked: {text}")));
+        }
+        return true;
+    }
+    *quick = false;
+    false
+}
+
 /// The body of a follower thread.
 pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A>>) {
     for part in &parts {
@@ -559,6 +618,9 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             .set(std::thread::current());
     }
     let mut deadline = None;
+    // Whether the last rest in a follower whose write is in flight returned
+    // at once, and nothing has got further since.
+    let mut quick = false;
     loop {
         let stopping = shared.workers_stop.load(Ordering::SeqCst);
         let now = Instant::now();
@@ -575,6 +637,9 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
                 Err(text) => part.broke(&shared, now, text),
             }
         }
+        if progress {
+            quick = false;
+        }
         if stopping {
             // The partitions have left. Read what they wrote last, but do
             // not hold the shutdown up for long: for the grace at most, and
@@ -587,7 +652,16 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             });
             // The clock is read again: a round can be long, and the one
             // after it would end past the deadline.
-            if !progress || Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            // A follower whose write is in flight has not got as far as it
+            // has read: the shutdown waits for the write to land, or for
+            // the deadline.
+            if !progress
+                && !rest_in_flight(&mut parts, &shared, now, true, deadline - now, &mut quick)
+            {
                 break;
             }
             continue;
@@ -612,12 +686,25 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
                 .map(|due| due.saturating_duration_since(now));
             let idle = shared.cfg.follower_idle;
             let due = scrub.into_iter().chain(tables).min();
-            match (looking || tables.is_some(), due) {
-                (true, due) => std::thread::park_timeout(due.map_or(idle, |due| due.min(idle))),
-                (false, Some(due)) => std::thread::park_timeout(due),
+            let sleep = match (looking || tables.is_some(), due) {
+                (true, due) => Some(due.map_or(idle, |due| due.min(idle))),
+                (false, Some(due)) => Some(due),
                 // Nothing reads the log until a partition hands over a part
                 // of a catch-up, and it wakes this thread when it does.
-                (false, None) => std::thread::park(),
+                (false, None) => None,
+            };
+            // A follower whose write is in flight is woken by the write as
+            // it lands, so the thread rests there for as long as it would
+            // sleep, and is woken by whichever comes first: the write, or
+            // what wakes it when it sleeps.
+            let rested = sleep.is_some_and(|sleep| {
+                rest_in_flight(&mut parts, &shared, now, false, sleep, &mut quick)
+            });
+            if !rested {
+                match sleep {
+                    Some(sleep) => std::thread::park_timeout(sleep),
+                    None => std::thread::park(),
+                }
             }
         }
     }

@@ -151,10 +151,13 @@
 //!
 //! * A batch taken when no write is in flight goes out at once, alone.
 //!   Batches taken while one is wait for it.
-//! * `ViewStore::poll_durable` collects the write once it is done. The
-//!   batches of its group are then applied to the map one at a time, each
-//!   whole and with its checkpoint under one hold of the write lock, and
-//!   the batches that waited go out together as the next group.
+//! * `ViewStore::poll_durable` collects the write once it is done, and the
+//!   batches that waited go out together as the next group. The batches of
+//!   the group whose write is done are applied to the map one at a time,
+//!   each whole and with its checkpoint under one hold of the write lock,
+//!   and at most [`ViewConfig::max_apply_entries`] entries in one call, but
+//!   for a batch that alone holds more: the calls that follow apply the
+//!   rest. A batch counts as durable once it is applied.
 //! * A group is one record, written with its padding in one write at the end
 //!   of the journal and followed by one sync, as a commit's is. Its payload
 //!   is laid out as any record's: its checkpoint is that of its last batch,
@@ -165,9 +168,9 @@
 //!   as fit in a record of [`ViewConfig::max_batch_bytes`].
 //! * What a commit does before its record, the move off a retired journal
 //!   and the steps of a compaction, a group does before its record too, when
-//!   it is about to go out. No write is in flight then and every record
-//!   written has been applied, so a compaction copies the map with every
-//!   group before it.
+//!   it is about to go out. No write is in flight then, and such a group
+//!   waits until every record written has been applied, so a compaction
+//!   copies the map with every group before it.
 //! * The store holds batches, waiting and being written, up to
 //!   [`ViewConfig::max_pending_bytes`]; a batch that would take it over is
 //!   given back, unless the store holds nothing. Nothing in `submit` or
@@ -1785,7 +1788,14 @@ impl FileViewStore {
         let Some(mut compaction) = self.compaction.take() else {
             return Ok(());
         };
-        if !compaction.copy(&self.state, limit)? {
+        #[cfg(test)]
+        let before = compaction.len;
+        let finished = compaction.copy(&self.state, limit)?;
+        #[cfg(test)]
+        {
+            self.work.compacted += compaction.len - before;
+        }
+        if !finished {
             self.compaction = Some(compaction);
             return Ok(());
         }
@@ -1889,11 +1899,21 @@ impl FileViewStore {
         !self.waiting.is_empty() || !self.flying.is_empty() || !self.done.is_empty()
     }
 
+    /// Whether the next group, before its record, reads the map to write a
+    /// file: to move off a retired journal, or for a step of compaction.
+    fn map_work_due(&self) -> bool {
+        self.retired || self.compaction.is_some() || self.compaction_due()
+    }
+
     /// Sends the batches that wait out as one group, if no write is in
-    /// flight. Any failure stops the store: the batches it held are never
-    /// applied.
+    /// flight, and if the group need not read the map before its record or
+    /// every batch written is applied. Any failure stops the store: the
+    /// batches it held are never applied.
     fn send(&mut self) -> Result<(), StoreError> {
         if !self.flying.is_empty() || self.waiting.is_empty() {
+            return Ok(());
+        }
+        if !self.done.is_empty() && self.map_work_due() {
             return Ok(());
         }
         let sent = self.send_group();
@@ -1927,12 +1947,24 @@ impl FileViewStore {
             count += 1;
         }
         self.flying.extend(self.waiting.drain(..count));
+        #[cfg(test)]
+        if !self.done.is_empty() && self.map_work_due() {
+            self.work.read_behind = true;
+        }
         if self.retired {
+            #[cfg(test)]
+            {
+                self.work.compacted += read(&self.state).live_bytes;
+            }
             self.next_generation()?;
         }
         if self.compaction.is_none() && self.compaction_due() {
             let small = read(&self.state).live_bytes <= self.config.compact_step_bytes;
             if small {
+                #[cfg(test)]
+                {
+                    self.work.compacted += read(&self.state).live_bytes;
+                }
                 self.next_generation()?;
             } else {
                 self.begin_compaction()?;
@@ -1971,16 +2003,50 @@ impl FileViewStore {
         self.buf
             .resize((self.layout.next(end) - self.journal_len) as usize, 0);
         let buf = std::mem::take(&mut self.buf);
+        #[cfg(test)]
+        {
+            self.work.encoded += buf.len();
+        }
         self.flying_end = self.journal_len + buf.len() as u64;
         self.journal.begin_write_sync(self.journal_len, buf)?;
         Ok(())
     }
 
-    /// Applies the batches of the group whose write and sync are done, one
-    /// at a time, each whole and with its checkpoint under one hold of the
-    /// write lock.
-    fn apply_flying(&mut self) {
-        for pending in self.flying.drain(..) {
+    /// Takes in the write in flight, if it is done: the batches of its group
+    /// wait to be applied. An error of the write or its sync stops the
+    /// store, and none of the batches it held is applied.
+    fn collect(&mut self) -> Result<(), StoreError> {
+        if self.flying.is_empty() {
+            return Ok(());
+        }
+        let Some((buf, result)) = self.journal.poll_write_sync() else {
+            return Ok(());
+        };
+        self.buf = buf;
+        if let Err(e) = result {
+            self.failed = true;
+            return Err(e.into());
+        }
+        self.journal_len = self.flying_end;
+        self.done.extend(self.flying.drain(..));
+        if self.buf.capacity() > WRITE_BUFFER {
+            self.buf = Vec::new();
+        }
+        Ok(())
+    }
+
+    /// Applies the oldest batches whose write and sync are done, one at a
+    /// time, each whole and with its checkpoint under one hold of the write
+    /// lock, until `limit` entries are applied: at least one batch, and no
+    /// batch that would take the entries past `limit` after the first.
+    fn apply_done(&mut self, limit: usize) {
+        let mut applied = 0usize;
+        while let Some(pending) = self.done.front() {
+            let entries = (pending.batch.puts.len() + pending.batch.deletes.len()).max(1);
+            if applied > 0 && applied.saturating_add(entries) > limit {
+                break;
+            }
+            let pending = self.done.pop_front().expect("looked at");
             let mut state = write(&self.state);
             for (key, value) in &pending.batch.puts {
                 state.put(key, value);
@@ -1991,19 +2057,27 @@ impl FileViewStore {
             state.checkpoint = pending.checkpoint;
             drop(state);
             self.held -= pending.size;
+            applied = applied.saturating_add(entries);
+        }
+        #[cfg(test)]
+        {
+            self.work.applied += applied;
         }
     }
 
     /// Waits until every batch taken by `submit` is durable and applied.
     /// Called on the thread that submitted them.
     fn drain(&mut self) -> Result<(), StoreError> {
-        while !self.flying.is_empty() {
-            self.poll_durable()?;
-            if !self.flying.is_empty() {
-                self.journal.wait_write_sync(DRAIN_WAIT);
+        loop {
+            self.collect()?;
+            self.apply_done(usize::MAX);
+            // Nothing waits to be applied now, so whatever waits goes out.
+            self.send()?;
+            if self.flying.is_empty() {
+                return Ok(());
             }
+            self.journal.wait_write_sync(DRAIN_WAIT);
         }
-        Ok(())
     }
 }
 
@@ -2177,6 +2251,10 @@ impl ViewStore for FileViewStore {
         if self.failed {
             return Err(stopped("view"));
         }
+        #[cfg(test)]
+        {
+            self.work = Work::default();
+        }
         let newest = self.newest_taken();
         if checkpoint.0 < newest {
             return Err(StoreError::Invalid(format!(
@@ -2220,35 +2298,29 @@ impl ViewStore for FileViewStore {
         self.submit(batch, checkpoint).map(Some)
     }
 
-    /// Collects the write in flight, if it is done: applies its batches one
-    /// at a time and sends those that wait out as the next group. An error
-    /// of the write or its sync stops the store, and none of the batches it
-    /// held is applied.
+    /// Collects the write in flight, if it is done; applies batches whose
+    /// write is done, one at a time and up to
+    /// [`ViewConfig::max_apply_entries`] entries; and sends those that wait
+    /// out as the next group. An error of the write or its sync stops the
+    /// store, and none of the batches it held is applied.
     fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
         if self.failed {
             return Err(stopped("view"));
         }
-        if !self.flying.is_empty() {
-            let Some((buf, result)) = self.journal.poll_write_sync() else {
-                return Ok(self.checkpoint());
-            };
-            self.buf = buf;
-            if let Err(e) = result {
-                self.failed = true;
-                return Err(e.into());
-            }
-            self.journal_len = self.flying_end;
-            self.apply_flying();
-            if self.buf.capacity() > WRITE_BUFFER {
-                self.buf = Vec::new();
-            }
+        #[cfg(test)]
+        {
+            self.work = Work::default();
         }
+        self.collect()?;
+        self.apply_done(self.config.max_apply_entries);
         self.send()?;
         Ok(self.checkpoint())
     }
 
     fn wait_durable(&mut self, timeout: Duration) {
-        if !self.flying.is_empty() && !self.failed {
+        // Batches whose write is done and that wait to be applied are work
+        // for the next poll: there is nothing to wait for.
+        if !self.flying.is_empty() && self.done.is_empty() && !self.failed {
             self.journal.wait_write_sync(timeout);
         }
     }

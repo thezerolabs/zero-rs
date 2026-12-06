@@ -12,14 +12,14 @@
 //! to the slowest of them.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use zr_core::record::RecordView;
 use zr_core::{
     App, Committed, LogError, LogReader, Lsn, PartitionId, Projection, Sink, SnapshotStore,
-    StoreError, ViewBatch, ViewRead, ViewReader, ViewStore,
+    StoreError, Submitted, ViewBatch, ViewRead, ViewReader, ViewStore,
 };
 
 use crate::error::EngineError;
@@ -400,27 +400,46 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// projection passed the error on: the step's changes are dropped, the
 /// follower keeps its place, and the next step is given the same records.
 ///
-/// A step reads the store's count of commits as it begins, and commits only
-/// if the count is still that one ([`ViewStore::commit_if_count`]), which
-/// the store compares under its commit's own lock. If something else
-/// committed to the view in between, the step's changes may rest on what
-/// the view no longer holds: the step writes nothing, drops the record it
-/// left out at the bound, if any, and returns, and the next step begins
-/// again from the store's checkpoint, over the view as it then is. What
-/// else commits between two steps, the next step reads.
+/// A step reads the store's count of commits as it begins, and hands its
+/// batch over only if the count is still that one
+/// ([`ViewStore::submit_if_count`]), which the store compares under its
+/// commit's own lock. If something else committed to the view in between,
+/// the step's changes may rest on what the view no longer holds: the step
+/// hands nothing over, drops the record it left out at the bound, if any,
+/// and returns, and the follower begins again from the store's checkpoint,
+/// over the view as it then is, once its batches in flight are durable.
+/// What else commits between two steps, the next step reads.
+///
+/// A step hands its batch over without waiting for it to be durable
+/// ([`ViewStore::submit`]): a store that writes in the background takes
+/// it and writes it while the follower goes on. The batches taken and not
+/// yet durable are in flight. The follower's checkpoint
+/// ([`Follower::settled`]) moves only once the store says a batch is
+/// durable and applied ([`ViewStore::poll_durable`]), and the next step
+/// reads the view as the batches in flight leave it: the follower keeps a
+/// copy of each, sorted by key, and a read looks in them, the newest
+/// first, before the store. A store that is durable as soon as it takes a
+/// batch costs no copy: until the follower sees a batch stay in flight
+/// past the step that handed it over, it copies none, and a step that
+/// finds an uncopied batch still in flight waits for it. A store that is
+/// full gives the batch back ([`Submitted::Full`]): the follower holds it,
+/// reads no more of the log, and hands it over again at the same count.
+/// A storage failure stops the store, and the follower goes back to what
+/// is durable: the batches in flight are dropped, and the records they
+/// held are projected again once the store can be written again.
 ///
 /// A step takes at most 1,024 records, whose changes come to at most
-/// 4 MiB, and a record whose changes alone pass that goes in a step of its
-/// own. A record that would take a step past 4 MiB is left to the next
-/// step. That step takes the changes the record was projected to as they
-/// are, since they were made against the view the step before committed,
-/// if the count it begins with is the one the follower's last commit left:
-/// the count that commit was made at, and one more for the commit itself.
-/// If the count moved, something else committed to the view in between,
-/// whatever its checkpoint says; and if the store gives no count, nothing
-/// shows that nothing did. Either way the step projects the record again,
-/// against the view as it then is. A step's checkpoint is the last record
-/// it took.
+/// 4 MiB and at most 2,048 puts and removals, and a record whose changes
+/// alone pass either goes in a step of its own. A record that would take a
+/// step past either is left to the next step. That step takes the changes
+/// the record was projected to as they are, since they were made against
+/// the view the step before handed over, if the count it begins with is
+/// the one the follower's last batch taken left: the count that batch was
+/// taken at, and one more for the batch itself. If the count moved,
+/// something else committed to the view in between, whatever its
+/// checkpoint says; and if the store gives no count, nothing shows that
+/// nothing did. Either way the step projects the record again, against the
+/// view as it then is. A step's checkpoint is the last record it took.
 pub struct ViewFollower<A: App> {
     app: Arc<A>,
     name: String,
@@ -429,13 +448,14 @@ pub struct ViewFollower<A: App> {
     reader: Box<dyn LogReader>,
     /// How far the projection has read.
     at: Lsn,
-    /// The checkpoint in the store.
+    /// The checkpoint in the store that is durable, as far as the follower
+    /// has handed it over: never past `at`.
     stored: Lsn,
-    /// The store's count of commits as this follower's last commit left it,
-    /// one more than the count that commit was made at, or as it was when
-    /// the follower was made if it has not committed since: none if the
-    /// store does not count them. After a step whose commit was not made it
-    /// is left as it was, and no record is held.
+    /// The store's count of commits as this follower's last batch taken
+    /// left it, one more than the count that batch was taken at, or as it
+    /// was when the follower was made if no batch has been taken since:
+    /// none if the store does not count them. After a step whose batch was
+    /// not taken it is left as it was, and no record is held.
     commits: Option<u64>,
     /// The changes of one fact.
     fact: ViewBatch,
@@ -444,16 +464,30 @@ pub struct ViewFollower<A: App> {
     /// `changes` once the record is taken. Between steps they are those of
     /// the record in `held`, if any.
     record: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    /// The record the last step left out at the bound, and the bytes of its
-    /// changes, which wait in `record`: the next step takes them as they
-    /// are, without projecting the record again, if the store's count of
-    /// commits is still `commits` as that step begins.
-    held: Option<(Lsn, usize)>,
+    /// The record the last step left out at the bound, the bytes of its
+    /// changes and how many there are, which wait in `record`: the next
+    /// step takes them as they are, without projecting the record again,
+    /// if the store's count of commits is still `commits` as that step
+    /// begins.
+    held: Option<(Lsn, usize, usize)>,
     /// The last change to each key in the records taken so far: a value to
     /// put, or none to remove the key.
     changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    /// The changes, as the store is given them.
-    batch: ViewBatch,
+    /// The batches the store has taken and not yet said are durable, the
+    /// oldest first.
+    flights: VecDeque<Flight>,
+    /// The batch the store gave back, full, if any: it is handed over again
+    /// before anything more is read.
+    refused: Option<Refused>,
+    /// Copies of batches no longer in flight, kept for their room.
+    spare: Vec<Flight>,
+    /// Whether the batches handed over are copied: once a batch has stayed
+    /// in flight past the step that handed it over.
+    copy: bool,
+    /// Whether something else committed to the view while batches of this
+    /// follower were in flight: once they are durable, the follower begins
+    /// again from the store's checkpoint.
+    draining: bool,
     /// The most records a step takes.
     max: usize,
     /// The most bytes of changes a step takes. They are counted as the
@@ -462,18 +496,88 @@ pub struct ViewFollower<A: App> {
     /// a key changed twice counts twice, so the batch the store is given is
     /// no larger. A record that would take a step past this is left to the
     /// next step, unless it is the step's first: a record whose changes
-    /// alone pass this is committed all the same, in a step of its own.
+    /// alone pass this is handed over all the same, in a step of its own.
     max_bytes: usize,
+    /// The most puts and removals a step takes, counted as `max_bytes`
+    /// counts bytes. It bounds the work of the store for one batch: a store
+    /// applies a batch whole, after its write.
+    max_changes: usize,
     /// The most records the next step takes, the record carried over from
     /// the last step among them: `max`, or, after a step that stopped at
-    /// `max_bytes`, twice the records that step took, since a step passes
-    /// over the records it reads past the bound and the next reads them
-    /// again. It doubles after each step that does not stop at the bound,
-    /// back up to `max`.
+    /// `max_bytes` or `max_changes`, twice the records that step took, since
+    /// a step passes over the records it reads past the bound and the next
+    /// reads them again. It doubles after each step that does not stop at
+    /// the bound, back up to `max`.
     limit: usize,
     /// How far the projection may run ahead of the stored checkpoint when
     /// the records it reads change nothing in the view.
     slack: u64,
+}
+
+/// A batch the store has taken and not yet said is durable, as the steps
+/// after it read it: its changes, sorted by key, in one buffer.
+#[derive(Default)]
+struct Flight {
+    /// The checkpoint it was handed over with.
+    checkpoint: Lsn,
+    /// Whether its changes were copied. A batch that is not is never read:
+    /// a step waits until it is durable.
+    copied: bool,
+    /// Each key and its value, one after another.
+    bytes: Vec<u8>,
+    /// For each change, in key order: where its key begins in `bytes`,
+    /// where it ends and its value begins, and where the value ends, or
+    /// none for a removal.
+    index: Vec<(usize, usize, Option<usize>)>,
+}
+
+impl Flight {
+    /// Empties it, for a batch handed over at `checkpoint`.
+    fn reset(&mut self, checkpoint: Lsn, copied: bool) {
+        self.checkpoint = checkpoint;
+        self.copied = copied;
+        self.bytes.clear();
+        self.index.clear();
+    }
+
+    /// Adds a change to a key after every key it holds.
+    fn push(&mut self, key: &[u8], change: Option<&[u8]>) {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(key);
+        let key_end = self.bytes.len();
+        let end = change.map(|value| {
+            self.bytes.extend_from_slice(value);
+            self.bytes.len()
+        });
+        self.index.push((start, key_end, end));
+    }
+
+    /// The change to `key`, if the batch makes one: a value to put, or none
+    /// for a removal.
+    fn get(&self, key: &[u8]) -> Option<Option<&[u8]>> {
+        let at = self
+            .index
+            .binary_search_by(|&(start, key_end, _)| self.bytes[start..key_end].cmp(key))
+            .ok()?;
+        let (_, key_end, end) = self.index[at];
+        Some(end.map(|end| &self.bytes[key_end..end]))
+    }
+}
+
+/// A batch the store gave back, to be handed over again.
+struct Refused {
+    batch: ViewBatch,
+    flight: Flight,
+    /// The count of commits it is to be taken at, if the store counts.
+    count: Option<u64>,
+}
+
+/// What became of a batch handed over at a count of commits.
+enum Handed {
+    Taken,
+    Full(ViewBatch),
+    /// The count had moved: nothing was taken.
+    Moved,
 }
 
 impl<A: App> ViewFollower<A> {
@@ -502,9 +606,14 @@ impl<A: App> ViewFollower<A> {
             record: Vec::new(),
             held: None,
             changes: BTreeMap::new(),
-            batch: ViewBatch::new(),
+            flights: VecDeque::new(),
+            refused: None,
+            spare: Vec::new(),
+            copy: false,
+            draining: false,
             max: 1024,
             max_bytes: 4 << 20,
+            max_changes: 2048,
             limit: 1024,
             slack: 4096,
         }
@@ -514,6 +623,106 @@ impl<A: App> ViewFollower<A> {
     pub fn view(&self) -> SharedView {
         self.store.clone()
     }
+
+    /// Takes in what the store has made durable: the batches in flight it
+    /// covers are let go, and the stored checkpoint moves up to it. Returns
+    /// whether the stored checkpoint moved. A failure goes back to what is
+    /// durable (see [`ViewFollower::fall_back`]).
+    fn collect(&mut self) -> Result<bool, EngineError> {
+        if self.flights.is_empty() && self.refused.is_none() {
+            return Ok(false);
+        }
+        let polled = lock(&self.store).poll_durable();
+        let durable = match polled {
+            Ok(durable) => durable,
+            Err(e) => {
+                self.fall_back();
+                return Err(e.into());
+            }
+        };
+        while self
+            .flights
+            .front()
+            .is_some_and(|flight| flight.checkpoint <= durable)
+        {
+            let flight = self.flights.pop_front().expect("looked at");
+            self.spare.push(flight);
+        }
+        // What else commits to the view can take the store's checkpoint
+        // past what this follower has read; the follower's own stays at
+        // what it handed over.
+        let stored = durable.min(self.at).max(self.stored);
+        let moved = stored != self.stored;
+        self.stored = stored;
+        Ok(moved)
+    }
+
+    /// The store failed and stopped, and what it held and had not made
+    /// durable is lost: the follower goes back to what is durable, and
+    /// projects again the records after it. With nothing in flight, it
+    /// keeps its place, as after any failed step.
+    fn fall_back(&mut self) {
+        let lost = !self.flights.is_empty() || self.refused.is_some();
+        while let Some(flight) = self.flights.pop_front() {
+            self.spare.push(flight);
+        }
+        if let Some(refused) = self.refused.take() {
+            self.spare.push(refused.flight);
+        }
+        self.changes.clear();
+        self.record.clear();
+        self.held = None;
+        self.draining = false;
+        if lost {
+            self.at = self.stored;
+        }
+    }
+
+    /// Takes in what a store that is durable as soon as it takes a batch
+    /// has made so, after a batch was taken; and copies the batches after
+    /// it if it was not copied and stays in flight.
+    fn taken(&mut self, flight: Flight) -> Result<(), EngineError> {
+        self.flights.push_back(flight);
+        self.collect()?;
+        if self.flights.back().is_some_and(|flight| !flight.copied) {
+            // The store writes in the background: the batches after this
+            // one are copied, so that the steps after them can read them.
+            self.copy = true;
+        }
+        Ok(())
+    }
+
+    /// Hands `batch` over at `count`, if the store counts its commits.
+    fn hand_over(
+        &mut self,
+        batch: ViewBatch,
+        checkpoint: Lsn,
+        count: Option<u64>,
+    ) -> Result<Handed, EngineError> {
+        let handed = {
+            let mut store = lock(&self.store);
+            match count {
+                Some(count) => store.submit_if_count(batch, checkpoint, count),
+                None => store.submit(batch, checkpoint).map(Some),
+            }
+        };
+        match handed {
+            Ok(Some(Submitted::Taken)) => {
+                // The batch was taken at the count the step began with, and
+                // raised it by one. The count is not read again: a read now
+                // could take in a commit made by something else since, and
+                // the next step would take it for this follower's.
+                self.commits = count.and_then(|count| count.checked_add(1));
+                Ok(Handed::Taken)
+            }
+            Ok(Some(Submitted::Full(batch))) => Ok(Handed::Full(batch)),
+            Ok(None) => Ok(Handed::Moved),
+            Err(e) => {
+                self.fall_back();
+                Err(e.into())
+            }
+        }
+    }
 }
 
 impl<A: App> Follower for ViewFollower<A> {
@@ -522,26 +731,77 @@ impl<A: App> Follower for ViewFollower<A> {
     }
 
     fn step(&mut self) -> Result<bool, EngineError> {
-        self.changes.clear();
-        let mut gathered = 0usize;
-        let mut taken = 0usize;
-        let mut last_taken = self.at;
+        // Whether batches of this follower were in flight as the step began:
+        // a count that moved since the last was taken is then another's.
+        let had = !self.flights.is_empty() || self.refused.is_some();
+        let progress = self.collect()?;
+        if let Some(refused) = self.refused.take() {
+            let checkpoint = refused.flight.checkpoint;
+            match self.hand_over(refused.batch, checkpoint, refused.count)? {
+                Handed::Taken => {
+                    self.taken(refused.flight)?;
+                    return Ok(true);
+                }
+                Handed::Full(batch) => {
+                    self.refused = Some(Refused {
+                        batch,
+                        flight: refused.flight,
+                        count: refused.count,
+                    });
+                    return Ok(progress);
+                }
+                Handed::Moved => {
+                    self.spare.push(refused.flight);
+                    self.draining = true;
+                }
+            }
+        }
         // The store's count of commits as the step begins, before anything
-        // is projected: the step's commit is made only if the count is still
+        // is projected: the step's batch is taken only if the count is still
         // this one, so the step never writes over a commit it did not see.
         let begun = lock(&self.store).commit_count();
-        if let Some((lsn, asked)) = self.held.take() {
+        if had && begun != self.commits {
+            self.draining = true;
+        }
+        if self.draining {
+            // Something else committed to the view while batches of this
+            // follower were in flight. Once they are durable, the follower
+            // begins again from the store's checkpoint, over the view as it
+            // then is.
+            if !self.flights.is_empty() {
+                return Ok(progress);
+            }
+            let at = lock(&self.store).checkpoint();
+            self.draining = false;
+            self.held = None;
+            self.record.clear();
+            self.at = at;
+            self.stored = at;
+            return Ok(true);
+        }
+        if self.flights.front().is_some_and(|flight| !flight.copied) {
+            // A batch that was not copied cannot be read: the step waits
+            // until it is durable.
+            return Ok(progress);
+        }
+        self.changes.clear();
+        let mut gathered = 0usize;
+        let mut counted = 0usize;
+        let mut taken = 0usize;
+        let mut last_taken = self.at;
+        if let Some((lsn, asked, many)) = self.held.take() {
             // The record the last step left out was projected against the
             // view as that step left it: the store as committed, under the
-            // changes of the records the step took, which it then
-            // committed. Its changes still hold if nothing else has
-            // committed to the view since. Only this follower commits
-            // through its `SharedView`, but whoever holds the store itself,
-            // or another handle on what it keeps, can commit to it too, at
-            // any checkpoint, this follower's own included. Every commit
-            // raises the store's count of commits by one, so if the count
-            // is the one this follower's last commit left, nothing else
-            // has committed. If it moved, or the store does not count its
+            // batches in flight and the changes of the records the step
+            // took, which it then handed over. Its changes still hold if
+            // nothing else has committed to the view since. Only this
+            // follower commits through its `SharedView`, but whoever holds
+            // the store itself, or another handle on what it keeps, can
+            // commit to it too, at any checkpoint, this follower's own
+            // included. Every commit, and every batch taken, raises the
+            // store's count of commits by one, so if the count is the one
+            // this follower's last batch taken left, nothing else has
+            // committed. If it moved, or the store does not count its
             // commits, the record is projected again against the view as
             // it now is.
             if lsn == self.at.next() && begun.is_some() && begun == self.commits {
@@ -549,6 +809,7 @@ impl<A: App> Follower for ViewFollower<A> {
                     self.changes.insert(key, change);
                 }
                 gathered = asked;
+                counted = many;
                 taken = 1;
                 last_taken = lsn;
             }
@@ -560,9 +821,11 @@ impl<A: App> Follower for ViewFollower<A> {
         let one = &mut self.fact;
         let record = &mut self.record;
         let changes = &mut self.changes;
+        let flights = &self.flights;
         let store = &self.store;
         let max_bytes = self.max_bytes;
-        let mut full = gathered >= max_bytes;
+        let max_changes = self.max_changes;
+        let mut full = gathered >= max_bytes || counted >= max_changes;
         let mut hold = None;
         // A record carried over counts among the records the step takes.
         let room = self.limit.saturating_sub(taken);
@@ -591,6 +854,7 @@ impl<A: App> Follower for ViewFollower<A> {
                     let step = StepRead {
                         record: record.as_slice(),
                         changes: &*changes,
+                        flights,
                         store,
                         failed: RefCell::new(None),
                     };
@@ -611,21 +875,26 @@ impl<A: App> Follower for ViewFollower<A> {
                         record.push((key, None));
                     }
                 }
-                // A record that would take the step past the bound is left to
+                let many = record.len();
+                // A record that would take the step past a bound is left to
                 // the next step, unless it is the first: then it goes alone.
                 // Its changes wait in `record` for the next step.
-                if taken > 0 && gathered.saturating_add(asked) > max_bytes {
-                    hold = Some((lsn, asked));
+                if taken > 0
+                    && (gathered.saturating_add(asked) > max_bytes
+                        || counted.saturating_add(many) > max_changes)
+                {
+                    hold = Some((lsn, asked, many));
                     full = true;
                     return Ok(());
                 }
                 gathered = gathered.saturating_add(asked);
+                counted = counted.saturating_add(many);
                 for (key, change) in record.drain(..) {
                     changes.insert(key, change);
                 }
                 taken += 1;
                 last_taken = lsn;
-                full = gathered >= max_bytes;
+                full = gathered >= max_bytes || counted >= max_changes;
                 Ok(())
             })
         };
@@ -637,7 +906,7 @@ impl<A: App> Follower for ViewFollower<A> {
             }
         };
         if taken == 0 && next == from {
-            return Ok(false);
+            return Ok(progress);
         }
         // A step that stopped at the bound read records it did not take.
         let last = if full { last_taken } else { Lsn(next.0 - 1) };
@@ -645,47 +914,54 @@ impl<A: App> Follower for ViewFollower<A> {
         // own, but the stored checkpoint must not fall far behind, or the
         // log could never be released.
         if !self.changes.is_empty() || last.0 - self.stored.0 >= self.slack {
-            self.batch.clear();
+            let mut batch = ViewBatch::new();
+            let mut flight = self.spare.pop().unwrap_or_default();
+            flight.reset(last, self.copy);
             for (key, change) in std::mem::take(&mut self.changes) {
+                if self.copy {
+                    flight.push(&key, change.as_deref());
+                }
                 match change {
-                    Some(value) => self.batch.puts.push((key, value)),
-                    None => self.batch.deletes.push(key),
+                    Some(value) => batch.puts.push((key, value)),
+                    None => batch.deletes.push(key),
                 }
             }
-            let mut store = lock(&self.store);
-            let made = match begun {
-                Some(count) => store.commit_if_count(&self.batch, last, count)?,
-                None => {
-                    store.commit(&self.batch, last)?;
-                    true
+            match self.hand_over(batch, last, begun)? {
+                Handed::Taken => {
+                    self.at = last;
+                    self.held = hold;
+                    self.taken(flight)?;
                 }
-            };
-            if !made {
-                // Something else committed to the view while the step
-                // worked, so its changes, and those of the record it left
-                // out, may rest on what the view no longer holds. Nothing
-                // was written. The next step does the work again from the
-                // store's checkpoint, over the view as it then is; this one
-                // returns, as a step does a bounded amount of work.
-                let at = store.checkpoint();
-                drop(store);
-                self.batch.clear();
-                self.record.clear();
-                self.at = at;
-                self.stored = at;
-                return Ok(true);
+                Handed::Full(batch) => {
+                    self.refused = Some(Refused {
+                        batch,
+                        flight,
+                        count: begun,
+                    });
+                }
+                Handed::Moved => {
+                    // Something else committed to the view while the step
+                    // worked, so its changes, and those of the record it
+                    // left out, may rest on what the view no longer holds.
+                    // Nothing was taken. The follower does the work again
+                    // from the store's checkpoint, over the view as it then
+                    // is, once its batches in flight are durable; this step
+                    // returns, as a step does a bounded amount of work.
+                    self.spare.push(flight);
+                    self.record.clear();
+                    if self.flights.is_empty() {
+                        let at = lock(&self.store).checkpoint();
+                        self.at = at;
+                        self.stored = at;
+                    } else {
+                        self.draining = true;
+                    }
+                    return Ok(true);
+                }
             }
-            drop(store);
-            // The commit was made at the count the step began with, and
-            // raised it by one. The count is not read again: a read now
-            // could take in a commit made by something else since, and the
-            // next step would take it for this one.
-            self.commits = begun.and_then(|count| count.checked_add(1));
-            self.stored = last;
-            self.batch.clear();
         }
         self.at = last;
-        // Only now, with the step's changes in the store, may the record it
+        // Only now, with the step's changes handed over, may the record it
         // left out be taken as it was projected.
         self.held = hold;
         let limit = if full { taken } else { self.limit };
@@ -696,16 +972,28 @@ impl<A: App> Follower for ViewFollower<A> {
     fn settled(&self) -> Lsn {
         self.stored
     }
+
+    fn in_flight(&self) -> bool {
+        !self.flights.is_empty() || self.refused.is_some()
+    }
+
+    fn wait(&mut self, timeout: Duration) {
+        if self.in_flight() {
+            lock(&self.store).wait_durable(timeout);
+        }
+    }
 }
 
 /// The view as a projection reads it in a step of its follower: the changes
 /// of the facts before in the same record, over those the step has taken
-/// from the records before, over the store as committed. It is made on the
-/// stack for each fact, and costs nothing until it is read.
+/// from the records before, over the batches in flight, the newest first,
+/// over the store as committed. It is made on the stack for each fact, and
+/// costs nothing until it is read.
 struct StepRead<'a> {
     /// The changes of the record so far, in order: the last for a key wins.
     record: &'a [(Vec<u8>, Option<Vec<u8>>)],
     changes: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    flights: &'a VecDeque<Flight>,
     store: &'a SharedView,
     /// The first error a read of the store met. It fails the step.
     failed: RefCell<Option<StoreError>>,
@@ -713,14 +1001,20 @@ struct StepRead<'a> {
 
 impl ViewRead for StepRead<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        // A change the step holds is newer than anything committed: a put
-        // gives its value, and a removal says that the key is not there.
-        // The record's own changes are searched from the newest.
+        // A change the step holds is newer than anything handed over, and a
+        // batch in flight newer than the store: a put gives its value, and a
+        // removal says that the key is not there. The record's own changes
+        // are searched from the newest.
         if let Some((_, change)) = self.record.iter().rev().find(|(k, _)| k.as_slice() == key) {
             return Ok(change.clone());
         }
         if let Some(change) = self.changes.get(key) {
             return Ok(change.clone());
+        }
+        for flight in self.flights.iter().rev() {
+            if let Some(change) = flight.get(key) {
+                return Ok(change.map(<[u8]>::to_vec));
+            }
         }
         view_get(self.store, key).map_err(|e| {
             let told = same_error(&e);
