@@ -135,7 +135,7 @@ fn a_newest_file_written_without_padding_takes_no_more_and_the_next_file_is_begu
     // A file as a sink wrote it before its batches were padded to the
     // write unit: lines with checksums, and no spaces before a line feed.
     // Its last unit holds acknowledged records, so nothing more goes into
-    // it (D498).
+    // it (D501).
     let dir = dir("unpadded");
     fs::create_dir_all(&dir).unwrap();
     let old = format!(

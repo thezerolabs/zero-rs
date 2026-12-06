@@ -350,7 +350,7 @@ pub struct StdDir {
     /// io_uring is not used.
     syncer: Arc<Syncer>,
     /// The write unit of its files but for their direct writes: 4 KiB, the
-    /// page size and the device's physical block, the largest (D498).
+    /// page size and the device's physical block, the largest (D501).
     unit: usize,
 }
 
@@ -614,7 +614,7 @@ impl StdDir {
     /// Each can be read past the page cache where its file system says how
     /// ([`File::read_direct`]), whatever the options.
     fn wrap(&self, file: fs::File, path: PathBuf) -> io::Result<Box<dyn File>> {
-        let reader = DirectReader::new(path.clone());
+        let reader = DirectReader::new(path.clone(), self.unit);
         #[cfg(target_os = "linux")]
         if self.uring {
             let direct = self.opts.direct_io.then_some(path);

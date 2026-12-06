@@ -898,6 +898,34 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
                 .any(|seq| segment_magic(&data, p, *seq) == *FORMAT_3),
             "p{p}: no segment of format 3 in {now:?}"
         );
+        // Nothing went into a segment of 0.2.0, whose batches are not padded:
+        // each is as 0.2.0 left it. Every batch of this build's segments is
+        // padded to the write unit of the log's directory, so the next one
+        // starts on it (D294, D502).
+        let fixture = fixtures().join("data");
+        for seq in &old[..old.len() - 1] {
+            assert!(
+                segment_bytes(&data, p, *seq) == segment_bytes(&fixture, p, *seq),
+                "p{p}: segment {seq} of 0.2.0 was written to"
+            );
+        }
+        let unit = std_dir(&log_dir(&data, p)).write_unit();
+        let mut padded = 0;
+        for seq in now
+            .iter()
+            .filter(|seq| segment_magic(&data, p, **seq) == *FORMAT_3)
+        {
+            let segment = segment_bytes(&data, p, *seq);
+            for (at, len) in batches_of_format_3(&segment) {
+                assert!(
+                    (at + len).is_multiple_of(unit),
+                    "p{p}: the batch at {at} of segment {seq} ends at {}, off the unit {unit}",
+                    at + len
+                );
+                padded += 1;
+            }
+        }
+        assert!(padded > 0, "p{p}: no batch of this build's format");
     }
 
     // Opened again, it answers for the old and the new.
@@ -1364,6 +1392,22 @@ fn batches_of_format_1(segment: &[u8]) -> Vec<(usize, usize, u64)> {
     while at + 32 <= segment.len() && &segment[at..at + 4] == b"ZRB1" {
         let len = 32 + u32_at(at + 16) as usize;
         batches.push((at, len, u64::from(u32_at(at + 4))));
+        at += len;
+    }
+    batches
+}
+
+/// The batches of a log segment of format 3, after its header of 64 bytes:
+/// where each starts and its length, padding included. The length of the
+/// padding is the high half of the flags in bytes 40 to 44 of a batch's
+/// header of 48 bytes.
+fn batches_of_format_3(segment: &[u8]) -> Vec<(usize, usize)> {
+    let u32_at = |at: usize| u32::from_le_bytes(segment[at..at + 4].try_into().unwrap());
+    let mut batches = Vec::new();
+    let mut at = 64;
+    while at + 48 <= segment.len() && &segment[at..at + 4] == b"ZRB3" {
+        let len = 48 + u32_at(at + 32) as usize + (u32_at(at + 40) >> 16) as usize;
+        batches.push((at, len));
         at += len;
     }
     batches

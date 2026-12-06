@@ -147,7 +147,7 @@ fn across_a_boundary(disk: &SimDisk, clock: &SimClock, payload: &[u8]) {
 
 /// [`across_a_boundary`], in a log that `open` opens. The log is written
 /// unpadded, as logs were before their batches were padded to the write
-/// unit (D499), which is the layout these tests damage; such a log is
+/// unit (D502), which is the layout these tests damage; such a log is
 /// still read.
 fn across_a_boundary_in(open: Open, disk: &SimDisk, clock: &SimClock, payload: &[u8]) {
     disk.set_write_unit(1);

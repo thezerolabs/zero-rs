@@ -2,7 +2,7 @@
 //! line already acknowledged: every batch, and the header of every file,
 //! ends on the write unit of the directory's files, so a crash that tears
 //! the batch being written leaves every acknowledged record whole and every
-//! file readable (D498).
+//! file readable (D501).
 
 mod common;
 

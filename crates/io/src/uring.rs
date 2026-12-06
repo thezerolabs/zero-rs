@@ -137,7 +137,7 @@ struct Direct {
 /// cannot be made, or `path` no longer names the same file (D404), or asks
 /// for an alignment, of offsets or of memory, larger than `unit`, the
 /// write unit of the file's directory, which every file of it reports
-/// whichever way it writes (D498). So the unit is a multiple of both, and
+/// whichever way it writes (D501). So the unit is a multiple of both, and
 /// a read or a write rounded out to it meets them.
 ///
 /// The alignment is at least 512, a sector.
@@ -340,7 +340,7 @@ pub(crate) struct UringFile {
     /// Its reads past the page cache, where it was given its path.
     direct_read: Option<DirectReader>,
     counters: Arc<Counters>,
-    /// Its write unit, its directory's (D498).
+    /// Its write unit, its directory's (D501).
     unit: usize,
     in_flight: Option<InFlight>,
     /// The submission queue may hold entries the kernel never took. They
@@ -1093,9 +1093,14 @@ fn mem_align(direct: &Direct) -> usize {
 /// of its offset and length, and of its memory, as
 /// [`File::direct_align`] and [`File::direct_mem_align`] are of a write
 /// past it, from what the file system states ([`probe_direct`]). `None`
-/// where it states none. The direct read takes its alignment here alone.
-pub(crate) fn direct_read_unit(file: &fs::File, path: &Path) -> Option<(usize, usize)> {
-    probe_direct(file, path).map(|direct| (direct.align, mem_align(&direct)))
+/// where it states none, or asks for more than `unit`, the file's write
+/// unit. The direct read takes its alignment here alone.
+pub(crate) fn direct_read_unit(
+    file: &fs::File,
+    path: &Path,
+    unit: usize,
+) -> Option<(usize, usize)> {
+    probe_direct(file, path, unit).map(|direct| (direct.align, mem_align(&direct)))
 }
 
 impl UringFile {

@@ -220,7 +220,7 @@ impl WalReader {
                     });
                 }
                 // The open writes the padding of the last batch as zeros
-                // (D509): what a reader finds so came after it.
+                // (D512): what a reader finds so came after it.
                 Scan::Padded { .. } => {
                     return Err(LogError::Corrupt {
                         lsn: c.next,

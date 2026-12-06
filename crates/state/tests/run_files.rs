@@ -317,6 +317,9 @@ impl Dir for Watching {
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.inner.begin_prepare(name, len)
     }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
 }
 
 #[test]

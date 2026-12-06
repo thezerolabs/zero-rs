@@ -824,7 +824,7 @@ const FIRST_SEGMENT: &str = "0000000001.seg";
 /// the last byte of the first sector: 64 bytes of segment header, 48 of
 /// batch header and 4 of length leave 395 bytes for a record that ends the
 /// first batch at offset 511. The log is written unpadded, as logs were
-/// before their batches were padded to the write unit (D499), which is the
+/// before their batches were padded to the write unit (D502), which is the
 /// layout these tests damage; such a log is still read.
 fn across_a_boundary(disk: &SimDisk, clock: &SimClock, third: bool) {
     disk.set_write_unit(1);

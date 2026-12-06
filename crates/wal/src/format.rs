@@ -420,7 +420,7 @@ impl Closed {
 }
 
 /// The name of the file that holds a copy of what an open writes again at
-/// the end of the log, while it writes it (D508).
+/// the end of the log, while it writes it (D511).
 pub(crate) const COPY_NAME: &str = "settle";
 const COPY_MAGIC: [u8; 8] = *b"ZRWALS\0\x01";
 /// The bytes of a copy before the segment's header and the bytes copied.
@@ -428,7 +428,7 @@ const COPY_HEADER: usize = 40;
 
 /// What an open was writing again at the end of the log: `bytes`, at
 /// `offset` in segment `seq`, as they were before it wrote them, and the
-/// segment's header as it was then (D508).
+/// segment's header as it was then (D511).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rewrite<'a> {
     /// The segment.
@@ -746,7 +746,7 @@ pub(crate) enum Scan {
     /// padding, from `padding` to its end, is not zero. Its body is in the
     /// reader's buffer, as a valid batch's is. Damage in the middle of the
     /// log (D401); where it is the last batch, a torn write or damage that
-    /// cost nothing the batch holds (D509).
+    /// cost nothing the batch holds (D512).
     Padded { batch: Batch, padding: u64 },
 }
 
@@ -805,7 +805,7 @@ const FRAME_MAGIC_STEM: [u8; 3] = *b"ZRB";
 /// Whether `h`, the bytes where a batch header of `seal`'s format goes,
 /// which are not zero and not a valid header, are noise: what a disk that
 /// writes in blocks can leave of a unit it was writing when the power went
-/// (D507), rather than a header that was written whole and damaged since.
+/// (D510), rather than a header that was written whole and damaged since.
 /// They do not start as the magic of a batch of any format does, a later
 /// one's too, and with the magic of this one put back their checksum still
 /// fails: a header whose magic alone was damaged is not noise.
@@ -1052,7 +1052,7 @@ impl SegReader {
         // wrote zeros over it (D401). A crash can still leave a block of it
         // as noise on a disk that writes in blocks, where the padding takes
         // a whole block of a unit larger than the blocks, and a bit of it can
-        // rot; the batch is whole either way (D509).
+        // rot; the batch is whole either way (D512).
         if !zero(&self.buf[start + body_len..start + whole]) {
             return Ok(Scan::Padded {
                 batch: self.batch(&header, end),

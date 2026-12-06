@@ -359,7 +359,7 @@ fn a_secret_does_not_show_in_its_debug_form() {
 #[test]
 fn bytes_sealed_under_another_secret_where_a_batch_belongs_are_no_batch_of_the_log() {
     // The logs here are written unpadded, as logs were before their batches
-    // were padded to the write unit (D499), so that two batches share the
+    // were padded to the write unit (D502), so that two batches share the
     // first segment, of 4 KiB; such a log is still read.
     let (disk, clock) = sim(5);
     disk.set_write_unit(1);

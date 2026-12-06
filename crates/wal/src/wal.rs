@@ -205,7 +205,7 @@ struct Active {
     prev_chain_hash: u64,
     /// Its file's write unit, which its batches are padded to, so that no
     /// append goes into a unit that holds a batch written before (D401,
-    /// D498). 1, which only a simulated disk reports, for no padding.
+    /// D501). 1, which only a simulated disk reports, for no padding.
     align: u64,
 }
 
@@ -214,7 +214,7 @@ struct Active {
 const _: () = assert!(zr_io::MAX_WRITE_UNIT as u64 - 1 <= MAX_PAD);
 
 /// What to pad the batches of `file` to: its write unit, on every path
-/// (D498). A unit a batch header cannot say the padding of fails, with the
+/// (D501). A unit a batch header cannot say the padding of fails, with the
 /// error `zr_io::checked_write_unit` names it by: the log never goes on
 /// without padding.
 fn unit_of(file: &dyn File) -> io::Result<u64> {
@@ -501,7 +501,7 @@ fn read_full(file: &dyn File, at: u64, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 /// What the file of the copy an open left of what it was writing again at
-/// the end of the log holds (D508).
+/// the end of the log holds (D511).
 fn read_copy(dir: &dyn Dir) -> io::Result<Vec<u8>> {
     let file = dir.open(COPY_NAME)?;
     let mut b = vec![0u8; file.len()? as usize];
@@ -512,7 +512,7 @@ fn read_copy(dir: &dyn Dir) -> io::Result<Vec<u8>> {
 
 /// Keeps a copy of the bytes from `start` to `stop` of segment `seq`, and
 /// of its header, in a file of its own, durable under its name, before an
-/// open writes them again in place (D508).
+/// open writes them again in place (D511).
 fn keep_copy(dir: &dyn Dir, file: &dyn File, seq: u64, start: u64, stop: u64) -> io::Result<()> {
     let mut record = Rewrite::buffer((stop - start) as usize);
     let header = Rewrite::header_mut(&mut record);
@@ -534,7 +534,7 @@ fn keep_copy(dir: &dyn Dir, file: &dyn File, seq: u64, start: u64, stop: u64) ->
 }
 
 /// Puts back the copy an open kept of what it was writing again at the end
-/// of the log, and syncs it (D508). That open stopped before its writes
+/// of the log, and syncs it (D511). That open stopped before its writes
 /// were durable, and nothing was appended after it, so the segment still
 /// holds what was copied, but for blocks a crash left as noise. A segment
 /// whose header is neither the one copied nor noise is not the one copied:
@@ -611,7 +611,7 @@ fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
 /// them again makes the sync below cover them (D133).
 ///
 /// No write of this starts inside a unit, `align`, the file's write unit
-/// (D498). A write may rewrite the whole unit it covers in part, and,
+/// (D501). A write may rewrite the whole unit it covers in part, and,
 /// torn by a crash, leave all of it as neither what it was nor what it was
 /// to be. In a segment that holds a header and nothing more, the batch is
 /// the header and `tail` is inside the header's unit: a wipe that started
@@ -633,18 +633,18 @@ fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
 /// the disk, the end of the log reads as it did. A write that fails is
 /// followed by a sync, so that what it left is not a write on its way when
 /// a crash comes, which could leave the sector it stopped in as noise
-/// (D506).
+/// (D509).
 ///
 /// What these writes put again where it was holds acknowledged records, and
 /// a crash in the middle of a write can leave the units it covers as noise
 /// on a disk that writes in blocks, whatever the bytes written. So the
 /// caller first keeps a copy of everything from the start of the unit
 /// `from` is in to `tail`, and drops it once these writes are durable
-/// (D508).
+/// (D511).
 ///
 /// Where the last batch's padding is not zero, from `padding` to `tail`, the
 /// first write puts zeros there: the batch is whole, and its padding is what
-/// the log's readers check (D509).
+/// the log's readers check (D512).
 fn settle_tail(
     file: &mut dyn File,
     from: u64,
@@ -772,7 +772,7 @@ fn overlay(buf: &mut [u8], at: u64, bytes: &[u8], bytes_at: u64) -> bool {
 }
 
 /// Whether the bytes where a batch header of `seal`'s format goes at
-/// `offset` in `file` are noise (D507).
+/// `offset` in `file` are noise (D510).
 fn noise_at(file: &dyn File, offset: u64, seal: Seal) -> io::Result<bool> {
     let mut h = vec![0u8; seal.format.frame_header()];
     let mut got = 0;
@@ -804,7 +804,7 @@ struct End {
     /// durable zeros of a preparation or of an earlier open (D201).
     trusted: bool,
     /// Where the padding of the last whole batch starts, when it is not
-    /// zero: the open writes it as zeros (D509).
+    /// zero: the open writes it as zeros (D512).
     padding: Option<u64>,
 }
 
@@ -822,12 +822,12 @@ struct End {
 /// or kept whole, on a disk that writes in blocks. Noise where its header
 /// goes is the end of the log, as long as no batch that goes on from it
 /// follows, whatever follows it, and no close in order says the log ended
-/// there (D507).
+/// there (D510).
 ///
 /// A batch whose header and body pass their checksums is whole, whatever its
 /// padding holds: a crash or a bit that rotted can leave padding that is not
 /// zero. Where it is the last whole batch it is kept, and the open writes
-/// its padding as zeros; with a whole batch after it, it is damage (D509).
+/// its padding as zeros; with a whole batch after it, it is damage (D512).
 fn find_end(
     dir: &dyn Dir,
     info: SegInfo,
@@ -1017,7 +1017,7 @@ impl Wal {
         // a crash in the middle of one can have left a block of it as noise.
         // The copy goes back where it was before anything reads the log. A
         // copy that is not whole was cut short before anything was written
-        // again, and is only removed (D508).
+        // again, and is only removed (D511).
         let mut put_back_copy = false;
         if names.iter().any(|n| n == COPY_NAME) {
             let record = read_copy(&*dir)?;
@@ -1095,7 +1095,7 @@ impl Wal {
                 // the segment, on a disk that writes in blocks: the header
                 // and the batch that went with it in one write. As where the
                 // header is zeros, a batch later in the file shows that the
-                // segment was in use (D507).
+                // segment was in use (D510).
                 check_headless(&*file, seq, SEG_HEADER as u64, keyed.map(|(_, s)| s))?;
                 true
             } else {
@@ -1397,7 +1397,7 @@ impl Wal {
                     wrote = true;
                     // Every acknowledged byte of the units the writes go
                     // into. A segment that holds its header and nothing
-                    // more holds no record (D507).
+                    // more holds no record (D510).
                     if end.offset > SEG_HEADER as u64 {
                         let start = end.last_start - end.last_start % align;
                         keep_copy(&*dir, &*file, info.seq, start, end.offset)?;

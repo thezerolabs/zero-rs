@@ -413,6 +413,24 @@ impl WalScrub {
                 };
                 Some(damage(seq, at, why.to_string(), expected, found))
             }
+            // Whole but for its padding, which the batch wrote as zeros
+            // (D401). Only an open takes such a batch for whole, at the end
+            // of the log, and writes its zeros again (D512); in a sealed
+            // segment it is damage, as for a reader.
+            Ok(Scan::Padded { .. }) => {
+                if self.released(seq, self.at.as_ref()?.reader.file()) {
+                    out.skipped += 1;
+                    self.done();
+                    return None;
+                }
+                Some(damage(
+                    seq,
+                    at,
+                    "batch padding is not zero".to_string(),
+                    String::new(),
+                    String::new(),
+                ))
+            }
             Err(e) => {
                 if self.released(seq, self.at.as_ref()?.reader.file()) {
                     out.skipped += 1;

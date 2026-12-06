@@ -8,7 +8,7 @@
 //! segment is made whole, of zeros and durable, before it is used, and the
 //! next one is made ahead while the current one fills. Its layout is that of
 //! a segment of a replica's log ([`zr_wal::segments`]): units of 4096 bytes
-//! (of the write unit of the directory's files, where that is larger, D498),
+//! (of the write unit of the directory's files, where that is larger, D501),
 //! the first of which is the segment's header.
 //!
 //! * The header carries the segment's number and size, the size of a unit
@@ -203,7 +203,7 @@ pub(crate) struct Journal {
 /// The layout of a journal whose segments are files of a directory with
 /// the write unit `unit` ([`Dir::write_unit`]): units of that size, and of
 /// 4096 bytes at least, so that no write goes into a unit that holds what
-/// was acknowledged before it (D498).
+/// was acknowledged before it (D501).
 fn layout_for(unit: usize, secret: LogSecret) -> Result<Layout, StoreError> {
     Layout::new(Shape::unit_for(unit), secret).ok_or_else(|| {
         StoreError::Invalid(format!(

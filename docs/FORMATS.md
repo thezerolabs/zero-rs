@@ -66,10 +66,10 @@ and whose CRC-32C is in bytes 60 to 64 in every format so far.
   format 2 still.
 - **Format 3** is what this version writes. Each batch is padded with
   zeros to the write unit of the log's files, on every path, so that the
-  next batch starts on a unit (D498, D499); the padding's length is in the
+  next batch starts on a unit (D501, D502); the padding's length is in the
   batch header (D401). Padding that is not zero is damage, except in the last
   batch of the log, which an open keeps and whose padding it writes as
-  zeros (D509).
+  zeros (D512).
 - **Format 4** is the format of a replica's log in segments, in files
   named `.rseg`. The store that writes it is in this version; nothing
   uses that store yet.
@@ -79,7 +79,7 @@ its format, as every segment header begins with `ZRWAL\0\0`. A later
 format keeps both stems: where a batch or a segment starts on the write
 unit, this version takes bytes that begin otherwise, and that do not pass
 their checksum with the magic put back, for noise that a crash left in the
-batch being written, and cuts the log there (D507).
+batch being written, and cuts the log there (D510).
 
 This version reads segments of formats 1, 2 and 3, each by the rules of its
 format, and writes only format 3: the first append to a log whose last
@@ -127,7 +127,7 @@ bytes before it, then the segment's 64-byte header and the bytes: from the
 start of the unit the last batch starts in to the end of that batch. An
 open that finds a whole copy puts it back where it was, and syncs it,
 before it reads the log; one that is not whole is a copy whose write did
-not finish, made before anything was written again, and is removed (D508).
+not finish, made before anything was written again, and is removed (D511).
 0.2 ignores the file, so after a crash open the log once with this version
 before 0.2 runs on it: 0.2 can cut the batch the copy holds and write over
 it, and this version would put the copy back over what 0.2 wrote.
@@ -209,7 +209,7 @@ records are only in segments of format 3, which it refuses first.
 
 A view's journal is version 1 in 0.2 and version 2 in this version, which
 starts each record on the write unit of the view's directory and holds the
-unit in its header (D500). This version reads a journal of version 1, or of
+unit in its header (D503). This version reads a journal of version 1, or of
 version 2 on a smaller unit, and appends nothing to it: the open moves the
 view to the next generation, a new base and a journal of version 2. From
 then on 0.2 cannot open the view; it names the journal's version.
@@ -235,7 +235,7 @@ each partition's last position delivered before the file, and every other
 line is one committed record. In this version every line, the header
 too, ends with the member `crc32c`, and the header and the last line of
 each batch end with spaces before their line feed, as many as it takes for
-the file to end on the write unit of its directory, 4 KiB at least (D501).
+the file to end on the write unit of its directory, 4 KiB at least (D504).
 A reader takes such spaces as padding only in a file whose lines carry
 checksums and only where the line ends on a multiple of 4 KiB. Files
 without it, as 0.2 writes them, are read as they are, and when the sink

@@ -2,7 +2,7 @@
 //! not only where they report an alignment for direct writes: no append goes
 //! into a unit that holds an acknowledged batch, so a crash that tears what
 //! an append was writing, sector by sector or in whole blocks, never reaches
-//! an acknowledged record (D498).
+//! an acknowledged record (D501).
 
 use zr_base::Rng;
 use zr_core::{Log, LogError, Lsn, Records};
@@ -229,7 +229,7 @@ fn goes_on(disk: &SimDisk, clock: &SimClock, mut model: Vec<Vec<u8>>, what: &str
 }
 
 /// A batch whose write a crash cut short can leave each unit it was going
-/// into as noise, on a disk that writes in blocks (D507). Where the first
+/// into as noise, on a disk that writes in blocks (D510). Where the first
 /// unit of a batch after a whole one is noise, the log ends before it,
 /// whether the rest of the batch reached the disk or not.
 #[test]
@@ -273,7 +273,7 @@ fn a_first_unit_of_the_newest_segment_left_as_noise_is_a_segment_never_written()
 /// over blocks of 4 KiB, a crash can leave a block that holds nothing but a
 /// batch's padding as noise, the batch's header and body whole: the batch
 /// is whole, and is the last of the log; the open writes its padding as
-/// zeros (D509).
+/// zeros (D512).
 #[test]
 fn padding_a_torn_write_left_as_noise_leaves_the_batch_whole() {
     let (disk, clock) = sim(14, Some(16 * 1024));
@@ -297,7 +297,7 @@ fn padding_a_torn_write_left_as_noise_leaves_the_batch_whole() {
 /// batch is whole and acknowledged, and is kept. The open writes its
 /// padding as zeros, after a close in order too, where it writes nothing
 /// else, so that the batch is one like any other once one follows it
-/// (D509).
+/// (D512).
 #[test]
 fn a_bit_flipped_in_the_last_batchs_padding_costs_no_record() {
     for close in [false, true] {

@@ -1,7 +1,7 @@
 //! The view store's journal never takes a record into a unit of its file
 //! that holds bytes of a record already acknowledged: every record starts on
 //! the file's write unit, so a crash that tears the record being written
-//! leaves every acknowledged batch whole (D498).
+//! leaves every acknowledged batch whole (D501).
 
 use std::collections::BTreeMap;
 

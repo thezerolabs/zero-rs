@@ -165,7 +165,7 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   such a batch is refused, and a partition whose log has reached 2^64 − 2
   refuses every command with `Internal` and writes nothing.
 - **No append writes into a unit that holds an acknowledged batch**
-  (D498, D499). Every batch is padded with zeros to the write unit of the
+  (D501, D502). Every batch is padded with zeros to the write unit of the
   log's files, on every path: the largest span a write may rewrite on its
   way to the medium, which is the largest of 4 KiB, the page size (16 KiB
   on Apple Silicon), the device's physical block where Linux says it, and
@@ -176,8 +176,8 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   0.2, wrote without padding takes no more batches: the next starts a new
   segment. A file system whose unit is more than 64 KiB, which a batch
   header cannot pad to, fails the open with an error that names the unit.
-  The view store's journal (D500), the view store larger than memory (D502)
-  and the JSON Lines sink (D501) keep the same rule.
+  The view store's journal (D503), the view store larger than memory (D505)
+  and the JSON Lines sink (D504) keep the same rule.
 - What a torn write looks like rests on what disks and file systems
   provide: after a crash, each 512-byte sector a write touched holds the new
   bytes or the old ones, never a mixture. Segments are filled with zeros
@@ -186,21 +186,21 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   open writes the zeros again, whatever the cache shows (D133). What a torn
   batch left where its header goes is kept by that write and made zeros by
   two more, each synced, so that a write of the open that fails part way
-  leaves a log the next open reads as it did (D506). A disk that writes
+  leaves a log the next open reads as it did (D509). A disk that writes
   in blocks can instead leave a block a write touched as noise from end to
   end. Since every batch is padded to a unit that covers the block, such
   noise lies only where the batch being written was going: noise where its
   header goes, or where the header of the segment it opened goes, and noise
   in its body, is cut off with it, as long as no batch after the noise
-  shows that the log went on (D507). Noise or a bit that rotted in the
+  shows that the log went on (D510). Noise or a bit that rotted in the
   padding of the last batch costs nothing: a batch whose header and body
   pass their checksums is whole and is kept, and the open writes its
-  padding as zeros, after a close in order too (D509). The open's own write
+  padding as zeros, after a close in order too (D512). The open's own write
   of the last batch again, the same bytes, can leave a block of it as noise
   the same way, in a batch that was acknowledged: before that write, the
   open keeps a copy of every acknowledged byte in the units it writes into,
   in a file of its own, synced with its directory, and an open that finds
-  the copy puts it back before it reads the log (D508).
+  the copy puts it back before it reads the log (D511).
 - **Each batch is the one that belongs in its place.** Each batch names the
   chain hash of the batch before it, a hash of that batch's own chain hash,
   view, position, number of records and body checksum, and the first batch
@@ -248,17 +248,17 @@ Four cases cannot be told apart from a torn write:
    noise a disk that writes in blocks leaves, so that batch is cut off.
    The same damage to any other batch is reported, because the batches
    after it show that the log went on; after a close in order it is
-   reported too (D507). Damage to the padding of any batch but the last is
-   reported as well (D401, D509).
+   reported too (D510). Damage to the padding of any batch but the last is
+   reported as well (D401, D512).
 
 
 Snapshots and view stores carry checksums of their own. A view store's
 journal starts each record on the write unit of its directory, so a commit
-torn by a crash costs only its own batch (D500). A view store of 0.2 is
+torn by a crash costs only its own batch (D503). A view store of 0.2 is
 moved to a new journal by its first open in this version, and 0.2 cannot
 open it after that. A JSON Lines sink ends every batch on the unit, with
 spaces before the last line feed, so a crash in a batch leaves every
-acknowledged line whole (D501). The log is kept from
+acknowledged line whole (D504). The log is kept from
 the snapshot before the newest one, and never released past the slowest view
 or sink. A damaged newest snapshot can still be rebuilt from the one before
 it (D48). In a replication group, a view or a sink that a snapshot from a
@@ -649,12 +649,12 @@ writes before the later stores are checked.
   group.
 - **A unit left as noise by the few writes that still go into a unit
   holding acknowledged bytes.** An open writes the view store's last
-  journal record again (D500), with no copy of it such as the log keeps of
-  its last batch (D508); a replica writes the two copies of its superblock
+  journal record again (D503), with no copy of it such as the log keeps of
+  its last batch (D511); a replica writes the two copies of its superblock
   in turn within one 4 KiB unit, and the persist record of a replica's
   batch file into the sector before the batch, in the batch's unit. A
   drive without power-loss protection that leaves such a unit as noise can
-  cost what it held (D499).
+  cost what it held (D502).
 - **A node whose disk is lost whole must be started without `new_group`.**
   Started with it, the node cannot be told from a new one: it is formatted
   afresh, and the group may lose what it acknowledged (D354).

@@ -223,9 +223,12 @@ fn read_whole(
 ) -> Result<Vec<u32>, RunError> {
     let len = layout.file_len() as usize;
     let bs = layout.block_size();
-    // The one place the store asks a file for the alignment of its reads past the cache.
+    // A read past the cache made on the file's write unit meets every alignment such a read
+    // asks for (`File::write_unit`), so the store reads into memory on the unit without asking
+    // the file for its alignments. A file that cannot be read past the cache says so at the
+    // first read, which `read_exact` does not make again.
     let align = match reads {
-        Reads::Direct => file.direct_read_align().map_err(RunError::Io)?,
+        Reads::Direct => file.write_unit(),
         Reads::ThroughCache => 1,
     };
     if buf

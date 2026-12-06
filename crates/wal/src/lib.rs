@@ -87,10 +87,10 @@
 //! the next batch starts after them. Every batch is padded so that the
 //! next one starts on the write unit of the log's files, on every path:
 //! then no write goes into a unit that holds a batch written before it
-//! (D401, D498, D499). Padding that is not zero is damage, except in the
+//! (D401, D501, D502). Padding that is not zero is damage, except in the
 //! last batch of the log: a batch whose header and body pass their
 //! checksums is whole, and an open writes the padding of the last one as
-//! zeros (D509). The first 48 zero bytes where a batch header would be
+//! zeros (D512). The first 48 zero bytes where a batch header would be
 //! mark the end of the data in a segment.
 //!
 //! A reader that predates padding reads its length as flags it does not

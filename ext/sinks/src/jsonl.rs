@@ -53,7 +53,7 @@
 //! be lost with them. The sink never lets that span hold a record it has
 //! acknowledged: every batch, and the header of every file, ends on a
 //! multiple of the write unit of the directory's files (`Dir::write_unit`,
-//! 4 KiB or more), so the next batch starts on one (D498). The last line of
+//! 4 KiB or more), so the next batch starts on one (D501). The last line of
 //! a batch ends with as many spaces before its line feed as that takes, up
 //! to one less than the unit, and so does the header. A reader of JSON
 //! takes them as the white space after a value; a reader that checks a line
@@ -532,7 +532,7 @@ pub struct JsonlSink {
     /// opened by its path.
     lock: Option<fs::File>,
     /// The write unit of the directory's files, which every batch and every
-    /// header is padded to (D498).
+    /// header is padded to (D501).
     unit: u64,
 }
 
@@ -609,7 +609,7 @@ impl JsonlSink {
             // the unit that holds its last lines: written before batches
             // were padded, or found ending inside a batch, or padded to a
             // smaller unit. Nothing more goes into it: the next file is
-            // begun now (D498).
+            // begun now (D501).
             sink.rotate()?;
         }
         Ok(sink)
@@ -922,7 +922,7 @@ impl Read for Reader<'_> {
 /// Writes the new records of a batch to the file, which ends at `start`,
 /// and syncs it. The last line ends with spaces before its line feed, so
 /// that the batch ends on a multiple of `unit` and the next one starts on
-/// one (D498). Returns the number of bytes written.
+/// one (D501). Returns the number of bytes written.
 fn append(
     writer: &mut BufWriter<Appender>,
     batch: &[Committed<'_>],
@@ -1393,7 +1393,7 @@ impl Line {
     }
 
     /// Takes the next bytes of the line. Spaces at its end are padding,
-    /// which neither the record nor its checksum covers (D498).
+    /// which neither the record nor its checksum covers (D501).
     fn push(&mut self, bytes: &[u8]) {
         self.zero = self.zero || bytes.contains(&0);
         self.len += bytes.len() as u64;

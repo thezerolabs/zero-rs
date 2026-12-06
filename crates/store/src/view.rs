@@ -36,7 +36,7 @@
 //! largest span of the file a write may rewrite. So a record is never
 //! written into a unit that holds part of an earlier one, and a crash that
 //! tears the record being written cannot reach a record already
-//! acknowledged (D498).
+//! acknowledged (D501).
 //!
 //! | Bytes  | Field                                 |
 //! |--------|---------------------------------------|
@@ -579,7 +579,7 @@ impl Layout {
 }
 
 /// The write unit of the files of `dir`, if the journal format can pad to
-/// it: what a new journal of the store is laid out with (D498).
+/// it: what a new journal of the store is laid out with (D501).
 fn unit_of(dir: &dyn Dir) -> io::Result<u64> {
     Ok(zr_io::check_write_unit(dir.write_unit())? as u64)
 }
@@ -850,7 +850,7 @@ struct OpenedJournal {
     layout: Layout,
     /// Whether the journal is laid out on a unit smaller than `unit`, the
     /// directory's: it then takes no more records, and the store moves to
-    /// the next generation before it commits anything (D498).
+    /// the next generation before it commits anything (D501).
     retired: bool,
 }
 
@@ -1392,7 +1392,7 @@ impl FileViewStore {
         if opened.retired {
             // No record goes into a unit that holds one already
             // acknowledged: the store moves to a journal laid out on the
-            // directory's unit before it commits anything (D498).
+            // directory's unit before it commits anything (D501).
             store.next_generation()?;
         }
         Ok(store)

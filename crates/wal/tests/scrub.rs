@@ -145,6 +145,39 @@ fn a_bit_flipped_in_a_sealed_segment_is_found_with_its_segment_its_offset_and_bo
 }
 
 #[test]
+fn a_bit_flipped_in_the_padding_of_a_batch_in_a_sealed_segment_is_found_as_damage() {
+    let (disk, clock) = sim(2);
+    disk.set_write_unit(4096);
+    let mut wal = open_in(disk.dir("wal"), 4096).unwrap();
+    fill(&mut wal, &clock, 4, 4, 100);
+    let names = segment_names(&disk);
+    let damaged = &names[1];
+    // The first batch of the second segment, padded to the write unit: to
+    // the end of the segment.
+    let header = read_file(&disk, damaged, SEG_HEADER, FRAME_HEADER as usize);
+    let padding = SEG_HEADER + FRAME_HEADER + u64::from(u32_at(&header, 32));
+    assert!(padding < 4000, "{padding}");
+    let len = (4096 - padding) as usize;
+    assert_eq!(read_file(&disk, damaged, padding, len), vec![0u8; len]);
+    assert!(disk.corrupt("wal", damaged, 4000, 0x10));
+
+    let mut scrub = wal.scrubber().expect("a log in segments has a scrubber");
+    let (total, damage) = pass(&mut *scrub, 1 << 20, 1_000);
+    assert_eq!(
+        damage,
+        [ScrubDamage {
+            unit: damaged.clone(),
+            offset: SEG_HEADER,
+            why: "batch padding is not zero".to_string(),
+            expected: String::new(),
+            found: String::new(),
+        }],
+        "{total:?}"
+    );
+    assert_eq!(total.skipped, 0);
+}
+
+#[test]
 fn a_log_that_is_whole_passes_its_scrub_with_no_damage_again_and_again() {
     let (disk, clock) = sim(2);
     let mut wal = open_in(disk.dir("wal"), 4096).unwrap();
@@ -320,6 +353,10 @@ impl Dir for Counting {
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.inner.begin_prepare(name, len)
     }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
 }
 
 struct CountingFile {
@@ -357,12 +394,19 @@ impl File for CountingFile {
     fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
         self.inner.poll_write_sync()
     }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
 }
 
 #[test]
 fn a_step_reads_and_checks_at_most_its_bytes_and_one_batch_more() {
     const STEP: u64 = 100 << 10;
     let (disk, clock) = sim(8);
+    // Unpadded, so that a batch is its header and its records: the bound
+    // below counts no padding.
+    disk.set_write_unit(1);
     let read = Arc::new(AtomicU64::new(0));
     let dir: Arc<dyn Dir> = Arc::new(Counting {
         inner: disk.dir("wal"),

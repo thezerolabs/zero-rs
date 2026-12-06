@@ -721,7 +721,7 @@ fn a_batch_of_format_2_in_a_segment_of_format_3_is_not_one_of_its_batches() {
     // batches are sealed with the log's secret. After the last batch, with
     // nothing but zeros after them, they are what a write cut short leaves.
     // The log is written unpadded, as logs were before their batches were
-    // padded to the write unit (D499), so that its last batch ends inside
+    // padded to the write unit (D502), so that its last batch ends inside
     // its segment's one unit; such a log is still read.
     let (disk, clock) = sim(8);
     disk.set_write_unit(1);

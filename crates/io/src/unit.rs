@@ -1,4 +1,4 @@
-//! The write unit of a file (D498): the largest span of it that a write may
+//! The write unit of a file (D501): the largest span of it that a write may
 //! rewrite on the file's way to the medium, around the bytes it was given.
 //!
 //! A write rarely reaches the medium as the bytes it names. Through the page

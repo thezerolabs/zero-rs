@@ -5,7 +5,7 @@
 //! of that may move: the bytes it writes are pinned here as they were
 //! before format 4 existed, and so is what it makes of a segment whose
 //! header says 4. They are pinned as a log writes them unpadded, as every
-//! log did before its batches were padded to the write unit (D499), and as
+//! log did before its batches were padded to the write unit (D502), and as
 //! it writes them padded.
 
 use zr_base::crc32c;
@@ -86,7 +86,7 @@ fn a_log_on_its_own_writes_the_bytes_it_wrote_before_a_replica_had_segments() {
     let (disk, clock) = sim();
     // Files that report a write unit of 1, to which the log pads nothing,
     // as it wrote every batch before its batches were padded to the write
-    // unit (D499).
+    // unit (D502).
     disk.set_write_unit(1);
     let mut wal = open(&disk).unwrap();
     assert_eq!(append(&mut wal, &clock, &[b"one", b"two"]), Lsn(2));

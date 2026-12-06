@@ -99,7 +99,7 @@ pub trait Dir: Send + Sync + 'static {
 
     /// The write unit of this directory's files ([`File::write_unit`]),
     /// known before any of them is opened, so that a store can lay out its
-    /// files on it when it starts (D498). Every file of the directory, open
+    /// files on it when it starts (D501). Every file of the directory, open
     /// now or later, reports this same unit, whether it writes through the
     /// page cache or past it: where the two ways could differ, this is the
     /// larger, and a file whose direct writes would need a larger one writes
@@ -195,6 +195,9 @@ pub trait File: Send {
     /// a [`File::read_direct`] made in place, found the first time it is
     /// asked. Fails with [`io::ErrorKind::Unsupported`], saying why, where
     /// the file cannot be read past the page cache, as the default does.
+    /// It divides the file's [`File::write_unit`]: a file is not read past
+    /// the cache where it would not, so a read on the unit is made in place
+    /// and a store need not ask this.
     fn direct_read_align(&self) -> io::Result<usize> {
         Err(no_direct_read())
     }
@@ -274,7 +277,7 @@ pub trait File: Send {
 
     /// The file's write unit, in bytes: the largest span of the file that a
     /// write may rewrite on its way to the medium, around the bytes it was
-    /// given (D498). The page cache writes whole pages, a direct write whole
+    /// given (D501). The page cache writes whole pages, a direct write whole
     /// blocks of [`File::direct_align`], and a drive its physical block, so
     /// the unit is the largest of those that the file's way has, and never
     /// less than [`MIN_WRITE_UNIT`](crate::MIN_WRITE_UNIT) for a file on a
@@ -292,7 +295,7 @@ pub trait File: Send {
     ///
     /// The log, the view store's journal and the sinks never append into a
     /// unit that holds bytes they have acknowledged: each pads what it
-    /// writes so that the next append starts on a unit (D401, D498). They
+    /// writes so that the next append starts on a unit (D401, D501). They
     /// take it through [`checked_write_unit`](crate::checked_write_unit),
     /// which refuses a unit their formats cannot pad to.
     ///
@@ -383,6 +386,9 @@ mod tests {
         }
         fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
             None
+        }
+        fn write_unit(&self) -> usize {
+            crate::MIN_WRITE_UNIT
         }
     }
 

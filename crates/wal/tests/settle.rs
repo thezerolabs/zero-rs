@@ -2,10 +2,10 @@
 //! batch, and zeros after it to the end of the segment (D133). A write of
 //! that which fails part way, after any number of its bytes, leaves a log
 //! the next open reads as it did, with every acknowledged record, a crash
-//! in between or not (D506). So does one after a crash that left the unit
-//! the torn batch was going into as noise (D507). A crash while it writes
+//! in between or not (D509). So does one after a crash that left the unit
+//! the torn batch was going into as noise (D510). A crash while it writes
 //! the last batch again, which leaves a block of that write as noise, loses
-//! no acknowledged record: the open kept a copy first (D508).
+//! no acknowledged record: the open kept a copy first (D511).
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -374,7 +374,7 @@ fn a_write_at_open_that_fails_part_way_leaves_a_log_the_next_open_reads() {
 /// the middle of that write can leave a block of it as noise on a disk that
 /// writes in blocks, though every byte written is one that was there. The
 /// batch was acknowledged: the next open puts back the copy the open kept
-/// of what it was writing, holds the batch, and leaves no copy (D508). So
+/// of what it was writing, holds the batch, and leaves no copy (D511). So
 /// does an open after a crash that left the same block as noise while the
 /// open before it put the copy back.
 #[test]
@@ -473,7 +473,7 @@ fn a_block_of_the_last_batch_left_as_noise_while_an_open_writes_it_again_is_neve
 /// A copy that an open kept of the end of the log goes back only onto the
 /// segment it was made of. Beside a segment of that name with another
 /// header, or with none of that name, the open refuses and writes nothing,
-/// and the copy stays (D508).
+/// and the copy stays (D511).
 #[test]
 fn a_copy_of_the_end_of_the_log_left_beside_another_segment_is_refused() {
     // The open stops at its first write after the copy, which it leaves.

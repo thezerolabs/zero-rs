@@ -9,9 +9,11 @@
 //! On Linux a read past the cache must have its offset, its length and its memory on the
 //! alignment the file system states. That alignment is read in one place, [`unit`], from the same
 //! source as the alignment of a write past the cache ([`File::direct_align`](crate::File) and
-//! [`File::direct_mem_align`](crate::File)). A read off it is rounded out: the blocks around it
-//! are read into aligned memory of the file's own, in pieces of at most [`STAGE`], and what was
-//! asked is copied out. A read on it is made in place.
+//! [`File::direct_mem_align`](crate::File)), and a file is read so only where it is at most the
+//! file's write unit ([`File::write_unit`](crate::File::write_unit)), as for a write: a read on
+//! the unit is on it too. A read off it is rounded out: the blocks around it are read into
+//! aligned memory of the file's own, in pieces of at most [`STAGE`], and what was asked is copied
+//! out. A read on it is made in place.
 
 use std::fs;
 use std::io;
@@ -33,6 +35,8 @@ const KEEP_STAGE: usize = 64 << 10;
 pub(crate) struct DirectReader {
     /// Where the file is, to open it again.
     path: PathBuf,
+    /// The write unit of the file's directory, the most its alignment may be.
+    unit: usize,
     /// The file opened again, once looked into, or why it cannot be.
     opened: OnceLock<Result<Opened, &'static str>>,
     /// The memory of the last read rounded out, kept for the next when small.
@@ -47,10 +51,12 @@ struct Opened {
 }
 
 impl DirectReader {
-    /// The reads past the page cache of the file at `path`. Nothing is opened until the first.
-    pub(crate) fn new(path: PathBuf) -> DirectReader {
+    /// The reads past the page cache of the file at `path`, in a directory of write unit `unit`.
+    /// Nothing is opened until the first.
+    pub(crate) fn new(path: PathBuf, unit: usize) -> DirectReader {
         DirectReader {
             path,
+            unit,
             opened: OnceLock::new(),
             stage: Mutex::new(None),
         }
@@ -60,7 +66,7 @@ impl DirectReader {
     /// through the cache, is.
     fn opened(&self, cached: &fs::File) -> io::Result<&Opened> {
         self.opened
-            .get_or_init(|| open(cached, &self.path))
+            .get_or_init(|| open(cached, &self.path, self.unit))
             .as_ref()
             .map_err(|why| io::Error::new(io::ErrorKind::Unsupported, *why))
     }
@@ -174,20 +180,22 @@ fn same_file(cached: &fs::File, again: &fs::File) -> bool {
 /// length, and of its memory. **The one place a read past the cache takes its alignment:** that
 /// of a write past the cache, as the file system states it (`STATX_DIOALIGN`), read as for
 /// [`File::direct_align`](crate::File::direct_align) and
-/// [`File::direct_mem_align`](crate::File::direct_mem_align). When each file has a unit of its
-/// own for its writes, that unit replaces this call. `None` where the file system states none.
+/// [`File::direct_mem_align`](crate::File::direct_mem_align). `None` where the file system
+/// states none, or one larger than `write_unit`, the file's write unit, which is so a multiple
+/// of both: a store reads on the unit without asking this (D501).
 #[cfg(target_os = "linux")]
-fn unit(cached: &fs::File, path: &Path) -> Option<(usize, usize)> {
-    crate::uring::direct_read_unit(cached, path)
+fn unit(cached: &fs::File, path: &Path, write_unit: usize) -> Option<(usize, usize)> {
+    crate::uring::direct_read_unit(cached, path, write_unit)
 }
 
 #[cfg(target_os = "linux")]
-fn open(cached: &fs::File, path: &Path) -> Result<Opened, &'static str> {
+fn open(cached: &fs::File, path: &Path, write_unit: usize) -> Result<Opened, &'static str> {
     use std::os::unix::fs::OpenOptionsExt;
-    let Some((align, mem_align)) = unit(cached, path) else {
+    let Some((align, mem_align)) = unit(cached, path, write_unit) else {
         return Err(
             "its file system does not say what a read past the page cache must be \
-                    aligned to (statx, STATX_DIOALIGN), or says such a read cannot be made",
+                    aligned to (statx, STATX_DIOALIGN), or says such a read cannot be made, \
+                    or asks for more than the file's write unit",
         );
     };
     let file = fs::OpenOptions::new()
@@ -206,8 +214,9 @@ fn open(cached: &fs::File, path: &Path) -> Result<Opened, &'static str> {
 
 /// On macOS a read past the cache takes any offset and length: alignment 1.
 #[cfg(target_os = "macos")]
-fn open(cached: &fs::File, path: &Path) -> Result<Opened, &'static str> {
+fn open(cached: &fs::File, path: &Path, write_unit: usize) -> Result<Opened, &'static str> {
     use std::os::unix::io::AsRawFd;
+    let _ = write_unit;
     let file = fs::OpenOptions::new()
         .read(true)
         .open(path)
@@ -225,8 +234,8 @@ fn open(cached: &fs::File, path: &Path) -> Result<Opened, &'static str> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn open(cached: &fs::File, path: &Path) -> Result<Opened, &'static str> {
-    let _ = (cached, path, same_file);
+fn open(cached: &fs::File, path: &Path, write_unit: usize) -> Result<Opened, &'static str> {
+    let _ = (cached, path, write_unit, same_file);
     Err("this system offers no read past the page cache")
 }
 
@@ -255,6 +264,12 @@ mod tests {
         Scratch(p)
     }
 
+    /// The write unit of the directory the file at `path` is in, as a [`StdDir`](crate::StdDir)
+    /// of it reports.
+    fn unit_of(path: &Path) -> usize {
+        crate::unit::unit_of_dir(path.parent().expect("a file in a directory"))
+    }
+
     /// Bytes that differ from place to place.
     fn bytes(len: usize, seed: u64) -> Vec<u8> {
         let mut x = seed | 1;
@@ -279,7 +294,7 @@ mod tests {
             .open(path)
             .unwrap();
         file.write_all(content).unwrap();
-        let reader = DirectReader::new(path.to_path_buf());
+        let reader = DirectReader::new(path.to_path_buf(), unit_of(path));
         if let Err(why) = reader.align(&file) {
             assert_eq!(why.kind(), io::ErrorKind::Unsupported);
             assert!(
@@ -412,7 +427,7 @@ mod tests {
             return;
         };
         drop(reader);
-        let reader = DirectReader::new(path.clone());
+        let reader = DirectReader::new(path.clone(), unit_of(&path));
         fs::rename(&path, dir.0.join("g")).unwrap();
         fs::write(&path, bytes(4096, 6)).unwrap();
         let why = reader.align(&file).unwrap_err();

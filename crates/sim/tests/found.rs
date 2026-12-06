@@ -46,7 +46,7 @@ fn a_damaged_batch_header_in_the_middle_of_the_log_is_reported_and_not_cut_off()
     let clock = SimClock::new(0);
     let disk = SimDisk::new(7, clock.clone());
     // A log written unpadded, as logs were before their batches were padded
-    // to the write unit (D499), which is where the fault was found. Such a
+    // to the write unit (D502), which is where the fault was found. Such a
     // log is still read.
     disk.set_write_unit(1);
     let dir = disk.dir("wal");
@@ -262,7 +262,7 @@ fn a_notice_that_a_subscription_ended_stays_a_notice_when_the_engine_stops() {
 /// A log of three batches in one segment. The first batch ends where a
 /// sector does, the second covers the sector after it and some of the next.
 /// The log is written unpadded, as logs were before their batches were
-/// padded to the write unit (D499), which is where the faults below were
+/// padded to the write unit (D502), which is where the faults below were
 /// found. Such a log is still read.
 fn three_batches(disk: &SimDisk, clock: &SimClock) -> WalConfig {
     disk.set_write_unit(1);

@@ -2203,7 +2203,7 @@ pub(crate) fn a_failed_operation_of_any_kind_loses_nothing_acknowledged<B: BackU
 /// that is more than 4096 bytes: on files that report 16 KiB, every write
 /// of a commit starts on a multiple of 16 KiB, and nothing lies between the
 /// header and the first of them, where units of 4096 bytes would put the
-/// first commit (D498).
+/// first commit (D501).
 pub(crate) fn a_journal_takes_the_write_unit_of_its_files_as_its_unit<B: BackUnderTest>() {
     let unit = 4 * UNIT;
     let disk = SimDisk::new(17, SimClock::new(0));
