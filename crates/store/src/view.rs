@@ -2356,7 +2356,7 @@ impl FileViewStore {
         }
         let was = self.generation;
         self.drain()?;
-        if self.generation > was {
+        if self.generation > was && self.journal_bytes() == 0 && self.compaction.is_none() {
             return Ok(());
         }
         if self.generation == u64::MAX {

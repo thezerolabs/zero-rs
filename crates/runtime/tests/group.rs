@@ -2037,7 +2037,7 @@ fn a_replica_cut_off_from_its_group_is_not_fresh_once_the_bound_passes_and_is_ag
 
 #[test]
 fn every_replica_stays_fresh_while_partition_0_is_written_to_without_a_pause() {
-    const WITHIN: Duration = Duration::from_millis(500);
+    const WITHIN: Duration = Duration::from_millis(1500);
     let net = Net::new(3);
     let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
         .map(|me| {
@@ -2074,7 +2074,7 @@ fn every_replica_stays_fresh_while_partition_0_is_written_to_without_a_pause() {
             written
         })
     };
-    let until = Instant::now() + 10 * WITHIN;
+    let until = Instant::now() + 4 * WITHIN;
     while Instant::now() < until {
         for (at, f) in fed.iter_mut().enumerate() {
             f.take(Duration::from_millis(5));

@@ -354,9 +354,8 @@ pub(crate) fn set_of(table: &SystemTable, through: Lsn) -> SystemEvent {
     }
 }
 
-/// The system records of partition 0, for whoever runs over the runtime:
-/// see the [module](self). Cheap to clone; every clone writes to the same
-/// partition.
+/// The system records of partition 0, for whoever runs over the runtime.
+/// Cheap to clone; every clone writes to the same partition.
 #[derive(Clone)]
 pub struct System {
     shared: Arc<SystemShared>,
