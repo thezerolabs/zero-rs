@@ -276,6 +276,38 @@ mod tests {
         assert_eq!(allowed(&[9], run), 9);
     }
 
+    /// A count is the calling thread's own: neither another thread's
+    /// allocations nor another thread's count, started while it runs, enter
+    /// it, as when the library's tests run side by side.
+    #[test]
+    fn a_count_is_the_calling_threads_own() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // 1: the count here has started; 2: the other thread has allocated
+        // and goes on to count six allocations of its own.
+        let step = AtomicU8::new(0);
+        let wait_for = |n: u8| {
+            while step.load(Ordering::SeqCst) < n {
+                std::hint::spin_loop();
+            }
+        };
+        std::thread::scope(|s| {
+            let other = s.spawn(|| {
+                wait_for(1);
+                drop(std::hint::black_box(vec![0u8; 64]));
+                step.store(2, Ordering::SeqCst);
+                counted(|| (0..5).map(Box::new).collect::<Vec<_>>()).1
+            });
+            let ((), here) = counted(|| {
+                step.store(1, Ordering::SeqCst);
+                wait_for(2);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            });
+            let there = other.join().expect("the other thread counts");
+            assert_eq!(here, 0, "the count here, which allocated nothing");
+            assert_eq!(there, 6, "the other thread's count: five boxes and a vector");
+        });
+    }
+
     #[test]
     fn the_limit_grows_with_the_input() {
         assert_eq!(judge(LIMIT, 0, 1_000, || u64::MAX), Ok(()));
