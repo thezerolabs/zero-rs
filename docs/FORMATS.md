@@ -67,7 +67,9 @@ and whose CRC-32C is in bytes 60 to 64 in every format so far.
 - **Format 3** is what this version writes. Each batch is padded with
   zeros to the write unit of the log's files, on every path, so that the
   next batch starts on a unit (D498, D499); the padding's length is in the
-  batch header (D401).
+  batch header (D401). Padding that is not zero is damage, except in the last
+  batch of the log, which an open keeps and whose padding it writes as
+  zeros (D509).
 - **Format 4** is the format of a replica's log in segments, in files
   named `.rseg`. The store that writes it is in this version; nothing
   uses that store yet.

@@ -84,12 +84,14 @@
 //!
 //! The body is the records in order, each a 4-byte length and the payload.
 //! The padding is zero bytes after the body, as many as its header says, and
-//! the next batch starts after them. A log whose files take writes directly
-//! to the device pads each batch so that the next one starts on the
-//! device's alignment for such writes: then no write goes into a sector
-//! that holds a batch written before it (D401). Padding that is not zero
-//! is damage. The first 48 zero bytes where a batch header would be mark
-//! the end of the data in a segment.
+//! the next batch starts after them. Every batch is padded so that the
+//! next one starts on the write unit of the log's files, on every path:
+//! then no write goes into a unit that holds a batch written before it
+//! (D401, D498, D499). Padding that is not zero is damage, except in the
+//! last batch of the log: a batch whose header and body pass their
+//! checksums is whole, and an open writes the padding of the last one as
+//! zeros (D509). The first 48 zero bytes where a batch header would be
+//! mark the end of the data in a segment.
 //!
 //! A reader that predates padding reads its length as flags it does not
 //! know and refuses the batch as damage, so a log with padded batches opens

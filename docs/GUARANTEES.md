@@ -191,8 +191,11 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   end. Since every batch is padded to a unit that covers the block, such
   noise lies only where the batch being written was going: noise where its
   header goes, or where the header of the segment it opened goes, and noise
-  in its body or its padding, is cut off with it, as long as no batch
-  after the noise shows that the log went on (D507). The open's own write
+  in its body, is cut off with it, as long as no batch after the noise
+  shows that the log went on (D507). Noise or a bit that rotted in the
+  padding of the last batch costs nothing: a batch whose header and body
+  pass their checksums is whole and is kept, and the open writes its
+  padding as zeros, after a close in order too (D509). The open's own write
   of the last batch again, the same bytes, can leave a block of it as noise
   the same way, in a batch that was acknowledged: before that write, the
   open keeps a copy of every acknowledged byte in the units it writes into,
@@ -242,11 +245,11 @@ Four cases cannot be told apart from a torn write:
    again empty.
 4. Damage to the header of the last batch that destroys its magic, beyond
    one that puts back to a header that passes its checksum, looks like the
-   noise a disk that writes in blocks leaves, so that batch is cut off. So
-   does damage to its padding where nothing but zeros follows. The same
-   damage to any other batch is reported, because the batches after it
-   show that the log went on; after a close in order it is reported too
-   (D507).
+   noise a disk that writes in blocks leaves, so that batch is cut off.
+   The same damage to any other batch is reported, because the batches
+   after it show that the log went on; after a close in order it is
+   reported too (D507). Damage to the padding of any batch but the last is
+   reported as well (D401, D509).
 
 
 Snapshots and view stores carry checksums of their own. A view store's
