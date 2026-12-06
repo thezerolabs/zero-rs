@@ -210,9 +210,10 @@ records are only in segments of format 3, which it refuses first.
 A view's journal is version 1 in 0.2 and version 2 in this version, which
 starts each record on the write unit of the view's directory and holds the
 unit in its header (D503). This version reads a journal of version 1, or of
-version 2 on a smaller unit, and appends nothing to it: the open moves the
-view to the next generation, a new base and a journal of version 2. From
-then on 0.2 cannot open the view; it names the journal's version.
+version 2 on a smaller unit, and appends nothing to it: the first commit
+moves the view to the next generation, a new base and a journal of version
+2. An open with nothing committed leaves it as it was. From then on 0.2
+cannot open the view; it names the journal's version.
 
 A view's base is version 1 when a compaction is done in one step, in 0.2
 and in this version, and version 2 when this version spreads a compaction

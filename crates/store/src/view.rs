@@ -245,12 +245,15 @@
 //!
 //! A journal laid out on a unit smaller than the directory's, which is
 //! every journal of version 1, is replayed and then retired: it takes no
-//! more records. Instead of writing its last record again, the store moves
-//! to the next generation before opening returns, as a compaction in one
-//! step does, so its records are in the new base file and every record from
-//! then on goes into a journal laid out on the directory's unit. A journal
-//! laid out on a larger unit keeps it, which is also a multiple of the
-//! directory's.
+//! more records. Opening it writes what opening any journal writes, its
+//! last record again in place, the same bytes, and nothing else, so a store
+//! that is opened and closed with nothing committed leaves its files as it
+//! found them, and one that refuses to open leaves them so too. The first
+//! commit moves the store to the next generation before it writes anything,
+//! as a compaction in one step does, so the journal's records are in the
+//! new base file and every record from then on goes into a journal laid out
+//! on the directory's unit. A journal laid out on a larger unit keeps it,
+//! which is also a multiple of the directory's.
 //!
 //! One case is knowingly decided on the safe side. If a batch carries, at
 //! exactly the right place, bytes that form a record header for that place,
@@ -855,9 +858,9 @@ struct OpenedJournal {
 }
 
 /// Opens the journal of `generation` and replays it onto `state`. A torn
-/// tail is cut off and, unless the journal is retired, the last record is
-/// made durable again; see the module documentation. `unit` is the write
-/// unit of the directory.
+/// tail is cut off and the last record is made durable again, in a retired
+/// journal as well; see the module documentation. `unit` is the write unit
+/// of the directory.
 fn open_journal(
     dir: &dyn Dir,
     generation: u64,
@@ -909,17 +912,11 @@ fn open_journal(
         }
         file.set_len(end)?;
     }
+    // A journal on a smaller unit takes no more records: the first commit
+    // moves the store to the next generation. Until then its last record is
+    // made durable again here, as in any journal, which writes the bytes it
+    // holds and so changes nothing a reader sees.
     let retired = layout.unit < unit;
-    if retired {
-        // Its records go into the base file of the next generation, which
-        // makes them durable, and the journal is removed.
-        return Ok(OpenedJournal {
-            file,
-            end,
-            layout,
-            retired,
-        });
-    }
     if let Some((offset, total)) = last {
         // The record and the zeros after it, from where it starts: in a
         // journal laid out on units, its own units and nothing else. In
@@ -1291,6 +1288,10 @@ pub struct FileViewStore {
     buf: Vec<u8>,
     /// The compaction under way, when one is spread over commits.
     compaction: Option<Compacting>,
+    /// The journal is laid out on a unit smaller than the directory's, as
+    /// every journal of version 1 is: it takes no record, and the next
+    /// commit moves the store to the next generation first.
+    retired: bool,
     failed: bool,
 }
 
@@ -1376,7 +1377,7 @@ impl FileViewStore {
         for &old in journals.range(..generation) {
             let _ = remove_if_present(&*dir, &journal_name(old));
         }
-        let mut store = FileViewStore {
+        Ok(FileViewStore {
             dir,
             config,
             state: Arc::new(RwLock::new(state)),
@@ -1387,15 +1388,9 @@ impl FileViewStore {
             unit,
             buf: Vec::new(),
             compaction: None,
+            retired: opened.retired,
             failed: false,
-        };
-        if opened.retired {
-            // No record goes into a unit that holds one already
-            // acknowledged: the store moves to a journal laid out on the
-            // directory's unit before it commits anything (D501).
-            store.next_generation()?;
-        }
-        Ok(store)
+        })
     }
 
     /// The limits and compaction settings the store was opened with.
@@ -1552,6 +1547,7 @@ impl FileViewStore {
         self.journal = journal;
         self.layout = Layout::new(self.unit);
         self.journal_len = self.layout.start;
+        self.retired = false;
         // Best effort, as at open.
         if old > 0 {
             let _ = remove_if_present(&*self.dir, &base_name(old));
@@ -1625,6 +1621,17 @@ impl ViewStore for FileViewStore {
         let size = self.check(batch)?;
         if batch.is_empty() && checkpoint.0 == current {
             return Ok(());
+        }
+        if self.retired {
+            // No record goes into a unit that holds one already
+            // acknowledged: the store moves to a journal laid out on the
+            // directory's unit before its first record, in one step, so that
+            // no compaction spread over commits adds records to the retired
+            // journal (D501, D503).
+            if let Err(e) = self.next_generation() {
+                self.failed = true;
+                return Err(e.into());
+            }
         }
         if self.compaction.is_none() && self.compaction_due() {
             // A view no larger than a step is written out here and now; a

@@ -259,9 +259,10 @@ fn names(disk: &SimDisk) -> Vec<String> {
 
 /// A journal is laid out on a unit smaller than the one its directory's
 /// files now report, as every journal of version 1 is (0.2.0 wrote its
-/// records back to back), takes no more records: the store moves to the
-/// next generation as it opens, so that its records go into a base file and
-/// the next commit into a journal laid out on the unit.
+/// records back to back), takes no more records. Opening it leaves its file
+/// as it was; the first commit moves the store to the next generation, so
+/// that the journal's records go into a base file and the commit's record
+/// into a journal laid out on the unit.
 #[test]
 fn a_journal_of_version_1_takes_no_more_records() {
     let disk = disk(3, None);
@@ -292,13 +293,24 @@ fn a_journal_of_version_1_takes_no_more_records() {
     assert_eq!(read_back(&store), model);
     assert_eq!(
         store.generation(),
-        1,
-        "the store moved to the next generation"
+        0,
+        "the open moved to another generation"
     );
-    assert_eq!(names(&disk), vec![base_name(1), journal_name(1)]);
+    assert_eq!(names(&disk), vec![journal_name(0)]);
+    assert_eq!(
+        disk.read_file(DIR, &journal_name(0)).unwrap(),
+        journal,
+        "the open changed the journal"
+    );
     let (batch, checkpoint) = next_batch(&mut Rng::new(1), &model);
     store.commit(&batch, Lsn(checkpoint)).unwrap();
     model.apply(&batch, checkpoint);
+    assert_eq!(
+        store.generation(),
+        1,
+        "the commit did not move to the next generation"
+    );
+    assert_eq!(names(&disk), vec![base_name(1), journal_name(1)]);
     let journal = disk.read_file(DIR, &journal_name(1)).unwrap();
     assert_eq!(journal[4..8], 2u32.to_le_bytes());
     assert_eq!(journal.len(), 2 * 4096);
@@ -309,8 +321,9 @@ fn a_journal_of_version_1_takes_no_more_records() {
 }
 
 /// The same for a journal laid out on a unit smaller than the directory's
-/// files report now; one laid out on a larger unit keeps it, and takes more
-/// records on it.
+/// files report now: the open leaves it as it was, and the first commit
+/// moves to the next generation. One laid out on a larger unit keeps it, and
+/// takes more records on it.
 #[test]
 fn a_journal_on_a_smaller_unit_takes_no_more_records_and_one_on_a_larger_unit_keeps_it() {
     for (made, now, generation) in [(512, 4096, 1), (8192, 4096, 0)] {
@@ -325,12 +338,27 @@ fn a_journal_on_a_smaller_unit_takes_no_more_records_and_one_on_a_larger_unit_ke
         }
         drop(store);
         disk.set_write_unit(now);
+        let files = |disk: &SimDisk| {
+            names(disk)
+                .into_iter()
+                .map(|name| {
+                    let bytes = disk.read_file(DIR, &name).unwrap();
+                    (name, bytes)
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = files(&disk);
         let mut store = FileViewStore::open(disk.dir(DIR), ViewConfig::default()).unwrap();
         assert_eq!(read_back(&store), model, "made on {made}");
-        assert_eq!(store.generation(), generation, "made on {made}");
+        assert_eq!(store.generation(), 0, "made on {made}");
+        assert!(
+            files(&disk) == before,
+            "made on {made}: the open changed the files"
+        );
         let (batch, checkpoint) = next_batch(&mut rng, &model);
         store.commit(&batch, Lsn(checkpoint)).unwrap();
         model.apply(&batch, checkpoint);
+        assert_eq!(store.generation(), generation, "made on {made}");
         let len = disk
             .read_file(DIR, &journal_name(generation))
             .unwrap()

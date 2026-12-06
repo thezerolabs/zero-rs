@@ -255,7 +255,7 @@ Four cases cannot be told apart from a torn write:
 Snapshots and view stores carry checksums of their own. A view store's
 journal starts each record on the write unit of its directory, so a commit
 torn by a crash costs only its own batch (D503). A view store of 0.2 is
-moved to a new journal by its first open in this version, and 0.2 cannot
+moved to a new journal by its first commit in this version, and 0.2 cannot
 open it after that. A JSON Lines sink ends every batch on the unit, with
 spaces before the last line feed, so a crash in a batch leaves every
 acknowledged line whole (D504). The log is kept from
@@ -650,7 +650,9 @@ writes before the later stores are checked.
 - **A unit left as noise by the few writes that still go into a unit
   holding acknowledged bytes.** An open writes the view store's last
   journal record again (D503), with no copy of it such as the log keeps of
-  its last batch (D511); a replica writes the two copies of its superblock
+  its last batch (D511), and in a journal of 0.2, until its first commit
+  moves it to a new one, into a unit it shares with the records before it,
+  as 0.2 did; a replica writes the two copies of its superblock
   in turn within one 4 KiB unit, and the persist record of a replica's
   batch file into the sector before the batch, in the batch's unit. A
   drive without power-loss protection that leaves such a unit as noise can

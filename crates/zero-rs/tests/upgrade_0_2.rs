@@ -448,7 +448,7 @@ fn assert_unchanged_but_the_sink(before: &Tree, after: &Tree, unit: usize, what:
                     .trim_end_matches(' ')
                     .ends_with("\"}")
                 && header.lines().count() == 1
-                && header.len() % unit == 0,
+                && header.len().is_multiple_of(unit),
             "{what}: the file the sink began holds {header:?}, not one header padded to {unit} bytes"
         );
     }
@@ -1078,14 +1078,15 @@ fn seal(bytes: &mut [u8], upto: usize) {
 #[test]
 fn a_view_journal_of_a_later_version_is_refused_and_named() {
     let said = refused("refused-journal", |data| {
+        // Version 2 is this build's own (D503): 3 is the next.
         let journal = newest(&data.join("views/p0000"), ".journal");
         patch(&journal, |b| {
-            set_u32(b, 4, 2);
+            set_u32(b, 4, 3);
             seal(b, 16);
         });
     });
     assert!(
-        said.contains("format version 2; this code reads version 1"),
+        said.contains("format version 3; this code reads versions 1 and 2"),
         "{said}"
     );
 }
