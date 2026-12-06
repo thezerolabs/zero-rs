@@ -1,14 +1,16 @@
 //! The messages with which the replicas of a group copy blob bodies to each
 //! other, and their encoding.
 //!
-//! Every message starts with the 23 bytes that every message of the group
-//! starts with: tag, cluster, partition, sender, view. A link reads the
-//! sender at the same offset in both kinds (D394). A blob message belongs to
-//! no partition and to no view, so its partition is `u32::MAX` and its view
-//! is 0, and its tag is 64 or more, where a message of the log has a tag
-//! below that. After the header comes the number of the asking the message
-//! makes or answers (DX09102), then the fields of its kind. Numbers are
-//! little-endian.
+//! Every message starts with the 35-byte header of a partition's group:
+//! tag (1 byte), cluster (8), partition (4), sender node (2), epoch (4),
+//! sender stint (8), and view (8). The sender stays at bytes 13..15, where a
+//! link checks it on every frame (D394). Each blob message carries the
+//! partition whose group it is about; epoch, stint and view are written as
+//! zero and refused when non-zero, until membership epochs and stints are
+//! carried on blob messages. Its tag is 64 or more (64 to 70), whereas log
+//! messages use tags below 64. After the 35-byte header comes the 8-byte
+//! number of the asking the message makes or answers, then the fields of its
+//! kind. Numbers are little-endian.
 //!
 //! `decode` takes nothing on trust: a frame that is cut short, has bytes
 //! left over, counts more entries than it holds or than its kind may carry,
@@ -27,12 +29,14 @@ use crate::message::DecodeError;
 pub struct BlobMessage {
     /// The cluster the sender belongs to.
     pub cluster_id: u64,
-    /// The sender's replica number.
+    /// The partition whose group this message is about.
+    pub partition: u32,
+    /// The sender's node number.
     pub from: u16,
     /// The number of the asking this message makes or answers. A replica
     /// draws a new number for each thing it asks, and an answer repeats the
     /// number of what it answers, so that an answer to an earlier asking is
-    /// never taken for an answer to a later one (DX09102).
+    /// never taken for an answer to a later one.
     pub ask: u64,
     /// What it says.
     pub body: BlobBody,
@@ -136,12 +140,12 @@ const NONE: u8 = 68;
 const LIST: u8 = 69;
 const NAMES: u8 = 70;
 
-/// The partition a blob message names: none.
-const NO_PARTITION: u32 = u32::MAX;
-
+/// The 35-byte group header: tag, cluster, partition, sender node, epoch,
+/// sender stint, view.
+const HEADER: usize = 1 + 8 + 4 + 2 + 4 + 8 + 8;
 /// The header and the number of the asking: what every blob message starts
 /// with.
-const HEAD: usize = 1 + 8 + 4 + 2 + 8 + 8;
+const HEAD: usize = HEADER + 8;
 /// A name and a length.
 const REF: usize = 32 + 8;
 /// One pair of partition and position in a list.
@@ -167,6 +171,11 @@ impl BlobMessage {
     /// or more is not a message of the log.
     pub const FIRST_TAG: u8 = HAVE;
 
+    /// The length in bytes of the common group header at the start of every
+    /// encoded blob message: tag (1), cluster (8), partition (4), sender node
+    /// (2), epoch (4), sender stint (8), and view (8).
+    pub const HEADER_BYTES: usize = HEADER;
+
     /// The most pairs of partition and position a `List` may carry.
     pub const MAX_PINS: usize = 4096;
 
@@ -176,14 +185,17 @@ impl BlobMessage {
     /// The bytes of a `Chunk` beside the chunk itself.
     pub const CHUNK_OVERHEAD: usize = HEAD + REF + 32 + 8 + 8 + 4 + 4;
 
-    /// The bytes of a `List` that carries `pins` positions.
+    /// The maximum bytes of a `List` that carries `pins` positions (with
+    /// `after` present), saturating on overflow.
     pub const fn list_bytes(pins: usize) -> usize {
-        HEAD + 1 + REF + 4 + 4 + pins * PIN
+        pins.saturating_mul(PIN)
+            .saturating_add(HEAD + 1 + REF + 4 + 4)
     }
 
-    /// The bytes of a `Names` that carries `names` names.
+    /// The bytes of a `Names` that carries `names` names, saturating on
+    /// overflow.
     pub const fn names_bytes(names: usize) -> usize {
-        HEAD + 1 + 1 + 4 + names * NAME
+        names.saturating_mul(NAME).saturating_add(HEAD + 1 + 1 + 4)
     }
 
     /// Whether a frame's tag says it is a blob message. A receiver that is
@@ -207,8 +219,10 @@ impl BlobMessage {
         };
         out.push(tag);
         put_u64(out, self.cluster_id);
-        put_u32(out, NO_PARTITION);
+        put_u32(out, self.partition);
         out.extend_from_slice(&self.from.to_le_bytes());
+        put_u32(out, 0);
+        put_u64(out, 0);
         put_u64(out, 0);
         put_u64(out, self.ask);
         match &self.body {
@@ -268,8 +282,8 @@ impl BlobMessage {
                 end,
                 entries,
             } => {
-                out.push(*covers as u8);
-                out.push(*end as u8);
+                out.push(u8::from(*covers));
+                out.push(u8::from(*end));
                 put_u32(out, entries.len() as u32);
                 for entry in entries {
                     put_ref(out, &entry.blob);
@@ -290,12 +304,14 @@ impl BlobMessage {
             return Err(DecodeError::Malformed("not a blob message"));
         }
         let cluster_id = r.u64()?;
-        if r.u32()? != NO_PARTITION {
-            return Err(DecodeError::Malformed(
-                "a blob message that names a partition",
-            ));
-        }
+        let partition = r.u32()?;
         let from = r.u16()?;
+        if r.u32()? != 0 {
+            return Err(DecodeError::Malformed("a blob message that names an epoch"));
+        }
+        if r.u64()? != 0 {
+            return Err(DecodeError::Malformed("a blob message that names a stint"));
+        }
         if r.u64()? != 0 {
             return Err(DecodeError::Malformed("a blob message that names a view"));
         }
@@ -411,6 +427,7 @@ impl BlobMessage {
         }
         Ok(BlobMessage {
             cluster_id,
+            partition,
             from,
             ask,
             body,
@@ -585,6 +602,7 @@ mod tests {
     fn message(body: BlobBody) -> BlobMessage {
         BlobMessage {
             cluster_id: 7,
+            partition: 3,
             from: 0x0201,
             ask: 0x1122_3344_5566_7788,
             body,
@@ -634,15 +652,19 @@ mod tests {
 
     #[test]
     fn a_blob_message_starts_with_the_header_of_every_message_of_the_group() {
+        assert_eq!(BlobMessage::HEADER_BYTES, 35);
         for body in every_body() {
             let m = message(body);
             let out = encoded(&m);
             assert_eq!(out[1..9], 7u64.to_le_bytes());
-            assert_eq!(out[9..13], u32::MAX.to_le_bytes());
+            assert_eq!(out[9..13], 3u32.to_le_bytes());
             // Where a link reads the sender of any frame.
             assert_eq!(out[13..15], 0x0201u16.to_le_bytes());
-            assert_eq!(out[15..23], 0u64.to_le_bytes());
-            assert_eq!(out[23..31], m.ask.to_le_bytes());
+            // Epoch, sender stint, and view are written as zero.
+            assert_eq!(out[15..19], 0u32.to_le_bytes());
+            assert_eq!(out[19..27], 0u64.to_le_bytes());
+            assert_eq!(out[27..35], 0u64.to_le_bytes());
+            assert_eq!(out[35..43], m.ask.to_le_bytes());
             assert!(BlobMessage::is_blob(&out));
         }
         assert!(!BlobMessage::is_blob(&[]));
@@ -680,11 +702,16 @@ mod tests {
 
     #[test]
     fn a_message_of_the_log_is_not_a_blob_message_and_a_blob_message_is_not_one_of_the_log() {
-        let version = Versions::RELEASED.highest();
-        for body in every_body() {
-            let out = Bytes::from(encoded(&message(body)));
-            assert!(Message::decode_at(version, &out).is_err());
+        for version in Versions::KNOWN.lowest()..=Versions::KNOWN.highest() {
+            for body in every_body() {
+                let out = Bytes::from(encoded(&message(body)));
+                assert_eq!(
+                    Message::decode_at(version, &out),
+                    Err(DecodeError::UnknownTag(out[0]))
+                );
+            }
         }
+        let version = Versions::RELEASED.highest();
         let of_the_log = Message {
             cluster_id: 7,
             partition: 3,
@@ -718,19 +745,30 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_message_that_names_a_partition_or_a_view_is_refused() {
+    fn a_blob_message_carries_its_partition_and_refuses_nonzero_epoch_stint_or_view() {
         for body in every_body() {
+            for partition in [0, 3, 0x1234_5678, u32::MAX] {
+                let mut m = message(body.clone());
+                m.partition = partition;
+                let out = encoded(&m);
+                assert_eq!(out[9..13], partition.to_le_bytes());
+                assert_eq!(BlobMessage::decode(&Bytes::from(out)).unwrap(), m);
+            }
             let good = encoded(&message(body));
             let mut frame = good.clone();
-            frame[9..13].copy_from_slice(&3u32.to_le_bytes());
+            frame[15..19].copy_from_slice(&1u32.to_le_bytes());
             assert_eq!(
                 BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError::Malformed(
-                    "a blob message that names a partition"
-                ))
+                Err(DecodeError::Malformed("a blob message that names an epoch"))
             );
             let mut frame = good.clone();
-            frame[15..23].copy_from_slice(&1u64.to_le_bytes());
+            frame[19..27].copy_from_slice(&1u64.to_le_bytes());
+            assert_eq!(
+                BlobMessage::decode(&Bytes::from(frame)),
+                Err(DecodeError::Malformed("a blob message that names a stint"))
+            );
+            let mut frame = good.clone();
+            frame[27..35].copy_from_slice(&1u64.to_le_bytes());
             assert_eq!(
                 BlobMessage::decode(&Bytes::from(frame)),
                 Err(DecodeError::Malformed("a blob message that names a view"))
@@ -1011,6 +1049,7 @@ mod tests {
         };
         BlobMessage {
             cluster_id: rng.next_u64(),
+            partition: rng.next_u64() as u32,
             from: rng.below(15) as u16,
             ask: rng.next_u64(),
             body,
@@ -1078,8 +1117,7 @@ mod tests {
             rng.fill(&mut frame);
             if rng.chance(1, 2) && frame.len() >= HEAD {
                 frame[0] = rng.range(64, 70) as u8;
-                frame[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
-                frame[15..23].copy_from_slice(&0u64.to_le_bytes());
+                frame[15..35].fill(0);
             }
             if decode_and_check(frame) {
                 random_taken += 1;

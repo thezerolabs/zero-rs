@@ -51,8 +51,9 @@
 //!
 //! [`BlobMessage`], [`BlobBody`] and [`BlobName`] define the sans-IO wire
 //! format (tags 64 to 70) that replicas use to copy blob bodies across peer
-//! links without copying chunk payloads or allocating ahead of checked counts,
-//! and [`BlobConfig`] holds the validated size, table and timing bounds.
+//! links with the 35-byte group header carrying the partition number, without
+//! copying chunk payloads or allocating ahead of checked counts, and
+//! [`BlobConfig`] holds the validated size, table and timing bounds.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

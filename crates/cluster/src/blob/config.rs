@@ -9,7 +9,7 @@ use super::message::BlobMessage;
 /// be given the same values, apart from `replica` and `seed`; replicas whose
 /// sizes differ still copy to each other, more slowly.
 ///
-/// The sizes were chosen against what a link of the group holds (DX09100):
+/// The sizes were chosen against what a link of the group holds:
 /// a replica asks its peers for at most `incoming` times `window` chunks at
 /// a time, 4 MiB at the usual settings, which is what one snapshot on its
 /// way asks of a link.
@@ -17,7 +17,7 @@ use super::message::BlobMessage;
 pub struct BlobConfig {
     /// The cluster the group belongs to. Never 0.
     pub cluster_id: u64,
-    /// This replica's number.
+    /// This replica's node number.
     pub replica: u16,
     /// The check value of this replica's tenant secret, 0 where bodies are
     /// named by their content alone. Replicas whose values differ do not
@@ -147,8 +147,10 @@ impl BlobConfig {
         if self.partitions > BlobMessage::MAX_PINS {
             return Err("more partitions than a list may carry positions for");
         }
-        // A frame's length is written in four bytes on a link.
-        if self.max_frame > u32::MAX as usize {
+        // Bit 31 of the four-byte length prefix on a link marks a node frame,
+        // so a group message must be shorter than 2^31 bytes.
+        const MAX_LINK_FRAME: usize = (1 << 31) - 1;
+        if self.max_frame > MAX_LINK_FRAME {
             return Err("the largest message is longer than a link can say");
         }
         if self.chunk_frame() > self.max_frame {
@@ -181,9 +183,9 @@ mod tests {
         assert_eq!(c.incoming * c.window * c.chunk, 4 << 20);
         // Sixteen messages, each far below the largest a link carries.
         assert_eq!(c.incoming * c.window, 16);
-        assert_eq!(c.chunk_frame(), (256 << 10) + 127);
+        assert_eq!(c.chunk_frame(), (256 << 10) + 139);
         assert!(c.chunk_frame() * 8 < c.max_frame);
-        assert_eq!(c.asked_at_once(), 16 * ((256 << 10) + 127));
+        assert_eq!(c.asked_at_once(), 16 * ((256 << 10) + 139));
         assert_eq!(c.offers, 256);
     }
 
@@ -239,6 +241,13 @@ mod tests {
         );
 
         let mut c = good.clone();
+        c.max_frame = (1usize << 31) - 1;
+        assert!(c.validate().is_ok());
+        c.max_frame = 1usize << 31;
+        assert_eq!(
+            c.validate(),
+            Err("the largest message is longer than a link can say")
+        );
         c.max_frame = u32::MAX as usize + 1;
         assert_eq!(
             c.validate(),
