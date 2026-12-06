@@ -196,7 +196,7 @@ fn a_power_cut_that_finds_every_replica_with_a_batch_just_made_durable_leaves_no
          ({reached} of them every replica), {} left a batch faulty, and after {unsettled} the \
          group did not settle or broke a rule ({whole_nowhere} of them with the batch whole on \
          no replica):\n  {}",
-        wrong.iter().filter(|after| faulty(*after)).count(),
+        wrong.iter().filter(|after| faulty(after)).count(),
         lines.join("\n  ")
     );
     assert!(
