@@ -11384,4 +11384,215 @@ mod tests {
         assert_eq!(reader.held_bytes(Lsn(5)), Some(2 * seg_bytes));
         assert_eq!(reader.held_bytes(Lsn(9)), Some(seg_bytes));
     }
+
+    #[test]
+    fn a_truncate_inside_an_unsplit_headerless_run_caps_the_end_so_repairs_and_appends_succeed() {
+        let setup_single = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 32);
+            let (f1, h1) = frame(1, 0, b"one");
+            let (f23, h3) = batch(2, h1, &[&b"two"[..], &b"three"[..]]);
+            let (f45, h5) = batch(4, h3, &[&b"four"[..], &b"five"[..]]);
+            let (f6, _) = frame(6, h5, b"six");
+            for (first, bytes) in [(1, &f1), (2, &f23), (4, &f45), (6, &f6)] {
+                assert_eq!(
+                    store.run(DiskOp::Append {
+                        first,
+                        frame: bytes.clone(),
+                    }),
+                    DiskDone::Done
+                );
+            }
+            let sb = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(3),
+                commit_chain_hash: h3,
+                ..SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
+            let (seq, a2, _) = place(&store, 2);
+            let (seq6, a6, _) = place(&store, 6);
+            assert_eq!(seq, seq6);
+            drop(store);
+            // Lose the headers and every mark between batch 2 and batch 6,
+            // merging positions 2..=5 into one headerless run spanning commit 3.
+            for unit in a2..a6 {
+                assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(unit) * UNIT + 8, 0x01));
+            }
+            let (store, found, _) = boot_n(&disk, 32);
+            assert_eq!(
+                found_as(&found),
+                vec![(1, true, true), (2, false, false), (6, true, true)]
+            );
+            assert_eq!(found.superblock, Some(sb));
+            (disk, store, f1, f23, h3, sb)
+        };
+
+        // Case 1: Truncate inside the unsplit run, then Replace 2..=3, then Append 4.
+        {
+            let (disk, mut store, f1, f23, h3, sb) = setup_single(1401);
+            assert_eq!(store.run(DiskOp::Truncate { after: 3 }), DiskDone::Done);
+            assert_eq!(store.last, Some(3));
+            assert!(!store.open);
+            assert_eq!(store.hash, Some(h3));
+            assert_eq!(
+                store.run(DiskOp::Read { first: 3 }),
+                DiskDone::Read(Some(Bytes::new()))
+            );
+            assert_eq!(store.run(DiskOp::Read { first: 4 }), DiskDone::Read(None));
+            assert_eq!(
+                store.run(DiskOp::Replace {
+                    first: 2,
+                    frame: f23.clone(),
+                }),
+                DiskDone::Done
+            );
+            let (f4_new, _) = batch(4, h3, &[&b"four-new"[..], &b"five-new"[..]]);
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 4,
+                    frame: f4_new.clone(),
+                }),
+                DiskDone::Done
+            );
+            drop(store);
+            let (_, found, _) = boot_n(&disk, 32);
+            assert_eq!(found.superblock, Some(sb));
+            assert_eq!(report(&found), want(&[f1, f23, f4_new]));
+        }
+
+        // Case 2: Append 4 arrives after Truncate { after: 3 } before Replace 2..=3.
+        {
+            let (disk, mut store, f1, f23, h3, sb) = setup_single(1402);
+            assert_eq!(store.run(DiskOp::Truncate { after: 3 }), DiskDone::Done);
+            let (f4_new, _) = frame(4, h3, b"four-new");
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 4,
+                    frame: f4_new.clone(),
+                }),
+                DiskDone::Done
+            );
+            assert_eq!(
+                store.run(DiskOp::Replace {
+                    first: 2,
+                    frame: f23.clone(),
+                }),
+                DiskDone::Done
+            );
+            drop(store);
+            let (_, found, _) = boot_n(&disk, 32);
+            assert_eq!(found.superblock, Some(sb));
+            assert_eq!(report(&found), want(&[f1, f23, f4_new]));
+        }
+
+        // Case 3: Multi-batch committed prefix 2 and 3 inside run 2..=5, plus
+        // restart after Truncate and a second Truncate inside the trailing run.
+        {
+            let disk = formatted(1403);
+            let (mut store, _, _) = boot_n(&disk, 32);
+            let (f1, h1) = frame(1, 0, b"one");
+            let (f2, h2) = frame(2, h1, b"two");
+            let (f3, h3) = frame(3, h2, b"three");
+            let (f45, h5) = batch(4, h3, &[&b"four"[..], &b"five"[..]]);
+            let (f6, _) = frame(6, h5, b"six");
+            for (first, bytes) in [(1, &f1), (2, &f2), (3, &f3), (4, &f45), (6, &f6)] {
+                assert_eq!(
+                    store.run(DiskOp::Append {
+                        first,
+                        frame: bytes.clone(),
+                    }),
+                    DiskDone::Done
+                );
+            }
+            let sb = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(3),
+                commit_chain_hash: h3,
+                ..SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
+            let (seq, a2, _) = place(&store, 2);
+            let (seq6, a6, _) = place(&store, 6);
+            assert_eq!(seq, seq6);
+            drop(store);
+            for unit in a2..a6 {
+                assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(unit) * UNIT + 8, 0x01));
+            }
+            let (mut store, found, _) = boot_n(&disk, 32);
+            assert_eq!(
+                found_as(&found),
+                vec![(1, true, true), (2, false, false), (6, true, true)]
+            );
+            assert_eq!(store.run(DiskOp::Truncate { after: 3 }), DiskDone::Done);
+            assert_eq!(store.last, Some(3));
+            assert!(!store.open);
+            drop(store);
+
+            let (mut store, found, _) = boot_n(&disk, 32);
+            assert_eq!(found_as(&found), vec![(1, true, true), (2, false, false)]);
+            assert_eq!(store.last, Some(3));
+            assert!(!store.open);
+            assert_eq!(
+                store.run(DiskOp::Replace {
+                    first: 2,
+                    frame: f2.clone(),
+                }),
+                DiskDone::Done
+            );
+            assert_eq!(
+                store.run(DiskOp::Replace {
+                    first: 3,
+                    frame: f3.clone(),
+                }),
+                DiskDone::Done
+            );
+            let (f4_new, _) = frame(4, h3, b"four-new");
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 4,
+                    frame: f4_new.clone(),
+                }),
+                DiskDone::Done
+            );
+            drop(store);
+            let (_, found, _) = boot_n(&disk, 32);
+            assert_eq!(report(&found), want(&[f1, f2, f3, f4_new]));
+        }
+
+        // Case 4: Truncate strictly inside an already-trailing closed headerless run.
+        {
+            let (disk, mut store, f1, _, _, _) = setup_single(1404);
+            let h1 = check_batch(&f1).unwrap().hash();
+            let (f2, h2) = frame(2, h1, b"two-only");
+            assert_eq!(store.run(DiskOp::Truncate { after: 5 }), DiskDone::Done);
+            assert_eq!(store.last, Some(5));
+            assert!(!store.open);
+            assert_eq!(store.run(DiskOp::Truncate { after: 2 }), DiskDone::Done);
+            assert_eq!(store.last, Some(2));
+            assert!(!store.open);
+            assert_eq!(
+                store.run(DiskOp::Replace {
+                    first: 2,
+                    frame: f2.clone(),
+                }),
+                DiskDone::Done
+            );
+            let (f3_new, _) = frame(3, h2, b"three-new");
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 3,
+                    frame: f3_new.clone(),
+                }),
+                DiskDone::Done
+            );
+            drop(store);
+            let (_, found, _) = boot_n(&disk, 32);
+            assert_eq!(report(&found), want(&[f1, f2, f3_new]));
+        }
+    }
 }
