@@ -3785,6 +3785,61 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_segment_header_written_again_after_a_run_the_file_before_left_loose_names_the_first_position_of_its_batch()
+     {
+        // Segments of eight units hold one batch each. The fourth batch
+        // loses its header, the mark that covers it and the mark that ends
+        // its segment: a run of units is left loose at the end of its file.
+        // The fifth loses its header and the mark that covers it, and its
+        // segment loses its header: only the mark at the head of the fifth
+        // segment says where the fourth batch ends. The walk entered that
+        // segment before the run ended, so the start writes no header
+        // there; once both batches are written again, the next start
+        // writes it with the fifth batch's position, and a start after
+        // that has nothing to do.
+        let disk = formatted(131);
+        let (mut store, _, _) = boot_n(&disk, 8);
+        let frames = append(&mut store, 6, b"loose");
+        for first in 1..=6 {
+            assert_eq!(place(&store, first), (first, 2, 1));
+        }
+        drop(store);
+        for unit in [2, 3, 4] {
+            assert!(disk.corrupt(LOG, &segment_file(4), unit * UNIT + 8, 0x01));
+        }
+        for unit in [2, 3] {
+            assert!(disk.corrupt(LOG, &segment_file(5), unit * UNIT + 8, 0x01));
+        }
+        assert!(disk.corrupt(LOG, &segment_file(5), 10, 0x40));
+        let in_its_header = |rewrites: &[(String, String, std::ops::Range<u64>)]| {
+            rewrites
+                .iter()
+                .any(|(_, name, span)| *name == segment_file(5) && span.start < UNIT)
+        };
+        disk.record_rewrites();
+        let (mut store, found, _) = boot_n(&disk, 8);
+        let mut damaged: Vec<(u64, bool, bool)> = (1..=3).map(|k| (k, true, true)).collect();
+        damaged.extend([(4, false, false), (5, false, false), (6, true, true)]);
+        assert_eq!(found_as(&found), damaged);
+        assert!(!in_its_header(&disk.take_rewrites()));
+        for k in [3, 4] {
+            let op = DiskOp::Replace {
+                first: k as u64 + 1,
+                frame: frames[k].clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+        }
+        drop(store);
+        disk.take_rewrites();
+        let (store, found, _) = boot_n(&disk, 8);
+        assert!(in_its_header(&disk.take_rewrites()));
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+        let again = agrees(&disk, 8, &store);
+        assert_eq!(report(&again), want(&frames));
+    }
+
+    #[test]
     fn a_first_segment_that_lost_its_header_and_its_first_batch_reports_that_batch_and_has_it_written_again()
      {
         let damaged = || {
