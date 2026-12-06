@@ -5810,6 +5810,323 @@ mod tests {
         );
     }
 
+    /// Appends at the segments' end go to the segments even while the park
+    /// holds entries above them; appends above parked entries go to the
+    /// park; skipping into the gap before the park or overlapping a parked
+    /// entry fails; and `Replace` and `Overwrite` repair parked entries.
+    #[test]
+    fn writes_above_a_parked_entry_go_to_the_park_and_appends_at_the_end_go_to_the_segments() {
+        let setup = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            let seg = append(&mut store, 2, b"seg");
+            drop(store);
+            let (three, h3) = frame(3, check_batch(&seg[1]).unwrap().hash(), b"three");
+            let (four, h4) = frame(4, h3, b"four");
+            let (five, h5) = frame(5, h4, b"five");
+            let (six, h6) = frame(6, h5, b"six");
+            let (seven, h7) = frame(7, h6, b"seven");
+            let (eight, h8) = frame(8, h7, b"eight");
+            let (nine, _) = frame(9, h8, b"nine");
+            let bh6 = check_batch(&six).unwrap();
+            park_at(&disk, 5, Some(&five));
+            park_raw(&disk, 6, &park::entry_for(Some(&bh6), b"damaged"));
+            park_at(&disk, 7, None);
+            disk.crash();
+            (disk, seg, [three, four, five, six, seven, eight, nine])
+        };
+        // Skipping position 3 in the gap before the park fails.
+        {
+            let (disk, _, rest) = setup(1694);
+            let (mut store, _, _) = boot(&disk);
+            let op = DiskOp::Append {
+                first: 4,
+                frame: rest[1].clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Failed);
+            assert!(store.stopped());
+        }
+        // Overlapping parked batch 5 from the segments' end fails.
+        {
+            let (disk, _, rest) = setup(1695);
+            let (mut store, _, _) = boot(&disk);
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 3,
+                    frame: rest[0].clone(),
+                }),
+                DiskDone::Done
+            );
+            let (overlap, _) = batch(
+                4,
+                check_batch(&rest[0]).unwrap().hash(),
+                &[&b"a"[..], &b"b"[..]],
+            );
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 4,
+                    frame: overlap,
+                }),
+                DiskDone::Failed
+            );
+            assert!(store.stopped());
+        }
+        // Gap fill at 3 -> segments; appends at 8 and 9 -> park; repairs of
+        // parked 6 and 7 in place; wrong header / overlapping overwrite in
+        // park refused without stopping the store.
+        let (disk, seg, rest) = setup(1696);
+        let [three, four, five, six, seven, eight, nine] = rest;
+        let (mut store, _, _) = boot(&disk);
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 3,
+                frame: three.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(parked_bytes(&disk, 3), None);
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 8,
+                frame: eight.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert!(parked_bytes(&disk, 8).is_some());
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 9,
+                frame: nine.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert!(parked_bytes(&disk, 9).is_some());
+        // Replace parked faulty batch 6 with a mismatched batch fails; use
+        // a separate check only for matching replace here, plus Overwrite
+        // refusals that keep the store running.
+        let (other_five, _) = frame(5, 0x55, b"other");
+        assert_eq!(
+            store.run(DiskOp::Overwrite {
+                first: 5,
+                frame: other_five,
+            }),
+            DiskDone::Refused
+        );
+        assert!(!store.stopped());
+        let (wide_seven, _) = batch(
+            7,
+            check_batch(&six).unwrap().hash(),
+            &[&b"seven"[..], &b"eight"[..]],
+        );
+        assert_eq!(
+            store.run(DiskOp::Overwrite {
+                first: 7,
+                frame: wide_seven,
+            }),
+            DiskDone::Refused
+        );
+        assert!(!store.stopped());
+        assert_eq!(
+            store.run(DiskOp::Replace {
+                first: 6,
+                frame: six.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Overwrite {
+                first: 7,
+                frame: seven.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 4,
+                frame: four.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(parked_bytes(&disk, 4), None);
+        drop(store);
+        disk.crash();
+        let (mut store, found, _) = boot(&disk);
+        let mut all = seg;
+        all.extend([three, four, five, six, seven, eight, nine]);
+        assert_eq!(report(&found), want(&all));
+        assert!(found.batches.iter().all(|b| b.intact));
+        let mut reader = store.reader();
+        assert_eq!(read(&mut reader, 1, 20).unwrap(), (records_of(&all), 10));
+        // Crash right after the park append's first sync (before its record
+        // and directory sync): the next start either drops it cleanly or
+        // records the whole frame.
+        let (ten, _) = frame(10, check_batch(&all[8]).unwrap().hash(), b"ten");
+        let mut pending = store.begin(DiskOp::Append {
+            first: 10,
+            frame: ten.clone(),
+        });
+        assert!(store.step(&mut pending).is_none());
+        drop(store);
+        disk.crash();
+        let (_, after, _) = boot(&disk);
+        let mut with_ten = all.clone();
+        with_ten.push(ten);
+        assert!(report(&after) == want(&all) || report(&after) == want(&with_ten));
+        assert!(after.batches.iter().all(|b| b.intact));
+        // With no segments left after releasing through base 4 and batch 7
+        // parked, appending at 6 is refused while appending at base + 1 (5)
+        // succeeds in the segments.
+        let disk = formatted(1697);
+        let (mut store, _, _) = boot(&disk);
+        let first_four = append(&mut store, 4, b"base");
+        let h4 = check_batch(&first_four[3]).unwrap().hash();
+        release(&mut store, &first_four, 4);
+        drop(store);
+        let (five, _) = frame(5, h4, b"five");
+        let (six, _) = frame(6, 0x6, b"six");
+        let (seven, _) = frame(7, 0x7, b"seven");
+        park_at(&disk, 7, Some(&seven));
+        disk.crash();
+        {
+            let (mut store, _, _) = boot(&disk);
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 6,
+                    frame: six,
+                }),
+                DiskDone::Failed
+            );
+            assert!(store.stopped());
+        }
+        let (mut store, _, _) = boot(&disk);
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 5,
+                frame: five.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(parked_bytes(&disk, 5), None);
+        assert_eq!(
+            store.run(DiskOp::Read { first: 5 }),
+            DiskDone::Read(Some(five))
+        );
+    }
+
+    /// An overwrite of a headerless batch whose replacement needs more
+    /// units than the old slot held succeeds (by cutting at the end or
+    /// parking later batches in the middle), keeps every later batch across
+    /// crashes at every step, and still refuses a frame reaching into the
+    /// next batch.
+    #[test]
+    fn an_overwrite_that_needs_more_units_cuts_or_parks_and_keeps_later_batches() {
+        let setup_mid = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 5, b"mid");
+            let (s2, a2, u2) = place(&store, 2);
+            drop(store);
+            for unit in [a2, a2 + u2] {
+                assert!(disk.corrupt(LOG, &segment_file(s2), unit * UNIT + 8, 0x01));
+            }
+            disk.crash();
+            (disk, frames)
+        };
+        // A frame reaching into batch 3 is still refused with nothing changed.
+        {
+            let (disk, frames) = setup_mid(1698);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let parent = check_batch(&frames[0]).unwrap().hash();
+            let (wide, _) = batch(2, parent, &[&b"a"[..], &b"b"[..]]);
+            assert_eq!(
+                store.run(DiskOp::Overwrite {
+                    first: 2,
+                    frame: wide,
+                }),
+                DiskDone::Refused
+            );
+            assert!(!store.stopped());
+        }
+        // A frame of 3 units written over a 1-unit headerless batch in the
+        // middle parks batches 3..=5, cuts before 2, and appends the larger 2.
+        for stop in 0.. {
+            let (disk, frames) = setup_mid(1699);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let parent = check_batch(&frames[0]).unwrap().hash();
+            let (big, big_hash) = frame(2, parent, &[8u8; 9000]);
+            let mut pending = store.begin(DiskOp::Overwrite {
+                first: 2,
+                frame: big.clone(),
+            });
+            let mut finished = false;
+            for _ in 0..stop {
+                if let Some(done) = store.step(&mut pending) {
+                    assert_eq!(done, DiskDone::Done, "stop {stop}");
+                    assert_eq!(store.stats().overwritten, 1, "stop {stop}");
+                    finished = true;
+                    break;
+                }
+                if pending.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            drop(store);
+            disk.crash();
+            let (mut after, found, _) = boot_n(&disk, 12);
+            let neighbours: Vec<(u64, bool, bool)> = found_as(&found)
+                .into_iter()
+                .filter(|(first, _, _)| *first != 2)
+                .collect();
+            assert_eq!(
+                neighbours,
+                vec![
+                    (1, true, true),
+                    (3, true, true),
+                    (4, true, true),
+                    (5, true, true),
+                ],
+                "stop {stop}"
+            );
+            if let Some(b2) = found.batches.iter().find(|b| b.first == 2) {
+                assert!(
+                    b2.header.is_none() || (b2.intact && b2.header.unwrap().hash() == big_hash),
+                    "stop {stop}: unexpected batch 2 {b2:?}"
+                );
+            }
+            if finished {
+                let mut expected = vec![frames[0].clone(), big.clone()];
+                expected.extend_from_slice(&frames[2..]);
+                assert_eq!(report(&found), want(&expected), "final stop {stop}");
+                assert!(found.batches.iter().all(|b| b.intact));
+                assert_eq!(
+                    after.run(DiskOp::Read { first: 2 }),
+                    DiskDone::Read(Some(big))
+                );
+                let mut reader = after.reader();
+                assert_eq!(
+                    read(&mut reader, 1, 10).unwrap(),
+                    (records_of(&expected), 6)
+                );
+                break;
+            }
+        }
+        // A frame larger than an entire segment still fails.
+        {
+            let (disk, frames) = setup_mid(1700);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let parent = check_batch(&frames[0]).unwrap().hash();
+            let (huge, _) = frame(2, parent, &[7u8; 40_000]);
+            assert_eq!(
+                store.run(DiskOp::Overwrite {
+                    first: 2,
+                    frame: huge,
+                }),
+                DiskDone::Failed
+            );
+            assert!(store.stopped());
+        }
+    }
+
     #[test]
     fn a_whole_frame_written_where_another_batch_lies_is_damage_and_not_a_log_a_crash_cannot_leave()
     {
@@ -7446,10 +7763,9 @@ mod tests {
     }
 
     #[test]
-    fn the_open_end_of_a_log_is_written_over_with_a_batch_of_no_more_units_than_the_one_that_was_there()
-     {
-        for smaller in [false, true] {
-            let disk = formatted(121 + u64::from(smaller));
+    fn the_open_end_of_a_log_is_written_over_with_a_smaller_equal_or_larger_batch() {
+        for (i, payload_len) in [5usize, 5000, 9000].into_iter().enumerate() {
+            let disk = formatted(121 + i as u64);
             let (mut store, _, _) = boot_n(&disk, 12);
             let mut frames = append(&mut store, 1, b"first");
             let parent = check_batch(&frames[0]).unwrap().hash();
@@ -7470,32 +7786,22 @@ mod tests {
             assert_eq!(found_as(&found), vec![(1, true, true), (2, false, false)]);
             assert!(store.open);
             assert_eq!(place(&store, 2), (1, 5, 2));
-            // A batch that needs three units was never written in two: the
-            // batch there is another one.
-            let (three, _) = frame(2, parent, &[9; 9000]);
-            let op = DiskOp::Overwrite {
-                first: 2,
-                frame: three,
-            };
-            assert_eq!(store.run(op), DiskDone::Refused);
-            assert_eq!(store.stats().unfit, 1);
-            assert!(!store.stopped());
-            assert!(store.open);
-            agrees(&disk, 12, &store);
-            // The batch that was there, or another of no more units,
-            // closes the log, and the log goes on.
-            let over = if smaller {
-                frame(2, parent, b"small").0
-            } else {
+            // A batch of fewer, the same, or more units (cut and appended
+            // when it needs more units than the slot held) closes the log,
+            // and the log goes on.
+            let payload = vec![9u8; payload_len];
+            let over = if payload_len == 5000 {
                 two.clone()
+            } else {
+                frame(2, parent, &payload).0
             };
             let op = DiskOp::Overwrite {
                 first: 2,
                 frame: over.clone(),
             };
-            assert_eq!(store.run(op), DiskDone::Done);
-            assert_eq!(store.stats().overwritten, 1);
-            assert!(!store.open);
+            assert_eq!(store.run(op), DiskDone::Done, "len {payload_len}");
+            assert_eq!(store.stats().overwritten, 1, "len {payload_len}");
+            assert!(!store.open, "len {payload_len}");
             frames.push(over);
             assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
             extend(&mut store, &mut frames, 2, b"closed");
