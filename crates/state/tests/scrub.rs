@@ -2,18 +2,24 @@
 //! trailers, footer hashes, 15+1 vs 14+2 repair limits, damage mark persistence, checkpoint files,
 //! transient vs persistent read failures, and rate pacing.
 
+use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use zero_rs_state::block::Op;
+use zero_rs_state::block::{self, BlockKind, DataBlock, DataBlockBuilder, Op};
+use zero_rs_state::erase::KeyRange;
+use zero_rs_state::footer::Footer;
 use zero_rs_state::format::{FileId, Parity, Settings, TableSettings};
-use zero_rs_state::listing::{self, DamageCheck, DamageMark, Intent, Seal, SealedFile};
-use zero_rs_state::merge::DeviceCounters;
+use zero_rs_state::index::{BlockEntry, IndexBlockBuilder};
+use zero_rs_state::listing::{self, DamageCheck, DamageMark, Intent, Piece, Seal, SealedFile};
+use zero_rs_state::merge::{self, Adoption, DeviceCounters};
+use zero_rs_state::parity::{self, Layout};
 use zero_rs_state::run::{BuiltRun, Reads, RunBuilder, RunSpec, RunWriter};
 use zero_rs_state::scrub::{
     self, CheckpointKind, CheckpointScrubOutcome, DEFAULT_SCRUB_RATE, PartitionScrubTarget,
     RunScrubOutcome, ScrubItemOutcome, ScrubMode, ScrubStep, Scrubber,
 };
-use zr_io::{Clock, Dir, SimClock, SimDisk};
+use zr_io::{Clock, Dir, DirLock, File, IoBuf, Pending, ReadOnlyDir, SimClock, SimDisk};
 
 const BS: usize = 4096;
 
@@ -128,7 +134,8 @@ fn rot_is_found_by_the_scrub() {
                 ScrubMode::VerifyOnly,
                 true,
                 None,
-            );
+            )
+            .unwrap();
             match verify_out {
                 RunScrubOutcome::Damaged { marks, .. } => {
                     assert!(
@@ -158,7 +165,8 @@ fn rot_is_found_by_the_scrub() {
                 ScrubMode::VerifyAndRepair,
                 true,
                 Some(&counters),
-            );
+            )
+            .unwrap();
             match repaired {
                 RunScrubOutcome::Repaired {
                     blocks,
@@ -207,7 +215,8 @@ fn parity_group_limits_and_damage_marks() {
             ScrubMode::VerifyAndRepair,
             true,
             None,
-        );
+        )
+        .unwrap();
         match out {
             RunScrubOutcome::Damaged { marks, .. } => {
                 let slots: Vec<u32> = marks.iter().map(|m| m.block).collect();
@@ -255,7 +264,8 @@ fn parity_group_limits_and_damage_marks() {
             ScrubMode::VerifyAndRepair,
             true,
             None,
-        );
+        )
+        .unwrap();
         assert!(matches!(out, RunScrubOutcome::Repaired { .. }));
         assert_eq!(
             disk.read_file("runs", &id.file_name()).unwrap(),
@@ -275,7 +285,8 @@ fn parity_group_limits_and_damage_marks() {
             ScrubMode::VerifyAndRepair,
             true,
             None,
-        );
+        )
+        .unwrap();
         assert!(matches!(out, RunScrubOutcome::Damaged { .. }));
         assert_eq!(scrub::read_damage_marks(&*dir).unwrap().len(), 3);
     }
@@ -327,7 +338,8 @@ fn misdirected_block_and_footer_hash_mismatch_are_classified() {
         ScrubMode::VerifyAndRepair,
         true,
         None,
-    );
+    )
+    .unwrap();
     assert!(matches!(repaired, RunScrubOutcome::Repaired { .. }));
     assert_eq!(
         disk.read_file("runs", &id.file_name()).unwrap(),
@@ -347,7 +359,8 @@ fn misdirected_block_and_footer_hash_mismatch_are_classified() {
         ScrubMode::VerifyAndRepair,
         true,
         None,
-    );
+    )
+    .unwrap();
     match out {
         RunScrubOutcome::Damaged { marks, .. } => {
             assert_eq!(marks.len(), 1);
@@ -491,13 +504,13 @@ fn paced_device_scrubber_checks_partitions_and_checkpoints() {
     ]);
 
     scrubber.pause();
-    assert_eq!(scrubber.step(clock.now()), ScrubStep::Paused);
+    assert_eq!(scrubber.step(clock.now()).unwrap(), ScrubStep::Paused);
     scrubber.resume();
 
     let mut waits = 0usize;
     let mut items = Vec::new();
     let summary = loop {
-        match scrubber.step(clock.now()) {
+        match scrubber.step(clock.now()).unwrap() {
             ScrubStep::Paused => panic!("unexpected pause"),
             ScrubStep::Wait(ns) => {
                 assert!(ns > 0);
@@ -531,4 +544,622 @@ fn paced_device_scrubber_checks_partitions_and_checkpoints() {
         }
     )));
     assert_eq!(d2.read_file("runs", &id2.file_name()).unwrap(), r2.image);
+}
+
+struct FaultDir {
+    inner: Arc<dyn Dir>,
+    /// Optional `(target_offset, hit_counter)` where the first read touching `target_offset`
+    /// succeeds and every subsequent read touching it fails with an I/O error.
+    fail_after_first_hit: Option<(u64, Arc<AtomicUsize>)>,
+    /// Optional synthetic file length reported by `File::len()` for a named file.
+    override_len: Option<(String, u64)>,
+    /// When set, `Dir::rename` fails with an I/O error (used to test `.tmp` cleanup).
+    fail_rename: Arc<AtomicBool>,
+}
+
+impl FaultDir {
+    fn wrap(inner: Arc<dyn Dir>) -> FaultDir {
+        FaultDir {
+            inner,
+            fail_after_first_hit: None,
+            override_len: None,
+            fail_rename: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+struct FaultFile {
+    inner: Box<dyn File>,
+    fail_after_first_hit: Option<(u64, Arc<AtomicUsize>)>,
+    override_len: Option<u64>,
+}
+
+impl FaultFile {
+    fn maybe_fail_read(&self, offset: u64, len: usize) -> io::Result<()> {
+        if let Some((target, ref hits)) = self.fail_after_first_hit {
+            let end = offset.saturating_add(len as u64);
+            if (offset..end).contains(&target) && hits.fetch_add(1, Ordering::SeqCst) >= 1 {
+                return Err(io::Error::other("injected read failure"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl File for FaultFile {
+    fn len(&self) -> io::Result<u64> {
+        if let Some(fake) = self.override_len {
+            return Ok(fake);
+        }
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.maybe_fail_read(offset, buf.len())?;
+        self.inner.read_at(offset, buf)
+    }
+
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.maybe_fail_read(offset, buf.len())?;
+        self.inner.read_direct(offset, buf)
+    }
+
+    fn direct_read_align(&self) -> io::Result<usize> {
+        self.inner.direct_read_align()
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write_at(offset, data)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        self.inner.begin_write_sync(offset, buf)
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        self.inner.poll_write_sync()
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+impl Dir for FaultDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        let f = self.inner.open(name)?;
+        let override_len = self
+            .override_len
+            .as_ref()
+            .and_then(|(n, l)| (n == name).then_some(*l));
+        Ok(Box::new(FaultFile {
+            inner: f,
+            fail_after_first_hit: self.fail_after_first_hit.clone(),
+            override_len,
+        }))
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.create(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        if self.fail_rename.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected rename failure"));
+        }
+        self.inner.rename(from, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.inner.subdir(name)
+    }
+
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        self.inner.open_subdir(name)
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+/// A read failure during the footer re-read pass must record `DamageCheck::Read` rather than
+/// reporting `Clean` and clearing persisted `.damage` marks.
+#[test]
+fn footer_reread_failure_never_reports_clean_or_clears_damage_marks() {
+    let s = settings(Parity::OneInSixteen);
+    let id = FileId::new(41, 0, 0).unwrap();
+    let built = build_rich_run(id, &s);
+    let fhash = built.footer_hash();
+    let footer_slot = built.footer.first_footer_slot();
+    let footer_off = u64::from(footer_slot) * BS as u64;
+
+    let disk = sim_disk(401);
+    let raw_dir: Arc<dyn Dir> = disk.dir("runs");
+    write_run(&raw_dir, &built);
+
+    let prior_mark = DamageMark {
+        file: id,
+        block: 0,
+        check: DamageCheck::Checksum,
+    };
+    scrub::write_damage_mark(&*raw_dir, prior_mark).unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut fdir = FaultDir::wrap(raw_dir.clone());
+    fdir.fail_after_first_hit = Some((footer_off, hits.clone()));
+
+    let (marks, _) = scrub::verify_run(
+        &fdir,
+        id,
+        BS,
+        Parity::OneInSixteen,
+        Some(&fhash),
+        Reads::Direct,
+    );
+    assert!(
+        marks
+            .iter()
+            .any(|m| m.block == footer_slot && m.check == DamageCheck::Read),
+        "footer re-read failure must record DamageCheck::Read on slot {footer_slot}, got {marks:?}"
+    );
+
+    hits.store(0, Ordering::SeqCst);
+    let outcome = scrub::scrub_run(
+        &fdir,
+        id,
+        BS,
+        Parity::OneInSixteen,
+        Some(&fhash),
+        Reads::Direct,
+        ScrubMode::VerifyOnly,
+        true,
+        None,
+    )
+    .unwrap();
+    match outcome {
+        RunScrubOutcome::Damaged { marks, .. } => {
+            assert!(
+                marks
+                    .iter()
+                    .any(|m| m.block == footer_slot && m.check == DamageCheck::Read)
+            );
+        }
+        other => panic!("expected Damaged on footer re-read failure, got {other:?}"),
+    }
+
+    let persisted = scrub::read_damage_marks(&*raw_dir).unwrap();
+    assert!(
+        persisted.contains(&prior_mark),
+        "pre-existing damage mark must not be cleared when footer re-read fails"
+    );
+    assert!(persisted.contains(&DamageMark {
+        file: id,
+        block: footer_slot,
+        check: DamageCheck::Read,
+    }));
+}
+
+/// Valid-frame content corruption failing named checksums or structural rules must never invoke
+/// frame-only repair (which would overwrite healthy parity with XOR of the corrupt block).
+#[test]
+fn valid_frame_named_and_rules_corruption_preserves_healthy_parity() {
+    let s = settings(Parity::OneInSixteen);
+    let id = FileId::new(42, 0, 0).unwrap();
+    let built = build_rich_run(id, &s);
+    let fhash = built.footer_hash();
+    let (ps, _) = built.layout.parity_of(0);
+    let orig_parity = built.image[ps as usize * BS..(ps as usize + 1) * BS].to_vec();
+    let name = id.file_name();
+
+    // Case 1: valid DataBlock frame with different contents -> Named mismatch.
+    {
+        let disk = sim_disk(402);
+        let dir: Arc<dyn Dir> = disk.dir("runs");
+        write_run(&dir, &built);
+
+        let mut alt = vec![0u8; BS];
+        let mut db = DataBlockBuilder::new(BS);
+        assert!(db.add(&mut alt, Op::Put, &key(1, 0), b"stale-payload"));
+        db.finish(&mut alt, id, 0);
+        assert_ne!(alt, built.image[..BS]);
+        assert!(block::check(&alt, id, 0).is_ok());
+        {
+            let mut f = dir.open(&name).unwrap();
+            f.write_at(0, &alt).unwrap();
+            f.sync().unwrap();
+        }
+        let before = disk.read_file("runs", &name).unwrap();
+
+        let out = scrub::scrub_run(
+            &*dir,
+            id,
+            BS,
+            Parity::OneInSixteen,
+            Some(&fhash),
+            Reads::Direct,
+            ScrubMode::VerifyAndRepair,
+            true,
+            None,
+        )
+        .unwrap();
+        match out {
+            RunScrubOutcome::Damaged {
+                marks,
+                bytes_written,
+                ..
+            } => {
+                assert_eq!(bytes_written, 0);
+                assert!(
+                    marks
+                        .iter()
+                        .any(|m| m.block == 0 && m.check == DamageCheck::Named),
+                    "expected Named mark on slot 0, got {marks:?}"
+                );
+            }
+            other => panic!("expected Damaged preserving parity for Named fault, got {other:?}"),
+        }
+        let after = disk.read_file("runs", &name).unwrap();
+        assert_eq!(after, before, "run file must remain untouched");
+        assert_eq!(
+            &after[ps as usize * BS..(ps as usize + 1) * BS],
+            orig_parity.as_slice(),
+            "healthy parity block must not be overwritten"
+        );
+        let persisted = scrub::read_damage_marks(&*dir).unwrap();
+        assert!(
+            persisted
+                .iter()
+                .any(|m| m.block == 0 && m.check == DamageCheck::Named)
+        );
+    }
+
+    // Case 2: valid frame whose internal DataBlock encoding violates rules -> Rules mismatch.
+    {
+        let disk = sim_disk(403);
+        let dir: Arc<dyn Dir> = disk.dir("runs");
+        write_run(&dir, &built);
+
+        let mut bad_rules = vec![0u8; BS];
+        block::seal(&mut bad_rules, id, 0, BlockKind::Data, 999);
+        assert!(block::check(&bad_rules, id, 0).is_ok());
+        assert!(DataBlock::parse(&bad_rules, id, 0).is_err());
+        {
+            let mut f = dir.open(&name).unwrap();
+            f.write_at(0, &bad_rules).unwrap();
+            f.sync().unwrap();
+        }
+        let before = disk.read_file("runs", &name).unwrap();
+
+        let out = scrub::scrub_run(
+            &*dir,
+            id,
+            BS,
+            Parity::OneInSixteen,
+            Some(&fhash),
+            Reads::Direct,
+            ScrubMode::VerifyAndRepair,
+            true,
+            None,
+        )
+        .unwrap();
+        match out {
+            RunScrubOutcome::Damaged {
+                marks,
+                bytes_written,
+                ..
+            } => {
+                assert_eq!(bytes_written, 0);
+                assert!(
+                    marks
+                        .iter()
+                        .any(|m| m.block == 0 && m.check == DamageCheck::Rules),
+                    "expected Rules mark on slot 0, got {marks:?}"
+                );
+                assert!(
+                    !marks
+                        .iter()
+                        .any(|m| m.block == ps && m.check == DamageCheck::Parity),
+                    "healthy parity matching trailer must not be flagged Parity, got {marks:?}"
+                );
+            }
+            other => panic!("expected Damaged preserving parity for Rules fault, got {other:?}"),
+        }
+        let after = disk.read_file("runs", &name).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(
+            &after[ps as usize * BS..(ps as usize + 1) * BS],
+            orig_parity.as_slice()
+        );
+    }
+}
+
+/// Oversized `.damage`, checkpoint, and run files are refused immediately before allocation.
+#[test]
+fn oversized_files_are_rejected_without_unbounded_allocation() {
+    let s = settings(Parity::OneInSixteen);
+    let disk = sim_disk(404);
+    let dir: Arc<dyn Dir> = disk.dir("runs");
+
+    // 57-byte .damage file (exact fixed length is 56 bytes).
+    {
+        let mut f = dir.create("0000000000000001-00000000.damage").unwrap();
+        f.write_at(0, &[0u8; 57]).unwrap();
+        f.sync().unwrap();
+    }
+    let err = scrub::read_damage_marks(&*dir).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    // 1 TiB synthetic .damage file length.
+    let mut huge_dmg = FaultDir::wrap(dir.clone());
+    huge_dmg.override_len = Some(("0000000000000001-00000000.damage".into(), 1u64 << 40));
+    let err = scrub::read_damage_marks(&huge_dmg).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    // 1 TiB synthetic checkpoint file length.
+    {
+        let mut f = dir.create("huge.seal").unwrap();
+        f.write_at(0, b"x").unwrap();
+        f.sync().unwrap();
+    }
+    let mut huge_cp = FaultDir::wrap(dir.clone());
+    huge_cp.override_len = Some(("huge.seal".into(), 1u64 << 40));
+    match scrub::scrub_checkpoint(&huge_cp, "huge.seal", CheckpointKind::Seal, Reads::Direct) {
+        CheckpointScrubOutcome::Damaged { bytes_read, .. } => assert_eq!(bytes_read, 0),
+        other => panic!("expected oversized checkpoint to be Damaged, got {other:?}"),
+    }
+
+    // Valid-layout multi-GiB synthetic run file length rejected by both `verify_run` and
+    // `inspect_adoption` without allocating.
+    let id = FileId::new(1, 1, 0).unwrap();
+    let run_name = id.file_name();
+    {
+        let mut f = dir.create(&run_name).unwrap();
+        f.write_at(0, b"x").unwrap();
+        f.sync().unwrap();
+    }
+    let huge_layout = Layout::for_content((1 << 20) + 16, BS, Parity::OneInSixteen).unwrap();
+    let mut huge_run = FaultDir::wrap(dir);
+    huge_run.override_len = Some((run_name, huge_layout.file_len()));
+    let (marks, bytes_read) =
+        scrub::verify_run(&huge_run, id, BS, Parity::OneInSixteen, None, Reads::Direct);
+    assert_eq!(bytes_read, 0);
+    assert_eq!(
+        marks,
+        vec![DamageMark {
+            file: id,
+            block: 0,
+            check: DamageCheck::Rules,
+        }]
+    );
+    let adopted = merge::inspect_adoption(
+        &huge_run,
+        Piece {
+            boundary: 1,
+            job: 1,
+        },
+        1,
+        &[],
+        &KeyRange::all(),
+        &s,
+        Reads::Direct,
+    )
+    .unwrap();
+    assert_eq!(adopted, Adoption::None);
+}
+
+/// An index entry pointing past `footer.data_blocks` (including `u32::MAX` on a `Large` entry)
+/// must be flagged as `DamageCheck::Rules` without panicking on `u32` addition.
+#[test]
+fn out_of_bounds_index_slot_flagged_rules_without_overflow() {
+    let s = settings(Parity::OneInSixteen);
+    let id = FileId::new(43, 0, 0).unwrap();
+    let spec = RunSpec {
+        id,
+        level: 1,
+        last_level: false,
+        last: true,
+        first_position: 1,
+        last_position: 1,
+        inputs: Vec::new(),
+    };
+    let mut b = RunBuilder::with_capacity(spec, &s, 32 * 1024);
+    b.add(Op::Put, &key(1, 1), b"val").unwrap();
+    let built = b.finish().unwrap();
+
+    let idx_slot = built.footer.first_index_slot();
+    let f_first = built.footer.first_footer_slot();
+    let content = built.layout.content();
+    let mut image = built.image.clone();
+
+    let mut ib_buf = vec![0u8; BS];
+    let mut ib = IndexBlockBuilder::new(BS);
+    assert!(ib.add(
+        &mut ib_buf,
+        BlockEntry {
+            slot: u32::MAX,
+            crc: 0,
+            kind: BlockKind::Large,
+            last_key: &key(1, 1),
+        },
+    ));
+    let new_idx_crc = ib.finish(&mut ib_buf, id, idx_slot);
+    image[idx_slot as usize * BS..(idx_slot as usize + 1) * BS].copy_from_slice(&ib_buf);
+
+    let mut footer = built.footer.clone();
+    footer.index[0].crc = new_idx_crc;
+    let encoded_footer = footer.encode();
+    Footer::write_blocks(
+        &encoded_footer,
+        &mut image[f_first as usize * BS..content as usize * BS],
+        BS,
+        id,
+        f_first,
+    );
+    parity::compute(&mut image, &built.layout);
+    parity::write_trailer(&mut image, &built.layout, id).unwrap();
+
+    let disk = sim_disk(405);
+    let dir: Arc<dyn Dir> = disk.dir("runs");
+    {
+        let mut f = dir.create(&id.file_name()).unwrap();
+        f.write_at(0, &image).unwrap();
+        f.sync().unwrap();
+    }
+    let (marks, _) = scrub::verify_run(&*dir, id, BS, Parity::OneInSixteen, None, Reads::Direct);
+    assert!(
+        marks
+            .iter()
+            .any(|m| m.block == idx_slot && m.check == DamageCheck::Rules),
+        "out-of-bounds index slot must record Rules mark on index block {idx_slot}, got {marks:?}"
+    );
+}
+
+/// Errors writing or clearing `.damage` marks propagate out of `scrub_run` and `Scrubber::step`.
+#[test]
+fn scrub_propagates_damage_mark_io_errors() {
+    let s = settings(Parity::OneInSixteen);
+    let id = FileId::new(44, 0, 0).unwrap();
+    let built = build_rich_run(id, &s);
+    let fhash = built.footer_hash();
+    let sf = SealedFile {
+        id,
+        level: 1,
+        len: built.image.len() as u64,
+        footer_hash: fhash,
+    };
+
+    // Failing to clear a stale mark on a clean run propagates PermissionDenied.
+    {
+        let disk = sim_disk(406);
+        let dir: Arc<dyn Dir> = disk.dir("runs");
+        write_run(&dir, &built);
+        scrub::write_damage_mark(
+            &*dir,
+            DamageMark {
+                file: id,
+                block: 0,
+                check: DamageCheck::Checksum,
+            },
+        )
+        .unwrap();
+        let ro = ReadOnlyDir::wrap(dir);
+        let err = scrub::scrub_run(
+            &*ro,
+            id,
+            BS,
+            Parity::OneInSixteen,
+            Some(&fhash),
+            Reads::Direct,
+            ScrubMode::VerifyOnly,
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    // Failing to write a mark on a damaged run propagates from both `scrub_run` and `Scrubber::step`.
+    {
+        let disk = sim_disk(407);
+        let dir: Arc<dyn Dir> = disk.dir("runs");
+        write_run(&dir, &built);
+        corrupt_slot(&disk, &id.file_name(), 0, 24);
+        let ro: Arc<dyn Dir> = ReadOnlyDir::wrap(dir);
+        let err = scrub::scrub_run(
+            &*ro,
+            id,
+            BS,
+            Parity::OneInSixteen,
+            Some(&fhash),
+            Reads::Direct,
+            ScrubMode::VerifyOnly,
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let mut scrubber = Scrubber::new(0, Reads::Direct, ScrubMode::VerifyOnly, true, None);
+        scrubber.start_pass(vec![PartitionScrubTarget {
+            partition: 1,
+            dir: ro,
+            settings: s,
+            runs: vec![sf],
+            intents: Vec::new(),
+            seals: Vec::new(),
+        }]);
+        let step_err = scrubber.step(0).unwrap_err();
+        assert_eq!(step_err.kind(), io::ErrorKind::PermissionDenied);
+    }
+}
+
+/// `Scrubber::stats().passes_completed` remains 0 until a pass is started, and `write_damage_mark`
+/// cleans up its `.tmp` file if renaming fails.
+#[test]
+fn scrubber_initial_passes_zero_and_damage_mark_cleans_tmp_on_error() {
+    let mut scrubber = Scrubber::new(0, Reads::Direct, ScrubMode::VerifyOnly, false, None);
+    let step = scrubber.step(0).unwrap();
+    assert_eq!(step, ScrubStep::PassComplete(scrubber.stats()));
+    assert_eq!(scrubber.stats().passes_completed, 0);
+
+    scrubber.start_pass(Vec::new());
+    let _ = scrubber.step(0).unwrap();
+    assert_eq!(scrubber.stats().passes_completed, 1);
+    let _ = scrubber.step(0).unwrap();
+    assert_eq!(scrubber.stats().passes_completed, 1);
+
+    let disk = sim_disk(408);
+    let raw: Arc<dyn Dir> = disk.dir("runs");
+    let fdir = FaultDir::wrap(raw.clone());
+    fdir.fail_rename.store(true, Ordering::SeqCst);
+    let mark = DamageMark {
+        file: FileId::new(9, 0, 0).unwrap(),
+        block: 2,
+        check: DamageCheck::Read,
+    };
+    assert!(scrub::write_damage_mark(&fdir, mark).is_err());
+    assert!(
+        raw.list()
+            .unwrap()
+            .into_iter()
+            .all(|n| !n.ends_with(".tmp")),
+        "failed write_damage_mark must remove its temporary file"
+    );
 }

@@ -45,6 +45,24 @@ pub const DEFAULT_SCRUB_RATE: u64 = 32 << 20;
 /// Hard cap on parity accumulator memory during streaming verification (4 MiB per parity plane).
 const MAX_PARITY_BAND_BYTES: usize = 4 << 20;
 
+/// Exact on-disk byte length of a `ZRSS`-framed `.damage` mark file (`32 + 24 = 56` bytes).
+const DAMAGE_MARK_FILE_LEN: usize = listing::FILE_HEADER + listing::DAMAGE_MARK_LEN;
+
+/// Maximum checkpoint intent/seal file length loaded by [`scrub_checkpoint`] (64 MiB).
+const MAX_CHECKPOINT_FILE_BYTES: u64 = 64 << 20;
+
+/// Maximum content blocks tracked in per-block verification metadata (`1 Mi` blocks).
+const MAX_CONTENT_META_BLOCKS: u32 = 1 << 20;
+
+/// Maximum trailer buffer allocation during [`verify_run`] (16 MiB).
+const MAX_TRAILER_BYTES: usize = 16 << 20;
+
+/// Maximum footer buffer allocation during [`verify_run`] (16 MiB).
+const MAX_FOOTER_BYTES: usize = 16 << 20;
+
+/// Maximum multi-block large entry allocation during [`verify_run`] (128 MiB).
+const MAX_LARGE_ENTRY_BYTES: usize = 128 << 20;
+
 /// Whether the scrub automatically repairs recoverable damage or only verifies and reports marks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScrubMode {
@@ -88,6 +106,9 @@ pub enum RunScrubOutcome {
         reason: String,
         /// Bytes read during verification.
         bytes_read: u64,
+        /// Bytes written by a repair attempt that still failed post-repair verification (`0` when
+        /// no rewrite was performed).
+        bytes_written: u64,
     },
 }
 
@@ -126,7 +147,8 @@ pub enum CheckpointScrubOutcome {
 }
 
 /// Persists `mark` atomically in `dir` (`ZRSS`-framed `.tmp`, sync, rename to
-/// [`DamageMark::file_name`], directory sync).
+/// [`DamageMark::file_name`], directory sync), removing the `.tmp` file if writing, syncing, or
+/// renaming fails.
 pub fn write_damage_mark(dir: &dyn Dir, mark: DamageMark) -> io::Result<()> {
     let name = mark.file_name();
     let temp = format!("{name}.tmp");
@@ -135,10 +157,16 @@ pub fn write_damage_mark(dir: &dyn Dir, mark: DamageMark) -> io::Result<()> {
     }
     let bytes = listing::file_bytes(0, &mark.encode());
     let mut file = dir.create(&temp)?;
-    file.write_at(0, &bytes)?;
-    file.sync()?;
+    let write_res = file.write_at(0, &bytes).and_then(|()| file.sync());
     drop(file);
-    dir.rename(&temp, &name)?;
+    if let Err(err) = write_res {
+        let _ = dir.remove(&temp);
+        return Err(err);
+    }
+    if let Err(err) = dir.rename(&temp, &name) {
+        let _ = dir.remove(&temp);
+        return Err(err);
+    }
     dir.sync()
 }
 
@@ -153,17 +181,25 @@ pub fn read_damage_marks(dir: &dyn Dir) -> io::Result<Vec<DamageMark>> {
             continue;
         }
         let file = dir.open(&name)?;
-        let len = file.len()? as usize;
-        let mut buf = vec![0u8; len];
+        let raw_len = file.len()?;
+        if raw_len != DAMAGE_MARK_FILE_LEN as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "damage mark {name} has unexpected length {raw_len} (expected {DAMAGE_MARK_FILE_LEN})"
+                ),
+            ));
+        }
+        let mut buf = [0u8; DAMAGE_MARK_FILE_LEN];
         let mut done = 0;
-        while done < len {
+        while done < DAMAGE_MARK_FILE_LEN {
             let n = file.read_at(done as u64, &mut buf[done..])?;
             if n == 0 {
                 break;
             }
             done += n;
         }
-        if done != len {
+        if done != DAMAGE_MARK_FILE_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("damage mark {name} ended early"),
@@ -223,6 +259,23 @@ pub fn verify_run(
     expected_footer_hash: Option<&[u8; 32]>,
     reads: Reads,
 ) -> (Vec<DamageMark>, u64) {
+    let (marks, bytes_read, _) =
+        verify_run_inner(dir, id, block_size, parity, expected_footer_hash, reads);
+    (marks, bytes_read)
+}
+
+/// Runs streaming verification and additionally reports `preserve_parity`: true when a valid-frame
+/// content block failed named-checksum or structural rules (or a parity mismatch occurred while
+/// the parity block's CRC still agreed with a sound trailer), so frame-only local repair must not
+/// overwrite healthy parity with XOR of a corrupt content block.
+fn verify_run_inner(
+    dir: &dyn Dir,
+    id: FileId,
+    block_size: usize,
+    parity: Parity,
+    expected_footer_hash: Option<&[u8; 32]>,
+    reads: Reads,
+) -> (Vec<DamageMark>, u64, bool) {
     let mut marks: BTreeMap<u32, DamageCheck> = BTreeMap::new();
     let mut bytes_read = 0u64;
     let name = id.file_name();
@@ -236,6 +289,7 @@ pub fn verify_run(
                     check: DamageCheck::Read,
                 }],
                 0,
+                false,
             );
         }
     };
@@ -249,6 +303,7 @@ pub fn verify_run(
                     check: DamageCheck::Read,
                 }],
                 0,
+                false,
             );
         }
     };
@@ -262,6 +317,7 @@ pub fn verify_run(
                     check: DamageCheck::Rules,
                 }],
                 0,
+                true,
             );
         }
     };
@@ -272,8 +328,38 @@ pub fn verify_run(
     let trailer_first = layout.trailer_first();
     let trailer_count = layout.trailer();
 
+    let (Ok(content_usize), Ok(parity_usize), Some(trailer_bytes)) = (
+        usize::try_from(content),
+        usize::try_from(parity_count),
+        usize::try_from(trailer_count)
+            .ok()
+            .and_then(|n| n.checked_mul(bs))
+            .filter(|&n| n <= MAX_TRAILER_BYTES),
+    ) else {
+        return (
+            vec![DamageMark {
+                file: id,
+                block: 0,
+                check: DamageCheck::Rules,
+            }],
+            0,
+            true,
+        );
+    };
+    if content > MAX_CONTENT_META_BLOCKS {
+        return (
+            vec![DamageMark {
+                file: id,
+                block: 0,
+                check: DamageCheck::Rules,
+            }],
+            0,
+            true,
+        );
+    }
+
     // 1. Read and check trailer blocks.
-    let mut trailer_buf = vec![0u8; trailer_count as usize * bs];
+    let mut trailer_buf = vec![0u8; trailer_bytes];
     let mut trailer_read_ok = true;
     for t in 0..trailer_count {
         let slot = trailer_first + t;
@@ -312,9 +398,9 @@ pub fn verify_run(
     let mut row_buf = vec![0u8; band_groups as usize * bs];
     let mut whole_group = vec![true; band_groups as usize];
     let mut parity_block = vec![0u8; bs];
-    let mut parity_crcs = vec![0u32; parity_count as usize];
+    let mut parity_crcs = vec![0u32; parity_usize];
 
-    let mut content_kinds: Vec<Option<(BlockKind, u16, u32)>> = vec![None; content as usize];
+    let mut content_kinds: Vec<Option<(BlockKind, u16, u32)>> = vec![None; content_usize];
 
     let mut first_g = 0u32;
     while first_g < groups {
@@ -367,6 +453,7 @@ pub fn verify_run(
                         };
                         if let Err(e) = parse_res {
                             record_mark(&mut marks, slot, check_from_format_error(&e));
+                            whole_group[g_off] = false;
                         }
                     }
                     Err(e) => {
@@ -450,31 +537,65 @@ pub fn verify_run(
             let f_first = content - f_count;
             let all_footer_sound = (f_first..content).all(|s| !marks.contains_key(&s));
             if all_footer_sound {
-                let mut f_buf = vec![0u8; f_count as usize * bs];
-                if run::read_exact(&*file, u64::from(f_first) * bs as u64, &mut f_buf, reads)
-                    .is_ok()
+                if let Some(f_bytes) = usize::try_from(f_count)
+                    .ok()
+                    .and_then(|n| n.checked_mul(bs))
+                    .filter(|&n| n <= MAX_FOOTER_BYTES)
                 {
-                    bytes_read += f_buf.len() as u64;
-                    match Footer::read_blocks(&f_buf, bs, id, f_first) {
-                        Ok(footer) => {
-                            if footer.parity != parity {
-                                record_mark(&mut marks, f_first, DamageCheck::Rules);
+                    let mut f_buf = vec![0u8; f_bytes];
+                    let footer_read_ok = if run::read_exact(
+                        &*file,
+                        u64::from(f_first) * bs as u64,
+                        &mut f_buf,
+                        reads,
+                    )
+                    .is_ok()
+                    {
+                        bytes_read += f_buf.len() as u64;
+                        true
+                    } else if f_count == 1 {
+                        record_mark(&mut marks, f_first, DamageCheck::Read);
+                        false
+                    } else {
+                        let mut all_ok = true;
+                        for i in 0..f_count {
+                            let slot = f_first + i;
+                            let dst = &mut f_buf[i as usize * bs..(i as usize + 1) * bs];
+                            if run::read_exact(&*file, u64::from(slot) * bs as u64, dst, reads)
+                                .is_err()
+                            {
+                                record_mark(&mut marks, slot, DamageCheck::Read);
+                                all_ok = false;
+                            } else {
+                                bytes_read += bs as u64;
                             }
-                            verify_footer_links(
-                                &*file,
-                                &footer,
-                                &f_buf,
-                                &content_kinds,
-                                expected_footer_hash,
-                                reads,
-                                &mut marks,
-                                &mut bytes_read,
-                            );
                         }
-                        Err(e) => {
-                            record_mark(&mut marks, f_first, check_from_format_error(&e));
+                        all_ok
+                    };
+                    if footer_read_ok {
+                        match Footer::read_blocks(&f_buf, bs, id, f_first) {
+                            Ok(footer) => {
+                                if footer.parity != parity {
+                                    record_mark(&mut marks, f_first, DamageCheck::Rules);
+                                }
+                                verify_footer_links(
+                                    &*file,
+                                    &footer,
+                                    &f_buf,
+                                    &content_kinds,
+                                    expected_footer_hash,
+                                    reads,
+                                    &mut marks,
+                                    &mut bytes_read,
+                                );
+                            }
+                            Err(e) => {
+                                record_mark(&mut marks, f_first, check_from_format_error(&e));
+                            }
                         }
                     }
+                } else {
+                    record_mark(&mut marks, content - 1, DamageCheck::Rules);
                 }
             }
         } else {
@@ -484,6 +605,19 @@ pub fn verify_run(
         record_mark(&mut marks, content - 1, DamageCheck::Rules);
     }
 
+    let has_logical_content_damage = marks.iter().any(|(&slot, &check)| {
+        slot < content && matches!(check, DamageCheck::Named | DamageCheck::Rules)
+    });
+    let parity_matches_trailer = trailer.as_ref().is_some_and(|t| {
+        marks.iter().any(|(&slot, &check)| {
+            check == DamageCheck::Parity
+                && (content..trailer_first).contains(&slot)
+                && parity_crcs[(slot - content) as usize]
+                    == t.parity_crcs[(slot - content) as usize]
+        })
+    });
+    let preserve_parity = has_logical_content_damage || parity_matches_trailer;
+
     let out = marks
         .into_iter()
         .map(|(block, check)| DamageMark {
@@ -492,7 +626,7 @@ pub fn verify_run(
             check,
         })
         .collect();
-    (out, bytes_read)
+    (out, bytes_read, preserve_parity)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -511,8 +645,18 @@ fn verify_footer_links(
 
     // Range deletion block CRCs.
     for (r, &want_crc) in footer.range_crcs.iter().enumerate() {
-        let slot = footer.data_blocks + r as u32;
-        if let Some((k, _, got)) = content_kinds.get(slot as usize).copied().flatten() {
+        let Some(slot) = u32::try_from(r)
+            .ok()
+            .and_then(|off| footer.data_blocks.checked_add(off))
+        else {
+            record_mark(marks, footer.first_footer_slot(), DamageCheck::Rules);
+            break;
+        };
+        let Some(entry_kind) = content_kinds.get(slot as usize) else {
+            record_mark(marks, footer.first_footer_slot(), DamageCheck::Rules);
+            continue;
+        };
+        if let Some((k, _, got)) = *entry_kind {
             if k != BlockKind::Ranges {
                 record_mark(marks, slot, DamageCheck::Rules);
             } else if got != want_crc {
@@ -523,7 +667,11 @@ fn verify_footer_links(
 
     // Filter part CRCs.
     for p in &footer.parts {
-        if let Some((k, _, got)) = content_kinds.get(p.slot as usize).copied().flatten() {
+        let Some(entry_kind) = content_kinds.get(p.slot as usize) else {
+            record_mark(marks, footer.first_footer_slot(), DamageCheck::Rules);
+            continue;
+        };
+        if let Some((k, _, got)) = *entry_kind {
             if k != BlockKind::Filter {
                 record_mark(marks, p.slot, DamageCheck::Rules);
             } else if got != p.crc {
@@ -539,7 +687,12 @@ fn verify_footer_links(
     let mut large_start: Option<(u32, u32)> = None;
 
     for d in &footer.index {
-        if let Some((k, _, got)) = content_kinds.get(d.slot as usize).copied().flatten() {
+        let Some(entry_kind) = content_kinds.get(d.slot as usize) else {
+            record_mark(marks, footer.first_footer_slot(), DamageCheck::Rules);
+            hasher = None;
+            continue;
+        };
+        if let Some((k, _, got)) = *entry_kind {
             if k != BlockKind::Index {
                 record_mark(marks, d.slot, DamageCheck::Rules);
                 hasher = None;
@@ -566,7 +719,12 @@ fn verify_footer_links(
             continue;
         };
         for entry in ib.iter() {
-            if let Some((k, _, got)) = content_kinds.get(entry.slot as usize).copied().flatten() {
+            if entry.slot >= footer.data_blocks || (entry.slot as usize) >= content_kinds.len() {
+                record_mark(marks, d.slot, DamageCheck::Rules);
+                large_start = None;
+                continue;
+            }
+            if let Some((k, _, got)) = content_kinds[entry.slot as usize] {
                 if k != entry.kind {
                     record_mark(marks, entry.slot, DamageCheck::Rules);
                 } else if got != entry.crc {
@@ -576,25 +734,65 @@ fn verify_footer_links(
             match entry.kind {
                 BlockKind::Large => {
                     if let Some((ls, cnt)) = large_start.take() {
-                        verify_large_entry(file, id, bs, ls, cnt, reads, marks, bytes_read);
+                        verify_large_entry(
+                            file,
+                            id,
+                            bs,
+                            ls,
+                            cnt,
+                            footer.data_blocks,
+                            reads,
+                            marks,
+                            bytes_read,
+                        );
                     }
                     large_start = Some((entry.slot, 1));
                 }
                 BlockKind::LargeNext => {
-                    if let Some((_, ref mut cnt)) = large_start {
-                        *cnt += 1;
+                    let updated = large_start.and_then(|(ls, cnt)| {
+                        if ls.checked_add(cnt) == Some(entry.slot) {
+                            cnt.checked_add(1).map(|n| (ls, n))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(state) = updated {
+                        large_start = Some(state);
+                    } else {
+                        record_mark(marks, d.slot, DamageCheck::Rules);
+                        large_start = None;
                     }
                 }
                 _ => {
                     if let Some((ls, cnt)) = large_start.take() {
-                        verify_large_entry(file, id, bs, ls, cnt, reads, marks, bytes_read);
+                        verify_large_entry(
+                            file,
+                            id,
+                            bs,
+                            ls,
+                            cnt,
+                            footer.data_blocks,
+                            reads,
+                            marks,
+                            bytes_read,
+                        );
                     }
                 }
             }
         }
     }
     if let Some((ls, cnt)) = large_start.take() {
-        verify_large_entry(file, id, bs, ls, cnt, reads, marks, bytes_read);
+        verify_large_entry(
+            file,
+            id,
+            bs,
+            ls,
+            cnt,
+            footer.data_blocks,
+            reads,
+            marks,
+            bytes_read,
+        );
     }
 
     if let (Some(mut h), Some(want)) = (hasher, expected_footer_hash) {
@@ -613,14 +811,31 @@ fn verify_large_entry(
     bs: usize,
     first_slot: u32,
     count: u32,
+    data_blocks: u32,
     reads: Reads,
     marks: &mut BTreeMap<u32, DamageCheck>,
     bytes_read: &mut u64,
 ) {
-    if (first_slot..first_slot + count).any(|s| marks.contains_key(&s)) {
+    let Some(end_slot) = first_slot.checked_add(count) else {
+        record_mark(marks, first_slot, DamageCheck::Rules);
+        return;
+    };
+    if end_slot > data_blocks {
+        record_mark(marks, first_slot, DamageCheck::Rules);
         return;
     }
-    let mut buf = vec![0u8; count as usize * bs];
+    if (first_slot..end_slot).any(|s| marks.contains_key(&s)) {
+        return;
+    }
+    let Some(buf_len) = usize::try_from(count)
+        .ok()
+        .and_then(|c| c.checked_mul(bs))
+        .filter(|&n| n <= MAX_LARGE_ENTRY_BYTES)
+    else {
+        record_mark(marks, first_slot, DamageCheck::Rules);
+        return;
+    };
+    let mut buf = vec![0u8; buf_len];
     if run::read_exact(file, u64::from(first_slot) * bs as u64, &mut buf, reads).is_err() {
         record_mark(marks, first_slot, DamageCheck::Read);
         return;
@@ -633,6 +848,12 @@ fn verify_large_entry(
 
 /// Scrubs one run file in `dir`, optionally repairing recoverable damage via [`crate::run::repair`]
 /// and writing/clearing [`DamageMark`] files when `persist_marks` is true.
+///
+/// Propagates I/O errors encountered while writing or clearing `.damage` mark files so a failed
+/// mark persistence stops cleanly instead of silently hiding damage. Refuses frame-only local
+/// repair whenever a valid-frame content block failed named-checksum or structural rules (or a
+/// parity block still matches a sound trailer), so healthy parity is never overwritten with a
+/// corrupt content block.
 #[allow(clippy::too_many_arguments)]
 pub fn scrub_run(
     dir: &dyn Dir,
@@ -644,16 +865,31 @@ pub fn scrub_run(
     mode: ScrubMode,
     persist_marks: bool,
     counters: Option<&DeviceCounters>,
-) -> RunScrubOutcome {
-    let (marks, bytes_read) = verify_run(dir, id, block_size, parity, expected_footer_hash, reads);
+) -> io::Result<RunScrubOutcome> {
+    let (marks, bytes_read, preserve_parity) =
+        verify_run_inner(dir, id, block_size, parity, expected_footer_hash, reads);
     if marks.is_empty() {
         if persist_marks {
-            let _ = clear_damage_marks(dir, id);
+            clear_damage_marks(dir, id)?;
         }
-        return RunScrubOutcome::Clean { id, bytes_read };
+        return Ok(RunScrubOutcome::Clean { id, bytes_read });
     }
 
     if mode == ScrubMode::VerifyAndRepair {
+        if preserve_parity {
+            if persist_marks {
+                for &m in &marks {
+                    write_damage_mark(dir, m)?;
+                }
+            }
+            return Ok(RunScrubOutcome::Damaged {
+                id,
+                marks,
+                reason: "content block failed named checksum or structural rules; refusing frame-only repair to preserve parity".to_string(),
+                bytes_read,
+                bytes_written: 0,
+            });
+        }
         match run::repair(dir, id, block_size, parity, expected_footer_hash, reads) {
             Ok(rebuilt) if !rebuilt.is_empty() => {
                 // Re-verify the repaired file to confirm named CRCs & footer hash are now clean.
@@ -665,71 +901,75 @@ pub fn scrub_run(
                 }
                 if after.is_empty() {
                     if persist_marks {
-                        let _ = clear_damage_marks(dir, id);
+                        clear_damage_marks(dir, id)?;
                     }
-                    return RunScrubOutcome::Repaired {
+                    return Ok(RunScrubOutcome::Repaired {
                         id,
                         blocks: rebuilt,
                         bytes_read: bytes_read.saturating_add(extra_read),
                         bytes_written: written,
-                    };
+                    });
                 }
                 if persist_marks {
                     for &m in &after {
-                        let _ = write_damage_mark(dir, m);
+                        write_damage_mark(dir, m)?;
                     }
                 }
-                return RunScrubOutcome::Damaged {
+                return Ok(RunScrubOutcome::Damaged {
                     id,
                     marks: after,
                     reason: "repaired file still failed structural verification".to_string(),
                     bytes_read: bytes_read.saturating_add(extra_read),
-                };
+                    bytes_written: written,
+                });
             }
             Ok(_) => {
                 // `run::repair` found no frame/parity/trailer mismatch, meaning a logical/named
                 // CRC or footer-hash check failed with self-consistent frames and parity.
                 if persist_marks {
                     for &m in &marks {
-                        let _ = write_damage_mark(dir, m);
+                        write_damage_mark(dir, m)?;
                     }
                 }
-                return RunScrubOutcome::Damaged {
+                return Ok(RunScrubOutcome::Damaged {
                     id,
                     marks,
                     reason:
                         "file frames and parity match, but named checksums or footer hash disagree"
                             .to_string(),
                     bytes_read,
-                };
+                    bytes_written: 0,
+                });
             }
             Err(err) => {
                 if persist_marks {
                     for &m in &marks {
-                        let _ = write_damage_mark(dir, m);
+                        write_damage_mark(dir, m)?;
                     }
                 }
-                return RunScrubOutcome::Damaged {
+                return Ok(RunScrubOutcome::Damaged {
                     id,
                     marks,
                     reason: format_run_error(&err),
                     bytes_read,
-                };
+                    bytes_written: 0,
+                });
             }
         }
     }
 
     if persist_marks {
         for &m in &marks {
-            let _ = write_damage_mark(dir, m);
+            write_damage_mark(dir, m)?;
         }
     }
-    RunScrubOutcome::Damaged {
+    Ok(RunScrubOutcome::Damaged {
         id,
         marks,
         reason: "damage detected in verify-only mode".to_string(),
         bytes_read,
-    }
+        bytes_written: 0,
+    })
 }
 
 fn format_run_error(err: &RunError) -> String {
@@ -765,7 +1005,33 @@ pub fn scrub_checkpoint(
             };
         }
     };
-    let mut buf = vec![0u8; len as usize];
+    if len < listing::FILE_HEADER as u64 {
+        return CheckpointScrubOutcome::Damaged {
+            name: name.to_string(),
+            kind,
+            reason: "checkpoint file is shorter than its header".to_string(),
+            bytes_read: 0,
+        };
+    }
+    if len > MAX_CHECKPOINT_FILE_BYTES {
+        return CheckpointScrubOutcome::Damaged {
+            name: name.to_string(),
+            kind,
+            reason: format!(
+                "checkpoint file length {len} exceeds maximum allowed {MAX_CHECKPOINT_FILE_BYTES}"
+            ),
+            bytes_read: 0,
+        };
+    }
+    let Ok(len_usize) = usize::try_from(len) else {
+        return CheckpointScrubOutcome::Damaged {
+            name: name.to_string(),
+            kind,
+            reason: format!("checkpoint file length {len} exceeds addressable memory"),
+            bytes_read: 0,
+        };
+    };
+    let mut buf = vec![0u8; len_usize];
     if let Err(e) = run::read_exact(&*file, 0, &mut buf, reads) {
         return CheckpointScrubOutcome::Damaged {
             name: name.to_string(),
@@ -884,6 +1150,7 @@ pub struct Scrubber {
     targets: Vec<PartitionScrubTarget>,
     queue: Vec<WorkItem>,
     cursor: usize,
+    pass_active: bool,
     stats: ScrubStats,
 }
 
@@ -907,6 +1174,7 @@ impl Scrubber {
             targets: Vec::new(),
             queue: Vec::new(),
             cursor: 0,
+            pass_active: false,
             stats: ScrubStats::default(),
         }
     }
@@ -935,6 +1203,7 @@ impl Scrubber {
         }
         self.targets = targets;
         self.cursor = 0;
+        self.pass_active = true;
     }
 
     /// Pauses the scrubber until [`Scrubber::resume`] is called.
@@ -962,31 +1231,33 @@ impl Scrubber {
         self.stats
     }
 
-    /// Executes at most one file check at monotonic time `now`.
-    pub fn step(&mut self, now: Nanos) -> ScrubStep {
+    /// Executes at most one file check at monotonic time `now`, propagating I/O errors from
+    /// persisting or clearing `.damage` marks.
+    pub fn step(&mut self, now: Nanos) -> io::Result<ScrubStep> {
         if self.paused {
-            return ScrubStep::Paused;
+            return Ok(ScrubStep::Paused);
         }
         if self.cursor >= self.queue.len() {
-            if !self.targets.is_empty() || self.stats.passes_completed == 0 {
+            if self.pass_active {
                 self.stats.passes_completed += 1;
                 self.targets.clear();
                 self.queue.clear();
                 self.cursor = 0;
+                self.pass_active = false;
             }
-            return ScrubStep::PassComplete(self.stats);
+            return Ok(ScrubStep::PassComplete(self.stats));
         }
         let wait = self.pacer.wait_at(now);
         if wait > 0 {
-            return ScrubStep::Wait(wait);
+            return Ok(ScrubStep::Wait(wait));
         }
 
-        let item = &self.queue[self.cursor];
-        self.cursor += 1;
-
-        match item {
+        match &self.queue[self.cursor] {
             WorkItem::Run(t_idx, sf) => {
-                let target = &self.targets[*t_idx];
+                let t_idx = *t_idx;
+                let sf = *sf;
+                let target = &self.targets[t_idx];
+                let partition = target.partition;
                 let outcome = scrub_run(
                     &*target.dir,
                     sf.id,
@@ -997,7 +1268,8 @@ impl Scrubber {
                     self.mode,
                     self.persist_marks,
                     self.counters.as_deref(),
-                );
+                )?;
+                self.cursor += 1;
                 self.stats.runs_checked += 1;
                 let read = match &outcome {
                     RunScrubOutcome::Clean { bytes_read, .. } => {
@@ -1012,24 +1284,33 @@ impl Scrubber {
                     } => {
                         self.stats.runs_repaired += 1;
                         self.stats.blocks_repaired += blocks.len() as u64;
-                        self.stats.bytes_written += *bytes_written;
+                        self.stats.bytes_written =
+                            self.stats.bytes_written.saturating_add(*bytes_written);
                         *bytes_read
                     }
-                    RunScrubOutcome::Damaged { bytes_read, .. } => {
+                    RunScrubOutcome::Damaged {
+                        bytes_read,
+                        bytes_written,
+                        ..
+                    } => {
                         self.stats.runs_damaged += 1;
+                        self.stats.bytes_written =
+                            self.stats.bytes_written.saturating_add(*bytes_written);
                         *bytes_read
                     }
                 };
                 self.stats.bytes_read = self.stats.bytes_read.saturating_add(read);
                 let _ = self.pacer.reserve(now, read);
-                ScrubStep::Checked(ScrubItemOutcome::Run {
-                    partition: target.partition,
+                Ok(ScrubStep::Checked(ScrubItemOutcome::Run {
+                    partition,
                     outcome,
-                })
+                }))
             }
             WorkItem::Checkpoint(t_idx, kind, name) => {
                 let target = &self.targets[*t_idx];
+                let partition = target.partition;
                 let outcome = scrub_checkpoint(&*target.dir, name, *kind, self.reads);
+                self.cursor += 1;
                 self.stats.checkpoints_checked += 1;
                 let read = match &outcome {
                     CheckpointScrubOutcome::Clean { bytes_read, .. } => *bytes_read,
@@ -1040,10 +1321,10 @@ impl Scrubber {
                 };
                 self.stats.bytes_read = self.stats.bytes_read.saturating_add(read);
                 let _ = self.pacer.reserve(now, read);
-                ScrubStep::Checked(ScrubItemOutcome::Checkpoint {
-                    partition: target.partition,
+                Ok(ScrubStep::Checked(ScrubItemOutcome::Checkpoint {
+                    partition,
                     outcome,
-                })
+                }))
             }
         }
     }
