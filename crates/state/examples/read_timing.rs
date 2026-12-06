@@ -10,12 +10,15 @@
 //! readers through [`TablesVersion`], as the runtime's follower does. Each
 //! round measures, in a turned order, on a reader thread:
 //!
-//! - `get`: a view taken, one record read at a random key, and the view let
-//!   go (path 4);
-//! - `get+writes`: the same while the store's thread writes a record and
+//! - `get`: a view taken, one record read at a random key, and the view
+//!   taken at the step before let go (path 4). Views overlap, as they do
+//!   under load, so a view of the newest version shares its hold;
+//! - `get alone`: the same, each view let go at once: a lone reader, whose
+//!   every view makes a hold and whose every hold is handed back;
+//! - `get+writes`: as `get`, while the store's thread writes a record and
 //!   publishes its version about every 50 µs;
-//! - `scan`: a view taken, 1,000 records read in order from a random key in
-//!   one page, and the view let go (path 5);
+//! - `scan`: as `get`, with 1,000 records read in order from a random key
+//!   in one page (path 5);
 //! - `scan+writes`: the same while the store writes and publishes.
 //!
 //! Each line gives the arm, the round, and the p50, p99 and p99.9 of a step
@@ -81,19 +84,25 @@ fn quantiles(nanos: &mut [u32]) -> [u32; 3] {
     [at(0.5), at(0.99), at(0.999)]
 }
 
-fn gets(reader: &Reader, records: usize, seed: u64) -> [u32; 3] {
+fn gets(reader: &Reader, records: usize, seed: u64, overlap: bool) -> [u32; 3] {
     let mut rng = Rng::new(seed);
     let mut nanos = Vec::with_capacity(GETS);
     let mut out = Vec::with_capacity(128);
+    let mut before = None;
     for _ in 0..GETS {
         let key = key(rng.below(records as u64) as usize);
         let start = Instant::now();
         let view = reader.view().expect("a version is published");
         let found = view.get(ITEMS, &key, &mut out).expect("the view lives");
-        drop(view);
+        if overlap {
+            before = Some(view);
+        } else {
+            drop(view);
+        }
         nanos.push(start.elapsed().as_nanos() as u32);
         assert!(black_box(found));
     }
+    drop(before);
     quantiles(&mut nanos)
 }
 
@@ -101,16 +110,18 @@ fn scans(reader: &Reader, records: usize, seed: u64) -> [u32; 3] {
     let mut rng = Rng::new(seed);
     let mut nanos = Vec::with_capacity(SCANS);
     let mut page = Page::new(SCANNED, 1 << 20);
+    let mut before = None;
     for _ in 0..SCANS {
         let from = key(rng.below((records - SCANNED) as u64) as usize);
         let start = Instant::now();
         let view = reader.view().expect("a version is published");
         view.scan(ITEMS, KeyRange::starting_at(&from), None, &mut page)
             .expect("the view lives");
-        drop(view);
+        before = Some(view);
         nanos.push(start.elapsed().as_nanos() as u32);
         assert_eq!(black_box(page.len()), SCANNED);
     }
+    drop(before);
     quantiles(&mut nanos)
 }
 
@@ -142,7 +153,7 @@ fn main() {
     }
     node.publish();
     let reader = readers.reader();
-    let arms = ["get", "get+writes", "scan", "scan+writes"];
+    let arms = ["get", "get alone", "get+writes", "scan", "scan+writes"];
     for round in 0..rounds {
         for turn in 0..arms.len() {
             let arm = arms[(round + turn) % arms.len()];
@@ -151,7 +162,7 @@ fn main() {
             let figures = thread::scope(|scope| {
                 let measured = scope.spawn(|| {
                     let figures = if arm.starts_with("get") {
-                        gets(&reader, records, seed)
+                        gets(&reader, records, seed, arm != "get alone")
                     } else {
                         scans(&reader, records, seed)
                     };
