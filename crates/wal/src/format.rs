@@ -2250,7 +2250,15 @@ fn lost_headers(
         let known = match (first, entered.get(seg)) {
             (Some(b), at) => match (b.header, at) {
                 (Some(h), _) => Some((h.first.0, h.parent)),
-                (None, Some((Some(pos), Some(hash)))) => Some((pos + 1, *hash)),
+                // A batch without a header starts the file where the walk
+                // stood as it entered the file only where that is the
+                // batch's first position. Where a run of units left loose
+                // before the file ends inside it, the batch starts later:
+                // nothing is written then, and a later start, once the run
+                // is whole, writes the header.
+                (None, Some((Some(pos), Some(hash)))) if pos.checked_add(1) == Some(b.first) => {
+                    Some((b.first, *hash))
+                }
                 _ => None,
             },
             // No batch lies in it: it is the log's last file, and the next
