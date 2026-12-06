@@ -1846,6 +1846,53 @@ mod tests {
         }
     }
 
+    /// A start takes out the file of every batch it finds empty, wherever
+    /// it lies in the log, and counts it: at the front, as a run left one
+    /// where an append's sync failed, the machine kept its cache, and a
+    /// crash of the machine later showed the batch lost and its name
+    /// durable, with a batch appended after it; in the middle; at the end;
+    /// and every file of the log. Such a file holds no batch: the start
+    /// reports the batches around it as they are, and the next start, after
+    /// a crash of the machine, finds it gone.
+    #[test]
+    fn a_start_takes_out_every_empty_file_of_a_batch_wherever_it_lies() {
+        // The batches written, those whose files are then found empty, and
+        // those a start reports.
+        let shapes: [(u64, &[u64], &[u64]); 5] = [
+            (2, &[1], &[2]),
+            (4, &[2, 3], &[1, 4]),
+            (3, &[3], &[1, 2]),
+            (5, &[1, 3, 5], &[2, 4]),
+            (2, &[1, 2], &[]),
+        ];
+        for (seed, (count, emptied, left)) in (1400..).zip(shapes) {
+            let told = format!("{count} batches, {emptied:?} empty");
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, count, b"empty");
+            drop(store);
+            let log = disk.dir(LOG);
+            for first in emptied {
+                let mut file = log.open(&batch_file(*first)).unwrap();
+                file.set_len(0).unwrap();
+                file.sync().unwrap();
+            }
+            disk.crash();
+            let (_, found, stats) = boot(&disk);
+            assert_eq!(stats.empty, emptied.len() as u64, "{told}");
+            assert_eq!(firsts(&found), left, "{told}");
+            assert!(found.batches.iter().all(|b| b.intact), "{told}");
+            disk.crash();
+            let log = disk.dir(LOG);
+            for first in emptied {
+                assert!(!log.exists(&batch_file(*first)).unwrap(), "{told}: {first}");
+            }
+            let (_, found, stats) = boot(&disk);
+            assert_eq!(stats.empty, 0, "{told}");
+            assert_eq!(firsts(&found), left, "{told}");
+        }
+    }
+
     #[test]
     fn a_start_on_a_disk_with_no_room_left_reports_every_batch() {
         let disk = formatted(1300);
