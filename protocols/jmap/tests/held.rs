@@ -188,8 +188,11 @@ fn calls_the_budget_has_no_room_for_are_answered_server_unavailable() {
     let body_len = request.body.len();
     let reply = Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(1000)));
     let one = reply.len() + "Foo/set".len() + "c0".len();
-    // Room for the body and one reply, not two.
-    let (mut handler, mut gateway) = handler(body_len + one + one / 2);
+    // Room left for the body and one reply, not two, in a share that could
+    // hold all three: another holder has the rest.
+    let (mut handler, mut gateway) = handler(body_len + 3 * one);
+    let mut other = Charge::new();
+    assert!(other.hold(&gateway.budget, one + one / 2));
     let mut out = Vec::new();
     handler.request(1, request, &mut gateway, &mut out);
     assert!(answer(&mut handler, &mut gateway, &reply).is_empty());
@@ -204,6 +207,39 @@ fn calls_the_budget_has_no_room_for_are_answered_server_unavailable() {
         "{text}"
     );
     assert!(text.contains("the server is short of memory"), "{text}");
+    assert_eq!(
+        gateway.budget.used(),
+        one + one / 2,
+        "the other holder's alone"
+    );
+    drop(other);
+    assert_eq!(gateway.budget.used(), 0);
+}
+
+#[test]
+fn a_later_call_that_could_never_fit_the_share_is_answered_request_too_large() {
+    let request = api(3);
+    let body_len = request.body.len();
+    let reply = Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(1000)));
+    let one = reply.len() + "Foo/set".len() + "c0".len();
+    // A whole share with room for the body and one reply, not two: the
+    // third call could never be made, so it is not one to try again.
+    let (mut handler, mut gateway) = handler(body_len + one + one / 2);
+    let mut out = Vec::new();
+    handler.request(1, request, &mut gateway, &mut out);
+    assert!(answer(&mut handler, &mut gateway, &reply).is_empty());
+    let (status, text) = response(&answer(&mut handler, &mut gateway, &reply));
+    assert!(gateway.messages.is_empty(), "the third call is not made");
+    assert_eq!(status, 200);
+    assert!(text.contains(r#"["Foo/set",{"pad""#), "{text}");
+    assert!(
+        text.contains(r#""c1"],["error",{"type":"requestTooLarge""#),
+        "{text}"
+    );
+    assert!(
+        text.contains("the request is larger than its connection may hold"),
+        "{text}"
+    );
     assert_eq!(gateway.budget.used(), 0);
 }
 

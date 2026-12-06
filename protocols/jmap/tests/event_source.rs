@@ -901,7 +901,9 @@ fn written_id(n: usize, written: impl Fn(usize) -> Position) -> (String, Vec<Pos
         assert!(out.is_empty());
     }
     let first = at[0];
-    let change = r#"{"@type":"StateChange","changed":{"x":{"Email":"e"}}}"#;
+    // A change to the first account, which is the one pushed to.
+    let change =
+        r#"{"@type":"StateChange","changed":{"an-account-with-a-long-id-0000":{"Email":"e"}}}"#;
     let push = Reply::Push {
         topic: Bytes::new(),
         position: first,
