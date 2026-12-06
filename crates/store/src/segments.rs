@@ -4998,6 +4998,110 @@ mod tests {
         assert_eq!(report(&found), wanted);
     }
 
+    /// A parked run without a header that spans the base keeps its bytes
+    /// when renamed onto the position after the base even if a torn,
+    /// unrecorded last write lay under that name.
+    #[test]
+    fn a_release_rename_in_the_park_over_a_torn_last_write_keeps_the_renamed_run() {
+        let parked = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 4, b"segments");
+            release(&mut store, &frames, 4);
+            let (seven, _) = frame(7, 0x7, b"torn");
+            park_at(&disk, 5, None);
+            park_raw(
+                &disk,
+                7,
+                &[&[0; 512][..], &seven[..seven.len() - 1]].concat(),
+            );
+            let op = DiskOp::Superblock(based(6, 0x6));
+            assert_eq!(store.run(op), DiskDone::Done);
+            drop(store);
+            disk.crash();
+            disk
+        };
+        let empty = DiskDone::Read(Some(Bytes::new()));
+        for stop in 0.. {
+            let disk = parked(1665);
+            let through = started(&disk, stop);
+            disk.crash();
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(found_as(&found), vec![(7, false, false)], "stop {stop}");
+            assert_eq!(parked_bytes(&disk, 5), None, "stop {stop}");
+            assert_eq!(
+                parked_bytes(&disk, 7),
+                Some(park::entry(None)),
+                "stop {stop}"
+            );
+            assert_eq!(store.run(DiskOp::Read { first: 7 }), empty, "stop {stop}");
+            assert_eq!(store.run(DiskOp::Read { first: 8 }), empty, "stop {stop}");
+            drop(store);
+            disk.crash();
+            let (_, again, _) = boot(&disk);
+            assert_eq!(
+                found_as(&again),
+                vec![(7, false, false)],
+                "stop {stop} again"
+            );
+            if through {
+                break;
+            }
+        }
+    }
+
+    /// When a parked batch with a header stands in for the segments' open
+    /// last batch, reads inside or past it answer none (not unknown bytes),
+    /// and a reader stops cleanly at the gap after it and reports damage at
+    /// a later headerless parked batch by that batch's own position.
+    #[test]
+    fn reads_and_readers_past_a_parked_batch_hiding_an_open_end_report_nothing_there() {
+        let disk = formatted(1666);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 1, b"first");
+        let parent = check_batch(&frames[0]).unwrap().hash();
+        let (two, _) = batch(2, parent, &[&b"two"[..], &b"three"[..]]);
+        let op = DiskOp::Append {
+            first: 2,
+            frame: two.clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        let (_, at, units) = place(&store, 2);
+        drop(store);
+        for unit in [at, at + units] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        park_at(&disk, 2, Some(&two));
+        park_at(&disk, 5, None);
+        disk.crash();
+        let (mut store, found, _) = boot_n(&disk, 12);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, true, true), (5, false, false)]
+        );
+        let empty = Some(Bytes::new());
+        assert_eq!(
+            store.run(DiskOp::Read { first: 2 }),
+            DiskDone::Read(Some(two.clone()))
+        );
+        assert_eq!(store.run(DiskOp::Read { first: 3 }), DiskDone::Read(None));
+        assert_eq!(store.run(DiskOp::Read { first: 4 }), DiskDone::Read(None));
+        assert_eq!(
+            store.run(DiskOp::Read { first: 5 }),
+            DiskDone::Read(empty.clone())
+        );
+        assert_eq!(store.run(DiskOp::Read { first: 6 }), DiskDone::Read(empty));
+        let mut reader = store.reader();
+        let mut expected = records_of(&frames);
+        expected.extend(records_of(&[two]));
+        assert_eq!(read(&mut reader, 1, 10).unwrap(), (expected, 4));
+        assert_eq!(read(&mut reader, 4, 1).unwrap(), (Vec::new(), 4));
+        assert!(matches!(
+            read(&mut reader, 5, 1),
+            Err(LogError::Corrupt { lsn: Lsn(5), .. })
+        ));
+    }
+
     #[test]
     fn a_whole_frame_written_where_another_batch_lies_is_damage_and_not_a_log_a_crash_cannot_leave()
     {
