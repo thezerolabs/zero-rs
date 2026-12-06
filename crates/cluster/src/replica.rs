@@ -231,7 +231,16 @@ enum Pending {
         header: BatchHeader,
         view: u64,
     },
+    /// A batch to be written over a headerless batch held past the log's
+    /// head on an unanchored replica, asked for in `view`.
+    OverwritePast {
+        header: BatchHeader,
+        frame: Bytes,
+        view: u64,
+    },
     Truncate,
+    /// A range removal of batches starting inside `first..=last`.
+    Remove,
     /// A read, to look for damage or to serve the batch to a peer.
     Read {
         first: u64,
@@ -440,6 +449,35 @@ struct Dvc {
     whole: bool,
 }
 
+/// Whether the followed log's chain hash at the recorded commit point has
+/// been checked during this unanchored recovery run.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CommitCheck {
+    Pending,
+    Passed,
+    Failed,
+}
+
+/// Values recorded by the distrusted non-recovering superblock that this
+/// start replaced with a recovering one. Kept only in memory so the
+/// recovering superblock on disk holds zeros for views.
+#[derive(Copy, Clone, Debug)]
+struct Recorded {
+    log_view: u64,
+    commit: u64,
+    commit_hash: u64,
+    check: CommitCheck,
+    low_view_noted: bool,
+}
+
+/// A batch kept on disk past the log's head while an unanchored replica
+/// judges each batch against its primary's log.
+#[derive(Clone, Debug)]
+struct PastEntry {
+    found: Found,
+    written: u64,
+}
+
 /// A replica asking its peers whether they have stopped hearing from the
 /// primary too, before it raises its view.
 #[derive(Copy, Clone, Debug)]
@@ -596,7 +634,12 @@ fn whole(batches: &[Found], base: u64, base_hash: Option<u64>) -> (usize, Option
         };
         if wrong.is_some() {
             let mut kept = i;
-            while kept > 0 && batches[kept - 1].header.is_none() {
+            while kept > 0
+                && (batches[kept - 1].header.is_none()
+                    || batches[kept - 1]
+                        .header
+                        .is_some_and(|h| h.last().0 >= b.first))
+            {
                 kept -= 1;
             }
             return (kept, wrong);
@@ -810,6 +853,12 @@ pub struct Replica {
     snap_sent: Vec<Option<(u64, u64)>>,
     /// The snapshot being received.
     transfer: Option<Transfer>,
+    /// Batches kept on disk past `log.head()` on an unanchored replica until
+    /// judged against the primary's headers.
+    past: BTreeMap<u64, PastEntry>,
+    /// In-memory record of the distrusted non-recovering superblock replaced
+    /// at start, cleared once anchored.
+    recorded: Option<Recorded>,
     counters: Counters,
 }
 
@@ -834,6 +883,17 @@ impl Replica {
         out: &mut Vec<Output>,
     ) -> Result<Replica, BootError> {
         config.check().map_err(BootError)?;
+        if !boot.repairs {
+            return Err(BootError("the store cannot repair a log in the middle"));
+        }
+        if boot.batches.first().is_some_and(|b| b.first == 0)
+            || boot.batches.windows(2).any(|w| w[0].first >= w[1].first)
+        {
+            return Err(BootError("the log's batches do not follow each other"));
+        }
+        if boot.batches.iter().any(|b| b.header.is_none() && b.intact) {
+            return Err(BootError("an intact batch has no header"));
+        }
         let n = config.replicas as usize;
         // Beside a superblock it cannot trust, a log whose release a crash
         // cut short starts where what it kept of its files follows on; one
@@ -923,6 +983,8 @@ impl Replica {
             slots: vec![Slot::Empty; n],
             snap_sent: vec![None; n],
             transfer: None,
+            past: BTreeMap::new(),
+            recorded: None,
             counters: Counters::default(),
             cfg: config,
         };
@@ -1019,25 +1081,49 @@ impl Replica {
                 if damaged || cut {
                     r.counters.distrusted_logs += 1;
                 }
+                if let Some(sb) = boot.superblock.filter(|sb| !sb.recovering) {
+                    let check = if sb.commit_lsn.0 == base {
+                        CommitCheck::Passed
+                    } else {
+                        CommitCheck::Pending
+                    };
+                    r.recorded = Some(Recorded {
+                        log_view: sb.view,
+                        commit: sb.commit_lsn.0,
+                        commit_hash: sb.commit_chain_hash,
+                        check,
+                        low_view_noted: false,
+                    });
+                }
+                for b in &found[kept..] {
+                    let normalized = match b.header {
+                        Some(h) if h.first.0 != b.first => Found {
+                            first: b.first,
+                            header: None,
+                            intact: false,
+                        },
+                        _ => b.clone(),
+                    };
+                    r.past.insert(
+                        b.first,
+                        PastEntry {
+                            found: normalized,
+                            written: 0,
+                        },
+                    );
+                }
                 if skip > 0 && skip == boot.batches.len() {
                     // No batch says where the log starts: every one goes.
                     r.issue(DiskOp::Truncate { after: 0 }, Pending::Truncate, out);
-                } else if (skip > 0 || base > 0 || damaged || cut) && r.write_superblock(out) {
-                    if skip > 0 {
-                        // Where the log starts is recorded before the files
-                        // of the batches left out go, so that no start finds
-                        // them again, and every start knows where it starts.
-                        r.issue(DiskOp::Release { upto: base }, Pending::Release, out);
-                        r.releasing = true;
-                    }
-                    if cut {
-                        // What followed the first batch a crash cannot have
-                        // left goes: the batches the log takes from its
-                        // primary are appended after its head.
-                        let after = r.log.head();
-                        r.issue(DiskOp::Truncate { after }, Pending::Truncate, out);
-                        r.counters.truncated += (found.len() - kept) as u64;
-                    }
+                } else if (skip > 0 || base > 0 || damaged || cut)
+                    && r.write_superblock(out)
+                    && skip > 0
+                {
+                    // Where the log starts is recorded before the files
+                    // of the batches left out go, so that no start finds
+                    // them again, and every start knows where it starts.
+                    r.issue(DiskOp::Release { upto: base }, Pending::Release, out);
+                    r.releasing = true;
                 }
                 r.begin_recovery(now, out);
             }
@@ -1290,7 +1376,7 @@ impl Replica {
             return;
         }
         match op {
-            Pending::Write | Pending::Truncate => self.writes -= 1,
+            Pending::Write | Pending::Truncate | Pending::Remove => self.writes -= 1,
             Pending::Overwrite { header, view } => {
                 self.writes -= 1;
                 // Only the store's word that the batch there is another
@@ -1298,6 +1384,20 @@ impl Replica {
                 match done {
                     DiskDone::Done => self.written_over(now, header, view, true, out),
                     DiskDone::Refused => self.written_over(now, header, view, false, out),
+                    _ => self.counters.anomalies += 1,
+                }
+            }
+            Pending::OverwritePast {
+                header,
+                frame,
+                view,
+            } => {
+                self.writes -= 1;
+                match done {
+                    DiskDone::Done => self.written_over_past(now, header, frame, view, true, out),
+                    DiskDone::Refused => {
+                        self.written_over_past(now, header, frame, view, false, out)
+                    }
                     _ => self.counters.anomalies += 1,
                 }
             }
@@ -1437,6 +1537,9 @@ impl Replica {
         };
         self.counters.released += gone as u64;
         self.forget_released();
+        if let Some(hash) = self.log.base_hash() {
+            self.advance_recorded(upto, hash);
+        }
         // A catch-up that stands below the new start goes on from it, as it
         // does when a snapshot moves the start. What was released is
         // committed, so this log equals its source's up to there, and the
@@ -1671,6 +1774,7 @@ impl Replica {
             Status::Normal if self.is_primary() => true,
             Status::Normal => {
                 self.log_view == self.view
+                    && self.past.is_empty()
                     && self.sync.as_ref().is_some_and(|s| {
                         s.want.is_empty() && s.matched == self.log.head() && s.matched >= s.goal
                     })
@@ -2006,7 +2110,11 @@ impl Replica {
         self.next_seq += 1;
         if matches!(
             pending,
-            Pending::Write | Pending::Truncate | Pending::Overwrite { .. }
+            Pending::Write
+                | Pending::Truncate
+                | Pending::Remove
+                | Pending::Overwrite { .. }
+                | Pending::OverwritePast { .. }
         ) {
             self.writes += 1;
         }
@@ -2110,10 +2218,174 @@ impl Replica {
         self.remember(first, h.hash(), frame);
     }
 
+    fn recorded_commit(&self) -> u64 {
+        self.recorded
+            .filter(|rec| rec.check == CommitCheck::Pending)
+            .map_or(0, |rec| rec.commit)
+    }
+
+    fn commit_check_failed(&self) -> bool {
+        self.recorded
+            .is_some_and(|rec| rec.check == CommitCheck::Failed)
+    }
+
+    /// Checks the chain hash at the recorded commit point once `matched` first
+    /// reaches or passes it, before `follow_commit` or any subsequent release.
+    fn check_recorded(&mut self, out: &mut Vec<Output>) {
+        let Some(matched) = self.sync.as_ref().map(|s| s.matched) else {
+            return;
+        };
+        let Some(rec) = self.recorded.as_mut() else {
+            return;
+        };
+        if rec.check != CommitCheck::Pending || matched < rec.commit {
+            return;
+        }
+        let c = rec.commit;
+        let h = rec.commit_hash;
+        if self.log.hash_at(c) == Some(h) {
+            rec.check = CommitCheck::Passed;
+            if c > self.commit {
+                self.set_commit(c, out);
+            }
+        } else {
+            rec.check = CommitCheck::Failed;
+            self.counters.anomalies += 1;
+        }
+    }
+
+    /// Advances the recorded commit point when a snapshot install or release
+    /// moves the log's base to or past it.
+    fn advance_recorded(&mut self, base: u64, base_hash: u64) {
+        let Some(rec) = self.recorded.as_mut() else {
+            return;
+        };
+        if rec.check == CommitCheck::Pending && base >= rec.commit {
+            rec.commit = base;
+            rec.commit_hash = base_hash;
+            rec.check = CommitCheck::Passed;
+        }
+    }
+
+    /// Removes every entry of `self.past` whose first position lies in
+    /// `first..=last`.
+    fn drop_past_range(&mut self, first: u64, last: u64) {
+        if first > last || self.past.is_empty() {
+            return;
+        }
+        let keys: Vec<u64> = self.past.range(first..=last).map(|(&k, _)| k).collect();
+        for k in keys {
+            self.past.remove(&k);
+        }
+    }
+
+    /// Moves every batch of `self.log` starting after `after` into `self.past`
+    /// without issuing any disk operation.
+    fn move_tail_to_past(&mut self, after: u64) {
+        if self.log.head() <= after {
+            return;
+        }
+        let from = self.log.index_after(after);
+        let moved: Vec<(u64, PastEntry)> = self
+            .log
+            .entries()
+            .range(from..)
+            .filter(|e| e.first > after && !(self.log.is_joined(e.first) && e.first > after + 1))
+            .map(|e| {
+                (
+                    e.first,
+                    PastEntry {
+                        found: Found {
+                            first: e.first,
+                            header: e.header,
+                            intact: e.intact,
+                        },
+                        written: e.written,
+                    },
+                )
+            })
+            .collect();
+        let _ = self.log.truncate_after(after);
+        self.held = self.held.min(self.log.head());
+        for (first, entry) in moved {
+            self.past.insert(first, entry);
+        }
+        self.fetch
+            .retain(|&first, f| f.kind == Kind::Append || first <= after);
+        self.repairs.retain(|&first, _| first <= after);
+    }
+
+    /// Cuts the log after `after`. On an anchored replica this is
+    /// [`Self::truncate`]. On an unanchored replica entries at or below the
+    /// recorded commit point, entries at or past the first headerless batch or
+    /// chain break, and everything in `self.past` stay on disk to be judged
+    /// against the followed log's headers.
+    fn cut_after(&mut self, after: u64, out: &mut Vec<Output>) {
+        if self.anchored {
+            self.truncate(after, out);
+            return;
+        }
+        if self.commit_check_failed() {
+            return;
+        }
+        if after < self.commit {
+            self.counters.anomalies += 1;
+            return;
+        }
+        if self.log.head() <= after {
+            return;
+        }
+        if after < self.recorded_commit() {
+            self.move_tail_to_past(after);
+            return;
+        }
+        let from = self.log.index_after(after);
+        let mut prev_hash = self.log.hash_at(after);
+        let mut cut_count = 0usize;
+        let mut cut_last = after;
+        for e in self.log.entries().range(from..) {
+            let Some(h) = e.header else {
+                break;
+            };
+            if prev_hash != Some(h.parent) {
+                break;
+            }
+            prev_hash = Some(h.hash());
+            cut_last = e.last;
+            cut_count += 1;
+        }
+        if cut_count == 0 {
+            self.move_tail_to_past(after);
+            return;
+        }
+        let total_tail = self.log.len() - from;
+        if cut_count < total_tail {
+            self.move_tail_to_past(cut_last);
+        }
+        let removed = self.log.truncate_after(after);
+        self.held = self.held.min(self.log.head());
+        self.counters.truncated += removed as u64;
+        if self.past.is_empty() {
+            self.issue(DiskOp::Truncate { after }, Pending::Truncate, out);
+        } else {
+            self.issue(
+                DiskOp::Remove {
+                    first: after + 1,
+                    last: cut_last,
+                },
+                Pending::Remove,
+                out,
+            );
+        }
+        self.fetch
+            .retain(|&first, f| f.kind == Kind::Append || first <= after);
+        self.repairs.retain(|&first, _| first <= after);
+    }
+
     /// Removes the batches after `after`. Never at or below the commit
     /// point (D316).
     fn truncate(&mut self, after: u64, out: &mut Vec<Output>) {
-        if after < self.commit {
+        if after < self.commit || (!self.anchored && after < self.recorded_commit()) {
             self.counters.anomalies += 1;
             return;
         }
@@ -2210,6 +2482,7 @@ impl Replica {
     /// above the commit point.
     fn clean(&self) -> bool {
         self.writes == 0
+            && self.past.is_empty()
             && self.log.unknown().is_empty()
             && self.log.faulty().range(self.commit + 1..).next().is_none()
     }
@@ -2639,14 +2912,32 @@ impl Replica {
         if self.log.base_hash().is_none() {
             return;
         }
-        let m = s.matched;
+        self.check_recorded(out);
+        if self
+            .recorded
+            .is_some_and(|rec| rec.check != CommitCheck::Passed)
+        {
+            return;
+        }
+        let Some(m) = self.sync.as_ref().map(|s| s.matched) else {
+            return;
+        };
+        if self.past.range(..=m).next().is_some() {
+            return;
+        }
+        if !self.past.is_empty() {
+            self.counters.truncated += self.past.len() as u64;
+            self.past.clear();
+        }
         if self.log.head() > m {
             self.truncate(m, out);
         } else {
-            // Drain any parked batches at or below the matched head before
-            // the superblock that anchors this view.
+            // Drain any parked batches at or below the matched head and remove
+            // any uncompared entries past it before the superblock that
+            // anchors this view.
             self.issue(DiskOp::Truncate { after: m }, Pending::Truncate, out);
         }
+        self.recorded = None;
         self.log_view = self.view;
         self.write_superblock(out);
     }
@@ -3206,6 +3497,15 @@ impl Replica {
         if v != top {
             return;
         }
+        if let Some(rec) = self.recorded.as_mut()
+            && top < rec.log_view
+        {
+            if !rec.low_view_noted {
+                rec.low_view_noted = true;
+                self.counters.anomalies += 1;
+            }
+            return;
+        }
         // It writes no superblock yet: it is not anchored until it has
         // brought its log into line with the primary's (D311).
         self.view = top;
@@ -3321,10 +3621,27 @@ impl Replica {
                 .fetch
                 .get(&(after + 1))
                 .is_some_and(|f| f.kind == Kind::Overwrite { view });
-            let writing = self.ops.iter().any(
-                |(_, p)| matches!(p, Pending::Overwrite { header, .. } if header.first.0 == after + 1),
-            );
-            if asked || writing {
+            let writing = self.ops.iter().any(|(_, p)| {
+                matches!(
+                    p,
+                    Pending::Overwrite { header, .. } | Pending::OverwritePast { header, .. }
+                        if header.first.0 == after + 1
+                )
+            });
+            let wait_past = after == head
+                && !self.past.is_empty()
+                && self.log.entries().back().is_some_and(|e| !e.intact)
+                && self
+                    .past
+                    .get(&(head + 1))
+                    .is_some_and(|p| p.found.header.is_none());
+            if asked || writing || wait_past {
+                return;
+            }
+            if self
+                .recorded
+                .is_some_and(|rec| rec.check == CommitCheck::Failed)
+            {
                 return;
             }
             s.asked = Some((after, now));
@@ -3375,16 +3692,31 @@ impl Replica {
                 self.counters.anomalies += 1;
                 return;
             }
+            if !self.anchored {
+                if self.commit_check_failed() {
+                    return;
+                }
+                if !self.past.is_empty() && self.log.entries().back().is_some_and(|e| !e.intact) {
+                    return;
+                }
+            }
             let Some(frame) = self.arrived.remove(&first) else {
                 return;
             };
+            if !self.anchored {
+                let last = h.last().0;
+                self.drop_past_range(first, last);
+                self.issue(DiskOp::Remove { first, last }, Pending::Remove, out);
+            }
             self.append(h, frame, out);
             let Some(s) = self.sync.as_mut() else {
                 return;
             };
             s.want.pop_front();
             s.matched = h.last().0;
-            if s.exact {
+            let exact = s.exact;
+            self.check_recorded(out);
+            if exact {
                 self.wait_on(now);
             }
         }
@@ -3431,6 +3763,7 @@ impl Replica {
     /// has shown so far. Returns false if it cannot be taken, or not yet.
     fn take_header(&mut self, now: Nanos, h: BatchHeader, out: &mut Vec<Output>) -> bool {
         let first = h.first.0;
+        let last = h.last().0;
         let Some((want_empty, matched, source)) = self
             .sync
             .as_ref()
@@ -3444,24 +3777,24 @@ impl Replica {
                 return false;
             };
             let e = self.log.get(i);
-            if e.last == h.last().0 && e.hash == Some(h.hash()) {
+            if e.last == last && e.hash == Some(h.hash()) {
                 // The same batch, faulty or not: a faulty one is repaired
                 // in place.
                 if e.header.is_none() {
                     self.log.learn(i, h.hash(), Some(h));
                 }
-                self.matched_to(h);
+                self.matched_to(h, out);
                 return true;
             }
             if e.last <= self.commit {
-                if e.hash.is_none() && e.last == h.last().0 {
+                if e.hash.is_none() && e.last == last {
                     // A committed batch whose chain hash was lost: the
                     // source's is the committed one.
                     self.log.learn(i, h.hash(), Some(h));
-                    self.matched_to(h);
+                    self.matched_to(h, out);
                     return true;
                 }
-                if e.header.is_none() && !e.intact && h.last().0 < e.last {
+                if e.header.is_none() && !e.intact && last < e.last {
                     // A store that tells where a batch starts only by its
                     // header reports neighbouring batches that lost theirs
                     // as one. All of it is committed, so the source's batch
@@ -3480,7 +3813,7 @@ impl Replica {
                     }
                     self.repairs.remove(&first);
                     self.counters.splits += 1;
-                    self.matched_to(h);
+                    self.matched_to(h, out);
                     return true;
                 }
                 // A committed batch that differs from the source's.
@@ -3500,26 +3833,113 @@ impl Replica {
                 self.ask_over(now, first, h.hash(), source, out);
                 return false;
             }
+            if self.commit_check_failed() {
+                return false;
+            }
             // It is shown to differ from the source's batch, so it is not
             // committed: the source's log holds every committed batch
             // (D316).
-            self.truncate(matched, out);
+            self.cut_after(matched, out);
+        }
+        if !self.past.is_empty() {
+            let has_overlap = self.past.range(first..=last).next().is_some();
+            if !want_empty {
+                if has_overlap {
+                    // Wait until earlier wanted batches are appended so that
+                    // entries in `self.past` are judged right after the head.
+                    return false;
+                }
+                if self.commit_check_failed() {
+                    return false;
+                }
+            } else if first == self.log.head() + 1 {
+                let at_first = self.past.get(&first).cloned();
+                let strays = first < last && self.past.range((first + 1)..=last).next().is_some();
+                match at_first {
+                    Some(entry)
+                        if entry
+                            .found
+                            .header
+                            .is_some_and(|eh| eh.last().0 == last && eh.hash() == h.hash()) =>
+                    {
+                        if (strays && (self.commit_check_failed() || !self.room()))
+                            || self.log.len() >= self.cfg.max_batches
+                        {
+                            return false;
+                        }
+                        let mut written = entry.written;
+                        if strays {
+                            if self.log.entries().back().is_some_and(|e| !e.intact) {
+                                return false;
+                            }
+                            let seq = self.issue(
+                                DiskOp::Remove {
+                                    first: first + 1,
+                                    last,
+                                },
+                                Pending::Remove,
+                                out,
+                            );
+                            written = written.max(seq);
+                        }
+                        self.drop_past_range(first, last);
+                        self.log.push(Entry {
+                            first,
+                            last,
+                            hash: Some(h.hash()),
+                            header: Some(h),
+                            intact: entry.found.intact,
+                            written,
+                            total: 0,
+                        });
+                        self.matched_to(h, out);
+                        return true;
+                    }
+                    Some(entry) if entry.found.header.is_none() => {
+                        if self.commit_check_failed() {
+                            return false;
+                        }
+                        let next_after = last
+                            .checked_add(1)
+                            .and_then(|after| self.past.range(after..).next().map(|(&k, _)| k));
+                        let exact_place =
+                            next_after.is_none_or(|next| last.checked_add(1) == Some(next));
+                        if exact_place {
+                            if self.log.entries().back().is_some_and(|e| !e.intact) {
+                                return false;
+                            }
+                            self.ask_over(now, first, h.hash(), source, out);
+                            return false;
+                        }
+                    }
+                    Some(_) | None => {
+                        if self.commit_check_failed() {
+                            return false;
+                        }
+                    }
+                }
+            } else if has_overlap || self.commit_check_failed() {
+                return false;
+            }
+        } else if self.commit_check_failed() {
+            return false;
         }
         let Some(s) = self.sync.as_mut() else {
             return false;
         };
         s.want.push_back(h);
-        s.shown = h.last().0;
+        s.shown = last;
         s.shown_hash = h.hash();
         true
     }
 
-    fn matched_to(&mut self, h: BatchHeader) {
+    fn matched_to(&mut self, h: BatchHeader, out: &mut Vec<Output>) {
         if let Some(s) = self.sync.as_mut() {
             s.matched = h.last().0;
             s.shown = h.last().0;
             s.shown_hash = h.hash();
         }
+        self.check_recorded(out);
     }
 
     /// Whether batch `i` of this log, which starts where `h` starts and is
@@ -3546,9 +3966,13 @@ impl Replica {
     /// Whether the store has in hand a batch to write over the batch that
     /// starts at `first`.
     fn writing_over(&self, first: u64) -> bool {
-        self.ops
-            .iter()
-            .any(|(_, p)| matches!(p, Pending::Overwrite { header, .. } if header.first.0 == first))
+        self.ops.iter().any(|(_, p)| {
+            matches!(
+                p,
+                Pending::Overwrite { header, .. } | Pending::OverwritePast { header, .. }
+                    if header.first.0 == first
+            )
+        })
     }
 
     /// Asks `peer` for the batch with chain hash `hash`, which the log
@@ -3611,7 +4035,11 @@ impl Replica {
         }
         if !done {
             if view == self.view {
-                self.truncate(first - 1, out);
+                if self.anchored {
+                    self.truncate(first - 1, out);
+                } else {
+                    self.move_tail_to_past(first - 1);
+                }
             }
             return;
         }
@@ -3629,6 +4057,61 @@ impl Replica {
         self.counters.repaired += 1;
         if self.sync.as_ref().is_some_and(|s| s.exact) {
             self.wait_on(now);
+        }
+    }
+
+    /// The store answered an in-place overwrite of a headerless entry held in
+    /// `self.past`. On refusal inside the same view (when the store proves the
+    /// headerless run ended earlier or cannot split an overflowing frame),
+    /// falls back to removing `first..=last` and appending the fetched frame.
+    fn written_over_past(
+        &mut self,
+        now: Nanos,
+        h: BatchHeader,
+        frame: Bytes,
+        view: u64,
+        done: bool,
+        out: &mut Vec<Output>,
+    ) {
+        let first = h.first.0;
+        let last = h.last().0;
+        if self.anchored
+            || first != self.log.head() + 1
+            || self.log.hash_at(first - 1) != Some(h.parent)
+            || !self
+                .past
+                .get(&first)
+                .is_some_and(|p| p.found.header.is_none())
+        {
+            return;
+        }
+        if done {
+            self.past.remove(&first);
+            self.log.push(Entry {
+                first,
+                last,
+                hash: Some(h.hash()),
+                header: Some(h),
+                intact: true,
+                written: self.done_seq,
+                total: 0,
+            });
+            self.remember(first, h.hash(), frame);
+            self.counters.repaired += 1;
+        } else if view == self.view && !self.commit_check_failed() {
+            self.drop_past_range(first, last);
+            self.issue(DiskOp::Remove { first, last }, Pending::Remove, out);
+            self.append(h, frame, out);
+        } else {
+            return;
+        }
+        if view == self.view
+            && self.sync.as_ref().is_some_and(|s| {
+                s.want.is_empty() && s.shown == first - 1 && s.shown_hash == h.parent
+            })
+        {
+            self.matched_to(h, out);
+            self.drain_early(now, out);
         }
     }
 
@@ -3764,6 +4247,7 @@ impl Replica {
                     s.shown = base;
                     s.shown_hash = base_hash;
                 }
+                self.check_recorded(out);
             } else if want_empty && self.would_refuse(base) {
                 let (floor, hash) = self.floor_above(base);
                 if let Some(s) = self.sync.as_mut() {
@@ -3772,6 +4256,7 @@ impl Replica {
                     s.shown_hash = hash;
                     s.asked = None;
                 }
+                self.check_recorded(out);
             } else {
                 self.want_snapshot(now, from, base);
             }
@@ -4028,7 +4513,7 @@ impl Replica {
                 // anomaly.
                 if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
                     self.fetch.remove(&first);
-                    self.truncate(first - 1, out);
+                    self.cut_after(first - 1, out);
                     return;
                 }
                 if !self.room() {
@@ -4039,6 +4524,61 @@ impl Replica {
                 self.drain_repairs(out);
             }
             Kind::Overwrite { view } => {
+                if !self.anchored
+                    && first == self.log.head() + 1
+                    && self
+                        .past
+                        .get(&first)
+                        .is_some_and(|p| p.found.header.is_none())
+                {
+                    let last = h.last().0;
+                    let next_after = last
+                        .checked_add(1)
+                        .and_then(|after| self.past.range(after..).next().map(|(&k, _)| k));
+                    let exact_place =
+                        next_after.is_none_or(|next| last.checked_add(1) == Some(next));
+                    let fits = !self.commit_check_failed()
+                        && self.log.hash_at(first - 1) == Some(h.parent)
+                        && exact_place
+                        && !self.writing_over(first);
+                    if !fits {
+                        self.fetch.remove(&first);
+                        return;
+                    }
+                    if !self.room()
+                        || self.log.len() >= self.cfg.max_batches
+                        || self.log.entries().back().is_some_and(|e| !e.intact)
+                    {
+                        return;
+                    }
+                    self.fetch.remove(&first);
+                    if first < last {
+                        self.drop_past_range(first + 1, last);
+                        self.issue(
+                            DiskOp::Remove {
+                                first: first + 1,
+                                last,
+                            },
+                            Pending::Remove,
+                            out,
+                        );
+                    }
+                    self.held = self.held.min(first - 1);
+                    let op = DiskOp::Overwrite {
+                        first,
+                        frame: frame.clone(),
+                    };
+                    self.issue(
+                        op,
+                        Pending::OverwritePast {
+                            header: h,
+                            frame,
+                            view,
+                        },
+                        out,
+                    );
+                    return;
+                }
                 // Still the batch that could not be read, above the commit
                 // point, after a batch the frame chains onto: anything else
                 // has been judged since, and the frame is not for it.
@@ -4092,7 +4632,7 @@ impl Replica {
             }
             if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
                 self.repairs.remove(&first);
-                self.truncate(first - 1, out);
+                self.cut_after(first - 1, out);
                 continue;
             }
             if !self.room() {
@@ -4172,10 +4712,18 @@ impl Replica {
                     .log
                     .starting(first)
                     .is_some_and(|e| !e.intact && e.hash == Some(f.hash)),
-                Some(f) if matches!(f.kind, Kind::Overwrite { .. }) => !self
-                    .log
-                    .starting(first)
-                    .is_some_and(|e| !e.intact && e.header.is_none()),
+                Some(f) if matches!(f.kind, Kind::Overwrite { .. }) => {
+                    let in_log = self
+                        .log
+                        .starting(first)
+                        .is_some_and(|e| !e.intact && e.header.is_none());
+                    let in_past = !self.anchored
+                        && self
+                            .past
+                            .get(&first)
+                            .is_some_and(|p| p.found.header.is_none());
+                    !in_log && !in_past
+                }
                 Some(_) => false,
                 None => continue,
             };
@@ -4532,6 +5080,7 @@ impl Replica {
     /// below the base.
     fn forget_released(&mut self) {
         let base = self.log.base();
+        self.past.retain(|&first, _| first > base);
         self.fetch.retain(|&first, _| first > base);
         self.arrived.retain(|&first, _| first > base);
         self.repairs.retain(|&first, _| first > base);
@@ -4987,9 +5536,39 @@ impl Replica {
             self.counters.anomalies += 1;
             return;
         }
-        // Batches after the base that nothing shows to differ stay, and
-        // then follow it.
-        let kept = !follows && self.keep_after(id.base, id.base_hash);
+        // On an unanchored replica an install cuts nothing on disk: entries
+        // starting past `id.base` move to `self.past` to be judged against the
+        // followed log's headers (unless the log already follows `id.base_hash`
+        // at `id.base`).
+        let kept = if !self.anchored {
+            if !follows {
+                let moved: Vec<(u64, PastEntry)> = self
+                    .log
+                    .entries()
+                    .iter()
+                    .filter(|e| e.first > id.base && !self.log.is_joined(e.first))
+                    .map(|e| {
+                        (
+                            e.first,
+                            PastEntry {
+                                found: Found {
+                                    first: e.first,
+                                    header: e.header,
+                                    intact: e.intact,
+                                },
+                                written: e.written,
+                            },
+                        )
+                    })
+                    .collect();
+                for (first, entry) in moved {
+                    self.past.insert(first, entry);
+                }
+            }
+            true
+        } else {
+            !follows && self.keep_after(id.base, id.base_hash)
+        };
         let gone = self.log.rebase(id.base, id.base_hash);
         if !follows {
             self.held = self.held.min(id.base);
@@ -4997,6 +5576,7 @@ impl Replica {
         self.counters.released += gone as u64;
         self.counters.installed += 1;
         self.forget_released();
+        self.advance_recorded(id.base, id.base_hash);
         if !follows {
             // What was judged against the chain this log held at the base
             // is dropped: what it held after the base, if anything, is cut,
@@ -5411,7 +5991,7 @@ mod tests {
                     intact: true,
                 },
             ],
-            repairs: false,
+            repairs: true,
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
@@ -5491,7 +6071,7 @@ mod tests {
                     intact: true,
                 },
             ],
-            repairs: false,
+            repairs: true,
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
@@ -5542,7 +6122,7 @@ mod tests {
                     intact: true,
                 },
             ],
-            repairs: false,
+            repairs: true,
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");

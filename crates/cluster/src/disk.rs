@@ -21,8 +21,10 @@ use zr_wal::batch::BatchHeader;
 /// One operation for the store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiskOp {
-    /// Append the batch, which starts at `first`, after the last batch of
-    /// the log.
+    /// Append the batch, which starts at `first`, at a position where no
+    /// batch starts: after the last batch of the log, or, on a replica that
+    /// has not anchored, before batches still on disk once whatever started
+    /// inside its positions was removed.
     Append {
         /// The batch's first position.
         first: u64,

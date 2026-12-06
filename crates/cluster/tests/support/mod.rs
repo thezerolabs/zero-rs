@@ -41,6 +41,8 @@ pub struct Store {
     pub pending: VecDeque<DiskOp>,
     /// The `after` of every truncation that removed at least one batch.
     pub truncated: Vec<u64>,
+    /// The `(first, last)` of every range removal carried out.
+    pub removed: Vec<(u64, u64)>,
     /// While set, operations wait.
     pub paused: bool,
     /// Fail the next write or superblock write.
@@ -195,6 +197,7 @@ impl Store {
                 DiskDone::Done
             }
             DiskOp::Remove { first, last } => {
+                self.removed.push((first, last));
                 self.batches.retain(|at, _| !(first..=last).contains(at));
                 DiskDone::Done
             }

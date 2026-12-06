@@ -43,17 +43,21 @@ fn role(g: &Group, i: usize) -> Option<Role> {
 }
 
 /// Whether the disk operations replica `i` was given and has not yet
-/// carried out start with a superblock marked as recovering, and whether
-/// a cut of its log after `after` comes after it, if `after` is given.
+/// carried out start with a superblock marked as recovering, and issue no
+/// boot-time truncation when `after` is `None`.
 fn marks_itself_recovering_first(g: &Group, i: usize, after: Option<u64>) -> bool {
     let pending = &g.nodes[i].store.pending;
     let first_is_mark = matches!(pending.front(), Some(DiskOp::Superblock(s)) if s.recovering);
-    let cut = after.is_none_or(|a| {
-        pending
+    let cut = match after {
+        Some(a) => pending
             .iter()
             .skip(1)
-            .any(|op| *op == DiskOp::Truncate { after: a })
-    });
+            .any(|op| *op == DiskOp::Truncate { after: a }),
+        None => !pending
+            .iter()
+            .skip(1)
+            .any(|op| matches!(op, DiskOp::Truncate { .. })),
+    };
     first_is_mark && cut
 }
 
@@ -90,11 +94,13 @@ fn a_replica_whose_log_lost_a_batch_below_its_commit_point_recovers_from_its_pee
         g.nodes[b].store.batches.remove(&5);
         g.try_start(b).expect("it starts");
         assert_eq!(role(&g, b), Some(Role::Recovering));
-        assert!(marks_itself_recovering_first(&g, b, Some(4)));
+        assert!(marks_itself_recovering_first(&g, b, None));
+        assert!(g.nodes[b].store.batches.contains_key(&6));
         assert!(
             g.run_until(20_000, |g| g.settled()),
             "the group of {n} settles"
         );
+        assert!(g.nodes[b].store.removed.contains(&(5, 5)));
         assert!(!g.nodes[b].store.superblock.unwrap().recovering);
         let more = g.commit_batches(2);
         assert!(g.run_until(1_000, |g| g.settled()));
@@ -113,8 +119,10 @@ fn a_replica_whose_log_lost_a_batch_above_its_commit_point_recovers_from_its_pee
     g.nodes[b].store.batches.remove(&5);
     g.try_start(b).expect("it starts");
     assert_eq!(role(&g, b), Some(Role::Recovering));
-    assert!(marks_itself_recovering_first(&g, b, Some(4)));
+    assert!(marks_itself_recovering_first(&g, b, None));
+    assert!(g.nodes[b].store.batches.contains_key(&6));
     assert!(g.run_until(20_000, |g| g.settled()));
+    assert!(g.nodes[b].store.removed.contains(&(5, 5)));
     all_hold(&g, &committed);
 }
 
@@ -196,7 +204,7 @@ fn a_replica_that_stops_while_it_recovers_from_a_lost_write_starts_again_as_reco
     // the hole is lost.
     g.isolate(b, true);
     g.try_start(b).expect("it starts");
-    assert!(marks_itself_recovering_first(&g, b, Some(4)));
+    assert!(marks_itself_recovering_first(&g, b, None));
     let first = g.nodes[b].store.pending.pop_front().unwrap();
     g.nodes[b].store.pending.clear();
     g.nodes[b].store.pending.push_back(first);
@@ -205,24 +213,26 @@ fn a_replica_that_stops_while_it_recovers_from_a_lost_write_starts_again_as_reco
     assert!(g.nodes[b].store.superblock.unwrap().recovering);
     assert!(
         g.nodes[b].store.batches.contains_key(&6),
-        "the hole is still there"
+        "the batches after the hole stay on disk"
     );
 
-    // It starts again, recovering, and this time cuts its log; and once
-    // more, from the log it cut.
+    // It starts again, recovering, and still keeps every batch past the hole
+    // until it hears from its primary.
     g.try_start(b).expect("it starts again");
     assert_eq!(role(&g, b), Some(Role::Recovering));
     assert_eq!(g.replica(b).counters().distrusted_logs, 1);
     g.run(200);
-    assert!(!g.nodes[b].store.batches.contains_key(&6));
+    assert!(g.nodes[b].store.batches.contains_key(&6));
     g.crash(b);
     g.try_start(b).expect("it starts once more");
     assert_eq!(role(&g, b), Some(Role::Recovering));
-    assert_eq!(g.replica(b).counters().distrusted_logs, 0);
+    assert_eq!(g.replica(b).counters().distrusted_logs, 1);
 
-    // Once it reaches its peers, it catches up.
+    // Once it reaches its peers, it fills the hole without cutting the tail.
     g.isolate(b, false);
     assert!(g.run_until(20_000, |g| g.settled()));
+    assert!(g.nodes[b].store.truncated.is_empty());
+    assert!(g.nodes[b].store.removed.contains(&(5, 5)));
     all_hold(&g, &committed);
 }
 
@@ -241,11 +251,13 @@ fn a_replica_whose_disk_put_a_batch_in_the_place_of_another_recovers_from_its_pe
         g.nodes[b].store.batches.insert(5, six);
         g.try_start(b).expect("it starts");
         assert_eq!(role(&g, b), Some(Role::Recovering));
-        assert!(marks_itself_recovering_first(&g, b, Some(4)));
+        assert!(marks_itself_recovering_first(&g, b, None));
         assert!(
             g.run_until(20_000, |g| g.settled()),
             "the group of {n} settles"
         );
+        assert!(g.nodes[b].store.truncated.is_empty());
+        assert!(g.nodes[b].store.written_over.contains(&5));
         all_hold(&g, &committed);
     }
 }
@@ -260,14 +272,16 @@ fn a_replica_whose_log_holds_a_batch_that_does_not_chain_onto_the_one_before_rec
         .insert(5, stray(5, 99, &[b"of another log"]));
     g.try_start(b).expect("it starts");
     assert_eq!(role(&g, b), Some(Role::Recovering));
-    assert!(marks_itself_recovering_first(&g, b, Some(4)));
+    assert!(marks_itself_recovering_first(&g, b, None));
+    assert!(g.nodes[b].store.batches.contains_key(&6));
     assert!(g.run_until(20_000, |g| g.settled()));
+    assert!(g.nodes[b].store.removed.contains(&(5, 5)));
     all_hold(&g, &committed);
 }
 
 #[test]
-fn a_replica_whose_batch_without_a_header_lies_just_before_a_misplaced_batch_cuts_its_log_before_both()
- {
+fn a_replica_whose_batch_without_a_header_lies_just_before_a_misplaced_batch_keeps_both_for_repair()
+{
     let (mut g, b, committed) = stopped_backup(3, 150, every_commit);
     // The batch at 5 holds a header that names 6. Today's `BatchStore`
     // reports such a header as lost, and the log is then whole, with two
@@ -279,10 +293,18 @@ fn a_replica_whose_batch_without_a_header_lies_just_before_a_misplaced_batch_cut
     g.try_start(b).expect("it starts");
     assert_eq!(role(&g, b), Some(Role::Recovering));
     // Where the batch at 4 ends is known only from where the batch after
-    // it starts, and that batch is not one the log can take: the log is
-    // cut after 3.
-    assert!(marks_itself_recovering_first(&g, b, Some(3)));
+    // it starts, and that batch is not one the log can take: the log stops
+    // at 3 and keeps 4 onward on disk to overwrite in place once the primary
+    // shows their headers.
+    assert!(marks_itself_recovering_first(&g, b, None));
+    assert_eq!(g.replica(b).head(), Lsn(3));
+    assert!(g.nodes[b].store.batches.contains_key(&4));
+    assert!(g.nodes[b].store.batches.contains_key(&5));
+    assert!(g.nodes[b].store.batches.contains_key(&6));
     assert!(g.run_until(20_000, |g| g.settled()));
+    assert!(g.nodes[b].store.truncated.is_empty());
+    assert!(g.nodes[b].store.written_over.contains(&4));
+    assert!(g.nodes[b].store.written_over.contains(&5));
     all_hold(&g, &committed);
 }
 

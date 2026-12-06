@@ -47,9 +47,10 @@ pub enum ClusterRule {
     /// it reported durable, or failed a directory sync. Crashes and the
     /// other faults leave a log that follows on from where the superblock
     /// says it starts and reaches the commit point it records. A replica
-    /// that does not trust its log forgets the views it voted in, and cuts
-    /// what it acknowledged where its batches do not follow each other;
-    /// that is safe only on at most f replicas.
+    /// that does not trust its log forgets the views it voted in, keeps its
+    /// batches on disk, and judges each past the first fault against its
+    /// primary's log before anchoring; that is safe only on at most f
+    /// replicas.
     TrustedLog,
     /// A replica acknowledges a batch to its primary only once its own
     /// store has answered its write of that batch, and of every batch

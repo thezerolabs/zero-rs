@@ -131,6 +131,8 @@ pub struct ReplicaStore {
     answer: Option<DiskDone>,
     /// The cut under way: the last position it keeps.
     cutting: Option<u64>,
+    /// The range removal under way: the first and last positions it removes.
+    removing: Option<(u64, u64)>,
     /// What it began or answered that the check of cuts follows, since
     /// this was last taken.
     steps: Vec<Step>,
@@ -183,6 +185,21 @@ pub(crate) enum Step {
     CutFailed {
         /// The last position it was to keep.
         after: u64,
+    },
+    /// The removal of every batch starting in `first..=last` was answered.
+    Remove {
+        /// The first position of the range removed.
+        first: u64,
+        /// The last position of the range removed.
+        last: u64,
+    },
+    /// The removal of every batch starting in `first..=last` failed on the
+    /// batch store: some or all of those batches may be gone after a crash.
+    RemoveFailed {
+        /// The first position of the range it was to remove.
+        first: u64,
+        /// The last position of the range it was to remove.
+        last: u64,
     },
 }
 
@@ -248,6 +265,7 @@ impl ReplicaStore {
             due: None,
             answer: None,
             cutting: None,
+            removing: None,
             steps: Vec::new(),
             writing_over: false,
             over: false,
@@ -422,6 +440,15 @@ impl ReplicaStore {
                 _ => {}
             }
         }
+        if let Some((first, last)) = self.removing.take() {
+            match (&done, &self.inner) {
+                (DiskDone::Done, _) => self.steps.push(Step::Remove { first, last }),
+                (DiskDone::Failed, Inner::Batches { .. }) => {
+                    self.steps.push(Step::RemoveFailed { first, last });
+                }
+                _ => {}
+            }
+        }
         if done == DiskDone::Failed {
             self.failed_told = true;
             self.queue.clear();
@@ -485,6 +512,7 @@ impl ReplicaStore {
                     });
                 }
                 DiskOp::Truncate { after } => self.cutting = Some(*after),
+                DiskOp::Remove { first, last } => self.removing = Some((*first, *last)),
                 _ => {}
             }
         }
@@ -1132,14 +1160,13 @@ mod tests {
                 200,
             );
             // Step until the append of 2 completes and the tidy piece begins.
-            let mut now = 200;
-            loop {
-                now = s.due().unwrap();
-                if let Some(done) = s.advance(now) {
+            let now = loop {
+                let due = s.due().unwrap();
+                if let Some(done) = s.advance(due) {
                     assert_eq!(done, DiskDone::Done);
-                    break;
+                    break due;
                 }
-            }
+            };
             assert!(s.tidying, "expected background tidy piece to be scheduled");
             (disk, s, now, f4)
         };

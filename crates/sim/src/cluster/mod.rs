@@ -682,6 +682,18 @@ impl Node {
                     let doubt = self.on_disk.range(after.saturating_add(1)..);
                     self.in_doubt.extend(doubt);
                 }
+                Step::Remove { first, last } if first <= last => {
+                    let gone: Vec<u64> = self.on_disk.range(first..=last).copied().collect();
+                    for at in gone {
+                        self.on_disk.remove(&at);
+                        self.cut_off.insert(at);
+                    }
+                }
+                Step::RemoveFailed { first, last } if first <= last => {
+                    let doubt = self.on_disk.range(first..=last);
+                    self.in_doubt.extend(doubt);
+                }
+                Step::Remove { .. } | Step::RemoveFailed { .. } => {}
             }
         }
     }
