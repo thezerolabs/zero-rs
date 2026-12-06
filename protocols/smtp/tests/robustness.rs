@@ -416,7 +416,13 @@ fn a_session_twice_over_gives_the_same_commands() {
     let (_, first) = run([SESSION]);
     let (_, second) = run([SESSION]);
     assert_eq!(first.commands, second.commands);
-    assert!(first.commands.iter().all(|command| command.2.is_some()));
+    // Each carries what its key is derived from, and no key of its own.
+    assert!(
+        first
+            .commands
+            .iter()
+            .all(|command| command.2.0.is_none() && command.2.1.is_some())
+    );
 }
 
 // ---------------------------------------------------------------------

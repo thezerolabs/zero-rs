@@ -4,7 +4,7 @@
 //! gave before seeds, which any client could send as a key of its own; with
 //! no seed it is that key, as it was.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
