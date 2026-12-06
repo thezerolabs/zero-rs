@@ -2005,4 +2005,35 @@ mod tests {
             vec![(1, "follower thread", true), (3, "follower thread", true)]
         );
     }
+
+    /// A shutdown has the followers stop catching up when the partitions'
+    /// grace ends, so that they have the whole margin after it to end in.
+    #[test]
+    fn the_followers_stop_catching_up_when_the_grace_of_the_shutdown_ends() {
+        let grace = Duration::from_millis(1500);
+        let runtime = Runtime::builder(Asked)
+            .memory()
+            .partitions(2)
+            .configure(|cfg| {
+                cfg.follower_threads = 1;
+                cfg.shutdown_grace = grace;
+            })
+            .start()
+            .unwrap();
+        let shared = runtime.shared.clone();
+        let before = Instant::now();
+        runtime.shutdown();
+        let after = Instant::now();
+        let by = *shared
+            .followers_by
+            .get()
+            .expect("the shutdown set when the followers stop catching up");
+        assert!(
+            by >= before + grace && by <= after + grace,
+            "the followers stop catching up {:?} after the call, for a grace of {grace:?} \
+             (the shutdown took {:?})",
+            by.saturating_duration_since(before),
+            after - before
+        );
+    }
 }
