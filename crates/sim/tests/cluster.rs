@@ -3054,3 +3054,153 @@ fn the_rule_on_votes_fires_when_a_start_takes_an_older_state_than_was_relied_on(
         "unmarked: expected NoOlderVote, got {failure}"
     );
 }
+
+#[test]
+fn a_replica_on_segments_that_lost_its_disk_rejoins_and_settles() {
+    let mut cfg = calm_on_segments(89_301, 3, 16);
+    cfg.snapshot_every = 16;
+    cfg.tune = |c| {
+        c.snapshot_chunk = 128;
+        c.snapshot_window = 2;
+        c.release_step = 4;
+        c.max_batches = 1 << 14;
+    };
+    let mut world = started(cfg);
+    let p = world.primary().expect("settled group has a primary");
+    commit_writes(&mut world, p, 40);
+    let before = settle(&mut world);
+    let lost = (p + 1) % 3;
+    world.lose_disk(lost);
+    assert!(world.batch_files(lost).is_empty());
+    world.restart_after(lost, 20 * MS);
+    let q = world.primary().unwrap_or(p);
+    commit_writes(&mut world, q, 10);
+    let after = settle(&mut world);
+    assert!(after.len() >= before.len());
+    rules_kept(&mut world);
+}
+
+#[test]
+fn a_replica_on_segments_repairs_a_middle_gap_and_chain_break_preserving_later_batches() {
+    for chain_break in [false, true] {
+        let seed = if chain_break { 89_305 } else { 89_302 };
+        let mut cfg = calm_on_segments(seed, 3, 16);
+        cfg.tune = |c| c.commit_every = 1;
+        let LogStore::Segments(shape) = cfg.store else {
+            unreachable!()
+        };
+        let mut world = started(cfg);
+        let p = world.primary().expect("settled group has a primary");
+        commit_writes(&mut world, p, 8);
+        let before = settle(&mut world);
+        let b = (p + 1) % 3;
+        let files = world.batch_files(b);
+        assert!(files.len() >= 6, "expected >= 6 batches, got {files:?}");
+        let mid_first = files[2];
+        let mid_last = files[3] - 1;
+        let prev_hash = world
+            .replica(b)
+            .unwrap()
+            .hash_at(Lsn(mid_first - 1))
+            .unwrap();
+        world.crash(b);
+        {
+            let disk = world.disk(b);
+            let (mut store, _, _) = zr_store::segments::SegmentStore::boot(
+                disk.dir(CLUSTER_LOG_DIR),
+                disk.dir(CLUSTER_META_DIR),
+                shape,
+            )
+            .unwrap();
+            assert_eq!(
+                store.run(zr_cluster::DiskOp::Remove {
+                    first: mid_first,
+                    last: mid_last,
+                }),
+                zr_cluster::DiskDone::Done
+            );
+            if chain_break {
+                let mut recs = zr_core::Records::new();
+                for _ in mid_first..=mid_last {
+                    recs.push(b"forked");
+                }
+                let mut raw = Vec::new();
+                zr_wal::batch::encode_batch(&mut raw, Lsn(mid_first), 1, prev_hash, &recs);
+                assert_eq!(
+                    store.run(zr_cluster::DiskOp::Append {
+                        first: mid_first,
+                        frame: raw.into(),
+                    }),
+                    zr_cluster::DiskDone::Done
+                );
+            }
+        }
+        world.restart(b);
+        assert_eq!(settle(&mut world), before, "chain_break={chain_break}");
+        assert_eq!(world.counters(b).anomalies, 0, "chain_break={chain_break}");
+        assert_eq!(world.counters(b).truncated, 0, "chain_break={chain_break}");
+        let park_left: Vec<String> = world
+            .disk(b)
+            .dir(CLUSTER_LOG_DIR)
+            .subdir("park")
+            .unwrap()
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.ends_with(".batch"))
+            .collect();
+        assert!(
+            park_left.is_empty(),
+            "chain_break={chain_break}: park should drain: {park_left:?}"
+        );
+        // Ignore TrustedLog (we injected an uncounted middle-log fault directly).
+        if let Err(failure) = world.check() {
+            assert!(
+                failure.breaks(ClusterRule::TrustedLog),
+                "chain_break={chain_break}: unexpected failure: {failure}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_replica_on_segments_with_an_untrusted_superblock_and_lost_first_segment_header_recovers() {
+    for with_release in [false, true] {
+        let mut cfg = calm_on_segments(if with_release { 89_304 } else { 89_303 }, 3, 16);
+        if with_release {
+            cfg.snapshot_every = 8;
+            cfg.tune = |c| {
+                c.release_step = 4;
+                c.max_batches = 1 << 14;
+            };
+        }
+        let mut world = started(cfg);
+        let p = world.primary().expect("settled group has a primary");
+        commit_writes(&mut world, p, if with_release { 28 } else { 10 });
+        if with_release {
+            released_past(&mut world, usize::MAX, Lsn(8));
+        }
+        let before = settle(&mut world);
+        let b = (p + 1) % 3;
+        world.crash(b);
+        assert!(world.corrupt_superblock(b, 0, 20, 0x01));
+        assert!(world.corrupt_superblock(b, 1, 20, 0x01));
+        let mut segs: Vec<String> = world
+            .disk(b)
+            .dir(CLUSTER_LOG_DIR)
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.ends_with(".rseg"))
+            .collect();
+        segs.sort();
+        assert!(!segs.is_empty());
+        // Corrupt the first segment's header unit (unit 0).
+        assert!(world.disk(b).corrupt(CLUSTER_LOG_DIR, &segs[0], 16, 0x01));
+        world.restart(b);
+        let after = settle(&mut world);
+        assert_eq!(after.last(), before.last());
+        assert_eq!(world.counters(b).anomalies, 0);
+        rules_kept(&mut world);
+    }
+}

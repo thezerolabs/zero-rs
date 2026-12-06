@@ -1677,7 +1677,7 @@ impl SegmentStore {
         let boot = Boot {
             superblock: (trusted && classed.shown).then_some(state),
             batches,
-            repairs: false,
+            repairs: true,
         };
         Ok(Some((store, boot, stats)))
     }
@@ -12433,6 +12433,163 @@ mod tests {
                 assert_eq!(parked_bytes(&disk, 2), None);
                 assert_eq!(parked_bytes(&disk, 3), None);
                 break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_segment_store_reports_repairs_true_on_empty_and_non_empty_logs() {
+        let disk = formatted(1480);
+        let (mut store, found, _) = boot(&disk);
+        assert!(found.repairs);
+        append(&mut store, 3, b"seg");
+        drop(store);
+        let (_, found, _) = boot(&disk);
+        assert!(found.repairs);
+    }
+
+    #[test]
+    fn an_append_into_a_leading_segment_gap_parks_later_batches_and_unparks_cleanly() {
+        let disk = formatted(1481);
+        // 8-unit segments hold one batch each so releasing through 2 deletes
+        // segments 1 and 2 on disk, leaving only batches 3..=5.
+        let (mut store, _, _) = boot_n(&disk, 8);
+        let frames = append(&mut store, 5, b"gap");
+        // Release through 2 so segments hold 3..=5, then reset superblock base
+        // back to 0 (lower-base superblock beside a later log).
+        release(&mut store, &frames, 2);
+        drop(store);
+        let mut sb = Superblock::open(disk.dir(META)).unwrap();
+        sb.write(&SuperblockState {
+            cluster_id: 9,
+            recovering: true,
+            ..SuperblockState::default()
+        })
+        .unwrap();
+        drop(sb);
+        let (mut store, found, _) = boot_n(&disk, 8);
+        assert_eq!(
+            found_as(&found),
+            vec![(3, true, true), (4, true, true), (5, true, true)]
+        );
+        // Appending 1 into the leading gap parks 3..=5 and writes 1 to segments.
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 1,
+                frame: frames[0].clone(),
+            }),
+            DiskDone::Done
+        );
+        assert!(parked_bytes(&disk, 3).is_some());
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 2,
+                frame: frames[1].clone(),
+            }),
+            DiskDone::Done
+        );
+        assert!(drain_tidy(&mut store) > 0);
+        for first in 3..=5 {
+            assert_eq!(parked_bytes(&disk, first), None);
+        }
+        drop(store);
+        let (_, found, _) = boot_n(&disk, 8);
+        assert_eq!(report(&found), want(&frames));
+    }
+
+    #[test]
+    fn a_last_batch_replace_or_overwrite_cut_short_keeps_the_last_batch_single_or_withholds_superblock()
+     {
+        for over in [false, true] {
+            let setup = || {
+                let disk = formatted(if over { 1483 } else { 1482 });
+                let (mut store, _, _) = boot_n(&disk, 16);
+                let (f1, h1) = frame(1, 0, b"one");
+                let (f2, h2) = frame(2, h1, b"two");
+                let (f3, h3) = frame(3, h2, b"three");
+                for (first, f) in [(1, &f1), (2, &f2), (3, &f3)] {
+                    assert_eq!(
+                        store.run(DiskOp::Append {
+                            first,
+                            frame: f.clone(),
+                        }),
+                        DiskDone::Done
+                    );
+                }
+                let sb = SuperblockState {
+                    cluster_id: 9,
+                    view: 1,
+                    voted_view: 1,
+                    commit_lsn: Lsn(if over { 2 } else { 3 }),
+                    commit_chain_hash: if over { h2 } else { h3 },
+                    ..SuperblockState::default()
+                };
+                assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
+                let (seq, a3, u3) = place(&store, 3);
+                drop(store);
+                // Damage header of last batch 3 (and its covering mark for Overwrite).
+                assert!(disk.corrupt(LOG, &segment_file(seq), u64::from(a3) * UNIT + 8, 0x01));
+                if over {
+                    assert!(disk.corrupt(
+                        LOG,
+                        &segment_file(seq),
+                        u64::from(a3 + u3) * UNIT + 8,
+                        0x01
+                    ));
+                }
+                disk.crash();
+                let replacement = if over {
+                    frame(3, h2, &vec![0x33u8; UNIT as usize * 3]).0
+                } else {
+                    f3
+                };
+                (disk, replacement)
+            };
+            for stop in 0.. {
+                let (disk, replacement) = setup();
+                let (mut store, _, _) = boot_n(&disk, 16);
+                let op = if over {
+                    DiskOp::Overwrite {
+                        first: 3,
+                        frame: replacement.clone(),
+                    }
+                } else {
+                    DiskOp::Replace {
+                        first: 3,
+                        frame: replacement.clone(),
+                    }
+                };
+                let mut pending = store.begin(op);
+                let mut done = false;
+                for _ in 0..stop {
+                    if let Some(res) = store.step(&mut pending) {
+                        assert_eq!(res, DiskDone::Done);
+                        done = true;
+                        break;
+                    }
+                    if pending.waiting() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                drop(store);
+                disk.crash();
+                let (_, found, _) = boot_n(&disk, 16);
+                let last_single = found.batches.last().is_some_and(|b| b.first == 3);
+                let withheld =
+                    found.superblock.is_none() || found.superblock.is_some_and(|s| s.recovering);
+                assert!(
+                    last_single || withheld,
+                    "over={over} stop={stop}: trusted sb without single last batch: {found:?}"
+                );
+                if done {
+                    assert!(
+                        found
+                            .batches
+                            .last()
+                            .is_some_and(|b| b.first == 3 && b.intact)
+                    );
+                    break;
+                }
             }
         }
     }
