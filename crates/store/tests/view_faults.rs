@@ -1447,11 +1447,19 @@ fn torn_records(unit: usize) {
         let disk = disk(seed);
         disk.set_write_unit(unit);
         // At a crash every unsynced write is torn: each of its sectors is
-        // kept or lost on its own.
+        // kept or lost on its own. An unpadded journal (unit 1) appends inside
+        // sectors that already hold synced bytes, so scrambling there damages
+        // earlier data instead of leaving a torn tail to cut off.
+        let defaults = Faults::default();
         disk.set_faults(Faults {
             crash_keep: (0, 1),
             crash_tear: (1, 1),
-            ..Faults::default()
+            crash_scramble: if unit == 1 {
+                (0, 1)
+            } else {
+                defaults.crash_scramble
+            },
+            ..defaults
         });
         let mut rng = Rng::new(seed ^ 0x7ea5);
         let mut model = Model::default();

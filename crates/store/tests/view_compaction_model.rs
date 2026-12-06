@@ -158,15 +158,22 @@ fn temp_files(disk: &SimDisk) -> Vec<String> {
         .collect()
 }
 
-/// Creates the journal of `generation` with its header, synced, under its
-/// name. The caller syncs the directory.
-fn create_journal(dir: &dyn Dir, generation: u64) -> io::Result<Box<dyn File>> {
+fn padded_len(len: usize, unit: usize) -> usize {
+    len.next_multiple_of(unit)
+}
+
+/// Creates the journal of `generation` with its header padded to the
+/// directory's write unit, synced, under its name. The caller syncs the
+/// directory.
+fn create_journal(dir: &dyn Dir, generation: u64) -> io::Result<(Box<dyn File>, u64)> {
     let name = journal_name(generation);
+    let mut header = vec![0u8; padded_len(HEADER as usize, dir.write_unit())];
+    header[..8].copy_from_slice(&generation.to_le_bytes());
     let mut file = dir.create(&temp_name(&name))?;
-    file.write_at(0, &generation.to_le_bytes())?;
+    file.write_at(0, &header)?;
     file.sync()?;
     dir.rename(&temp_name(&name), &name)?;
-    Ok(file)
+    Ok((file, header.len() as u64))
 }
 
 /// The base file of the next generation while it is written.
@@ -223,7 +230,10 @@ struct Sketch {
     map: Map,
     generation: u64,
     journal: Box<dyn File>,
+    /// Current padded write offset in `journal`, aligned to the write unit.
     journal_len: u64,
+    /// Unpadded header and record bytes in `journal`, checked against `due`.
+    journal_bytes: u64,
     copying: Option<Copying>,
     /// Whether the last page of a compaction has been written and the
     /// steps that follow it have not all been taken.
@@ -267,31 +277,43 @@ impl Sketch {
                 parts_opened += 1;
             }
         }
-        let (journal, journal_len) = if journals.contains(&generation) {
+        let unit = dir.write_unit();
+        let header_len = padded_len(HEADER as usize, unit);
+        let (journal, journal_len, journal_bytes) = if journals.contains(&generation) {
             let mut file = dir.open(&journal_name(generation))?;
             let bytes = read_all(&*file)?;
             assert!(
-                bytes.len() as u64 >= HEADER && bytes[..8] == generation.to_le_bytes(),
+                bytes.len() >= header_len && bytes[..8] == generation.to_le_bytes(),
                 "a journal that has its name has its header"
             );
-            let mut at = HEADER as usize;
-            while let Some((batch, checkpoint, len)) = decode(&bytes[at..]) {
+            let mut at = header_len;
+            let mut journal_bytes = HEADER;
+            while at < bytes.len() {
+                let Some((batch, checkpoint, len)) = decode(&bytes[at..]) else {
+                    break;
+                };
+                let step = padded_len(len, unit);
+                if at + step > bytes.len() {
+                    break;
+                }
                 assert!(checkpoint >= map.checkpoint);
                 map.apply(&batch, checkpoint);
-                at += len;
+                at += step;
+                journal_bytes += len as u64;
             }
             if at < bytes.len() {
                 // A tail torn by a crash.
                 file.set_len(at as u64)?;
                 file.sync()?;
             }
-            (file, at as u64)
+            (file, at as u64, journal_bytes)
         } else {
             if newest.is_some() {
                 // The base file is durable before the journal has its name.
                 dir.sync()?;
             }
-            (create_journal(&*dir, generation)?, HEADER)
+            let (file, len) = create_journal(&*dir, generation)?;
+            (file, len, HEADER)
         };
         dir.sync()?;
         for &old in bases.range(..generation) {
@@ -308,6 +330,7 @@ impl Sketch {
             generation,
             journal,
             journal_len,
+            journal_bytes,
             copying: None,
             finishing: false,
             spread: 0,
@@ -317,7 +340,7 @@ impl Sketch {
 
     fn commit(&mut self, batch: &Batch, checkpoint: u64) -> io::Result<()> {
         let record = encode(batch, checkpoint);
-        if self.copying.is_none() && self.journal_len >= self.due {
+        if self.copying.is_none() && self.journal_bytes >= self.due {
             let name = temp_name(&base_name(self.generation + 1));
             self.copying = Some(Copying {
                 file: self.dir.create(&name)?,
@@ -338,9 +361,13 @@ impl Sketch {
                 copying.file.sync()?;
             }
         }
-        self.journal.write_at(self.journal_len, &record)?;
+        let record_len = record.len() as u64;
+        let mut padded = record;
+        padded.resize(padded_len(padded.len(), self.dir.write_unit()), 0);
+        self.journal.write_at(self.journal_len, &padded)?;
         self.journal.sync()?;
-        self.journal_len += record.len() as u64;
+        self.journal_len += padded.len() as u64;
+        self.journal_bytes += record_len;
         self.map.apply(batch, checkpoint);
         Ok(())
     }
@@ -358,12 +385,13 @@ impl Sketch {
             .rename(&temp_name(&base_name(next)), &base_name(next))?;
         // The base file is durable before the journal has its name.
         self.dir.sync()?;
-        let journal = create_journal(&*self.dir, next)?;
+        let (journal, journal_len) = create_journal(&*self.dir, next)?;
         self.dir.sync()?;
         let old = self.generation;
         self.generation = next;
         self.journal = journal;
-        self.journal_len = HEADER;
+        self.journal_len = journal_len;
+        self.journal_bytes = HEADER;
         if old > 0 {
             let _ = self.dir.remove(&base_name(old));
         }
@@ -643,7 +671,7 @@ fn a_compaction_ends_although_every_commit_adds_more_than_a_step_ahead_of_it() {
         for key in [2 * commit, 2 * commit + 1] {
             batch.puts.push((key as u8, vec![key as u8; 1000]));
         }
-        let due = store.copying.is_some() || store.journal_len >= DUE;
+        let due = store.copying.is_some() || store.journal_bytes >= DUE;
         store.commit(&batch, commit + 1).expect("commit");
         model.apply(&batch, commit + 1);
         if store.generation > 0 {

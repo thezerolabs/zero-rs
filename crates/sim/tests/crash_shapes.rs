@@ -218,10 +218,15 @@ fn a_log_written_unpadded_goes_on_padded_and_loses_nothing_when_torn_sectors_are
     let all = seeds(23_000, SEEDS);
     let count = all.len() as u64;
     let runs = each(all, |seed| {
-        // Written as logs were before: a write unit of 1, no padding.
+        // Written as logs were before: a write unit of 1, no padding, and no
+        // sector scrambling while the unpadded log is produced.
         let mut world = world(SimConfig {
             write_unit: 1,
             ..cfg(seed)
+        });
+        world.disk().set_faults(Faults {
+            crash_scramble: (0, 1),
+            ..world.disk().faults()
         });
         let mut load = Load::new(Mix::all());
         let before = Plan {
