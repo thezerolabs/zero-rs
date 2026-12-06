@@ -1860,6 +1860,39 @@ mod tests {
         assert_eq!(stats.dropped, 0);
     }
 
+    /// A superblock write whose sync failed leaves a copy the disk may not
+    /// hold. A start on a full disk cannot make the superblock anew, and is
+    /// refused, naming it, rather than give out that copy (D516); once
+    /// there is room, the next start makes it anew and goes on from it.
+    #[test]
+    fn a_start_on_a_full_disk_after_a_superblock_sync_failed_is_refused_until_there_is_room() {
+        let disk = formatted(1320);
+        let (mut store, _, _) = boot(&disk);
+        let state = SuperblockState {
+            cluster_id: 9,
+            view: 2,
+            voted_view: 2,
+            ..SuperblockState::default()
+        };
+        disk.fail_next_syncs_in(META, 1);
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Failed);
+        drop(store);
+        disk.set_room(Some(0));
+        match BatchStore::boot(disk.dir(LOG), disk.dir(META)) {
+            Err(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{e}");
+                assert!(e.to_string().contains("superblock"), "{e}");
+            }
+            Ok(_) => panic!("a start on a full disk gave out a superblock it may not hold"),
+        }
+        disk.set_room(None);
+        let (_, found, _) = boot(&disk);
+        assert_eq!(found.superblock, Some(state));
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert_eq!(found.superblock, Some(state));
+    }
+
     #[test]
     fn a_start_after_a_start_copies_the_last_batch_on_a_full_disk_and_a_first_start_skips_it() {
         let disk = formatted(1310);

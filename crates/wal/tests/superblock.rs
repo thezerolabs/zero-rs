@@ -467,10 +467,12 @@ fn names(disk: &SimDisk) -> Vec<String> {
 
 /// A write whose sync fails leaves the mark beside the file, and the next
 /// open makes the file anew, so that the copy it takes from the cache is on
-/// the disk. On a full disk that open cannot: it writes nothing and leaves
-/// the mark, and the copy it takes may not be on the disk.
+/// the disk. On a full disk that open cannot, and it is refused, with an
+/// error of a full disk that names the superblock, writing nothing and
+/// leaving the mark: it never gives out a copy the disk may not hold. Once
+/// there is room, the next open makes the file anew and goes on.
 #[test]
-fn an_open_after_a_write_whose_sync_failed_makes_the_file_anew_unless_the_disk_is_full() {
+fn an_open_after_a_write_whose_sync_failed_makes_the_file_anew_or_is_refused_until_there_is_room() {
     for full in [false, true] {
         let disk = sim(12);
         // At a crash, and at a failed sync, every write that was not synced
@@ -489,22 +491,27 @@ fn an_open_after_a_write_whose_sync_failed_makes_the_file_anew_unless_the_disk_i
         assert_eq!(names(&disk), [SUPERBLOCK_NAME, SUPERBLOCK_MARK_NAME]);
         if full {
             disk.set_room(Some(0));
+            for _ in 0..2 {
+                match open(&disk) {
+                    Err(LogError::Io(e)) => {
+                        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+                        assert!(e.to_string().contains("superblock"), "{e}");
+                    }
+                    Err(e) => panic!("refused for another reason: {e}"),
+                    Ok(sb) => panic!("opened on a full disk at {:?}", held(&sb)),
+                }
+                assert_eq!(names(&disk), [SUPERBLOCK_NAME, SUPERBLOCK_MARK_NAME]);
+            }
+            // Room is made.
+            disk.set_room(None);
         }
         let sb = open(&disk).unwrap_or_else(|e| panic!("full {full}: {e}"));
-        // Generation 2 reads back from the cache, though the disk does not
-        // have it.
+        // Generation 2 reads back from the cache, and is on the disk now.
         assert_eq!(held(&sb), (2, state(2)), "full {full}");
         drop(sb);
-        if full {
-            assert_eq!(names(&disk), [SUPERBLOCK_NAME, SUPERBLOCK_MARK_NAME]);
-            disk.crash();
-            disk.set_room(None);
-            assert_eq!(held(&open(&disk).unwrap()), (1, state(1)));
-        } else {
-            assert_eq!(names(&disk), [SUPERBLOCK_NAME]);
-            disk.crash();
-            assert_eq!(held(&open(&disk).unwrap()), (2, state(2)));
-        }
+        assert_eq!(names(&disk), [SUPERBLOCK_NAME], "full {full}");
+        disk.crash();
+        assert_eq!(held(&open(&disk).unwrap()), (2, state(2)), "full {full}");
         assert_eq!(names(&disk), [SUPERBLOCK_NAME], "full {full}");
     }
 }
