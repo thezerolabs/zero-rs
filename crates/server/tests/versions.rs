@@ -353,3 +353,130 @@ fn a_v2_client_without_marks_gets_no_tag_12_or_13_under_either_durability() {
         runtime.shutdown();
     }
 }
+
+#[test]
+fn a_client_against_a_server_without_marks_resumes_a_record_cut_in_two_from_its_start() {
+    let listener = std::net::TcpListener::bind(local()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pos = |lsn| zr_core::Position {
+        partition: 0,
+        lsn: zr_core::Lsn(lsn),
+    };
+    let read_msg = |stream: &mut TcpStream,
+                    decoder: &mut FrameDecoder,
+                    buf: &mut Vec<u8>,
+                    at: &mut usize,
+                    len: &mut usize|
+     -> frame::ClientFrame {
+        loop {
+            let mut input = &buf[*at..*len];
+            if let Some(f) = decoder.decode(&mut input).unwrap() {
+                *at = *len - input.len();
+                return frame::ClientFrame::parse(f).unwrap();
+            }
+            *at = 0;
+            *len = stream.read(buf).unwrap();
+            assert!(*len > 0, "unexpected EOF");
+        }
+    };
+    let send_out = |stream: &mut TcpStream, req: u64, reply: Reply| {
+        let mut out = Vec::new();
+        frame::put_outbound(&mut out, &zr_gateway::Outbound::new(req, reply), usize::MAX).unwrap();
+        stream.write_all(&out).unwrap();
+    };
+    let accept_v1 = move |listener: &std::net::TcpListener| {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(PATIENCE)).unwrap();
+        s.set_nodelay(true).unwrap();
+        let mut preface = [0u8; 4];
+        s.read_exact(&mut preface).unwrap();
+        assert_eq!(preface, PREFACE);
+        let mut dec = FrameDecoder::new(Direction::ToServer, FrameLimits::default());
+        let mut buf = vec![0u8; 64 * 1024];
+        let (mut at, mut len) = (0, 0);
+        // Echo the hello ping as a pong, like a version-1 server before the hello.
+        let frame::ClientFrame::Ping(body) =
+            read_msg(&mut s, &mut dec, &mut buf, &mut at, &mut len)
+        else {
+            panic!("expected hello ping");
+        };
+        let mut pong = Vec::new();
+        frame::put_pong(&mut pong, &body).unwrap();
+        s.write_all(&pong).unwrap();
+        (s, dec, buf, at, len)
+    };
+
+    let thread = std::thread::spawn(move || {
+        // First connection: sends only the first push of record 3 as tag 7, then closes.
+        let (mut s1, mut d1, mut b1, mut a1, mut l1) = accept_v1(&listener);
+        let frame::ClientFrame::Message(sub) =
+            read_msg(&mut s1, &mut d1, &mut b1, &mut a1, &mut l1)
+        else {
+            panic!("expected subscribe");
+        };
+        let id = sub.request;
+        send_out(
+            &mut s1,
+            id,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(pos(0)),
+            },
+        );
+        send_out(
+            &mut s1,
+            id,
+            Reply::Push {
+                topic: bytes::Bytes::from_static(b"k"),
+                place: zr_core::Place::whole(pos(3)),
+                body: bytes::Bytes::from_static(b"r3-f0"),
+            },
+        );
+        let _ = s1.shutdown(std::net::Shutdown::Write);
+
+        // Second connection: client must ask for Position(2) (no HAS_MARK) so record 3 replays.
+        let (mut s2, mut d2, mut b2, mut a2, mut l2) = accept_v1(&listener);
+        drop(s1);
+        let mut sink = [0u8; 64];
+        let frame::ClientFrame::Message(res) =
+            read_msg(&mut s2, &mut d2, &mut b2, &mut a2, &mut l2)
+        else {
+            panic!("expected resumed subscribe");
+        };
+        assert_eq!(res.request, id);
+        assert_eq!(res.after, Some(zr_gateway::After::Position(pos(2))));
+        send_out(
+            &mut s2,
+            id,
+            Reply::Subscribed {
+                mark: zr_core::Mark::whole(pos(2)),
+            },
+        );
+        for item in [&b"r3-f0"[..], b"r3-f1", b"r3-f2"] {
+            send_out(
+                &mut s2,
+                id,
+                Reply::Push {
+                    topic: bytes::Bytes::from_static(b"k"),
+                    place: zr_core::Place::whole(pos(3)),
+                    body: bytes::Bytes::copy_from_slice(item),
+                },
+            );
+        }
+        while matches!(s2.read(&mut sink), Ok(n) if n > 0) {}
+    });
+
+    let mut client = zr_client::Client::connect(addr).unwrap();
+    client.set_reconnect(Some(PATIENCE)).unwrap();
+    let (id, _) = client.subscribe("k").unwrap();
+    let mut items = Vec::new();
+    while items.len() < 4 {
+        let out = client.recv().unwrap();
+        assert_eq!(out.request, id);
+        if let Reply::Push { body, .. } = out.reply {
+            items.push(String::from_utf8(body.to_vec()).unwrap());
+        }
+    }
+    assert_eq!(items, vec!["r3-f0", "r3-f0", "r3-f1", "r3-f2"]);
+    drop(client);
+    thread.join().unwrap();
+}

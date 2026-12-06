@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_client::{
-    BatchCmd, BlobRef, Client, ClientConfig, ClientError, FrameLimits, IdemKey, Kind, Lsn, Message,
-    Outbound, Position, Refusal, RefusalCode, Reply, RequestId,
+    After, BatchCmd, BlobRef, Client, ClientConfig, ClientError, Fact, Follow, FrameLimits,
+    IdemKey, Kind, Lsn, Mark, Message, Next, Outbound, Place, Position, Refusal, RefusalCode,
+    Reply, RequestId,
 };
 use zr_wire::PREFACE;
 use zr_wire::frame::{self, ClientFrame, ClientHello, Direction, FrameDecoder, ServerHello};
@@ -2217,4 +2218,447 @@ fn the_debug_form_says_where_the_connection_goes_and_no_more() {
     assert!(text.contains("127.0.0.1"), "{text}");
     assert!(text.len() < 300, "{text}");
     server.done(client);
+}
+
+#[test]
+fn with_reconnect_two_losses_inside_records_with_signals_lose_no_push_and_repeat_none() {
+    let push = |lsn: u64, fact: Option<u32>, label: &'static str| Reply::Push {
+        topic: Bytes::from_static(b"k"),
+        place: match fact {
+            Some(f) => Place::index(at(lsn), f),
+            None => Place::whole(at(lsn)),
+        },
+        body: Bytes::from_static(label.as_bytes()),
+    };
+
+    // Case 1: two losses inside record P2, with a signal at P1 while connected,
+    // a signal while away (not delivered), and a signal during catch-up after P3.
+    let listener = {
+        let _ports = ports();
+        TcpListener::bind("127.0.0.1:0").unwrap()
+    };
+    let addr = listener.local_addr().unwrap();
+    let thread = thread::spawn(move || {
+        // Connection 1: initial subscribe, P1 (0, 1, 2), signal at P1, P2 (0), then drop.
+        let (s1, _) = listener.accept().unwrap();
+        let mut p1 = Peer::new(s1);
+        let sub = p1.message();
+        assert_eq!(sub.kind, Kind::Subscribe);
+        assert_eq!(sub.after, None);
+        let id = sub.request;
+        p1.reply(
+            id,
+            Reply::Subscribed {
+                mark: Mark::whole(at(0)),
+            },
+        );
+        p1.reply(id, push(1, Some(0), "p1-0"));
+        p1.reply(id, push(1, Some(1), "p1-1"));
+        p1.reply(id, push(1, Some(2), "p1-2"));
+        p1.reply(id, push(1, None, "sig-1"));
+        p1.reply(id, push(2, Some(0), "p2-0"));
+        p1.end_writing();
+
+        // Connection 2: resumes after (P2, 0), delivers (P2, 1), then drop.
+        let (s2, _) = listener.accept().unwrap();
+        drop(p1);
+        let mut p2 = Peer::new(s2);
+        let res1 = p2.message();
+        assert_eq!(res1.kind, Kind::Subscribe);
+        assert_eq!(res1.request, id);
+        let want1 = Mark::index(at(2), 0);
+        assert_eq!(res1.after_mark(), Some(want1));
+        p2.reply(id, Reply::Subscribed { mark: want1 });
+        p2.reply(id, push(2, Some(1), "p2-1"));
+        p2.end_writing();
+
+        // Connection 3: resumes after (P2, 1), delivers (P2, 2), P3 (0..2), then live signal.
+        let (s3, _) = listener.accept().unwrap();
+        drop(p2);
+        let mut p3 = Peer::new(s3);
+        let res2 = p3.message();
+        assert_eq!(res2.kind, Kind::Subscribe);
+        assert_eq!(res2.request, id);
+        let want2 = Mark::index(at(2), 1);
+        assert_eq!(res2.after_mark(), Some(want2));
+        p3.reply(id, Reply::Subscribed { mark: want2 });
+        p3.reply(id, push(2, Some(2), "p2-2"));
+        p3.reply(id, push(3, Some(0), "p3-0"));
+        p3.reply(id, push(3, Some(1), "p3-1"));
+        p3.reply(id, push(3, Some(2), "p3-2"));
+        p3.reply(id, push(3, None, "sig-live"));
+        p3.expect_end();
+    });
+
+    let mut client = Client::connect(addr).unwrap();
+    client.set_reconnect(Some(PATIENCE)).unwrap();
+    let (id, first) = client.subscribe("k").unwrap();
+    assert_eq!(
+        first,
+        Reply::Subscribed {
+            mark: Mark::whole(at(0)),
+        }
+    );
+    let mut follow = Follow::new();
+    first.follow(&mut follow);
+
+    let mut seen_resumes = Vec::new();
+    let mut seen_items = Vec::new();
+    while seen_items.len() < 11 {
+        let out = client.recv().unwrap();
+        assert_eq!(out.request, id);
+        out.reply.follow(&mut follow);
+        match out.reply {
+            Reply::Subscribed { mark } => seen_resumes.push(mark),
+            Reply::Push { body, .. } => {
+                seen_items.push(String::from_utf8(body.to_vec()).unwrap());
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert_eq!(
+        seen_resumes,
+        vec![Mark::index(at(2), 0), Mark::index(at(2), 1)]
+    );
+    assert_eq!(
+        seen_items,
+        vec![
+            "p1-0", "p1-1", "p1-2", "sig-1", "p2-0", "p2-1", "p2-2", "p3-0", "p3-1", "p3-2",
+            "sig-live",
+        ]
+    );
+    drop(client);
+    thread.join().unwrap();
+
+    // Case 2: connection cut between (P1, 2) and the signal at P1.
+    let listener = {
+        let _ports = ports();
+        TcpListener::bind("127.0.0.1:0").unwrap()
+    };
+    let addr = listener.local_addr().unwrap();
+    let thread = thread::spawn(move || {
+        let (s1, _) = listener.accept().unwrap();
+        let mut p1 = Peer::new(s1);
+        let sub = p1.message();
+        let id = sub.request;
+        p1.reply(
+            id,
+            Reply::Subscribed {
+                mark: Mark::whole(at(0)),
+            },
+        );
+        p1.reply(id, push(1, Some(0), "p1-0"));
+        p1.reply(id, push(1, Some(1), "p1-1"));
+        p1.reply(id, push(1, Some(2), "p1-2"));
+        p1.end_writing();
+
+        // Signal at P1 happened while away; client resumes after (P1, 2) and gets P2.
+        let (s2, _) = listener.accept().unwrap();
+        drop(p1);
+        let mut p2 = Peer::new(s2);
+        let res = p2.message();
+        let want = Mark::index(at(1), 2);
+        assert_eq!(res.after_mark(), Some(want));
+        p2.reply(id, Reply::Subscribed { mark: want });
+        p2.reply(id, push(2, Some(0), "p2-0"));
+        p2.expect_end();
+    });
+
+    let mut client = Client::connect(addr).unwrap();
+    client.set_reconnect(Some(PATIENCE)).unwrap();
+    let (id, _) = client.subscribe("k").unwrap();
+    let mut got = Vec::new();
+    while got.len() < 5 {
+        let out = client.recv().unwrap();
+        assert_eq!(out.request, id);
+        match out.reply {
+            Reply::Subscribed { mark } => {
+                got.push(format!("sub:{}:{:?}", mark.lsn().0, mark.fact()))
+            }
+            Reply::Push { body, .. } => got.push(String::from_utf8(body.to_vec()).unwrap()),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert_eq!(
+        got,
+        vec![
+            "p1-0".to_string(),
+            "p1-1".to_string(),
+            "p1-2".to_string(),
+            format!("sub:1:{:?}", Fact::index(2)),
+            "p2-0".to_string(),
+        ]
+    );
+    drop(client);
+    thread.join().unwrap();
+}
+
+#[test]
+fn with_reconnect_a_subscription_lost_before_its_first_push_resumes_after_its_subscribed_mark() {
+    let listener = {
+        let _ports = ports();
+        TcpListener::bind("127.0.0.1:0").unwrap()
+    };
+    let addr = listener.local_addr().unwrap();
+    let thread = thread::spawn(move || {
+        let (s1, _) = listener.accept().unwrap();
+        let mut p1 = Peer::new(s1);
+        let sub = p1.message();
+        let id = sub.request;
+        p1.reply(
+            id,
+            Reply::Subscribed {
+                mark: Mark::whole(at(9)),
+            },
+        );
+        p1.end_writing();
+
+        let (s2, _) = listener.accept().unwrap();
+        drop(p1);
+        let mut p2 = Peer::new(s2);
+        let res = p2.message();
+        assert_eq!(res.request, id);
+        assert_eq!(res.after_mark(), Some(Mark::whole(at(9))));
+        p2.reply(
+            id,
+            Reply::Subscribed {
+                mark: Mark::whole(at(9)),
+            },
+        );
+        p2.reply(
+            id,
+            Reply::Push {
+                topic: Bytes::from_static(b"k"),
+                place: Place::index(at(10), 0),
+                body: Bytes::from_static(b"after-loss"),
+            },
+        );
+        p2.expect_end();
+    });
+
+    let mut client = Client::connect(addr).unwrap();
+    client.set_reconnect(Some(PATIENCE)).unwrap();
+    let (id, first) = client.subscribe("k").unwrap();
+    assert_eq!(
+        first,
+        Reply::Subscribed {
+            mark: Mark::whole(at(9)),
+        }
+    );
+    let resumed = client.recv().unwrap();
+    assert_eq!(resumed.request, id);
+    assert_eq!(
+        resumed.reply,
+        Reply::Subscribed {
+            mark: Mark::whole(at(9)),
+        }
+    );
+    let item = client.recv().unwrap();
+    assert_eq!(item.request, id);
+    assert!(matches!(
+        item.reply,
+        Reply::Push { place, ref body, .. }
+            if place == Place::index(at(10), 0) && body == &Bytes::from_static(b"after-loss")
+    ));
+    drop(client);
+    thread.join().unwrap();
+}
+
+#[test]
+fn a_caller_that_follows_the_rule_after_a_gap_reads_the_state_and_does_not_loop() {
+    let listener = {
+        let _ports = ports();
+        TcpListener::bind("127.0.0.1:0").unwrap()
+    };
+    let addr = listener.local_addr().unwrap();
+    let thread = thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        let mut p = Peer::new(s);
+        // 1. Initial resume reports Subscribed then immediate Lagged (no push).
+        let sub1 = p.message();
+        assert_eq!(sub1.kind, Kind::Subscribe);
+        p.reply(
+            sub1.request,
+            Reply::Subscribed {
+                mark: Mark::index(at(2), 0),
+            },
+        );
+        p.reply(
+            sub1.request,
+            Reply::Lagged {
+                topic: Bytes::from_static(b"k"),
+                position: at(50),
+            },
+        );
+        // 2. Caller reads state instead of looping on the old mark.
+        let q = p.message();
+        assert_eq!(q.kind, Kind::Query);
+        p.reply(
+            q.request,
+            Reply::Answer {
+                position: at(55),
+                body: Bytes::from_static(b"state@55"),
+            },
+        );
+        // 3. Caller subscribes after the state's position and receives pushes.
+        let sub2 = p.message();
+        assert_eq!(sub2.kind, Kind::Subscribe);
+        assert_eq!(sub2.after_mark(), Some(Mark::whole(at(55))));
+        p.reply(
+            sub2.request,
+            Reply::Subscribed {
+                mark: Mark::whole(at(55)),
+            },
+        );
+        p.reply(
+            sub2.request,
+            Reply::Push {
+                topic: Bytes::from_static(b"k"),
+                place: Place::index(at(56), 0),
+                body: Bytes::from_static(b"live"),
+            },
+        );
+        p.expect_end();
+    });
+
+    let mut client = Client::connect(addr).unwrap();
+    let mut follow = Follow::from_mark(Mark::index(at(2), 0));
+    let (_, r1) = client.subscribe_after("k", Mark::index(at(2), 0)).unwrap();
+    assert_eq!(r1.follow(&mut follow), None);
+    let lagged = client.recv().unwrap().reply;
+    assert_eq!(lagged.follow(&mut follow), Some(Next::ReadState(at(50))));
+
+    let state_pos = match client.query("get", "k", "").unwrap() {
+        Reply::Answer { position, body } => {
+            assert_eq!(body, Bytes::from_static(b"state@55"));
+            position
+        }
+        other => panic!("expected Answer, got {other:?}"),
+    };
+    let mut follow = Follow::from_mark(Mark::whole(state_pos));
+    let (_, r2) = client.subscribe_after("k", state_pos).unwrap();
+    assert_eq!(r2.follow(&mut follow), None);
+    let item = client.recv().unwrap().reply;
+    assert_eq!(item.follow(&mut follow), None);
+    assert_eq!(follow.mark(), Some(Mark::index(at(56), 0)));
+    drop(client);
+    thread.join().unwrap();
+}
+
+#[test]
+fn a_mixed_fleet_resume_from_an_older_node_to_a_newer_one_misses_nothing() {
+    let listener = {
+        let _ports = ports();
+        TcpListener::bind("127.0.0.1:0").unwrap()
+    };
+    let addr = listener.local_addr().unwrap();
+    let thread = thread::spawn(move || {
+        // Connection 1: older node (hello without CAP_MARKS) sends tag-7 push for P=5.
+        let (s1, _) = listener.accept().unwrap();
+        let (mut p1, _) = Peer::opened(s1);
+        let mut hello_bytes = Vec::new();
+        frame::put_server_hello(
+            &mut hello_bytes,
+            &ServerHello {
+                capabilities: frame::CAP_NOT_LEADER,
+                ..ServerHello::new()
+            },
+        )
+        .unwrap();
+        p1.raw(&hello_bytes);
+
+        let sub = p1.message();
+        let id = sub.request;
+        p1.reply(
+            id,
+            Reply::Subscribed {
+                mark: Mark::whole(at(0)),
+            },
+        );
+        // Tag-7 push: Place::whole encodes as tag 7 on the wire; client without CAP_MARKS
+        // reads Fact::UNTOLD and advances its follow mark only to (P - 1, whole) = (4, whole).
+        p1.reply(
+            id,
+            Reply::Push {
+                topic: Bytes::from_static(b"k"),
+                place: Place::whole(at(5)),
+                body: Bytes::from_static(b"p5-0"),
+            },
+        );
+        p1.end_writing();
+
+        // Connection 2: newer node (with CAP_MARKS) receives HAS_MARK with (4, whole).
+        let (s2, _) = listener.accept().unwrap();
+        drop(p1);
+        let mut p2 = Peer::new(s2);
+        // Read the raw frame to verify HAS_MARK (bit 2 = 0x04) is on the wire.
+        let raw_msg = loop {
+            let mut input = &p2.buf[p2.at..p2.len];
+            if let Some(frame) = p2.decoder.decode(&mut input).unwrap() {
+                p2.at = p2.len - input.len();
+                break frame;
+            }
+            p2.at = 0;
+            p2.len = p2.stream.read(&mut p2.buf).unwrap();
+            assert!(p2.len > 0);
+        };
+        assert_eq!(raw_msg.kind, frame::MESSAGE);
+        assert_ne!(
+            raw_msg.body[1] & 0x04,
+            0,
+            "expected HAS_MARK flag bit on reconnect to newer node"
+        );
+        let ClientFrame::Message(res) = ClientFrame::parse(raw_msg).unwrap() else {
+            panic!("expected Message");
+        };
+        assert_eq!(res.request, id);
+        assert_eq!(res.after, Some(After::Mark(Box::new(Mark::whole(at(4))))));
+        p2.reply(
+            id,
+            Reply::Subscribed {
+                mark: Mark::whole(at(4)),
+            },
+        );
+        p2.reply(
+            id,
+            Reply::Push {
+                topic: Bytes::from_static(b"k"),
+                place: Place::index(at(5), 0),
+                body: Bytes::from_static(b"p5-0"),
+            },
+        );
+        p2.reply(
+            id,
+            Reply::Push {
+                topic: Bytes::from_static(b"k"),
+                place: Place::index(at(5), 1),
+                body: Bytes::from_static(b"p5-1"),
+            },
+        );
+        p2.expect_end();
+    });
+
+    let mut client = Client::connect(addr).unwrap();
+    client.set_reconnect(Some(PATIENCE)).unwrap();
+    let (id, _) = client.subscribe("k").unwrap();
+    let first_push = client.recv().unwrap();
+    assert_eq!(first_push.request, id);
+    assert!(matches!(
+        first_push.reply,
+        Reply::Push { place, ref body, .. }
+            if place.position() == at(5) && place.fact().is_untold() && body == &Bytes::from_static(b"p5-0")
+    ));
+    let resumed = client.recv().unwrap();
+    assert_eq!(
+        resumed.reply,
+        Reply::Subscribed {
+            mark: Mark::whole(at(4)),
+        }
+    );
+    let replay0 = client.recv().unwrap();
+    let replay1 = client.recv().unwrap();
+    assert!(matches!(replay0.reply, Reply::Push { place, .. } if place == Place::index(at(5), 0)));
+    assert!(matches!(replay1.reply, Reply::Push { place, .. } if place == Place::index(at(5), 1)));
+    drop(client);
+    thread.join().unwrap();
 }

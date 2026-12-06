@@ -191,3 +191,136 @@ fn wait_for_no_subscriptions(handle: &Handle<Ledger>) {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+#[derive(Clone, Copy)]
+struct MultiFacts;
+
+impl zr_core::App for MultiFacts {
+    type Command = (u8, u8);
+    type Query = ();
+    type Fact = (u8, u8);
+    type Reply = ();
+    type Answer = ();
+    type Rejection = ();
+    type State = u64;
+
+    fn init(&self, _partition: zr_core::PartitionId) -> Self::State {
+        0
+    }
+
+    fn decide(
+        &self,
+        _state: &Self::State,
+        command: &Self::Command,
+        _ctx: &zr_core::DecideCtx<'_>,
+        facts: &mut Vec<Self::Fact>,
+    ) -> Result<Self::Reply, Self::Rejection> {
+        for i in 0..command.1 {
+            facts.push((command.0, i));
+        }
+        Ok(())
+    }
+
+    fn apply(&self, state: &mut Self::State, _fact: &Self::Fact, _ctx: &mut zr_core::ApplyCtx<'_>) {
+        *state += 1;
+    }
+
+    fn query(
+        &self,
+        _state: &Self::State,
+        _query: &Self::Query,
+        _ctx: &zr_core::QueryCtx<'_>,
+    ) -> Self::Answer {
+    }
+
+    fn publish(&self, fact: &Self::Fact, out: &mut Vec<u8>) -> bool {
+        out.extend_from_slice(&[fact.0, fact.1]);
+        true
+    }
+
+    fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[fact.0, fact.1]);
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<Self::Fact, zr_core::CodecError> {
+        if bytes.len() != 2 {
+            return Err(zr_core::CodecError::new("expected 2 bytes"));
+        }
+        Ok((bytes[0], bytes[1]))
+    }
+
+    fn encode_reply(&self, _reply: &Self::Reply, _out: &mut Vec<u8>) {}
+
+    fn decode_reply(&self, _bytes: &[u8]) -> Result<Self::Reply, zr_core::CodecError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_subscriber_that_lagged_inside_a_record_resumes_after_its_last_push() {
+    let runtime = Runtime::builder(MultiFacts)
+        .memory()
+        .partitions(1)
+        .configure(|cfg| {
+            cfg.engine.max_pushes = 2;
+        })
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Native).unwrap();
+    let handle = runtime.handle();
+
+    let mut client = Client::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut follow = zr_core::Follow::new();
+    let (sub, reply) = client.subscribe("k").unwrap();
+    assert_eq!(reply.follow(&mut follow), None);
+
+    // A 4-fact command exceeds max_pushes = 2: facts 0 and 1 are queued, then
+    // fact 2 triggers Lagged right inside record 1.
+    let p1 = match handle.command("k", (1, 4)).wait() {
+        Outcome::Accepted { position, .. } => position,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    let mut got = Vec::new();
+    let resume_mark = loop {
+        let out = client.recv().unwrap();
+        assert_eq!(out.request, sub);
+        if let Some(next) = out.reply.follow(&mut follow) {
+            match next {
+                zr_core::Next::ResumeAfter(mark) => break mark,
+                other => panic!("expected ResumeAfter after pushes, got {other:?}"),
+            }
+        }
+        match out.reply {
+            Reply::Push { body, .. } => got.push([body[0], body[1]]),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    };
+    assert_eq!(got, vec![[1, 0], [1, 1]]);
+    assert_eq!(resume_mark, zr_core::Mark::index(p1, 1));
+
+    // Write a second 2-fact record while unsubscribed, then resume after (p1, 1).
+    assert!(matches!(
+        handle.command("k", (2, 2)).wait(),
+        Outcome::Accepted { .. }
+    ));
+    let (sub2, reply2) = client.subscribe_after("k", resume_mark).unwrap();
+    assert_eq!(reply2, Reply::Subscribed { mark: resume_mark });
+    while got.len() < 6 {
+        let out = client.recv().unwrap();
+        assert_eq!(out.request, sub2);
+        match out.reply {
+            Reply::Push { body, .. } => got.push([body[0], body[1]]),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert_eq!(got, vec![[1, 0], [1, 1], [1, 2], [1, 3], [2, 0], [2, 1]]);
+    server.shutdown();
+    runtime.shutdown();
+}

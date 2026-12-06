@@ -84,10 +84,16 @@
 //! own reply, everything else that arrives is kept, in order, for later
 //! calls of [`Client::recv`].
 //!
-//! [`Client::subscribe_after`] subscribes from after a position, such as
-//! that of the last push a client got before its connection was lost: the
-//! pushes it missed come first, read from the server's log, then the live
-//! ones, with none left out and none twice.
+//! [`Client::subscribe_after`] subscribes from after a mark, such as that of
+//! the last push a client got before its connection was lost. The pushes it
+//! missed come first, read from the server's log, then the live ones, with
+//! none left out and none twice. A mark names a push's record, the place of
+//! its fact in the record, and the run that answered the subscription. A
+//! [`Position`] names a whole record. If the server cannot show that its log
+//! is the one the mark was made in, it answers `Subscribed` and then at once
+//! `Lagged`. A `Lagged` with no push since the last `Subscribed` means: read
+//! the state, and subscribe after its position. A [`Follow`] keeps a mark and
+//! gives that answer.
 //!
 //! # Keeping the connection open
 //!
@@ -111,12 +117,16 @@
 //!
 //! A client connects again when its connection is lost only if
 //! [`Client::set_reconnect`] has turned that on, before the first request.
-//! It then sends again what is safe to send twice, queries, commands with
-//! an idempotency key and subscribes, and makes its subscriptions again
-//! from after the last push each had: no push of a later record is missed,
-//! but if the connection was lost between two pushes of one record, the
-//! rest of that record's pushes do not come. Signals are not in the
-//! server's log, so those sent while the connection was down are not had.
+//! It then sends again what is safe to send twice: queries, commands with
+//! an idempotency key, and subscribes. It makes its subscriptions again from
+//! after the mark of the last push each had, so none is missed and none is
+//! had twice, even if the connection was lost between two pushes of one
+//! record. Each subscription made again is answered by a second
+//! `Subscribed`, which the client hands out. At a server that does not
+//! number pushes, a subscription is made again from after the record before
+//! its last push's, so the rest of that record comes again from its start:
+//! some pushes twice, none missed. Signals are not in the server's log, so
+//! those sent while the connection was down are not had.
 //! A request that is not safe to send twice is reported on its own, with
 //! [`ClientError::OutcomeUnknown`] carrying its id, and the client goes on.
 //! Only when the connection cannot be made again in the time given is it
@@ -221,8 +231,11 @@ pub use group::{DEFAULT_CONNECT_TIMEOUT, GroupClient};
 #[cfg(feature = "tls")]
 pub use rustls;
 
-pub use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal, RefusalCode};
-pub use zr_gateway::{Kind, Message, Outbound, Reply, RequestId};
+pub use zr_core::{
+    BlobRef, Fact, Follow, IdemKey, Lsn, Mark, Next, Place, Position, Refusal, RefusalCode, Run,
+    RunKind,
+};
+pub use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};
 pub use zr_wire::{ClientConfig, ClientError, FrameLimits};
 
 /// How many replies and pushes may wait to be received, unless
@@ -343,8 +356,9 @@ enum Dial {
 /// A subscription in place, kept to make it again.
 struct Sub {
     message: Box<Message>,
-    /// The position of the last push it had, or where it began.
-    after: Position,
+    /// Tracks the mark of the last push it had, or where it began, and the
+    /// run that answered it.
+    follow: Follow,
 }
 
 /// What a client that connects again keeps of what is in flight.
@@ -391,7 +405,10 @@ impl Again {
     fn cost(kept: Option<&Message>) -> usize {
         KEPT_ENTRY
             + kept.map_or(0, |message| {
+                let mark = usize::from(message.after.as_ref().is_some_and(After::is_mark))
+                    * std::mem::size_of::<Mark>();
                 std::mem::size_of::<Message>()
+                    + mark
                     + message.name.len()
                     + message.key.len()
                     + message.payload.len()
@@ -434,30 +451,35 @@ impl Again {
     }
 
     /// Notes what came from the server for a request, and returns whether
-    /// it is for the caller: the `Subscribed` that answers a subscription
-    /// made again is not, as the caller had one already.
+    /// it is for the caller. The `Subscribed` that answers a subscription
+    /// made again is for the caller too: it carries the mark resumed after.
     fn note(&mut self, outbound: &Outbound) -> bool {
         // An answer has come on the connection made again.
         self.since = None;
         let request = outbound.request;
         match &outbound.reply {
             Reply::Subscribed { mark } => {
-                let position = &mark.position();
                 if self.resuming.remove(&request) {
-                    return false;
+                    if let Some(sub) = self.subs.get_mut(&request) {
+                        sub.follow.subscribed(*mark);
+                    }
+                    return true;
                 }
                 if let Some(kept) = self.open.remove(&request) {
                     self.bytes = self.bytes.saturating_sub(Again::cost(kept.as_deref()));
                     if let Some(message) = kept {
-                        let after = *position;
-                        self.subs.insert(request, Sub { message, after });
+                        let mut follow = match message.after_mark() {
+                            Some(asked) => Follow::from_mark(asked),
+                            None => Follow::new(),
+                        };
+                        follow.subscribed(*mark);
+                        self.subs.insert(request, Sub { message, follow });
                     }
                 }
             }
             Reply::Push { place, .. } => {
-                let position = &place.position();
                 if let Some(sub) = self.subs.get_mut(&request) {
-                    sub.after = *position;
+                    sub.follow.push(*place);
                 }
             }
             _ => self.forget(request),
@@ -972,14 +994,22 @@ impl Client {
     ///   time it is sent again ([`set_credential`](Client::set_credential)),
     ///   not the one it first went with, so a credential renewed in the
     ///   meantime is the one the server sees.
-    /// - A subscription in place is made again from after the last push the
-    ///   client had, as [`subscribe_after`](Client::subscribe_after) makes
-    ///   one, so that no push of a later record is missed and none is had
-    ///   twice. The pushes of one record share its position: if the
-    ///   connection was lost between two of them, the rest of that record's
-    ///   pushes do not come. The server's second `Subscribed` is not handed
-    ///   out. Signals are the exception: they are not in the log, so those
-    ///   sent while the connection was down are not had at all.
+    /// - A subscription in place is made again from after the mark of the
+    ///   last push the client had, as [`subscribe_after`](Client::subscribe_after)
+    ///   makes one. No push is missed and none is had twice, even within one
+    ///   record.
+    ///   - The server's second `Subscribed` is handed out, under the same
+    ///     request id. It carries the mark the client resumed after, the
+    ///     place of the last push it had, not the partition's position at the
+    ///     reconnect. The pushes it missed come after it. A caller that keeps
+    ///     its own [`Follow`] folds it in; one that ignores `Subscribed` is
+    ///     not affected.
+    ///   - If the server answers `Lagged` with no push since that `Subscribed`,
+    ///     read the state.
+    ///   - At a server that does not number pushes, the rest of the last push's
+    ///     record comes again from its start.
+    ///   - Signals are the exception: they are not in the log, so those sent
+    ///     while the connection was down are not had at all.
     /// - An unsubscribe is answered `Unsubscribed` by the client itself:
     ///   the subscription is not made again. If its subscribe was in flight
     ///   too, that `Unsubscribed` is the one reply for the id, with no
@@ -1189,12 +1219,18 @@ impl Client {
     pub fn send_batch(&mut self, messages: &mut [Message]) -> io::Result<()> {
         self.make_room()?;
         self.room_to_keep(messages.len())?;
+        let kept_after = (self.again.is_some() && !self.codec.reads_marks())
+            .then(|| messages.iter().map(|m| m.after.clone()).collect::<Vec<_>>());
         if let Err(error) = self.codec.request_batch(messages) {
             return Err(self.wire_failure(error));
         }
         if let Some(again) = self.again.as_deref_mut() {
-            for message in messages.iter() {
-                again.sent(message.clone());
+            for (idx, message) in messages.iter().enumerate() {
+                let mut kept = message.clone();
+                if let Some(orig) = &kept_after {
+                    kept.after = orig[idx].clone();
+                }
+                again.sent(kept);
             }
         }
         let last = messages.last().map_or(self.last_request, |m| m.request);
@@ -1423,23 +1459,30 @@ impl Client {
         Ok((request, reply))
     }
 
-    /// Subscribes to a key from after `after`, a position of the key's
-    /// partition that an earlier reply or push gave, and waits for the
-    /// server to say whether the subscription is in place: `Subscribed` or a
-    /// refusal.
+    /// Subscribes to a key from after `after`, a [`Mark`] or [`Position`] of
+    /// the key's partition that an earlier reply or push gave, and waits for
+    /// the server to say whether the subscription is in place: `Subscribed` or
+    /// a refusal.
     ///
     /// The pushes that follow are first those published for the key after
     /// `after`, which the server reads from its log, then the live ones,
     /// each once and in order. If the server's log no longer holds what came
-    /// after `after`, the subscription ends at once with `Lagged`: read the
-    /// state again and subscribe from its position. Otherwise it is like
+    /// after `after`, or cannot show that its log matches the mark's run, the
+    /// subscription ends at once with `Lagged`: read the state again and
+    /// subscribe from its position. Otherwise it is like
     /// [`subscribe`](Client::subscribe).
     pub fn subscribe_after(
         &mut self,
         key: impl Into<Bytes>,
-        after: Position,
+        after: impl Into<Mark>,
     ) -> io::Result<(RequestId, Reply)> {
         self.room_to_wait()?;
+        let mark: Mark = after.into();
+        let after = if mark.fact().is_whole() && mark.run.is_none() {
+            After::Position(mark.position())
+        } else {
+            After::Mark(Box::new(mark))
+        };
         let request = self.send(Message::subscribe(0, key).with_after(after))?;
         let reply = self.reply_to(request, true)?;
         Ok((request, reply))
@@ -2073,7 +2116,13 @@ impl Client {
             };
             let message = match (again.open.get(&request), again.subs.get(&request)) {
                 (Some(Some(message)), _) => Message::clone(message),
-                (_, Some(sub)) => Message::clone(&sub.message).with_after(sub.after),
+                (_, Some(sub)) => {
+                    let message = Message::clone(&sub.message);
+                    match sub.follow.mark() {
+                        Some(mark) => message.with_after(mark),
+                        None => message,
+                    }
+                }
                 // Answered in the meantime.
                 _ => continue,
             };

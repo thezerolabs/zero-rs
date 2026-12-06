@@ -1042,10 +1042,25 @@ fn with_reconnect_a_subscription_resumes_after_the_last_push_it_had() {
     proxy.point_at(live.addr());
     proxy.hold_new(false);
 
-    let (mut client, first) = within(move || {
-        let first = client.recv();
-        (client, first)
+    let (mut client, resumed) = within(move || {
+        let resumed = client.recv();
+        (client, resumed)
     });
+    let resumed = resumed.unwrap();
+    assert_eq!(
+        resumed.reply,
+        Reply::Subscribed {
+            mark: zero_rs_client::Mark::index(
+                zero_rs_client::Position {
+                    partition: 0,
+                    lsn: zero_rs_client::Lsn(2),
+                },
+                0,
+            ),
+        },
+        "{resumed:?}"
+    );
+    let first = client.recv();
     live.deposit("frank", 4);
     let second = client.recv();
     for (amount, got) in [(3, first), (4, second)] {
