@@ -10,7 +10,7 @@
 //! lengths it depends on are checked against the bytes there.
 
 use bytes::Bytes;
-use zr_cluster::{Body, Message};
+use zr_cluster::{Body, Message, Versions};
 use zr_core::{Lsn, Records};
 use zr_wal::batch::{check_batch, encode_batch};
 
@@ -24,43 +24,47 @@ const DECODE_ALLOCATIONS: Linear = Linear {
     per_unit: 0,
 };
 
-/// Runs one input.
+/// Runs one input at every known peer protocol version.
 pub fn run(data: &[u8]) {
     let bytes = Bytes::copy_from_slice(data);
-    let (decoded, allocations) = counted(|| Message::decode(&bytes));
-    DECODE_ALLOCATIONS.check(
-        "cluster message decode allocations",
-        allocations,
-        data.len() as u64,
-    );
-    let Ok(message) = decoded else {
-        return;
-    };
-    let mut again = Vec::with_capacity(data.len());
-    message.encode(&mut again);
-    assert_eq!(
-        again, data,
-        "{message:?} does not encode back to the bytes it was decoded from"
-    );
-    for slice in carried(&message) {
-        let within = bytes.as_ptr_range();
+    for version in Versions::KNOWN.lowest()..=Versions::KNOWN.highest() {
+        let (decoded, allocations) = counted(|| Message::decode_at(version, &bytes));
+        DECODE_ALLOCATIONS.check(
+            "cluster message decode allocations",
+            allocations,
+            data.len() as u64,
+        );
+        let Ok(message) = decoded else {
+            continue;
+        };
+        let mut again = Vec::with_capacity(data.len());
+        message
+            .encode_at(version, &mut again)
+            .expect("a decoded message encodes at the same version");
+        assert_eq!(
+            again, data,
+            "{message:?} at version {version} does not encode back to the bytes it was decoded from"
+        );
+        for slice in carried(&message) {
+            let within = bytes.as_ptr_range();
+            assert!(
+                slice.is_empty()
+                    || (within.contains(&slice.as_ptr()) && slice.as_ptr_range().end <= within.end),
+                "{message:?} holds a copy of its bytes, not a slice of them"
+            );
+        }
+        let short = bytes.slice(..bytes.len() - 1);
         assert!(
-            slice.is_empty()
-                || (within.contains(&slice.as_ptr()) && slice.as_ptr_range().end <= within.end),
-            "{message:?} holds a copy of its bytes, not a slice of them"
+            Message::decode_at(version, &short).is_err(),
+            "{message:?} decodes one byte short at version {version}"
+        );
+        let mut long = data.to_vec();
+        long.push(0);
+        assert!(
+            Message::decode_at(version, &Bytes::from(long)).is_err(),
+            "{message:?} decodes with a byte after it at version {version}"
         );
     }
-    let short = bytes.slice(..bytes.len() - 1);
-    assert!(
-        Message::decode(&short).is_err(),
-        "{message:?} decodes one byte short"
-    );
-    let mut long = data.to_vec();
-    long.push(0);
-    assert!(
-        Message::decode(&Bytes::from(long)).is_err(),
-        "{message:?} decodes with a byte after it"
-    );
 }
 
 /// The bytes a message carries as they came.
@@ -164,17 +168,14 @@ pub fn seeds() -> Vec<Vec<u8>> {
             yes: true,
         },
     ];
+    let version = Versions::RELEASED.highest();
     let mut seeds = Vec::new();
     for body in bodies {
-        let message = Message {
-            cluster_id: 0x5eed,
-            partition: 3,
-            from: 1,
-            view: 2,
-            body,
-        };
+        let message = Message::new(0x5eed, 3, 1, 2, body);
         let mut bytes = Vec::new();
-        message.encode(&mut bytes);
+        message
+            .encode_at(version, &mut bytes)
+            .expect("seed encodes at the released version");
         seeds.push(bytes);
     }
     // A Headers message with a header that names no positions, an unknown
@@ -206,16 +207,28 @@ mod tests {
     /// reason.
     #[test]
     fn the_damaged_seeds_are_refused_for_their_reasons() {
+        let version = Versions::RELEASED.highest();
         let seeds = seeds();
         let refused = |at: usize| {
-            Message::decode(&Bytes::from(seeds[at].clone()))
+            Message::decode_at(version, &Bytes::from(seeds[at].clone()))
                 .expect_err("a damaged seed")
-                .0
         };
-        assert_eq!(refused(17), "a header names no positions");
-        assert_eq!(refused(18), "unknown message");
-        assert_eq!(refused(19), "a flag is neither 0 nor 1");
-        assert_eq!(refused(20), "a chunk past the end of its snapshot");
-        assert_eq!(refused(21), "message cut short");
+        assert_eq!(
+            refused(17),
+            zr_cluster::DecodeError::Malformed("a header names no positions")
+        );
+        assert_eq!(refused(18), zr_cluster::DecodeError::UnknownTag(17));
+        assert_eq!(
+            refused(19),
+            zr_cluster::DecodeError::Malformed("a flag is neither 0 nor 1")
+        );
+        assert_eq!(
+            refused(20),
+            zr_cluster::DecodeError::Malformed("a chunk past the end of its snapshot")
+        );
+        assert_eq!(
+            refused(21),
+            zr_cluster::DecodeError::Malformed("message cut short")
+        );
     }
 }

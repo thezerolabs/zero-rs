@@ -5408,6 +5408,7 @@ mod tests {
                     intact: true,
                 },
             ],
+            repairs: false,
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
@@ -5487,6 +5488,7 @@ mod tests {
                     intact: true,
                 },
             ],
+            repairs: false,
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
@@ -5537,6 +5539,7 @@ mod tests {
                     intact: true,
                 },
             ],
+            repairs: false,
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");

@@ -2221,6 +2221,8 @@ fn a_group_whose_copies_would_never_be_fresh_is_refused() {
         Err(other) => panic!("the wrong error: {other}"),
         Ok(_) => panic!("started"),
     }
+}
+
 /// A hello as a node sends it first on each connection to another: a frame
 /// of the node, not of a partition, as bit 31 of its length says, of kind
 /// 1 and of the first version of that kind, with the CRC-32C of what
