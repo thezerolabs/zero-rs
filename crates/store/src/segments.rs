@@ -5702,8 +5702,9 @@ mod tests {
         assert!(!store.stopped());
         assert_eq!(place(&store, 2), (1, 5, 5));
         agrees(&disk, 16, &store);
-        // Another batch of the first position of the run does: what is
-        // left of the units is a batch that starts after it.
+        // Another batch of the first position of the run does, with the
+        // mark that covers it in the unit after it: what is left of the
+        // units after that mark is a batch that starts after it.
         let (other, hash) = frame(2, parent, b"other");
         let op = DiskOp::Overwrite {
             first: 2,
@@ -5713,7 +5714,7 @@ mod tests {
         assert_eq!(store.stats().overwritten, 1);
         assert_eq!(store.stats().replaced, 0);
         assert_eq!(place(&store, 2), (1, 5, 1));
-        assert_eq!(place(&store, 3), (1, 6, 4));
+        assert_eq!(place(&store, 3), (1, 7, 3));
         assert_eq!(
             store.run(DiskOp::Read { first: 2 }),
             DiskDone::Read(Some(other))
@@ -5827,42 +5828,58 @@ mod tests {
     fn a_batch_that_closes_an_open_end_before_the_position_its_marks_name_closes_it_on_the_disk_too()
      {
         // Where the log's end is open, the marks after it name the first
-        // position of its last batch. When the frames of two batches and
-        // the marks between them are lost, one run of units holds both,
-        // and it starts before that position. A batch of the run's first
-        // position, written over it, ends before that position and
-        // closes the log: a start that follows finds the log the store
-        // knows, with nothing after the batch, and the log goes on. The
-        // marks written again keep the copies of the headers before it.
+        // position of its last batch: a cut that keeps a batch without a
+        // header, and takes the one without a header after it, writes
+        // them. When the frames of two batches and the marks between them
+        // are lost, one run of units holds both, and it starts before that
+        // position. A batch of the run's first position, written over it,
+        // ends before that position and closes the log: a start that
+        // follows finds the log the store knows, with nothing after the
+        // batch, and the log goes on. The marks of the end keep the copies
+        // of the headers before it.
         for over in [false, true] {
             let disk = formatted(125 + u64::from(over));
             let (mut store, _, _) = boot_n(&disk, 24);
             let mut frames = append(&mut store, 4, b"run");
             let parent = check_batch(&frames[3]).unwrap().hash();
-            let (long, _) = frame(5, parent, &[7; 5000]);
+            let (long, parent) = frame(5, parent, &[7; 5000]);
             let op = DiskOp::Append {
                 first: 5,
                 frame: long,
             };
             assert_eq!(store.run(op), DiskDone::Done);
+            let (sixth, _) = frame(6, parent, b"sixth");
+            let op = DiskOp::Append {
+                first: 6,
+                frame: sixth,
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
             assert_eq!(place(&store, 4), (1, 11, 1));
             assert_eq!(place(&store, 5), (1, 14, 2));
+            assert_eq!(place(&store, 6), (1, 18, 1));
             drop(store);
-            // The last batch loses its header and the mark that covers
-            // it: a start marks the end open at 5.
-            for unit in [14, 16] {
+            // The last two batches lose their headers and the marks that
+            // cover them. The mark at the head of the last says where the
+            // one before it ends, and the end is open at 6.
+            for unit in [14, 16, 18, 19] {
                 assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
             }
-            let (store, found, _) = boot_n(&disk, 24);
+            let (mut store, found, _) = boot_n(&disk, 24);
             let whole = vec![(1, true, true), (2, true, true), (3, true, true)];
             let mut open = whole.clone();
-            open.extend([(4, true, true), (5, false, false)]);
+            open.extend([(4, true, true), (5, false, false), (6, false, false)]);
             assert_eq!(found_as(&found), open);
             assert!(store.open);
+            // The cut keeps 5, whose end nothing after it says once 6 is
+            // gone: its marks leave the end open at 5.
+            assert_eq!(store.run(DiskOp::Truncate { after: 5 }), DiskDone::Done);
+            assert!(store.open);
+            assert_eq!(store.last, Some(5));
             drop(store);
             // The batch before it loses its header, the mark that covers
-            // it and the mark that heads the last: one run from 4.
-            for unit in [11, 12, 13] {
+            // it and the marks at the head of the two after it: one run
+            // from 4.
+            for unit in [11, 12, 13, 17] {
                 assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
             }
             let (mut store, found, _) = boot_n(&disk, 24);
