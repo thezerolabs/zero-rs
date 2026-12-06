@@ -1618,6 +1618,37 @@ impl Carrier for MqttCarrier {
     fn is_done(&self) -> bool {
         self.phase == Phase::Done
     }
+
+    /// Stops reading new packets, finishes `PUBACK` replies for QoS 1
+    /// publishes already in flight, and closes cleanly. MQTT 3.1.1 has no
+    /// server-to-client disconnect packet; unread publishes go unacknowledged
+    /// so the client replays them after reconnecting.
+    fn shutdown(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        if self.phase == Phase::Done || self.taken_over(conn) {
+            return true;
+        }
+        match self.phase {
+            Phase::Closing | Phase::Draining | Phase::Done => return true,
+            Phase::Connecting => {
+                self.started = true;
+                self.phase = Phase::Closing;
+                self.carry = Vec::new();
+                self.arriving = None;
+            }
+            Phase::Connected => {
+                self.started = true;
+                self.refused_for_now(now);
+            }
+        }
+        self.pump(conn, gateway, now);
+        self.charge_held(conn, gateway);
+        true
+    }
 }
 
 /// Hands the gateway a CONNECT to judge, under the carrier's reserved name,

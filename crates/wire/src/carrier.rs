@@ -50,6 +50,9 @@ const BATCH_ENTRIES: usize = frame::CAP_BATCHES_ENTRIES;
 /// connections hold has no room for what it holds.
 const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
+/// Why requests and connections are ended during graceful shutdown.
+const SHUTTING_DOWN: &str = "the server is shutting down";
+
 /// Nanoseconds in a millisecond, for the times a goodbye names.
 const MILLISECOND: Nanos = 1_000_000;
 
@@ -66,6 +69,10 @@ enum Phase {
     Preface,
     /// Frames flow both ways.
     Open,
+    /// Shutting down with requests still in flight. New requests are refused
+    /// with `ShuttingDown`; once every in-flight request has been answered, a
+    /// `GOAWAY` is queued as the final frame and the carrier enters `Closing`.
+    Draining,
     /// A `GOAWAY` is queued. Nothing more is read. When the queue has been
     /// sent, the stream is ended.
     Closing,
@@ -348,10 +355,9 @@ impl WireCarrier {
         self.withheld
     }
 
-    /// Whether the carrier takes requests and replies: the preface has
-    /// arrived and it has not begun to close. Outside of that it is handed
-    /// replies and drops them, so what it counts no longer follows what the
-    /// gateway counts.
+    /// Whether the carrier takes new requests: the preface has arrived and it
+    /// has not begun to drain or close. Outside `Open` and `Draining`, replies
+    /// handed to it are dropped.
     pub fn is_open(&self) -> bool {
         self.phase == Phase::Open
     }
@@ -398,13 +404,15 @@ impl WireCarrier {
 
     /// Whether frames are still being read.
     fn reading(&self) -> bool {
-        matches!(self.phase, Phase::Preface | Phase::Open)
+        matches!(self.phase, Phase::Preface | Phase::Open | Phase::Draining)
     }
 
     /// Whether reading has to wait: for the gateway to answer, or for the
-    /// client to take what is queued for it.
+    /// client to take what is queued for it. While draining, no new request is
+    /// added to `in_flight`, so only queued output holds reading back.
     fn held(&self) -> bool {
-        self.in_flight >= self.max_in_flight || self.pending_output() >= self.max_pending
+        (self.phase == Phase::Open && self.in_flight >= self.max_in_flight)
+            || self.pending_output() >= self.max_pending
     }
 
     /// Does everything that can be done now: sends, reads, and hands frames
@@ -675,7 +683,7 @@ impl WireCarrier {
                         self.preface_at = None;
                     }
                 }
-                Phase::Open => {
+                Phase::Open | Phase::Draining => {
                     if self.held() {
                         break;
                     }
@@ -770,6 +778,14 @@ impl WireCarrier {
                 data,
             } => {
                 self.sent(request);
+                if self.phase == Phase::Draining {
+                    self.refuse_ending(
+                        request,
+                        Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
+                        gateway,
+                    );
+                    return;
+                }
                 if self.refuse_id_in_use(request, gateway) {
                     return;
                 }
@@ -786,6 +802,14 @@ impl WireCarrier {
                 blob,
             } => {
                 self.sent(request);
+                if self.phase == Phase::Draining {
+                    self.refuse_ending(
+                        request,
+                        Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
+                        gateway,
+                    );
+                    return;
+                }
                 if self.refuse_id_in_use(request, gateway) {
                     return;
                 }
@@ -931,6 +955,14 @@ impl WireCarrier {
         let request = message.request;
         let kind = message.kind;
         let new_id = self.sent(request);
+        if self.phase == Phase::Draining {
+            self.refuse_ending(
+                request,
+                Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
+                gateway,
+            );
+            return;
+        }
         if kind != Kind::Unsubscribe && self.refuse_id_in_use(request, gateway) {
             return;
         }
@@ -1259,6 +1291,15 @@ impl WireCarrier {
 
     /// Looks at where things stand once nothing more can be sent or read.
     fn settle(&mut self, conn: &mut dyn Connection, now: Nanos) {
+        if self.phase == Phase::Draining {
+            self.arriving = None;
+            self.idle_at = None;
+            if self.in_flight == 0 {
+                self.begin_closing(RefusalCode::ShuttingDown, SHUTTING_DOWN, now);
+                self.send(conn, now);
+            }
+            return;
+        }
         if self.phase != Phase::Open {
             return;
         }
@@ -1354,6 +1395,7 @@ impl WireCarrier {
             return;
         }
         frame::put_goaway(&mut self.out, code, detail);
+        self.joinable = None;
         self.phase = Phase::Closing;
         self.closing_at = Some(now.saturating_add(self.config.write_timeout));
         self.preface_at = None;
@@ -1396,14 +1438,8 @@ impl WireCarrier {
         self.arriving = None;
         self.closing_at = None;
     }
-}
-
-impl Carrier for WireCarrier {
-    fn drive(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
-        if self.phase == Phase::Done {
-            return;
-        }
-        self.start(conn, now);
+    /// Processes queued transport events. Returns false if the connection ended.
+    fn poll_events(&mut self, conn: &mut dyn Connection) -> bool {
         while let Some(event) = conn.poll_event() {
             match event {
                 ConnEvent::Readable { stream } if stream == STREAM => self.readable = true,
@@ -1412,11 +1448,11 @@ impl Carrier for WireCarrier {
                     if stream == STREAM =>
                 {
                     self.abandon(conn, b"stream abandoned by the client");
-                    return;
+                    return false;
                 }
                 ConnEvent::Closed { .. } => {
                     self.finished();
-                    return;
+                    return false;
                 }
                 ConnEvent::Opened { stream, kind }
                     if stream != STREAM && conn.is_multi_stream() =>
@@ -1431,6 +1467,19 @@ impl Carrier for WireCarrier {
                 _ => {}
             }
         }
+        true
+    }
+}
+
+impl Carrier for WireCarrier {
+    fn drive(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        self.start(conn, now);
+        if !self.poll_events(conn) {
+            return;
+        }
         self.pump(conn, gateway, now);
         self.expire(conn, gateway, now);
     }
@@ -1444,7 +1493,7 @@ impl Carrier for WireCarrier {
     ) {
         // Before the preface there is no request to answer, and nothing
         // follows a `GOAWAY`.
-        if self.phase != Phase::Open {
+        if !matches!(self.phase, Phase::Open | Phase::Draining) {
             return;
         }
         self.account(&out);
@@ -1465,8 +1514,11 @@ impl Carrier for WireCarrier {
         } else {
             self.queue(&out);
         }
+        if self.phase == Phase::Draining && self.in_flight == 0 {
+            self.begin_closing(RefusalCode::ShuttingDown, SHUTTING_DOWN, now);
+        }
         if self.joinable.is_some()
-            && self.phase == Phase::Open
+            && matches!(self.phase, Phase::Open | Phase::Draining)
             && self.pending_output() <= self.max_pending
         {
             // More may be delivered before the owner drives the carrier,
@@ -1477,7 +1529,10 @@ impl Carrier for WireCarrier {
             return;
         }
         self.pump(conn, gateway, now);
-        if push && self.phase == Phase::Open && self.pending_output() > self.max_pending {
+        if push
+            && matches!(self.phase, Phase::Open | Phase::Draining)
+            && self.pending_output() > self.max_pending
+        {
             self.abandon(conn, b"client is not reading");
         }
     }
@@ -1509,20 +1564,34 @@ impl Carrier for WireCarrier {
         self.phase == Phase::Done
     }
 
-    /// Sends GOAWAY with `ShuttingDown`. Replies delivered after it are
-    /// dropped, so the owner calls this once nothing is in flight.
+    /// Begins a graceful drain. With nothing in flight, queues `GOAWAY` with
+    /// `ShuttingDown` immediately. With requests in flight, stops submitting
+    /// new ones, refuses any that arrive with `ShuttingDown`, delivers every
+    /// in-flight reply, and sends `GOAWAY` as the final frame once `in_flight`
+    /// reaches zero.
     fn shutdown(
         &mut self,
         conn: &mut dyn Connection,
-        _gateway: &mut dyn Dispatch,
+        gateway: &mut dyn Dispatch,
         now: Nanos,
     ) -> bool {
-        self.go_away(
-            conn,
-            RefusalCode::ShuttingDown,
-            "the server is shutting down",
-            now,
-        );
+        match self.phase {
+            Phase::Done | Phase::Closing | Phase::Draining => {}
+            Phase::Preface => {
+                self.go_away(conn, RefusalCode::ShuttingDown, SHUTTING_DOWN, now);
+            }
+            Phase::Open if self.in_flight == 0 => {
+                self.go_away(conn, RefusalCode::ShuttingDown, SHUTTING_DOWN, now);
+            }
+            Phase::Open => {
+                self.phase = Phase::Draining;
+                self.idle_at = None;
+                self.arriving = None;
+                if self.poll_events(conn) {
+                    self.pump(conn, gateway, now);
+                }
+            }
+        }
         true
     }
 }

@@ -33,6 +33,9 @@ const ABANDONED: u64 = 1;
 /// for what connections hold has no room.
 const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
+/// Why an unread request arriving at shutdown is turned away.
+const SHUTTING_DOWN: &str = "the server is shutting down";
+
 /// What the carrier is doing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Phase {
@@ -1163,6 +1166,72 @@ impl<H: HttpHandler> Carrier for H1Carrier<H> {
 
     fn is_done(&self) -> bool {
         self.phase == Phase::Done
+    }
+
+    /// Marks any open exchange to carry `connection: close` and end the
+    /// connection once answered. On an idle connection, closes immediately
+    /// after any queued response finishes flushing; if an unread request is
+    /// already buffered, refuses it with `503 Service Unavailable` and
+    /// `connection: close` without invoking the handler.
+    fn shutdown(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        match self.phase {
+            Phase::Done | Phase::Closing => return true,
+            Phase::Handling | Phase::Body | Phase::Streaming | Phase::Tunnel => {
+                self.exchange.close = true;
+                return true;
+            }
+            Phase::Head => {}
+        }
+        self.started = true;
+        while let Some(event) = conn.poll_event() {
+            match event {
+                ConnEvent::Readable { .. } => self.readable = true,
+                ConnEvent::Writable { .. } => self.write_blocked = false,
+                ConnEvent::Closed { .. } => {
+                    self.finished();
+                    return true;
+                }
+                ConnEvent::Reset { .. } | ConnEvent::Stopped { .. } => {
+                    self.abandon(conn, gateway, b"stream abandoned by the client");
+                    return true;
+                }
+                ConnEvent::Connected | ConnEvent::Opened { .. } => {}
+            }
+        }
+        if !self.head_started {
+            self.skip_empty_lines();
+        }
+        if self.inbuf.is_empty() && !self.head_started && self.readable && !self.peer_end {
+            let mut buf = [0u8; READ_CHUNK];
+            match self.read(conn, &mut buf) {
+                Fill::Data(n) => {
+                    self.inbuf.extend_from_slice(&buf[..n]);
+                    self.skip_empty_lines();
+                }
+                Fill::Failed => {
+                    self.abandon(conn, gateway, b"read failed");
+                    return true;
+                }
+                Fill::Blocked | Fill::End => {}
+            }
+        }
+        if self.head_started || !self.inbuf.is_empty() {
+            let head_only = self.inbuf.starts_with(b"HEAD ");
+            self.inbuf = BytesMut::new();
+            self.scanned = 0;
+            self.head_started = false;
+            self.reject(Reject::for_now(503, SHUTTING_DOWN), head_only, gateway);
+        } else {
+            self.deadline = None;
+            self.phase = Phase::Closing;
+        }
+        self.pump(conn, gateway, now);
+        true
     }
 }
 
