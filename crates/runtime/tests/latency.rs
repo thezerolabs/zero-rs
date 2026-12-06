@@ -248,8 +248,10 @@ fn deterministic_simclock_quantiles_max_zero_timestamp_and_out_of_order_answers(
     for (idx, &dur) in durations.iter().enumerate() {
         log.hold(true);
         let call = handle.command(format!("k{idx}"), Command::Deposit(1));
+        let want = (idx + 1) as u64;
         wait_for("command waiting on held log", || {
-            handle.stats_snapshot(0).unwrap().engine.waiting == 1
+            let s = handle.stats_snapshot(0).unwrap().engine;
+            s.commands == want && s.waiting == 1
         });
         clock.advance(dur);
         log.hold(false);
@@ -270,8 +272,10 @@ fn deterministic_simclock_quantiles_max_zero_timestamp_and_out_of_order_answers(
     // slow command finishes at T + 6 ms.
     log.hold(true);
     let slow = handle.command("slow", Command::Deposit(1));
+    let want_slow = durations.len() as u64 + 2;
     wait_for("slow waiting on held log", || {
-        handle.stats_snapshot(0).unwrap().engine.waiting == 1
+        let s = handle.stats_snapshot(0).unwrap().engine;
+        s.commands == want_slow && s.waiting == 1
     });
     clock.advance(1_000_000);
     let fast = handle.command_once("dup", idem, Command::Deposit(7)).wait();
