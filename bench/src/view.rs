@@ -32,8 +32,9 @@
 //!   record, which the log alone shows the cost of. `--log disk`: the
 //!   log under `--dir`/log, written in batches of 1,024 records, as many as
 //!   the follower reads at a step; or the one there, if it was written for
-//!   the same keys, extended where it is shorter. Reading it is then part
-//!   of the figures: they are the rate at which a view is fed from a log.
+//!   the same keys, extended where it is shorter, for the run alone. Reading
+//!   it is then part of the figures: they are the rate at which a view is
+//!   fed from a log.
 //! - `--sync`, `--direct-io` and `--uring`: how the files under `--dir` are
 //!   written.
 //! - `--busy-lookups`: lookups a second made while the view is fed, on a
@@ -48,7 +49,10 @@
 //! also removes the other folders it made, whole, however far it got in
 //! them, and ends with 128 and the signal's number when a signal cut it
 //! short; a signal ignored when the run started, as by a command run in the
-//! background, is left so. A log it found, or extended, is kept.
+//! background, is left so. A log it found is left as it was found: a run
+//! that writes past its end cuts it back to where it ended as the run ends,
+//! however it ends, well too, so that each run of a log is fed from the log
+//! as it was found.
 //!
 //! What it measures, in this order:
 //!
@@ -150,6 +154,9 @@ const PASSES: usize = 16;
 /// Marks a key the view lacks. A key at random takes its first bytes from
 /// its index with this bit set, which no index of a key it holds has.
 const ABSENT: u64 = 1 << 63;
+/// The bytes read or written at a time as a segment of a log the run found
+/// is looked through or cut back.
+const STEP: u64 = 1 << 20;
 
 /// Runs the load and ends the process when the first word of `args` is
 /// `view`; otherwise returns at once. The benchmark's `main` names the load
@@ -180,15 +187,19 @@ pub fn run(args: &Args) {
 /// What a run removes: its view (`at_end`), once it is measured or when it
 /// is cut short; and what else it wrote from nothing (`if_cut_short`: its
 /// log, the log's mark and the folder it made) only when it is cut short. A
-/// log it found or extended was there before it, and is kept.
+/// log it found was there before it, and is left as it was found: one the
+/// run writes past the end of (`found`) is cut back to where it ended as the
+/// run ends, however it ends.
 struct Leave {
     at_end: Vec<PathBuf>,
     if_cut_short: Vec<PathBuf>,
+    found: Option<Found>,
 }
 
 static LEAVE: Mutex<Leave> = Mutex::new(Leave {
     at_end: Vec::new(),
     if_cut_short: Vec::new(),
+    found: None,
 });
 
 fn leave() -> std::sync::MutexGuard<'static, Leave> {
@@ -196,9 +207,18 @@ fn leave() -> std::sync::MutexGuard<'static, Leave> {
 }
 
 /// Removes what the run is to remove, all of it when it is `cut_short`, and
-/// returns the list, emptied and still locked.
+/// cuts a log it found back to where it was found; returns the list, emptied
+/// and still locked.
 fn remove_left(cut_short: bool) -> std::sync::MutexGuard<'static, Leave> {
     let mut leave = leave();
+    if let Some(found) = leave.found.take()
+        && let Err(e) = found.cut_back()
+    {
+        eprintln!(
+            "{}: not cut back to where it was found: {e}",
+            found.path.display()
+        );
+    }
     let mut paths = std::mem::take(&mut leave.at_end);
     let more = std::mem::take(&mut leave.if_cut_short);
     if cut_short {
@@ -275,6 +295,143 @@ fn make_own(path: &Path, list: &mut Vec<PathBuf>) -> std::io::Result<()> {
     fs::create_dir(path)?;
     list.push(path.to_path_buf());
     Ok(())
+}
+
+/// A log the run found with fewer records than it asks for, and writes past
+/// the end of: where the log ended, so that the run cuts it back to there as
+/// it ends, however it ends.
+///
+/// The log is a folder of segment files, `0000000001.seg` and on, each made
+/// at its full size and filled with zeros before it is written, the next
+/// one ahead of need; a segment that holds records starts with a header.
+/// The end of a log is where the bytes of its last segment that are not
+/// zero end, not where a file ends. Cut back, it is a log whose writer
+/// stopped there: its next open finds the end as it finds one after a
+/// crash, without a record of a close in order.
+struct Found {
+    /// The folder of the log's segments.
+    dir: Arc<dyn Dir>,
+    /// Where that folder is.
+    path: PathBuf,
+    /// The last segment with a header.
+    seq: u64,
+    /// Where the bytes of that segment that are not zero ended.
+    end: u64,
+}
+
+impl Found {
+    /// Notes where the log whose segments are in the folder `path` ends, as
+    /// its open left it. Its syncs are as `io` asks.
+    fn note(path: &Path, io: StdOptions) -> std::io::Result<Found> {
+        let plain = StdOptions {
+            uring: false,
+            direct_io: false,
+            shared_full_flush: false,
+            ..io
+        };
+        let dir: Arc<dyn Dir> = StdDir::open(path, plain)?;
+        let mut seqs = segment_numbers(&*dir)?;
+        seqs.sort_unstable();
+        for seq in seqs.into_iter().rev() {
+            let file = dir.open(&segment_name(seq))?;
+            let mut head = [0; 8];
+            let n = file.read_at(0, &mut head)?;
+            if head[..n].iter().any(|b| *b != 0) {
+                let end = last_data(&*file, 0)?.unwrap_or(0);
+                return Ok(Found {
+                    dir,
+                    path: path.to_path_buf(),
+                    seq,
+                    end,
+                });
+            }
+        }
+        Err(std::io::Error::other("no segment of the log has a header"))
+    }
+
+    /// Cuts the log back to where it was found. The writer of the log is
+    /// done, or stopped where it cannot write: what it may still do is make
+    /// its next segment, on a thread of its own.
+    ///
+    /// In an order that leaves a log an open takes, whenever the process is
+    /// stopped: the segments after the next one, highest first, each emptied
+    /// and synced before it goes; then the next one emptied and kept, a file
+    /// without a byte, as a removal that a crash forgot leaves it, so that a
+    /// segment made late above it is one more such file to the open, and not
+    /// a segment made above one that is missing, which it refuses; then the
+    /// last segment written with zeros from its end back to where it ended,
+    /// so that what is left of a batch is never followed by data.
+    fn cut_back(&self) -> std::io::Result<()> {
+        let dir = &*self.dir;
+        let mut later: Vec<u64> = segment_numbers(dir)?
+            .into_iter()
+            .filter(|seq| *seq > self.seq)
+            .collect();
+        later.sort_unstable();
+        for seq in later.into_iter().rev() {
+            let name = segment_name(seq);
+            let mut file = dir.open(&name)?;
+            file.set_len(0)?;
+            file.sync()?;
+            drop(file);
+            if seq > self.seq + 1 {
+                dir.remove(&name)?;
+            }
+        }
+        let mut file = dir.open(&segment_name(self.seq))?;
+        if let Some(to) = last_data(&*file, self.end)? {
+            let zeros = vec![0; STEP.min(to - self.end) as usize];
+            let mut at = to;
+            while at > self.end {
+                let from = at.saturating_sub(STEP).max(self.end);
+                file.write_at(from, &zeros[..(at - from) as usize])?;
+                at = from;
+            }
+            file.sync()?;
+        }
+        dir.sync()
+    }
+}
+
+/// The numbers of the segment files in the folder of a log.
+fn segment_numbers(dir: &dyn Dir) -> std::io::Result<Vec<u64>> {
+    Ok(dir
+        .list()?
+        .iter()
+        .filter_map(|name| {
+            let digits = name.strip_suffix(".seg")?;
+            if digits.len() < 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse().ok()
+        })
+        .collect())
+}
+
+/// The name of segment `seq` of a log.
+fn segment_name(seq: u64) -> String {
+    format!("{seq:010}.seg")
+}
+
+/// Where the bytes of `file` from `from` on that are not zero end; none if
+/// all are zero.
+fn last_data(file: &dyn zr_io::File, from: u64) -> std::io::Result<Option<u64>> {
+    let size = file.len()?;
+    let mut buf = vec![0; STEP.min(size.saturating_sub(from)) as usize];
+    let mut at = from;
+    let mut end = None;
+    while at < size {
+        let want = buf.len().min((size - at) as usize);
+        let n = file.read_at(at, &mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        if let Some(p) = buf[..n].iter().rposition(|b| *b != 0) {
+            end = Some(at + p as u64 + 1);
+        }
+        at += n as u64;
+    }
+    Ok(end)
 }
 
 /// How a test cuts a run short, as [`FAIL`] asks.
@@ -786,11 +943,17 @@ struct DiskLog {
     /// The records its readers from [`log_reader`] gave, so that the run can
     /// check that what it measured read the log on disk.
     read: Arc<AtomicU64>,
+    /// Whether the log is one the run found and writes past the end of,
+    /// which it cuts back to where it was found as it ends. It is not closed
+    /// in order: the record of the close would name the end it is cut back
+    /// from.
+    cut_back: bool,
 }
 
 /// Opens the log under `--dir`/log, and writes the records it lacks of the
 /// first `options.records`, in new segments of `segment` bytes when it is
-/// given. A log written for other keys is refused.
+/// given. A log written for other keys is refused; one found with fewer
+/// records is cut back to where it was found as the run ends.
 fn disk_log(options: &ViewOptions, fail: Option<Fail>, segment: Option<u64>) -> DiskLog {
     let shape = options.shape;
     let asked = shape.describe();
@@ -862,6 +1025,17 @@ fn disk_log(options: &ViewOptions, fail: Option<Fail>, segment: Option<u64>) -> 
     } else {
         "found"
     };
+    // A log found with fewer records than asked for is cut back to where it
+    // ends now as the run ends, however it ends: each run of a log it finds
+    // is fed from the same log, and leaves it so.
+    let cut_back = !fresh && have < options.records;
+    if cut_back {
+        // Where the storage keeps the log of partition 0.
+        let segments = path.join("p0000").join("log");
+        let found = Found::note(&segments, options.io)
+            .unwrap_or_else(|e| panic!("{}: {e}", segments.display()));
+        leave().found = Some(found);
+    }
     let start = Instant::now();
     let mut batch = Records::new();
     let mut at = have + 1;
@@ -873,7 +1047,12 @@ fn disk_log(options: &ViewOptions, fail: Option<Fail>, segment: Option<u64>) -> 
         for lsn in at..=end {
             batch.push_with(|out| shape.record(lsn, out));
         }
-        append(log.as_mut(), &batch).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // Under the list's lock, so that a run stopped meanwhile removes the
+        // log, or cuts it back, with no write of the run's on its way.
+        {
+            let _held = leave();
+            append(log.as_mut(), &batch).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        }
         at = end + 1;
         if let Some(signal) = signal
             && !sent
@@ -900,6 +1079,7 @@ fn disk_log(options: &ViewOptions, fail: Option<Fail>, segment: Option<u64>) -> 
         write_time,
         disk_bytes: bytes_under(&path),
         read: Arc::new(AtomicU64::new(0)),
+        cut_back,
     }
 }
 
@@ -1353,9 +1533,11 @@ fn measure(options: &ViewOptions) -> Figures {
 
     let (log_made, log_disk_bytes, log_wrote, log_write_time) = match &mut disk {
         Some(disk) => {
-            disk.log
-                .close()
-                .unwrap_or_else(|e| panic!("the log did not close: {e}"));
+            if !disk.cut_back {
+                disk.log
+                    .close()
+                    .unwrap_or_else(|e| panic!("the log did not close: {e}"));
+            }
             (
                 disk.made,
                 Some(disk.disk_bytes),
