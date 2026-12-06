@@ -24,6 +24,16 @@
 //! byte by byte (DX15221); for a share of them the bytes are built with
 //! the encoders and read back with `scan_segment`, which must see what the
 //! model says.
+//!
+//! No history here reaches a segment header lost after a run of units the
+//! file before it left loose. That needs units lost after they were synced
+//! in two files: the frame and every later mark of one file's last batch,
+//! then the next file's header and its first batch's frame. A history here
+//! damages one unit, and a crash tears only the write in flight. The harm
+//! also shows only once the loose run is written whole again, which the
+//! store here never does: it only appends and cuts, and a start writes
+//! headers, marks and fills but never a frame. A test of the segment
+//! store's start covers that case.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
