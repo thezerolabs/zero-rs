@@ -1207,6 +1207,31 @@ mod tests {
     }
 
     #[test]
+    fn a_do_view_change_that_is_not_whole_has_no_version_one_form_and_ends_with_zero_at_version_two()
+    {
+        let m = Message::new(
+            7,
+            3,
+            2,
+            9,
+            Body::DoViewChange {
+                log_view: 1,
+                commit: 2,
+                head: 4,
+                head_hash: 0,
+                whole: false,
+            },
+        );
+        let mut out = Vec::new();
+        assert!(m.encode_at(1, &mut out).is_err());
+        assert!(out.is_empty());
+        m.encode_at(2, &mut out).unwrap();
+        assert_eq!(out.last(), Some(&0));
+        assert_eq!(out.len(), 23 + 33);
+        assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
+    }
+
+    #[test]
     fn a_count_of_headers_larger_than_the_message_allocates_nothing() {
         let m = Message {
             cluster_id: 1,
