@@ -1,4 +1,4 @@
-//! RDMA fragment format, writer, and in-place sealing seam.
+//! RDMA fragment format, writer, strict reader, and in-place sealing seam.
 //!
 //! Each SEND on a reliable-connected queue pair carries one fragment whose
 //! bytes fit inside a registered receive buffer ([`FRAGMENT`]):
@@ -847,6 +847,781 @@ fn validate_message(msg: &[u8]) -> Result<(), WriteError> {
     Ok(())
 }
 
+/// Extracts the 16-bit little-endian sender replica identifier at bytes 13..15
+/// of a framed message, or `None` when `message` is shorter than [`MIN_MESSAGE_LEN`].
+#[inline]
+pub fn sender_of(message: &[u8]) -> Option<u16> {
+    let at = message.get(SENDER_AT..MIN_MESSAGE_LEN)?;
+    Some(u16::from_le_bytes([at[0], at[1]]))
+}
+
+/// Why [`Reader`] rejected a fragment and ended the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    /// A previous error (or explicit [`Reader::end`]) already ended this session.
+    SessionEnded,
+    /// `byte_len` exceeded [`FRAGMENT`].
+    FragmentTooLong {
+        /// Length received.
+        len: usize,
+        /// Maximum allowed fragment length.
+        max: usize,
+    },
+    /// `byte_len` was shorter than the minimum header (and tag, when sealed).
+    TooShort {
+        /// Length received.
+        len: usize,
+        /// Minimum allowed length (32 unsealed, 48 sealed).
+        min: usize,
+    },
+    /// The fragment's sealed flag differed from the session's fixed mode.
+    SealedFlagMismatch {
+        /// Whether the session requires sealing.
+        session_sealed: bool,
+        /// Whether header byte 3 carried [`FLAG_SEALED`].
+        fragment_sealed: bool,
+    },
+    /// Unknown flag bit set in header byte 3.
+    BadFlags(u8),
+    /// Header byte 0 was not [`VERSION`].
+    BadVersion(u8),
+    /// Header byte 1 was not a valid [`Kind`].
+    BadKind(u8),
+    /// Header byte 2 did not match the reader's [`Lane`].
+    BadLane {
+        /// Lane configured for this reader.
+        expected: Lane,
+        /// Raw lane byte in the header.
+        got: u8,
+    },
+    /// The receive completion carried no immediate value.
+    MissingImmediate,
+    /// The immediate value's kind did not match header byte 1.
+    ImmediateKindMismatch {
+        /// Kind in the header.
+        header: Kind,
+        /// Kind in bits 31..30 of the immediate value.
+        immediate: Kind,
+    },
+    /// The low 32 bits of the session identifier did not match this session.
+    BadSession {
+        /// Expected session bits.
+        expected: u32,
+        /// Session bits in the header.
+        got: u32,
+    },
+    /// The SEND number was not the next expected number on this lane.
+    BadSendNumber {
+        /// Next expected number, or `None` if the counter was exhausted.
+        expected: Option<u64>,
+        /// SEND number in the header.
+        got: u64,
+    },
+    /// Header `payload_len` exceeded the payload bytes remaining in the buffer.
+    PayloadTooLong {
+        /// Claimed payload length from the header.
+        payload_len: u32,
+        /// Payload bytes available inside the completion's `byte_len`.
+        available: usize,
+    },
+    /// A credit-only fragment carried a non-zero payload length.
+    CreditOnlyWithPayload(u32),
+    /// Caller's [`Seal`] argument did not match the session's fixed sealed mode.
+    SealModeMismatch,
+    /// CRC-32C did not match an unsealed fragment.
+    BadCrc {
+        /// Expected CRC-32C.
+        expected: u32,
+        /// CRC-32C stored in the header.
+        got: u32,
+    },
+    /// Authentication failed when opening a sealed fragment.
+    SealRefused,
+    /// A sealed fragment carried a non-zero CRC field in header bytes 28..32.
+    NonZeroCrc(u32),
+    /// A framed message carried a length prefix of zero.
+    ZeroMessageLength,
+    /// A framed message exceeded `max_message`.
+    MessageTooLarge {
+        /// Claimed message length.
+        len: u32,
+        /// Session's `max_message` limit.
+        max: usize,
+    },
+    /// A framed message was too short to carry the sender at bytes 13..15.
+    MessageTooShortForSender {
+        /// Message length.
+        len: usize,
+    },
+    /// A completed message named a sender other than the session's peer.
+    BadSender {
+        /// Expected peer replica identifier.
+        expected: u16,
+        /// Sender read from bytes 13..15.
+        got: u16,
+    },
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionEnded => f.write_str("session has already ended"),
+            Self::FragmentTooLong { len, max } => {
+                write!(f, "fragment length {len} exceeds maximum {max}")
+            }
+            Self::TooShort { len, min } => {
+                write!(f, "fragment length {len} is shorter than minimum {min}")
+            }
+            Self::SealedFlagMismatch {
+                session_sealed,
+                fragment_sealed,
+            } => write!(
+                f,
+                "fragment sealed flag ({fragment_sealed}) disagrees with session ({session_sealed})"
+            ),
+            Self::BadFlags(flags) => write!(f, "unknown header flags {flags:#04x}"),
+            Self::BadVersion(v) => write!(f, "unsupported fragment version {v}"),
+            Self::BadKind(k) => write!(f, "unknown fragment kind {k}"),
+            Self::BadLane { expected, got } => {
+                write!(
+                    f,
+                    "expected lane {} ({expected:?}), got {got}",
+                    expected.as_u8()
+                )
+            }
+            Self::MissingImmediate => f.write_str("receive completion is missing immediate value"),
+            Self::ImmediateKindMismatch { header, immediate } => write!(
+                f,
+                "immediate kind {immediate:?} disagrees with header kind {header:?}"
+            ),
+            Self::BadSession { expected, got } => {
+                write!(f, "expected session {expected:#010x}, got {got:#010x}")
+            }
+            Self::BadSendNumber { expected, got } => {
+                write!(f, "expected SEND number {expected:?}, got {got}")
+            }
+            Self::PayloadTooLong {
+                payload_len,
+                available,
+            } => write!(
+                f,
+                "header payload length {payload_len} exceeds {available} available bytes"
+            ),
+            Self::CreditOnlyWithPayload(len) => {
+                write!(f, "credit-only fragment carried {len} payload bytes")
+            }
+            Self::SealModeMismatch => {
+                f.write_str("seal argument does not match the session's sealed mode")
+            }
+            Self::BadCrc { expected, got } => {
+                write!(f, "bad CRC-32C: expected {expected:#010x}, got {got:#010x}")
+            }
+            Self::SealRefused => f.write_str("sealed fragment failed authentication"),
+            Self::NonZeroCrc(crc) => {
+                write!(f, "sealed fragment carried non-zero CRC field {crc:#010x}")
+            }
+            Self::ZeroMessageLength => f.write_str("message length prefix is zero"),
+            Self::MessageTooLarge { len, max } => {
+                write!(f, "message length {len} exceeds limit {max}")
+            }
+            Self::MessageTooShortForSender { len } => {
+                write!(f, "message length {len} is too short to hold sender")
+            }
+            Self::BadSender { expected, got } => {
+                write!(f, "message named sender {got}, expected peer {expected}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+/// Authenticated result of reading one completed receive fragment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parsed {
+    /// A [`Kind::Data`] fragment with every message completed in this fragment,
+    /// already verified against `max_message` and the session's peer sender.
+    Data {
+        /// Verified SEND number.
+        send_number: u64,
+        /// Sequence number of the first message starting or continuing here.
+        first_message: u64,
+        /// Verified cumulative credit count from the immediate value.
+        credits: u32,
+        /// Messages completed by this fragment, in stream order.
+        messages: Vec<Vec<u8>>,
+    },
+    /// A [`Kind::CreditOnly`] fragment carrying an authenticated credit count.
+    CreditOnly {
+        /// Verified SEND number.
+        send_number: u64,
+        /// Verified cumulative credit count from the immediate value.
+        credits: u32,
+    },
+    /// A [`Kind::Probe`] fragment with authenticated proof payload.
+    Probe {
+        /// Verified SEND number.
+        send_number: u64,
+        /// Verified cumulative credit count from the immediate value.
+        credits: u32,
+        /// Plaintext probe payload.
+        payload: Vec<u8>,
+    },
+    /// A [`Kind::ProbeAnswer`] fragment with authenticated proof payload.
+    ProbeAnswer {
+        /// Verified SEND number.
+        send_number: u64,
+        /// Verified cumulative credit count from the immediate value.
+        credits: u32,
+        /// Plaintext probe-answer payload.
+        payload: Vec<u8>,
+    },
+}
+
+impl Parsed {
+    /// Verified SEND number carried by this fragment.
+    #[inline]
+    pub const fn send_number(&self) -> u64 {
+        match *self {
+            Self::Data { send_number, .. }
+            | Self::CreditOnly { send_number, .. }
+            | Self::Probe { send_number, .. }
+            | Self::ProbeAnswer { send_number, .. } => send_number,
+        }
+    }
+
+    /// Verified cumulative credit count carried by this fragment.
+    #[inline]
+    pub const fn credits(&self) -> u32 {
+        match *self {
+            Self::Data { credits, .. }
+            | Self::CreditOnly { credits, .. }
+            | Self::Probe { credits, .. }
+            | Self::ProbeAnswer { credits, .. } => credits,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Partial {
+    target: usize,
+    body: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct StreamState {
+    peer: u16,
+    max_message: usize,
+    len_buf: [u8; MESSAGE_LEN_PREFIX],
+    len_have: usize,
+    in_progress: Option<Partial>,
+}
+
+impl StreamState {
+    const fn new(peer: u16, max_message: usize) -> Self {
+        Self {
+            peer,
+            max_message,
+            len_buf: [0u8; MESSAGE_LEN_PREFIX],
+            len_have: 0,
+            in_progress: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len_have = 0;
+        self.in_progress = None;
+    }
+
+    fn feed(&mut self, mut rest: &[u8]) -> Result<Vec<Vec<u8>>, FrameError> {
+        let mut completed = Vec::new();
+        while !rest.is_empty() {
+            if self.in_progress.is_none() {
+                let need = MESSAGE_LEN_PREFIX - self.len_have;
+                let take = need.min(rest.len());
+                self.len_buf[self.len_have..self.len_have + take].copy_from_slice(&rest[..take]);
+                self.len_have += take;
+                rest = &rest[take..];
+                if self.len_have < MESSAGE_LEN_PREFIX {
+                    break;
+                }
+                let raw_len = u32::from_le_bytes(self.len_buf);
+                self.len_have = 0;
+                if raw_len == 0 {
+                    return Err(FrameError::ZeroMessageLength);
+                }
+                let len = usize::try_from(raw_len).map_err(|_| FrameError::MessageTooLarge {
+                    len: raw_len,
+                    max: self.max_message,
+                })?;
+                if len > self.max_message {
+                    return Err(FrameError::MessageTooLarge {
+                        len: raw_len,
+                        max: self.max_message,
+                    });
+                }
+                if len < MIN_MESSAGE_LEN {
+                    return Err(FrameError::MessageTooShortForSender { len });
+                }
+                // Reserve only up to the bytes already present in this fragment so a
+                // short lying prefix claiming a large message cannot reserve megabytes
+                // before any body arrives; single-fragment messages still allocate once.
+                let initial = len.min(rest.len());
+                self.in_progress = Some(Partial {
+                    target: len,
+                    body: Vec::with_capacity(initial),
+                });
+            }
+            if let Some(partial) = self.in_progress.as_mut() {
+                let need = partial.target - partial.body.len();
+                let take = need.min(rest.len());
+                partial.body.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                if partial.body.len() == partial.target {
+                    let body = self.in_progress.take().expect("partial in progress").body;
+                    let got = sender_of(&body)
+                        .ok_or(FrameError::MessageTooShortForSender { len: body.len() })?;
+                    if got != self.peer {
+                        return Err(FrameError::BadSender {
+                            expected: self.peer,
+                            got,
+                        });
+                    }
+                    completed.push(body);
+                }
+            }
+        }
+        Ok(completed)
+    }
+}
+
+/// Validated metadata extracted from a fragment header before authentication.
+#[derive(Clone, Copy)]
+struct CheckedHeader {
+    header: Header,
+    kind: Kind,
+    immediate_raw: u32,
+    credits: u32,
+    payload_end: usize,
+    tag_end: usize,
+}
+
+/// Strict fragment reader and stream reassembler for one session, traffic lane
+/// and inbound direction.
+///
+/// The reader enforces:
+/// 1. `byte_len` is at most [`FRAGMENT`] and at least 32 bytes (48 when the
+///    session is sealed) before any header field is read, with checked length
+///    arithmetic throughout.
+/// 2. The header's sealed flag matches the session's fixed `sealed` mode before
+///    any other header check; CRC-32C versus [`Seal::open`] is chosen strictly
+///    from the session's mode, never from the fragment's wire flag.
+/// 3. Exact version, kind, lane, immediate kind matching header kind, session
+///    bits, and strictly next expected SEND number for every fragment kind.
+/// 4. Payload length bounds (`payload_len <= byte_len - overhead`, and 0 for
+///    credit-only fragments).
+/// 5. Full integrity check (CRC-32C or [`Seal::open`]) over the 32-byte header,
+///    the 4-byte immediate value, and the payload.
+/// 6. Stream reassembly bounded by `max_message` (rejecting length 0) and
+///    sender verification at bytes 13..15.
+///
+/// Any failure ends the session permanently: nothing from the failing fragment
+/// is delivered, its credit count is ignored, and every subsequent call returns
+/// [`FrameError::SessionEnded`].
+#[derive(Clone, Debug)]
+pub struct Reader {
+    session_low: u32,
+    lane: Lane,
+    sealed: bool,
+    expected_send: Option<u64>,
+    credits: u32,
+    delivered_messages: u64,
+    ended: bool,
+    stream: StreamState,
+    scratch: Vec<u8>,
+}
+
+impl Reader {
+    /// Creates a reader for `session_low`, `lane`, fixed `sealed` mode,
+    /// authenticated `peer` replica id, and `max_message` upper bound.
+    pub const fn new(
+        session_low: u32,
+        lane: Lane,
+        sealed: bool,
+        peer: u16,
+        max_message: usize,
+    ) -> Self {
+        Self {
+            session_low,
+            lane,
+            sealed,
+            expected_send: Some(0),
+            credits: 0,
+            delivered_messages: 0,
+            ended: false,
+            stream: StreamState::new(peer, max_message),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Creates a reader expecting `start` as its next SEND number, for tests.
+    #[cfg(test)]
+    const fn starting_at(
+        session_low: u32,
+        lane: Lane,
+        sealed: bool,
+        peer: u16,
+        max_message: usize,
+        start: u64,
+    ) -> Self {
+        Self {
+            expected_send: Some(start),
+            ..Self::new(session_low, lane, sealed, peer, max_message)
+        }
+    }
+
+    /// Whether the session uses sealing (fixed at creation).
+    #[inline]
+    pub const fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
+    /// Traffic lane of this reader.
+    #[inline]
+    pub const fn lane(&self) -> Lane {
+        self.lane
+    }
+
+    /// Expected peer replica id.
+    #[inline]
+    pub const fn peer(&self) -> u16 {
+        self.stream.peer
+    }
+
+    /// Maximum allowed message length.
+    #[inline]
+    pub const fn max_message(&self) -> usize {
+        self.stream.max_message
+    }
+
+    /// Next expected SEND number, or `None` after `u64::MAX`.
+    #[inline]
+    pub const fn next_send(&self) -> Option<u64> {
+        self.expected_send
+    }
+
+    /// Last credit count accepted from a fragment that passed every check.
+    #[inline]
+    pub const fn credits(&self) -> u32 {
+        self.credits
+    }
+
+    /// Count of verified messages delivered by this reader so far.
+    #[inline]
+    pub const fn delivered_messages(&self) -> u64 {
+        self.delivered_messages
+    }
+
+    /// Whether this reader has ended due to a check failure or [`Self::end`].
+    #[inline]
+    pub const fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Marks the reader ended so no subsequent fragment is accepted.
+    pub fn end(&mut self) {
+        self.ended = true;
+        self.stream.clear();
+        self.scratch.clear();
+    }
+
+    /// Validates, authenticates, and reassembles one completed receive buffer
+    /// passed as a shared slice (for example from a lent receive buffer).
+    ///
+    /// Sealed payloads are copied into an internal reusable buffer and opened
+    /// in place there; unsealed payloads are verified directly from `bytes`.
+    pub fn read(
+        &mut self,
+        bytes: &[u8],
+        immediate: Option<u32>,
+        seal: Option<&mut dyn Seal>,
+    ) -> Result<Parsed, FrameError> {
+        if self.ended {
+            return Err(FrameError::SessionEnded);
+        }
+        let checked = match self.check_header(bytes, immediate) {
+            Ok(checked) => checked,
+            Err(err) => return Err(self.fail(err)),
+        };
+        let header_bytes: &[u8; HEADER_LEN] = bytes[..HEADER_LEN]
+            .try_into()
+            .expect("header length already checked");
+        let parsed = if self.sealed {
+            let Some(seal) = seal else {
+                return Err(self.fail(FrameError::SealModeMismatch));
+            };
+            let aad = associated_data(header_bytes, checked.immediate_raw);
+            let tag: &[u8; TAG_LEN] = bytes[checked.payload_end..checked.tag_end]
+                .try_into()
+                .expect("tag length already checked");
+            self.scratch.clear();
+            self.scratch
+                .extend_from_slice(&bytes[HEADER_LEN..checked.payload_end]);
+            if seal
+                .open(checked.header.send_number, &aad, &mut self.scratch, tag)
+                .is_err()
+            {
+                return Err(self.fail(FrameError::SealRefused));
+            }
+            if checked.header.crc != 0 {
+                return Err(self.fail(FrameError::NonZeroCrc(checked.header.crc)));
+            }
+            dispatch_payload(&mut self.stream, checked, &self.scratch)
+        } else {
+            if seal.is_some() {
+                return Err(self.fail(FrameError::SealModeMismatch));
+            }
+            let payload = &bytes[HEADER_LEN..checked.payload_end];
+            let expected = fragment_crc(header_bytes, checked.immediate_raw, payload);
+            if expected != checked.header.crc {
+                return Err(self.fail(FrameError::BadCrc {
+                    expected,
+                    got: checked.header.crc,
+                }));
+            }
+            dispatch_payload(&mut self.stream, checked, payload)
+        };
+        match parsed {
+            Ok(out) => {
+                self.commit(checked, &out);
+                Ok(out)
+            }
+            Err(err) => Err(self.fail(err)),
+        }
+    }
+
+    /// Validates, authenticates in place, and reassembles a fragment stored in
+    /// a mutable slice, avoiding the scratch copy for sealed sessions.
+    pub fn read_in_place(
+        &mut self,
+        bytes: &mut [u8],
+        immediate: Option<u32>,
+        seal: Option<&mut dyn Seal>,
+    ) -> Result<Parsed, FrameError> {
+        if self.ended {
+            return Err(FrameError::SessionEnded);
+        }
+        let checked = match self.check_header(bytes, immediate) {
+            Ok(checked) => checked,
+            Err(err) => return Err(self.fail(err)),
+        };
+        let header_bytes: [u8; HEADER_LEN] = bytes[..HEADER_LEN]
+            .try_into()
+            .expect("header length already checked");
+        let parsed = if self.sealed {
+            let Some(seal) = seal else {
+                return Err(self.fail(FrameError::SealModeMismatch));
+            };
+            let aad = associated_data(&header_bytes, checked.immediate_raw);
+            let tag: [u8; TAG_LEN] = bytes[checked.payload_end..checked.tag_end]
+                .try_into()
+                .expect("tag length already checked");
+            let payload_mut = &mut bytes[HEADER_LEN..checked.payload_end];
+            if seal
+                .open(checked.header.send_number, &aad, payload_mut, &tag)
+                .is_err()
+            {
+                return Err(self.fail(FrameError::SealRefused));
+            }
+            if checked.header.crc != 0 {
+                return Err(self.fail(FrameError::NonZeroCrc(checked.header.crc)));
+            }
+            dispatch_payload(&mut self.stream, checked, payload_mut)
+        } else {
+            if seal.is_some() {
+                return Err(self.fail(FrameError::SealModeMismatch));
+            }
+            let payload = &bytes[HEADER_LEN..checked.payload_end];
+            let expected = fragment_crc(&header_bytes, checked.immediate_raw, payload);
+            if expected != checked.header.crc {
+                return Err(self.fail(FrameError::BadCrc {
+                    expected,
+                    got: checked.header.crc,
+                }));
+            }
+            dispatch_payload(&mut self.stream, checked, payload)
+        };
+        match parsed {
+            Ok(out) => {
+                self.commit(checked, &out);
+                Ok(out)
+            }
+            Err(err) => Err(self.fail(err)),
+        }
+    }
+
+    fn check_header(
+        &self,
+        bytes: &[u8],
+        immediate: Option<u32>,
+    ) -> Result<CheckedHeader, FrameError> {
+        let len = bytes.len();
+        if len > FRAGMENT as usize {
+            return Err(FrameError::FragmentTooLong {
+                len,
+                max: FRAGMENT as usize,
+            });
+        }
+        let min = min_fragment_len(self.sealed);
+        if len < min {
+            return Err(FrameError::TooShort { len, min });
+        }
+
+        // Check the sealed flag against the session's fixed mode before any
+        // other header check so a mismatched fragment ends the session at once.
+        let flags = bytes[3];
+        let fragment_sealed = (flags & FLAG_SEALED) != 0;
+        if fragment_sealed != self.sealed {
+            return Err(FrameError::SealedFlagMismatch {
+                session_sealed: self.sealed,
+                fragment_sealed,
+            });
+        }
+        if flags & !FLAG_SEALED != 0 {
+            return Err(FrameError::BadFlags(flags));
+        }
+
+        let header_bytes: &[u8; HEADER_LEN] = bytes[..HEADER_LEN]
+            .try_into()
+            .expect("length checked >= 32");
+        let header = Header::decode(header_bytes);
+
+        if header.version != VERSION {
+            return Err(FrameError::BadVersion(header.version));
+        }
+        let kind = Kind::from_u8(header.kind).ok_or(FrameError::BadKind(header.kind))?;
+        let lane = Lane::from_u8(header.lane).filter(|&lane| lane == self.lane);
+        if lane.is_none() {
+            return Err(FrameError::BadLane {
+                expected: self.lane,
+                got: header.lane,
+            });
+        }
+        let immediate_raw = immediate.ok_or(FrameError::MissingImmediate)?;
+        let imm = Immediate::unpack(immediate_raw);
+        if imm.kind != kind {
+            return Err(FrameError::ImmediateKindMismatch {
+                header: kind,
+                immediate: imm.kind,
+            });
+        }
+        if header.session_low != self.session_low {
+            return Err(FrameError::BadSession {
+                expected: self.session_low,
+                got: header.session_low,
+            });
+        }
+        if Some(header.send_number) != self.expected_send {
+            return Err(FrameError::BadSendNumber {
+                expected: self.expected_send,
+                got: header.send_number,
+            });
+        }
+
+        let available = len
+            .checked_sub(min)
+            .ok_or(FrameError::TooShort { len, min })?;
+        let payload_len =
+            usize::try_from(header.payload_len).map_err(|_| FrameError::PayloadTooLong {
+                payload_len: header.payload_len,
+                available,
+            })?;
+        if payload_len > available {
+            return Err(FrameError::PayloadTooLong {
+                payload_len: header.payload_len,
+                available,
+            });
+        }
+        if kind == Kind::CreditOnly && payload_len != 0 {
+            return Err(FrameError::CreditOnlyWithPayload(header.payload_len));
+        }
+        let payload_end =
+            HEADER_LEN
+                .checked_add(payload_len)
+                .ok_or(FrameError::PayloadTooLong {
+                    payload_len: header.payload_len,
+                    available,
+                })?;
+        let tag_end = if self.sealed {
+            payload_end
+                .checked_add(TAG_LEN)
+                .filter(|&end| end <= len)
+                .ok_or(FrameError::PayloadTooLong {
+                    payload_len: header.payload_len,
+                    available,
+                })?
+        } else {
+            payload_end
+        };
+
+        Ok(CheckedHeader {
+            header,
+            kind,
+            immediate_raw,
+            credits: imm.credits,
+            payload_end,
+            tag_end,
+        })
+    }
+
+    fn commit(&mut self, checked: CheckedHeader, parsed: &Parsed) {
+        self.expected_send = checked.header.send_number.checked_add(1);
+        self.credits = checked.credits;
+        if let Parsed::Data { messages, .. } = parsed {
+            self.delivered_messages = self.delivered_messages.wrapping_add(messages.len() as u64);
+        }
+    }
+
+    fn fail(&mut self, err: FrameError) -> FrameError {
+        self.end();
+        err
+    }
+}
+
+fn dispatch_payload(
+    stream: &mut StreamState,
+    checked: CheckedHeader,
+    payload: &[u8],
+) -> Result<Parsed, FrameError> {
+    let send_number = checked.header.send_number;
+    let credits = checked.credits;
+    match checked.kind {
+        Kind::CreditOnly => Ok(Parsed::CreditOnly {
+            send_number,
+            credits,
+        }),
+        Kind::Probe => Ok(Parsed::Probe {
+            send_number,
+            credits,
+            payload: payload.to_vec(),
+        }),
+        Kind::ProbeAnswer => Ok(Parsed::ProbeAnswer {
+            send_number,
+            credits,
+            payload: payload.to_vec(),
+        }),
+        Kind::Data => {
+            let messages = stream.feed(payload)?;
+            Ok(Parsed::Data {
+                send_number,
+                first_message: checked.header.first_message,
+                credits,
+                messages,
+            })
+        }
+    }
+}
+
 /// Non-cryptographic test [`Seal`] that records every `(key_epoch, number)` pair
 /// it seals.
 ///
@@ -1233,6 +2008,660 @@ mod tests {
         assert_eq!(
             nonce(0x0102_0304_0506_0708),
             [0, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn a_failed_post_never_reuses_its_number() {
+        let mut writer = Writer::new(0x1122_3344, Lane::Protocol, true);
+        let mut seal = RecordingSeal::new(0x99, 64);
+        let mut buf = [0u8; 128];
+
+        let first = writer
+            .write_credit_only(&mut buf, 1, Some(&mut seal))
+            .unwrap();
+        assert_eq!(first.send_number, 0);
+        writer.record_post::<(), &str>(Ok(())).unwrap();
+
+        let second = writer
+            .write_probe(b"proof", 2, &mut buf, Some(&mut seal))
+            .unwrap();
+        assert_eq!(second.send_number, 1);
+
+        // Posting SEND number 1 failed: the session ends and number 1 is never issued again.
+        assert!(writer.record_post::<(), i32>(Err(libc::ENOMEM)).is_err());
+        assert!(writer.is_closed());
+        assert_eq!(writer.next_send(), None);
+
+        assert_eq!(
+            writer.write_probe(b"proof", 2, &mut buf, Some(&mut seal)),
+            Err(WriteError::Counter(CounterClosed::SessionEnded))
+        );
+        assert_eq!(
+            writer.write_credit_only(&mut buf, 2, Some(&mut seal)),
+            Err(WriteError::Counter(CounterClosed::SessionEnded))
+        );
+        let msg = message_from(4, 24, 0x55);
+        let mut cursor = Cursor::default();
+        assert_eq!(
+            writer.write_data(&[msg], &mut cursor, &mut buf, 2, Some(&mut seal)),
+            Err(WriteError::Counter(CounterClosed::SessionEnded))
+        );
+        // Only numbers 0 and 1 were ever passed to Seal::seal.
+        assert_eq!(seal.sealed_pairs(), &[(0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn a_fragment_whose_flag_differs_from_the_session_ends_it() {
+        const SESSION: u32 = 0xfeed_1234;
+        const PEER: u16 = 5;
+        let msg = message_from(PEER, 32, 0xab);
+
+        // Case 1: Sealed session given an unsealed fragment with a valid CRC (>= 48 B).
+        let mut unsealed_writer = Writer::new(SESSION, Lane::Protocol, false);
+        let mut buf = vec![0u8; 256];
+        let mut cursor = Cursor::default();
+        let w = unsealed_writer
+            .write_data(core::slice::from_ref(&msg), &mut cursor, &mut buf, 9, None)
+            .unwrap();
+        assert!(w.len >= SEALED_OVERHEAD as u32);
+        let mut sealed_reader = Reader::new(SESSION, Lane::Protocol, true, PEER, 4096);
+        let mut open_seal = RecordingSeal::with_default_epoch(0x42);
+        assert_eq!(
+            sealed_reader.read(
+                &buf[..w.len as usize],
+                Some(w.immediate),
+                Some(&mut open_seal)
+            ),
+            Err(FrameError::SealedFlagMismatch {
+                session_sealed: true,
+                fragment_sealed: false,
+            })
+        );
+        assert!(sealed_reader.is_ended());
+        assert_eq!(sealed_reader.credits(), 0);
+        // Even a genuinely valid sealed fragment sent afterwards is refused.
+        let mut sealed_writer = Writer::new(SESSION, Lane::Protocol, true);
+        let mut send_seal = RecordingSeal::with_default_epoch(0x42);
+        let ws = sealed_writer
+            .write_credit_only(&mut buf, 10, Some(&mut send_seal))
+            .unwrap();
+        assert_eq!(
+            sealed_reader.read(
+                &buf[..ws.len as usize],
+                Some(ws.immediate),
+                Some(&mut open_seal)
+            ),
+            Err(FrameError::SessionEnded)
+        );
+        assert_eq!(sealed_reader.credits(), 0);
+
+        // Case 1b: Sealed session given a 32-byte unsealed credit-only fragment with a good CRC
+        // fails byte_len before reading any header byte.
+        let mut cw = Writer::new(SESSION, Lane::Protocol, false);
+        let wc = cw.write_credit_only(&mut buf, 3, None).unwrap();
+        assert_eq!(wc.len, 32);
+        let mut sr2 = Reader::new(SESSION, Lane::Protocol, true, PEER, 4096);
+        assert_eq!(
+            sr2.read(&buf[..32], Some(wc.immediate), Some(&mut open_seal)),
+            Err(FrameError::TooShort { len: 32, min: 48 })
+        );
+        assert!(sr2.is_ended());
+
+        // Case 2: Unsealed session given a sealed fragment with a valid tag.
+        let mut sw = Writer::new(SESSION, Lane::Bulk, true);
+        let mut s_seal = RecordingSeal::with_default_epoch(0x77);
+        let mut c2 = Cursor::default();
+        let w2 = sw
+            .write_data(
+                core::slice::from_ref(&msg),
+                &mut c2,
+                &mut buf,
+                14,
+                Some(&mut s_seal),
+            )
+            .unwrap();
+        let mut unsealed_reader = Reader::new(SESSION, Lane::Bulk, false, PEER, 4096);
+        assert_eq!(
+            unsealed_reader.read(&buf[..w2.len as usize], Some(w2.immediate), None),
+            Err(FrameError::SealedFlagMismatch {
+                session_sealed: false,
+                fragment_sealed: true,
+            })
+        );
+        assert!(unsealed_reader.is_ended());
+        assert_eq!(unsealed_reader.credits(), 0);
+        // Flag mismatch beats other header errors (e.g. wrong version) once byte_len passes.
+        let mut bad_both = buf[..w2.len as usize].to_vec();
+        bad_both[0] = 99;
+        let mut ur2 = Reader::new(SESSION, Lane::Bulk, false, PEER, 4096);
+        assert_eq!(
+            ur2.read(&bad_both, Some(w2.immediate), None),
+            Err(FrameError::SealedFlagMismatch {
+                session_sealed: false,
+                fragment_sealed: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_changed_credit_count_fails_to_open() {
+        const SESSION: u32 = 0x5566_7788;
+        const PEER: u16 = 2;
+        let msg = message_from(PEER, 40, 0x3c);
+
+        // Sealed credit-only fragment: tampering with credits fails Seal::open.
+        let mut sw = Writer::new(SESSION, Lane::Protocol, true);
+        let mut send_seal = RecordingSeal::new(0x1234, 64);
+        let mut recv_seal = RecordingSeal::new(0x1234, 64);
+        let mut buf = vec![0u8; 256];
+        let wc = sw
+            .write_credit_only(&mut buf, 12, Some(&mut send_seal))
+            .unwrap();
+        let forged_imm = Immediate::new(Kind::CreditOnly, 13).pack();
+        let mut sr = Reader::new(SESSION, Lane::Protocol, true, PEER, 4096);
+        assert_eq!(
+            sr.read(
+                &buf[..wc.len as usize],
+                Some(forged_imm),
+                Some(&mut recv_seal)
+            ),
+            Err(FrameError::SealRefused)
+        );
+        assert!(sr.is_ended());
+        assert_eq!(sr.credits(), 0);
+
+        // Sealed data fragment: tampering with credits fails Seal::open and read_in_place too.
+        let mut sw2 = Writer::new(SESSION, Lane::Control, true);
+        let mut cursor = Cursor::default();
+        let wd = sw2
+            .write_data(
+                core::slice::from_ref(&msg),
+                &mut cursor,
+                &mut buf,
+                7,
+                Some(&mut send_seal),
+            )
+            .unwrap();
+        let forged_data_imm = Immediate::new(Kind::Data, 999).pack();
+        let mut sr2 = Reader::new(SESSION, Lane::Control, true, PEER, 4096);
+        assert_eq!(
+            sr2.read_in_place(
+                &mut buf[..wd.len as usize],
+                Some(forged_data_imm),
+                Some(&mut recv_seal),
+            ),
+            Err(FrameError::SealRefused)
+        );
+        assert_eq!(sr2.credits(), 0);
+
+        // Unsealed credit-only fragment: tampering with credits fails CRC-32C.
+        let mut uw = Writer::new(SESSION, Lane::Bulk, false);
+        let wu = uw.write_credit_only(&mut buf, 20, None).unwrap();
+        let forged_u = Immediate::new(Kind::CreditOnly, 21).pack();
+        let mut ur = Reader::new(SESSION, Lane::Bulk, false, PEER, 4096);
+        assert!(matches!(
+            ur.read(&buf[..wu.len as usize], Some(forged_u), None),
+            Err(FrameError::BadCrc { .. })
+        ));
+        assert_eq!(ur.credits(), 0);
+    }
+
+    #[test]
+    fn credits_are_believed_only_after_the_check() {
+        const SESSION: u32 = 0xaaaa_bbbb;
+        const PEER: u16 = 1;
+        let good_msg = message_from(PEER, 24, 0x11);
+        let make_reader_at_5 = |sealed: bool| -> (Reader, Writer, RecordingSeal, RecordingSeal) {
+            let mut w = Writer::new(SESSION, Lane::Protocol, sealed);
+            let mut r = Reader::new(SESSION, Lane::Protocol, sealed, PEER, 128);
+            let mut ss = RecordingSeal::new(0xabcd, 64);
+            let mut rs = RecordingSeal::new(0xabcd, 64);
+            let mut buf = [0u8; 64];
+            let wr = w
+                .write_credit_only(&mut buf, 5, sealed.then_some(&mut ss as &mut dyn Seal))
+                .unwrap();
+            let parsed = r
+                .read(
+                    &buf[..wr.len as usize],
+                    Some(wr.immediate),
+                    sealed.then_some(&mut rs as &mut dyn Seal),
+                )
+                .unwrap();
+            assert_eq!(parsed.credits(), 5);
+            assert_eq!(r.credits(), 5);
+            (r, w, ss, rs)
+        };
+
+        // Bad CRC must not raise credits from 5 to 99.
+        {
+            let (mut r, mut w, _, _) = make_reader_at_5(false);
+            let mut buf = [0u8; 64];
+            let wr = w.write_credit_only(&mut buf, 99, None).unwrap();
+            buf[31] ^= 1;
+            assert!(matches!(
+                r.read(&buf[..wr.len as usize], Some(wr.immediate), None),
+                Err(FrameError::BadCrc { .. })
+            ));
+            assert_eq!(r.credits(), 5);
+        }
+
+        // Failed seal must not raise credits.
+        {
+            let (mut r, mut w, mut ss, mut rs) = make_reader_at_5(true);
+            let mut buf = [0u8; 64];
+            let wr = w.write_credit_only(&mut buf, 99, Some(&mut ss)).unwrap();
+            buf[47] ^= 1;
+            assert_eq!(
+                r.read(&buf[..wr.len as usize], Some(wr.immediate), Some(&mut rs)),
+                Err(FrameError::SealRefused)
+            );
+            assert_eq!(r.credits(), 5);
+        }
+
+        // Wrong SEND number must not raise credits.
+        {
+            let (mut r, mut w, _, _) = make_reader_at_5(false);
+            let mut buf = [0u8; 64];
+            let _skipped = w.write_credit_only(&mut buf, 6, None).unwrap();
+            let wr = w.write_credit_only(&mut buf, 88, None).unwrap();
+            assert_eq!(
+                r.read(&buf[..wr.len as usize], Some(wr.immediate), None),
+                Err(FrameError::BadSendNumber {
+                    expected: Some(1),
+                    got: 2
+                })
+            );
+            assert_eq!(r.credits(), 5);
+        }
+
+        // Immediate kind mismatch must not raise credits.
+        {
+            let (mut r, mut w, _, _) = make_reader_at_5(false);
+            let mut buf = [0u8; 64];
+            let wr = w.write_credit_only(&mut buf, 77, None).unwrap();
+            let wrong_imm = Immediate::new(Kind::Data, 77).pack();
+            assert_eq!(
+                r.read(&buf[..wr.len as usize], Some(wrong_imm), None),
+                Err(FrameError::ImmediateKindMismatch {
+                    header: Kind::CreditOnly,
+                    immediate: Kind::Data,
+                })
+            );
+            assert_eq!(r.credits(), 5);
+        }
+
+        // Missing immediate must not raise credits.
+        {
+            let (mut r, mut w, _, _) = make_reader_at_5(false);
+            let mut buf = [0u8; 64];
+            let wr = w.write_credit_only(&mut buf, 77, None).unwrap();
+            assert_eq!(
+                r.read(&buf[..wr.len as usize], None, None),
+                Err(FrameError::MissingImmediate)
+            );
+            assert_eq!(r.credits(), 5);
+        }
+
+        // Wrong session, lane, version, kind, flags.
+        {
+            for (field, byte, expected_err) in [
+                (0usize, 2u8, FrameError::BadVersion(2)),
+                (1, 9, FrameError::BadKind(9)),
+                (
+                    2,
+                    Lane::Bulk.as_u8(),
+                    FrameError::BadLane {
+                        expected: Lane::Protocol,
+                        got: Lane::Bulk.as_u8(),
+                    },
+                ),
+                (3, 0x02, FrameError::BadFlags(0x02)),
+            ] {
+                let (mut r, mut w, _, _) = make_reader_at_5(false);
+                let mut buf = [0u8; 64];
+                let wr = w.write_credit_only(&mut buf, 66, None).unwrap();
+                buf[field] = byte;
+                assert_eq!(
+                    r.read(&buf[..wr.len as usize], Some(wr.immediate), None),
+                    Err(expected_err)
+                );
+                assert_eq!(r.credits(), 5);
+            }
+        }
+
+        // Wrong session id bits.
+        {
+            let (mut r, mut w, _, _) = make_reader_at_5(false);
+            let mut buf = [0u8; 64];
+            let wr = w.write_credit_only(&mut buf, 66, None).unwrap();
+            buf[4..8].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            assert_eq!(
+                r.read(&buf[..wr.len as usize], Some(wr.immediate), None),
+                Err(FrameError::BadSession {
+                    expected: SESSION,
+                    got: 0xdead_beef,
+                })
+            );
+            assert_eq!(r.credits(), 5);
+        }
+
+        // Valid CRC but credit-only with non-zero payload length.
+        {
+            let (mut r, _, _, _) = make_reader_at_5(false);
+            let imm = Immediate::new(Kind::CreditOnly, 55).pack();
+            let mut hdr = Header {
+                version: VERSION,
+                kind: Kind::CreditOnly.as_u8(),
+                lane: Lane::Protocol.as_u8(),
+                flags: 0,
+                session_low: SESSION,
+                send_number: 1,
+                first_message: 0,
+                payload_len: 1,
+                crc: 0,
+            }
+            .encode();
+            let crc = fragment_crc(&hdr, imm, &[0u8]);
+            hdr[28..32].copy_from_slice(&crc.to_le_bytes());
+            let mut frame = hdr.to_vec();
+            frame.push(0);
+            assert_eq!(
+                r.read(&frame, Some(imm), None),
+                Err(FrameError::CreditOnlyWithPayload(1))
+            );
+            assert_eq!(r.credits(), 5);
+        }
+
+        // Valid CRC but wrong sender inside data payload must neither deliver nor update credits.
+        {
+            let (mut r, mut w, _, _) = make_reader_at_5(false);
+            let bad_sender = message_from(PEER + 1, 24, 0x22);
+            let mut cursor = Cursor::default();
+            let mut buf = [0u8; 256];
+            let wr = w
+                .write_data(&[good_msg, bad_sender], &mut cursor, &mut buf, 50, None)
+                .unwrap();
+            assert_eq!(
+                r.read(&buf[..wr.len as usize], Some(wr.immediate), None),
+                Err(FrameError::BadSender {
+                    expected: PEER,
+                    got: PEER + 1,
+                })
+            );
+            assert_eq!(r.credits(), 5);
+            assert_eq!(r.delivered_messages(), 0);
+        }
+    }
+
+    #[test]
+    fn reader_round_trips_packed_split_and_control_fragments() {
+        for sealed in [false, true] {
+            let mut w = Writer::new(0x7001, Lane::Bulk, sealed);
+            let mut r = Reader::new(0x7001, Lane::Bulk, sealed, 9, 1024);
+            let mut ss = RecordingSeal::new(0x3141, 4);
+            let mut rs = RecordingSeal::new(0x3141, 4);
+
+            // Force splits inside both the 4-byte length prefix and message body.
+            let msgs = vec![
+                message_from(9, 15, 0x01),
+                message_from(9, 16, 0x02),
+                message_from(9, 97, 0x03),
+                message_from(9, 25, 0x04),
+            ];
+            let mut cursor = Cursor::default();
+            let mut delivered = Vec::new();
+            let mut buf = vec![0u8; min_fragment_len(sealed) + 21];
+            let mut credits = 0u32;
+
+            while !cursor.is_done(msgs.len()) {
+                credits += 1;
+                let wd = w
+                    .write_data(
+                        &msgs,
+                        &mut cursor,
+                        &mut buf,
+                        credits,
+                        sealed.then_some(&mut ss as &mut dyn Seal),
+                    )
+                    .unwrap();
+                match r
+                    .read(
+                        &buf[..wd.len as usize],
+                        Some(wd.immediate),
+                        sealed.then_some(&mut rs as &mut dyn Seal),
+                    )
+                    .unwrap()
+                {
+                    Parsed::Data {
+                        credits: got_c,
+                        messages,
+                        ..
+                    } => {
+                        assert_eq!(got_c, credits);
+                        delivered.extend(messages);
+                    }
+                    other => panic!("expected Data, got {other:?}"),
+                }
+
+                // Interleave probe, probe answer, and credit-only mid-message without disturbing stream.
+                let mut cbuf = [0u8; 96];
+                credits += 1;
+                let wp = match credits % 3 {
+                    0 => w.write_probe(
+                        b"p-nonce",
+                        credits,
+                        &mut cbuf,
+                        sealed.then_some(&mut ss as &mut dyn Seal),
+                    ),
+                    1 => w.write_probe_answer(
+                        b"a-nonce",
+                        credits,
+                        &mut cbuf,
+                        sealed.then_some(&mut ss as &mut dyn Seal),
+                    ),
+                    _ => w.write_credit_only(
+                        &mut cbuf,
+                        credits,
+                        sealed.then_some(&mut ss as &mut dyn Seal),
+                    ),
+                }
+                .unwrap();
+                let parsed = r
+                    .read_in_place(
+                        &mut cbuf[..wp.len as usize],
+                        Some(wp.immediate),
+                        sealed.then_some(&mut rs as &mut dyn Seal),
+                    )
+                    .unwrap();
+                assert_eq!(parsed.credits(), credits);
+                assert_eq!(r.credits(), credits);
+            }
+
+            assert_eq!(delivered, msgs);
+            assert_eq!(r.delivered_messages(), msgs.len() as u64);
+        }
+    }
+
+    #[test]
+    fn short_fragments_from_0_to_47_bytes_are_rejected_without_reading_past_len() {
+        for sealed in [false, true] {
+            let min = min_fragment_len(sealed);
+            for len in 0..SEALED_OVERHEAD {
+                for kind in Kind::ALL {
+                    let bytes = vec![0u8; len];
+                    let imm = Immediate::new(kind, 1).pack();
+                    let mut r = Reader::new(1, Lane::Protocol, sealed, 0, 1024);
+                    let mut rs = RecordingSeal::with_default_epoch(1);
+                    let res = r.read(
+                        &bytes,
+                        Some(imm),
+                        sealed.then_some(&mut rs as &mut dyn Seal),
+                    );
+                    if len < min {
+                        assert_eq!(res, Err(FrameError::TooShort { len, min }));
+                    } else {
+                        assert!(res.is_err());
+                    }
+                    assert!(r.is_ended());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn header_length_overflow_and_bad_message_lengths_are_rejected() {
+        // Payload length u32::MAX must not overflow checked arithmetic.
+        let imm = Immediate::new(Kind::Data, 1).pack();
+        let hdr = Header {
+            version: VERSION,
+            kind: Kind::Data.as_u8(),
+            lane: Lane::Protocol.as_u8(),
+            flags: 0,
+            session_low: 7,
+            send_number: 0,
+            first_message: 0,
+            payload_len: u32::MAX,
+            crc: 0,
+        }
+        .encode();
+        let mut r = Reader::new(7, Lane::Protocol, false, 1, 64);
+        assert_eq!(
+            r.read(&hdr, Some(imm), None),
+            Err(FrameError::PayloadTooLong {
+                payload_len: u32::MAX,
+                available: 0,
+            })
+        );
+
+        // Zero message length, message > max_message, u32::MAX message length, and len < 15.
+        for (raw_len, expected) in [
+            (0u32, FrameError::ZeroMessageLength),
+            (65, FrameError::MessageTooLarge { len: 65, max: 64 }),
+            (
+                u32::MAX,
+                FrameError::MessageTooLarge {
+                    len: u32::MAX,
+                    max: 64,
+                },
+            ),
+            (14, FrameError::MessageTooShortForSender { len: 14 }),
+        ] {
+            let mut w = Writer::new(7, Lane::Protocol, false);
+            let mut buf = [0u8; 64];
+            let wr = w
+                .write_fragment(Kind::Data, 0, &raw_len.to_le_bytes(), 3, &mut buf, None)
+                .unwrap();
+            let mut r = Reader::new(7, Lane::Protocol, false, 1, 64);
+            assert_eq!(
+                r.read(&buf[..wr.len as usize], Some(wr.immediate), None),
+                Err(expected)
+            );
+            assert!(r.is_ended());
+            assert_eq!(r.credits(), 0);
+        }
+
+        // Fragment longer than FRAGMENT is rejected before reading any field.
+        let oversized = vec![0u8; FRAGMENT as usize + 1];
+        let mut r = Reader::new(7, Lane::Protocol, false, 1, 64);
+        assert_eq!(
+            r.read(&oversized, Some(imm), None),
+            Err(FrameError::FragmentTooLong {
+                len: FRAGMENT as usize + 1,
+                max: FRAGMENT as usize,
+            })
+        );
+    }
+
+    #[test]
+    fn sealed_fragment_with_nonzero_crc_is_rejected_even_with_permissive_seal() {
+        struct AcceptAll;
+        impl Seal for AcceptAll {
+            fn seal(&mut self, _: u64, _: &[u8; AAD_LEN], _: &mut [u8], tag: &mut [u8; TAG_LEN]) {
+                *tag = [0x5a; TAG_LEN];
+            }
+            fn open(
+                &mut self,
+                _: u64,
+                _: &[u8; AAD_LEN],
+                _: &mut [u8],
+                _: &[u8; TAG_LEN],
+            ) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+        let imm = Immediate::new(Kind::CreditOnly, 1).pack();
+        let hdr = Header {
+            version: VERSION,
+            kind: Kind::CreditOnly.as_u8(),
+            lane: Lane::Protocol.as_u8(),
+            flags: FLAG_SEALED,
+            session_low: 1,
+            send_number: 0,
+            first_message: 0,
+            payload_len: 0,
+            crc: 0x0102_0304,
+        }
+        .encode();
+        let mut frame = Vec::from(hdr);
+        frame.extend_from_slice(&[0x5a; TAG_LEN]);
+        let mut r = Reader::new(1, Lane::Protocol, true, 0, 64);
+        let mut seal = AcceptAll;
+        assert_eq!(
+            r.read(&frame, Some(imm), Some(&mut seal)),
+            Err(FrameError::NonZeroCrc(0x0102_0304))
+        );
+    }
+
+    #[test]
+    fn reader_stops_after_send_number_u64_max() {
+        let imm = Immediate::new(Kind::CreditOnly, 4).pack();
+        let mut hdr = Header {
+            version: VERSION,
+            kind: Kind::CreditOnly.as_u8(),
+            lane: Lane::Protocol.as_u8(),
+            flags: 0,
+            session_low: 3,
+            send_number: u64::MAX,
+            first_message: 0,
+            payload_len: 0,
+            crc: 0,
+        }
+        .encode();
+        let crc = fragment_crc(&hdr, imm, &[]);
+        hdr[28..32].copy_from_slice(&crc.to_le_bytes());
+
+        let mut r = Reader::starting_at(3, Lane::Protocol, false, 0, 64, u64::MAX);
+        assert_eq!(
+            r.read(&hdr, Some(imm), None),
+            Ok(Parsed::CreditOnly {
+                send_number: u64::MAX,
+                credits: 4,
+            })
+        );
+        assert_eq!(r.next_send(), None);
+
+        // Next fragment (even wrapping to 0) is rejected.
+        let mut zero_hdr = Header {
+            version: VERSION,
+            kind: Kind::CreditOnly.as_u8(),
+            lane: Lane::Protocol.as_u8(),
+            flags: 0,
+            session_low: 3,
+            send_number: 0,
+            first_message: 0,
+            payload_len: 0,
+            crc: 0,
+        }
+        .encode();
+        let zcrc = fragment_crc(&zero_hdr, imm, &[]);
+        zero_hdr[28..32].copy_from_slice(&zcrc.to_le_bytes());
+        assert_eq!(
+            r.read(&zero_hdr, Some(imm), None),
+            Err(FrameError::BadSendNumber {
+                expected: None,
+                got: 0,
+            })
         );
     }
 }
