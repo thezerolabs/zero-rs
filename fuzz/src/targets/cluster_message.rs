@@ -187,9 +187,10 @@ pub fn seeds() -> Vec<Vec<u8>> {
         },
     ];
     let version = Versions::RELEASED.highest();
+    let lowest = Versions::KNOWN.lowest();
     let mut seeds = Vec::new();
-    for body in bodies {
-        let message = Message::new(0x5eed, 3, 1, 2, body);
+    for body in &bodies {
+        let message = Message::new(0x5eed, 3, 1, 2, body.clone());
         let mut bytes = Vec::new();
         message
             .encode_at(version, &mut bytes)
@@ -214,6 +215,88 @@ pub fn seeds() -> Vec<Vec<u8>> {
     past[23 + 8..23 + 16].copy_from_slice(&90u64.to_le_bytes());
     seeds.push(past);
     seeds.push(Script::new().byte(8).raw(&[0; 22]).byte(1).build());
+    // Version 1 encodings of each revised message, with absent defaults.
+    for idx in [0, 1, 2, 4, 5, 12] {
+        let message = Message::new(0x5eed, 3, 1, 2, bodies[idx].clone());
+        let mut bytes = Vec::new();
+        message
+            .encode_at(lowest, &mut bytes)
+            .expect("revised default seed encodes at version 1");
+        seeds.push(bytes);
+    }
+    // Populated version 2 encodings of each revised message.
+    let v2_populated = [
+        Body::Prepare {
+            commit: 3,
+            commit_mem: 9,
+            want: 3,
+            frame: frame(),
+        },
+        Body::PrepareOk {
+            head: 6,
+            hash: 99,
+            round: 4,
+            lease: 100_000_000,
+            memory: 12,
+            memory_hash: 0xfeed_face_cafe_beef,
+            low_water: 5,
+            store: StorePosition {
+                applied: 10,
+                runs_owed: 2,
+                sealed_boundary: 7,
+                sealed_position: 11,
+                seal_hash: [0x5a; 16],
+                flags: StorePosition::FLAG_RECEIVING | StorePosition::FLAG_HAS_TABLES,
+            },
+        },
+        Body::Commit {
+            commit: 4,
+            commit_mem: 8,
+            head: 6,
+            round: 2,
+        },
+        Body::DoViewChange {
+            log_view: 1,
+            commit: 2,
+            head: 4,
+            head_hash: 0,
+            whole: false,
+            flags: Body::DVC_FLAGS_MASK,
+            q_rec: 3,
+            incarnation: 42,
+            incarnation_at: 1_700_000_000_123,
+        },
+        Body::StartView {
+            commit: 2,
+            head: 6,
+            incarnation: 42,
+            incarnation_at: 1_700_000_000_123,
+        },
+        Body::RecoveryResponse {
+            nonce: 12,
+            commit: 3,
+            head: 6,
+            incarnation: 42,
+            incarnation_at: 1_700_000_000_123,
+        },
+    ];
+    for body in v2_populated {
+        let message = Message::new(0x5eed, 3, 1, 2, body);
+        let mut bytes = Vec::new();
+        message
+            .encode_at(version, &mut bytes)
+            .expect("populated seed encodes at version 2");
+        seeds.push(bytes);
+    }
+    // Damaged version 2 messages with reserved flag bits set.
+    let mut bad_store_flags = seeds[1].clone();
+    *bad_store_flags
+        .last_mut()
+        .expect("a version 2 PrepareOk ends with store flags") = 1 << 2;
+    seeds.push(bad_store_flags);
+    let mut bad_dvc_flags = seeds[4].clone();
+    bad_dvc_flags[56] = 1 << 3;
+    seeds.push(bad_dvc_flags);
     seeds
 }
 
@@ -247,6 +330,14 @@ mod tests {
         assert_eq!(
             refused(21),
             zr_cluster::DecodeError::Malformed("message cut short")
+        );
+        assert_eq!(
+            refused(34),
+            zr_cluster::DecodeError::Malformed("reserved flag bits are set")
+        );
+        assert_eq!(
+            refused(35),
+            zr_cluster::DecodeError::Malformed("reserved flag bits are set")
         );
     }
 }
