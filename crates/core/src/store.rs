@@ -256,6 +256,24 @@ pub trait ViewStore: Send + 'static {
             Ok(None)
         }
     }
+
+    /// Says whether the caller is catching up: far behind what it follows,
+    /// with more batches to hand over straight away. While it is, a store
+    /// that writes in the background may hold back the batches it takes
+    /// and write them in fewer, larger groups, so that it syncs less often.
+    /// A batch is still durable and applied only after the sync of the write
+    /// that holds it, and what the store holds stays within its bound. Once
+    /// the caller says it is not, the store sends on what it holds, without
+    /// waiting for the device. Made on the thread that submits; an error is
+    /// a storage failure that stopped the store (see [`ViewStore::submit`]).
+    ///
+    /// The default does nothing: a store that does not write in the
+    /// background holds nothing back. A store that wraps another passes
+    /// this on.
+    fn set_catching_up(&mut self, catching_up: bool) -> Result<(), StoreError> {
+        let _ = catching_up;
+        Ok(())
+    }
 }
 
 /// What became of a batch handed to [`ViewStore::submit`].

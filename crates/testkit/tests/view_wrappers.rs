@@ -50,6 +50,7 @@ fn every_method_of_the_view_store_trait_is_handed_on_by_each_wrapper() {
         "commit_count",
         "commit_if_count",
         "submit_if_count",
+        "set_catching_up",
     ] {
         assert!(
             declared.iter().any(|have| have == name),
