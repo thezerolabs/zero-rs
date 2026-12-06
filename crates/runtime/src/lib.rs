@@ -82,6 +82,7 @@
 //! # use zr_testkit::ledger::Ledger;
 //! use std::sync::Arc;
 //! use zero_rs_runtime::{GroupConfig, LinkConfig, Runtime, TcpLinks};
+//! # fn seed_from_configuration() -> zr_core::RoutingSeed { zr_core::RoutingSeed::NONE }
 //!
 //! // Plain links: the three machines are on a private network that the
 //! // group trusts and nothing else reaches.
@@ -92,7 +93,10 @@
 //! ];
 //! let me = 0; // 1 and 2 on the other machines.
 //! let links = TcpLinks::bind(me, peers, LinkConfig::default())?;
-//! let mut group = GroupConfig::new(7, me, 3);
+//! // The group's routing seed: drawn once for the group, with
+//! // `draw_routing_seed()`, and kept with every node's configuration.
+//! let seed = seed_from_configuration();
+//! let mut group = GroupConfig::new(7, me, 3, seed);
 //! // On the first start of a new group only, and then on every node.
 //! group.new_group = true;
 //! let runtime = Runtime::builder(Ledger::default())
@@ -104,13 +108,14 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Every node must have the same number of partitions and the same group
-//! identity, 7 here. A node restarted later is started the same way but
-//! without `new_group`, and catches up from the others. A node whose disk
-//! was lost is too: it learns the group's state from the others, and must
-//! never start a group afresh (D354). A group of one, for trying things
-//! out, is started with a list of one address and `GroupConfig::new(7, 0,
-//! 1)`.
+//! Every node must have the same number of partitions, the same group
+//! identity, 7 here, and the same routing seed: a node whose storage keeps
+//! another seed is refused at start. A node restarted later is started the
+//! same way but without `new_group`, and catches up from the others. A node
+//! whose disk was lost is too: it learns the group's state from the
+//! others, and must never start a group afresh (D354). A group of one, for
+//! trying things out, is started with a list of one address and
+//! `GroupConfig::new(7, 0, 1, seed)`.
 //!
 //! A group across hosts runs over `zero-rs-server`'s `TlsLinks`: the same
 //! links, each connection over TLS that proves both ends (D392). Every
@@ -175,7 +180,7 @@ pub use slot::Call;
 pub use stats::{
     DiskCall, DiskCalls, DiskStats, DiskStep, GroupStats, HandOffs, PartitionStats, Times,
 };
-pub use storage::{DirStorage, ReplicaDirs, Storage};
+pub use storage::{DirStorage, ReplicaDirs, Storage, draw_routing_seed};
 pub use stream::{Next, Subscription, TimedOut};
 pub use zr_base::SmallBytes;
 pub use zr_cluster::{Config as ReplicaConfig, QueryMode};

@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use zero_rs_runtime::{DirStorage, Handle, Outcome, ReplicaDirs, Runtime, RuntimeError, Storage};
 use zr_core::{
-    BlobRef, Log, LogError, LogReader, Lsn, PartitionId, Records, Scrub, SnapshotStore, StoreError,
+    BlobRef, Log, LogError, LogReader, Lsn, PartitionId, Records, RoutingSeed, Scrub,
+    SnapshotStore, StoreError,
 };
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_store::MemSnapshotStore;
@@ -347,6 +348,14 @@ struct Watched {
 impl Storage for Watched {
     fn check_partitions(&mut self, partitions: u32) -> Result<(), StoreError> {
         self.inner.check_partitions(partitions)
+    }
+
+    fn check_routing(
+        &mut self,
+        partitions: u32,
+        given: Option<RoutingSeed>,
+    ) -> Result<RoutingSeed, StoreError> {
+        self.inner.check_routing(partitions, given)
     }
 
     fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {

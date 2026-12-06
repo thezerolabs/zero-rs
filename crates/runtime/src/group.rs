@@ -66,7 +66,8 @@ use zr_cluster::{
     Replica, Role,
 };
 use zr_core::{
-    App, Hooks, LogError, LogReader, Lsn, Nanos, PartitionId, Refusal, RefusalCode, SnapshotStore,
+    App, Hooks, LogError, LogReader, Lsn, Nanos, PartitionId, Refusal, RefusalCode, RoutingSeed,
+    SnapshotStore,
 };
 use zr_engine::{
     Caller, CatchUpFollower, Core, EngineConfig, EngineError, EngineStats, Follower, Member,
@@ -105,6 +106,14 @@ pub struct GroupConfig {
     pub me: u16,
     /// How many replicas the group has: 3 or 5, or 1 for a group of one.
     pub replicas: u16,
+    /// The group's routing seed, which places every key in a partition, the
+    /// same on every node. Made once for the group, with
+    /// [`draw_routing_seed`](crate::draw_routing_seed), and given to each
+    /// node with the rest of its configuration; a node never makes one.
+    /// [`RoutingSeed::NONE`] is the placement of a group whose storage was
+    /// made before seeds. A node whose storage keeps another seed is refused
+    /// at start, by name.
+    pub routing_seed: RoutingSeed,
     /// Whether this node may start a new group: a partition whose storage
     /// was never formatted is formatted, as view 0 with nothing in its log.
     /// Without it, such a partition learns the group's state from the
@@ -132,13 +141,14 @@ pub struct GroupConfig {
 fn as_is(_: &mut ReplicaConfig) {}
 
 impl GroupConfig {
-    /// Replica `me` of the group `cluster_id` of `replicas` replicas, with
-    /// the usual settings.
-    pub fn new(cluster_id: u64, me: u16, replicas: u16) -> GroupConfig {
+    /// Replica `me` of the group `cluster_id` of `replicas` replicas, whose
+    /// keys are placed with `routing_seed`, with the usual settings.
+    pub fn new(cluster_id: u64, me: u16, replicas: u16, routing_seed: RoutingSeed) -> GroupConfig {
         GroupConfig {
             cluster_id,
             me,
             replicas,
+            routing_seed,
             new_group: false,
             inbox: 8192,
             inbox_bytes: 64 << 20,

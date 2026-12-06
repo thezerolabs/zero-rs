@@ -13,8 +13,8 @@ use zero_rs_runtime::{
 };
 use zr_core::{
     App, ApplyCtx, BlobRef, BlobStore, BlobWriteId, CodecError, Committed, DecideCtx, IdemKey, Log,
-    Lsn, PartitionId, Position, Projection, QueryCtx, RefusalCode, Sink, SinkError, SnapshotStore,
-    StoreError, Timestamp, ViewBatch,
+    Lsn, PartitionId, Partitioner, Position, Projection, QueryCtx, RefusalCode, RoutingSeed, Sink,
+    SinkError, SnapshotStore, StoreError, Timestamp, ViewBatch, partition_of,
 };
 use zr_io::{Clock, Dir, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_store::{FileViewStore, MemSnapshotStore, MemViewStore, ViewConfig};
@@ -588,6 +588,113 @@ fn a_runtime_needs_to_be_told_where_to_keep_things() {
         Runtime::builder(Ledger).memory().partitions(0).start(),
         Err(RuntimeError::Config(_))
     ));
+}
+
+/// The keys the tests of placement place.
+fn keys() -> Vec<String> {
+    (0..1000).map(|i| format!("key-{i}")).collect()
+}
+
+#[test]
+fn a_runtime_places_keys_with_the_seed_its_storage_keeps() {
+    const SEED: RoutingSeed = RoutingSeed::from_bytes([7; 16]);
+    let disk = disk();
+    let start = |storage: DirStorage| {
+        Runtime::builder(Ledger)
+            .partitions(8)
+            .storage(storage)
+            .start()
+            .unwrap()
+    };
+    let seeded = Partitioner::new(8, SEED);
+    let runtime = start(DirStorage::new(disk.dir("data")).routing_seed(SEED));
+    let handle = runtime.handle();
+    for key in keys() {
+        assert_eq!(
+            handle.partition_of(key.as_bytes()),
+            seeded.partition_of(key.as_bytes()),
+            "{key}"
+        );
+    }
+    for key in keys().iter().take(16) {
+        accepted(handle.command(key.as_str(), Command::Deposit(3)).wait());
+    }
+    runtime.shutdown();
+
+    // Opened again, with no seed given: the storage kept its own, and each
+    // account is where it was.
+    let runtime = start(DirStorage::new(disk.dir("data")));
+    let handle = runtime.handle();
+    for key in keys() {
+        assert_eq!(
+            handle.partition_of(key.as_bytes()),
+            seeded.partition_of(key.as_bytes()),
+            "{key}, opened again"
+        );
+    }
+    for key in keys().iter().take(16) {
+        assert_eq!(
+            answer(handle.query(key.as_str(), Query::Balance).wait()),
+            3,
+            "{key}"
+        );
+    }
+    runtime.shutdown();
+
+    // A storage that keeps no seed places keys as before seeds.
+    let runtime = start(DirStorage::new(disk.dir("plain")));
+    let handle = runtime.handle();
+    for key in keys() {
+        assert_eq!(
+            handle.partition_of(key.as_bytes()),
+            partition_of(key.as_bytes(), 8),
+            "{key}, with no seed"
+        );
+    }
+    runtime.shutdown();
+}
+
+#[test]
+fn a_runtime_in_a_new_directory_places_keys_with_a_seed_drawn_for_it() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir().join(format!("zr-drawn-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join("data");
+    let start = || {
+        Runtime::builder(Ledger)
+            .partitions(8)
+            .dir(&dir)
+            .start()
+            .unwrap()
+    };
+    let runtime = start();
+    let handle = runtime.handle();
+    let placed: Vec<PartitionId> = keys()
+        .iter()
+        .map(|key| handle.partition_of(key.as_bytes()))
+        .collect();
+    // A key goes where the unseeded hash puts it one time in eight.
+    let moved = keys()
+        .iter()
+        .zip(&placed)
+        .filter(|(key, p)| partition_of(key.as_bytes(), 8) != **p)
+        .count();
+    assert!(
+        moved > 500,
+        "{moved} of 1000 keys placed apart from the unseeded hash"
+    );
+    runtime.shutdown();
+    // Opened again, it places every key where it did.
+    let runtime = start();
+    let handle = runtime.handle();
+    for (key, p) in keys().iter().zip(&placed) {
+        assert_eq!(handle.partition_of(key.as_bytes()), *p, "{key}");
+    }
+    runtime.shutdown();
+    std::fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]

@@ -36,6 +36,9 @@ use zr_testkit::Ledger;
 use zr_wire::PREFACE;
 use zr_wire::frame::{self, ClientFrame, ClientHello, Direction, FrameDecoder, ServerHello};
 
+/// The routing seed of the groups these tests start.
+const GROUP_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([7; 16]);
+
 /// Far longer than anything here takes when it works.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -857,7 +860,7 @@ fn a_group_client_follows_a_refusal_to_the_primary_over_tls() {
     for (me, listener) in listeners.into_iter().enumerate() {
         let links =
             TcpLinks::new(me as u16, listener, peers.clone(), LinkConfig::default()).unwrap();
-        let mut cfg = GroupConfig::new(5, me as u16, 3);
+        let mut cfg = GroupConfig::new(5, me as u16, 3, GROUP_SEED);
         cfg.new_group = true;
         cfg.tune = quick;
         let runtime = Runtime::builder(Ledger)

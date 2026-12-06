@@ -954,6 +954,67 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
     keep(&data, &holds, &x);
 }
 
+/// A directory of 0.2.0 keeps no routing seed: this build places each of
+/// its keys where 0.2.0 placed it, and leaves the file that records its
+/// partitions as 0.2.0 wrote it, so that 0.2.0 can still open it.
+#[test]
+fn a_data_directory_of_0_2_0_places_every_key_where_0_2_0_did_and_keeps_its_file_of_partitions() {
+    let x = Expected::load();
+    let scratch = Scratch::new("placed");
+    let data = scratch.copy("data");
+    let written = fs::read(data.join("partitions")).unwrap();
+    assert_eq!(
+        written,
+        format!("{}\n", x.partitions).as_bytes(),
+        "the file 0.2.0 wrote"
+    );
+    let runtime = start_bare(&data, &x);
+    assert_eq!(
+        fs::read(data.join("partitions")).unwrap(),
+        written,
+        "the file of partitions, once this build has opened the directory"
+    );
+    let handle = runtime.handle();
+    // Each account where 0.2.0 left it, with its balance.
+    for (key, &(p, balance)) in &x.holds.accounts {
+        assert_eq!(
+            handle.partition_of(key.as_bytes()),
+            p,
+            "the partition of {key}"
+        );
+        assert_eq!(balance_of(&handle, key), balance, "the balance of {key}");
+    }
+    // Each command 0.2.0 accepted, at the partition it was accepted at.
+    let commands = fs::read_to_string(fixtures().join("commands.txt")).unwrap();
+    let mut accepted = 0;
+    for line in commands.lines().filter(|l| !l.starts_with('#')) {
+        let Some((_, at)) = line.split_once(" -> accepted at ") else {
+            continue;
+        };
+        let key = line
+            .split(' ')
+            .nth(1)
+            .unwrap_or_else(|| panic!("commands.txt: {line:?}"));
+        let p: PartitionId = number(at.split(':').next().unwrap_or(""), line);
+        assert_eq!(
+            handle.partition_of(key.as_bytes()),
+            p,
+            "commands.txt: {line}"
+        );
+        accepted += 1;
+    }
+    assert!(
+        accepted >= 400,
+        "commands.txt holds {accepted} accepted commands"
+    );
+    runtime.shutdown();
+    assert_eq!(
+        fs::read(data.join("partitions")).unwrap(),
+        written,
+        "the file of partitions, once this build has stopped"
+    );
+}
+
 /// Leaves, for the release before to read, the directory this build has
 /// upgraded, the fixture as this build leaves it after an open with nothing
 /// appended, and one it writes from nothing, if `ZR_UPGRADE_KEEP` names a

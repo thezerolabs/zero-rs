@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zr_core::RefusalCode;
+use zr_core::{RefusalCode, RoutingSeed};
 use zr_io::StdDir;
 use zr_runtime::{
     DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, PeerLinks, Runtime, TcpLinks,
@@ -40,6 +40,9 @@ use crate::{Args, Counted};
 /// The identity of the group when `--cluster-id` does not give one, which
 /// is the one `zr-bench cluster` gives its group.
 const CLUSTER_ID: u64 = 0x7a72_6265_6e63_6801;
+/// The routing seed of the bench's groups. Fixed, so that every node, each
+/// in a process of its own, places keys alike.
+const ROUTING_SEED: RoutingSeed = RoutingSeed::from_bytes(*b"zero-rs bench 01");
 
 /// How long a node waits before it looks again whether the other nodes
 /// listen.
@@ -354,7 +357,7 @@ impl Node {
         let me = options.id;
         let replicas = u16::try_from(options.peers.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many peers"))?;
-        let mut cfg = GroupConfig::new(options.cluster_id, me, replicas);
+        let mut cfg = GroupConfig::new(options.cluster_id, me, replicas, ROUTING_SEED);
         cfg.new_group = options.new_group;
         let builder = Runtime::builder(Ledger).partitions(options.partitions);
         let builder = match dir {

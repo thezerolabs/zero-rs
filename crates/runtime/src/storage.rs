@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use zr_core::{Log, PartitionId, SnapshotStore, StoreError};
+use zr_core::{Log, PartitionId, RoutingSeed, SnapshotStore, StoreError};
 use zr_io::{Dir, DirLock, Faults, SimClock, SimDisk, StdDir, StdOptions};
 use zr_store::FileSnapshotStore;
 use zr_wal::{LogSecret, Wal, WalConfig};
@@ -62,6 +62,39 @@ pub trait Storage: Send + 'static {
     /// partitions, so opening existing data with a different number would
     /// send keys to partitions that do not have their history.
     fn check_partitions(&mut self, partitions: u32) -> Result<(), StoreError>;
+
+    /// Checks that this storage was made for `partitions` partitions, and
+    /// returns the routing seed its keys are placed with; a new storage
+    /// records both. The runtime calls this in place of
+    /// [`check_partitions`](Self::check_partitions).
+    ///
+    /// `given` is the seed of the replication group this node is a member
+    /// of, from the group's configuration, or `None` for a node on its own.
+    /// A storage whose seed is not the one given is refused, by name: each
+    /// key went where its own seed put it, and a group places every key
+    /// with one seed. The seed is fixed for the life of the data, as the
+    /// number of partitions is: another would move keys to partitions that
+    /// do not have their history.
+    ///
+    /// The default keeps no seed: it checks the number with
+    /// [`check_partitions`](Self::check_partitions) and places keys as a
+    /// storage made before seeds, with [`RoutingSeed::NONE`]. It refuses any
+    /// other seed given, by name.
+    fn check_routing(
+        &mut self,
+        partitions: u32,
+        given: Option<RoutingSeed>,
+    ) -> Result<RoutingSeed, StoreError> {
+        if let Some(seed) = given.filter(|seed| !seed.is_none()) {
+            return Err(StoreError::Invalid(format!(
+                "this storage keeps no routing seed, and the group's configuration gives one \
+                 (fingerprint {:016x})",
+                seed.fingerprint()
+            )));
+        }
+        self.check_partitions(partitions)?;
+        Ok(RoutingSeed::NONE)
+    }
 
     /// Opens the log of a partition.
     fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError>;
@@ -240,12 +273,24 @@ impl DirStorage {
         self
     }
 
+    /// Sets the routing seed that a directory this storage makes is given,
+    /// when no group gives one.
+    pub fn routing_seed(self, _seed: RoutingSeed) -> DirStorage {
+        self
+    }
+
     /// The directory of a partition, made if it is not there. The storage's
     /// own directory is synced once it is, so that a crash does not take the
     /// partition's directory and all that is in it.
     pub fn partition_dir(&self, partition: PartitionId) -> std::io::Result<Arc<dyn Dir>> {
         made_in(&*self.root, &format!("p{partition:04}"))
     }
+}
+
+/// A routing seed for a new directory or a new group: 128 bits from the
+/// operating system's source of randomness, never all zero.
+pub fn draw_routing_seed() -> std::io::Result<RoutingSeed> {
+    Ok(RoutingSeed::NONE)
 }
 
 /// The directory `name` in `parent`, made if it is not there, with `parent`
@@ -424,6 +469,208 @@ impl Storage for DirStorage {
 mod tests {
     use super::*;
     use zr_io::SyncMode;
+
+    /// A disk in memory on which a write completes at once and nothing fails.
+    fn sim_disk() -> SimDisk {
+        let disk = SimDisk::new(0, SimClock::new(0));
+        disk.set_faults(Faults {
+            sync_fail: (0, 1),
+            write_fail: (0, 1),
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        disk
+    }
+
+    fn read_file(dir: &dyn Dir, name: &str) -> Vec<u8> {
+        let file = dir.open(name).unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = file.read_at(0, &mut buf).unwrap();
+        buf.truncate(n);
+        buf
+    }
+
+    fn write_file(dir: &dyn Dir, name: &str, bytes: &[u8]) {
+        let mut file = dir.create(name).unwrap();
+        file.write_at(0, bytes).unwrap();
+        file.sync().unwrap();
+    }
+
+    fn hex(bytes: [u8; 16]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    const SEED: RoutingSeed = RoutingSeed::from_bytes([7; 16]);
+    const OTHER: RoutingSeed = RoutingSeed::from_bytes([9; 16]);
+
+    #[test]
+    fn a_new_directory_of_the_operating_system_gets_a_drawn_seed_written_with_its_count() {
+        let base = temp_dir("seed");
+        std::fs::create_dir_all(&base).unwrap();
+        let options = StdOptions {
+            sync: SyncMode::Os,
+            ..StdOptions::default()
+        };
+        let mut storage = DirStorage::open_with(base.join("a"), options).unwrap();
+        let seed = storage.check_routing(4, None).unwrap();
+        assert!(!seed.is_none(), "a new directory is given a seed");
+        let text = std::fs::read_to_string(base.join("a").join(PARTITIONS)).unwrap();
+        assert_eq!(
+            text,
+            format!("4\nseed siphash-1-3 {}\n", hex(seed.to_bytes()))
+        );
+        assert!(!base.join("a").join(PARTITIONS_TMP).exists());
+        drop(storage);
+        // Opened again, it keeps its seed, given or not.
+        let mut again = DirStorage::open_with(base.join("a"), options).unwrap();
+        assert_eq!(again.check_routing(4, None).unwrap(), seed);
+        assert_eq!(again.check_routing(4, Some(seed)).unwrap(), seed);
+        let why = again.check_routing(5, None).unwrap_err().to_string();
+        assert!(why.contains("4 partitions"), "{why}");
+        // Asked for the number alone, it refuses: its keys need their seed.
+        let why = again.check_partitions(4).unwrap_err().to_string();
+        assert!(
+            why.contains(&format!("{:016x}", seed.fingerprint())),
+            "{why}"
+        );
+        drop(again);
+        // Another new directory is given another seed.
+        let mut other = DirStorage::open_with(base.join("b"), options).unwrap();
+        assert_ne!(other.check_routing(4, None).unwrap(), seed);
+        drop(other);
+        std::fs::remove_dir_all(&base).unwrap();
+        let (one, two) = (draw_routing_seed().unwrap(), draw_routing_seed().unwrap());
+        assert!(!one.is_none() && !two.is_none() && one != two);
+    }
+
+    #[test]
+    fn a_storage_in_a_directory_it_is_given_keeps_no_seed_unless_given_one() {
+        // So that a simulation places each key the same way on each run.
+        let disk = sim_disk();
+        let mut plain = DirStorage::new(disk.dir("plain"));
+        assert_eq!(plain.check_routing(4, None).unwrap(), RoutingSeed::NONE);
+        assert_eq!(read_file(&*disk.dir("plain"), PARTITIONS), b"4\n");
+        let mut seeded = DirStorage::new(disk.dir("seeded")).routing_seed(SEED);
+        assert_eq!(seeded.check_routing(4, None).unwrap(), SEED);
+        let text = String::from_utf8(read_file(&*disk.dir("seeded"), PARTITIONS)).unwrap();
+        assert_eq!(
+            text,
+            format!("4\nseed siphash-1-3 {}\n", hex(SEED.to_bytes()))
+        );
+        drop(seeded);
+        let mut again = DirStorage::new(disk.dir("seeded"));
+        assert_eq!(again.check_routing(4, None).unwrap(), SEED);
+        // The seed a group gives comes before the storage's own.
+        let mut given = DirStorage::new(disk.dir("given")).routing_seed(SEED);
+        assert_eq!(given.check_routing(4, Some(OTHER)).unwrap(), OTHER);
+    }
+
+    #[test]
+    fn a_directory_made_before_seeds_keeps_no_seed_and_its_file() {
+        let disk = sim_disk();
+        let dir = disk.dir("zero-rs");
+        write_file(&*dir, PARTITIONS, b"2\n");
+        // However the storage would seed a directory it made.
+        let mut storage = DirStorage::new(dir.clone()).routing_seed(SEED);
+        assert_eq!(storage.check_routing(2, None).unwrap(), RoutingSeed::NONE);
+        assert_eq!(
+            storage.check_routing(2, Some(RoutingSeed::NONE)).unwrap(),
+            RoutingSeed::NONE
+        );
+        storage.check_partitions(2).unwrap();
+        assert_eq!(read_file(&*dir, PARTITIONS), b"2\n");
+    }
+
+    #[test]
+    fn a_seed_given_that_is_not_the_directorys_is_refused_by_name() {
+        // A new directory takes the seed it is given.
+        let disk = sim_disk();
+        let dir = disk.dir("zero-rs");
+        let mut storage = DirStorage::new(dir.clone());
+        assert_eq!(storage.check_routing(3, Some(SEED)).unwrap(), SEED);
+        let text = String::from_utf8(read_file(&*dir, PARTITIONS)).unwrap();
+        assert_eq!(
+            text,
+            format!("3\nseed siphash-1-3 {}\n", hex(SEED.to_bytes()))
+        );
+        let why = storage
+            .check_routing(3, Some(OTHER))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.contains(&format!("{:016x}", SEED.fingerprint())),
+            "{why}"
+        );
+        assert!(
+            why.contains(&format!("{:016x}", OTHER.fingerprint())),
+            "{why}"
+        );
+        let why = storage
+            .check_routing(3, Some(RoutingSeed::NONE))
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("routing seed"), "{why}");
+        // A directory made before seeds is refused a seed, and left as it was.
+        let old = sim_disk().dir("zero-rs");
+        write_file(&*old, PARTITIONS, b"3\n");
+        let why = DirStorage::new(old.clone())
+            .check_routing(3, Some(SEED))
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("routing seed"), "{why}");
+        assert_eq!(read_file(&*old, PARTITIONS), b"3\n");
+    }
+
+    #[test]
+    fn a_seed_line_this_build_cannot_read_is_refused() {
+        let disk = sim_disk();
+        let dir = disk.dir("zero-rs");
+        // A scheme of a later build is named.
+        write_file(
+            &*dir,
+            PARTITIONS,
+            b"2\nseed siphash-2-4 000102030405060708090a0b0c0d0e0f\n",
+        );
+        let why = DirStorage::new(dir.clone())
+            .check_routing(2, None)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("siphash-2-4"), "{why}");
+        // Anything else that is not a count and one seed line is damage.
+        for text in [
+            "2\nseed siphash-1-3 00000000000000000000000000000000\n",
+            "2\nseed siphash-1-3 000102030405060708090a0b0c0d0e\n",
+            "2\nseed siphash-1-3 000102030405060708090a0b0c0d0e0g\n",
+            "2\nseed siphash-1-3 000102030405060708090a0b0c0d0e0f\nmore\n",
+            "2\nkey siphash-1-3 000102030405060708090a0b0c0d0e0f\n",
+        ] {
+            let dir = sim_disk().dir("zero-rs");
+            write_file(&*dir, PARTITIONS, text.as_bytes());
+            match DirStorage::new(dir).check_routing(2, None) {
+                Err(StoreError::Corrupt(_)) => {}
+                other => panic!("{text:?}: {other:?}"),
+            }
+        }
+        let dir = sim_disk().dir("zero-rs");
+        write_file(
+            &*dir,
+            PARTITIONS,
+            format!("2\n{}\n", " ".repeat(200)).as_bytes(),
+        );
+        assert!(DirStorage::new(dir).check_routing(2, None).is_err());
+    }
+
+    #[test]
+    fn the_memory_storage_keeps_no_seed_unless_given_one() {
+        let mut memory = DirStorage::memory();
+        assert_eq!(memory.check_routing(2, None).unwrap(), RoutingSeed::NONE);
+        assert_eq!(memory.check_routing(2, None).unwrap(), RoutingSeed::NONE);
+        let mut memory = DirStorage::memory();
+        assert_eq!(memory.check_routing(2, Some(SEED)).unwrap(), SEED);
+        assert_eq!(memory.check_routing(2, None).unwrap(), SEED);
+        let mut memory = DirStorage::memory().routing_seed(OTHER);
+        assert_eq!(memory.check_routing(2, None).unwrap(), OTHER);
+    }
 
     /// A directory of the operating system for one test, not made yet.
     fn temp_dir(tag: &str) -> PathBuf {

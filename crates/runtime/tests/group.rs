@@ -16,12 +16,15 @@ use zero_rs_runtime::{
 };
 use zr_cluster::Message;
 use zr_core::{
-    App, ApplyCtx, CodecError, Committed, DecideCtx, IdemKey, Lsn, PartitionId, QueryCtx,
-    RefusalCode, Sink, SinkError,
+    App, ApplyCtx, CodecError, Committed, DecideCtx, IdemKey, Lsn, PartitionId, Partitioner,
+    QueryCtx, RefusalCode, RoutingSeed, Sink, SinkError, StoreError,
 };
 use zr_io::{Clock, Faults, SimClock, SimDisk};
 use zr_testkit::HeldClock;
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
+
+/// The routing seed of the groups these tests start.
+const GROUP_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([7; 16]);
 
 const MS: u64 = 1_000_000;
 
@@ -209,7 +212,7 @@ fn group_on(
 ) -> (Arc<Net>, Vec<Option<Runtime<Ledger>>>) {
     let nodes = (0..n)
         .map(|me| {
-            let mut cfg = GroupConfig::new(7, me, n);
+            let mut cfg = GroupConfig::new(7, me, n, GROUP_SEED);
             cfg.new_group = true;
             cfg.tune = tune;
             Some(start(&disk(), cfg, net.links(me), change).unwrap())
@@ -527,7 +530,7 @@ fn a_new_group_whose_clock_stands_still_forms_and_commits_and_answers_without_a_
     let net = Net::new(3);
     let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
         .map(|me| {
-            let mut cfg = GroupConfig::new(7, me, 3);
+            let mut cfg = GroupConfig::new(7, me, 3, GROUP_SEED);
             cfg.new_group = true;
             let runtime = Runtime::builder(Ledger)
                 .partitions(1)
@@ -553,10 +556,63 @@ fn a_new_group_whose_clock_stands_still_forms_and_commits_and_answers_without_a_
 }
 
 #[test]
+fn a_replica_places_keys_with_its_groups_seed_and_one_given_another_is_refused_by_name() {
+    const OTHER: RoutingSeed = RoutingSeed::from_bytes([9; 16]);
+    let disk = disk();
+    let net = Net::new(1);
+    let begin = |seed: RoutingSeed, new_group: bool| {
+        let mut cfg = GroupConfig::new(9, 0, 1, seed);
+        cfg.new_group = new_group;
+        cfg.tune = quick;
+        Runtime::builder(Ledger)
+            .partitions(4)
+            .storage(DirStorage::new(disk.dir("node")))
+            .group(cfg, net.links(0))
+            .start()
+    };
+    let placed = Partitioner::new(4, GROUP_SEED);
+    let check = |node: &Runtime<Ledger>, when: &str| {
+        let handle = node.handle();
+        for key in (0..1000).map(|i| format!("key-{i}")) {
+            assert_eq!(
+                handle.partition_of(key.as_bytes()),
+                placed.partition_of(key.as_bytes()),
+                "{when}: {key}"
+            );
+        }
+    };
+    let node = begin(GROUP_SEED, true).unwrap();
+    check(&node, "started new");
+    node.shutdown();
+
+    // Its storage keeps the group's seed: a node given another is refused,
+    // and told which.
+    for (seed, named) in [
+        (OTHER, format!("{:016x}", OTHER.fingerprint())),
+        (RoutingSeed::NONE, "no routing seed".to_string()),
+    ] {
+        match begin(seed, false) {
+            Err(RuntimeError::Storage(StoreError::Invalid(why))) => {
+                assert!(
+                    why.contains(&format!("{:016x}", GROUP_SEED.fingerprint())),
+                    "{why}"
+                );
+                assert!(why.contains(&named), "{why}");
+            }
+            Err(other) => panic!("the wrong error: {other}"),
+            Ok(_) => panic!("started with another seed than its storage keeps"),
+        }
+    }
+    let node = begin(GROUP_SEED, false).unwrap();
+    check(&node, "started again");
+    node.shutdown();
+}
+
+#[test]
 fn a_group_of_one_keeps_what_it_acknowledged_across_a_restart() {
     let disk = disk();
     let net = Net::new(1);
-    let mut cfg = GroupConfig::new(9, 0, 1);
+    let mut cfg = GroupConfig::new(9, 0, 1, GROUP_SEED);
     cfg.new_group = true;
     cfg.tune = quick;
     let node = start(&disk, cfg.clone(), net.links(0), |_| {}).unwrap();
@@ -740,7 +796,7 @@ fn uncopied(nodes: &[Option<Runtime<Ledger>>]) -> u64 {
 fn a_restart_on_a_full_disk_counts_the_copy_of_the_last_batch_it_had_no_room_for() {
     let disk = disk();
     let net = Net::new(1);
-    let mut cfg = GroupConfig::new(9, 0, 1);
+    let mut cfg = GroupConfig::new(9, 0, 1, GROUP_SEED);
     cfg.new_group = true;
     cfg.tune = quick;
     let node = start(&disk, cfg.clone(), net.links(0), |_| {}).unwrap();
@@ -765,7 +821,7 @@ fn a_restart_on_a_full_disk_counts_the_copy_of_the_last_batch_it_had_no_room_for
 #[test]
 fn a_node_whose_superblock_is_gone_is_never_formatted_as_a_new_group() {
     let disk = disk();
-    let mut cfg = GroupConfig::new(7, 0, 1);
+    let mut cfg = GroupConfig::new(7, 0, 1, GROUP_SEED);
     cfg.new_group = true;
     cfg.tune = quick;
     let net = Net::new(1);
@@ -886,24 +942,29 @@ fn a_group_is_refused_without_hooks_to_clone_with_a_blob_store_or_with_a_setting
     let net = Net::new(3);
     let started = Runtime::builder(Ledger)
         .memory()
-        .group(GroupConfig::new(7, 0, 3), net.links(0))
+        .group(GroupConfig::new(7, 0, 3, GROUP_SEED), net.links(0))
         .hooks(|_| ())
         .start();
     assert!(matches!(started, Err(RuntimeError::Config(_))));
 
-    let mut even = GroupConfig::new(7, 0, 2);
+    let mut even = GroupConfig::new(7, 0, 2, GROUP_SEED);
     even.new_group = true;
     let started = start(&disk(), even, net.links(0), |_| {});
     assert!(matches!(started, Err(RuntimeError::Config(_))));
 
-    let started = start(&disk(), GroupConfig::new(0, 0, 3), net.links(0), |_| {});
+    let started = start(
+        &disk(),
+        GroupConfig::new(0, 0, 3, GROUP_SEED),
+        net.links(0),
+        |_| {},
+    );
     assert!(matches!(started, Err(RuntimeError::Config(_))));
 
     // A blob's body would live on one node only.
     let started = Runtime::builder(Ledger)
         .memory()
         .blobs(zr_blob::MemBlobStore::new())
-        .group(GroupConfig::new(7, 0, 3), net.links(0))
+        .group(GroupConfig::new(7, 0, 3, GROUP_SEED), net.links(0))
         .start();
     match started {
         Err(RuntimeError::Config(why)) => assert!(why.contains("blob"), "{why}"),
@@ -928,7 +989,7 @@ fn a_group_of_three_over_tcp_on_one_machine_decides_for_every_partition() {
                 TcpLinks::new(me, listener, peers.clone(), LinkConfig::default()).unwrap(),
             );
             links.push(tcp.clone());
-            let mut cfg = GroupConfig::new(11, me, 3);
+            let mut cfg = GroupConfig::new(11, me, 3, GROUP_SEED);
             cfg.new_group = true;
             cfg.tune = quick;
             Some(start(&disk(), cfg, tcp, |c| c.partitions = 4).unwrap())
@@ -1050,7 +1111,7 @@ fn a_replica_whose_application_panics_leaves_its_group_which_goes_on_without_it(
     let net = Net::new(3);
     let nodes: Vec<Runtime<Fragile>> = (0..3)
         .map(|me| {
-            let mut cfg = GroupConfig::new(7, me, 3);
+            let mut cfg = GroupConfig::new(7, me, 3, GROUP_SEED);
             cfg.new_group = true;
             cfg.tune = quick;
             Runtime::builder(Fragile)
@@ -1140,7 +1201,7 @@ fn a_group_that_takes_snapshots_serves_many_times_more_batches_than_its_log_may_
     let net = Net::new(3);
     let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
         .map(|me| {
-            let mut cfg = GroupConfig::new(7, me, 3);
+            let mut cfg = GroupConfig::new(7, me, 3, GROUP_SEED);
             cfg.new_group = true;
             cfg.tune = small;
             Some(start(&disks[usize::from(me)], cfg, net.links(me), often).unwrap())
@@ -1174,7 +1235,7 @@ fn a_group_whose_log_cannot_hold_two_stretches_between_snapshots_is_refused() {
     }
     let net = Net::new(1);
     let config = || {
-        let mut cfg = GroupConfig::new(7, 0, 1);
+        let mut cfg = GroupConfig::new(7, 0, 1, GROUP_SEED);
         cfg.new_group = true;
         cfg.tune = small;
         cfg
@@ -1243,7 +1304,7 @@ fn a_replica_keeps_its_log_for_a_sink_that_is_behind_and_releases_it_once_the_si
     let net = Net::new(3);
     let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
         .map(|me| {
-            let mut cfg = GroupConfig::new(7, me, 3);
+            let mut cfg = GroupConfig::new(7, me, 3, GROUP_SEED);
             cfg.new_group = true;
             cfg.tune = small;
             let sink = sinks[usize::from(me)].clone();
@@ -1365,7 +1426,7 @@ fn a_node_that_lost_its_disk_rejoins_its_group_through_a_snapshot_from_a_peer() 
     let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
     let net = Net::new(3);
     let config = |me: usize| {
-        let mut cfg = GroupConfig::new(7, me as u16, 3);
+        let mut cfg = GroupConfig::new(7, me as u16, 3, GROUP_SEED);
         cfg.new_group = true;
         cfg.tune = quick;
         cfg
@@ -1462,7 +1523,7 @@ fn a_replica_that_stopped_with_its_log_nearly_full_lets_it_go_once_started_again
     let start_all = |sinks: &[Held], new_group: bool| -> Vec<Option<Runtime<Ledger>>> {
         (0..3u16)
             .map(|me| {
-                let mut cfg = GroupConfig::new(7, me, 3);
+                let mut cfg = GroupConfig::new(7, me, 3, GROUP_SEED);
                 cfg.new_group = new_group;
                 cfg.tune = small;
                 let sink = sinks[usize::from(me)].clone();
@@ -1595,7 +1656,7 @@ fn rounds_counted(rounds: u64) -> Vec<PartitionStats> {
     let net = Net::new(3);
     let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
         .map(|me| {
-            let mut cfg = GroupConfig::new(7, me, 3);
+            let mut cfg = GroupConfig::new(7, me, 3, GROUP_SEED);
             cfg.new_group = true;
             cfg.tune = never;
             let runtime = Runtime::builder(Ledger)

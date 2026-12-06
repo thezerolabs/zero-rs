@@ -13,6 +13,9 @@ use zero_rs_runtime::{
 use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, RefusalCode};
 use zr_io::{Faults, SimClock, SimDisk};
 
+/// The routing seed of the groups these tests start.
+const GROUP_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([7; 16]);
+
 /// Far longer than anything here takes when it works.
 const LONG: Duration = Duration::from_secs(20);
 
@@ -291,7 +294,7 @@ fn quick(c: &mut ReplicaConfig) {
 /// A group of one replica that is the primary of both its partitions, each
 /// with its engine up.
 fn group_of_one(gate: &Arc<Gate>) -> Runtime<Brittle> {
-    let mut cfg = GroupConfig::new(7, 0, 1);
+    let mut cfg = GroupConfig::new(7, 0, 1, GROUP_SEED);
     cfg.new_group = true;
     cfg.tune = quick;
     let runtime = Runtime::builder(Brittle { gate: gate.clone() })
@@ -389,7 +392,7 @@ fn group_of_three(gate: &Arc<Gate>) -> (Vec<Runtime<Brittle>>, usize) {
     let net = Net::new(3);
     let nodes: Vec<Runtime<Brittle>> = (0..3)
         .map(|me| {
-            let mut cfg = GroupConfig::new(7, me, 3);
+            let mut cfg = GroupConfig::new(7, me, 3, GROUP_SEED);
             cfg.new_group = true;
             cfg.tune = quick;
             Runtime::builder(Brittle { gate: gate.clone() })

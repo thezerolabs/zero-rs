@@ -19,6 +19,9 @@ use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
 use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use zr_transport::rustls;
 
+/// The routing seed of the groups these tests start.
+const GROUP_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([7; 16]);
+
 const MS: u64 = 1_000_000;
 
 /// Far longer than anything here takes when it works.
@@ -1194,7 +1197,7 @@ fn a_group_of_three_over_tls_on_one_machine_decides_for_every_partition() {
         .map(|me| {
             let tls = Arc::new(group.links(usize::from(me), ours.peer(me), LinkConfig::default()));
             links.push(tls.clone());
-            let mut cfg = GroupConfig::new(11, me, 3);
+            let mut cfg = GroupConfig::new(11, me, 3, GROUP_SEED);
             cfg.new_group = true;
             cfg.tune = quick;
             Runtime::builder(Ledger)

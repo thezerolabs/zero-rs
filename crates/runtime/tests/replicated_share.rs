@@ -15,6 +15,9 @@ use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, Refus
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::ledger::{Command, Ledger};
 
+/// The routing seed of the groups these tests start.
+const GROUP_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([7; 16]);
+
 const MS: u64 = 1_000_000;
 
 /// Far longer than anything here takes when it works.
@@ -175,7 +178,7 @@ fn a_replicated_partition_holds_the_embedding_program_to_its_share_and_gives_pla
         latency: (0, 0),
         ..Faults::default()
     });
-    let mut group = GroupConfig::new(7, 0, 1);
+    let mut group = GroupConfig::new(7, 0, 1, GROUP_SEED);
     group.new_group = true;
     group.tune = quick;
     let hold = Arc::new(Hold::default());

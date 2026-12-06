@@ -14,6 +14,9 @@ use zr_runtime::{GroupConfig, Inbound, LinkConfig, PeerLinks, ReplicaConfig, Run
 use zr_testkit::Ledger;
 use zr_wire::{ClientCodec, ClientConfig, ClientEvent};
 
+/// The routing seed of the groups these tests start.
+const GROUP_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([7; 16]);
+
 const MS: u64 = 1_000_000;
 
 /// Far longer than anything here takes when it works.
@@ -65,7 +68,7 @@ fn group_over(
     for (me, listener) in listeners.into_iter().enumerate() {
         let me = me as u16;
         let links = TcpLinks::new(me, listener, peers.clone(), LinkConfig::default()).unwrap();
-        let mut cfg = GroupConfig::new(5, me, 3);
+        let mut cfg = GroupConfig::new(5, me, 3, GROUP_SEED);
         cfg.new_group = true;
         cfg.tune = quick;
         let runtime = Runtime::builder(Ledger)

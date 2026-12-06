@@ -25,6 +25,9 @@ use zr_io::{
 };
 use zr_testkit::ledger::{Balance, Command, Fact, Ledger};
 
+/// The routing seed of the groups these tests start.
+const GROUP_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([7; 16]);
+
 const MS: u64 = 1_000_000;
 
 /// How long a write-and-sync may be outstanding before its partition is
@@ -462,7 +465,7 @@ fn start_on(
         builder = builder.sink(move |_| Box::new(sink.take().expect("one partition")));
     }
     let builder = if group {
-        let mut cfg = GroupConfig::new(9, 0, 1);
+        let mut cfg = GroupConfig::new(9, 0, 1, GROUP_SEED);
         cfg.new_group = true;
         cfg.tune = quick;
         builder.group(cfg, Arc::new(Alone))

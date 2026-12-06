@@ -645,6 +645,7 @@ impl fmt::Debug for PeerTls {
 /// use std::net::SocketAddr;
 /// use std::sync::Arc;
 /// use zero_rs_server::{PeerTls, TlsLinks};
+/// # fn seed_from_configuration() -> zr_core::RoutingSeed { zr_core::RoutingSeed::NONE }
 /// use zr_runtime::{GroupConfig, LinkConfig, Runtime};
 /// # use zr_testkit::Ledger;
 ///
@@ -663,7 +664,9 @@ impl fmt::Debug for PeerTls {
 /// // "node-0.ledger.internal", and its key.
 /// let tls = PeerTls::from_pem_files(me, &names, "ca.pem", "node.pem", "node-key.pem")?;
 /// let links = TlsLinks::bind(peers, tls, LinkConfig::default())?;
-/// let mut group = GroupConfig::new(7, me, 3);
+/// // The group's routing seed, kept with every node's configuration.
+/// let seed = seed_from_configuration();
+/// let mut group = GroupConfig::new(7, me, 3, seed);
 /// // On the first start of a new group only, and then on every node.
 /// group.new_group = true;
 /// let runtime = Runtime::builder(Ledger)

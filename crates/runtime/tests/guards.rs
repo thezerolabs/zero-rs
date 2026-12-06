@@ -22,6 +22,9 @@ use zr_store::{MemSnapshotStore, MemViewStore};
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Balance, Command, Fact, Ledger};
 
+/// The routing seed of the groups these tests start.
+const GROUP_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([7; 16]);
+
 /// Far longer than anything here takes when it works.
 const LONG: Duration = Duration::from_secs(20);
 /// Long enough for a follower or a worker to do what it is waited for, and
@@ -844,7 +847,7 @@ fn quick(c: &mut ReplicaConfig) {
 #[test]
 fn a_standby_whose_apply_panics_takes_its_replica_out_of_the_group() {
     let mood = Arc::new(Mood::default());
-    let mut cfg = GroupConfig::new(7, 0, 1);
+    let mut cfg = GroupConfig::new(7, 0, 1, GROUP_SEED);
     cfg.new_group = true;
     cfg.tune = quick;
     let runtime = Runtime::builder(Moody { mood: mood.clone() })

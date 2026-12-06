@@ -224,7 +224,7 @@ mod tests {
     /// The same as a group of one replica, which is the primary of its
     /// partition with its engine up.
     fn group_of_one(gate: &Arc<Gate>) -> Runtime<Jumpy> {
-        let mut cfg = GroupConfig::new(7, 0, 1);
+        let mut cfg = GroupConfig::new(7, 0, 1, zr_core::RoutingSeed::NONE);
         cfg.new_group = true;
         cfg.tune = quick;
         let runtime = Runtime::builder(Jumpy { gate: gate.clone() })
