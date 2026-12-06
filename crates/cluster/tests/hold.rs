@@ -25,13 +25,7 @@ const HOLD: u64 = 6_400 * MS;
 /// Delivers `body` to replica `to` as if replica `from` had sent it in
 /// `to`'s view.
 fn ask(g: &mut Group, to: usize, from: usize, body: Body) {
-    let message = Message {
-        cluster_id: CLUSTER,
-        partition: 0,
-        from: from as u16,
-        view: g.replica(to).view(),
-        body,
-    };
+    let message = Message::new(CLUSTER, 0, from as u16, g.replica(to).view(), body);
     g.call(to, |r, now, out| r.receive(now, message, out));
 }
 

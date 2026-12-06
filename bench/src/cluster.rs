@@ -395,10 +395,13 @@ impl LocalGroup {
             sum.sent += s.sent;
             sum.received += s.received;
             sum.dropped += s.dropped;
+            sum.stale += s.stale;
             sum.connects += s.connects;
             sum.refused += s.refused;
             sum.abandoned += s.abandoned;
             sum.misplaced += s.misplaced;
+            sum.versions_refused += s.versions_refused;
+            sum.skipped += s.skipped;
         }
         sum
     }

@@ -112,6 +112,8 @@ pub enum RuntimeErrorCode {
     StorageInUse = 8,
     /// [`RuntimeError::StorageNotLocal`].
     StorageNotLocal = 9,
+    /// [`RuntimeError::Cluster`].
+    Cluster = 10,
 }
 
 /// One row of [`RuntimeErrorCode::REGISTRY`].
@@ -150,6 +152,7 @@ impl RuntimeErrorCode {
         RuntimeErrorRow::code(7, RuntimeErrorCode::Pin, "Pin"),
         RuntimeErrorRow::code(8, RuntimeErrorCode::StorageInUse, "StorageInUse"),
         RuntimeErrorRow::code(9, RuntimeErrorCode::StorageNotLocal, "StorageNotLocal"),
+        RuntimeErrorRow::code(10, RuntimeErrorCode::Cluster, "Cluster"),
     ];
 
     /// The code a number names, if it names one.
@@ -218,6 +221,7 @@ impl RuntimeError {
             RuntimeError::Log { .. } => RuntimeErrorCode::Log,
             RuntimeError::Partition { .. } => RuntimeErrorCode::Partition,
             RuntimeError::Behind { .. } => RuntimeErrorCode::Behind,
+            RuntimeError::Cluster { .. } => RuntimeErrorCode::Cluster,
             RuntimeError::Thread(_) => RuntimeErrorCode::Thread,
             RuntimeError::Pin { .. } => RuntimeErrorCode::Pin,
         }
@@ -278,6 +282,7 @@ mod tests {
             },
             RuntimeError::StorageInUse(String::new()),
             RuntimeError::StorageNotLocal(String::new()),
+            RuntimeError::Cluster { group: 1, links: 2 },
         ]
     }
 
@@ -300,6 +305,7 @@ mod tests {
                 "Pin",
                 "StorageInUse",
                 "StorageNotLocal",
+                "Cluster",
             ]
         );
         for (at, row) in rows.iter().enumerate() {

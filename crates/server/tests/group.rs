@@ -103,11 +103,19 @@ impl PeerLinks for Deaf {
         self.links.start(inbound)
     }
 
-    fn send(&self, to: u16, message: Bytes) -> bool {
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+        self.links.cluster(cluster_id)
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         if to == self.deaf && !self.heard.load(Ordering::SeqCst) {
             return false;
         }
-        self.links.send(to, message)
+        self.links.send(to, version, message)
+    }
+
+    fn versions(&self, into: &mut [u16]) {
+        self.links.versions(into);
     }
 
     fn stop(&self) {

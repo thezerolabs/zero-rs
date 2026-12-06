@@ -441,13 +441,13 @@ fn a_batch_given_to_the_store_to_be_written_over_one_that_cannot_be_read_counts_
         "nothing is committed on its word"
     );
     // A peer that asks it for the batch is told that it does not hold it.
-    let ask = Message {
-        cluster_id: CLUSTER,
-        partition: 0,
-        from: p as u16,
-        view: g.replica(p).view(),
-        body: Body::RepairRequest { first, hash },
-    };
+    let ask = Message::new(
+        CLUSTER,
+        0,
+        p as u16,
+        g.replica(p).view(),
+        Body::RepairRequest { first, hash },
+    );
     g.sent.clear();
     g.call(y, |r, now, out| r.receive(now, ask, out));
     let answers: Vec<bool> = g

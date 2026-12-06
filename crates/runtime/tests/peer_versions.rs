@@ -20,7 +20,7 @@ use zero_rs_runtime::{
     PeerLinks, ReplicaConfig, Runtime, TcpLinks,
 };
 use zr_cluster::{Body, Message, Versions};
-use zr_core::{IdemKey, RefusalCode};
+use zr_core::{IdemKey, RefusalCode, RoutingSeed};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
 
@@ -88,7 +88,7 @@ fn group(ranges: &[Versions]) -> (Vec<Option<Runtime<Ledger>>>, Vec<Arc<TcpLinks
             };
             let tcp = Arc::new(TcpLinks::new(me, listener, peers.clone(), cfg).unwrap());
             links.push(tcp.clone());
-            let mut group = GroupConfig::new(CLUSTER, me, n as u16);
+            let mut group = GroupConfig::new(CLUSTER, me, n as u16, RoutingSeed::NONE);
             group.new_group = true;
             group.tune = quick;
             let node = Runtime::builder(Ledger)
@@ -259,7 +259,7 @@ fn started(
         ..LinkConfig::default()
     };
     let tcp = Arc::new(TcpLinks::new(me, listener, peers.to_vec(), cfg).unwrap());
-    let mut group = GroupConfig::new(CLUSTER, me, peers.len() as u16);
+    let mut group = GroupConfig::new(CLUSTER, me, peers.len() as u16, RoutingSeed::NONE);
     group.new_group = new_group;
     group.tune = quick;
     let node = Runtime::builder(Ledger)

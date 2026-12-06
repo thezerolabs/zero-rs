@@ -731,7 +731,7 @@ impl Message {
                 whole: match r.u8()? {
                     0 => false,
                     1 => true,
-                    _ => return Err(DecodeError("a flag is neither 0 nor 1")),
+                    _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
                 },
             },
             START_VIEW => Body::StartView {
@@ -1126,7 +1126,7 @@ mod tests {
                 },
             };
             let mut out = Vec::new();
-            m.encode(&mut out);
+            m.encode_at(2, &mut out).unwrap();
             assert_eq!(
                 out.last(),
                 Some(&u8::from(whole)),
@@ -1134,19 +1134,17 @@ mod tests {
             );
             *out.last_mut().unwrap() = 2;
             assert_eq!(
-                Message::decode(&Bytes::from(out)),
-                Err(DecodeError("a flag is neither 0 nor 1"))
+                Message::decode_at(2, &Bytes::from(out)),
+                Err(DecodeError::Malformed("a flag is neither 0 nor 1"))
             );
         }
     }
 
     #[test]
     fn a_do_view_change_without_its_last_byte_is_refused_as_cut_short() {
-        // A DoViewChange without the flag that says whether the log is
-        // whole is the form a peer sends that has no such flag. With no
-        // version to tell it by, it is refused, not taken as either: a head
-        // taken as exact when it is not could start a view from a log that
-        // cannot serve it.
+        // Version 2 always carries the flag that says whether the log is
+        // whole, so a DoViewChange without it is refused as cut short; at
+        // version 1 the form without it is the only one and reads as whole.
         for whole in [false, true] {
             let m = Message {
                 cluster_id: 7,
@@ -1162,15 +1160,15 @@ mod tests {
                 },
             };
             let mut out = Vec::new();
-            m.encode(&mut out);
+            m.encode_at(2, &mut out).unwrap();
             assert_eq!(
                 out.pop(),
                 Some(u8::from(whole)),
                 "the flag is the last byte"
             );
             assert_eq!(
-                Message::decode(&Bytes::from(out)),
-                Err(DecodeError("message cut short"))
+                Message::decode_at(2, &Bytes::from(out)),
+                Err(DecodeError::Malformed("message cut short"))
             );
         }
     }
@@ -1281,6 +1279,7 @@ mod tests {
                     commit: 2,
                     head: 6,
                     head_hash: 5,
+                    whole: true,
                 },
                 "0100000000000000020000000000000006000000000000000500000000000000",
             ),
