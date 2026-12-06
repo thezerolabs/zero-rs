@@ -40,6 +40,7 @@ pub mod parity;
 pub mod reader;
 pub mod rule;
 pub mod run;
+pub mod scrub;
 
 mod ledger;
 mod mem;
