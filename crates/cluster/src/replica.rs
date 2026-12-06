@@ -3974,7 +3974,9 @@ impl Replica {
                         }
                         let mut written = entry.written;
                         if strays {
-                            if self.log.entries().back().is_some_and(|e| !e.intact) {
+                            if self.log.entries().back().is_some_and(|e| !e.intact)
+                                || !self.check_header_against_recorded(&h)
+                            {
                                 return false;
                             }
                             let seq = self.issue(

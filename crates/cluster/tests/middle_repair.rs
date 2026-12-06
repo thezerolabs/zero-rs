@@ -1092,3 +1092,49 @@ fn a_snapshot_install_at_the_recorded_commit_lsn_with_a_differing_hash_fails_the
     assert_eq!(g.nodes[b].store.batches.get(&7), Some(&keep7));
     assert!(!g.nodes[b].store.removed.contains(&(7, 7)));
 }
+
+#[test]
+fn a_headed_past_match_contradicting_pending_recorded_commit_does_not_remove_internal_stray() {
+    for (seed, rec_lsn, xor_hash) in [(425u64, 3u64, 0u64), (426u64, 4u64, 0xdead_u64)] {
+        let mut g = Group::tuned(3, seed, every_commit);
+        assert!(g.run_until(5_000, |g| g.settled()));
+        let p = g.primary().unwrap();
+        let b = (p + 1) % 3;
+        let _ = g.submit(p, &[b"r1"]).unwrap();
+        assert!(g.run_until(1_000, |g| g.settled()));
+        let end2 = g.submit(p, &[b"r2", b"r3", b"r4"]).unwrap();
+        assert_eq!(end2, Lsn(4));
+        assert!(g.run_until(1_000, |g| g.settled()));
+        let end5 = g.submit(p, &[b"r5"]).unwrap();
+        assert_eq!(end5, Lsn(5));
+        assert!(g.run_until(1_000, |g| g.settled()));
+        let h4 = g.replica(p).hash_at(Lsn(4)).unwrap();
+
+        g.crash(b);
+        let local3 = stray(3, 0x333, &[b"local-3"]);
+        let hl3 = decode_batch_header(&local3).unwrap().hash();
+        g.nodes[b].store.batches.insert(3, local3.clone());
+        let mut sb = g.nodes[b].store.superblock.unwrap();
+        sb.commit_lsn = Lsn(rec_lsn);
+        sb.commit_chain_hash = if rec_lsn == 3 { hl3 } else { h4 ^ xor_hash };
+        g.nodes[b].store.superblock = Some(sb);
+
+        g.try_start(b).expect("starts unanchored");
+        g.run(3_000);
+        assert_eq!(g.replica(b).counters().anomalies, 1, "seed {seed}");
+        assert_eq!(g.replica(b).commit(), Lsn(0), "seed {seed}");
+        assert!(
+            g.nodes[b].store.superblock.unwrap().recovering,
+            "seed {seed}"
+        );
+        assert_eq!(
+            g.nodes[b].store.batches.get(&3),
+            Some(&local3),
+            "seed {seed}: internal stray 3 must stay untouched on recorded commit mismatch"
+        );
+        assert!(
+            !g.nodes[b].store.removed.contains(&(3, 4)),
+            "seed {seed}: must not issue Remove(3, 4) before verifying recorded commit"
+        );
+    }
+}
